@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Commit a merged PR's certified benchmark marks to develop with skip-ci.
+## @file publish_pr_high_water.py
+# @brief Commit a certified release's upward-only benchmark marks to master with skip-ci.
+"""Commit a certified release's upward-only benchmark marks to master with skip-ci.
 
-This runs only *after* the PR has merged and the master image release was
-published. Writing to the still-open PR head would invalidate its exact-ref
-required checks; writing after merge preserves the proof and gives the next
-source change an upward-only baseline. The commit contains only benchmark
-evidence and its README presentation, never rebuilt inference code.
+This runs only *after* a vetted release has been published on ``master``.
+The commit contains only benchmark evidence and its README presentation, never
+rebuilt inference code, and fast-forwards ``master`` without rewriting history.
 """
 from __future__ import annotations
 
@@ -37,18 +37,23 @@ def git_file(revision: str, path: str) -> bytes:
     return subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT)
 
 
-def proposed_payloads(evidence: dict, baseline: dict) -> dict[str, bytes]:
-    """Recompute one cross-ISA ratchet from the original source baseline."""
+def proposed_payloads(evidence: dict, baseline: dict, master_tip: str, tip_baseline: dict) -> dict[str, bytes]:
+    """Recompute one cross-ISA ratchet from the certified source baseline."""
     if any(report["baseline_digest"] != digest(baseline)
            for report in evidence["benchmarks"].values()):
-        raise ValueError("PR benchmarks used a different source high-water baseline")
+        raise ValueError("release benchmarks used a different source high-water baseline")
     rows = [row for isa in suite.ISAS for row in evidence["benchmarks"][isa]["cells"]]
-    proposed, comparisons = ratchet(baseline, rows)
+    _, comparisons = ratchet(baseline, rows)
     if not all(comparison["passed"] for comparison in comparisons):
-        raise ValueError("red PR benchmark cannot advance high water")
+        raise ValueError("red benchmark cannot advance high water")
+    if tip_baseline['regression_threshold_pct'] != baseline['regression_threshold_pct']:
+        raise ValueError('master changed benchmark policy while the release was being certified')
+    # Later master marks may exceed this certified commit's baseline. Keep
+    # those upward-only values; never overwrite a concurrent gain.
+    proposed, _ = ratchet(tip_baseline, rows)
     result = evidence["result"]
     readme = suite.readme_with_results(
-        git_file(evidence["pair"]["source"]["revision"], "README.md").decode(), result)
+        git_file(master_tip, "README.md").decode(), result)
     return {
         HIGH_WATER: (json.dumps(proposed, indent=2, sort_keys=True) + "\n").encode(),
         str(suite.REPORT_DIRECTORY / "results.json"):
@@ -59,17 +64,11 @@ def proposed_payloads(evidence: dict, baseline: dict) -> dict[str, bytes]:
     }
 
 
-def commit_payloads(parent: str, master_sha: str,
-                    payloads: dict[str, bytes], number: int) -> str:
-    """Join the squash-merged master into develop with one evidence commit.
-
-    A squash merge has the same tree as the certified develop head but is not
-    its ancestor. Recording both parents makes the next strict master PR
-    up-to-date without rewriting either branch or rebuilding an untested image.
-    """
-    if git("rev-parse", f"{parent}^{{tree}}") != git("rev-parse", f"{master_sha}^{{tree}}"):
-        raise ValueError("merged master and certified develop trees differ")
-    with tempfile.TemporaryDirectory(prefix="llaminar-pr-benchmark-index-") as directory:
+def commit_payloads(parent: str, payloads: dict[str, bytes], certified_source: str) -> str:
+    """Record one fast-forward benchmark evidence commit on master."""
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', certified_source, parent], cwd=ROOT).returncode != 0:
+        raise ValueError('current master does not descend from the certified release commit')
+    with tempfile.TemporaryDirectory(prefix="llaminar-benchmark-index-") as directory:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index"),
                "GIT_AUTHOR_NAME": "Llaminar benchmarks",
                "GIT_COMMITTER_NAME": "Llaminar benchmarks",
@@ -80,59 +79,39 @@ def commit_payloads(parent: str, master_sha: str,
             blob = git("hash-object", "-w", "--stdin", input_bytes=content)
             git("update-index", "--add", "--cacheinfo", "100644", blob, path, env=env)
         tree = git("write-tree", env=env)
-        # Even an unchanged mark needs this ancestry join after a squash
-        # merge; otherwise the next PR is permanently behind strict master.
-        return git("commit-tree", tree, "-p", parent, "-p", master_sha,
-                   "-m", f"benchmarks: PR #{number} certified high water [skip ci]", env=env)
+        return git("commit-tree", tree, "-p", parent,
+                   "-m", f"benchmarks: certified high water for {certified_source[:12]} [skip ci]", env=env)
 
 
 def publish(repository: str, master_sha: str, output: Path,
             push_url: str) -> dict:
-    """Reauthenticate master proof and advance only the exact merged head.
-
-    The push transport is explicit: production supplies the dedicated release
-    deploy-key SSH URL; local bare-repository tests supply their own remote.
-    """
+    """Reauthenticate master release proof and fast-forward master with high-water marks."""
     if git("rev-parse", "HEAD") != master_sha:
         raise ValueError("high-water checkout is not the released master commit")
     master_tree = git("rev-parse", f"{master_sha}^{{tree}}")
-    pr = release.merged_develop_pr(repository, master_sha)
-    head = pr["head"]["sha"]
-    number = int(pr["number"])
-    run = release.certified_pr_run(repository, number, head)
-    e2e, benchmarks = release.download_proof(repository, int(run["id"]), number,
-                                             head, output)
-    evidence = release.validate_proof(e2e, benchmarks, repository, head, master_tree)
-    evidence["benchmark_directory"] = benchmarks
-    git("fetch", "origin", "refs/heads/develop")
-    current = git("rev-parse", "FETCH_HEAD")
-    baseline = json.loads(git_file(head, HIGH_WATER))
-    payloads = proposed_payloads(evidence, baseline)
-    if current != head:
-        # A retry after our own successful push is safe; a concurrent source
-        # change is not. It must not acquire a stale evidence commit silently.
-        parent = git("rev-parse", f"{current}^1")
-        merged_master = git("rev-parse", f"{current}^2")
-        subject = git("log", "-1", "--format=%s", current)
-        changed = set(git("diff-tree", "--no-commit-id", "--name-only", "-r",
-                          parent, current).splitlines())
-        if (parent != head
-                or merged_master != master_sha
-                or subject != f"benchmarks: PR #{number} certified high water [skip ci]"
-                or not changed.issubset(payloads)
-                or any(git_file(current, path) != content
-                       for path, content in payloads.items())):
-            raise ValueError("develop advanced beyond the certified PR head")
-        return {"schema": 1, "pr": number, "master_sha": master_sha,
-                "develop_sha": current, "source_sha": head, "reused": True}
-    committed = commit_payloads(head, master_sha, payloads, number)
-    git("push", push_url, f"{committed}:refs/heads/develop")
-    return {"schema": 1, "pr": number, "master_sha": master_sha,
-            "develop_sha": committed, "source_sha": head, "reused": False}
+    run = release.certified_release_run(repository, master_sha)
+    proof = release.download_proof(repository, int(run['id']), master_sha, output)
+    evidence = release.validate_proof(proof['preflight'], proof['benchmarks'], repository, master_sha, master_tree,
+        coding_directory=proof['opencode'], accuracy_directory=proof['accuracy'],
+        source_directory=proof['source'])
+    if json.loads((proof['release-eligibility'] / 'release-certificate.json').read_text()) != release.release_certificate(evidence):
+        raise ValueError('release eligibility certificate changed before high-water publication')
+    evidence['benchmark_directory'] = proof['benchmarks']
+    source = evidence['pair']['source']['revision']
+    git('fetch', 'origin', 'refs/heads/master')
+    current = git('rev-parse', 'FETCH_HEAD')
+    baseline = json.loads(git_file(source, HIGH_WATER))
+    latest = json.loads(git_file(current, HIGH_WATER))
+    payloads = proposed_payloads(evidence, baseline, current, latest)
+    if all(git_file(current, path) == content for path, content in payloads.items()):
+        return dict(schema=2, master_sha=master_sha, head_sha=current, source_sha=source, reused=True)
+    committed = commit_payloads(current, payloads, source)
+    git('push', push_url, f'{committed}:refs/heads/master')
+    return dict(schema=2, master_sha=master_sha, head_sha=committed, source_sha=source, reused=False)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Leave a compact receipt; a failed fast-forward never rewrites develop."""
+    """Leave a compact receipt; a failed fast-forward never rewrites master."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--master-sha", required=True)
@@ -153,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     args.output.mkdir(parents=True)
     receipt = publish(args.repository, args.master_sha, args.output, args.push_url)
     write_json(args.output / "high-water-publication.json", receipt)
-    print(f"[pr-high-water] develop={receipt['develop_sha']} reused={receipt['reused']}", flush=True)
+    print(f"[high-water] master={receipt['head_sha']} reused={receipt['reused']}", flush=True)
     return 0
 
 
@@ -161,5 +140,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
-        print(f"[pr-high-water] ERROR: {error}", file=sys.stderr)
+        print(f"[high-water] ERROR: {error}", file=sys.stderr)
         raise SystemExit(1)

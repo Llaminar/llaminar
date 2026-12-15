@@ -5,9 +5,13 @@
  * Immutable command identities are also used for fatal transport diagnostics.
  * Those diagnostics consume existing receipts, never device state downloads
  * or independent placement decisions, and run before abort changes lifecycle.
+ * A logical movement retains its whole or cohort target. Shadow obligations
+ * expand to the original physical members without assigning a scalar owner
+ * to a shard cohort or counting its fragments as separate expert movements.
  */
 
 #include "MoEOverlayDevicePhysicalMovement.h"
+#include "MoEOverlayDeviceControllerKernels.h"
 
 #include <algorithm>
 #include <array>
@@ -131,6 +135,7 @@ namespace llaminar2
             mix(command.participant_count);
             mix(command.num_layers);
             mix(command.num_experts);
+            mix(static_cast<std::uint32_t>(command.first_model_layer));
             for (const auto &entry : command.entries)
             {
                 mix(entry.magic);
@@ -139,8 +144,8 @@ namespace llaminar2
                 mix(entry.ordinal);
                 mix(entry.layer);
                 mix(entry.expert);
-                mix(entry.source_participant);
-                mix(entry.destination_participant);
+                mix(static_cast<std::uint32_t>(entry.source_target.word()));
+                mix(static_cast<std::uint32_t>(entry.destination_target.word()));
                 mix(entry.payload_slot);
                 mix(entry.flags);
                 mix(entry.payload_bytes);
@@ -159,7 +164,7 @@ namespace llaminar2
         MoEExpertOwner physicalOwner(
             const MoEOverlayDeviceControllerTopology &topology,
             std::uint32_t participant_id,
-            std::uint32_t layer,
+            int layer,
             std::uint32_t expert)
         {
             if (participant_id >= topology.participants.size())
@@ -174,7 +179,7 @@ namespace llaminar2
                     "device physical movement participant catalogue is not dense all-GPU topology");
             }
             return {
-                .layer_idx = static_cast<int>(layer),
+                .layer_idx = layer,
                 .expert_id = static_cast<int>(expert),
                 .tier_idx = participant.tier_idx,
                 .owner_participant = participant.participant_id,
@@ -190,16 +195,34 @@ namespace llaminar2
             };
         }
 
+        /** @brief Resolve one original complete target without selecting a cohort member owner. */
+        MoEExpertOwner physicalTarget(const MoEOverlayDeviceControllerTopology &topology,
+            MoEOverlayRouteTarget target, int layer, std::uint32_t expert)
+        {
+            const auto *group = topology.groupForTarget(target);
+            if (!group)
+                throw std::invalid_argument("device command names an undeclared whole/cohort target");
+            if (target.isWhole())
+                return physicalOwner(topology, static_cast<std::uint32_t>(target.word()), layer, expert);
+            auto cohort = topology.cohortForTarget(target, layer);
+            if (!cohort)
+                throw std::invalid_argument("device cohort command has no original source layer geometry");
+            return {.layer_idx = layer, .expert_id = static_cast<int>(expert), .tier_idx = group->tier_index,
+                .owner_participant = -1, .device = DeviceId::invalid(), .resident = true,
+                .tier_name = topology.participants[group->participant_ids.front()].tier_name,
+                .domain_name = group->domain_name, .shard_cohort = std::move(cohort)};
+        }
+
         /** Resolve migration direction strictly from opaque integer priority. */
         MoEOverlayTierMigrationDirection movementDirection(
             const MoEOverlayDeviceControllerTopology &topology,
-            int source_participant,
-            int destination_participant)
+            MoEOverlayRouteTarget source_target,
+            MoEOverlayRouteTarget destination_target)
         {
             const auto *source =
-                topology.groupForParticipant(source_participant);
+                topology.groupForTarget(source_target);
             const auto *destination =
-                topology.groupForParticipant(destination_participant);
+                topology.groupForTarget(destination_target);
             if (!source || !destination)
                 throw std::invalid_argument(
                     "device physical movement cannot resolve participant priority");
@@ -219,7 +242,7 @@ namespace llaminar2
         MoEOptimizationMovementAxis movementAxis(
             std::uint32_t encoded_axis)
         {
-            switch (static_cast<MoEOverlayDeviceMovementAxis>(encoded_axis))
+            switch (moeOverlayMovementAxis(encoded_axis))
             {
             case MoEOverlayDeviceMovementAxis::TierResidency:
                 return MoEOptimizationMovementAxis::TierResidency;
@@ -232,165 +255,21 @@ namespace llaminar2
                 "device physical movement command has an invalid objective axis");
         }
 
-        /** Build exact destination slot demand from physical arrivals. */
-        std::vector<MoEOverlayTierShadowRequirement> shadowRequirements(
-            const std::vector<MoEOverlayTierMigration> &migrations)
-        {
-            std::map<RequirementKey, std::size_t> counts;
-            for (const auto &migration : migrations)
-            {
-                ++counts[{migration.layer_idx,
-                          migration.destination.tier_idx,
-                          migration.destination.owner_participant}];
-            }
-
-            std::vector<MoEOverlayTierShadowRequirement> result;
-            result.reserve(counts.size());
-            for (const auto &[key, count] : counts)
-            {
-                const auto [layer, tier, participant] = key;
-                result.push_back({
-                    .layer_idx = layer,
-                    .tier_idx = tier,
-                    .destination_participant = participant,
-                    .slot_count = count,
-                });
-            }
-            return result;
-        }
-
-        /**
-         * Decompose a balanced directed participant graph into deterministic
-         * Euler circuits.  The command order is destination-canonical, so each
-         * adjacency list deliberately retains ascending command ordinal.
-         */
-        std::vector<MoEOverlayTierMigrationCycle> durableCycles(
-            const std::vector<MoEOverlayTierMigration> &migrations,
-            std::uint32_t participant_count,
-            std::uint32_t num_layers)
-        {
-            std::vector<MoEOverlayTierMigrationCycle> result;
-            std::vector<bool> used(migrations.size(), false);
-
-            for (std::uint32_t layer = 0u; layer < num_layers; ++layer)
-            {
-                std::vector<std::vector<std::size_t>> outgoing(
-                    participant_count);
-                std::vector<std::size_t> incoming_count(participant_count, 0u);
-                for (std::size_t index = 0u; index < migrations.size(); ++index)
-                {
-                    const auto &migration = migrations[index];
-                    if (migration.layer_idx != static_cast<int>(layer))
-                        continue;
-                    const auto source = static_cast<std::size_t>(
-                        migration.source.owner_participant);
-                    const auto destination = static_cast<std::size_t>(
-                        migration.destination.owner_participant);
-                    if (source >= participant_count ||
-                        destination >= participant_count)
-                    {
-                        throw std::invalid_argument(
-                            "device Dynamic movement contains an out-of-range cycle endpoint");
-                    }
-                    outgoing[source].push_back(index);
-                    ++incoming_count[destination];
-                }
-                for (std::size_t participant = 0u;
-                     participant < participant_count;
-                     ++participant)
-                {
-                    if (outgoing[participant].size() !=
-                        incoming_count[participant])
-                    {
-                        throw std::invalid_argument(
-                            "device Dynamic movement is not capacity-preserving within a layer");
-                    }
-                }
-
-                std::vector<std::size_t> cursor(participant_count, 0u);
-                for (std::size_t first = 0u; first < migrations.size(); ++first)
-                {
-                    if (used[first] ||
-                        migrations[first].layer_idx !=
-                            static_cast<int>(layer))
-                    {
-                        continue;
-                    }
-
-                    const int start =
-                        migrations[first].source.owner_participant;
-                    std::vector<int> vertex_stack{start};
-                    std::vector<std::size_t> edge_stack;
-                    std::vector<std::size_t> reverse_circuit;
-                    while (!vertex_stack.empty())
-                    {
-                        const int vertex = vertex_stack.back();
-                        if (vertex < 0 ||
-                            static_cast<std::size_t>(vertex) >=
-                                outgoing.size())
-                        {
-                            throw std::invalid_argument(
-                                "device Dynamic movement cycle lost a participant");
-                        }
-                        auto &next = cursor[static_cast<std::size_t>(vertex)];
-                        auto &edges = outgoing[static_cast<std::size_t>(vertex)];
-                        while (next < edges.size() && used[edges[next]])
-                            ++next;
-                        if (next < edges.size())
-                        {
-                            const std::size_t edge = edges[next++];
-                            used[edge] = true;
-                            edge_stack.push_back(edge);
-                            vertex_stack.push_back(
-                                migrations[edge]
-                                    .destination.owner_participant);
-                            continue;
-                        }
-
-                        vertex_stack.pop_back();
-                        if (!edge_stack.empty())
-                        {
-                            reverse_circuit.push_back(edge_stack.back());
-                            edge_stack.pop_back();
-                        }
-                    }
-                    std::reverse(
-                        reverse_circuit.begin(), reverse_circuit.end());
-                    MoEOverlayTierMigrationCycle cycle{
-                        .layer_idx = static_cast<int>(layer),
-                        .migration_indices = std::move(reverse_circuit),
-                    };
-                    if (!cycle.valid(migrations))
-                    {
-                        throw std::invalid_argument(
-                            "device Dynamic movement could not be decomposed into closed physical cycles");
-                    }
-                    result.push_back(std::move(cycle));
-                }
-            }
-
-            if (std::any_of(used.begin(), used.end(), [](bool value)
-                            { return !value; }))
-            {
-                throw std::invalid_argument(
-                    "device Dynamic movement cycle decomposition did not cover every command");
-            }
-            return result;
-        }
-
         /** Compare batch slot demand with the exact migrations it represents. */
         bool shadowRequirementsValid(
             const std::vector<MoEOverlayTierMigration> &migrations,
-            const std::vector<MoEOverlayTierShadowRequirement> &requirements)
+            const std::vector<MoEOverlayTierShadowRequirement> &requirements,
+            MoEOverlayShadowRequirementMode mode)
             noexcept
         {
             std::map<RequirementKey, std::size_t> expected;
-            for (const auto &migration : migrations)
+            try
             {
-                ++expected[{migration.layer_idx,
-                            migration.destination.tier_idx,
-                            migration.destination.owner_participant}];
+                for (const auto &requirement : buildMoEOverlayShadowRequirements(migrations, mode))
+                    expected.emplace(RequirementKey{requirement.layer_idx, requirement.tier_idx,
+                        requirement.destination_participant}, requirement.slot_count);
             }
+            catch (const std::logic_error &) { return false; }
             std::map<RequirementKey, std::size_t> actual;
             for (const auto &requirement : requirements)
             {
@@ -450,7 +329,9 @@ namespace llaminar2
         if (kind == MoEOverlayDeviceControllerTransactionKind::Invalid ||
             topology_fingerprint == 0u || transaction_id == 0u ||
             base_epoch == 0u || command_digest == 0u ||
-            participant_count < 2u || num_layers == 0u ||
+            participant_count < 2u || first_model_layer < 0 || num_layers == 0u ||
+            num_layers > static_cast<std::uint32_t>(
+                std::numeric_limits<std::int32_t>::max() - first_model_layer) ||
             num_experts == 0u || !execution_fingerprint.valid())
         {
             return false;
@@ -458,21 +339,21 @@ namespace llaminar2
 
         std::uint64_t bytes = 0u;
         std::set<std::pair<int, int>> durable_experts;
+        std::set<int> physical_members;
         for (const auto &migration : migrations)
         {
-            if (migration.layer_idx < 0 || migration.expert_id < 0 ||
-                static_cast<std::uint32_t>(migration.layer_idx) >= num_layers ||
+            const auto source = MoEExpertPlacementTarget::fromPlacement(migration.source);
+            const auto destination = MoEExpertPlacementTarget::fromPlacement(migration.destination);
+            if (migration.layer_idx < first_model_layer || migration.expert_id < 0 ||
+                static_cast<std::uint32_t>(migration.layer_idx - first_model_layer) >= num_layers ||
                 static_cast<std::uint32_t>(migration.expert_id) >= num_experts ||
                 migration.source.layer_idx != migration.layer_idx ||
                 migration.destination.layer_idx != migration.layer_idx ||
                 migration.source.expert_id != migration.expert_id ||
                 migration.destination.expert_id != migration.expert_id ||
-                migration.source.owner_participant < 0 ||
-                migration.destination.owner_participant < 0 ||
-                migration.source.owner_participant ==
-                    migration.destination.owner_participant ||
-                !migration.source.device.is_gpu() ||
-                !migration.destination.device.is_gpu() ||
+                !source || !destination || *source == *destination ||
+                (!source->isCohort() && !migration.source.device.is_valid()) ||
+                (!destination->isCohort() && !migration.destination.device.is_valid()) ||
                 (durablePlacementKind(kind) &&
                  migration.axis ==
                      MoEOptimizationMovementAxis::ParticipantPlacement &&
@@ -483,6 +364,14 @@ namespace llaminar2
             {
                 return false;
             }
+            // IDs are canonical topology identities, not dense array offsets.
+            // Count actual members rather than imposing an ordinal ceiling or
+            // treating the cohort's -1 scalar-owner sentinel as a participant.
+            for (const auto *target : {&*source, &*destination})
+                for (std::size_t member = 0; member < target->participantCount(); ++member)
+                    physical_members.insert(target->participantId(member));
+            if (physical_members.size() > participant_count)
+                return false;
             bytes += static_cast<std::uint64_t>(
                 migration.estimated_weight_bytes);
             if (durablePlacementKind(kind) &&
@@ -493,7 +382,9 @@ namespace llaminar2
             }
         }
         if (bytes != packed_weight_bytes ||
-            !shadowRequirementsValid(migrations, shadow_requirements))
+            !shadowRequirementsValid(migrations, shadow_requirements,
+                durablePlacementKind(kind) ? MoEOverlayShadowRequirementMode::DurablePlacement
+                    : MoEOverlayShadowRequirementMode::TransientCopy))
         {
             return false;
         }
@@ -577,6 +468,7 @@ namespace llaminar2
             .num_layers = command.num_layers,
             .num_experts = command.num_experts,
             .execution_fingerprint = fingerprintCommand(command),
+            .first_model_layer = command.first_model_layer,
         };
 
         for (const auto &entry : command.entries)
@@ -592,40 +484,85 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "device physical movement payload exceeds local size_t");
             }
-            auto source = physicalOwner(
+            // Command rows remain compact on device. Only physical owners,
+            // migration cycles and allocation keys use model-global layers.
+            const int model_layer = command.modelLayerForStorageIndex(entry.layer);
+            auto source = physicalTarget(
                 topology,
-                entry.source_participant,
-                entry.layer,
+                entry.source_target,
+                model_layer,
                 entry.expert);
-            auto destination = physicalOwner(
+            auto destination = physicalTarget(
                 topology,
-                entry.destination_participant,
-                entry.layer,
+                entry.destination_target,
+                model_layer,
                 entry.expert);
             result.migrations.push_back({
-                .layer_idx = static_cast<int>(entry.layer),
+                .layer_idx = model_layer,
                 .expert_id = static_cast<int>(entry.expert),
                 .activation_count = 0u,
                 .estimated_weight_bytes =
                     static_cast<std::size_t>(entry.payload_bytes),
                 .direction = movementDirection(
                     topology,
-                    source.owner_participant,
-                    destination.owner_participant),
+                    entry.source_target,
+                    entry.destination_target),
                 .axis = movementAxis(entry.flags),
                 .source = std::move(source),
                 .destination = std::move(destination),
             });
         }
 
-        result.shadow_requirements = shadowRequirements(result.migrations);
+        result.shadow_requirements = buildMoEOverlayShadowRequirements(result.migrations,
+            durablePlacementKind(result.kind) ? MoEOverlayShadowRequirementMode::DurablePlacement
+                : MoEOverlayShadowRequirementMode::TransientCopy);
         if (durablePlacementKind(result.kind) &&
             !result.migrations.empty())
         {
-            result.migration_cycles = durableCycles(
-                result.migrations,
-                result.participant_count,
-                result.num_layers);
+            // Transport authenticated the original IDs; prove each group closes
+            // exactly once below before admitting its physical simple cycle.
+            // Destination sorting may interleave groups but cannot reauthor
+            // them: doing so can increase lane demand beyond admitted bounds.
+            for (std::uint32_t id = 1u; id <= command.header.accepted_cycles; ++id)
+            {
+                std::vector<std::size_t> members;
+                for (std::size_t index = 0u; index < command.entries.size(); ++index)
+                    if (moeOverlayMovementCycle(command.entries[index].flags) == id)
+                        members.push_back(index);
+                if (members.size() < 2u)
+                    throw std::invalid_argument("device authored cycle is missing or incomplete");
+                const auto seed = members.front();
+                MoEOverlayTierMigrationCycle cycle{
+                    .layer_idx = result.migrations[seed].layer_idx,
+                    .migration_indices = {seed}};
+                auto current = seed;
+                for (std::size_t step = 0u; step < members.size(); ++step)
+                {
+                    auto next = command.entries.size();
+                    for (const auto index : members)
+                    {
+                        if (command.entries[index].layer != command.entries[seed].layer)
+                            throw std::invalid_argument("device authored cycle spans source layers");
+                        if (command.entries[index].source_target.word() ==
+                            command.entries[current].destination_target.word())
+                        {
+                            if (next != command.entries.size())
+                                throw std::invalid_argument("device authored cycle repeats a placement target");
+                            next = index;
+                        }
+                    }
+                    if (next == command.entries.size() ||
+                        (next == seed) != (step + 1u == members.size()))
+                        throw std::invalid_argument("device authored cycle does not close exactly once");
+                    if (next != seed)
+                        cycle.migration_indices.push_back(next);
+                    current = next;
+                }
+                if (!cycle.valid(result.migrations))
+                    throw std::invalid_argument(
+                        "device authored cycle differs from its physical placement targets");
+                result.migration_cycles.push_back(std::move(cycle));
+            }
         }
 
         if (!result.valid())

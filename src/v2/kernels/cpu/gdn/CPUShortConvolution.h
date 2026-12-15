@@ -11,13 +11,17 @@
 #include "../../../tensors/TensorKernels.h"
 
 #include <vector>
+#include "../../common/CPURequestStateBankView.h"
 
 namespace llaminar2
 {
 
-    class CPUShortConvolution : public ITensorShortConvolution
+    class CPUShortConvolution : public ITensorShortConvolution, public ICPURequestStateBankView
     {
     public:
+        /** @brief Borrow the kernel's sole native CPU request-bank allocation for publication planning. */
+        CPURequestStateBankView cpuRequestStateBankView()noexcept override
+        {return {request_state_bank_,request_state_capacity_,request_state_size_};}
         bool supportsPaddedPrefillRealLength() const override { return true; }
         bool supportsRequestLiveStateBank(int request_count, int state_size) const override
         {
@@ -99,6 +103,10 @@ namespace llaminar2
             int seq_len, int channels, int kernel_size,
             bool apply_silu);
 
+        /** @brief Widest causal window the SIMD prefill programs hold in registers. */
+        static constexpr int kMaxSIMDPrefillKernelSize = 8;
+
+        /** @return False, before any write, for a window the SIMD programs cannot hold. */
         bool executePrefill(
             const float *input, const float *weight, const float *bias,
             float *output, float *conv_state,

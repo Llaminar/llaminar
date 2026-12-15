@@ -2,9 +2,12 @@
  * @file Q8_0Tensor.cpp
  * @brief Q8_0 quantized tensor implementation (8-bit per weight, 4.0x compression)
  * @author David Sanftenberg
+ * Aligned final storage keeps its original CPU allocator identity and lease;
+ * row views inherit that endpoint without copying native blocks.
  */
 
 #include "TensorClasses.h"
+#include "../utils/OpenMPUtils.h"
 #include "../kernels/KernelFactory.h"
 #include "TensorClasses.h"
 #include "VnniPackContext.h"
@@ -14,6 +17,10 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+
+#if LLAMINAR_COMPILED_WITH_NEON
+#include "NEONInt8BlockRequantize.h"
+#endif
 
 #if defined(__AVX512F__)
 #include <immintrin.h>
@@ -37,10 +44,12 @@ namespace llaminar2
 
     Q8_0Tensor::Q8_0Tensor(
         const std::vector<size_t> &shape,
-        AlignedVector<uint8_t> raw_data)
+        AlignedVector<uint8_t> raw_data, DeviceId device)
         : shape_(shape), is_view_(false), raw_data_(std::move(raw_data)), raw_data_ptr_(nullptr),
-          view_byte_offset_(0), parent_(nullptr), device_(DeviceId::cpu()), device_blocks_(nullptr)
+          view_byte_offset_(0), parent_(nullptr), device_(device), device_blocks_(nullptr)
     {
+        if (!device.is_valid() || !device.is_cpu())
+            throw std::invalid_argument("Q8_0Tensor owned native storage requires its exact CPU allocator");
         if (shape.empty())
         {
             throw std::invalid_argument("Q8_0Tensor: shape cannot be empty");
@@ -71,7 +80,7 @@ namespace llaminar2
                            size_t byte_offset,
                            std::shared_ptr<TensorBase> parent)
         : shape_(shape), is_view_(true), raw_data_(), raw_data_ptr_(parent_raw_data),
-          view_byte_offset_(byte_offset), parent_(parent), device_(DeviceId::cpu()), device_blocks_(nullptr)
+          view_byte_offset_(byte_offset), parent_(parent), device_(parent ? parent->home_device() : DeviceId::cpu()), device_blocks_(nullptr)
     {
         // Views don't allocate raw_data_, they borrow via raw_data_ptr_
     }
@@ -216,6 +225,7 @@ namespace llaminar2
             size_t K = shape_[1];
             size_t blocks_per_row = (K + Q8_0Block::BLOCK_SIZE - 1) / Q8_0Block::BLOCK_SIZE;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (total_elements > 10000)
             for (size_t r = 0; r < shape_[0]; ++r)
             {
@@ -441,6 +451,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -455,6 +466,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -471,6 +483,7 @@ namespace llaminar2
 
         const size_t num_blocks = (total_elements + block_size - 1) / block_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx)
         {
@@ -698,6 +711,20 @@ namespace llaminar2
                         _mm512_cvtsepi32_epi8(r));
                 }
             }
+        }
+#endif
+
+#if LLAMINAR_COMPILED_WITH_NEON
+        /** @brief Native NEON row maximum, byte-identical to the scalar leaf. */
+        float q8_0_find_max_abs_neon(const Q8_0Block *row_blocks, size_t blocks_per_row)
+        {
+            return neon_int8_block::findMaxAbs(row_blocks, blocks_per_row);
+        }
+        /** @brief Native NEON requantization, byte-identical to the scalar leaf. */
+        void q8_0_requantize_neon(const Q8_0Block *row_blocks, size_t blocks_per_row,
+                                  float inv_row_scale, int8_t *output)
+        {
+            neon_int8_block::requantize(row_blocks, blocks_per_row, inv_row_scale, output);
         }
 #endif
 

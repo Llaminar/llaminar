@@ -13,18 +13,27 @@
  * Production setup supplies the authenticated GGUF layer manifest, inventory
  * limits, and the already-resolved fixed graph/KV bytes.  Tests can therefore
  * exhaust every codebook, topology, and failure mode without occupying a GPU.
+ * CPU serial storage declarations survive admission and runtime projection.
+ * Joint tensor-sharded tiers retain logical expert quotas while every original
+ * CPU participant is charged its own native source fragment. Source geometry
+ * is immutable metadata; PMA remains the sole physical-byte authority.
  */
 
 #pragma once
 
 #include "MoEOverlayPhysicalResidencyFabric.h"
+#include "MoEExpertShardCohort.h"
 #include "MoEOverlayHostDemandMemoryPlan.h"
 #include "MoERoutedExpertPlacementPlan.h"
 #include "backends/DeviceId.h"
 #include "planning/PhysicalMemoryAuthority.h"
+#include "planning/ImmutableRowTablePlacementPlanner.h"
+#include "planning/LMHeadShadowAdmission.h"
+#include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,6 +41,10 @@
 
 namespace llaminar2
 {
+    class MoEOverlayActivationBatchInventory;
+    struct MoEOverlayPhysicalLaneDemandPlan;
+
+    struct CPUSerialExpertStorageAdmission;
     /** @brief Whether a tier's live quota is setup-resolved or explicitly fixed. */
     enum class MoEOverlayLiveQuotaMode : std::uint8_t
     {
@@ -44,7 +57,34 @@ namespace llaminar2
     {
         Apportioned = 0, ///< One complete copy, balanced across participants.
         Replicated = 1,  ///< One complete copy on every tier participant.
+        /** Movable gate/up owners plus every expert's fixed full-K down slice. */
+        GateUpOwnedDownColumns = 2,
+        TensorSharded = 3, ///< Every logical expert jointly owns one exact native F fragment per participant.
     };
+
+    /**
+     * @brief Resolve the physical payload whose owner cardinality changes.
+     * @param policy Frozen tier copy/layout policy, never inferred from pointers.
+     * @return Projection family for live movable residents and transfer slots.
+     * @throws std::invalid_argument for an unknown policy value.
+     *
+     * Fixed down slices are a separate, unconditional BOM contribution. They
+     * must not enter a per-owner or per-migration charge in the split mode.
+     */
+    [[nodiscard]] inline DeviceMoEProjectionSet moeOverlayMovableProjections(
+        MoEOverlayTierCopyPolicy policy)
+    {
+        switch (policy)
+        {
+        case MoEOverlayTierCopyPolicy::Apportioned:
+        case MoEOverlayTierCopyPolicy::Replicated:
+        case MoEOverlayTierCopyPolicy::TensorSharded:
+            return DeviceMoEProjectionSet::CompleteExpert;
+        case MoEOverlayTierCopyPolicy::GateUpOwnedDownColumns:
+            return DeviceMoEProjectionSet::GateUp;
+        }
+        throw std::invalid_argument("Unknown ExpertOverlay capacity copy policy");
+    }
 
     /** @brief Setup-time live-residency invariant applied before priority fill. */
     enum class MoEOverlayInitialResidencyPolicy : std::uint8_t
@@ -132,6 +172,8 @@ namespace llaminar2
                     .device = source.resource().device,
                     .total_bytes = source.resource().total_bytes,
                     .admission_available_bytes = available_bytes,
+                    .backing = source.resource().backing,
+                    .pool_available_bytes = source.resource().pool_available_bytes,
                 },
                 source);
             return MoEOverlayPhysicalMemoryBudget(
@@ -178,6 +220,8 @@ namespace llaminar2
         std::vector<int> fixed_live_experts_per_layer;
         std::vector<int> max_live_experts_per_layer;
         std::vector<MoEOverlayTierCapacityParticipant> participants;
+        /** Original source-bound layer cohorts; present only for TensorSharded. */
+        std::vector<std::shared_ptr<const MoEExpertShardCohort>> shard_cohorts;
     };
 
     /** @brief Complete pure input required to resolve one model's live quotas. */
@@ -198,9 +242,9 @@ namespace llaminar2
     };
 
     /**
-     * @brief Exact allocated bytes for one complete gate/up/down expert.
+     * @brief Exact allocated bytes for one declared movable projection family.
      *
-     * CPU bytes are the final NativeVNNI interleaved representation. GPU live
+     * CPU bytes are the final NativeQuantised interleaved representation. GPU live
      * bytes are the migration-stable separated representation that can remain
      * resident after a CPU round trip. GPU shadow bytes match the deliberately
      * all-format-capable inactive slot allocated by the physical fabric.
@@ -231,6 +275,8 @@ namespace llaminar2
         std::vector<int> live_experts_per_layer;
         /** Participant-major `[participant][layer]` physical live-copy counts. */
         std::vector<std::vector<int>> participant_live_copies;
+        /** Retained immutable source geometry; counts above are fragments for joint tiers. */
+        std::vector<std::shared_ptr<const MoEExpertShardCohort>> shard_cohorts;
     };
 
     /** @brief Auditable memory BOM for one unique physical resource. */
@@ -365,7 +411,17 @@ namespace llaminar2
     /** @brief Immutable capacity result consumed by placement and admission. */
     struct MoEOverlayResolvedCapacityPlan
     {
+        /** Selected original source roster; process-local metadata, never serialized as live authority. */
+        std::shared_ptr<const MoEOverlayActivationBatchInventory> activation_batch_inventory;
+        /** Same source-scoped passive GPU incidence/choice declaration consumed by materialization. */
+        std::shared_ptr<const MoEOverlayPhysicalLaneDemandPlan> physical_gpu_lane_demand;
+        /// CPU declaration identities retained verbatim through setup and model reuse.
+        std::vector<std::shared_ptr<const CPUSerialExpertStorageAdmission>> cpu_serial_expert_storage;
         int num_experts = 0;
+        /** Concrete setup decisions for each rank that actually owns PLE. */
+        std::vector<std::shared_ptr<const ResolvedImmutableRowTablePlacement>> ngram_table_placements;
+        /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy. */
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
         /** Rank-local ingress geometry; reused with retained prepared-weight admission. */
         std::optional<MoEOverlayHostDemandMemoryPlan> host_demand_memory;
         /** Bounded native-directory cache grant, carried into retained plans. */
@@ -386,6 +442,46 @@ namespace llaminar2
             const std::string &resource_id) const noexcept;
     };
 
+    class MoEOverlayCapacityAdmission;
+    /**
+     * @brief Frozen higher-priority row/quota result, deliberately not allocatable.
+     *
+     * Row and replica searches retain this value. Only admit() creates the one
+     * final certificate after setup-only table selection has completed. Explicit
+     * fixed-head storage participates in complete-BOM row feasibility without
+     * changing that candidate's expert grants. Automatic table placement remains
+     * below frozen rows and quotas; its failure cannot reopen their search.
+     */
+    class MoEOverlayCapacityDraft final
+    {
+    public:
+        /** @return Complete immutable higher-priority PMA plan, without ngrams. */
+        const PhysicalMemoryPlan &physicalPlan() const noexcept;
+        /** @return Exact number of authored disjoint stages. */
+        std::size_t stageCount() const noexcept;
+        /**
+         * @brief Extend frozen owners and publish one final physical certificate.
+         * @param tables Setup-authenticated actual PLE requests, at most one per rank.
+         * @return Complete stage quota/resource views sharing the same final certificate.
+         * @throws std::invalid_argument For duplicate/foreign source or consumer identity.
+         * @throws std::runtime_error If explicit/Automatic table candidates cannot fit.
+         * @throws std::overflow_error If final canonical owner arithmetic overflows.
+         */
+        std::vector<MoEOverlayResolvedCapacityPlan> admit(
+            std::span<const ImmutableRowTableAdmissionRequest> tables = {},
+            const std::optional<LMHeadShadowAdmissionRequest> &lm_head_shadow = std::nullopt) const;
+    private:
+        friend class MoEOverlayCapacityResolver;
+        friend class MoEOverlayCapacityAdmission;
+        struct Impl;
+        /** @brief Only the quota resolver may seal owned publication metadata. */
+        explicit MoEOverlayCapacityDraft(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+        /** @brief Attach already-selected replica grants without re-running a quota decision. */
+        MoEOverlayCapacityDraft withReplicaGrants(
+            std::span<const std::optional<MoEOverlayReplicaCacheCapacity>> grants) const;
+        std::shared_ptr<const Impl> impl_;
+    };
+
     /**
      * @brief Resolve exact prepared-weight footprints and priority quotas.
      *
@@ -397,6 +493,15 @@ namespace llaminar2
     {
     public:
         /**
+         * @brief Freeze exact higher-priority quotas without constructing a final certificate.
+         * @param stages Complete disjoint stage contributions and immutable quota policies.
+         * @return Owned immutable draft whose source input references do not escape this call.
+         * @throws MoEOverlayCapacityExhausted If higher-priority obligations cannot fit.
+         * @throws std::invalid_argument For malformed stage geometry or ownership.
+         */
+        static MoEOverlayCapacityDraft resolvePipelineDraft(
+            std::span<const MoEOverlayCapacityResolverInput> stages);
+        /**
          * @brief Build one complete immutable capacity plan.
          * @param input Authenticated model manifest, physical BOM, and tiers.
          * @return Exact quotas, participant copy counts, and remaining bytes.
@@ -407,6 +512,29 @@ namespace llaminar2
             const MoEOverlayCapacityResolverInput &input);
 
         /**
+         * @brief Admit disjoint pipeline stages against one physical BOM.
+         * @param stages Stage inputs ordered by increasing global layer interval.
+         *        Each physical budget contributes that stage's distinct fixed
+         *        allocations. Shared resources must have identical observations
+         *        and one diagnostic identity. Charge shared backing only once;
+         *        serialize and envelope temporary setup storage before this call.
+         * @return Stage-local quotas and copy counts, all retaining the same
+         *         complete topology-wide admission certificate.
+         * @throws MoEOverlayCapacityExhausted if aggregate owners cannot fit.
+         * @throws std::invalid_argument for empty, overlapping, unordered or
+         *         malformed stages, resource aliases or conflicting observations.
+         * @throws std::overflow_error if any aggregate charge cannot be represented.
+         *
+         * All fixed banks, migration sources and exact quotas are charged before
+         * automatic placement in any stage. Priority fill follows authored stage
+         * order; tier identities and priorities are local to each stage. This is
+         * the same resolver used by single-stage admission, with no per-stage
+         * allocator ledger or independently spendable remaining-memory budget.
+         */
+        [[nodiscard]] static std::vector<MoEOverlayResolvedCapacityPlan>
+        resolvePipeline(std::span<const MoEOverlayCapacityResolverInput> stages);
+
+        /**
          * @brief Install resolved per-layer quotas into a placement-plan copy.
          *
          * Stable tier indices, opaque names, integer priorities, and coverage
@@ -415,8 +543,8 @@ namespace llaminar2
          * the installed quotas; an unplaced plan can be passed directly to
          * @ref MoERoutedExpertPlacementPlanner afterwards.
          *
-         * @param plan Bound declarative tier/domain plan.
-         * @param capacity Exact physical capacity result for the same tiers.
+         * @param plan Bound declarative tier/domain plan with its global layer origin.
+         * @param capacity Exact physical capacity result for the same tiers and owned interval.
          * @return A copied plan carrying authoritative layer quotas.
          * @throws std::invalid_argument for identity or geometry mismatch.
          */
@@ -426,13 +554,15 @@ namespace llaminar2
 
         /**
          * @brief Compute CPU/GPU allocated bytes for every manifest layer.
-         * @param manifest Complete authenticated gate/up/down layer contracts.
-         * @return Layer-ordered exact prepared allocation footprints.
+         * @param manifest Contiguous authenticated gate/up/down contracts for the owned interval.
+         * @param projections Movable family; the source manifest remains complete.
+         * @return Compact exact allocation footprints retaining global model-layer IDs.
          * @throws std::invalid_argument for an incomplete/non-contiguous layer.
          * @throws std::overflow_error when geometry exceeds addressable bytes.
          */
         [[nodiscard]] static std::vector<MoEOverlayPreparedExpertFootprint>
         preparedFootprints(
-            const std::vector<MoEOverlayLayerWeightManifest> &manifest);
+            const std::vector<MoEOverlayLayerWeightManifest> &manifest,
+            DeviceMoEProjectionSet projections = DeviceMoEProjectionSet::CompleteExpert);
     };
 } // namespace llaminar2

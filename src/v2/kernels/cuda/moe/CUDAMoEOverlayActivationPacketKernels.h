@@ -7,6 +7,37 @@
 
 #include "execution/moe/MoEOverlayActivationPacketABI.h"
 #include "execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
+#include "transfer/TransferEngine.h"
+
+#include <span>
+
+namespace llaminar2::cuda_moe_packet
+{
+    /** @brief Original one-row packet with its registered, conditionally copied payload. */
+    struct ResidentMappedDispatch
+    {
+        MoEOverlayActivationSingleRowDispatchPackLaunch launch;
+        DeviceToMappedHostCopy copy;
+    };
+
+    /**
+     * @brief Admit the original lane's native metadata warp before capture.
+     * @param device_ordinal Exact prepared CUDA device.
+     * @return Whether the exact device admits the compiled warp launch.
+     */
+    bool prepareResidentDispatchPacket(int device_ordinal);
+
+    /**
+     * @brief Record independent packet lanes on the current retained frontier.
+     * @param lanes Prevalidated topology-ordered native packet bindings.
+     * @param device_ordinal Exact CUDA device admitted for the program.
+     * @param stream Original non-default stream recording the complete parent.
+     * @return Whether every lease is recorded and the current frontier joins them.
+     */
+    bool recordResidentDispatchPackets(std::span<const ResidentMappedDispatch> lanes,
+        int device_ordinal, void* stream);
+
+}
 
 extern "C"
 {
@@ -106,6 +137,12 @@ extern "C"
         int device_ordinal,
         void *stream);
 
+    /** @brief Single-row fused acquire, validate, direct-mapped fold, and acknowledge. */
+    bool cudaMoEOverlayConsumeSingleRowNodeLocalCanonicalRoutes(
+        const llaminar2::MoENodeLocalRouteConsumeLaunch *launch,
+        int device_ordinal,
+        void *stream);
+
     /** @brief Wait until every peer has released the prior dense payload bank. */
     bool cudaMoEOverlayBeginNodeLocalDensePublication(
         const llaminar2::MoENodeLocalDensePublicationLaunch *launch,
@@ -129,4 +166,29 @@ extern "C"
         const llaminar2::MoENodeLocalDensePublicationLaunch *launch,
         int device_ordinal,
         void *stream);
+
+    /** @brief Enqueue exact original-slot begin on its original stream. */
+    bool cudaMoEOverlayOriginalNativeBegin(
+        const llaminar2::MoEOverlayOriginalNativeBeginLaunch *launch,
+        int device_ordinal,
+        void *stream);
+
+    /** @brief Enqueue exact original-slot retire on its original stream. */
+    bool cudaMoEOverlayOriginalNativeRetire(
+        const llaminar2::MoEOverlayOriginalNativeRetireLaunch *launch,
+        int device_ordinal,
+        void *stream);
+
+    /** @brief Enqueue exact original-slot retiresinglerowbatch on its original stream. */
+    bool cudaMoEOverlayOriginalNativeRetireSingleRowBatch(
+        const llaminar2::MoEOverlayActivationSingleRowReturnBatchLaunch *launch,
+        int device_ordinal,
+        void *stream);
+
+    /** @brief Enqueue exact original-slot retiremultirowbatch on its original stream. */
+    bool cudaMoEOverlayOriginalNativeRetireMultiRowBatch(
+        const llaminar2::MoEOverlayActivationMultiRowReturnBatchLaunch *launch,
+        int device_ordinal,
+        void *stream);
+
 }

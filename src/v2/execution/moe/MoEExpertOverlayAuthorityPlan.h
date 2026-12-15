@@ -12,6 +12,7 @@
 #pragma once
 
 #include "MoERoutedExpertPlacementPlan.h"
+#include "execution/factory/FactoryPPStageConfig.h"
 
 #include <memory>
 #include <vector>
@@ -24,6 +25,7 @@ namespace llaminar2
         NotApplicable,
         ExplicitPlan,
         SynthesizedLocalTP,
+        SynthesizedPipeline,
     };
 
     /**
@@ -47,7 +49,11 @@ namespace llaminar2
         bool has_cross_rank_tensor_parallel = false;
         bool has_pipeline_parallel = false;
         RoutedExpertComputePolicy routed_compute_policy =
-            RoutedExpertComputePolicy::Apportioned;
+            RoutedExpertComputePolicy::Automatic;
+        RoutedExpertPhasePolicy routed_phase_policy = RoutedExpertPhasePolicy::Uniform;
+        /** Independent decode/grouped-verifier and ordinary-prefill scheduling. */
+        RoutedExpertWorkloadAssignmentPolicy routed_assignment_policy{
+            RoutedExpertAssignmentPolicy::StaticOwner, RoutedExpertAssignmentPolicy::StaticOwner};
         RoutedExpertOwnerOrder owner_order =
             RoutedExpertOwnerOrder::Ordinal;
         MoERebalanceRuntimeMode residency_maintenance =
@@ -75,10 +81,13 @@ namespace llaminar2
      *
      * An enabled explicit plan is already authoritative, whether it declares
      * `SingleDomain` or `TieredOverlay`. Without one, a routed MoE model using
-     * local whole-expert TP receives a one-tier plan whose sole tier has integer
+     * local multi-device MoE receives a one-tier plan whose sole tier has integer
      * priority zero and complete-coverage responsibility. Dynamic/observe modes
      * retain a histogram-capable residency policy, while off remains a static
      * epoch authority that can prove no durable movement.
+     * Automatic compute uses movable gate/up and fixed down columns only for
+     * homogeneous native GPU LocalTP; CPU/heterogeneous participants retain
+     * whole experts. Explicit physical choices are never reinterpreted.
      *
      * @param request Fully resolved topology and user policy.
      * @return Existing, synthesized, or inapplicable authority plan.
@@ -90,5 +99,37 @@ namespace llaminar2
     MoEExpertOverlayAuthorityPlanResult
     normalizeMoEExpertOverlayAuthorityPlan(
         const MoEExpertOverlayAuthorityPlanRequest &request);
+
+    /**
+     * @brief Synthesize the expert authority of one already projected PP stage.
+     * @param request Exact participants and policy of the child, without parent
+     *        pipeline/global-TP flags or a model-wide requested expert plan.
+     * @param scope Owned main-model interval and global edge roles, authenticated
+     *        against complete model metadata by the enclosing topology compiler.
+     * @return One stage-owned plan, including the single-participant case.
+     * @throws std::invalid_argument for missing participants, invalid scope,
+     *         inherited parent topology or an unsupported compute policy.
+     *
+     * This performs topology normalization only. It neither allocates memory nor
+     * publishes a runnable stage; joint admission and runtime sealing follow.
+     */
+    [[nodiscard]] std::shared_ptr<MoERoutedExpertPlacementPlan>
+    normalizeMoEExpertOverlayPipelineStagePlan(
+        const MoEExpertOverlayAuthorityPlanRequest &request,
+        const FactoryPPStageConfig &scope);
+
+    /**
+     * @brief Normalize one original cross-rank CPU pipeline domain without making it LocalTP.
+     * @param request Stage policies and complete original participants; cross-rank TP is explicit.
+     * @param scope Exact model interval and global component roles.
+     * @param domain Canonical topology compiler's complete original CPU domain/rank declaration.
+     * @return Stage-owned host authority preserving every real MPI participant and authored policy.
+     * @throws std::invalid_argument for foreign, duplicated, non-CPU or non-node-local ownership.
+     * Runtime publication still requires its admitted original CPU collective and stage services.
+     */
+    [[nodiscard]] std::shared_ptr<MoERoutedExpertPlacementPlan>
+    normalizeMoEExpertOverlayPipelineStagePlan(
+        const MoEExpertOverlayAuthorityPlanRequest &request,
+        const FactoryPPStageConfig &scope, const ExecutionDomainDefinition &domain);
 
 } // namespace llaminar2

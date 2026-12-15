@@ -3,9 +3,12 @@
  * @brief IQ4_NL quantized tensor implementation
  *
  * @author David Sanftenberg
+ * Aligned final storage keeps its original CPU allocator identity and lease;
+ * row views inherit that endpoint without copying native blocks.
  */
 
 #include "TensorClasses.h"
+#include "../utils/OpenMPUtils.h"
 #include "VnniPackContext.h"
 #include "../kernels/KernelFactory.h"
 #include "TensorKernels.h"
@@ -45,10 +48,12 @@ namespace llaminar2
 
     IQ4_NLTensor::IQ4_NLTensor(
         const std::vector<size_t> &shape,
-        AlignedVector<uint8_t> raw_data)
+        AlignedVector<uint8_t> raw_data, DeviceId device)
         : shape_(shape), is_view_(false), raw_data_(std::move(raw_data)), raw_data_ptr_(nullptr),
-          view_byte_offset_(0), parent_(nullptr), device_(DeviceId::cpu()), device_blocks_(nullptr)
+          view_byte_offset_(0), parent_(nullptr), device_(device), device_blocks_(nullptr)
     {
+        if (!device.is_valid() || !device.is_cpu())
+            throw std::invalid_argument("IQ4_NLTensor owned native storage requires its exact CPU allocator");
         if (shape_.size() != 2u && shape_.size() != 3u)
         {
             throw std::invalid_argument("IQ4_NLTensor requires a 2D matrix or 3D expert tensor");
@@ -82,7 +87,7 @@ namespace llaminar2
                                size_t byte_offset,
                                std::shared_ptr<TensorBase> parent)
         : shape_(shape), is_view_(true), raw_data_(), raw_data_ptr_(parent_raw_data),
-          view_byte_offset_(byte_offset), parent_(parent), device_(DeviceId::cpu()), device_blocks_(nullptr)
+          view_byte_offset_(byte_offset), parent_(parent), device_(parent ? parent->home_device() : DeviceId::cpu()), device_blocks_(nullptr)
     {
         // Views don't allocate raw_data_, they borrow via raw_data_ptr_
     }
@@ -318,6 +323,7 @@ namespace llaminar2
         }
 
 // PRODUCTION PATH: Row-level parallelization for improved cache locality
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static) if (rows > 4)
         for (size_t row = 0; row < rows; ++row)
         {
@@ -353,6 +359,7 @@ namespace llaminar2
 
         // Decode to FP32 first, then convert to BF16
         // This is efficient since FP32->BF16 is just a truncation with rounding
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static) if (rows > 4)
         for (size_t row = 0; row < rows; ++row)
         {
@@ -442,6 +449,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         decode_to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -458,6 +466,7 @@ namespace llaminar2
 
         const size_t num_blocks = (total_elements + block_size - 1) / block_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx)
         {
@@ -659,6 +668,7 @@ namespace llaminar2
         // For now, fall back to standard decode
         LOG_DEBUG("[IQ4_NLTensor] Microkernel not yet implemented, using standard path");
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static) if (rows > 4)
         for (int row = 0; row < rows; ++row)
         {
@@ -712,6 +722,43 @@ namespace llaminar2
         const auto *blk = &typed_data()[static_cast<size_t>(source_n) * ctx.blocks_per_row + b];
         std::memcpy(vnniPayloadDst(ctx, linear), blk->qs, 16);
         ctx.scales_array[linear] = blk->d;
+    }
+
+
+    void IQ4_NLTensor::unpack_superblock_to_int8(
+        size_t row_idx,
+        size_t superblock_idx,
+        int8_t *output,
+        float *scales,
+        float *mins) const
+    {
+        const size_t blocks_per_row = (shape_[1] + IQ4_NLBlock::BLOCK_SIZE - 1) / IQ4_NLBlock::BLOCK_SIZE;
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
+        const IQ4_NLBlock *blocks = reinterpret_cast<const IQ4_NLBlock *>(data_ptr);
+        const size_t base_block = superblock_idx * 8;
+        const IQ4_NLBlock *src = &blocks[row_idx * blocks_per_row + base_block];
+
+        // Unpack 8 consecutive blocks (8 × 32 = 256 elements)
+        for (int i = 0; i < 8; ++i)
+        {
+            simd::unpack_iq4_nl_to_int8(src[i], output + i * 32);
+        }
+
+        if (scales)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                scales[i] = fp16_to_fp32(src[i].d);
+            }
+        }
+        if (mins)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                mins[i] = 0.0f; // IQ4_NL is symmetric
+            }
+        }
     }
 
 } // namespace llaminar2

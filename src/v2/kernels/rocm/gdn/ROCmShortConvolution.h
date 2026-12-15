@@ -12,9 +12,12 @@
 
 #pragma once
 
+#include "execution/moe/GPUExpertIntermediateTiling.h"
+#include <limits>
 #include "../../../tensors/TensorKernels.h"
 #include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "../../../utils/Logger.h"
+#include "kernels/gdn/GDNInPlaceShortConv.h"
 
 #include <algorithm>
 
@@ -45,6 +48,19 @@ extern "C"
         int max_snapshot_rows,
         int device_idx, void *stream);
 
+    bool rocmGDN_short_conv1d_effective_with_policy(
+        const float *input, const float *weight, const float *bias,
+        float *output,
+        const float *initial_conv_state,
+        float *updated_conv_state,
+        int seq_len, int channels, int kernel_size,
+        bool apply_silu,
+        const int *device_effective_seq_len,
+        float *state_snapshots,
+        int snapshot_stride_floats,
+        int max_snapshot_rows,
+        int device_idx, void *stream, bool qualified_default);
+
     bool rocmGDN_short_conv1d_batched(
         const float *input, const float *weight, const float *bias,
         float *output,
@@ -67,6 +83,20 @@ extern "C"
     void rocmGDN_gpu_memcpy_d2h(float *host_dst, const float *device_src, size_t count);
     void rocmGDN_gpu_memcpy_d2h_async(float *host_dst, const float *device_src, size_t count, void *stream);
     void rocmGDN_gpu_set_device(int ordinal);
+    struct ROCmBatchedShortConvRestoreEntry
+    {
+        float *live_state = nullptr;
+        float *request_zero_state = nullptr;
+        const float *capture = nullptr;
+    };
+    bool rocmGDN_gpu_publish_capture_row_batched(
+        const ROCmBatchedShortConvRestoreEntry *entries,
+        int count,
+        const int *device_row_index,
+        int rows,
+        int state_size,
+        int device_idx,
+        void *stream);
     bool rocmGDN_gpu_publish_capture_row_from_device_index(
         float *live_state,
         float *request_zero_state,
@@ -128,6 +158,11 @@ namespace llaminar2
         }
 
         bool resetGPUState(void *stream) override { return resetState(stream); }
+        /** @brief Borrow the immutable cache-owned device conv_state pointer for retained megakernel execution. */
+        float *borrowedLiveDeviceState(int required_state_size) const noexcept
+        {
+            return stateForSize(required_state_size);
+        }
         void bindVerifierStateCaptureWorkspace(float *workspace, int rows, int state_size) override
         {
             verifier_state_capture_ = workspace;
@@ -176,6 +211,23 @@ namespace llaminar2
                 live_state,
                 verifier_state_capture_size_,
                 stream);
+        }
+
+        bool extractVerifierStateCapturePublishEntry(
+            ROCmBatchedShortConvRestoreEntry &entry,
+            int &rows,
+            int &state_size,
+            int &device_ordinal)
+        {
+            float *live_state = stateForSize(verifier_state_capture_size_);
+            if (!live_state || !request_state_bank_ || !verifier_state_capture_ ||
+                verifier_state_capture_rows_ <= 0 || verifier_state_capture_size_ <= 0)
+                return false;
+            entry = {live_state, request_state_bank_, verifier_state_capture_};
+            rows = verifier_state_capture_rows_;
+            state_size = verifier_state_capture_size_;
+            device_ordinal = device_ordinal_;
+            return true;
         }
 
         bool restoreVerifierStateCaptureRowFromDeviceIndex(
@@ -333,6 +385,29 @@ namespace llaminar2
             return true;
         }
 
+        /**
+         * @brief Publish exact scalar raw convolution and compact prepared Q/K together.
+         * @param input Original projection/weight/bias operands and arena activation.
+         * @return Native enqueue success on the already bound exact stage stream.
+         * @throws std::invalid_argument For invalid original scalar head geometry.
+         * @details Reuses the original cache live state, speculative destination and
+         * snapshot contract. It adds no allocation, state bank, transfer or seed copy.
+         */
+        bool forwardPreparedQK(const gdn::ScalarPreparedQKConvolution& input) override
+        {
+            const auto layout=gdn::ScalarPreparedQKLayout::fromHeads(
+                input.key_heads,input.value_heads,input.key_width,input.value_width);
+            const auto channels=layout.elements+std::size_t(input.value_heads)*input.value_width;
+            if(channels>std::size_t(std::numeric_limits<int>::max())/3)return false;
+            rocmGDN_gpu_set_device(device_ordinal_);
+            const int size=static_cast<int>(channels*3);
+            const float* initial=requireState(size,"ROCmShortConvolution::forwardPreparedQK");
+            float* destination=resolveVerifierStateDestination(size,stream_);
+            if(!initial||!destination)return false;
+            return gdn::launchROCmScalarPreparedQKConvolution({input,initial,destination,
+                verifier_state_capture_,verifier_state_capture_size_,verifier_state_capture_rows_},stream_);
+        }
+
         bool forward(
             const float *input, const float *weight, const float *bias,
             float *output, float *conv_state,
@@ -354,11 +429,16 @@ namespace llaminar2
                 return false;
             float *effective_output = output;
 
-            // GDN QKV short-conv is commonly in-place. Prefill needs scratch
-            // so one timestep cannot clobber another; decode also needs it so
-            // the history update stores the raw projection, not the convolved
-            // output row.
-            const bool needs_scratch = (input == output);
+            // One scalar owner keeps the raw sample through its history update.
+            // A complete snapshot producer keeps its original neighborhoods alive.
+            const bool snapshot_producer = verifier_state_capture_ &&
+                verifier_state_capture_size_ >= required_state_size &&
+                verifier_state_capture_rows_ >= seq_len;
+            const bool inplace_k4_prefill =
+                input == output && kernel_size == 4 && seq_len > 4 && !snapshot_producer &&
+                (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u;
+            const bool needs_scratch = input == output && seq_len != 1 && !snapshot_producer &&
+                !gdn::usesInPlaceShortConvHistory(seq_len, kernel_size) && !inplace_k4_prefill;
             if (needs_scratch)
             {
                 const int required_scratch_size = seq_len * channels;
@@ -399,6 +479,18 @@ namespace llaminar2
             const int *device_effective_seq_len,
             bool apply_silu = true) override
         {
+            return forwardCountedWithPolicy(LocalGPUExpertKernelPolicy::Generic,input,weight,bias,output,conv_state,
+                seq_len,channels,kernel_size,device_effective_seq_len,apply_silu);
+        }
+
+        /** @brief Submit the original counted verifier convolution with its admitted local topology. */
+        bool forwardCountedWithPolicy(LocalGPUExpertKernelPolicy policy,
+            const float *input, const float *weight, const float *bias,
+            float *output, float *conv_state,
+            int seq_len, int channels, int kernel_size,
+            const int *device_effective_seq_len,
+            bool apply_silu)
+        {
             rocmGDN_gpu_set_device(device_ordinal_);
             const int required_state_size = channels * (kernel_size - 1);
             float *live_state = requireState(
@@ -414,7 +506,14 @@ namespace llaminar2
             if (!updated_state)
                 return false;
             float *effective_output = output;
-            const bool needs_scratch = (input == output);
+            const bool snapshot_producer = verifier_state_capture_ &&
+                verifier_state_capture_size_ >= required_state_size &&
+                verifier_state_capture_rows_ >= seq_len;
+            const bool inplace_k4_prefill =
+                input == output && kernel_size == 4 && seq_len > 4 && !snapshot_producer &&
+                (reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u;
+            const bool needs_scratch = input == output && seq_len != 1 && !snapshot_producer &&
+                !gdn::usesInPlaceShortConvHistory(seq_len, kernel_size) && !inplace_k4_prefill;
             if (needs_scratch)
             {
                 const int required_scratch_size = seq_len * channels;
@@ -427,7 +526,7 @@ namespace llaminar2
                 effective_output = scratchPointer();
             }
 
-            const bool ok = rocmGDN_short_conv1d_effective(
+            const bool ok = rocmGDN_short_conv1d_effective_with_policy(
                 input, weight, bias, effective_output,
                 live_state, updated_state,
                 seq_len, channels, kernel_size, apply_silu,
@@ -435,7 +534,7 @@ namespace llaminar2
                 verifier_state_capture_,
                 verifier_state_capture_size_,
                 verifier_state_capture_rows_,
-                device_ordinal_, stream_);
+                device_ordinal_, stream_,usesGFX906MI50Kernels(policy));
             if (!ok)
                 return false;
 

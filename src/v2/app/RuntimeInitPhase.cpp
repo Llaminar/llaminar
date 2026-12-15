@@ -7,12 +7,15 @@
  * from affinity, never from the numeric MPI rank or a hostfile slot order.
  * Model-aware placement belongs to the shared rank resolver. Startup reports
  * the runner's resolved configuration instead of binding an overlay itself.
+ * The runner also publishes revision-owned prompt defaults; the frontend applies
+ * only an explicit user template override.
  * Saved rank selection is interpreted before CPU placement. Automatic search
  * runs once on discovery root and publishes a complete apply document. Both
  * selections enter the same MPI admission transaction before runner creation.
  * Excluded discovery processes retire without acquiring an inference runner.
  */
 
+#include "app/ServerDiscoveryMembership.h"
 #include "app/RuntimeInitPhase.h"
 #include "app/MPIBootstrapPhase.h"
 #include "app/ChatTemplateResolver.h"
@@ -23,9 +26,7 @@
 #include "execution/runner/IOrchestrationRunnerFactory.h"
 #include "execution/runner/RankInitializationLifecycle.h"
 #include <type_traits>
-#include "models/IGraphConfigBuilder.h"
 #include "planning/ClusterInventoryGatherer.h"
-#include "utils/ChatTemplate.h"
 #include "utils/Tokenizer.h"
 #include "utils/Logger.h"
 #include "utils/DebugEnv.h"
@@ -307,14 +308,22 @@ namespace llaminar2
     RuntimeInitResult RuntimeInitPhase::execute(OrchestrationConfig &config,
                                                 int &argc, char **&argv)
     {
-        const auto mpi_env = MPIBootstrap::detectMPIEnvironment();
-        if (mpi_env.is_mpi_process &&
-            debugEnv().mpi_bootstrap.ompi_mca_btl_vader_single_copy_mechanism.empty())
-            setenv("OMPI_MCA_btl_vader_single_copy_mechanism", "none", 0);
+        return executeWithLifetime(config,argc,argv,MPIProcessSession::initialize(argc,argv));
+    }
 
-        // Declared before every dependent owner. Early returns and exceptions
-        // release those owners before this scope finalizes the process.
-        auto session = MPIProcessSession::initialize(argc, argv);
+    RuntimeInitResult RuntimeInitPhase::executeInSession(OrchestrationConfig& config,int& argc,char**& argv,
+        const MPIProcessSession& original)
+    {
+        if (!original.ownsMPI()) throw std::invalid_argument("Runtime initialization requires its original owned MPI process session");
+        return executeWithLifetime(config,argc,argv,MPIProcessSession{});
+    }
+
+    RuntimeInitResult RuntimeInitPhase::executeWithLifetime(OrchestrationConfig& config,int& argc,char**& argv,
+        MPIProcessSession session)
+    {
+        // The parameter owns finalization for ordinary entry. Borrowed entry
+        // leaves it empty while its caller retains the sole canonical owner.
+        // Every local context and runner below retires before that owner.
         try
         {
             auto mpi_ctx = MPIContextFactory::global();
@@ -402,6 +411,12 @@ namespace llaminar2
             // It rejects asymmetric intent before splitting. The active context
             // retains discovery and its inventory; no second exchange occurs.
             auto admitted = MPIContextFactory::selectRanks(mpi_ctx, selection->discoveryRanks());
+            // The existing admission vote already authenticated this complete
+            // ordered roster. Publish the original process identity before an
+            // inactive discovery sibling exits to MPI finalization or an active
+            // sibling changes to the narrower execution rank namespace.
+            if (config.serve_mode)
+                LOG_INFO(serverDiscoveryMembership(*mpi_ctx, *selection));
             if (std::holds_alternative<InactiveMPIRank>(admitted))
                 return RuntimeInitExit::Completed;
             mpi_ctx = std::get<std::shared_ptr<MPIContext>>(std::move(admitted));
@@ -437,16 +452,6 @@ namespace llaminar2
                 tokenizer = runner->tokenizer();
                 if (!tokenizer) throw std::runtime_error("Runner did not publish a tokenizer");
                 ChatTemplateResolver::resolve(config.chat_template_override, tokenizer, mpi_ctx->rank());
-                if (config.chat_template_override.empty() && !runner->architecture().empty())
-                {
-                    auto builder = createGraphConfigBuilder(runner->architecture());
-                    if (builder)
-                    {
-                        const auto model_template = builder->chatTemplateOverride();
-                        if (model_template && !model_template->empty())
-                            tokenizer->setChatTemplate(ChatTemplate::create(*model_template, "", ""));
-                    }
-                }
                 return true;
             });
 

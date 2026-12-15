@@ -2,9 +2,13 @@
  * @file Q8_1Tensor.cpp
  * @brief Q8_1 quantized tensor implementation (8-bit with pre-computed sum, intermediate activation format)
  * @author David Sanftenberg
+ * Native CPU storage adoption moves the actual aligned backing, including its
+ * physical allocation lease, without initializing or copying a second payload.
+ * Exact CPU home identity and native extent are validated before publication.
  */
 
 #include "TensorClasses.h"
+#include "../utils/OpenMPUtils.h"
 #include "../kernels/KernelFactory.h"
 #include "../kernels/cpu/ops/CPURMSNormKernelT.h"
 
@@ -18,6 +22,10 @@
 #include <algorithm>
 #include <cmath>
 
+#if LLAMINAR_COMPILED_WITH_NEON
+#include "NEONInt8BlockRequantize.h"
+#endif
+
 #if defined(__AVX512F__)
 #include <immintrin.h>
 #endif
@@ -28,6 +36,40 @@
 
 namespace llaminar2
 {
+
+    std::unique_ptr<Q8_1Tensor> Q8_1Tensor::adoptImmutableCPUStorage(
+        const std::vector<size_t> &shape, AlignedVector<uint8_t> storage, DeviceId device)
+    {
+        auto tensor = std::make_unique<Q8_1Tensor>(shape, std::move(storage), device);
+        // Seal before publication. Activation construction retains its mutable
+        // contract; the final weight factory never exposes that intermediate state.
+        tensor->is_mutable_ = false;
+        return tensor;
+    }
+
+    Q8_1Tensor::Q8_1Tensor(const std::vector<size_t> &shape, const uint8_t *source,
+        size_t byte_size, std::shared_ptr<void> owner)
+        : shape_(shape), is_view_(true), raw_data_ptr_(source), view_byte_offset_(0),
+          parent_(nullptr), device_(DeviceId::cpu()), device_blocks_(nullptr),
+          is_mutable_(false), cache_dirty_(false), source_owner_(std::move(owner))
+    {
+        if (!source || shape.size() != 2 || !shape[0] || !shape[1] ||
+            byte_size != nativeMatrixExtent<Q8_1Block>(shape[0], shape[1]))
+            throw std::invalid_argument("Q8_1 borrowed source requires its exact nonempty native matrix extent");
+    }
+
+    Q8_1Tensor::Q8_1Tensor(const std::vector<size_t> &shape, AlignedVector<uint8_t> storage,
+        DeviceId device)
+        : shape_(shape), is_view_(false), raw_data_(std::move(storage)), raw_data_ptr_(nullptr),
+          view_byte_offset_(0), parent_(nullptr), device_(device), device_blocks_(nullptr),
+          is_mutable_(true), cache_dirty_(false)
+    {
+        if (!device.is_valid() || !device.is_cpu() || shape.size() != 2)
+            throw std::invalid_argument("Q8_1Tensor owned CPU storage requires a matrix and exact CPU home device");
+        const size_t expected = nativeMatrixExtent<Q8_1Block>(shape[0], shape[1]);
+        if (raw_data_.size() != expected)
+            throw std::invalid_argument("Q8_1Tensor owned storage does not match native matrix extent");
+    }
 
     Q8_1Tensor::Q8_1Tensor(const std::vector<size_t> &shape, const std::vector<uint8_t> &raw_data)
         : shape_(shape), is_view_(false), raw_data_(raw_data), raw_data_ptr_(nullptr),
@@ -115,8 +157,10 @@ namespace llaminar2
             const size_t n_blocks = rows * blocks_per_row;
             const size_t required_bytes = n_blocks * sizeof(Q8_1Block);
 
-            raw_data_.resize(required_bytes);
-            std::memcpy(raw_data_.data(), other.raw_data_ptr_ + other.view_byte_offset_, required_bytes);
+            const auto root = std::dynamic_pointer_cast<Q8_1Tensor>(other.parent_);
+            if (!root || root->is_view_)
+                throw std::logic_error("Q8_1 view copy requires its original physical backing owner");
+            raw_data_ = root->raw_data_.copySubrange(other.view_byte_offset_, required_bytes);
         }
 
         // Copy dequant cache if present
@@ -173,7 +217,7 @@ namespace llaminar2
                            size_t byte_offset,
                            std::shared_ptr<TensorBase> parent)
         : shape_(shape), is_view_(true), raw_data_(), raw_data_ptr_(parent_raw_data),
-          view_byte_offset_(byte_offset), parent_(parent), device_(DeviceId::cpu()), device_blocks_(nullptr),
+          view_byte_offset_(byte_offset), parent_(parent), device_(parent ? parent->home_device() : DeviceId::cpu()), device_blocks_(nullptr),
           is_mutable_(false), cache_dirty_(false)
     {
         // Check if parent is a mutable Q8_1Tensor - if so, inherit mutability
@@ -273,7 +317,9 @@ namespace llaminar2
         {
             root_data_ptr = raw_data_ptr_;
             root_byte_offset = view_byte_offset_ + byte_offset;
-            root_parent = parent_;
+            // A direct borrowed root has no TensorBase parent. Retain that
+            // root itself so a supplied external source owner outlives children.
+            root_parent = parent_ ? parent_ : std::static_pointer_cast<TensorBase>(shared_from_this());
         }
         else
         {
@@ -359,6 +405,7 @@ namespace llaminar2
         const Q8_1Block *blocks = reinterpret_cast<const Q8_1Block *>(data_ptr);
         const size_t blocks_per_row = (cols + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for collapse(2) if (total_elements > 10000)
         for (size_t r = 0; r < rows; ++r)
         {
@@ -570,6 +617,7 @@ namespace llaminar2
             col_scales,
             bias);
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (total_blocks > 4)
         for (size_t block_idx = 0; block_idx < total_blocks; ++block_idx)
         {
@@ -753,6 +801,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -767,6 +816,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -783,6 +833,7 @@ namespace llaminar2
 
         const size_t num_blocks = (total_elements + block_size - 1) / block_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx)
         {
@@ -892,6 +943,49 @@ namespace llaminar2
         return copyFrom_fp32_rows(src_data, shape_[0]);
     }
 
+    namespace
+    {
+        /**
+         * @brief Write each original FP32 row into its complete native Q8_1 blocks.
+         * @param input Contiguous logical source rows without quantized padding.
+         * @param output Final row-major Q8_1 allocation including terminal blocks.
+         * @param rows Number of source rows owned by this publication.
+         * @param columns Number of logical FP32 columns in each source row.
+         */
+        void publishQ8_1Rows(const float *input, Q8_1Block *output, size_t rows, size_t columns)
+        {
+            constexpr size_t block_width = Q8_1Block::BLOCK_SIZE;
+            const size_t blocks_per_row = (columns + block_width - 1) / block_width;
+            const size_t blocks = rows * blocks_per_row;
+
+            if (columns % block_width == 0)
+            {
+                // Aligned rows already form one contiguous independent block stream.
+                ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static) if (blocks >= 128)
+                for (size_t block = 0; block < blocks; ++block)
+                    simd::quantize_single_block(input + block * block_width, output[block], block_width);
+                return;
+            }
+
+            // Keep the terminal block inside its own row. A flat element stream
+            // consumes the beginning of the next row as padding for this one.
+            ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static) if (blocks >= 128)
+            for (size_t row = 0; row < rows; ++row)
+            {
+                const float *source = input + row * columns;
+                Q8_1Block *destination = output + row * blocks_per_row;
+                for (size_t block = 0; block < blocks_per_row; ++block)
+                {
+                    const size_t first = block * block_width;
+                    const auto count = static_cast<int>(std::min(block_width, columns - first));
+                    simd::quantize_single_block(source + first, destination[block], count);
+                }
+            }
+        }
+    }
+
     bool Q8_1Tensor::copyFrom_fp32_rows(const float *src_data, size_t num_rows)
     {
         if (!src_data)
@@ -914,9 +1008,6 @@ namespace llaminar2
         }
 
         const size_t cols = shape_[1];
-        const size_t total_elements = num_rows * cols;
-        const size_t n_blocks = (total_elements + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
-
         Q8_1Block *blocks = mutable_typed_data();
         if (!blocks)
         {
@@ -924,16 +1015,7 @@ namespace llaminar2
             return false;
         }
 
-#pragma omp parallel for schedule(static) if (n_blocks >= 128)
-        for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
-        {
-            const size_t offset = block_idx * Q8_1Block::BLOCK_SIZE;
-            const size_t count = std::min(Q8_1Block::BLOCK_SIZE, total_elements - offset);
-
-            Q8_1Block &block = blocks[block_idx];
-            simd::quantize_single_block(src_data + offset, block, static_cast<int>(count));
-        }
-
+        publishQ8_1Rows(src_data, blocks, num_rows, cols);
         return true;
     }
 
@@ -943,39 +1025,15 @@ namespace llaminar2
         const float *src,
         const std::vector<size_t> &shape)
     {
-        if (shape.empty())
-        {
-            throw std::invalid_argument("Q8_1Tensor::quantize_from_fp32: shape cannot be empty");
-        }
+        if (shape.size() != 2)
+            throw std::invalid_argument("Q8_1Tensor::quantize_from_fp32 requires a 2D source");
 
-        // Calculate total elements
-        size_t total_elements = 1;
-        for (auto dim : shape)
-        {
-            total_elements *= dim;
-        }
-
-        // Calculate number of blocks
-        const size_t n_blocks = (total_elements + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
-        const size_t total_bytes = n_blocks * sizeof(Q8_1Block);
-
-        // Allocate raw data buffer
-        std::vector<uint8_t> raw_data(total_bytes);
-        Q8_1Block *blocks = reinterpret_cast<Q8_1Block *>(raw_data.data());
-
-        // Quantize each block
-#pragma omp parallel for if (n_blocks >= 128)
-        for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
-        {
-            const size_t offset = block_idx * Q8_1Block::BLOCK_SIZE;
-            const size_t count = std::min(Q8_1Block::BLOCK_SIZE, total_elements - offset);
-
-            Q8_1Block &block = blocks[block_idx];
-            simd::quantize_single_block(src + offset, block, static_cast<int>(count));
-        }
-
-        // Create and return Q8_1Tensor
-        return std::make_shared<Q8_1Tensor>(shape, raw_data);
+        const size_t bytes = nativeMatrixExtent<Q8_1Block>(shape[0], shape[1]);
+        if (bytes != 0 && !src)
+            throw std::invalid_argument("Q8_1Tensor::quantize_from_fp32 requires its original FP32 rows");
+        AlignedVector<uint8_t> storage(bytes);
+        publishQ8_1Rows(src, reinterpret_cast<Q8_1Block *>(storage.data()), shape[0], shape[1]);
+        return adoptImmutableCPUStorage(shape, std::move(storage), DeviceId::cpu());
     }
 
     bool Q8_1Tensor::applyRMSNorm(
@@ -1032,6 +1090,7 @@ namespace llaminar2
         else
         {
             // Copy row by row (handle different k vs cols)
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static)
             for (int i = 0; i < m; ++i)
             {
@@ -1096,6 +1155,7 @@ namespace llaminar2
         Q8_1Block *dst_blocks = result->mutable_typed_data();
 
         // Copy blocks row by row (cannot be a zero-copy view since we're slicing columns)
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static)
         for (size_t row = 0; row < rows; ++row)
         {
@@ -1239,6 +1299,20 @@ namespace llaminar2
                         _mm512_cvtsepi32_epi8(r));
                 }
             }
+        }
+#endif
+
+#if LLAMINAR_COMPILED_WITH_NEON
+        /** @brief Native NEON row maximum, byte-identical to the scalar leaf. */
+        float q8_1_find_max_abs_neon(const Q8_1Block *row_blocks, size_t blocks_per_row)
+        {
+            return neon_int8_block::findMaxAbs(row_blocks, blocks_per_row);
+        }
+        /** @brief Native NEON requantization, byte-identical to the scalar leaf. */
+        void q8_1_requantize_neon(const Q8_1Block *row_blocks, size_t blocks_per_row,
+                                  float inv_row_scale, int8_t *output)
+        {
+            neon_int8_block::requantize(row_blocks, blocks_per_row, inv_row_scale, output);
         }
 #endif
 

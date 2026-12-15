@@ -1,11 +1,17 @@
 /**
  * @file RamPrefixStorageBackend.h
- * @brief Capacity-tier prefix storage in pageable CPU or pinned GPU-host RAM.
+ * @brief Capacity-tier prefix storage with producer-owned payload initialization.
+ *
+ * GPU recurrent checkpoint sections are filled completely by their asynchronous
+ * producer. Clearing them on the CPU first duplicates a potentially large write.
+ * Attention padding and optional terminal sections retain zero initialization.
+ * The handle's readiness event, not allocation, makes either kind readable.
  */
 
 #pragma once
 
 #include "execution/prefix_cache/PrefixStorageBackend.h"
+#include "execution/prefix_cache/PrefixCacheTelemetry.h"
 #include "backends/DeviceId.h"
 #include "planning/PhysicalMemoryAuthority.h"
 
@@ -15,15 +21,16 @@
 
 namespace llaminar2
 {
+    class PrefixHostArena;
 
     /**
      * @brief Bounded rank-local RAM tier for durable prefix payloads.
      *
      * Production construction reserves the complete configured capacity from
-     * `PrefixHostTier` once. Every pageable or pinned backing allocation then
-     * carries a child lease in its PrefixBlockHandle, so an asynchronous
-     * consumer can outlive cache eviction or backend teardown without making
-     * the accounting authority report those bytes as free prematurely.
+     * `PrefixHostTier` once. GPU tiers materialize one persistent pinned arena
+     * before inference; handle aliases lease ranges until their producer and
+     * all consumers retire. CPU vectors retain individual physical claims.
+     * Neither cache eviction nor request reset frees GPU-tier backing.
      */
     class RamPrefixStorageBackend : public IPrefixStorageBackend
     {
@@ -39,7 +46,9 @@ namespace llaminar2
 
         /**
          * @brief Construct an unaccounted producer-specific test backend.
-         * @param producer_device CPU or GPU whose backend supplies pinned RAM.
+         * GPU materialization requires @ref create and canonical admission;
+         * this constructor does not establish a usable GPU archive tier.
+         * @param producer_device Exact intended producer identity.
          * @param budget_bytes Logical cache capacity.
          */
         RamPrefixStorageBackend(DeviceId producer_device, size_t budget_bytes);
@@ -58,11 +67,37 @@ namespace llaminar2
             std::shared_ptr<PhysicalMemoryAuthority> memory_authority,
             std::string *error = nullptr);
 
-        /** @return Whether the logical tier can accept @p bytes immediately. */
+        /** @return Whether logical capacity and PMA both admit @p bytes now. */
         bool canStore(size_t bytes) const override;
+
+        /** @brief Admit the exact section BOM without requiring unrelated sections to be adjacent. */
+        bool canStore(const PrefixPayloadAllocationPlan &allocation) const;
+        /**
+         * @brief Bound a restore's complete read set by the configured tier capacity.
+         * @param working_set Checked byte BOM, excluding device-resident sections.
+         * @return Whether the tier could retain these simultaneous consumers.
+         *
+         * This is a static window policy, not live allocation admission. Every
+         * actual section still passes the arena and PMA checks in canStore().
+         * @param working_set Checked BOM for the sections simultaneously consumed by restore.
+         * @return Whether the configured tier envelope can retain that complete read set.
+         */
+        bool canRetainWorkingSet(const PrefixPayloadAllocationPlan &working_set) const
+        { return working_set.totalBytes() <= budget_bytes_; }
+        /** @return Physical free storage for victim selection; allocation still proves every section fits. */
+        size_t availableArchiveBytes() const;
+
+        /**
+         * @return Logical and physical placement headroom, without blocking.
+         * GPU ranges remain unavailable through aliases and unfinished DMA;
+         * their persistent backing stays charged to PMA for the arena lifetime.
+         */
+        size_t availableAllocationBytes() const;
 
         /**
          * @brief Allocate every serialized section and bind its lifetime lease.
+         * GPU recurrent bytes are unspecified until the complete producer write
+         * is published; attention and optional terminal storage start zeroed.
          */
         PrefixBlockHandle allocate(const PrefixCacheKey &key,
                                    const PrefixPayloadLayout &layout) override;
@@ -109,8 +144,14 @@ namespace llaminar2
 
         /** @return Configured logical capacity. */
         size_t budgetBytes() const { return budget_bytes_; }
+        /** @return Passive metadata publisher, retaining no payload or storage owner. */
+        std::shared_ptr<const PrefixCacheTierTelemetry> telemetry() const { return telemetry_; }
         /** @return Bytes charged to keys currently installed in this backend. */
         size_t usedBytes() const { return used_bytes_; }
+        /** @brief Observe a cache-owned capacity retirement after its source alias is removed. */
+        void recordEviction(size_t bytes) { telemetry_->record(PrefixTierEvent::Eviction, bytes); }
+        /** @brief Observe a completed RAM-to-disk residency transition, including reused backing. */
+        void recordDemotion(size_t bytes) { telemetry_->record(PrefixTierEvent::Demotion, bytes); }
         /** @return Number of currently installed keys. */
         size_t allocationCount() const { return allocations_.size(); }
 
@@ -118,19 +159,54 @@ namespace llaminar2
         bool accounted() const noexcept { return reservation_.valid(); }
 
     private:
+        /** @brief Cache-key incarnation authenticated by shared payload ownership. */
+        struct Allocation
+        {
+            size_t bytes = 0u;
+            std::weak_ptr<void> owner;
+            /** @return Whether a handle retains this exact allocation, not a reused address/key. */
+            bool matches(const std::shared_ptr<void> &candidate) const noexcept
+            {
+                return candidate && !owner.expired() &&
+                       !owner.owner_before(candidate) && !candidate.owner_before(owner);
+            }
+        };
+
+        /** @return The first real payload owner, whose control block seals this incarnation. */
+        static std::shared_ptr<void> payloadOwner(const PrefixBlockHandle &handle) noexcept;
+
+        /** @brief Whether the archive producer writes every allocated byte. */
+        enum class SectionWriteCoverage
+        {
+            Partial,  ///< Short attention blocks or absent optional terminal rows.
+            Complete, ///< A recurrent checkpoint writes its entire serialized image.
+        };
+
         /**
-         * @brief Allocate one zeroed payload section in the correct RAM class.
+         * @brief Bind one payload section with its exact initialization contract.
          *
-         * GPU archives hard-require backend-pinned memory. There is no pageable
-         * fallback because that would silently turn supposedly asynchronous
-         * DMA into a blocking runtime staging operation.
+         * Each GPU section owns its independently leased range in the admitted
+         * arena. Binding never calls a native allocator or changes backing identity.
+         * Complete GPU sections remain unreadable until their producer fills all
+         * bytes and publishes the handle's readiness event. Partial GPU sections
+         * are zeroed first so short/omitted payloads cannot expose stale bytes.
+         * CPU vector storage retains its ordinary value initialization.
+         *
+         * @param bytes Serialized capacity of this one section.
+         * @param coverage Complete producer overwrite or possibly partial payload.
+         * @param pageable_owner Receives CPU-owned vector storage, when applicable.
+         * @param pinned_owner Receives GPU-host allocation lifetime ownership.
+         * @param payload Receives the stable address, never a readiness guarantee.
+         * @param arena_section Exact independently leased range, empty for CPU vectors.
+         * @return true when backing storage was allocated successfully.
          */
         bool allocateSection(
             size_t bytes,
+            SectionWriteCoverage coverage,
             std::shared_ptr<std::vector<uint8_t>> *pageable_owner,
             std::shared_ptr<void> *pinned_owner,
             void **payload,
-            const std::shared_ptr<PrefixPayloadReadiness> &readiness) const;
+            const std::shared_ptr<void> &arena_section) const;
 
         /**
          * @brief Claim one physical allocation from the reserved host tier.
@@ -142,9 +218,12 @@ namespace llaminar2
 
         DeviceId producer_device_ = DeviceId::cpu();
         size_t budget_bytes_ = 0;
+        std::shared_ptr<PrefixCacheTierTelemetry> telemetry_ =
+            std::make_shared<PrefixCacheTierTelemetry>(budget_bytes_);
         size_t used_bytes_ = 0;
-        std::unordered_map<PrefixCacheKey, size_t, PrefixCacheKeyHasher> allocations_;
+        std::unordered_map<PrefixCacheKey, Allocation, PrefixCacheKeyHasher> allocations_;
         PhysicalMemoryOwnerReservation reservation_;
+        std::shared_ptr<PrefixHostArena> arena_;
     };
 
 } // namespace llaminar2

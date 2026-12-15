@@ -19,9 +19,13 @@
  *   GraphSchema schema = Qwen2Schema::create(model_config);
  *   ResolvedGraphSpec resolved = resolver.resolve(schema, runtime_config);
  *   ComputeGraph graph = builder.build(resolved);
+ *
+ * Main KV coverage is a typed schema declaration; physical source eligibility
+ * and the complete original consumer grain are authenticated before assignment.
  */
 
 #pragma once
+#include "config/KVHeadCoverage.h"
 
 #include "../../../backends/DeviceId.h"
 #include "../../StageShardingMode.h"
@@ -414,6 +418,9 @@ namespace llaminar2
      */
     struct WeightShardingConfig
     {
+        /** Main attention consumer coverage; retained full-model families resolve separately. */
+        KVHeadCoveragePolicy main_kv_head_coverage = KVHeadCoveragePolicy::Legacy;
+
         /// Patterns evaluated in order (first match wins)
         std::vector<WeightShardingPattern> patterns;
 
@@ -646,26 +653,6 @@ namespace llaminar2
         float kv_cache_scale_k = 256.0f; ///< Fixed K Q16 scale (FP32 range ±scale_k)
         float kv_cache_scale_v = 32.0f;  ///< Fixed V Q16 scale (FP32 range ±scale_v)
 
-        // =================================================================
-        // TP Allreduce Precision Policy
-        // =================================================================
-
-        /// Default allreduce precision for layers NOT covered by fp32_layer_count.
-        /// Valid values: "fp32", "fp16", "bf16"
-        /// The global DebugEnv default ("fp32") serves as the ultimate fallback.
-        std::string tp_allreduce_default_precision = "fp32";
-
-        /// Number of initial transformer layers forced to FP32 allreduce.
-        /// These early layers are the most sensitive to precision loss since
-        /// errors compound through subsequent layers. Layers beyond this count
-        /// use tp_allreduce_default_precision.
-        int tp_allreduce_fp32_layer_count = 0;
-
-        /// Layer indices that are ALWAYS forced to FP32 allreduce regardless
-        /// of their position relative to fp32_layer_count. Used for hybrid
-        /// architectures (e.g., Qwen3.5) where full-attention layers are more
-        /// sensitive to allreduce precision loss than GDN layers.
-        std::vector<int> tp_allreduce_fp32_forced_layers;
     };
 
     // =========================================================================
@@ -788,20 +775,17 @@ namespace llaminar2
         virtual std::vector<std::string> layerWeightSuffixes() const = 0;
 
         /**
-         * @brief Get recommended sampling parameters for this model architecture
+         * @brief Required global operands that transform the residual into the vocabulary-head input.
          *
-         * Returns model-specific recommended defaults for sampling parameters.
-         * These serve as fallback values when the user doesn't specify parameters.
-         * For example, Qwen3.5 thinking models need presence_penalty=1.5.
-         *
-         * Default implementation returns standard defaults (no penalties).
-         * Override in model-specific factories to provide architecture-tuned values.
-         *
-         * @return SamplingParams with recommended defaults for this architecture
+         * Both eager loading and frozen weight planning consume this model-owned
+         * inventory. Ordinary architectures use a final norm; branch-residual
+         * architectures declare their mixer operands instead. The vocabulary
+         * projection and its explicit tied-weight policy are planned separately.
+         * @return Stable canonical GGUF names owned by the terminal PP participant.
          */
-        virtual SamplingParams getRecommendedSamplingParams() const
+        virtual std::vector<const char *> terminalInputWeightNames() const
         {
-            return SamplingParams{}; // Standard defaults
+            return {"output_norm.weight"};
         }
 
         /**

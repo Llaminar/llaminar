@@ -5,6 +5,8 @@
  * LOCAL TP = multiple devices within a single MPI rank, decoupled from MPI world_size.
  * This enables tensor parallelism across GPUs owned by one rank, using high-bandwidth
  * backends like NCCL, RCCL, or HOST instead of cross-node MPI.
+ * Shared ITPContext operations are explicit overrides: local-only geometry must
+ * not accidentally create a second virtual dispatch contract during native builds.
  *
  * Key concepts:
  * - LOCAL TP degree can be different from MPI world_size
@@ -17,12 +19,20 @@
 
 #pragma once
 
+#include "collective/RankOrderedNativeResources.h"
+
+#include "LocalTPCaptureSourceDefinition.h"
+#include "NativeLocalTPContextBorrow.h"
 #include "../backends/GlobalDeviceAddress.h"
 #include "../config/OrchestrationConfig.h"
 #include "../tensors/ITensor.h"
+#include "collective/NativeCollectiveBytes.h"
 #include "ICollectiveBackend.h"
 #include "ITPContext.h"
+#include "NativeAllreduceRequestRows.h"
 #include <memory>
+#include <exception>
+#include <cstddef>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -35,6 +45,8 @@ namespace llaminar2
     // Forward declarations
     class TensorBase;
     class PhysicalMemoryAuthority;
+    class AcquiredDeviceTransferInput;
+    class DeviceCountedAllGather;
 
     /**
      * @brief Operation semantics for compact LocalTP control sidebands.
@@ -103,6 +115,21 @@ namespace llaminar2
     {
     public:
         ~ILocalTPContext() override = default;
+        /** @return Revocable borrow issued by this exact original context for every public native factory. */
+        [[nodiscard]] NativeLocalTPContextBorrow borrowOriginalNativeContext()const{return native_lifetime_.borrow();}
+        /**
+         * @brief Abort from the failing participant before its future can be hidden behind another blocked participant.
+         * @param preparation Actual original participant cold preparation/capture body.
+         * @throws Original preparation exception after native abort publication. Failed abort is fatal before any storage retires.
+         */
+        template<class Preparation> void prepareOriginalNativeParticipant(Preparation&& preparation) {
+            try{std::forward<Preparation>(preparation)();}
+            catch(...){
+                try{if(!signalNativeCompletionAbort())std::terminate();}
+                catch(...){std::terminate();}
+                throw;
+            }
+        }
 
         /**
          * @brief LOCAL TP is always intra-rank
@@ -140,7 +167,7 @@ namespace llaminar2
          *
          * @return CollectiveBackendType
          */
-        virtual CollectiveBackendType backend() const = 0;
+        virtual CollectiveBackendType backend() const override = 0;
 
         /**
          * @brief Get total TP degree (number of devices)
@@ -188,7 +215,7 @@ namespace llaminar2
          *              set to actual_seq_len * hidden_dim, not the full buffer size.
          * @return true on success, false on error
          */
-        virtual bool allreduce(TensorBase *tensor, const std::string &stage_name, size_t count = 0) = 0;
+        virtual bool allreduce(TensorBase *tensor, const std::string &stage_name, size_t count = 0) override = 0;
 
         /**
          * @brief All-reduce across LOCAL devices (out-of-place)
@@ -210,6 +237,27 @@ namespace llaminar2
          * @return true on success, false on error
          */
         bool allgather(const TensorBase *local_shard, TensorBase *global_tensor) override = 0;
+
+        /**
+         * @brief Gather exact CPU byte spans in immutable participant order.
+         * @param local_send This participant's live bytes, possibly empty.
+         * @param full_receive Exact degree()*local_send.size() output span.
+         * @param participant Index in devices(), never a coarse CPU DeviceId.
+         * @param stage_name Common retained operation identity across participants.
+         * @return True after every output is published; false after fatal rejection.
+         *
+         * CPU participants rendezvous through their host-owned context. The
+         * operation never infers order from arrival, invents a GPU stream, or
+         * sends admitted capacity. Spans remain borrowed until all readers have
+         * completed. Unsupported contexts fail closed without another path.
+         */
+        virtual bool allgatherHostIndexed(std::span<const std::byte> local_send,
+            std::span<std::byte> full_receive, int participant,
+            const std::string &stage_name)
+        {
+            (void)local_send; (void)full_receive; (void)participant; (void)stage_name;
+            return false;
+        }
 
         /**
          * @brief All-gather raw device buffers across LOCAL devices.
@@ -245,6 +293,105 @@ namespace llaminar2
             (void)device_index;
             (void)producer_stream;
             (void)stage_name;
+            return false;
+        }
+
+        /**
+         * @brief Sum rank-major partials directly into each native participant's slice.
+         *
+         * Every participant contributes degree()*receive_count elements and
+         * receives only its communicator-indexed receive_count-element block.
+         * This is the native NCCL/RCCL reduce-scatter, never allreduce plus a
+         * local copy. Callers own disjoint, persistent device storage and order
+         * its producer and consumers on the exact supplied stream.
+         *
+         * @param rank_major_send Full rank-major contribution on this device.
+         * @param local_receive Disjoint output for this participant's reduced slice.
+         * @param receive_count Elements received by each participant, not total input.
+         * @param dtype Exact native arithmetic/transport type; no implicit conversion.
+         * @param device_index Communicator participant, independent of physical ordinal.
+         * @param producer_stream Non-null stream owning both input and output ordering.
+         * @param stage_name Stable graph identity for failure attribution and telemetry.
+         * @return Whether native enqueue succeeded; unsupported contexts fail closed.
+         */
+        virtual bool reduceScatterRawOnStream(
+            const void *rank_major_send, void *local_receive, size_t receive_count,
+            CollectiveDataType dtype, int device_index, void *producer_stream,
+            const std::string &stage_name)
+        {
+            (void)rank_major_send; (void)local_receive; (void)receive_count;
+            (void)dtype; (void)device_index; (void)producer_stream; (void)stage_name;
+            return false;
+        }
+
+        /** @brief Signal the original completed-family communicator abort words without reclaiming it.
+         * @return Whether every original participant received the absorbing signal.
+         * Native graph/event owners still require terminal proof before definition and communicator retirement.
+         */
+        virtual bool signalNativeCompletionAbort() { return false; }
+
+        /** @brief Borrow immutable original native completion provenance during cold preparation.
+         * @param participant Original local communicator coordinate.
+         * @return Unbound only for unsupported/uninitialized backend; callers must reject it.
+         * No device state is read and no native operation/allocation is issued.
+         */
+        virtual NativeCompletionAuthority nativeCompletionAuthority(int participant)
+        { (void)participant; return {}; }
+
+        /**
+         * @brief Record original fixed/prefix/slice bytes on a native rooted stream.
+         * @param send Original root source bank (unused contribution on receivers).
+         * @param receive Original participant-local destination bank.
+         * @param bytes Borrowed original communication metadata and admitted bounds.
+         * @param root Original communicator coordinate, never a device ordinal.
+         * @param participant Calling original communicator coordinate.
+         * @param stream Exact original producer/consumer stream.
+         * @param stage_name Stable original graph-operation name for error attribution.
+         * @return Successful native enqueue, with no host count read or fallback.
+         */
+        virtual bool nativeBroadcastBytesOnStream(const void* send, void* receive,
+            const NativeCollectiveBytes& bytes, int root, int participant, void* stream,
+            const std::string& stage_name)
+        {
+            (void)send; (void)receive; (void)bytes; (void)root; (void)participant; (void)stream; (void)stage_name;
+            return false;
+        }
+
+        /** @return Cold original-communicator resource quotes; empty for unselected policy. */
+        virtual std::vector<RankOrderedNativeResources> rankOrderedResources() const { return {}; }
+        /** @return Whether the bound communicator owns a native direct-push quote, without copying its BOM. */
+        virtual bool hasRankOrderedPeerPush() const noexcept { return false; }
+
+        /** @brief Publish the canonical ascending-rank FP32 sum in one native operation.
+         * @param send Original local contribution, possibly identical to output.
+         * @param banks Persistent arena bank per original rank.
+         * @param output Participant-local FP32 result bank.
+         * @param rows Original device live prefix or fixed complete rows.
+         * @param participant Original communicator coordinate.
+         * @param stream Exact producer/consumer stream; never a default stream.
+         * @param stage_name Original graph stage identity for attribution.
+         * @return Enqueue success; missing preparation or unsupported transport fails.
+         */
+        virtual bool rankOrderedFP32OnStream(const void *send, void *banks, void *output,
+            const NativeCollectiveRows &rows, int participant, void *stream, const std::string &stage_name)
+        { (void)send; (void)banks; (void)output; (void)rows; (void)participant; (void)stream; (void)stage_name; return false; }
+
+        /**
+         * @brief Record a native equal-prefix collective on its producer stream.
+         * @copydetails ICollectiveBackend::nativeRowsOnStream
+         * @param stage_name Stable graph identity used for failure attribution.
+         *
+         * This operation is rank-local and owns no host rendezvous or count
+         * readback. The caller retains buffers/counts through graph retirement.
+         */
+        virtual bool nativeRowsOnStream(
+            NativeRowCollective operation, const void *send, void *receive,
+            const NativeCollectiveRows &rows, CollectiveDataType dtype,
+            CollectiveOp reduction, int participant, void *stream,
+            const std::string &stage_name, unsigned long long *payload_bytes = nullptr)
+        {
+            (void)operation; (void)send; (void)receive; (void)rows; (void)dtype;
+            (void)reduction; (void)participant; (void)stream; (void)stage_name; (void)payload_bytes;
             return false;
         }
 
@@ -304,6 +451,86 @@ namespace llaminar2
             (void)device_index;
             (void)producer_stream;
             (void)stage_name;
+            return false;
+        }
+
+        /**
+         * @brief Broadcast an FP32 activation buffer over FP16 transport on an explicit stream.
+         *
+         * Applies identical per-element RN rounding `FP32 -> FP16 -> FP32` to @p local_recv
+         * on BOTH root (even in-place) and non-root participants so every participant observes
+         * bit-identical outputs and row-level batch invariance across M=1..512+. Directly
+         * graph-capturable with zero host sync or allocation.
+         */
+        virtual bool broadcastFP32ViaFP16OnStream(
+            const void *root_send,
+            void *local_recv,
+            size_t count,
+            int root_device_index,
+            int device_index,
+            void *producer_stream,
+            const std::string &stage_name)
+        {
+            (void)root_send;
+            (void)local_recv;
+            (void)count;
+            (void)root_device_index;
+            (void)device_index;
+            (void)producer_stream;
+            (void)stage_name;
+            return false;
+        }
+
+        /** @brief Whether row-sharded PeerPush collectives (Sequence-Parallel HC) are ready on this TP group. */
+        virtual bool supportsPeerPushRowShardedOnStream() const noexcept { return false; }
+
+        /** @brief Export immutable device-resident PeerPushBinding for fused persistent megakernels. */
+        virtual bool exportPeerPushBinding(int /*device_index*/, struct PeerPushBinding & /*out_binding*/) const noexcept
+        {
+            return false;
+        }
+
+        /** @brief Enqueue rank-ordered row-sharded PeerPush ReduceScatter (FP32 or FP32ViaFP16) on one stream. */
+        virtual bool peerPushReduceScatterRowsOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+            (void)via_fp16; (void)device_index; (void)producer_stream; (void)stage_name;
+            (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /** @brief Enqueue bit-exact contiguous row-sharded PeerPush AllGatherFP32 on one stream. */
+        virtual bool peerPushAllGatherRowsFP32OnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+            (void)device_index; (void)producer_stream; (void)stage_name;
+            (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /** @brief Enqueue dynamic-owner PeerPush broadcast of global row `(live - 1)` on one stream. */
+        virtual bool peerPushBroadcastLastRowFP32OnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_index, void *producer_stream, const std::string &stage_name,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)trunk_shard; (void)trunk_row0; (void)trunk_cols; (void)gates_shard;
+            (void)gates_row0; (void)gate_cols; (void)live_rows; (void)rows;
+            (void)device_index; (void)producer_stream; (void)stage_name;
+            (void)payload_bytes; (void)metadata_bytes;
             return false;
         }
 
@@ -428,6 +655,10 @@ namespace llaminar2
          * NCCL/RCCL domains. The allreduce and sidebands are lowered together,
          * allowing the backend to enqueue them inside the same group region
          * instead of issuing separate rebalance-specific collectives.
+         * @param live_rows Optional device-owned anchor prefix. Empty sidebands
+         * still use the ordinary precision/publication path with this extent;
+         * the host never reads the row count. The count operand is the retained
+         * bank stride, and must equal live_rows->bankElements().
          */
         virtual bool allreduceWithSidebandsOnStream(
             TensorBase *tensor,
@@ -436,7 +667,8 @@ namespace llaminar2
             void *producer_stream,
             const std::string &precision,
             const std::vector<LocalTPCollectiveSidebandBuffer> &sidebands,
-            int device_index)
+            int device_index,
+            const NativeCollectiveRows *live_rows = nullptr)
         {
             (void)tensor;
             (void)stage_name;
@@ -444,9 +676,69 @@ namespace llaminar2
             (void)precision;
             (void)sidebands;
             (void)device_index;
+            (void)live_rows;
             if (!producer_stream)
                 throw std::invalid_argument("ILocalTPContext::allreduceWithSidebandsOnStream requires a non-null GPU stream");
             return false;
+        }
+
+        /**
+         * @brief Reduce independent live prefixes in request-major tensor banks.
+         * @param tensor Already-resident activation storage containing all banks.
+         * @param stage_name Common collective identity across participants.
+         * @param request_rows Checked bank geometry and device count authorities.
+         * @param producer_stream Exact non-null producer/consumer graph stream.
+         * @param precision Graph-resolved transport precision.
+         * @return True only after every bank and the final publication are enqueued.
+         * @throws std::logic_error If this context lacks the native implementation.
+         *
+         * The existing native prefix implementation owns arithmetic and casts.
+         * Empty banks exchange only protocol metadata. No count is downloaded,
+         * no inactive row is sent, and publication follows the complete stage.
+         */
+        virtual bool allreduceRequestRowsOnStream(TensorBase *tensor,
+            const std::string &stage_name, const NativeAllreduceRequestRows &request_rows,
+            void *producer_stream, const std::string &precision)
+        {
+            (void)tensor;
+            (void)stage_name;
+            (void)request_rows;
+            (void)precision;
+            if (!producer_stream)
+                throw std::invalid_argument("Request-row allreduce requires a non-null GPU stream");
+            throw std::logic_error("LocalTP context has no native request-row allreduce implementation");
+        }
+
+        /**
+         * @brief Enqueue a native sum on an authenticated auxiliary-stream fork.
+         *
+         * This uses the ordinary allreduce's precision and reserved workspace,
+         * but does not publish the tensor. A paired graph join must acquire the
+         * completion event before publishing on its canonical graph stream.
+         * Unlike raw-stream calls, the input token proves the producer frontier
+         * and fixes both storage ownership and the exact consumer stream.
+         * Sidebands and heterogeneous host completion are not this operation.
+         *
+         * @param input TransferEngine acquisition of this participant's tensor.
+         * @param stage_name Stable identity, identical across participants.
+         * @param count Exact element count, positive and within the tensor.
+         * @param precision Existing graph-resolved transport precision.
+         * @param live_rows Optional immutable device-owned live prefix; count is its bank stride.
+         * @return True only after native enqueue; no host completion is implied.
+         * @throws std::logic_error When this context does not implement the contract.
+         */
+        virtual bool allreduceAcquiredInput(
+            const AcquiredDeviceTransferInput &input,
+            const std::string &stage_name, size_t count,
+            const std::string &precision,
+            const NativeCollectiveRows *live_rows = nullptr)
+        {
+            (void)input;
+            (void)stage_name;
+            (void)count;
+            (void)precision;
+            (void)live_rows;
+            throw std::logic_error("LocalTP context has no acquired-input native allreduce implementation");
         }
 
         /**
@@ -622,12 +914,12 @@ namespace llaminar2
          * collectives. The request is idempotent and may be published by any
          * participant that observes the fatal failure first.
          */
-        virtual void requestAbort() = 0;
+        virtual void requestAbort() override = 0;
 
         /**
          * @brief Check if abort has been requested by any device thread.
          */
-        virtual bool isAbortRequested() const = 0;
+        virtual bool isAbortRequested() const override = 0;
 
         // =====================================================================
         // Device Management
@@ -767,6 +1059,59 @@ namespace llaminar2
             size_t backend_payload_capacity_bytes,
             size_t fp16_scratch_elements,
             const std::shared_ptr<PhysicalMemoryAuthority> &memory_authority) = 0;
+
+        /** @brief Install an admitted counted fabric once, before any graph construction.
+         * @param fabric Exact ordered rank-local membership, retained through graph retirement.
+         * @throws std::logic_error When the context cannot own this transport. */
+        virtual void installDeviceCountedAllGather(std::shared_ptr<DeviceCountedAllGather>)
+        { throw std::logic_error("This LocalTP context cannot own a counted allgather"); }
+        /** @return Frozen optional counted transport, not a capability probe or live state. */
+        [[nodiscard]] virtual std::shared_ptr<DeviceCountedAllGather> deviceCountedAllGather() const { return {}; }
+        /**
+         * @brief Carry one immutable source definition through this SAME matched cold generation.
+         * @param name Original matched capture-end phase, including its existing geometry identity.
+         * @param participant Original authored LocalTP membership index.
+         * @param timeout_ms Original collective timeout; no separate payload deadline exists.
+         * @param definition Original domain and optional source publication; receives the exact token.
+         * @return True only after every original member matched and the source remained live.
+         * @throws std::logic_error If this implementation cannot own the typed exchange.
+         */
+        virtual bool graphCaptureBoundaryRendezvous(const std::string& name,int participant,int timeout_ms,LocalTPCaptureSourceDefinition& definition)
+        {
+            (void)name;(void)participant;(void)timeout_ms;(void)definition;
+            throw std::logic_error("LocalTP has no typed source-definition rendezvous");
+        }
+        /**
+         * @brief Carry the definition through the original existing stream fence/rendezvous.
+         * @param name Original matched capture-end phase.
+         * @param participant Original authored LocalTP membership index.
+         * @param stream Exact non-default original participant capture stream.
+         * @param timeout_ms Original collective timeout.
+         * @param definition Original domain/publication and exact returned source token.
+         * @return True after the existing final fence boundary authenticates every member.
+         * @throws std::logic_error If this implementation cannot own the typed exchange.
+         */
+        virtual bool graphCaptureBoundaryOnStream(const std::string& name,int participant,void* stream,int timeout_ms,LocalTPCaptureSourceDefinition& definition)
+        {
+            (void)name;(void)participant;(void)stream;(void)timeout_ms;(void)definition;
+            throw std::logic_error("LocalTP has no typed source-definition stream boundary");
+        }
+
+        /** @brief Record only the named original producer/consumer byte edge.
+         * @param payload Original local endpoint bank. @param bytes Borrowed count/slice authority.
+         * @param edge Exact original communicator edge. @param participant Actual caller coordinate.
+         * @param stream Exact non-null original endpoint stream. @param stage_name Stable diagnostic identity.
+         * @return Native enqueue success; unrelated members and unsupported backends fail before mutation. */
+        virtual bool nativeTransferBytesOnStream(void* payload,const NativeCollectiveBytes& bytes,
+            NativeByteEdge edge,int participant,void* stream,const std::string& stage_name) {
+            (void)payload;(void)bytes;(void)edge;(void)participant;(void)stream;(void)stage_name;return false;
+        }
+
+    protected:
+        /** @brief Revoke every issued borrow before derived native teardown; waits only for host submission scopes. */
+        void retireOriginalNativeContextBorrows()noexcept{native_lifetime_.revoke();}
+    private:
+        NativeLocalTPContextLifetime native_lifetime_{*this}; ///< Unique authority, independent of installed fabric ownership.
     };
 
     /**
@@ -775,11 +1120,12 @@ namespace llaminar2
      * @param devices Devices participating in LOCAL TP
      * @param weights Work distribution weights (empty for equal distribution)
      * @param backend Backend type (AUTO to select based on device types)
+     * @param peer_quote Cold native transport ownership admitted by the calling planner.
      * @return Unique pointer to ILocalTPContext implementation
      */
     std::unique_ptr<ILocalTPContext> createLocalTPContext(
         std::vector<GlobalDeviceAddress> devices,
         std::vector<float> weights,
-        CollectiveBackendType backend);
+        CollectiveBackendType backend, RankOrderedQuotePolicy peer_quote = RankOrderedQuotePolicy::ExplicitOnly);
 
 } // namespace llaminar2

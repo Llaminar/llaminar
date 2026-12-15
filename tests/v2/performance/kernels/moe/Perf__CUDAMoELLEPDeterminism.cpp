@@ -1,5 +1,17 @@
-#include <gtest/gtest.h>
+/**
+ * @file Perf__CUDAMoELLEPDeterminism.cpp
+ * @brief Native CUDA LLEP determinism and runtime workspace performance checks.
+ *
+ * The fixture retains one original workspace/epoch family across measured
+ * invocations. Its epoch records use the exact PMA-backed allocation quote;
+ * admitted capacity does not replace the live rows consumed by each kernel.
+ * Byte comparison and performance observation share the original backend path.
+ */
 
+#include <gtest/gtest.h>
+#include "../../../utils/DeviceEpochArenaTestMemory.h"
+
+#include "backends/cuda/CUDAGraphCapture.h"
 #include "Perf__MoELLEPDeterminismCommon.h"
 
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -31,9 +43,9 @@ namespace
 #ifdef HAVE_CUDA
     extern "C" bool cudaMoE_materialize_runtime_prefill_plan(
         const void *runtime,
-        llaminar2::DeviceNativeVNNIMatrixDesc *gate_descs,
-        llaminar2::DeviceNativeVNNIMatrixDesc *up_descs,
-        llaminar2::DeviceNativeVNNIMatrixDesc *down_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *gate_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *up_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *down_descs,
         int *active_expert_ids,
         int num_experts,
         int max_active_experts,
@@ -52,16 +64,17 @@ namespace
         int filter_to_local_runtime_experts,
         int retain_routes_for_deferred_commit,
         int device_idx,
-        void *stream);
+        void *stream,
+        llaminar2::DeviceMoEProjectionSet expected_projections);
 
     extern "C" bool cudaMoE_group_prefill_routes_and_materialize_plan_runtime(
         const float *routing_indices,
         const float *routing_weights,
         void *runtime,
         int *original_to_grouped,
-        llaminar2::DeviceNativeVNNIMatrixDesc *gate_descs,
-        llaminar2::DeviceNativeVNNIMatrixDesc *up_descs,
-        llaminar2::DeviceNativeVNNIMatrixDesc *down_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *gate_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *up_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *down_descs,
         int *active_expert_ids,
         int current_slots,
         int max_slots,
@@ -72,7 +85,8 @@ namespace
         int retain_routes_for_deferred_commit,
         llaminar2::DeviceMoEWeightFormat expected_format,
         int device_idx,
-        void *stream);
+        void *stream,
+        llaminar2::DeviceMoEProjectionSet expected_projections);
 
     extern "C" bool cudaMoE_regroup_prefill_routes_runtime_assignments(
         void *runtime,
@@ -88,9 +102,9 @@ namespace
     extern "C" bool cudaMoE_regroup_prefill_routes_and_materialize_plan_runtime(
         void *runtime,
         int *original_to_grouped,
-        llaminar2::DeviceNativeVNNIMatrixDesc *gate_descs,
-        llaminar2::DeviceNativeVNNIMatrixDesc *up_descs,
-        llaminar2::DeviceNativeVNNIMatrixDesc *down_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *gate_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *up_descs,
+        llaminar2::DeviceNativeQuantisedMatrixDesc *down_descs,
         int *active_expert_ids,
         int current_slots,
         int max_slots,
@@ -100,7 +114,8 @@ namespace
         int retain_routes_for_deferred_commit,
         llaminar2::DeviceMoEWeightFormat expected_format,
         int device_idx,
-        void *stream);
+        void *stream,
+        llaminar2::DeviceMoEProjectionSet expected_projections);
 
     bool hasCudaDevice()
     {
@@ -433,13 +448,13 @@ TEST(Perf__MoELLEPDeterminism, CUDA_RuntimePrefillPlanPublication)
         makeResidentAssignmentRouteExperts(shape),
         makeRouteWeights(shape));
 
-    DeviceNativeVNNIMatrixDesc *gate_descs = nullptr;
-    DeviceNativeVNNIMatrixDesc *up_descs = nullptr;
-    DeviceNativeVNNIMatrixDesc *down_descs = nullptr;
+    DeviceNativeQuantisedMatrixDesc *gate_descs = nullptr;
+    DeviceNativeQuantisedMatrixDesc *up_descs = nullptr;
+    DeviceNativeQuantisedMatrixDesc *down_descs = nullptr;
     int *active_expert_ids = nullptr;
     const std::size_t descriptor_bytes =
         static_cast<std::size_t>(shape.num_experts) *
-        sizeof(DeviceNativeVNNIMatrixDesc);
+        sizeof(DeviceNativeQuantisedMatrixDesc);
     ASSERT_EQ(cudaMalloc(&gate_descs, descriptor_bytes), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&up_descs, descriptor_bytes), cudaSuccess);
     ASSERT_EQ(cudaMalloc(&down_descs, descriptor_bytes), cudaSuccess);
@@ -584,7 +599,7 @@ TEST(Perf__MoELLEPDeterminism, CUDA_CompleteRuntimePrefillPlanFusion)
 
     const std::size_t descriptor_bytes =
         static_cast<std::size_t>(shape.num_experts) *
-        sizeof(DeviceNativeVNNIMatrixDesc);
+        sizeof(DeviceNativeQuantisedMatrixDesc);
     const std::size_t route_int_bytes =
         static_cast<std::size_t>(current_slots) * sizeof(int32_t);
     const std::size_t route_float_bytes =
@@ -594,12 +609,12 @@ TEST(Perf__MoELLEPDeterminism, CUDA_CompleteRuntimePrefillPlanFusion)
     const std::size_t active_bytes =
         static_cast<std::size_t>(max_active_experts) * sizeof(int32_t);
 
-    DeviceNativeVNNIMatrixDesc *baseline_gate = nullptr;
-    DeviceNativeVNNIMatrixDesc *baseline_up = nullptr;
-    DeviceNativeVNNIMatrixDesc *baseline_down = nullptr;
-    DeviceNativeVNNIMatrixDesc *fused_gate = nullptr;
-    DeviceNativeVNNIMatrixDesc *fused_up = nullptr;
-    DeviceNativeVNNIMatrixDesc *fused_down = nullptr;
+    DeviceNativeQuantisedMatrixDesc *baseline_gate = nullptr;
+    DeviceNativeQuantisedMatrixDesc *baseline_up = nullptr;
+    DeviceNativeQuantisedMatrixDesc *baseline_down = nullptr;
+    DeviceNativeQuantisedMatrixDesc *fused_gate = nullptr;
+    DeviceNativeQuantisedMatrixDesc *fused_up = nullptr;
+    DeviceNativeQuantisedMatrixDesc *fused_down = nullptr;
     int32_t *baseline_active = nullptr;
     int32_t *fused_active = nullptr;
     int32_t *baseline_inverse = nullptr;
@@ -629,7 +644,8 @@ TEST(Perf__MoELLEPDeterminism, CUDA_CompleteRuntimePrefillPlanFusion)
                    /*filter_to_local_runtime_experts=*/0,
                    /*retain_routes_for_deferred_commit=*/0,
                    /*device_idx=*/0,
-                   harness.stream_) &&
+                   harness.stream_,
+                   llaminar2::DeviceMoEProjectionSet::CompleteExpert) &&
                cudaMoE_materialize_runtime_prefill_plan(
                    harness.runtime_table_->deviceLayerState(0),
                    baseline_gate,
@@ -659,9 +675,10 @@ TEST(Perf__MoELLEPDeterminism, CUDA_CompleteRuntimePrefillPlanFusion)
             max_active_experts,
             /*filter_to_local_runtime_experts=*/0,
             /*retain_routes_for_deferred_commit=*/0,
-            llaminar2::DeviceMoEWeightFormat::NativeVNNI,
+            llaminar2::DeviceMoEWeightFormat::NativeQuantised,
             /*device_idx=*/0,
-            harness.stream_);
+            harness.stream_,
+            llaminar2::DeviceMoEProjectionSet::CompleteExpert);
     };
 
     ASSERT_TRUE(launch_baseline());
@@ -726,21 +743,21 @@ TEST(Perf__MoELLEPDeterminism, CUDA_CompleteRuntimePrefillPlanFusion)
         baseline_gate_bytes,
         baseline_active_ids,
         shape.num_experts,
-        sizeof(DeviceNativeVNNIMatrixDesc),
+        sizeof(DeviceNativeQuantisedMatrixDesc),
         inactive_descriptor_poison);
     const auto up_error = validateSparseDescriptorPublication(
         fused_up_bytes,
         baseline_up_bytes,
         baseline_active_ids,
         shape.num_experts,
-        sizeof(DeviceNativeVNNIMatrixDesc),
+        sizeof(DeviceNativeQuantisedMatrixDesc),
         inactive_descriptor_poison);
     const auto down_error = validateSparseDescriptorPublication(
         fused_down_bytes,
         baseline_down_bytes,
         baseline_active_ids,
         shape.num_experts,
-        sizeof(DeviceNativeVNNIMatrixDesc),
+        sizeof(DeviceNativeQuantisedMatrixDesc),
         inactive_descriptor_poison);
     EXPECT_TRUE(gate_error.empty()) << gate_error;
     EXPECT_TRUE(up_error.empty()) << up_error;
@@ -858,9 +875,10 @@ TEST(Perf__MoELLEPDeterminism, CUDA_CompleteRuntimePrefillPlanFusion)
             shape.top_k,
             max_active_experts,
             /*retain_routes_for_deferred_commit=*/0,
-            llaminar2::DeviceMoEWeightFormat::NativeVNNI,
+            llaminar2::DeviceMoEWeightFormat::NativeQuantised,
             /*device_idx=*/0,
-            harness.stream_);
+            harness.stream_,
+            llaminar2::DeviceMoEProjectionSet::CompleteExpert);
     };
 
     ASSERT_TRUE(launch_assigned_baseline());
@@ -914,21 +932,21 @@ TEST(Perf__MoELLEPDeterminism, CUDA_CompleteRuntimePrefillPlanFusion)
         assigned_baseline_gate_bytes,
         assigned_baseline_active_ids,
         shape.num_experts,
-        sizeof(DeviceNativeVNNIMatrixDesc),
+        sizeof(DeviceNativeQuantisedMatrixDesc),
         inactive_descriptor_poison);
     const auto assigned_up_error = validateSparseDescriptorPublication(
         copy_bytes(fused_up, descriptor_bytes),
         assigned_baseline_up_bytes,
         assigned_baseline_active_ids,
         shape.num_experts,
-        sizeof(DeviceNativeVNNIMatrixDesc),
+        sizeof(DeviceNativeQuantisedMatrixDesc),
         inactive_descriptor_poison);
     const auto assigned_down_error = validateSparseDescriptorPublication(
         copy_bytes(fused_down, descriptor_bytes),
         assigned_baseline_down_bytes,
         assigned_baseline_active_ids,
         shape.num_experts,
-        sizeof(DeviceNativeVNNIMatrixDesc),
+        sizeof(DeviceNativeQuantisedMatrixDesc),
         inactive_descriptor_poison);
     EXPECT_TRUE(assigned_gate_error.empty()) << assigned_gate_error;
     EXPECT_TRUE(assigned_up_error.empty()) << assigned_up_error;
@@ -1880,12 +1898,12 @@ TEST(Perf__MoELLEPDeterminism, CUDA_PayloadMovementAndApplyDeterministic)
      * so this performance test cannot pass by bypassing epoch admission. */
     auto destination_epoch_arena =
         std::make_shared<DeviceMoEOverlayEpochArena>(
-            DeviceMoEOverlayEpochArena::Config{
+            llaminar2::test::admitEpochArenaForTest(DeviceMoEOverlayEpochArena::Config{
                 .device_id = DeviceId::cuda(0),
                 .initial_epoch = 1u,
                 .initial_bank = 0u,
                 .request_slot_capacity = 1u,
-            });
+            }));
     DeviceMoERuntimeTable::Config destination_parent_config;
     destination_parent_config.device_id = DeviceId::cuda(0);
     destination_parent_config.num_layers =
@@ -2054,6 +2072,29 @@ TEST(Perf__MoELLEPDeterminism, CUDA_PayloadMovementAndApplyDeterministic)
     }
     ASSERT_EQ(leased_destination_slots, destination_one_arrivals);
 
+    DeviceMoERebalanceConfig unpack_config = rebalanceConfig(shape);
+    unpack_config.num_layers = projection_runtime_layers;
+    unpack_config.participant_id = 1u;
+    CUDAGraphCapture unpack(harness.stream_, 0);
+    ASSERT_TRUE(unpack.beginCapture());
+    const bool unpack_recorded = harness.kernel_->unpackDeviceRebalanceCollectivePayloads(
+        harness.launchContext(),
+        d_destination_plan,
+        d_destination_plan_count,
+        plan_capacity,
+        d_destination_header,
+        d_gathered_payload,
+        payload_slot_count,
+        payload_slot_bytes,
+        d_transfer_slots,
+        transfer_slot_count,
+        unpack_config,
+        d_unpack_status,
+        borrowDeviceMoEArrivalScratch(d_transfer_slot_claim_index));
+    ASSERT_TRUE(unpack.endCapture());
+    ASSERT_TRUE(unpack_recorded);
+    ASSERT_TRUE(unpack.instantiate());
+
     auto run_payload_wave = [&]()
     {
         const DeviceMoERebalanceConfig source_config = rebalanceConfig(shape);
@@ -2085,22 +2126,6 @@ TEST(Perf__MoELLEPDeterminism, CUDA_PayloadMovementAndApplyDeterministic)
                                       harness.stream_),
                       cudaSuccess);
         };
-        auto unpack_payloads = [&]()
-        {
-            ASSERT_TRUE(harness.kernel_->unpackDeviceRebalanceCollectivePayloads(
-                harness.launchContext(),
-                d_destination_plan,
-                d_destination_plan_count,
-                plan_capacity,
-                d_destination_header,
-                d_gathered_payload,
-                payload_slot_count,
-                payload_slot_bytes,
-                d_transfer_slots,
-                transfer_slot_count,
-                destination_config,
-                d_unpack_status));
-        };
         auto apply_arrivals = [&]()
         {
             ASSERT_TRUE(harness.kernel_->applyDeviceRebalanceArrivals(
@@ -2120,7 +2145,7 @@ TEST(Perf__MoELLEPDeterminism, CUDA_PayloadMovementAndApplyDeterministic)
         project_destination_once();
         pack_payloads();
         copy_payload_bucket();
-        unpack_payloads();
+        ASSERT_TRUE(unpack.launch());
         apply_arrivals();
     };
     auto pack_payloads_once = [&]()
@@ -2149,23 +2174,8 @@ TEST(Perf__MoELLEPDeterminism, CUDA_PayloadMovementAndApplyDeterministic)
     };
     auto unpack_payloads_once = [&]()
     {
-        DeviceMoERebalanceConfig destination_config = rebalanceConfig(shape);
-        destination_config.num_layers = projection_runtime_layers;
-        destination_config.participant_id = 1u;
         project_destination_once();
-        ASSERT_TRUE(harness.kernel_->unpackDeviceRebalanceCollectivePayloads(
-            harness.launchContext(),
-            d_destination_plan,
-            d_destination_plan_count,
-            plan_capacity,
-            d_destination_header,
-            d_gathered_payload,
-            payload_slot_count,
-            payload_slot_bytes,
-            d_transfer_slots,
-            transfer_slot_count,
-            destination_config,
-            d_unpack_status));
+        ASSERT_TRUE(unpack.launch());
     };
     auto apply_arrivals_once = [&]()
     {

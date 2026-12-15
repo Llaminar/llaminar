@@ -52,7 +52,10 @@ namespace
             const char *old = std::getenv(name);
             if (old)
                 old_value_ = std::string(old);
-            ::setenv(name_.c_str(), value, 1);
+            if (value)
+                ::setenv(name_.c_str(), value, 1);
+            else
+                ::unsetenv(name_.c_str());
             mutableDebugEnv().reload();
         }
 
@@ -197,6 +200,7 @@ TEST_F(Test__TPAllreduceStage,
     {
         TPLocalRootedCollectiveOperation operation;
         int participant;
+        const char *precision;
         TPLocalRootedCollectiveTensorRole tensor_role;
         BufferRole buffer_role;
         size_t input_count;
@@ -207,6 +211,7 @@ TEST_F(Test__TPAllreduceStage,
     constexpr ExpectedRole cases[] = {
         {.operation = TPLocalRootedCollectiveOperation::ReduceSum,
          .participant = 1,
+         .precision = "",
          .tensor_role =
              TPLocalRootedCollectiveTensorRole::ReduceRootInOut,
          .buffer_role = BufferRole::INOUT,
@@ -215,6 +220,7 @@ TEST_F(Test__TPAllreduceStage,
          .inout_count = 1},
         {.operation = TPLocalRootedCollectiveOperation::ReduceSum,
          .participant = 0,
+         .precision = "",
          .tensor_role =
              TPLocalRootedCollectiveTensorRole::ReduceContributorInput,
          .buffer_role = BufferRole::INPUT,
@@ -223,6 +229,7 @@ TEST_F(Test__TPAllreduceStage,
          .inout_count = 0},
         {.operation = TPLocalRootedCollectiveOperation::Broadcast,
          .participant = 1,
+         .precision = "fp32",
          .tensor_role =
              TPLocalRootedCollectiveTensorRole::BroadcastRootInput,
          .buffer_role = BufferRole::INPUT,
@@ -230,7 +237,17 @@ TEST_F(Test__TPAllreduceStage,
          .output_count = 0,
          .inout_count = 0},
         {.operation = TPLocalRootedCollectiveOperation::Broadcast,
+         .participant = 1,
+         .precision = "",
+         .tensor_role =
+             TPLocalRootedCollectiveTensorRole::BroadcastRootInput,
+         .buffer_role = BufferRole::INOUT,
+         .input_count = 0,
+         .output_count = 0,
+         .inout_count = 1},
+        {.operation = TPLocalRootedCollectiveOperation::Broadcast,
          .participant = 0,
+         .precision = "",
          .tensor_role =
              TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput,
          .buffer_role = BufferRole::OUTPUT,
@@ -243,7 +260,8 @@ TEST_F(Test__TPAllreduceStage,
     {
         SCOPED_TRACE(
             std::string(toString(expected.operation)) + "/participant=" +
-            std::to_string(expected.participant));
+            std::to_string(expected.participant) + "/precision=" +
+            expected.precision);
 
         TPLocalRootedCollectiveStage::Params params;
         params.device_id = DeviceId::cuda(expected.participant);
@@ -255,6 +273,7 @@ TEST_F(Test__TPAllreduceStage,
         params.root_device_index = 1;
         params.participant_device_index = expected.participant;
         params.stage_name = "canonical_routes_rooted_collective";
+        params.precision = expected.precision;
         params.tensor_buffer_id =
             BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS;
 
@@ -600,6 +619,41 @@ TEST_F(Test__TPAllreduceStage, EmptyPrecisionResolvesBeforeOnStreamCollective)
     EXPECT_EQ(calls.front().precision, "fp32");
 }
 
+/** @test Unset GPU selectors publish FP16 for serial and grouped rows on both backends. */
+TEST_F(Test__TPAllreduceStage, GlobalGPUDefaultIsFP16ForSerialAndGroupedRows)
+{
+    ScopedEnv precision("LLAMINAR_ALLREDUCE_PRECISION", nullptr);
+    ScopedEnv threshold("LLAMINAR_ALLREDUCE_FP16_MIN_ELEMENTS", nullptr);
+    for (const bool cuda : {true, false})
+    {
+        const auto device = cuda ? DeviceId::cuda(0) : DeviceId::rocm(0);
+        llaminar2::test::MockLocalTPContext tp_ctx;
+        tp_ctx.setDevices(cuda
+            ? std::vector<GlobalDeviceAddress>{GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)}
+            : std::vector<GlobalDeviceAddress>{GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1)});
+        tp_ctx.setBackend(cuda ? CollectiveBackendType::NCCL : CollectiveBackendType::RCCL);
+        for (const size_t rows : {1u, 3u, 16u})
+        {
+            FP32Tensor tensor({rows, 5120u});
+            TPAllreduceStage::Params params;
+            params.device_id = device;
+            params.tp_ctx = &tp_ctx;
+            params.tensor = &tensor;
+            params.count = tensor.numel();
+            params.stage_name = "layer0_wo_allreduce";
+            TPAllreduceStage stage(params);
+            void *const stream = reinterpret_cast<void *>(0x1234);
+            stage.setGPUStream(stream);
+            ASSERT_TRUE(stage.execute(nullptr));
+            const auto calls = tp_ctx.getAllreduceCalls();
+            ASSERT_FALSE(calls.empty());
+            EXPECT_EQ(calls.back().precision, "fp16");
+            EXPECT_EQ(calls.back().count, rows * 5120);
+            EXPECT_EQ(calls.back().stream, stream);
+        }
+    }
+}
+
 // =============================================================================
 // Dump Info Tests
 // =============================================================================
@@ -809,6 +863,7 @@ TEST_F(Test__TPAllreduceStage, BillOfMaterialsHonorsFP16MinimumElementThreshold)
     auto tp_ctx = createLocalTPContext({cuda0_}, {}, CollectiveBackendType::AUTO);
 
     TPAllreduceStage::Params params;
+    params.device_id = DeviceId::cuda(0);
     params.tp_ctx = tp_ctx.get();
     params.tensor = test_tensor_.get();
     params.count = 256;
@@ -860,6 +915,7 @@ TEST_F(Test__TPAllreduceStage,
         std::make_unique<FP32Tensor>(std::vector<size_t>{2u, 5120u});
 
     TPAllreduceStage::Params params;
+    params.device_id = DeviceId::cuda(0);
     params.tp_ctx = tp_ctx.get();
     params.tensor = grouped_tensor.get();
     params.count = grouped_tensor->numel();
@@ -885,6 +941,102 @@ TEST_F(Test__TPAllreduceStage,
     EXPECT_EQ(bytes->tags.at("elements"), "10240");
     EXPECT_EQ(bytes->tags.at("element_bytes"), std::to_string(sizeof(float)));
     EXPECT_DOUBLE_EQ(bytes->value, 10240.0 * sizeof(float));
+
+    PerfStatsCollector::reset();
+}
+
+/**
+ * @test Explicit BF16 transport request on an FP32 tensor must price as submitted FP32.
+ *
+ * LocalTPContext converts FP32 sums only when FP16 transport is selected; an explicit
+ * `"bf16"` override forwards FP32 to the collective backend (10,240 B for H = 2560,
+ * not 5,120 B). Native BF16 tensors continue to price at 2 B/element, and GPU FP16
+ * transport on FP32 tensors continues to price at 2 B/element.
+ */
+TEST_F(Test__TPAllreduceStage,
+       BillOfMaterialsPricesExplicitBF16RequestOnFP32TensorAsSubmittedFP32)
+{
+    ScopedEnv enable_perf_stats("LLAMINAR_PERF_STATS_JSON", "1");
+    ScopedEnv fp16_min("LLAMINAR_ALLREDUCE_FP16_MIN_ELEMENTS", "0");
+    auto tp_ctx = createLocalTPContext({cuda0_}, {}, CollectiveBackendType::AUTO);
+
+    auto findBytes = []() -> const PerfStatRecord *
+    {
+        static std::vector<PerfStatRecord> snap;
+        snap = PerfStatsCollector::snapshot({"tp_allreduce_bom"});
+        for (const auto &record : snap)
+        {
+            if (record.name == "bytes")
+                return &record;
+        }
+        return nullptr;
+    };
+
+    // 1. FP32 tensor (H = 2560) with explicit "bf16" request -> submitted as FP32 (10,240 B)
+    {
+        PerfStatsCollector::reset();
+        auto fp32_hidden = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, 2560u});
+        TPAllreduceStage::Params params;
+        params.device_id = DeviceId::cuda(0);
+        params.tp_ctx = tp_ctx.get();
+        params.tensor = fp32_hidden.get();
+        params.count = 2560u;
+        params.stage_name = "layer0_attn_out_allreduce";
+        params.precision = "bf16";
+
+        TPAllreduceStage stage(params);
+        ASSERT_TRUE(stage.execute(ctx_.get()));
+        const PerfStatRecord *bytes = findBytes();
+        ASSERT_NE(bytes, nullptr);
+        EXPECT_EQ(bytes->tags.at("requested_transport_precision"), "bf16");
+        EXPECT_EQ(bytes->tags.at("transport_precision"), "fp32");
+        EXPECT_EQ(bytes->tags.at("element_bytes"), std::to_string(sizeof(float)));
+        EXPECT_DOUBLE_EQ(bytes->value, 2560.0 * sizeof(float));
+    }
+
+    // 2. Same FP32 tensor with explicit "fp16" request -> narrowed to FP16 (5,120 B)
+    {
+        PerfStatsCollector::reset();
+        auto fp32_hidden = std::make_unique<FP32Tensor>(std::vector<size_t>{1u, 2560u});
+        TPAllreduceStage::Params params;
+        params.device_id = DeviceId::cuda(0);
+        params.tp_ctx = tp_ctx.get();
+        params.tensor = fp32_hidden.get();
+        params.count = 2560u;
+        params.stage_name = "layer0_attn_out_allreduce";
+        params.precision = "fp16";
+
+        TPAllreduceStage stage(params);
+        ASSERT_TRUE(stage.execute(ctx_.get()));
+        const PerfStatRecord *bytes = findBytes();
+        ASSERT_NE(bytes, nullptr);
+        EXPECT_EQ(bytes->tags.at("requested_transport_precision"), "fp16");
+        EXPECT_EQ(bytes->tags.at("transport_precision"), "fp16");
+        EXPECT_EQ(bytes->tags.at("element_bytes"), std::to_string(sizeof(uint16_t)));
+        EXPECT_DOUBLE_EQ(bytes->value, 2560.0 * sizeof(uint16_t));
+    }
+
+    // 3. Native BF16 tensor (H = 2560) -> submitted as BF16 (5,120 B)
+    {
+        PerfStatsCollector::reset();
+        auto bf16_hidden = std::make_unique<BF16Tensor>(std::vector<size_t>{1u, 2560u});
+        TPAllreduceStage::Params params;
+        params.device_id = DeviceId::cuda(0);
+        params.tp_ctx = tp_ctx.get();
+        params.tensor = bf16_hidden.get();
+        params.count = 2560u;
+        params.stage_name = "layer0_attn_out_allreduce";
+        params.precision = "bf16";
+
+        TPAllreduceStage stage(params);
+        ASSERT_TRUE(stage.execute(ctx_.get()));
+        const PerfStatRecord *bytes = findBytes();
+        ASSERT_NE(bytes, nullptr);
+        EXPECT_EQ(bytes->tags.at("requested_transport_precision"), "bf16");
+        EXPECT_EQ(bytes->tags.at("transport_precision"), "bf16");
+        EXPECT_EQ(bytes->tags.at("element_bytes"), std::to_string(sizeof(uint16_t)));
+        EXPECT_DOUBLE_EQ(bytes->value, 2560.0 * sizeof(uint16_t));
+    }
 
     PerfStatsCollector::reset();
 }
@@ -944,4 +1096,109 @@ TEST_F(Test__TPAllreduceStage, GraphConstructionRecordsBillOfMaterials)
     EXPECT_EQ(stages->tags.at("precision"), "fp16");
 
     PerfStatsCollector::reset();
+}
+
+/** @test A canonical single request lowers without changing native count or receipt ownership. */
+TEST_F(Test__TPAllreduceStage, CanonicalSingleRequestLowersToExactLiveBank)
+{
+    std::int32_t count = 3;
+    unsigned long long receipt = 0;
+    TPAllreduceStage::Params params;
+    params.device_id = DeviceId::cuda(0);
+    params.tensor = test_tensor_.get();
+    params.count = 4 * 128;
+    params.sideband_device_index = 0;
+    params.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
+    params.request_rows = NativeAllreduceRequestRows(1, 4, 128, &count).withPayloadReceipt(&receipt);
+    TPAllreduceStage stage(params);
+    const auto &actual = stage.params();
+    EXPECT_FALSE(actual.request_rows.has_value());
+    ASSERT_TRUE(actual.live_rows.has_value());
+    EXPECT_EQ(actual.arithmetic_policy, TPAllreduceArithmeticPolicy::CanonicalRankOrder);
+    EXPECT_EQ(actual.live_rows->rows().countOwner(), &count);
+    EXPECT_EQ(actual.live_rows->rows().capacity(), 4);
+    EXPECT_EQ(actual.live_rows->elementsPerRow(), 128u);
+    EXPECT_EQ(actual.live_rows->bankElements(), params.count);
+    EXPECT_EQ(actual.live_rows->payloadReceipt(), &receipt);
+    EXPECT_TRUE(params.request_rows.has_value()) << "Construction must not mutate the caller's declaration";
+}
+
+/** @test Unsupported banks and malformed row/participant declarations reject before execution. */
+TEST_F(Test__TPAllreduceStage, CanonicalSingleRequestRejectsInvalidDeclarations)
+{
+    std::int32_t counts[2] = {1, 2};
+    TPAllreduceStage::Params valid;
+    valid.device_id = DeviceId::rocm(0);
+    valid.tensor = test_tensor_.get();
+    valid.count = 4 * 128;
+    valid.sideband_device_index = 0;
+    valid.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
+    valid.request_rows = NativeAllreduceRequestRows(1, 4, 128, counts);
+    auto invalid = valid;
+    invalid.request_rows = NativeAllreduceRequestRows(2, 2, 128, counts);
+    EXPECT_THROW({ TPAllreduceStage stage(invalid); }, std::invalid_argument);
+    invalid = valid;
+    invalid.count = 0;
+    EXPECT_THROW({ TPAllreduceStage stage(invalid); }, std::invalid_argument);
+    invalid = valid;
+    invalid.count -= 1;
+    EXPECT_THROW({ TPAllreduceStage stage(invalid); }, std::invalid_argument);
+    invalid = valid;
+    invalid.device_id = DeviceId::cpu();
+    EXPECT_THROW({ TPAllreduceStage stage(invalid); }, std::invalid_argument);
+    invalid = valid;
+    invalid.sideband_device_index = -1;
+    EXPECT_THROW({ TPAllreduceStage stage(invalid); }, std::invalid_argument);
+    invalid = valid;
+    invalid.live_rows = valid.request_rows->requestRows(0);
+    EXPECT_THROW({ TPAllreduceStage stage(invalid); }, std::invalid_argument);
+    invalid = valid;
+    invalid.sideband_workspace_bindings.resize(1);
+    EXPECT_THROW({ TPAllreduceStage stage(invalid); }, std::invalid_argument);
+}
+
+/** @test Rebinding shares constructor normalization and commits no partial state on failure. */
+TEST_F(Test__TPAllreduceStage, CanonicalSingleRequestRebindNormalizesAndRejectsTransactionally)
+{
+    std::int32_t counts[2] = {4, 2};
+    unsigned long long receipts[2] = {};
+    TPAllreduceStage::Params initial;
+    initial.device_id = DeviceId::rocm(0);
+    initial.tensor = test_tensor_.get();
+    initial.count = 4 * 128;
+    initial.sideband_device_index = 0;
+    initial.arithmetic_policy = TPAllreduceArithmeticPolicy::CanonicalRankOrder;
+    initial.request_rows = NativeAllreduceRequestRows(1, 4, 128, counts).withPayloadReceipt(receipts);
+    TPAllreduceStage stage(initial);
+    auto replacement = initial;
+    replacement.stage_name = "rebound";
+    replacement.count = 3 * 128;
+    replacement.request_rows = NativeAllreduceRequestRows(1, 3, 128, counts + 1).withPayloadReceipt(receipts + 1);
+    stage.setParams(replacement);
+    const auto verify = [&] {
+        const auto &actual = stage.params();
+        EXPECT_FALSE(actual.request_rows.has_value());
+        ASSERT_TRUE(actual.live_rows.has_value());
+        EXPECT_EQ(actual.live_rows->rows().countOwner(), counts + 1);
+        EXPECT_EQ(actual.live_rows->rows().capacity(), 3);
+        EXPECT_EQ(actual.live_rows->elementsPerRow(), 128u);
+        EXPECT_EQ(actual.live_rows->bankElements(), 3u * 128);
+        EXPECT_EQ(actual.live_rows->payloadReceipt(), receipts + 1);
+        EXPECT_EQ(actual.tensor, test_tensor_.get());
+        EXPECT_EQ(actual.count, 3u * 128);
+        EXPECT_EQ(actual.stage_name, "rebound");
+        EXPECT_EQ(actual.arithmetic_policy, TPAllreduceArithmeticPolicy::CanonicalRankOrder);
+    };
+    verify();
+    auto invalid = replacement;
+    invalid.stage_name = "must_not_commit";
+    invalid.request_rows = NativeAllreduceRequestRows(2, 3, 64, counts);
+    EXPECT_THROW(stage.setParams(invalid), std::invalid_argument);
+    verify();
+    invalid = replacement;
+    invalid.stage_name = "bad_count_must_not_commit";
+    --invalid.count;
+    EXPECT_THROW(stage.setParams(invalid), std::invalid_argument);
+    verify();
+    EXPECT_TRUE(replacement.request_rows.has_value());
 }

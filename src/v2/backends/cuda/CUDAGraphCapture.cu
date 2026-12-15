@@ -13,32 +13,220 @@
  * Cloned conditional-body compositions authenticate source graphs recursively.
  * Ordering must be expressed by the graph's native dependency edges at the
  * producer; graph composition never rewrites a captured lifecycle after the
- * fact.
+ * fact. Before instantiation, an owner-only transitive reduction removes
+ * redundant full-completion edges without changing that lifecycle's ordering.
  * Mapped peer waits occupy a single sleeping warp rather than a batch-memory
  * scheduling channel: outstanding waits from distinct graph executables must
  * not prevent an independent controller or DMA producer from making progress.
+ * Planning callers prepare captured-kernel context requirements before native
+ * executable construction. Context-private storage receives a measured PMA
+ * lease with context lifetime, so executable-pool observations cannot consume
+ * that allocation or pretend graph destruction returned it.
  */
 
 #ifdef HAVE_CUDA
 
+#include "backends/cuda/CUDALiveLaunchMemoryContract.h"
+#include "backends/detail/GPUFlatGraphInspection.h"
 #include "CUDAGraphCapture.h"
+#include "NvidiaDeviceContext.h"
 #include "CUDADriverApi.h"
+#include "CUDABackend.h"
+#include "../BackendManager.h"
+#include "../GPUGraphComputeNodeBudget.h"
 #include "../NativeParallelGraphBranch.h"
+#include "../NativeGraphDependencyReduction.h"
 #include "../../utils/Logger.h"
+#include "transfer/TransferEngine.h"
+#include "../../utils/PerfStatsCollector.h"
 
 #include <cuda.h>
 #include <cuda/atomic>
 
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace llaminar2
 {
+    namespace
+    {
+        /**
+         * @brief Tracks native CUDA conditional node bodies owned by a root graph.
+         *
+         * CUDA runtime APIs return conditional body graphs only at node creation
+         * (`cudaGraphAddNode`), without a later query getter. Every conditional
+         * creation site inside this translation unit registers its bodies under
+         * the owning root `cudaGraph_t` and unregisters them before `cudaGraphDestroy`.
+         */
+        class CudaConditionalNodeRegistry
+        {
+        public:
+            struct Entry
+            {
+                cudaGraph_t owner_graph = nullptr;
+                detail::GPUGraphNodeCategory category = detail::GPUGraphNodeCategory::NonCompute;
+                std::vector<cudaGraph_t> bodies;
+            };
+
+            static CudaConditionalNodeRegistry &instance()
+            {
+                static CudaConditionalNodeRegistry registry;
+                return registry;
+            }
+
+            void registerNode(
+                cudaGraph_t owner_graph,
+                cudaGraphNode_t node,
+                detail::GPUGraphNodeCategory category,
+                const cudaGraph_t *bodies,
+                std::size_t body_count)
+            {
+                if (!owner_graph || !node)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex_);
+                Entry entry;
+                entry.owner_graph = owner_graph;
+                entry.category = category;
+                if (bodies && body_count > 0u)
+                    entry.bodies.assign(bodies, bodies + body_count);
+                entries_[node] = std::move(entry);
+                by_owner_[owner_graph].push_back(node);
+            }
+
+            void unregisterGraph(cudaGraph_t owner_graph)
+            {
+                if (!owner_graph)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto it = by_owner_.find(owner_graph);
+                if (it == by_owner_.end())
+                    return;
+                for (const cudaGraphNode_t node : it->second)
+                    entries_.erase(node);
+                by_owner_.erase(it);
+            }
+
+            bool lookup(
+                cudaGraphNode_t node,
+                detail::GPUGraphNodeCategory *category_out,
+                std::vector<cudaGraph_t> *bodies_out) const
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                const auto it = entries_.find(node);
+                if (it == entries_.end())
+                    return false;
+                if (category_out)
+                    *category_out = it->second.category;
+                if (bodies_out)
+                    *bodies_out = it->second.bodies;
+                return true;
+            }
+
+        private:
+            mutable std::mutex mutex_;
+            std::unordered_map<cudaGraphNode_t, Entry> entries_;
+            std::unordered_map<cudaGraph_t, std::vector<cudaGraphNode_t>> by_owner_;
+        };
+
+        /** @brief CUDA native graph adapter for the hard compute-node ceiling. */
+        struct CUDAComputeNodeBudgetAPI
+        {
+            using Graph = cudaGraph_t;
+            using Node = cudaGraphNode_t;
+            using Error = cudaError_t;
+            static constexpr Error success = cudaSuccess;
+
+            static const char *errorString(Error status) { return cudaGetErrorString(status); }
+
+            static Error nodes(Graph graph, Node *out, std::size_t *count)
+            {
+                return cudaGraphGetNodes(graph, out, count);
+            }
+
+            static Error classify(Node node, detail::GPUGraphNodeCategory *out)
+            {
+                // Use the CUDA Driver API rather than cudaGraphNodeGetType so
+                // driver-only node types (such as CU_GRAPH_NODE_TYPE_BATCH_MEM_OP
+                // emitted by cuStreamWaitValue32/cuStreamWriteValue32) classify
+                // cleanly as NonCompute instead of returning cudaErrorUnknown.
+                CUgraphNodeType cu_type = CU_GRAPH_NODE_TYPE_EMPTY;
+                const CUresult cu_status =
+                    llaminar2::CUDADriverApi::instance().graphNodeGetType(
+                        reinterpret_cast<CUgraphNode>(node), &cu_type);
+                if (cu_status != CUDA_SUCCESS)
+                    return cudaErrorUnknown;
+                switch (cu_type)
+                {
+                case CU_GRAPH_NODE_TYPE_KERNEL:
+                    *out = detail::GPUGraphNodeCategory::Compute;
+                    return cudaSuccess;
+                case CU_GRAPH_NODE_TYPE_GRAPH:
+                    *out = detail::GPUGraphNodeCategory::ChildGraph;
+                    return cudaSuccess;
+#if CUDART_VERSION >= 12030
+                case CU_GRAPH_NODE_TYPE_CONDITIONAL:
+                    return CudaConditionalNodeRegistry::instance().lookup(node, out, nullptr)
+                               ? cudaSuccess
+                               : cudaErrorInvalidValue;
+#endif
+                default:
+                    *out = detail::GPUGraphNodeCategory::NonCompute;
+                    return cudaSuccess;
+                }
+            }
+
+            static Error childGraph(Node node, Graph *out)
+            {
+                return cudaGraphChildGraphNodeGetGraph(node, out);
+            }
+
+            static Error conditionalGraphs(Node node, std::vector<Graph> &out)
+            {
+#if CUDART_VERSION >= 12030
+                return CudaConditionalNodeRegistry::instance().lookup(node, nullptr, &out)
+                           ? cudaSuccess
+                           : cudaErrorInvalidValue;
+#else
+                (void)node;
+                out.clear();
+                return cudaSuccess;
+#endif
+            }
+        };
+    } // namespace
+
+#if CUDART_VERSION >= 12030
+    void registerCUDAConditionalGraphNode(
+        cudaGraph_t owner_graph,
+        cudaGraphNode_t node,
+        const cudaConditionalNodeParams &params)
+    {
+        detail::GPUGraphNodeCategory category = detail::GPUGraphNodeCategory::ConditionalIf;
+        switch (params.type)
+        {
+        case cudaGraphCondTypeIf:
+            category = detail::GPUGraphNodeCategory::ConditionalIf;
+            break;
+        case cudaGraphCondTypeWhile:
+            category = detail::GPUGraphNodeCategory::ConditionalWhile;
+            break;
+        case cudaGraphCondTypeSwitch:
+            category = detail::GPUGraphNodeCategory::ConditionalSwitch;
+            break;
+        }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            owner_graph, node, category, params.phGraph_out, params.size);
+    }
+#endif
+
     /**
      * @brief One native graph definition shared by its owner and recording views.
      *
@@ -53,12 +241,15 @@ namespace llaminar2
         int device_ordinal = -1;
         State state = State::Open;
         std::size_t fragment_count = 0u;
+        bool requires_device_node_upload = false;
+        std::vector<DeferredLaunchSite> deferred_launches;
 
         /** @brief Release the definition once the last owner/view is retired. */
         ~OrderedTimelineRecording()
         {
             if (graph)
             {
+                CudaConditionalNodeRegistry::instance().unregisterGraph(graph);
                 if (cudaSetDevice(device_ordinal) != cudaSuccess ||
                     cudaGraphDestroy(graph) != cudaSuccess)
                 {
@@ -71,6 +262,60 @@ namespace llaminar2
 
     namespace
     {
+        /** @brief Lossless CUDA edge operations for the common setup compiler. */
+        struct CUDADependencyReductionAPI
+        {
+            using Graph = cudaGraph_t;
+            using Node = cudaGraphNode_t;
+#if CUDART_VERSION >= 12030
+            using EdgeData = cudaGraphEdgeData;
+#else
+            /** @brief Older CUDA graphs expose full-completion edges only. */
+            struct EdgeData {};
+#endif
+            static constexpr auto success = cudaSuccess;
+            static constexpr auto nodes = cudaGraphGetNodes;
+            static constexpr auto errorString = cudaGetErrorString;
+
+            /** @brief Read all native edge annotations, never a lossy projection. */
+            static cudaError_t edges(Graph graph, Node *from, Node *to,
+                                     EdgeData *data, std::size_t *count)
+            {
+#if CUDART_VERSION >= 13000
+                return cudaGraphGetEdges(graph, from, to, data, count);
+#elif CUDART_VERSION >= 12030
+                return cudaGraphGetEdges_v2(graph, from, to, data, count);
+#else
+                return cudaGraphGetEdges(graph, from, to, count);
+#endif
+            }
+
+            /** @brief Preserve programmatic/launch ports and unknown annotations. */
+            static detail::NativeDependencyKind kind(const EdgeData &data)
+            {
+#if CUDART_VERSION >= 12030
+                if (data.from_port != 0 || data.to_port != 0 || data.type != 0 ||
+                    std::any_of(std::begin(data.reserved), std::end(data.reserved),
+                                [](auto byte) { return byte != 0; }))
+                    return detail::NativeDependencyKind::PreserveNative;
+#endif
+                return detail::NativeDependencyKind::FullCompletion;
+            }
+
+            /** @brief Remove exactly the proved edges with their original metadata. */
+            static cudaError_t remove(Graph graph, const Node *from, const Node *to,
+                                      const EdgeData *data, std::size_t count)
+            {
+#if CUDART_VERSION >= 13000
+                return cudaGraphRemoveDependencies(graph, from, to, data, count);
+#elif CUDART_VERSION >= 12030
+                return cudaGraphRemoveDependencies_v2(graph, from, to, data, count);
+#else
+                return cudaGraphRemoveDependencies(graph, from, to, count);
+#endif
+            }
+        };
+
         /**
          * @brief Acquire a peer timeline without blocking a CUDA work channel.
          *
@@ -242,6 +487,112 @@ namespace llaminar2
         return true;
     }
 
+    namespace
+    {
+        /** @brief Original full-completion edges borrowed from one active native capture. */
+        struct EarlyPacketFrontier
+        {
+            cudaGraph_t graph = nullptr;
+            unsigned long long capture_id = 0;
+            std::span<const cudaGraphNode_t> nodes;
+        };
+
+        /** @brief Validate status, stream and default memory ordering before redirecting a frontier. */
+        EarlyPacketFrontier readEarlyPacketFrontier(cudaStream_t stream)
+        {
+            if (!stream || stream == cudaStreamLegacy || stream == cudaStreamPerThread)
+                throw std::invalid_argument("CUDA early packet requires its original explicit stream");
+            cudaStreamCaptureStatus status{};
+            EarlyPacketFrontier result;
+            const cudaGraphNode_t* nodes = nullptr;
+            const cudaGraphEdgeData* edges = nullptr;
+            std::size_t count = 0;
+            if (cudaStreamGetCaptureInfo(stream, &status, &result.capture_id, &result.graph,
+                    &nodes, &edges, &count) != cudaSuccess || status != cudaStreamCaptureStatusActive ||
+                !result.graph || !result.capture_id || (count && (!nodes || !edges)))
+                throw std::logic_error("CUDA early packet lost its active native capture frontier");
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto& edge = edges[i];
+                if (edge.type || edge.from_port || edge.to_port ||
+                    std::any_of(std::begin(edge.reserved), std::end(edge.reserved), [](auto value) { return value != 0; }))
+                    throw std::logic_error("CUDA early packet requires full-completion native dependency edges");
+            }
+            result.nodes = std::span(nodes, count);
+            return result;
+        }
+
+        /** @brief Redirect the exact stream's next recorded operations to a checked native frontier. */
+        void setEarlyPacketFrontier(cudaStream_t stream, std::span<cudaGraphNode_t> nodes, unsigned flags)
+        {
+            const auto status = cudaStreamUpdateCaptureDependencies(stream, nodes.data(), nullptr, nodes.size(), flags);
+            if (status != cudaSuccess)
+                throw std::runtime_error(std::string("CUDA early packet frontier update failed: ") + cudaGetErrorString(status));
+        }
+    }
+
+    /** @copydoc CUDAEarlyPacketPublication::prepare */
+    void CUDAEarlyPacketPublication::prepare(void* stream)
+    {
+        const auto native = static_cast<cudaStream_t>(stream);
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread ||
+            cudaStreamIsCapturing(native, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone)
+            throw std::logic_error("CUDA early packet requires cold preparation on its original stream");
+        stream_ = native;
+        graph_ = nullptr;
+        capture_id_ = 0;
+        producer_frontier_.clear();
+        packet_frontier_.clear();
+    }
+
+    /** @copydoc CUDAEarlyPacketPublication::recordCompletedProducer */
+    void CUDAEarlyPacketPublication::recordCompletedProducer(void* stream)
+    {
+        const auto native = static_cast<cudaStream_t>(stream);
+        const auto fork = readEarlyPacketFrontier(native);
+        if (native != stream_ || fork.nodes.empty() || (graph_ == fork.graph && capture_id_ == fork.capture_id))
+            throw std::logic_error("CUDA early packet requires one completed producer on its prepared capture stream");
+        graph_ = fork.graph;
+        capture_id_ = fork.capture_id;
+        producer_frontier_.assign(fork.nodes.begin(), fork.nodes.end());
+        packet_frontier_.clear();
+    }
+
+    /** @copydoc CUDAEarlyPacketPublication::recordConsumer */
+    bool CUDAEarlyPacketPublication::recordConsumer(void* stream, const std::function<bool()>& record)
+    {
+        const auto native = static_cast<cudaStream_t>(stream);
+        const auto primary = readEarlyPacketFrontier(native);
+        if (!record || native != stream_ || primary.graph != graph_ || primary.capture_id != capture_id_ ||
+            primary.nodes.empty() || producer_frontier_.empty())
+            throw std::logic_error("CUDA early packet consumer crossed its original producer's native capture unit");
+
+        auto& fork = packet_frontier_.empty() ? producer_frontier_ : packet_frontier_;
+        std::vector<cudaGraphNode_t> join(primary.nodes.begin(), primary.nodes.end());
+        std::erase_if(join, [&](const auto node) {
+            return std::find(fork.begin(), fork.end(), node) != fork.end();
+        });
+        if (join.empty())
+            throw std::logic_error("CUDA early packet consumer lost the independent arithmetic completion");
+
+        setEarlyPacketFrontier(native, fork, cudaStreamSetCaptureDependencies);
+        if (!record())
+            return false;
+        const auto packet = readEarlyPacketFrontier(native);
+        if (packet.graph != graph_ || packet.capture_id != capture_id_ || packet.nodes.empty() ||
+            std::equal(packet.nodes.begin(), packet.nodes.end(), fork.begin(), fork.end()))
+            throw std::logic_error("CUDA early packet consumer did not record a new native completion");
+        packet_frontier_.assign(packet.nodes.begin(), packet.nodes.end());
+        setEarlyPacketFrontier(native, join, cudaStreamAddCaptureDependencies);
+        return true;
+    }
+
+    std::shared_ptr<IEarlyPacketPublication> makeCUDAEarlyPacketPublication()
+    {
+        return std::make_shared<CUDAEarlyPacketPublication>();
+    }
+
     bool appendCUDAActiveCaptureTimelinePublish64(
         cudaStream_t stream,
         void *signal,
@@ -313,6 +664,123 @@ namespace llaminar2
     }
 
 #if CUDART_VERSION >= 12030
+    namespace
+    {
+        // The retained capture controller records synchronously on one worker.
+        // Keep this borrowed identity within its lexical recording scope.
+        thread_local const CUDAGraphCapture *final_timeline_capture = nullptr;
+    }
+
+    ScopedCUDAFinalTimelineRecording::ScopedCUDAFinalTimelineRecording(
+        const IGPUGraphCapture &capture) noexcept
+        : previous_(final_timeline_capture)
+    {
+        const auto *native = dynamic_cast<const CUDAGraphCapture *>(&capture);
+        final_timeline_capture =
+            native && native->native_capture_active_ &&
+                native->recording_role_ == CUDAGraphCapture::RecordingRole::Fragment &&
+                native->fragment_state_ == CUDAGraphCapture::FragmentState::Recording
+            ? native : nullptr;
+    }
+
+    ScopedCUDAFinalTimelineRecording::~ScopedCUDAFinalTimelineRecording()
+    {
+        final_timeline_capture = previous_;
+    }
+
+    bool ScopedCUDAFinalTimelineRecording::admitsConditionalOn(cudaStream_t stream) noexcept
+    {
+        return final_timeline_capture && final_timeline_capture->native_capture_active_ &&
+            final_timeline_capture->stream_ == stream;
+    }
+
+#if CUDART_VERSION >= 12080
+    /** @copydoc ScopedCUDAFinalTimelineRecording::requireDeviceGridOn */
+    cudaGraph_t ScopedCUDAFinalTimelineRecording::requireDeviceGridOn(cudaStream_t stream)
+    {
+        if (!stream || stream == cudaStreamLegacy || stream == cudaStreamPerThread ||
+            !admitsConditionalOn(stream) || !final_timeline_capture->timeline_recording_ ||
+            final_timeline_capture->timeline_recording_->state !=
+                CUDAGraphCapture::OrderedTimelineRecording::State::Recording)
+            throw std::logic_error("Device-sized CUDA work requires its exact final timeline recording");
+        auto& recording = *final_timeline_capture->timeline_recording_;
+        recording.requires_device_node_upload = true;
+        return recording.graph;
+    }
+
+    /** @copydoc appendCUDADeviceSizedKernels */
+    void appendCUDADeviceSizedKernels(cudaStream_t stream,
+        std::span<const cudaKernelNodeParams> launches,
+        const std::function<bool(std::span<const cudaGraphDeviceNode_t>)>& publish)
+    {
+        if (launches.empty() || !publish ||
+            std::any_of(launches.begin(), launches.end(), [](const auto& launch) { return !launch.func; }))
+            throw std::invalid_argument("Device-sized CUDA work requires ordered native arithmetic and a plan publisher");
+        const auto graph = ScopedCUDAFinalTimelineRecording::requireDeviceGridOn(stream);
+        const auto require = [](cudaError_t status, const char* operation) {
+            if (status != cudaSuccess)
+                throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+        };
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        unsigned long long capture = 0;
+        cudaGraph_t observed = nullptr;
+        const cudaGraphNode_t* frontier = nullptr;
+        const cudaGraphEdgeData* edges = nullptr;
+        std::size_t count = 0;
+        require(cudaStreamGetCaptureInfo(stream, &status, &capture, &observed, &frontier, &edges, &count),
+            "read device-sized CUDA capture frontier");
+        if (status != cudaStreamCaptureStatusActive || observed != graph || (count && (!frontier || !edges)))
+            throw std::logic_error("Device-sized CUDA arithmetic lost its original native capture");
+        std::vector<cudaGraphNode_t> incoming;
+        if (count)
+            incoming.assign(frontier, frontier + count);
+        std::vector<cudaGraphNode_t> nodes;
+        std::vector<cudaGraphDeviceNode_t> handles;
+        nodes.reserve(launches.size());
+        handles.reserve(launches.size());
+        for (const auto& launch : launches)
+        {
+            cudaGraphNode_t node = nullptr;
+            require(cudaGraphAddKernelNode(&node, graph, nullptr, 0, &launch), "append device-sized CUDA arithmetic");
+            cudaKernelNodeAttrValue attribute{};
+            attribute.deviceUpdatableKernelNode.deviceUpdatable = 1;
+            require(cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributeDeviceUpdatableKernelNode, &attribute),
+                "mark device-sized CUDA arithmetic");
+            require(cudaGraphKernelNodeGetAttribute(node, cudaKernelNodeAttributeDeviceUpdatableKernelNode, &attribute),
+                "borrow device-sized CUDA arithmetic handle");
+            if (!attribute.deviceUpdatableKernelNode.devNode)
+                throw std::logic_error("CUDA device-sized arithmetic did not publish its device node handle");
+            nodes.push_back(node);
+            handles.push_back(attribute.deviceUpdatableKernelNode.devNode);
+        }
+
+        if (!publish(handles))
+            throw std::runtime_error("Device-sized CUDA plan publisher did not record successfully");
+        unsigned long long current_capture = 0;
+        require(cudaStreamGetCaptureInfo(stream, &status, &current_capture, &observed, &frontier, &edges, &count),
+            "read device-sized CUDA plan completion");
+        if (status != cudaStreamCaptureStatusActive || current_capture != capture || observed != graph ||
+            !count || !frontier || !edges || std::equal(incoming.begin(), incoming.end(), frontier, frontier + count))
+            throw std::logic_error("Device-sized CUDA plan publisher did not produce an original completion frontier");
+        // Full-memory ordering is required because the publisher authors the
+        // arithmetic grid as well as every packed descriptor and live count.
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto& edge = edges[i];
+            if (edge.from_port || edge.to_port || edge.type ||
+                std::any_of(std::begin(edge.reserved), std::end(edge.reserved), [](auto byte) { return byte != 0; }))
+                throw std::logic_error("Device-sized CUDA work requires the plan's full-completion edge");
+            require(cudaGraphAddDependencies(graph, frontier + i, nodes.data(), nullptr, 1),
+                "order device-sized CUDA arithmetic after plan");
+        }
+        for (std::size_t i = 1; i < nodes.size(); ++i)
+            require(cudaGraphAddDependencies(graph, &nodes[i - 1], &nodes[i], nullptr, 1),
+                "order device-sized CUDA arithmetic phases");
+        require(cudaStreamUpdateCaptureDependencies(stream, &nodes.back(), nullptr, 1, cudaStreamSetCaptureDependencies),
+            "publish device-sized CUDA completion frontier");
+    }
+#endif
+
     CUDAActiveCaptureConditional::CUDAActiveCaptureConditional(
         cudaStream_t stream,
         CUDAActiveCaptureConditionalKind kind)
@@ -585,6 +1053,12 @@ namespace llaminar2
                 CUDAActiveCaptureConditionalBranch::ElseZero)] =
                 conditional_params.conditional.phGraph_out[1];
         }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            parent_graph_,
+            conditional_node_,
+            detail::GPUGraphNodeCategory::ConditionalIf,
+            conditional_params.conditional.phGraph_out,
+            conditional_params.conditional.size);
         state_ = State::BuildingBranches;
         return true;
     }
@@ -594,6 +1068,15 @@ namespace llaminar2
         const cudaKernelNodeParams &params,
         const char *semantic_name)
     {
+        return appendKernel(branch, params, semantic_name, CUDACapturedKernelGrid::Ordinary);
+    }
+
+    bool CUDAActiveCaptureConditional::appendKernel(
+        CUDAActiveCaptureConditionalBranch branch,
+        const cudaKernelNodeParams &params,
+        const char *semantic_name,
+        CUDACapturedKernelGrid grid)
+    {
         const std::size_t index = branchIndex(branch);
         if (state_ != State::BuildingBranches || index >= branch_graphs_.size() ||
             (branch == CUDAActiveCaptureConditionalBranch::ElseZero &&
@@ -601,6 +1084,7 @@ namespace llaminar2
             return fail(
                 "CUDA active-capture conditional branch kernel was appended out of lifecycle order");
         if (!semantic_name || semantic_name[0] == '\0' || !branch_graphs_[index] ||
+            (grid != CUDACapturedKernelGrid::Ordinary && grid != CUDACapturedKernelGrid::Cooperative) ||
             !params.func || params.gridDim.x == 0 || params.gridDim.y == 0 ||
             params.gridDim.z == 0 || params.blockDim.x == 0 ||
             params.blockDim.y == 0 || params.blockDim.z == 0 ||
@@ -624,7 +1108,44 @@ namespace llaminar2
                 std::string("cudaGraphAddKernelNode(active branch '") +
                 semantic_name + "'): " + cudaGetErrorString(status));
         }
+        if (grid == CUDACapturedKernelGrid::Cooperative)
+        {
+            cudaKernelNodeAttrValue attribute{};
+            attribute.cooperative = 1;
+            const auto result = cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributeCooperative, &attribute);
+            if (result != cudaSuccess)
+                return fail("cudaGraphKernelNodeSetAttribute(cooperative conditional kernel)", result);
+        }
         branch_tails_[index] = node;
+        ++branch_node_counts_[index];
+        return true;
+    }
+
+    /** @copydoc CUDAActiveCaptureConditional::appendMappedHostCopy */
+    bool CUDAActiveCaptureConditional::appendMappedHostCopy(
+        CUDAActiveCaptureConditionalBranch branch, const DeviceToMappedHostCopy &copy)
+    {
+        const auto index = branchIndex(branch);
+        if (state_ != State::BuildingBranches || index >= branch_graphs_.size() ||
+            !branch_graphs_[index] || branch != CUDAActiveCaptureConditionalBranch::IfNonZero)
+            return fail("CUDA mapped host copy requires an active positive conditional body");
+
+        int ordinal = -1;
+        // The active capture already authenticates its exact stream and parent.
+        // CUDA forbids stream-device queries during capture.
+        const auto device_status = cudaGetDevice(&ordinal);
+        if (device_status != cudaSuccess)
+            return fail("cudaGetDevice(active mapped host copy)", device_status);
+        if (copy.device() != DeviceId::cuda(ordinal))
+            return fail("CUDA mapped host copy belongs to a different device");
+
+        const auto dependency = branch_tails_[index];
+        auto& tail = branch_tails_[index];
+        const auto status = cudaGraphAddMemcpyNode1D(&tail, branch_graphs_[index],
+            dependency ? &dependency : nullptr, dependency ? 1u : 0u,
+            copy.destination(), copy.source(), copy.bytes(), cudaMemcpyDeviceToHost);
+        if (status != cudaSuccess)
+            return fail("cudaGraphAddMemcpyNode1D(active mapped host copy)", status);
         ++branch_node_counts_[index];
         return true;
     }
@@ -1050,6 +1571,15 @@ namespace llaminar2
                         return false;
                     }
 
+                    // Zero is a genuine compiler result for an empty kernel.
+                    // A negative result is malformed, not an unknown value to
+                    // turn into a valid zero-register observation.
+                    if (registers_per_thread < 0)
+                    {
+                        error = "CUDA kernel node has a negative register count at " + node_path;
+                        return false;
+                    }
+
                     const uint64_t captured_block_threads =
                         static_cast<uint64_t>(params.blockDimX) *
                         static_cast<uint64_t>(params.blockDimY) *
@@ -1095,7 +1625,7 @@ namespace llaminar2
                         .local_memory_bytes_per_thread = static_cast<size_t>(
                             std::max(0, local_memory_bytes_per_thread)),
                         .registers_per_thread = static_cast<uint32_t>(
-                            std::max(0, registers_per_thread)),
+                            registers_per_thread),
                         .max_threads_per_block = static_cast<uint32_t>(
                             std::max(0, max_threads_per_block)),
                         .max_active_blocks_per_sm = static_cast<uint32_t>(
@@ -1210,7 +1740,8 @@ namespace llaminar2
         int minimum_selector,
         int maximum_selector,
         int invalid_selector_error,
-        int fragment_threshold);
+        int fragment_threshold,
+        const uint32_t *optional_gate_word);
 
     namespace
     {
@@ -1265,7 +1796,7 @@ namespace llaminar2
                 const auto &fragment = fragments[index];
                 const auto *source = dynamic_cast<const CUDAGraphCapture *>(fragment.capture);
                 if (!fragment.valid() ||
-                    fragment.execution == DeviceControlledLoopFragmentExecution::IfDeviceSelectorAtLeast ||
+                    isSelectorThresholdConditional(fragment.execution) ||
                     !source || source == &owner ||
                     source->deviceOrdinal() != owner.deviceOrdinal() ||
                     !source->graph() || source->nodeCount() == 0)
@@ -1315,7 +1846,7 @@ namespace llaminar2
          * Empty entry adds no nodes. Callers check error, not succeeded(), since
          * its null dependency deliberately denotes the original root predicate.
          */
-        DeviceControlledFragmentAppendResult appendLoopEntry(cudaGraph_t graph, cudaGraphNode_t dependency,
+        DeviceControlledFragmentAppendResult appendLoopEntry(CUDAGraphCapture &owner, cudaGraph_t graph, cudaGraphNode_t dependency,
             std::span<const DeviceControlledLoopEntryFragment> fragments)
         {
             DeviceControlledFragmentAppendResult result{.tail = dependency};
@@ -1323,8 +1854,8 @@ namespace llaminar2
             {
                 const auto *source = static_cast<const CUDAGraphCapture *>(fragment.capture);
                 const cudaGraphNode_t dependency = result.tail;
-                result.error = cudaGraphAddChildGraphNode(&result.tail, graph,
-                    dependency ? &dependency : nullptr, dependency ? 1 : 0, source->graph());
+                result.error = owner.importKernelLaunchTemplate(&result.tail, graph,
+                    dependency ? &dependency : nullptr, dependency ? 1 : 0, *source);
                 if (result.error != cudaSuccess)
                 {
                     result.operation = "cudaGraphAddChildGraphNode(unconditional loop entry)";
@@ -1350,7 +1881,18 @@ namespace llaminar2
          * @param cuda_fragment Validated CUDA capture supplying the child graph.
          * @return Complete tail identity or a precise fatal CUDA operation.
          */
+        /**
+         * @brief Forward declaration for multi-fragment device-word IF lowering.
+         */
+        DeviceControlledFragmentAppendResult appendDeviceControlledWordGroup(
+            CUDAGraphCapture &owner,
+            cudaGraph_t transaction_graph,
+            cudaGraphNode_t dependency,
+            const DeviceControlledLoopFragment &representative,
+            std::span<const CUDAGraphCapture *const> cuda_fragments);
+
         DeviceControlledFragmentAppendResult appendDeviceControlledFragment(
+            CUDAGraphCapture &owner,
             cudaGraph_t transaction_graph,
             cudaGraphNode_t dependency,
             const DeviceControlledLoopFragment &fragment,
@@ -1360,25 +1902,60 @@ namespace llaminar2
             if (fragment.execution ==
                 DeviceControlledLoopFragmentExecution::Always)
             {
-                result.error = cudaGraphAddChildGraphNode(
+                result.error = owner.importKernelLaunchTemplate(
                     &result.tail,
                     transaction_graph,
                     dependency ? &dependency : nullptr,
                     dependency ? 1 : 0,
-                    cuda_fragment.graph());
+                    cuda_fragment);
                 if (result.error != cudaSuccess)
                     result.operation =
                         "cudaGraphAddChildGraphNode(transaction fragment)";
                 return result;
             }
 
-            if (fragment.execution ==
-                DeviceControlledLoopFragmentExecution::
-                    IfDeviceSelectorAtLeast)
+            if (isSelectorThresholdConditional(fragment.execution))
             {
                 result.error = cudaErrorInvalidValue;
                 result.operation =
                     "selector-gated fragment requires selector-aware composer";
+                return result;
+            }
+
+            const CUDAGraphCapture *single_fragment = &cuda_fragment;
+            return appendDeviceControlledWordGroup(
+                owner,
+                transaction_graph,
+                dependency,
+                fragment,
+                std::span<const CUDAGraphCapture *const>(&single_fragment, 1u));
+        }
+
+        /**
+         * @brief Append one or more consecutive fragments sharing the exact same
+         *        device-word predicate behind ONE native CUDA conditional IF node.
+         *
+         * Collapsing adjacent fragments that share `(execution, condition_word_device)`
+         * (for example all neural draft hops guarded by `&header->next_neural_active`)
+         * emits ONE predicate kernel and ONE IF node instead of N separate pairs,
+         * keeping non-matching overhead under ~2 us/tx while skipping the entire
+         * chain in one hardware branch when the device word clears.
+         */
+        DeviceControlledFragmentAppendResult appendDeviceControlledWordGroup(
+            CUDAGraphCapture &owner,
+            cudaGraph_t transaction_graph,
+            cudaGraphNode_t dependency,
+            const DeviceControlledLoopFragment &representative,
+            std::span<const CUDAGraphCapture *const> cuda_fragments)
+        {
+            DeviceControlledFragmentAppendResult result;
+            if (!isDeviceWordConditional(representative.execution) ||
+                !representative.condition_word_device ||
+                cuda_fragments.empty())
+            {
+                result.error = cudaErrorInvalidValue;
+                result.operation =
+                    "appendDeviceControlledWordGroup(invalid device-word group)";
                 return result;
             }
 
@@ -1397,12 +1974,12 @@ namespace llaminar2
 
             cudaGraphConditionalHandle condition_arg = condition;
             const uint32_t *condition_word_arg =
-                fragment.condition_word_device;
+                representative.condition_word_device;
             void *condition_args[] = {
                 &condition_arg,
                 &condition_word_arg};
             cudaKernelNodeParams condition_params{};
-            condition_params.func = fragment.execution ==
+            condition_params.func = representative.execution ==
                     DeviceControlledLoopFragmentExecution::IfDeviceWordZero
                 ? reinterpret_cast<void *>(updateDeviceControlledFragmentCondition<false>)
                 : reinterpret_cast<void *>(updateDeviceControlledFragmentCondition<true>);
@@ -1450,18 +2027,31 @@ namespace llaminar2
                 result.operation = "cudaGraphAddNode(fragment IF body)";
                 return result;
             }
+            CudaConditionalNodeRegistry::instance().registerNode(
+                owner.graph(),
+                result.tail,
+                detail::GPUGraphNodeCategory::ConditionalIf,
+                if_params.conditional.phGraph_out,
+                if_params.conditional.size);
 
-            cudaGraphNode_t child_node = nullptr;
-            result.error = cudaGraphAddChildGraphNode(
-                &child_node,
-                if_params.conditional.phGraph_out[0],
-                /*dependencies=*/nullptr,
-                /*numDependencies=*/0,
-                cuda_fragment.graph());
-            if (result.error != cudaSuccess)
+            cudaGraph_t group_body = if_params.conditional.phGraph_out[0];
+            cudaGraphNode_t group_tail = nullptr;
+            for (const CUDAGraphCapture *cuda_fragment : cuda_fragments)
             {
-                result.operation =
-                    "cudaGraphAddChildGraphNode(fragment IF body)";
+                cudaGraphNode_t child_node = nullptr;
+                result.error = owner.importKernelLaunchTemplate(
+                    &child_node,
+                    group_body,
+                    group_tail ? &group_tail : nullptr,
+                    group_tail ? 1 : 0,
+                    *cuda_fragment);
+                if (result.error != cudaSuccess)
+                {
+                    result.operation =
+                        "cudaGraphAddChildGraphNode(fragment IF body)";
+                    return result;
+                }
+                group_tail = child_node;
             }
             return result;
         }
@@ -1481,6 +2071,7 @@ namespace llaminar2
          * and only then re-evaluates whether model work is permitted.
          */
         DeviceControlledFragmentAppendResult appendGuardedLoopInitialization(
+            CUDAGraphCapture &owner,
             cudaGraph_t graph, cudaGraphNode_t entry_predicate,
             const DeviceControlledLoopPredicate &predicate,
             const cudaKernelNodeParams &predicate_params,
@@ -1537,11 +2128,17 @@ namespace llaminar2
                 result.operation = "cudaGraphAddNode(guarded initialization)";
                 return result;
             }
+            CudaConditionalNodeRegistry::instance().registerNode(
+                owner.graph(),
+                initialization_node,
+                detail::GPUGraphNodeCategory::ConditionalIf,
+                initialization_params.conditional.phGraph_out,
+                initialization_params.conditional.size);
             cudaGraphNode_t tail = nullptr;
             for (const auto &fragment : fragments)
             {
                 const auto appended = appendDeviceControlledFragment(
-                    initialization_params.conditional.phGraph_out[0], tail,
+                    owner, initialization_params.conditional.phGraph_out[0], tail,
                     fragment, *static_cast<const CUDAGraphCapture *>(fragment.capture));
                 if (!appended.succeeded())
                     return appended;
@@ -1564,7 +2161,7 @@ namespace llaminar2
          * sends the resulting command, including EOS and terminal replays.
          * Empty arrival has exactly the former single-device node inventory.
          */
-        DeviceControlledFragmentAppendResult appendLoopPrelude(cudaGraph_t graph,
+        DeviceControlledFragmentAppendResult appendLoopPrelude(CUDAGraphCapture &owner, cudaGraph_t graph,
             const DeviceControlledLoopPredicate &predicate,
             const cudaKernelNodeParams &predicate_params,
             const DeviceControlledLoopProgram &program)
@@ -1578,11 +2175,11 @@ namespace llaminar2
                     result.operation = "cudaGraphAddKernelNode(local initialization admission)";
                     return result;
                 }
-                result = appendGuardedLoopInitialization(graph, result.tail, predicate,
+                result = appendGuardedLoopInitialization(owner, graph, result.tail, predicate,
                     predicate_params, program.initialization);
                 if (!result.succeeded()) return result;
             }
-            result = appendLoopEntry(graph, result.tail, program.entry);
+            result = appendLoopEntry(owner, graph, result.tail, program.entry);
             if (result.error != cudaSuccess) return result;
             const cudaGraphNode_t dependency = result.tail;
             result.error = cudaGraphAddKernelNode(&result.tail, graph,
@@ -1714,7 +2311,8 @@ namespace llaminar2
         int minimum_selector,
         int maximum_selector,
         int invalid_selector_error,
-        int fragment_threshold)
+        int fragment_threshold,
+        const uint32_t *optional_gate_word)
     {
         if (blockIdx.x != 0 || threadIdx.x != 0)
             return;
@@ -1729,9 +2327,11 @@ namespace llaminar2
             minimum_selector,
             maximum_selector,
             invalid_selector_error);
+        const bool word_allows =
+            !optional_gate_word || (*optional_gate_word != 0u);
         cudaGraphSetConditional(
             handle,
-            selected >= fragment_threshold ? 1u : 0u);
+            (word_allows && selected >= fragment_threshold) ? 1u : 0u);
     }
 #endif
 
@@ -1764,6 +2364,274 @@ namespace llaminar2
         }                                                                                   \
     } while (0)
 
+    namespace
+    {
+        // Capture may borrow auxiliary streams, but the cold stage submission and
+        // native begin/end belong to the same worker thread. Match by SDK graph
+        // identity, not the stream that happened to record this particular node.
+        thread_local std::vector<CUDAGraphCapture *> active_cuda_definitions;
+    }
+
+    std::vector<CUDAGraphCapture::DeferredLaunchSite> &CUDAGraphCapture::deferredLaunchSites() noexcept
+    {
+        return timeline_recording_ ? timeline_recording_->deferred_launches : deferred_launches_;
+    }
+
+    const std::vector<CUDAGraphCapture::DeferredLaunchSite> &CUDAGraphCapture::deferredLaunchSites() const noexcept
+    {
+        return timeline_recording_ ? timeline_recording_->deferred_launches : deferred_launches_;
+    }
+
+    void CUDAGraphCapture::moveActiveCaptureRegistration(CUDAGraphCapture &source) noexcept
+    {
+        if (!native_capture_active_)
+            return;
+        const auto found = std::find(active_cuda_definitions.begin(), active_cuda_definitions.end(), &source);
+        if (found == active_cuda_definitions.end())
+            std::terminate();
+        *found = this;
+    }
+
+    cudaError_t appendCUDADeferredKernelLaunch(cudaStream_t stream, const cudaKernelNodeParams &control,
+        std::size_t control_argument_count, const cudaKernelNodeParams &work)
+    {
+#if CUDART_VERSION < 13000
+        (void)stream; (void)control; (void)control_argument_count; (void)work;
+        return cudaErrorNotSupported;
+#else
+        if (!stream || !control.func || !work.func || control.extra || !control.kernelParams ||
+            !control_argument_count || !control.kernelParams[0] ||
+            *static_cast<const cudaGraphDeviceNode_t *>(control.kernelParams[0]) != 0)
+            return cudaErrorInvalidValue;
+        int driver = 0;
+        auto err = cudaDriverGetVersion(&driver);
+        if (err != cudaSuccess || driver < 13000)
+        {
+            LOG_ERROR("CUDA device-owned launch sizing requires driver API 13000 or newer; driver API=" << driver);
+            return err == cudaSuccess ? cudaErrorNotSupported : err;
+        }
+        cudaStreamCaptureStatus status{};
+        cudaGraph_t destination{};
+        const cudaGraphNode_t *incoming{};
+        const cudaGraphEdgeData *edges{};
+        std::size_t count = 0;
+        err = cudaStreamGetCaptureInfo(stream, &status, nullptr, &destination, &incoming, &edges, &count);
+        if (err != cudaSuccess || status != cudaStreamCaptureStatusActive || !destination)
+            return err == cudaSuccess ? cudaErrorStreamCaptureUnsupported : err;
+        for (std::size_t i = 0; edges && i < count; ++i)
+            if (edges[i].from_port || edges[i].to_port || edges[i].type ||
+                std::any_of(edges[i].reserved, edges[i].reserved + sizeof(edges[i].reserved), [](auto byte) { return byte != 0; }))
+                return cudaErrorNotSupported;
+        CUDAGraphCapture *owner = nullptr;
+        for (auto *active : active_cuda_definitions)
+        {
+            cudaGraph_t graph{};
+            cudaStreamCaptureStatus owner_status{};
+            if (cudaStreamGetCaptureInfo(active->stream_, &owner_status, nullptr, &graph, nullptr, nullptr, nullptr) != cudaSuccess)
+                return cudaErrorInvalidValue;
+            if (owner_status == cudaStreamCaptureStatusActive && graph == destination)
+            {
+                if (owner)
+                    return cudaErrorInvalidValue;
+                owner = active;
+            }
+        }
+        if (!owner)
+            return cudaErrorStreamCaptureUnsupported;
+
+        // Keep the pair in one child: the surrounding event and collective DAG
+        // remains untouched and native clone lookups never infer a node by order.
+        cudaGraph_t pair{};
+        cudaGraphNode_t gate{}, kernel{}, anchor{};
+        err = cudaGraphCreate(&pair, 0);
+        if (err == cudaSuccess) err = cudaGraphAddKernelNode(&gate, pair, nullptr, 0, &control);
+        if (err == cudaSuccess) err = cudaGraphAddKernelNode(&kernel, pair, &gate, 1, &work);
+        if (err == cudaSuccess) err = cudaGraphAddChildGraphNode(&anchor, destination, incoming, count, pair);
+        if (pair && cudaGraphDestroy(pair) != cudaSuccess)
+            std::terminate();
+        if (err == cudaSuccess)
+            err = cudaStreamUpdateCaptureDependencies(stream, &anchor, nullptr, 1, cudaStreamSetCaptureDependencies);
+        if (err == cudaSuccess)
+            owner->deferredLaunchSites().push_back({destination, {anchor}, control_argument_count});
+        return err;
+#endif
+    }
+
+    cudaError_t CUDAGraphCapture::mapDeferredLaunchSite(const DeferredLaunchSite &site,
+        cudaGraph_t destination, DeferredLaunchSite &mapped)
+    {
+        mapped = {destination, {}, site.control_argument_count};
+        mapped.path.reserve(site.path.size());
+        for (auto original : site.path)
+        {
+            cudaGraphNode_t clone{};
+            const auto find = cudaGraphNodeFindInClone(&clone, original, destination);
+            if (find != cudaSuccess) return find;
+            mapped.path.push_back(clone);
+            const auto child = cudaGraphChildGraphNodeGetGraph(clone, &destination);
+            if (child != cudaSuccess) return child;
+        }
+        return cudaSuccess;
+    }
+
+    cudaError_t CUDAGraphCapture::importKernelLaunchTemplate(cudaGraphNode_t *node, cudaGraph_t destination,
+        const cudaGraphNode_t *dependencies, std::size_t count, const CUDAGraphCapture &source)
+    {
+        if (source.definition_consumed_ || &source == this ||
+            std::any_of(source.deferredLaunchSites().begin(), source.deferredLaunchSites().end(),
+                [&](const auto &site) { return site.scope != source.graph(); }))
+            return cudaErrorNotSupported;
+        const auto status = cudaGraphAddChildGraphNode(node, destination, dependencies, count, source.graph());
+        if (status != cudaSuccess || source.deferredLaunchSites().empty())
+            return status;
+        cudaGraph_t child{};
+        const auto query = cudaGraphChildGraphNodeGetGraph(*node, &child);
+        if (query != cudaSuccess) return query;
+        for (const auto &site : source.deferredLaunchSites())
+        {
+            DeferredLaunchSite mapped{};
+            const auto result = mapDeferredLaunchSite(site, child, mapped);
+            if (result != cudaSuccess) return result;
+            mapped.scope = destination;
+            mapped.path.insert(mapped.path.begin(), *node);
+            deferredLaunchSites().push_back(std::move(mapped));
+        }
+        return cudaSuccess;
+    }
+
+#if CUDART_VERSION >= 13000
+    namespace
+    {
+        /** @brief A fresh native node identity may bind one control producer, once. */
+        class CUDASingleImportUpdateBinding final
+        {
+        public:
+            explicit CUDASingleImportUpdateBinding(cudaGraphDeviceNode_t handle) : handle_(handle) {}
+            CUDASingleImportUpdateBinding(const CUDASingleImportUpdateBinding &) = delete;
+            CUDASingleImportUpdateBinding &operator=(const CUDASingleImportUpdateBinding &) = delete;
+            CUDASingleImportUpdateBinding(CUDASingleImportUpdateBinding &&other) noexcept
+                : handle_(std::exchange(other.handle_, nullptr)) {}
+            CUDASingleImportUpdateBinding &operator=(CUDASingleImportUpdateBinding &&) = delete;
+
+            /** @brief Seal this exact handle into the owner-local control node. */
+            [[nodiscard]] cudaError_t bind(cudaGraphNode_t control_node, cudaKernelNodeParams params,
+                std::size_t argument_count) &&
+            {
+                auto handle = std::exchange(handle_, nullptr);
+                if (!handle) return cudaErrorNotSupported;
+                std::vector<void *> arguments(params.kernelParams, params.kernelParams + argument_count);
+                arguments[0] = &handle;
+                params.kernelParams = arguments.data();
+                return cudaGraphKernelNodeSetParams(control_node, &params);
+            }
+
+        private:
+            cudaGraphDeviceNode_t handle_;
+        };
+    }
+#endif
+
+    std::size_t CUDAGraphCapture::liveLaunchReservationBytes() const
+    {
+        return quoteCUDALiveLaunchReservationBytes(deferredLaunchSites().size());
+    }
+
+    cudaError_t CUDAGraphCapture::instantiateDeferredLaunches()
+    {
+#if CUDART_VERSION < 13000
+        return cudaErrorNotSupported;
+#else
+        // Conditional scopes are native to their containing graph, which can
+        // neither be cloned nor imported. Ordinary source definitions keep
+        // their unbound pairs even when the original also needs an executable.
+        std::size_t count = 0;
+        auto status = cudaGraphGetNodes(graph_, nullptr, &count);
+        if (status != cudaSuccess) return status;
+        std::vector<cudaGraphNode_t> roots(count);
+        status = cudaGraphGetNodes(graph_, roots.data(), &count);
+        if (status != cudaSuccess) return status;
+        bool consumes_definition = false;
+        for (auto node : roots)
+        {
+            cudaGraphNodeType kind{};
+            status = cudaGraphNodeGetType(node, &kind);
+            if (status != cudaSuccess) return status;
+            consumes_definition |= kind == cudaGraphNodeTypeConditional;
+        }
+        if (definition_consumed_)
+            return cudaErrorNotSupported;
+        cudaGraph_t definition = graph_;
+        if (!consumes_definition)
+        {
+            status = cudaGraphClone(&definition, graph_);
+            if (status != cudaSuccess) return status;
+        }
+        // Transitive import/clone rejection is independent of the driver's
+        // checks, which do not reject a raw clone of every enclosing graph.
+        definition_consumed_ = consumes_definition;
+        std::unordered_set<cudaGraphDeviceNode_t> handles;
+        const auto lower = [&]() -> cudaError_t
+        {
+            for (const auto &site : deferredLaunchSites())
+            {
+                DeferredLaunchSite mapped{};
+                if (consumes_definition)
+                    mapped = site;
+                else
+                {
+                    if (site.scope != graph_) return cudaErrorInvalidValue;
+                    const auto find = mapDeferredLaunchSite(site, definition, mapped);
+                    if (find != cudaSuccess) return find;
+                }
+                if (mapped.path.empty()) return cudaErrorInvalidValue;
+                cudaGraph_t pair{};
+                auto err = cudaGraphChildGraphNodeGetGraph(mapped.path.back(), &pair);
+                if (err != cudaSuccess) return err;
+                std::size_t nodes = 0;
+                err = cudaGraphGetNodes(pair, nullptr, &nodes);
+                if (err != cudaSuccess || nodes != 2u) return err == cudaSuccess ? cudaErrorInvalidValue : err;
+                cudaGraphNode_t gate{}, work{};
+                std::size_t one = 1u;
+                err = cudaGraphGetRootNodes(pair, &gate, &one);
+                if (err != cudaSuccess || one != 1u) return err == cudaSuccess ? cudaErrorInvalidValue : err;
+                err = cudaGraphNodeGetDependentNodes(gate, &work, nullptr, &one);
+                if (err != cudaSuccess || one != 1u) return err == cudaSuccess ? cudaErrorInvalidValue : err;
+                cudaKernelNodeParams control{};
+                err = cudaGraphKernelNodeGetParams(gate, &control);
+                if (err != cudaSuccess) return err;
+                if (!control.kernelParams || !control.kernelParams[0] ||
+                    *static_cast<const cudaGraphDeviceNode_t *>(control.kernelParams[0]) != 0)
+                    return cudaErrorNotSupported;
+                cudaKernelNodeAttrValue attribute{};
+                attribute.deviceUpdatableKernelNode.deviceUpdatable = 1;
+                err = cudaGraphKernelNodeSetAttribute(work, cudaKernelNodeAttributeDeviceUpdatableKernelNode, &attribute);
+                if (err == cudaSuccess)
+                    err = cudaGraphKernelNodeGetAttribute(work, cudaKernelNodeAttributeDeviceUpdatableKernelNode, &attribute);
+                if (err != cudaSuccess) return err;
+                auto handle = attribute.deviceUpdatableKernelNode.devNode;
+                if (!attribute.deviceUpdatableKernelNode.deviceUpdatable ||
+                    !handle || !handles.insert(handle).second) return cudaErrorNotSupported;
+                err = CUDASingleImportUpdateBinding(handle).bind(gate, control, mapped.control_argument_count);
+                if (err != cudaSuccess) return err;
+            }
+            auto err = cudaGraphInstantiateWithFlags(&exec_, definition, cudaGraphInstantiateFlagUseNodePriority);
+            if (err == cudaSuccess)
+                err = cudaGraphUpload(exec_, stream_);
+            if (err != cudaSuccess && exec_)
+            {
+                if (cudaGraphExecDestroy(exec_) != cudaSuccess) std::terminate();
+                exec_ = nullptr;
+            }
+            return err;
+        };
+        status = lower();
+        if (!consumes_definition && cudaGraphDestroy(definition) != cudaSuccess)
+            std::terminate();
+        lowered_live_launch_sites_ = status == cudaSuccess ? handles.size() : 0u;
+        return status;
+#endif
+    }
+
     CUDAGraphCapture::CUDAGraphCapture(
         cudaStream_t stream,
         int device_ordinal)
@@ -1778,17 +2646,57 @@ namespace llaminar2
         (void)CUDADriverApi::instance();
     }
 
+    CUDAGraphCapture::CUDAGraphCapture(
+        cudaStream_t stream, int device_ordinal, NvidiaDeviceContext &owner)
+        : CUDAGraphCapture(stream, device_ordinal)
+    {
+        if (owner.deviceOrdinal() != device_ordinal)
+            throw std::invalid_argument("CUDA capture requires its exact worker device owner");
+        projection_context_lifetime_ = owner.retainProjectionContextOwner();
+        projection_owner_ = &owner;
+    }
+
+    void CUDAGraphCapture::releaseNativeCaptureSubmission()
+    {
+        cudaStreamCaptureStatus status{};
+        if (cudaStreamIsCapturing(stream_, &status) != cudaSuccess ||
+            status != cudaStreamCaptureStatusNone)
+        {
+            LOG_ERROR("[CUDAGraphCapture] Cannot prove native capture retired before projection resource release");
+            std::terminate();
+        }
+        const auto found = std::find(active_cuda_definitions.begin(), active_cuda_definitions.end(), this);
+        if (found == active_cuda_definitions.end()) std::terminate();
+        active_cuda_definitions.erase(found);
+        native_capture_active_ = false;
+        projection_submission_.reset();
+    }
+
     CUDAGraphCapture::~CUDAGraphCapture() { reset(); }
 
     CUDAGraphCapture::CUDAGraphCapture(CUDAGraphCapture &&other) noexcept
         : stream_(other.stream_), device_ordinal_(other.device_ordinal_),
           graph_(other.graph_), exec_(other.exec_), node_count_(other.node_count_),
+          compute_node_count_(other.compute_node_count_),
           resident_memory_bytes_(other.resident_memory_bytes_),
           ordered_timeline_timing_events_(
               std::move(other.ordered_timeline_timing_events_)),
           ordered_timeline_timing_pending_(
               other.ordered_timeline_timing_pending_)
     {
+        projection_owner_ = other.projection_owner_;
+        projection_context_lifetime_ = std::move(other.projection_context_lifetime_);
+        native_capture_active_ = std::exchange(other.native_capture_active_, false);
+        moveActiveCaptureRegistration(other);
+        deferred_launches_ = std::move(other.deferred_launches_);
+        lowered_live_launch_sites_ = std::exchange(other.lowered_live_launch_sites_, 0u);
+        definition_consumed_ = std::exchange(other.definition_consumed_, false);
+        if (other.projection_submission_)
+        {
+            projection_submission_.emplace(std::move(*other.projection_submission_));
+            other.projection_submission_.reset();
+        }
+        other.projection_owner_ = nullptr;
         timeline_recording_ = std::move(other.timeline_recording_);
         recording_role_ = other.recording_role_;
         fragment_state_ = other.fragment_state_;
@@ -1797,9 +2705,12 @@ namespace llaminar2
         fragment_nodes_ = std::move(other.fragment_nodes_);
         other.stream_ = nullptr;
         other.device_ordinal_ = -1;
+        definition_scope_=std::move(other.definition_scope_);
+        fragment_frontiers_=std::move(other.fragment_frontiers_);
         other.graph_ = nullptr;
         other.exec_ = nullptr;
         other.node_count_ = 0;
+        other.compute_node_count_ = 0u;
         other.resident_memory_bytes_ = 0u;
         other.ordered_timeline_timing_pending_ = false;
     }
@@ -1814,11 +2725,25 @@ namespace llaminar2
             graph_ = other.graph_;
             exec_ = other.exec_;
             node_count_ = other.node_count_;
+            compute_node_count_ = other.compute_node_count_;
             resident_memory_bytes_ = other.resident_memory_bytes_;
             ordered_timeline_timing_events_ =
                 std::move(other.ordered_timeline_timing_events_);
             ordered_timeline_timing_pending_ =
                 other.ordered_timeline_timing_pending_;
+            projection_owner_ = other.projection_owner_;
+            projection_context_lifetime_ = std::move(other.projection_context_lifetime_);
+            native_capture_active_ = std::exchange(other.native_capture_active_, false);
+            moveActiveCaptureRegistration(other);
+            deferred_launches_ = std::move(other.deferred_launches_);
+            lowered_live_launch_sites_ = std::exchange(other.lowered_live_launch_sites_, 0u);
+            definition_consumed_ = std::exchange(other.definition_consumed_, false);
+            if (other.projection_submission_)
+            {
+                projection_submission_.emplace(std::move(*other.projection_submission_));
+                other.projection_submission_.reset();
+            }
+            other.projection_owner_ = nullptr;
             timeline_recording_ = std::move(other.timeline_recording_);
             recording_role_ = other.recording_role_;
             fragment_state_ = other.fragment_state_;
@@ -1827,13 +2752,37 @@ namespace llaminar2
             fragment_nodes_ = std::move(other.fragment_nodes_);
             other.stream_ = nullptr;
             other.device_ordinal_ = -1;
+            definition_scope_=std::move(other.definition_scope_);
+            fragment_frontiers_=std::move(other.fragment_frontiers_);
             other.graph_ = nullptr;
             other.exec_ = nullptr;
             other.node_count_ = 0;
+            other.compute_node_count_ = 0u;
             other.resident_memory_bytes_ = 0u;
             other.ordered_timeline_timing_pending_ = false;
         }
         return *this;
+    }
+
+    std::size_t CUDAGraphCapture::enforceComputeNodeBudgetOrReset(
+        const char *operation,
+        std::span<const cudaGraphNode_t> selected_nodes)
+    {
+        try
+        {
+            const std::size_t compute_nodes =
+                detail::countAndEnforceRecordedGPUGraphComputeNodes<CUDAComputeNodeBudgetAPI>(
+                    graph_, "CUDA", operation, selected_nodes);
+            compute_node_count_ = compute_nodes;
+            return compute_nodes;
+        }
+        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        {
+            if (timeline_recording_ && recording_role_ == RecordingRole::Fragment)
+                timeline_recording_->state = OrderedTimelineRecording::State::Failed;
+            reset();
+            throw;
+        }
     }
 
     bool CUDAGraphCapture::activateOwner(const char *operation) const noexcept
@@ -1862,10 +2811,19 @@ namespace llaminar2
 
     bool CUDAGraphCapture::beginCapture()
     {
+        definition_scope_.reset();
+        fragment_frontiers_.clear();
         if (!activateOwner("beginCapture"))
             return false;
         if (recording_role_ == RecordingRole::Fragment && !timeline_recording_)
             return false;
+
+        if (native_capture_active_)
+            throw std::logic_error("CUDA native capture cannot begin twice");
+        std::optional<GPUProjectionSubmission> submission;
+        if (projection_owner_)
+            submission.emplace(projection_owner_->acquireProjectionSubmission(
+                stream_, GPUProjectionSubmissionKind::Capture));
 
         if (timeline_recording_)
         {
@@ -1888,11 +2846,16 @@ namespace llaminar2
                           << cudaGetErrorString(error));
                 return false;
             }
+            native_capture_active_ = true;
+            active_cuda_definitions.push_back(this);
+            if (submission) projection_submission_.emplace(std::move(*submission));
             fragment_state_ = FragmentState::Recording;
             timeline_recording_->state = OrderedTimelineRecording::State::Recording;
             return true;
         }
 
+        deferred_launches_.clear();
+        definition_consumed_ = false;
         // Destroy any previous graph (but keep exec_ for tryUpdate)
         if (graph_)
         {
@@ -1915,11 +2878,65 @@ namespace llaminar2
             LOG_ERROR("[CUDAGraphCapture] cudaStreamBeginCapture failed: " << cudaGetErrorString(err));
             return false;
         }
+        native_capture_active_ = true;
+        active_cuda_definitions.push_back(this);
+        if (submission) projection_submission_.emplace(std::move(*submission));
+        return true;
+    }
+
+    bool CUDAGraphCapture::appendActiveCaptureChild(const IGPUGraphCapture &child)
+    {
+        const auto *recorded = dynamic_cast<const CUDAGraphCapture *>(&child);
+        if (!native_capture_active_ || !recorded || recorded == this ||
+            recorded->device_ordinal_ != device_ordinal_ || recorded->projection_owner_ != projection_owner_ ||
+            recorded->recording_role_ != RecordingRole::Owner || recorded->native_capture_active_ ||
+            !recorded->graph_ || !recorded->node_count_ || recorded->exec_ ||
+            !activateOwner("appendActiveCaptureChild"))
+            return false;
+
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        unsigned long long capture_id = 0;
+        cudaGraph_t destination = nullptr;
+        const cudaGraphNode_t *dependencies = nullptr;
+        const cudaGraphEdgeData *edge_data = nullptr;
+        std::size_t count = 0;
+        const auto query = cudaStreamGetCaptureInfo(stream_, &status, &capture_id,
+            &destination, &dependencies, &edge_data, &count);
+        if (query != cudaSuccess || status != cudaStreamCaptureStatusActive || !capture_id ||
+            !destination || destination == recorded->graph_ || (graph_ && destination != graph_) ||
+            (count && !dependencies))
+        {
+            LOG_ERROR("[CUDAGraphCapture] Shared child could not resolve its active stream frontier: "
+                      << cudaGetErrorString(query));
+            return false;
+        }
+        // A child has one ordinary entry. Do not reinterpret programmatic
+        // launch/partial completion edges as full-memory dependencies.
+        for (std::size_t i = 0; edge_data && i < count; ++i)
+        {
+            const auto &edge = edge_data[i];
+            if (edge.from_port || edge.to_port || edge.type ||
+                std::any_of(edge.reserved, edge.reserved + sizeof(edge.reserved), [](auto byte) { return byte != 0; }))
+            {
+                LOG_ERROR("[CUDAGraphCapture] Shared child requires full-completion frontier edges");
+                return false;
+            }
+        }
+        cudaGraphNode_t node = nullptr;
+        auto result = importKernelLaunchTemplate(&node, destination, dependencies, count, *recorded);
+        if (result == cudaSuccess && node)
+            result = cudaStreamUpdateCaptureDependencies(stream_, &node, nullptr, 1u, cudaStreamSetCaptureDependencies);
+        if (result != cudaSuccess || !node)
+        {
+            LOG_ERROR("[CUDAGraphCapture] Shared child frontier import failed: " << cudaGetErrorString(result));
+            return false;
+        }
         return true;
     }
 
     bool CUDAGraphCapture::endCapture()
     {
+        if (!native_capture_active_) return false;
         if (!activateOwner("endCapture"))
             return false;
         if (recording_role_ == RecordingRole::Fragment && !timeline_recording_)
@@ -1943,6 +2960,7 @@ namespace llaminar2
             else if (error == cudaSuccess)
                 error = cudaErrorInvalidValue;
             const auto end_error = cudaStreamEndCapture(stream_, &captured);
+            releaseNativeCaptureSubmission();
             if (error == cudaSuccess)
                 error = end_error;
             if (error != cudaSuccess || captured != graph_)
@@ -1977,10 +2995,12 @@ namespace llaminar2
             node_count_ = fragment_nodes_.size();
             fragment_state_ = FragmentState::Recorded;
             timeline_recording_->state = OrderedTimelineRecording::State::Open;
+            (void)enforceComputeNodeBudgetOrReset("endCapture(fragment)", fragment_nodes_);
             return true;
         }
 
         cudaError_t err = cudaStreamEndCapture(stream_, &graph_);
+        releaseNativeCaptureSubmission();
         if (err != cudaSuccess)
         {
             LOG_ERROR("[CUDAGraphCapture] cudaStreamEndCapture failed: " << cudaGetErrorString(err));
@@ -1993,17 +3013,44 @@ namespace llaminar2
             return false;
         }
 
-        // Cache node count
+        // Cache node count and enforce hard compute-node ceiling before exposing graph.
         size_t count = 0;
         err = cudaGraphGetNodes(graph_, nullptr, &count);
         if (err == cudaSuccess)
         {
             node_count_ = count;
         }
-        LOG_DEBUG("[CUDAGraphCapture] Captured graph with " << node_count_ << " nodes");
+        (void)enforceComputeNodeBudgetOrReset("endCapture");
+        LOG_DEBUG("[CUDAGraphCapture] Captured graph with " << node_count_ << " nodes ("
+                  << compute_node_count_ << " compute)");
         return true;
     }
 
+    bool CUDAGraphCapture::prepareRuntimeContextStorage(
+        const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    {
+        if (recording_role_ != RecordingRole::Owner || !graph_ || exec_ ||
+            !activateOwner("prepareRuntimeContextStorage")) return false;
+        std::vector<GPUGraphKernelNodeInfo> kernels;
+        std::string error;
+        if (!inspectKernelNodes(kernels, &error))
+            throw std::runtime_error("CUDA context requirement inspection failed: " + error);
+        std::size_t required = 0u;
+        for (const auto &kernel : kernels)
+            required = std::max(required, kernel.local_memory_bytes_per_thread);
+        auto *backend = dynamic_cast<CUDABackend *>(getBackendFor(DeviceId::cuda(device_ordinal_)));
+        if (!backend) throw std::runtime_error("CUDA captured-context preparation lost its owning backend");
+        backend->prepareNativeExecutionContextStorage(required, device_ordinal_, stream_, memory);
+        return true;
+    }
+
+    /**
+     * @brief Compile one sealed owner's exact DAG, preserving all ordering.
+     * @return False on invalid ownership or any native compilation failure.
+     *
+     * Dependency simplification is cold, owner-only work. Fragments cannot
+     * mutate shared timeline storage; replay and request reset never run it.
+     */
     bool CUDAGraphCapture::instantiate()
     {
         if (recording_role_ == RecordingRole::Fragment)
@@ -2032,7 +3079,24 @@ namespace llaminar2
                 return false;
             }
             exec_ = nullptr;
+            lowered_live_launch_sites_ = 0u;
             resident_memory_bytes_ = 0u;
+        }
+
+        // Enforce compute-node budget outside dependency-reduction try/catch so
+        // GPUGraphComputeNodeBudgetExceededError always propagates fatally.
+        (void)enforceComputeNodeBudgetOrReset("instantiate");
+
+        try
+        {
+            const auto reduced = detail::reduceNativeGraphDependencies<CUDADependencyReductionAPI>(graph_);
+            LOG_DEBUG("[CUDAGraphCapture] Dependency reduction nodes=" << reduced.nodes
+                      << " edges=" << reduced.edges << " removed=" << reduced.removed);
+        }
+        catch (const std::exception &error)
+        {
+            LOG_ERROR("[CUDAGraphCapture] Cannot compile native dependency DAG: " << error.what());
+            return false;
         }
 
         /*
@@ -2049,6 +3113,7 @@ namespace llaminar2
          * headers retain the bounded diagnostic buffer because they cannot
          * express node-priority instantiation.
          */
+        const auto live_launch_pool_quote = liveLaunchReservationBytes();
         cudaGraphNode_t error_node = nullptr;
         std::array<char, 8192> instantiate_log{};
         std::size_t free_bytes_before = 0u;
@@ -2064,8 +3129,9 @@ namespace llaminar2
             return false;
         }
 #if CUDART_VERSION >= 11040
-        cudaError_t err = cudaGraphInstantiateWithFlags(
-            &exec_, graph_, cudaGraphInstantiateFlagUseNodePriority);
+        cudaError_t err = deferredLaunchSites().empty()
+            ? cudaGraphInstantiateWithFlags(&exec_, graph_, cudaGraphInstantiateFlagUseNodePriority)
+            : instantiateDeferredLaunches();
 #else
         cudaError_t err = cudaGraphInstantiate(
             &exec_,
@@ -2092,6 +3158,18 @@ namespace llaminar2
             exec_ = nullptr;
             return false;
         }
+        if (timeline_recording_ && timeline_recording_->requires_device_node_upload)
+        {
+            err = cudaGraphUpload(exec_, stream_);
+            if (err != cudaSuccess)
+            {
+                LOG_ERROR("[CUDAGraphCapture] Cannot upload the device-updatable timeline: " << cudaGetErrorString(err));
+                if (cudaGraphExecDestroy(exec_) != cudaSuccess)
+                    std::terminate();
+                exec_ = nullptr;
+                return false;
+            }
+        }
         std::size_t free_bytes_after = 0u;
         std::size_t total_bytes_after = 0u;
         const cudaError_t memory_after_status = cudaMemGetInfo(
@@ -2113,6 +3191,7 @@ namespace llaminar2
                     << cudaGetErrorString(destroy_error));
             }
             exec_ = nullptr;
+            lowered_live_launch_sites_ = 0u;
             return false;
         }
         /*
@@ -2132,12 +3211,16 @@ namespace llaminar2
                 ? free_bytes_before - free_bytes_after
                 : 0u;
         resident_memory_bytes_ = resident_delta_bytes;
+        if (PerfStatsCollector::isRecordFamilyEnabled("forward_graph", "cuda_lowered_arrival_sites"))
+            PerfStatsCollector::addCounter("forward_graph", "cuda_lowered_arrival_sites",
+                static_cast<double>(lowered_live_launch_sites_), "graph_setup",
+                DeviceId::cuda(device_ordinal_).toString());
         LOG_DEBUG(
             "[CUDAGraphCapture] Instantiated graph executable ("
             << node_count_
             << " nodes, captured node priorities requested, resident_delta_bytes="
-            << resident_delta_bytes
-            << ", free_bytes_after=" << free_bytes_after << ")");
+            << resident_delta_bytes << ", live_launch_pool_quote_bytes="
+            << live_launch_pool_quote << ", free_bytes_after=" << free_bytes_after << ")");
         return true;
     }
 
@@ -2151,9 +3234,9 @@ namespace llaminar2
         if (!activateOwner("launchOnStream"))
             return false;
 
-        if (!exec_ || !stream)
+        if (!exec_ || !stream || (lowered_live_launch_sites_ != 0u && stream != stream_))
         {
-            LOG_ERROR("[CUDAGraphCapture] Cannot launch: executable or explicit stream is missing");
+            LOG_ERROR("[CUDAGraphCapture] Cannot launch: executable or its exact admitted submission stream is missing");
             return false;
         }
         cudaError_t err = cudaGraphLaunch(
@@ -2263,7 +3346,7 @@ namespace llaminar2
                 ordered_fragments[fragment_index];
             const DeviceControlledFragmentAppendResult appended =
                 appendDeviceControlledFragment(
-                    graph_,
+                    *this, graph_,
                     transaction_tail,
                     fragment,
                     *validated_fragments[fragment_index]);
@@ -2278,6 +3361,7 @@ namespace llaminar2
         if (error != cudaSuccess)
             return fail("cudaGraphGetNodes", error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildDeviceControlledTransaction");
         LOG_DEBUG("[CUDAGraphCapture] Built one-shot device-controlled transaction"
                   << " parent_nodes=" << node_count_
                   << " fragments=" << ordered_fragments.size()
@@ -2305,7 +3389,9 @@ namespace llaminar2
             timeline_recording_ = std::move(recording);
             graph_ = timeline_recording_->graph;
         }
-        auto fragment = std::make_unique<CUDAGraphCapture>(stream_, device_ordinal_);
+        auto fragment = projection_owner_
+            ? std::make_unique<CUDAGraphCapture>(stream_, device_ordinal_, *projection_owner_)
+            : std::make_unique<CUDAGraphCapture>(stream_, device_ordinal_);
         fragment->timeline_recording_ = timeline_recording_;
         fragment->recording_role_ = RecordingRole::Fragment;
         fragment->graph_ = graph_;
@@ -2379,6 +3465,8 @@ namespace llaminar2
         if (timeline_recording_ &&
             recorded_fragments.size() != timeline_recording_->fragment_count)
             return false;
+        definition_scope_.reset();
+        fragment_frontiers_.clear();
         if (!timeline_recording_)
             reset();
         cudaError_t runtime_error = timeline_recording_ ? cudaSuccess :
@@ -2456,12 +3544,12 @@ namespace llaminar2
                 else
                 {
                 cudaGraphNode_t node = nullptr;
-                runtime_error = cudaGraphAddChildGraphNode(
+                runtime_error = importKernelLaunchTemplate(
                     &node,
                     graph_,
                     tail ? &tail : nullptr,
                     tail ? 1u : 0u,
-                    fragments[index]->graph());
+                    *fragments[index]);
                 if (runtime_error != cudaSuccess)
                 {
                     // A fragment name ties a native composition error back to
@@ -2500,6 +3588,8 @@ namespace llaminar2
                 }
                 tail = node;
                 }
+                fragment_frontiers_.remember(fragments[index],fragments[index]->definitionScope(),
+                    fragments[index]->graph(),fragments[index]->nodeCount(),std::span<const cudaGraphNode_t>(&tail,1));
             }
             else
             {
@@ -2554,6 +3644,7 @@ namespace llaminar2
         if (runtime_error != cudaSuccess)
             return failRuntime("cudaGraphGetNodes", runtime_error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildOrderedTimelineTransaction");
         if (timeline_recording_)
         {
             timeline_recording_->state = OrderedTimelineRecording::State::Sealed;
@@ -2590,6 +3681,92 @@ namespace llaminar2
         };
     }
 
+    bool CUDAGraphCapture::appendFiniteBodyAfterCapturedFragment(
+        const IGPUGraphCapture& producer, const IGPUGraphCapture& body)
+    {
+        const std::array<const IGPUGraphCapture*, 1> producers{&producer};
+        return appendFiniteBodyAfterCapturedFragment(producers, body);
+    }
+
+    bool CUDAGraphCapture::appendFiniteBodyAfterCapturedFragment(
+        std::span<const IGPUGraphCapture* const> producers, const IGPUGraphCapture& body)
+    {
+        if (!activateOwner("appendFiniteBodyAfterCapturedFragment") || !graph_ || exec_ ||
+            !node_count_ || native_capture_active_ || recording_role_ != RecordingRole::Owner || producers.empty()) return false;
+        const auto* auxiliary = dynamic_cast<const CUDAGraphCapture*>(&body);
+        if (!auxiliary || auxiliary == this || auxiliary->deviceOrdinal() != device_ordinal_ ||
+            auxiliary->projection_owner_ != projection_owner_ || !auxiliary->graph() ||
+            auxiliary->graph() == graph_ || !auxiliary->nodeCount() || auxiliary->hasExecutable() ||
+            auxiliary->native_capture_active_ || auxiliary->recording_role_ != RecordingRole::Owner ||
+            fragment_frontiers_.alreadyAttached(auxiliary, auxiliary->definitionScope(), auxiliary->graph())) return false;
+
+        using Definition = typename decltype(fragment_frontiers_)::Definition;
+        std::vector<Definition> original_definitions;
+        for (const auto* producer : producers)
+        {
+            const auto* original = dynamic_cast<const CUDAGraphCapture*>(producer);
+            if (!original || original == this || original == auxiliary ||
+                original->deviceOrdinal() != device_ordinal_ || original->projection_owner_ != projection_owner_ ||
+                !original->graph() || !original->nodeCount() || original->hasExecutable() ||
+                original->native_capture_active_) return false;
+            original_definitions.push_back({original, original->definition_scope_, original->graph(), original->nodeCount()});
+        }
+        const auto frontier = fragment_frontiers_.requireJoined(original_definitions);
+        if (frontier.empty()) return false;
+        // Only these exact original exits gate the new body. Existing later
+        // main units remain independent; normal parent completion joins every
+        // finite child. Retaining the actual child exit permits the next body
+        // to join prior local Retire with genuine accepted-history publication.
+        const auto result = detail::appendNativeFiniteBodyAfterFrontier<CUDAParallelGraphAPI>(graph_, auxiliary->graph(), frontier,
+            [&](auto *node, auto graph, const cudaGraphNode_t *deps, auto count, auto) {
+                return importKernelLaunchTemplate(node, graph, deps, count, *auxiliary);
+            });
+        if (result.error != cudaSuccess)
+        {
+            LOG_ERROR("[CUDAGraphCapture] Finite producer attachment failed operation=" << result.operation
+                      << " error=" << cudaGetErrorString(result.error));
+            return false;
+        }
+        definition_scope_.reset();
+        fragment_frontiers_.attached(auxiliary, auxiliary->definitionScope(), auxiliary->graph(),
+            auxiliary->nodeCount(), result.appended_exit);
+        std::size_t count = 0;
+        if (cudaGraphGetNodes(graph_, nullptr, &count) != cudaSuccess) return false;
+        node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("appendFiniteBodyAfterCapturedFragment");
+        return true;
+    }
+
+    bool CUDAGraphCapture::appendFiniteBodySiblings(std::span<const IGPUGraphCapture* const> originals)
+    {
+        if(!activateOwner("appendFiniteBodySiblings") || !graph_ || exec_ || !node_count_ || native_capture_active_ || recording_role_ != RecordingRole::Owner || originals.empty())return false;
+        cudaStreamCaptureStatus status{};
+        if(cudaStreamIsCapturing(stream_,&status)!=cudaSuccess || status!=cudaStreamCaptureStatusNone)return false;
+        std::vector<cudaGraph_t> siblings;siblings.reserve(originals.size());
+        std::vector<const CUDAGraphCapture *> sources;sources.reserve(originals.size());
+        for(const auto* original:originals){
+            const auto* sibling=dynamic_cast<const CUDAGraphCapture*>(original);
+            if(!sibling || sibling==this || sibling->deviceOrdinal()!=device_ordinal_ ||
+               sibling->recording_role_!=RecordingRole::Owner || !sibling->graph() || sibling->graph()==graph_ || !sibling->nodeCount() || sibling->hasExecutable() || sibling->native_capture_active_ ||
+               std::find(siblings.begin(),siblings.end(),sibling->graph())!=siblings.end())return false;
+            siblings.push_back(sibling->graph());
+            sources.push_back(sibling);
+        }
+        const auto result=detail::appendNativeFiniteBodySiblings<CUDAParallelGraphAPI>(graph_,siblings,
+            [&](auto *node, auto graph, const cudaGraphNode_t *deps, auto count, auto source) {
+                const auto index = std::find(siblings.begin(), siblings.end(), source) - siblings.begin();
+                return importKernelLaunchTemplate(node, graph, deps, count, *sources.at(index));
+            });
+        if(result.error!=cudaSuccess){
+            LOG_ERROR("[CUDAGraphCapture] Finite sibling assembly failed operation="<<result.operation<<" error="<<cudaGetErrorString(result.error));
+            return false;
+        }
+        std::size_t count=0;if(cudaGraphGetNodes(graph_,nullptr,&count)!=cudaSuccess)return false;
+        node_count_=count;
+        (void)enforceComputeNodeBudgetOrReset("appendFiniteBodySiblings");
+        return true;
+    }
+
     bool CUDAGraphCapture::appendParallelBranch(
         const GPUCapturedParallelBranch &branch)
     {
@@ -2608,6 +3785,8 @@ namespace llaminar2
         }
         const IGPUGraphCapture *sources[] = {&branch.open, &branch.worker, &branch.close};
         std::array<cudaGraph_t, 3> fragments{};
+        std::vector<const CUDAGraphCapture *> import_sources;
+        import_sources.reserve(fragments.size() + branch.body_siblings.size());
         for (std::size_t i = 0u; i < fragments.size(); ++i)
         {
             const auto *source = dynamic_cast<const CUDAGraphCapture *>(sources[i]);
@@ -2619,8 +3798,34 @@ namespace llaminar2
                 return false;
             }
             fragments[i] = source->graph();
+            import_sources.push_back(source);
         }
-        const auto result = detail::appendNativeParallelBranch<CUDAParallelGraphAPI>(graph_, fragments);
+        // Every finite sibling is a cold original definition. Reject aliases
+        // of Open/progress/Close: a progress-as-body alias would make Close
+        // wait for the very worker whose device loop waits for Close.
+        std::vector<cudaGraph_t> siblings;
+        siblings.reserve(branch.body_siblings.size());
+        for (const auto* original : branch.body_siblings)
+        {
+            const auto* sibling = dynamic_cast<const CUDAGraphCapture*>(original);
+            if (!sibling || sibling == this || sibling->deviceOrdinal() != device_ordinal_ ||
+                !sibling->graph() || sibling->graph() == graph_ || !sibling->nodeCount() || sibling->hasExecutable() ||
+                std::find(fragments.begin(), fragments.end(), sibling->graph()) != fragments.end() ||
+                std::find(siblings.begin(), siblings.end(), sibling->graph()) != siblings.end())
+            {
+                LOG_ERROR("[CUDAGraphCapture] Finite body sibling has incompatible original graph ownership");
+                return false;
+            }
+            siblings.push_back(sibling->graph());
+            import_sources.push_back(sibling);
+        }
+        const auto result = detail::appendNativeParallelBranch<CUDAParallelGraphAPI>(graph_, fragments, siblings,
+            [&](auto *node, auto graph, const cudaGraphNode_t *deps, auto count, auto source) {
+                const auto found = std::find_if(import_sources.begin(), import_sources.end(),
+                    [&](const auto *candidate) { return candidate->graph() == source; });
+                if (found == import_sources.end()) return cudaErrorInvalidValue;
+                return importKernelLaunchTemplate(node, graph, deps, count, **found);
+            });
         if (result.error != cudaSuccess)
         {
             LOG_ERROR("[CUDAGraphCapture] Parallel graph assembly failed operation=" <<
@@ -2631,6 +3836,7 @@ namespace llaminar2
         if (cudaGraphGetNodes(graph_, nullptr, &count) != cudaSuccess)
             return false;
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("appendParallelBranch");
         return true;
     }
 
@@ -2717,7 +3923,7 @@ namespace llaminar2
                       << " predicate_valid=" << predicate.valid());
             return false;
         }
-        if (!validateLoopEntry(*this, program.entry) ||
+        if (!validateLoopEntry(*this, program.entry) || !validateLoopEntry(*this, program.terminal) ||
             !validateLoopInitialization(*this, program.initialization))
             return false;
 
@@ -2829,7 +4035,7 @@ namespace llaminar2
         predicate_params.kernelParams = kernel_args;
         predicate_params.extra = nullptr;
 
-        const auto prelude = appendLoopPrelude(graph_, predicate, predicate_params, program);
+        const auto prelude = appendLoopPrelude(*this, graph_, predicate, predicate_params, program);
         if (!prelude.succeeded()) return fail(prelude.operation, prelude.error);
         const cudaGraphNode_t initial_predicate_node = prelude.tail;
 
@@ -2856,28 +4062,61 @@ namespace llaminar2
             reset();
             return false;
         }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            graph_,
+            conditional_node,
+            detail::GPUGraphNodeCategory::ConditionalWhile,
+            conditional_params.conditional.phGraph_out,
+            conditional_params.conditional.size);
 
         cudaGraph_t loop_body = conditional_params.conditional.phGraph_out[0];
         cudaGraphNode_t transaction_tail = nullptr;
         size_t conditional_fragment_count = 0;
-        for (size_t fragment_index = 0;
-             fragment_index < ordered_body_fragments.size();
-             ++fragment_index)
+        size_t fragment_index = 0;
+        while (fragment_index < ordered_body_fragments.size())
         {
             const DeviceControlledLoopFragment &fragment =
                 ordered_body_fragments[fragment_index];
+            if (isDeviceWordConditional(fragment.execution))
+            {
+                const size_t group_begin = fragment_index;
+                size_t group_end = group_begin;
+                while (group_end < ordered_body_fragments.size() &&
+                       ordered_body_fragments[group_end].execution ==
+                           fragment.execution &&
+                       ordered_body_fragments[group_end].condition_word_device ==
+                           fragment.condition_word_device)
+                {
+                    ++group_end;
+                }
+                const DeviceControlledFragmentAppendResult appended =
+                    appendDeviceControlledWordGroup(
+                        *this,
+                        loop_body,
+                        transaction_tail,
+                        fragment,
+                        std::span<const CUDAGraphCapture *const>(
+                            validated_fragments.data() + group_begin,
+                            group_end - group_begin));
+                if (!appended.succeeded())
+                    return fail(appended.operation, appended.error);
+                transaction_tail = appended.tail;
+                conditional_fragment_count += (group_end - group_begin);
+                fragment_index = group_end;
+                continue;
+            }
             const CUDAGraphCapture *cuda_fragment =
                 validated_fragments[fragment_index];
             const DeviceControlledFragmentAppendResult appended =
                 appendDeviceControlledFragment(
-                    loop_body,
+                    *this, loop_body,
                     transaction_tail,
                     fragment,
                     *cuda_fragment);
             if (!appended.succeeded())
                 return fail(appended.operation, appended.error);
             transaction_tail = appended.tail;
-            conditional_fragment_count += isDeviceWordConditional(fragment.execution) ? 1u : 0u;
+            ++fragment_index;
         }
 
         cudaGraphNode_t predicate_node = nullptr;
@@ -2890,11 +4129,15 @@ namespace llaminar2
         if (error != cudaSuccess)
             return fail("cudaGraphAddKernelNode(loop predicate)", error);
 
+        const auto terminal=appendLoopEntry(*this, graph_,conditional_node,program.terminal);
+        if(!terminal.succeeded())return fail(terminal.operation,terminal.error);
+
         size_t count = 0;
         error = cudaGraphGetNodes(graph_, nullptr, &count);
         if (error != cudaSuccess)
             return fail("cudaGraphGetNodes", error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildDeviceControlledWhileLoop");
         LOG_DEBUG("[CUDAGraphCapture] Built device-controlled WHILE graph"
                   << " parent_nodes=" << node_count_
                   << " initialization_fragments=" << program.initialization.size()
@@ -2993,9 +4236,7 @@ namespace llaminar2
                 return false;
             }
 
-            if (fragment.execution ==
-                DeviceControlledLoopFragmentExecution::
-                    IfDeviceSelectorAtLeast)
+            if (isSelectorThresholdConditional(fragment.execution))
             {
                 if (selector_region_closed ||
                     fragment.minimum_selector <=
@@ -3049,7 +4290,7 @@ namespace llaminar2
             LOG_ERROR("[CUDAGraphCapture] Selector/WHILE transaction has no selector-gated prefix groups");
             return false;
         }
-        if (!validateLoopEntry(*this, program.entry) ||
+        if (!validateLoopEntry(*this, program.entry) || !validateLoopEntry(*this, program.terminal) ||
             !validateLoopInitialization(*this, program.initialization))
             return false;
 
@@ -3103,7 +4344,7 @@ namespace llaminar2
         predicate_params.kernelParams = predicate_args;
         predicate_params.extra = nullptr;
 
-        const auto prelude = appendLoopPrelude(graph_, predicate, predicate_params, program);
+        const auto prelude = appendLoopPrelude(*this, graph_, predicate, predicate_params, program);
         if (!prelude.succeeded()) return fail(prelude.operation, prelude.error);
         const cudaGraphNode_t initial_predicate_node = prelude.tail;
 
@@ -3130,6 +4371,12 @@ namespace llaminar2
             reset();
             return false;
         }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            graph_,
+            while_node,
+            detail::GPUGraphNodeCategory::ConditionalWhile,
+            while_params.conditional.phGraph_out,
+            while_params.conditional.size);
 
         cudaGraph_t loop_body = while_params.conditional.phGraph_out[0];
         cudaGraphConditionalHandle transaction_condition = 0;
@@ -3218,6 +4465,12 @@ namespace llaminar2
             reset();
             return false;
         }
+        CudaConditionalNodeRegistry::instance().registerNode(
+            graph_,
+            transaction_if_node,
+            detail::GPUGraphNodeCategory::ConditionalIf,
+            transaction_if_params.conditional.phGraph_out,
+            transaction_if_params.conditional.size);
 
         cudaGraph_t transaction_graph =
             transaction_if_params.conditional.phGraph_out[0];
@@ -3227,13 +4480,38 @@ namespace llaminar2
         {
             const DeviceControlledLoopFragment &fragment =
                 ordered_body_fragments[fragment_index];
-            if (fragment.execution !=
-                DeviceControlledLoopFragmentExecution::
-                    IfDeviceSelectorAtLeast)
+            if (!isSelectorThresholdConditional(fragment.execution))
             {
+                if (isDeviceWordConditional(fragment.execution))
+                {
+                    const size_t group_begin = fragment_index;
+                    size_t group_end = group_begin;
+                    while (group_end < ordered_body_fragments.size() &&
+                           ordered_body_fragments[group_end].execution ==
+                               fragment.execution &&
+                           ordered_body_fragments[group_end].condition_word_device ==
+                               fragment.condition_word_device)
+                    {
+                        ++group_end;
+                    }
+                    const DeviceControlledFragmentAppendResult appended =
+                        appendDeviceControlledWordGroup(
+                            *this,
+                            transaction_graph,
+                            transaction_tail,
+                            fragment,
+                            std::span<const CUDAGraphCapture *const>(
+                                validated_fragments.data() + group_begin,
+                                group_end - group_begin));
+                    if (!appended.succeeded())
+                        return fail(appended.operation, appended.error);
+                    transaction_tail = appended.tail;
+                    fragment_index = group_end;
+                    continue;
+                }
                 const DeviceControlledFragmentAppendResult appended =
                     appendDeviceControlledFragment(
-                        transaction_graph,
+                        *this, transaction_graph,
                         transaction_tail,
                         fragment,
                         *validated_fragments[fragment_index]);
@@ -3245,14 +4523,17 @@ namespace llaminar2
             }
 
             const int threshold = fragment.minimum_selector;
+            const auto group_execution = fragment.execution;
+            const uint32_t *group_gate_word_arg = fragment.condition_word_device;
             const size_t group_begin = fragment_index;
             size_t group_end = group_begin;
             while (group_end < ordered_body_fragments.size() &&
                    ordered_body_fragments[group_end].execution ==
-                       DeviceControlledLoopFragmentExecution::
-                           IfDeviceSelectorAtLeast &&
+                       group_execution &&
                    ordered_body_fragments[group_end].minimum_selector ==
-                       threshold)
+                       threshold &&
+                   ordered_body_fragments[group_end].condition_word_device ==
+                       group_gate_word_arg)
             {
                 ++group_end;
             }
@@ -3284,7 +4565,8 @@ namespace llaminar2
                 &selector_minimum_arg,
                 &selector_maximum_arg,
                 &selector_invalid_error_arg,
-                &group_threshold_arg};
+                &group_threshold_arg,
+                &group_gate_word_arg};
 
             cudaKernelNodeParams group_condition_params{};
             group_condition_params.func = reinterpret_cast<void *>(
@@ -3332,6 +4614,12 @@ namespace llaminar2
                 reset();
                 return false;
             }
+            CudaConditionalNodeRegistry::instance().registerNode(
+                graph_,
+                group_if_node,
+                detail::GPUGraphNodeCategory::ConditionalIf,
+                group_if_params.conditional.phGraph_out,
+                group_if_params.conditional.size);
 
             cudaGraph_t group_graph =
                 group_if_params.conditional.phGraph_out[0];
@@ -3341,12 +4629,12 @@ namespace llaminar2
                  ++grouped)
             {
                 cudaGraphNode_t child_node = nullptr;
-                error = cudaGraphAddChildGraphNode(
+                error = importKernelLaunchTemplate(
                     &child_node,
                     group_graph,
                     group_tail ? &group_tail : nullptr,
                     group_tail ? 1 : 0,
-                    validated_fragments[grouped]->graph());
+                    *validated_fragments[grouped]);
                 if (error != cudaSuccess)
                 {
                     return fail(
@@ -3370,11 +4658,15 @@ namespace llaminar2
         if (error != cudaSuccess)
             return fail("cudaGraphAddKernelNode(loop predicate)", error);
 
+        const auto terminal=appendLoopEntry(*this, graph_,while_node,program.terminal);
+        if(!terminal.succeeded())return fail(terminal.operation,terminal.error);
+
         size_t count = 0;
         error = cudaGraphGetNodes(graph_, nullptr, &count);
         if (error != cudaSuccess)
             return fail("cudaGraphGetNodes", error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildDeviceControlledSelectorWhileLoop");
         LOG_DEBUG("[CUDAGraphCapture] Built device-controlled selector/WHILE graph"
                   << " parent_nodes=" << node_count_
                   << " fragments=" << ordered_body_fragments.size()
@@ -3402,6 +4694,9 @@ namespace llaminar2
         {
             return GraphUpdateResult::Failed;
         }
+
+        // Enforce Layer-1 compute-node budget before transplanting into executable.
+        (void)enforceComputeNodeBudgetOrReset("tryUpdate");
 
         // Use 4-arg version with cudaGraphExecUpdateResult for CUDA 10-12 compatibility
         cudaGraphExecUpdateResult update_result = cudaGraphExecUpdateError;
@@ -3435,6 +4730,36 @@ namespace llaminar2
     size_t CUDAGraphCapture::nodeCount() const
     {
         return node_count_;
+    }
+
+    bool CUDAGraphCapture::inspectFlatGraphStructure(const GPUFlatGraphLimits& limits,
+        std::span<std::byte> scratch,GPUFlatGraphStructure& observed,std::string* error)const
+    {
+        observed={};if(error)error->clear();
+        if(!activateOwner("inspectFlatGraphStructure") || !graph_){
+            if(error)*error="Flat graph inspection lost its original backend owner/definition";
+            return false;
+        }
+        struct API {
+            using Node=cudaGraphNode_t;
+            cudaGraph_t graph;
+            bool nodes(Node* values,std::size_t* count){return cudaGraphGetNodes(graph,values,count)==cudaSuccess;}
+            bool edges(Node* from,Node* to,std::size_t* count){return cudaGraphGetEdges(graph,from,to,nullptr,count)==cudaSuccess;}
+            bool kind(Node node,GPUFlatGraphNodeKind& value){
+                cudaGraphNodeType native;
+                if(cudaGraphNodeGetType(node,&native)!=cudaSuccess)return false;
+                switch(native){
+                case cudaGraphNodeTypeKernel:value=GPUFlatGraphNodeKind::Kernel;return true;
+                case cudaGraphNodeTypeMemcpy:value=GPUFlatGraphNodeKind::Copy;return true;
+                case cudaGraphNodeTypeMemset:value=GPUFlatGraphNodeKind::Set;return true;
+                case cudaGraphNodeTypeEmpty:value=GPUFlatGraphNodeKind::Empty;return true;
+                case cudaGraphNodeTypeWaitEvent:value=GPUFlatGraphNodeKind::EventWait;return true;
+                case cudaGraphNodeTypeEventRecord:value=GPUFlatGraphNodeKind::EventRecord;return true;
+                default:return false;
+                }
+            }
+        } api{graph_};
+        return detail::inspectFlatGraph(api,limits,scratch,observed,error);
     }
 
     bool CUDAGraphCapture::validateFlatHelperNodeKinds(std::string *error) const
@@ -3526,22 +4851,60 @@ namespace llaminar2
         ordered_timeline_timing_pending_ = false;
     }
 
+    /**
+     * @brief Destroy original native handles before clearing ownership/accounting state.
+     * @note Failed activation or native teardown is fatal: returning would let an
+     * enclosing PMA retirement owner falsely publish successful handle destruction.
+     */
     void CUDAGraphCapture::reset()
     {
+        definition_scope_.reset();
+        fragment_frontiers_.clear();
+        if (native_capture_active_)
+        {
+            // Invalidated capture still must leave native capture before its
+            // side streams may be used by a different submission owner. Abort
+            // directly instead of calling endCapture() so teardown never throws.
+            if (!activateOwner("abortCapture"))
+                std::terminate();
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(stream_, &abandoned);
+            releaseNativeCaptureSubmission();
+            if (abandoned && (!timeline_recording_ || abandoned != graph_))
+            {
+                CudaConditionalNodeRegistry::instance().unregisterGraph(abandoned);
+                if (cudaGraphDestroy(abandoned) != cudaSuccess)
+                    std::terminate();
+            }
+            if (native_capture_active_)
+                std::terminate();
+        }
         if ((exec_ || graph_) && device_ordinal_ >= 0)
         {
-            CUDA_WARN_IF_FAIL(cudaSetDevice(device_ordinal_));
+            if(cudaSetDevice(device_ordinal_)!=cudaSuccess) {
+                LOG_ERROR("[CUDAGraphCapture] Cannot activate original graph owner before teardown");
+                std::terminate();
+            }
         }
         if (exec_)
         {
-            CUDA_WARN_IF_FAIL(cudaGraphExecDestroy(exec_));
+            if(cudaGraphExecDestroy(exec_)!=cudaSuccess) {
+                LOG_ERROR("[CUDAGraphCapture] Native executable teardown failed before handle/accounting release");
+                std::terminate();
+            }
             exec_ = nullptr;
         }
         resident_memory_bytes_ = 0u;
         if (graph_)
         {
             if (!timeline_recording_)
-                CUDA_WARN_IF_FAIL(cudaGraphDestroy(graph_));
+            {
+                CudaConditionalNodeRegistry::instance().unregisterGraph(graph_);
+                if (cudaGraphDestroy(graph_)!=cudaSuccess) {
+                    LOG_ERROR("[CUDAGraphCapture] Native graph teardown failed before handle/accounting release");
+                    std::terminate();
+                }
+            }
             graph_ = nullptr;
         }
         // Invalidating the owner revokes any surviving fragment views. Their
@@ -3549,12 +4912,16 @@ namespace llaminar2
         if (timeline_recording_ && recording_role_ == RecordingRole::Owner)
             timeline_recording_->state = OrderedTimelineRecording::State::Failed;
         timeline_recording_.reset();
+        deferred_launches_.clear();
+        lowered_live_launch_sites_ = 0u;
+        definition_consumed_ = false;
         fragment_nodes_.clear();
         fragment_entry_ = nullptr;
         fragment_exit_ = nullptr;
         fragment_state_ = FragmentState::Unrecorded;
         destroyOrderedTimelineTimingEvents();
         node_count_ = 0;
+        compute_node_count_ = 0u;
     }
 
 } // namespace llaminar2

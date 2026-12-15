@@ -1,9 +1,20 @@
 /**
  * @file MoERuntimeTable.h
  * @brief Stable graph-facing MoE placement runtime tables.
+ *
+ * Placement epochs own movable projection descriptors. A gate/up-only epoch
+ * never owns the fixed down-column bank; its typed payload contract is distinct
+ * from the complete-expert contract used by ordinary grouped execution.
+ * Tables own compact storage for an immutable global model-layer interval;
+ * reset and prefix restore preserve that stage identity. GPU fragment tables
+ * bind original cohort/member/F geometry separately from mutable residency;
+ * a fragment never acquires a whole-expert owner or a replica bitmask.
  */
 
 #pragma once
+#include "MoEOverlayRouteTarget.h"
+#include "MoEIntermediateShardDescriptorDeclaration.h"
+#include "DeviceMoEExpertFlags.h"
 
 #include "DeviceMoEOverlayEpochABI.h"
 #include "DeviceMoEOverlayServiceTelemetry.h"
@@ -34,6 +45,8 @@ namespace llaminar2
     class DecodeExpertHistogram;
     class DeviceMoEOverlayEpochArena;
     class MoEOverlayEconomyCalibrationLayerCatalog;
+    class MoEOverlayFixedDownProjectionBank;
+    class MoEOverlayFragmentFamily;
     using DeviceMoERuntimeHistogramBank =
         moe_runtime_abi::DeviceMoERuntimeHistogramBank;
     using RuntimeExpertHistogramSourceMask =
@@ -94,7 +107,7 @@ namespace llaminar2
         Aborted,     ///< Capture closed or failed without a usable graph unit.
     };
 
-    inline constexpr uint32_t kDeviceMoEMaxExperts = 256;
+    inline constexpr uint32_t kDeviceMoEMaxExperts = moe_runtime_abi::kMaxExperts;
     /**
      * @brief Largest transfer-directory slot representable by the runtime ABI.
      *
@@ -109,43 +122,6 @@ namespace llaminar2
     inline constexpr uint32_t kDeviceMoEMaxTopK = 16;
     inline constexpr uint32_t kDeviceMoEMaxParticipants = 8;
 
-    enum class DeviceMoEExpertFlags : uint32_t
-    {
-        None = 0,
-        Valid = 1u << 0,
-        Resident = 1u << 1,
-        Replicated = 1u << 2,
-        PreferredOwner = 1u << 3,
-        LocalCompute = 1u << 4,
-        TransferSlot = 1u << 5,
-    };
-
-    constexpr DeviceMoEExpertFlags operator|(DeviceMoEExpertFlags lhs, DeviceMoEExpertFlags rhs) noexcept
-    {
-        return static_cast<DeviceMoEExpertFlags>(static_cast<uint32_t>(lhs) | static_cast<uint32_t>(rhs));
-    }
-
-    constexpr DeviceMoEExpertFlags operator&(DeviceMoEExpertFlags lhs, DeviceMoEExpertFlags rhs) noexcept
-    {
-        return static_cast<DeviceMoEExpertFlags>(static_cast<uint32_t>(lhs) & static_cast<uint32_t>(rhs));
-    }
-
-    constexpr DeviceMoEExpertFlags &operator|=(DeviceMoEExpertFlags &lhs, DeviceMoEExpertFlags rhs) noexcept
-    {
-        lhs = lhs | rhs;
-        return lhs;
-    }
-
-    constexpr uint32_t toMoEExpertFlags(DeviceMoEExpertFlags flags) noexcept
-    {
-        return static_cast<uint32_t>(flags);
-    }
-
-    constexpr bool hasMoEExpertFlag(uint32_t flags, DeviceMoEExpertFlags flag) noexcept
-    {
-        return (flags & static_cast<uint32_t>(flag)) != 0;
-    }
-
     enum class DeviceMoEReplicaRole : uint8_t
     {
         None = 0,
@@ -154,12 +130,13 @@ namespace llaminar2
         PreferredReplica = 3,
     };
 
+    /** @brief Pointer-bearing movable payload and its exact arithmetic identity. */
     struct DeviceMoEExpertDescriptor
     {
-        /** Prepared NativeVNNI views used when weight_format is NativeVNNI. */
-        DeviceNativeVNNIMatrixDesc gate;
-        DeviceNativeVNNIMatrixDesc up;
-        DeviceNativeVNNIMatrixDesc down;
+        /** Prepared NativeQuantised views used when weight_format is NativeQuantised. */
+        DeviceNativeQuantisedMatrixDesc gate;
+        DeviceNativeQuantisedMatrixDesc up;
+        DeviceNativeQuantisedMatrixDesc down;
         /** Contiguous floating views used for FP16, BF16, or FP32 experts. */
         DeviceMoEFloatingMatrixDesc floating_gate;
         DeviceMoEFloatingMatrixDesc floating_up;
@@ -168,22 +145,34 @@ namespace llaminar2
         int32_t owner_participant = -1;
         int32_t local_slot = -1;
         uint32_t flags = 0;
-        DeviceMoEWeightFormat weight_format = DeviceMoEWeightFormat::NativeVNNI;
-        // Immutable capacity tag for reusable raw storage. NativeVNNI means
+        DeviceMoEWeightFormat weight_format = DeviceMoEWeightFormat::NativeQuantised;
+        // Immutable capacity tag for reusable raw storage. NativeQuantised means
         // no raw view was allocated, not a conversion or alternate arithmetic.
-        DeviceMoEWeightFormat floating_allocation_format = DeviceMoEWeightFormat::NativeVNNI;
+        DeviceMoEWeightFormat floating_allocation_format = DeviceMoEWeightFormat::NativeQuantised;
+        DeviceMoEProjectionSet projection_set = DeviceMoEProjectionSet::CompleteExpert;
+
+        /** @return Whether the declared movable family, rather than a full FFN, exists. */
+        [[nodiscard]] constexpr bool movableWeightsReady() const noexcept
+        {
+            if (weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                return deviceMoEFloatingExpertCopyReady(*this);
+            if (!deviceMoEProjectionPayloadValid(*this) || !gate.valid() || !up.valid())
+                return false;
+            return projection_set == DeviceMoEProjectionSet::GateUp || down.valid();
+        }
 
         /** @return Whether the selected arithmetic family has a complete triple. */
         [[nodiscard]] constexpr bool weightsReady() const noexcept
         {
-            if (weight_format == DeviceMoEWeightFormat::NativeVNNI)
-                return gate.valid() && up.valid() && down.valid();
-            return deviceMoEWeightFormatIsFloating(weight_format) &&
-                   floating_gate.valid() &&
-                   floating_up.valid() &&
-                   floating_down.valid();
+            return projection_set == DeviceMoEProjectionSet::CompleteExpert &&
+                   movableWeightsReady();
         }
     };
+
+    static_assert(sizeof(DeviceMoEExpertDescriptor) == 240);
+    static_assert(offsetof(DeviceMoEExpertDescriptor, weight_format) == 232);
+    static_assert(offsetof(DeviceMoEExpertDescriptor, floating_allocation_format) == 234);
+    static_assert(offsetof(DeviceMoEExpertDescriptor, projection_set) == 236);
 
     struct DeviceMoEPlacementBank
     {
@@ -196,13 +185,15 @@ namespace llaminar2
          *
          * This identity is deliberately distinct from
          * DeviceMoEExpertDescriptor::owner_participant, which is local to one
-         * homogeneous compute domain. Values are stable logical participant
-         * IDs from the global owner map; `-1` means that no overlay endpoint is
-         * assigned. Publishing this array in the same double-buffered bank as
+         * homogeneous compute domain. MoEOverlayRouteTarget encodes either a global
+         * whole participant, the original fixed CPU cohort tier, or absent.
+         * Expert membership changes only by publishing this same bank.
+         * Publishing this array in the same double-buffered bank as
          * residency prevents a captured sparse dispatcher from observing a
          * new owner with an old routing target.
          */
-        int32_t overlay_route_participant[kDeviceMoEMaxExperts] = {};
+        int32_t overlay_route_participant[kDeviceMoEMaxExperts] =
+            {}; ///< Typed whole/cohort target word in this exact epoch.
         uint32_t epoch = 0;
         uint32_t expert_count = 0;
         /// Number of experts resident on more than one participant.
@@ -371,7 +362,11 @@ namespace llaminar2
          * without a host copy, synchronization, or shadow lifecycle.
          */
         const DeviceMoEOverlayEpochStatus *overlay_epoch_status = nullptr;
+        /** Original local F geometry; current membership remains in the acquired bank. */
+        DeviceMoEIntermediateShardBinding intermediate_shard;
     };
+    static_assert(offsetof(DeviceMoELayerRuntime, intermediate_shard) ==
+                  moe_runtime_abi::kIntermediateShardBindingOffset);
 
     static_assert(std::is_trivially_copyable_v<DeviceMoEExpertDescriptor>);
     static_assert(
@@ -625,8 +620,8 @@ namespace llaminar2
          *
          * Omission preserves non-overlay callers by deriving each value from
          * the descriptor's domain-local owner. ExpertOverlay construction must
-         * provide the global owner-map values explicitly whenever participant
-         * numbering differs across domains.
+         * provide explicit typed whole/cohort targets from the same global owner map;
+         * a CPU cohort never becomes a domain-local scalar compute owner.
          */
         std::vector<int32_t> overlay_route_participant;
         /**
@@ -712,10 +707,14 @@ namespace llaminar2
         uint8_t local_compute = 0;
         uint8_t replica_role = static_cast<uint8_t>(DeviceMoEReplicaRole::None);
         uint32_t resident_participant_mask = 0;
+        /** Exact global whole/cohort target from the captured placement bank. */
+        int32_t overlay_route_participant = -1;
     };
 
     struct DeviceMoEPortableLayerRuntimeState
     {
+        /** Global model identity; invalid until capture or wire decoding assigns it. */
+        int32_t model_layer = -1;
         uint32_t active_epoch = 0;
         uint32_t expert_count = 0;
         uint32_t top_k = 0;
@@ -825,6 +824,12 @@ namespace llaminar2
             int top_k = 0;
             int token_capacity = 0;
         };
+
+        /** @brief Exact existing ten-buffer payload for cold PMA BOM construction.
+         * @param config Same validated geometry consumed by materialization.
+         * @return Requested bytes without allocating/querying a device.
+         * @throws std::invalid_argument For incomplete or overflowing geometry. */
+        static size_t plannedAllocationBytes(const Config& config);
 
         explicit DeviceMoESerialRouteScratchArena(Config config);
         ~DeviceMoESerialRouteScratchArena();
@@ -993,10 +998,21 @@ namespace llaminar2
         virtual bool captureDecodeHistogramCounts(std::vector<uint64_t> &selected_counts,
                                                   std::vector<uint64_t> &local_counts,
                                                   void *stream = nullptr) = 0;
+        /**
+         * @brief Restore compact histogram rows only into their original stage.
+         * @param selected_counts Layer-major expert selections.
+         * @param local_counts Layer-major local execution counts.
+         * @param layer_count Number of compact rows in both arrays.
+         * @param expert_count Number of experts in each row.
+         * @param first_model_layer Global identity of the first serialized row.
+         * @param stream Exact publication stream for a mirrored GPU table.
+         * @return False for foreign stage geometry or missing arrays.
+         */
         virtual bool restoreDecodeHistogramCounts(const uint64_t *selected_counts,
                                                   const uint64_t *local_counts,
                                                   size_t layer_count,
                                                   size_t expert_count,
+                                                  int first_model_layer,
                                                   void *stream = nullptr) = 0;
         virtual void resetDecodeHistogramCounts(void *stream = nullptr) = 0;
         virtual void resetDecodeRuntimeState(void *stream = nullptr) = 0;
@@ -1005,7 +1021,7 @@ namespace llaminar2
          *
          * A null result means this table was deliberately constructed without
          * Dynamic economy telemetry.  Child MTP/LLEP tables return their
-         * canonical main table's allocation so every graph family contributes
+         * own interval within the canonical main table's allocation, so every graph family contributes
          * to one participant/layer/phase measurement authority.
          */
         virtual DeviceMoEOverlayServiceTelemetryCell *
@@ -1052,7 +1068,7 @@ namespace llaminar2
         DeviceMoEOverlayServiceTelemetryBinding
         deviceOverlayServiceTelemetryBinding(int layer_idx)
         {
-            if (layer_idx < 0 || layer_idx >= layerCount())
+            if (!containsModelLayer(layer_idx))
             {
                 throw std::out_of_range(
                     "MoE service telemetry binding layer is outside the runtime table");
@@ -1075,7 +1091,7 @@ namespace llaminar2
             DeviceMoEOverlayServiceTelemetryBinding binding{
                 .runtime_layer = deviceLayerState(layer_idx),
                 .layer_telemetry =
-                    telemetry + static_cast<std::size_t>(layer_idx) *
+                    telemetry + storageIndexForModelLayer(layer_idx) *
                                     kDeviceMoEOverlayServicePhaseCount,
                 .sample = sample,
             };
@@ -1098,6 +1114,33 @@ namespace llaminar2
         {
             (void)layer_idx;
             return {};
+        }
+        /** @return Immutable first global model layer owned by this table. */
+        [[nodiscard]] virtual int firstModelLayer() const noexcept = 0;
+
+        /** @return Exclusive end of the validated owned model-layer interval. */
+        [[nodiscard]] int endModelLayer() const noexcept { return firstModelLayer() + layerCount(); }
+
+        /**
+         * @param layer Global main or routed-sidecar layer.
+         * @return Whether the table owns the requested model identity.
+         */
+        [[nodiscard]] bool containsModelLayer(int layer) const noexcept
+        {
+            return layer >= firstModelLayer() && layer < endModelLayer();
+        }
+
+        /**
+         * @brief Translate a global identity into compact persistent storage.
+         * @param layer Global model layer owned by this table.
+         * @return Checked zero-based storage row.
+         * @throws std::out_of_range For a model layer outside the owned interval.
+         */
+        [[nodiscard]] std::size_t storageIndexForModelLayer(int layer) const
+        {
+            if (!containsModelLayer(layer))
+                throw std::out_of_range("MoE runtime layer is outside the table's owned interval");
+            return static_cast<std::size_t>(layer - firstModelLayer());
         }
     };
 
@@ -1176,7 +1219,46 @@ namespace llaminar2
              * The graph builder owns both tables for their captured lifetime.
              */
             DeviceMoERuntimeTable *overlay_placement_source = nullptr;
+            /**
+             * @brief Immutable fixed down slices for projection-distributed execution.
+             *
+             * Empty leaves complete-expert or fragment-family execution. Otherwise exactly one
+             * authenticated bank per layer is required. Their geometry defines
+             * the movable family; there is no independent policy flag that can
+             * admit gate/up payloads without the fixed down lifetimes. Reset,
+             * prefix restore and placement epochs cannot replace these banks.
+             */
+            std::vector<std::shared_ptr<const MoEOverlayFixedDownProjectionBank>> fixed_down_banks;
+            /**
+             * Original closed GPU fragment family for every represented layer.
+             * This is mutually exclusive with fixed_down_banks. It retains cold
+             * source identity only, not initial-bank readers or weight allocations.
+             * Current expert membership belongs exclusively to placement banks.
+             */
+            std::vector<std::shared_ptr<const MoEOverlayFragmentFamily>> fragment_families;
+            /** First global model layer represented by the compact table. */
+            int first_model_layer = 0;
         };
+
+        /** @brief Canonical private prepared-service table geometry, not an allocation grant. */
+        struct PreparedServiceStorageGeometry {
+            size_t host_bytes=0; ///< Exact known table, layer templates and pointer/flag roots.
+            size_t device_bytes=0; ///< Original three layer templates and private route scratch.
+        };
+        /** @brief Exact canonical three-template allocation count shared with materialization. */
+        static constexpr size_t kStateTemplateCopies=3;
+        /**
+         * @brief Quote the actual private cold top-k-one fragment service table.
+         * @param device Original GPU metadata; no device query or allocation occurs.
+         * @param experts Complete original expert count, independent of the selected sample.
+         * @param rows Explicit private route-row capacity at top-k one.
+         * @return Exact known one-layer host/device payload for the sole PMA BOM.
+         * @throws std::invalid_argument For invalid geometry.
+         * @note Source-family authentication remains mandatory at materialization;
+         * this size declaration grants no prepared or execution authority.
+         */
+        static PreparedServiceStorageGeometry preparedFragmentServiceStorageGeometry(
+            DeviceId device,int experts,int rows);
 
         explicit DeviceMoERuntimeTable(Config config);
         DeviceMoERuntimeTable(DeviceId device_id,
@@ -1190,6 +1272,32 @@ namespace llaminar2
         DeviceMoERuntimeTable &operator=(const DeviceMoERuntimeTable &) = delete;
         DeviceMoERuntimeTable(DeviceMoERuntimeTable &&) = delete;
         DeviceMoERuntimeTable &operator=(DeviceMoERuntimeTable &&) = delete;
+
+        /** @return Captured model-lifetime down binding, or null for complete experts.
+         *  @throws std::out_of_range If the layer is outside this table.
+         */
+        [[nodiscard]] const MoEOverlayFixedDownProjectionBank *fixedDownProjectionBank(int layer_idx) const;
+        /** @return Shared immutable bank lifetime retained by this table and its captured consumers. */
+        [[nodiscard]] std::shared_ptr<const MoEOverlayFixedDownProjectionBank> retainFixedDownProjectionBank(int layer_idx) const
+        {
+            (void)fixedDownProjectionBank(layer_idx); // Validate the same layer boundary before indexing.
+            return fixed_down_banks_.empty() ? nullptr : fixed_down_banks_[storageIndexForModelLayer(layer_idx)];
+        }
+        /** @return Original local family, or null for complete/gate-up execution.
+         *  @throws std::out_of_range For a layer outside this table. */
+        [[nodiscard]] const MoEOverlayFragmentFamily *fragmentFamily(int layer_idx) const;
+        /**
+         * @brief Borrow the cold descriptor proof carried by this original layer.
+         * @param layer_idx Global model layer owned by this table.
+         * @return Lifetime-stable original proof, or null for a whole-expert layer.
+         */
+        [[nodiscard]] const MoEIntermediateShardDescriptorDeclaration *fragmentDescriptorDeclaration(int layer_idx) const;
+        /** @return The exact movable family authenticated by the fixed graph binding. */
+        [[nodiscard]] DeviceMoEProjectionSet movableProjections() const noexcept
+        {
+            return !fragment_descriptor_declarations_.empty() ? DeviceMoEProjectionSet::IntermediateShard :
+                fixed_down_banks_.empty() ? DeviceMoEProjectionSet::CompleteExpert : DeviceMoEProjectionSet::GateUp;
+        }
 
         DeviceMoELayerRuntime *deviceLayerState(int layer_idx) override;
         bool prepareInactiveBank(int layer_idx, const MoEPlacementUpdate &update) override;
@@ -1232,6 +1340,7 @@ namespace llaminar2
                                           const uint64_t *local_counts,
                                           size_t layer_count,
                                           size_t expert_count,
+                                          int first_model_layer,
                                           void *stream = nullptr) override;
         void resetDecodeHistogramCounts(void *stream = nullptr) override;
         /**
@@ -1243,6 +1352,17 @@ namespace llaminar2
          */
         void resetDecodeRuntimeState(void *stream = nullptr) override;
         bool hasInitialRuntimeState() const noexcept;
+        /**
+         * @brief Whether this layer has a usable immutable setup baseline.
+         * @param layer_idx Retained main or sidecar layer in this runtime family.
+         * @return False before first publication or after an empty-state reset;
+         *         true after publication, including after device-owned movement.
+         *
+         * This is a setup lifecycle query, not a download or comparison of the
+         * live device epoch. Graph preparation must not reset moved placement
+         * simply because its original host recipe no longer describes it.
+         */
+        [[nodiscard]] bool hasInitialLayerRuntimeState(int layer_idx) const;
         /**
          * @brief Return whether every retained layer owns a published baseline.
          *
@@ -1281,8 +1401,17 @@ namespace llaminar2
          */
         void restoreInitialRuntimeState(void *stream = nullptr);
         void syncRuntimeStateToHost(void *stream = nullptr);
+        /**
+         * @brief Restore a diagnostic snapshot without changing model topology.
+         * @param layers Compact pointer-bearing runtime rows from this process.
+         * @param layer_count Number of rows in the diagnostic snapshot.
+         * @param first_model_layer First global layer authenticated by its owner.
+         * @param stream Explicit publication stream when supplied for GPU state.
+         * @throws std::invalid_argument For foreign stage or projection geometry.
+         */
         void restoreRuntimeStateSnapshot(const DeviceMoELayerRuntime *layers,
                                          size_t layer_count,
+                                         int first_model_layer,
                                          void *stream = nullptr);
         /**
          * @brief Resolver used when a portable restore must rebind local expert payloads.
@@ -1317,6 +1446,8 @@ namespace llaminar2
 
         const DeviceId &deviceId() const noexcept { return device_id_; }
         int layerCount() const noexcept override { return num_layers_; }
+        /** @copydoc IMoERuntimeTable::firstModelLayer */
+        int firstModelLayer() const noexcept override { return first_model_layer_; }
         int expertCount() const noexcept { return num_experts_; }
         int topK() const noexcept { return top_k_; }
         bool isMirroredToDevice() const noexcept { return mirror_to_device_; }
@@ -1573,6 +1704,10 @@ namespace llaminar2
         uint32_t overlay_epoch_ticket_slot_ = 0u;
         /** Non-owning model-lifetime source retained by the owning graph builder. */
         DeviceMoERuntimeTable *overlay_placement_source_ = nullptr;
+        /** Model lifetime, independent of both placement banks and request snapshots. */
+        const std::vector<std::shared_ptr<const MoEOverlayFixedDownProjectionBank>> fixed_down_banks_;
+        /** Original immutable fragment source; never pins an executable placement epoch. */
+        std::vector<MoEIntermediateShardDescriptorDeclaration> fragment_descriptor_declarations_;
         std::vector<DeviceMoEPrefillRouteScratchBindings>
             prefill_route_scratch_;
         int32_t *deferred_verifier_route_expert_ids_ = nullptr;
@@ -1595,9 +1730,24 @@ namespace llaminar2
         InitialRuntimeFamilyLifecycle initial_runtime_family_lifecycle_ =
             InitialRuntimeFamilyLifecycle::Collecting;
 
+        /** Immutable topology identity; reset and prefix restore cannot rebind it. */
+        const int first_model_layer_;
+
+        /**
+         * @param layer_idx Global model layer owned by this table.
+         * @throws std::out_of_range When that identity belongs to another stage.
+         */
         void validateLayerIndex(int layer_idx) const;
         void validateUpdate(int layer_idx, const MoEPlacementUpdate &update) const;
-        void resetLayer(DeviceMoELayerRuntime &state) const;
+        /** @brief Validate bank semantics independently of the publication epoch.
+         * @param layer_idx Original model layer whose immutable binding is authoritative.
+         * @param update Candidate contents from setup publication or snapshot import.
+         * @throws std::invalid_argument For incomplete ownership, geometry or payload. */
+        void validatePlacementContents(int layer_idx, const MoEPlacementUpdate &update) const;
+        /** @brief Clear request data while restoring this layer's immutable source binding.
+         * @param state Request record, not an authority for model topology.
+         * @param layer_idx Original owned model layer. */
+        void resetLayer(DeviceMoELayerRuntime &state, int layer_idx) const;
         void captureInitialLayerStateIfNeeded(int layer_idx, void *stream);
         bool prefillRouteScratchAllocationHasCapacity(
             const DeviceMoEPrefillRouteScratchBindings &allocation,

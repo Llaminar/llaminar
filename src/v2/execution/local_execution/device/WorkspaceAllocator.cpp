@@ -9,6 +9,9 @@
  * including CPU scratch owned by a GPU execution participant.
  * @author David Sanftenberg
  * @date March 2026
+ * A complete transient CPU grouped-MoE declaration is carried beside named
+ * slab regions. Its owned roots share this allocator lifetime and sole PMA
+ * issuer; the serial-family envelope freezes before any consumer is bound.
  */
 
 #include "WorkspaceAllocator.h"
@@ -517,12 +520,21 @@ namespace llaminar2
                     (lowered_name.find("embed") != std::string::npos);
                 const bool is_attention =
                     lowered_name.find("attention") != std::string::npos;
+                // Terminal collectives keep their participant row geometry.
+                // A name such as lm_head_allgather does not turn their scratch
+                // into the projection's selected-one-row prefill workspace.
                 const bool is_lm_head =
-                    (lowered_name == "lm_head") ||
-                    (lowered_name.find("lm_head") != std::string::npos);
+                    !isCollectiveComputeStageType(node->stage->type()) &&
+                    ((lowered_name == "lm_head") ||
+                     (lowered_name.find("lm_head") != std::string::npos));
 
                 ConsumerBinding binding;
                 binding.consumer = consumer;
+                // Native allgather banks follow the declared physical rows,
+                // rather than the enclosing prompt's largest bucket. Compact
+                // family queries still preview every retained verifier row.
+                binding.scales_with_serial_family_rows =
+                    node->stage->type() != ComputeStageType::NATIVE_ALLGATHER;
                 binding.exact_serial_shape = exact_serial_shape;
                 binding.participant_role = participant_role;
                 binding.debug_name =
@@ -620,7 +632,20 @@ namespace llaminar2
                     binding.m = std::max(1, hints.max_seq_len);
                     binding.n = 0;
                     binding.k = 0;
-                    (void)applyDeclaredStageShape(*node->stage, binding);
+                    const bool has_declared_shape =
+                        applyDeclaredStageShape(*node->stage, binding);
+                    // A prefill graph stage that explicitly declares fewer rows
+                    // than the bucket (e.g. a Track 31B trimmed terminal layer
+                    // or single-row hc_head projection) is fixed-row and must
+                    // match exact serial-family preflight instead of inflating
+                    // back up to serial_family_max_rows.
+                    if (primary_role == WorkspaceGraphParticipantRole::Prefill &&
+                        has_declared_shape &&
+                        hints.max_seq_len > std::max(1, hints.batch_size) &&
+                        binding.m < hints.max_seq_len)
+                    {
+                        binding.scales_with_serial_family_rows = false;
+                    }
                 }
 
                 destination[device].push_back(std::move(binding));
@@ -670,6 +695,10 @@ namespace llaminar2
                     WorkspaceGraphParticipantLifetime::
                         PersistentAcrossParticipants)
                 {
+                    for(const auto &binding:bindings)
+                        if (const auto requirements = requirementsForGraphBinding(binding);
+                            requirements.cpu_grouped_moe_storage || requirements.cpu_router_q8_storage)
+                            throw std::invalid_argument("CPU typed scratch requires SerialGraphLocal lifetime, not surviving participant contents");
                     auto &persistent =
                         persistent_consumers_by_device[device];
                     persistent.insert(
@@ -738,6 +767,8 @@ namespace llaminar2
                 for (const auto &consumer_binding : consumers)
                 {
                     auto reqs = requirementsForGraphBinding(consumer_binding);
+                    existing->second->requireCPUGroupedMoEStorage(reqs.cpu_grouped_moe_storage);
+                    existing->second->requireCPURouterQ8Storage(reqs.cpu_router_q8_storage);
                     for (const auto &buf : reqs.buffers)
                     {
                         if (!existing->second->hasBuffer(buf.name) ||
@@ -862,6 +893,26 @@ namespace llaminar2
             for (const auto &consumer_binding : primary_consumers)
             {
                 combined.merge(requirementsForGraphBinding(consumer_binding));
+                /*
+                 * Generation one of a serial family must cover its largest
+                 * participant even when the first graph built is an exact
+                 * decode participant (for example a warmup whose prompt hits
+                 * the prefix cache and therefore decodes before any prefill
+                 * graph exists). Row-scaled names published here at M=1 would
+                 * otherwise make the later prefill participant a fatal late
+                 * growth of a captured name. Merge the same row-scaled
+                 * prefill capacity the largest participant will request.
+                 */
+                if (hints.graph_family_policy ==
+                        WorkspaceGraphFamilyPolicy::SerialDeviceFamilyExactParticipant &&
+                    hints.serial_family_max_rows > 0 &&
+                    consumer_binding.scales_with_serial_family_rows)
+                {
+                    combined.merge(requirementsForRows(
+                        consumer_binding,
+                        hints.serial_family_max_rows,
+                        WorkspaceGraphParticipantRole::Prefill));
+                }
             }
 
             WorkspaceRequirements decode_participant;
@@ -1069,14 +1120,14 @@ namespace llaminar2
                 }
             }
 
-            if (combined.buffers.empty() &&
-                decode_participant.buffers.empty() &&
-                compact_participant.buffers.empty() &&
+            if (combined.empty() &&
+                decode_participant.empty() &&
+                compact_participant.empty() &&
                 std::all_of(
                     exact_participant_requirements.begin(),
                     exact_participant_requirements.end(),
                     [](const WorkspaceRequirements &requirements)
-                    { return requirements.buffers.empty(); }))
+                    { return requirements.empty(); }))
             {
                 LOG_DEBUG("[WorkspaceAllocator] No workspace requirements for device "
                           << device.toString());
@@ -1133,7 +1184,7 @@ namespace llaminar2
                               << serial_family_plan.error);
                     return false;
                 }
-                needed = serial_family_plan.total_bytes;
+                needed = serial_family_plan.totalPhysicalBytes();
 
                 /*
                  * Keep the exact interval layout behind the opt-in VRAM BOM.
@@ -1274,7 +1325,7 @@ namespace llaminar2
                            serial_family_plan))
                     : (hints.graph_family_policy ==
                                WorkspaceGraphFamilyPolicy::ExclusiveLifetime
-                           ? manager->allocate(combined, needed)
+                           ? manager->allocate(combined, combined.named_bytes_with_alignment())
                            : manager->allocateSerialFamily(
                                  serial_family_plan));
             if (!allocated)
@@ -1286,14 +1337,14 @@ namespace llaminar2
                 return false;
             }
 
-            if (!compact_participant.buffers.empty() &&
+            if (!compact_participant.empty() &&
                 !manager->bindSerialParticipant(compact_participant))
             {
                 LOG_ERROR("[WorkspaceAllocator] Failed to prebind compact serial participant on "
                           << device.toString());
                 return false;
             }
-            if (!decode_participant.buffers.empty() &&
+            if (!decode_participant.empty() &&
                 !manager->bindSerialParticipant(decode_participant))
             {
                 LOG_ERROR("[WorkspaceAllocator] Failed to prebind decode serial participant on "
@@ -1303,7 +1354,7 @@ namespace llaminar2
             for (const WorkspaceRequirements &participant :
                  exact_participant_requirements)
             {
-                if (!participant.buffers.empty() &&
+                if (!participant.empty() &&
                     !manager->bindSerialParticipant(participant))
                 {
                     LOG_ERROR("[WorkspaceAllocator] Failed to prebind exact serial graph participant on "
@@ -1383,7 +1434,9 @@ namespace llaminar2
                 combined.merge(consumer->getWorkspaceRequirements(/*decode_m=*/1));
             }
 
-            if (combined.buffers.empty())
+            if (combined.cpu_grouped_moe_storage || combined.cpu_router_q8_storage)
+                throw std::invalid_argument("CPU typed backing requires an explicit graph-family allocation contract");
+            if (combined.empty())
             {
                 LOG_DEBUG("[WorkspaceAllocator] No workspace requirements for device "
                           << device.toString());
@@ -1498,7 +1551,7 @@ namespace llaminar2
         size_t total = 0;
         for (const auto &[device, mgr] : device_workspaces_)
         {
-            total += mgr->used();
+            total += mgr->allocatedPhysicalBytes();
         }
         return total;
     }
@@ -1506,7 +1559,7 @@ namespace llaminar2
     size_t WorkspaceAllocator::deviceAllocated(DeviceId device) const
     {
         auto it = device_workspaces_.find(device);
-        return (it != device_workspaces_.end()) ? it->second->used() : 0;
+        return (it != device_workspaces_.end()) ? it->second->allocatedPhysicalBytes() : 0;
     }
 
     size_t WorkspaceAllocator::retainedPrimaryBytes(DeviceId device) const noexcept
@@ -1517,7 +1570,7 @@ namespace llaminar2
         if (found == device_workspaces_.end() || !found->second ||
             !found->second->hasReusablePrimaryBlock())
             return 0u;
-        return found->second->primaryBlockSize();
+        return found->second->retainedBackingBytes();
     }
 
     void WorkspaceAllocator::bumpDeviceGeneration(DeviceId device)

@@ -8,6 +8,7 @@
  */
 
 #pragma once
+#include "execution/moe/GPUExpertIntermediateTiling.h"
 
 #include "../IComputeStage.h"
 #include "../StageParamsBase.h"
@@ -40,6 +41,16 @@ namespace llaminar2
         FixedCapacityOverlayTicket,
     };
 
+    /** @brief Arena-owned compact output of ordinary, row-distributed GPU prefill.
+     * The explicit following collective retains the fabric/count lifetime.
+     * Complete route tensors are produced by its publication stage, not this one. */
+    struct MoERouterOwnedStageOutput
+    {
+        MoERouterRowPacketLayout layout;
+        TensorBase *packet = nullptr;
+        BufferId packet_id = BufferId::MOE_PROJECTION_LOCAL_PACKET;
+        std::uint64_t *selected_bytes = nullptr;
+    };
 
     /**
      * @brief MoE routing stage: compute expert selection via softmax top-k
@@ -177,6 +188,8 @@ namespace llaminar2
              * row replay; it selects the dedicated grouped verifier contract.
              */
             bool force_decode_equivalent_verifier_prefill = false;
+            LocalGPUExpertKernelPolicy verifier_kernel_policy = LocalGPUExpertKernelPolicy::Generic;
+
 
             /**
              * @brief Declare this router's grouped-verifier history role.
@@ -193,9 +206,12 @@ namespace llaminar2
              * but allocates and publishes no demand history.
              *
              * This is valid only for a GPU main verifier with a complete
-             * per-layer runtime ledger.  Ordinary and LocalTP overlay graphs
-             * use @ref MoEGroupedVerifierHistogramRole::NotOwner because their
-             * expert stage owns the per-layer boundary.
+             * per-layer runtime ledger. Projection-distributed graphs also
+             * use this publisher: their gate/up phase retains final participant
+             * assignments in that same ledger before accepted publication.
+             * Whole-expert LocalTP graphs use @ref
+             * MoEGroupedVerifierHistogramRole::NotOwner because their expert
+             * stage owns the per-layer boundary instead.
              */
             MoEGroupedVerifierHistogramRole grouped_verifier_histogram_role =
                 MoEGroupedVerifierHistogramRole::NotOwner;
@@ -212,6 +228,13 @@ namespace llaminar2
              * scalar upload can influence captured topology.
              */
             const int32_t *active_row_count_device = nullptr;
+            /// Present only for the complete-row distributed ordinary-prefill contract.
+            std::optional<MoERouterOwnedStageOutput> owned_rows;
+            /** @brief Diagnostic-only row ownership for small replicated prefill buckets.
+             * Bulk owned_rows defines its own compact layout. Using the same
+             * logical partition on small buckets lets a multi-chunk prompt
+             * assemble its complete probability checkpoint without duplication. */
+            std::optional<DeviceRowPartition> probability_snapshot_partition;
 
             // Outputs (written by this stage)
             TensorBase *output_indices = nullptr; ///< FP32 [seq_len * top_k] expert IDs as float
@@ -229,6 +252,13 @@ namespace llaminar2
         size_t estimatedFlops() const override;
 
         int layerIndex() const { return params_.layer_idx; }
+
+        /**
+         * @brief Inspect immutable graph configuration before reusable routed lowering.
+         * @return The original declaration, including kernel owner, arena roles and device-count address.
+         * @note This exposes configuration only; routing decisions and demand remain on device.
+         */
+        [[nodiscard]] const Params &declaration() const noexcept { return params_; }
 
         /** @inheritdoc IMoEGroupedVerifierHistogramPublisher */
         [[nodiscard]] MoEGroupedVerifierHistogramRole
@@ -284,6 +314,10 @@ namespace llaminar2
             int rows_per_request,
             void *producer_stream) override;
 
+        /** @inheritdoc IMoEGroupedVerifierHistogramPublisher */
+        [[nodiscard]] std::optional<MoEGroupedVerifierHistogramBatchBinding>
+        groupedVerifierHistogramBatchBinding() const noexcept override;
+
 
         bool allowsZeroOutput() const override { return false; }
         bool isGraphCapturable() const override;
@@ -300,6 +334,8 @@ namespace llaminar2
         bool supportsLazyPrefillGraphCapturePreflight() const override;
         bool supportsPaddedPrefillGraphCapturePreflight() const override;
         bool supportsPaddedPrefillRealLengthContract() const override;
+        /** @brief Validate optional original M1 publication seals while keeping its cold declaration identity stable. */
+        uint64_t graphCaptureVariantSignature() const override;
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
         GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
         {
@@ -456,6 +492,22 @@ namespace llaminar2
             routing_evidence_count_scratch_;
         DeviceMoELayerRuntime *moe_runtime_layer_ = nullptr;
 
+        /**
+         * @brief Acquire the existing graph-owned kernel object without stream binding.
+         * @return Borrowed kernel, or null if construction fails.
+         *
+         * Accepted-state preparation calls this before native capture. Object
+         * ownership is independent of the verifier compute stream; no model
+         * arithmetic, workspace rebinding or stream substitution occurs here.
+         */
+        IMoEKernel *acquireMoEKernelObject() const;
+
+        /**
+         * @brief Resolve the ordinary compute kernel and its exact stage binding.
+         * @return Graph-owned kernel bound to this stage's compute stream/workspace.
+         * Histogram publication instead uses the prepared object and its explicit
+         * table-owned MoEKernelLaunchContext, never this compute-stream boundary.
+         */
         IMoEKernel *ensureMoEKernel() const;
         /** @brief Classify the production arithmetic route prepared for capture. */
         MoERouteLaunchKind routeLaunchKind() const noexcept;

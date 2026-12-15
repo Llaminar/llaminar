@@ -9,10 +9,13 @@
  */
 
 #pragma once
+#include "models/qwen4exp/Qwen4ExpPredictorPolicy.h"
+#include "loaders/SharedPredictorGGUFSource.h"
 #include <string>
 #include <vector>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace llaminar2
 {
@@ -20,6 +23,8 @@ namespace llaminar2
     // Forward declarations
     struct GGUFModel;
     class ModelLoader;
+    class IModelContext;
+    class Qwen4ExpConfig;
 
     struct TensorSizeInfo
     {
@@ -40,6 +45,47 @@ namespace llaminar2
     };
 
     /**
+     * @brief Exact HC/QSA/PLE allocation inputs retained without runtime state.
+     *
+     * This is a typed metadata BOM contribution, not live memory accounting.
+     * Table source capacity is separate from ordinary staged model weights.
+     * Request history sizes retain token/channel geometry so every allocator
+     * and archive format can derive its own admitted representation exactly.
+     */
+    struct Qwen4ExpMemoryGeometry
+    {
+        uint32_t residual_width = 0;
+        uint32_t terminal_head_width = 0;
+        uint32_t residual_branches = 0;
+        uint32_t residual_gate_rank = 0;
+        uint32_t indexer_query_heads = 0;
+        uint32_t indexer_key_heads = 0;
+        uint32_t indexer_head_dimension = 0;
+        uint32_t compression_ratio = 0;
+        uint32_t selected_token_budget = 0;
+        uint32_t maximum_selected_tokens = 0;
+        uint32_t ple_decoder_layer = 0;
+        uint32_t ple_heads = 0;
+        uint32_t ple_row_elements = 0;
+        uint32_t ple_convolution_kernel = 0;
+        uint32_t ple_convolution_dilation = 0;
+        uint32_t ple_convolution_history = 0;
+        uint32_t ple_hash_history_tokens = 0;
+        uint32_t ple_table_gguf_type = 0;
+        uint64_t ple_table_rows = 0;
+        uint64_t ple_table_row_bytes = 0;
+        uint64_t ple_table_native_bytes = 0;
+        /** Original immutable head metadata; these are source facts, not derived storage ranges. */
+        std::vector<std::uint64_t> ple_head_offsets;
+        std::vector<std::uint64_t> ple_head_vocab_sizes;
+        /** Main and exported predictor sparse layers in canonical block order. */
+        std::vector<uint32_t> sparse_decoder_layers;
+        /** @brief Project the validated immutable model config into this metadata-only contract. */
+        [[nodiscard]] static Qwen4ExpMemoryGeometry fromConfig(const Qwen4ExpConfig &config);
+        bool operator==(const Qwen4ExpMemoryGeometry &) const = default;
+    };
+
+    /**
      * @brief Backend-neutral model geometry and native-weight inventory.
      *
      * Every field is sourced from GGUF metadata or the GGUF tensor directory.
@@ -57,8 +103,13 @@ namespace llaminar2
         int n_heads = 0;
         int n_kv_heads = 0;
         int head_dim = 0;
+        /** @brief Source RoPE width (`<arch>.rope.dimension_count`); 0 when undeclared. */
+        int rope_dimension_count = 0;
         int vocab_size = 0;
         int max_seq_len = 0;
+
+        /** Validated Flash Next metadata; absent for every other model family. */
+        std::optional<Qwen4ExpMemoryGeometry> flash_next;
 
         /** @brief Number of routed experts addressable by each MoE router. */
         int expert_count = 0;
@@ -77,6 +128,19 @@ namespace llaminar2
          * Qwen35GraphConfigBuilder without loading model tensors on every rank.
          */
         int mtp_layer_count = 0;
+        /** @return Main decoder blocks under the architecture's explicit GGUF block-count contract. */
+        /**
+         * @brief Rotated width of a full-attention head, as RoPE stages execute it.
+         * @return The declared RoPE width when it is a proper prefix of the head,
+         *         otherwise the complete head width (full rotation).
+         */
+        [[nodiscard]] int effectiveRotaryDimension() const noexcept
+        {
+            return rope_dimension_count > 0 && rope_dimension_count < head_dim ? rope_dimension_count : head_dim;
+        }
+        [[nodiscard]] int mainLayerCount() const;
+        /** @return Main plus separately declared trailing predictor blocks, without double counting. */
+        [[nodiscard]] int totalLayerCount() const;
         int full_attention_interval = 0;
         int gdn_conv_kernel_size = 0;
         int gdn_state_size = 0;
@@ -87,6 +151,56 @@ namespace llaminar2
         // Weight sizing
         size_t total_native_bytes = 0;
         std::vector<TensorSizeInfo> tensors;
+
+        /** Source-authenticated predictor policy; presence is mandatory for a QFN learned block. */
+        std::optional<Qwen4ExpPredictorMetadata> flash_next_predictor;
+
+        /**
+         * @brief Count immutable serving query programs over the complete main model.
+         * @return Two when any main layer uses QSA, otherwise one.
+         * @throws std::invalid_argument for invalid Flash Next main-layer counts.
+         *
+         * Owned PP intervals never narrow this family: runtime capture scans
+         * the complete model's main mixers. Predictor-only QSA is excluded.
+         */
+        [[nodiscard]] std::size_t sparseQueryProgramCount() const;
+
+        /** @return Number of QSA layers in an inclusive interval; dense predictors contribute zero. */
+        size_t flashNextSparseLayerCount(int first_layer, int last_layer) const;
+
+        /**
+         * @brief Resolve exact main or authenticated predictor state identity.
+         * @param layer Original global source layer, including an admitted trailing predictor.
+         * @return GDN, QSA or dense attention; predictors never inherit absence-from-sparse-list defaults.
+         * @throws std::invalid_argument If geometry, source policy or layer index is invalid.
+         */
+        Qwen4ExpLayerKind flashNextLayerKind(int layer) const;
+
+        /**
+         * @brief Authenticate original main and separate predictor directories and project active native roles.
+         * @param main Unmodified complete target directory.
+         * @param predictor Unmodified explicit shared predictor directory.
+         * @param materialization Active predictor roles or metadata-only source identity.
+         * @return Planning metadata with unchanged main count and typed predictor policy.
+         */
+        static ModelMemoryProfile fromGGUF(const GGUFModel &main, const GGUFModel &predictor,
+            SharedPredictorMaterialization materialization,
+            bool predictor_repack_q4_0 = false);
+
+        /**
+         * @brief Project one sealed loader source set into graph-consumed native BOM inventory.
+         * @param loader Exact target and optional authenticated shared predictor.
+         * @return Metadata with unchanged main boundaries and explicit predictor policy.
+         */
+        static ModelMemoryProfile fromLoader(const ModelLoader &loader);
+
+        /**
+         * @brief Project the original source sealed by a production model context.
+         * @param context Graph owner of the original target and optional predictor loader.
+         * @return Same metadata used by original weight and graph assignment.
+         * @throws std::invalid_argument If no original GGUF source owner can be authenticated.
+         */
+        static ModelMemoryProfile fromOriginalModelContext(const IModelContext &context);
 
         /**
          * @brief Build an exact planning profile from parsed GGUF metadata.

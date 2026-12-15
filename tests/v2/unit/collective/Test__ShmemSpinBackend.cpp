@@ -5,6 +5,7 @@
  * Single-process tests (MPI_PROCS 1):
  *   - Arena layout / alignment assertions
  *   - Native shared-memory route detection
+ *   - Replicated cohort live-size selection and public authority boundaries
  *   - AVX-512 reduce correctness
  *
  * Two-process tests (MPI_PROCS 2):
@@ -21,8 +22,13 @@
  * The separately selected ShmemSpinEconomyMPITest suite measures the latency
  * distribution against MPI. CTest registers it as Perf, never as Unit or
  * production preflight: competing compilation or tests invalidate its timing.
+ *
+ * The custom entry owns one lexical native GPU lifetime without probing a
+ * device. Native workers/caches retire before process exit and MPI finalization.
  */
 
+#include "backends/GPUDeviceProcessLifetime.h"
+#include "utils/MPISessionOwner.h"
 #include <gtest/gtest.h>
 #include <mpi.h>
 #include <algorithm>
@@ -32,16 +38,41 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#endif
 #include <numeric>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
 
+#include <bit>
 #include "collective/backends/ShmemSpinBackend.h"
 #include "collective/backends/UPIBackend.h"
 #include "collective/DeviceGroup.h"
 #include "collective/GlobalTPContext.h"
+#include "execution/moe/MoEOverlayJointRouteTarget.h"
+#include "execution/moe/MoEOverlaySharedDispatchSelection.h"
+
+/** @brief Hardware RNE float->half conversion used as the independent FP16 reference. */
+static inline uint16_t testFloatToHalfRNE(float value)
+{
+#if defined(__aarch64__)
+    return std::bit_cast<uint16_t>(static_cast<__fp16>(value));
+#else
+    return static_cast<uint16_t>(_cvtss_sh(value, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+#endif
+}
+/** @brief Exact half->float widening reference. */
+static inline float testHalfToFloat(uint16_t bits)
+{
+#if defined(__aarch64__)
+    return static_cast<float>(std::bit_cast<__fp16>(bits));
+#else
+    return _cvtsh_ss(bits);
+#endif
+}
 
 using namespace llaminar2;
 
@@ -136,8 +167,10 @@ TEST(Test__ShmemSpinBackend, RootedPublicationTransportPolicyHasExactBoundaries)
     constexpr size_t qwen36_top_k = 8u;
     constexpr size_t serial_decode_gather_bytes =
         qwen36_top_k * (qwen36_d_model + 1u) * sizeof(float);
-    constexpr size_t two_row_gather_bytes =
-        2u * serial_decode_gather_bytes;
+    constexpr size_t qfn_m8_verifier_gather_bytes =
+        8u * 10u * 2u * (2560u + 1u) * sizeof(float);
+    constexpr size_t over_chunk_gather_bytes =
+        Policy::kPackedGatherSharedMemoryMaxBytes + 4096u;
     EXPECT_EQ(
         Policy::select(
             Operation::PackedRecordGather,
@@ -146,7 +179,12 @@ TEST(Test__ShmemSpinBackend, RootedPublicationTransportPolicyHasExactBoundaries)
     EXPECT_EQ(
         Policy::select(
             Operation::PackedRecordGather,
-            two_row_gather_bytes),
+            qfn_m8_verifier_gather_bytes),
+        Transport::SharedMemoryLatency);
+    EXPECT_EQ(
+        Policy::select(
+            Operation::PackedRecordGather,
+            over_chunk_gather_bytes),
         Transport::MPIBandwidth);
 
     constexpr size_t four_row_broadcast_bytes =
@@ -163,6 +201,126 @@ TEST(Test__ShmemSpinBackend, RootedPublicationTransportPolicyHasExactBoundaries)
             Operation::CompactOutputBroadcast,
             five_row_broadcast_bytes),
         Transport::MPIBandwidth);
+}
+
+namespace
+{
+/** Public callers must not manufacture a replicated-count or transport override. */
+template<class Context>
+concept PublicReplicatedPrefillGather = requires(Context& context,
+    const ExpertShardSourceSelection& source,const MoEOverlaySparseRows& packet,
+    const std::shared_ptr<IGlobalTPContext>& owner,const float* local,float* root,
+    size_t capacity,int root_index,size_t& gathered,const std::string& stage,
+    std::span<RootedFloatRecordRange> ranges,CPURootedPublicationTransport& selected)
+{
+    context.gatherReplicatedCPUExpertPrefillRoutesToRoot(source,packet,owner,local,root,
+        capacity,root_index,gathered,stage,ranges,selected);
+};
+static_assert(!PublicReplicatedPrefillGather<GlobalTPContext>);
+}
+
+/** @test A large declaration never promotes a small remote member's live prefix. */
+TEST(Test__ShmemSpinBackend, ReplicatedPrefillTransportUsesOneFullRemoteChunk)
+{
+    using Policy=CPURootedPublicationTransportPolicy;
+    using Transport=CPURootedPublicationTransport;
+    constexpr size_t chunk=ShmemSpinArena::CHUNK_CAPACITY*sizeof(float);
+    constexpr size_t declaration=64u*1024u*1024u;
+    static_assert(chunk==Policy::kReplicatedParallelGatherMinMemberBytes);
+    for(size_t live:{size_t{0},size_t{1},size_t{256u*1024u},size_t{1024u*1024u},chunk-1u})
+        EXPECT_EQ(Policy::selectReplicatedPrefillGather(declaration,live),Transport::MPIBandwidth);
+    for(size_t live:{chunk,chunk+1u,4u*chunk})
+        EXPECT_EQ(Policy::selectReplicatedPrefillGather(declaration,live),Transport::SharedMemoryParallel);
+    // Root-local alias bytes and arbitrary declaration capacity cannot qualify
+    // the generic, independently variable-count API for a new large shared arm.
+    EXPECT_EQ(Policy::select(CPURootedPublicationOperation::PackedRecordGather,declaration),
+        Transport::MPIBandwidth);
+    EXPECT_EQ(Policy::selectReplicatedPrefillGather(
+        Policy::kPackedGatherSharedMemoryMaxBytes,16u),Transport::SharedMemoryLatency);
+    EXPECT_EQ(Policy::select(CPURootedPublicationOperation::CompactOutputBroadcast,
+        Policy::kBroadcastSharedMemoryMaxBytes+1u),Transport::MPIBandwidth);
+}
+
+/** @test Original cohort resolution gives every member the same nonzero route set.
+ * Replay 2/4/8 members and every root, including empty/partial/chunk/large-to-small.
+ * This invokes the actual portable target and signed-zero decisions used by the
+ * packet producer; native packet/copy replay remains a separate integration gate.
+ */
+TEST(Test__ShmemSpinBackend, ReplicatedPrefillCohortSelectionIsDegreeIndependent)
+{
+    using Policy=CPURootedPublicationTransportPolicy;
+    using Transport=CPURootedPublicationTransport;
+    constexpr size_t width=4097u;
+    constexpr size_t declaration=128u*1024u*1024u;
+    for(int degree:{2,4,8})
+        for(size_t live_routes:{size_t{0},size_t{1},size_t{255},size_t{256},size_t{257},size_t{1024},size_t{1},size_t{0}})
+        {
+            std::array<size_t,8> counts{};
+            for(int member=0;member<degree;++member)
+            {
+                const int participant=7+13*member;
+                const auto lane=MoEOverlayJointRouteTarget::fromOriginalCohort(8,participant,9,4);
+                for(size_t route=0;route<live_routes+4u;++route)
+                {
+                    int word=MoEOverlayRouteTarget::cohort(4).word();
+                    float weight=1.0f;
+                    if(route==live_routes)weight=0.0f;
+                    if(route==live_routes+1u)weight=-0.0f;
+                    if(route==live_routes+2u)word=MoEOverlayRouteTarget::cohort(5).word();
+                    if(route==live_routes+3u)word=MoEOverlayRouteTarget::whole(0).word();
+                    int selected=-99;
+                    ASSERT_TRUE(lane.resolve(3,word,&selected));
+                    if(selected==participant && !moeOverlayJointRouteWeightIsZero(weight))++counts[member];
+                }
+                ASSERT_EQ(counts[member],live_routes);
+            }
+            for(int root=0;root<degree;++root)
+            {
+                const auto policy=Policy::selectReplicatedPrefillGather(declaration,counts[root]*width*sizeof(float));
+                size_t remote_bytes=0;
+                for(int member=0;member<degree;++member)
+                    if(member!=root)
+                    {
+                        EXPECT_EQ(Policy::selectReplicatedPrefillGather(
+                            declaration,counts[member]*width*sizeof(float)),policy);
+                        remote_bytes+=counts[member]*width*sizeof(float);
+                    }
+                EXPECT_EQ(remote_bytes,(size_t(degree)-1u)*live_routes*width*sizeof(float));
+                EXPECT_EQ(policy,live_routes*width*sizeof(float)>=Policy::kReplicatedParallelGatherMinMemberBytes
+                    ? Transport::SharedMemoryParallel : Transport::MPIBandwidth);
+            }
+        }
+}
+
+/** @test Replicated CPU joint-cohort transport selection derives strictly from live bytes, never asymmetric root/follower capacities. */
+TEST(Test__ShmemSpinBackend, ReplicatedCohortSelectionIgnoresAsymmetricCapacity)
+{
+    using Policy = CPURootedPublicationTransportPolicy;
+    using Transport = CPURootedPublicationTransport;
+    constexpr size_t kChunk = Policy::kReplicatedParallelGatherMinMemberBytes;
+    constexpr size_t kLatMax = Policy::kPackedGatherSharedMemoryMaxBytes;
+
+    // Empty, M=1 decode (~80 KiB), M=8 grouped verifier (~800 KiB), and exact boundary all stay on ShmemSpin.
+    for (size_t live : {size_t{0}, size_t{1}, size_t{80u * 1024u}, size_t{800u * 1024u}, kLatMax})
+        EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::SharedMemoryLatency);
+    // Intermediate band between latency max and full parallel chunk selects MPIBandwidth identically on every rank.
+    for (size_t live : {kLatMax + 1u, kChunk - 1u})
+        EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::MPIBandwidth);
+    // Full prefill chunks (>= 4 MiB per member) select parallel ShmemSpin identically on every rank.
+    for (size_t live : {kChunk, kChunk + 1u, 10u * kChunk})
+        EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::SharedMemoryParallel);
+
+    // Replay odd and power-of-two degrees where root allocates decode capacity and followers allocate prefill capacity.
+    for (int degree : {2, 3, 4, 8})
+    {
+        for (size_t live_routes : {size_t{0}, size_t{8}, size_t{80}, size_t{4000}})
+        {
+            const size_t per_member_bytes = live_routes * 2561u * sizeof(float);
+            const auto root_transport = Policy::selectReplicatedCohortGather(per_member_bytes);
+            for (int member = 1; member < degree; ++member)
+                EXPECT_EQ(Policy::selectReplicatedCohortGather(per_member_bytes), root_transport);
+        }
+    }
 }
 
 TEST(Test__ShmemSpinBackend, SharedMemoryPathDetectionIsSizeTotal)
@@ -273,6 +431,26 @@ TEST(Test__ShmemSpinBackend, ReduceAVX512MatchesScalar)
     }
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+TEST(Test__ShmemSpinBackend, ReduceNEONMatchesScalar)
+{
+    for (size_t count : {1u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 17u, 137u, 256u, 1024u, 8192u})
+    {
+        std::vector<float> a, b;
+        fillTestVectors(a, b, count);
+        std::vector<float> ref(count), neon_out(count);
+        ShmemSpinBackend::reduce_scalar(ref.data(), a.data(), b.data(), count);
+        ShmemSpinBackend::reduce_neon(neon_out.data(), a.data(), b.data(), count);
+        expectExactMatch(ref.data(), neon_out.data(), count,
+                         "NEON vs Scalar (count=" + std::to_string(count) + ")");
+        // In-place accumulation (out aliases a) is the production N-way use.
+        auto inplace = a;
+        ShmemSpinBackend::reduce_neon(inplace.data(), inplace.data(), b.data(), count);
+        expectExactMatch(ref.data(), inplace.data(), count, "NEON in-place");
+    }
+}
+#endif
+
 TEST(Test__ShmemSpinBackend, ReduceDispatchMatchesScalar)
 {
     // The runtime dispatcher should produce identical results to scalar
@@ -354,12 +532,12 @@ static void floatsToFP16(const std::vector<float> &src, std::vector<uint16_t> &d
     for (size_t i = 0; i < src.size(); ++i)
     {
         dst[i] = static_cast<uint16_t>(
-            _cvtss_sh(src[i], _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            testFloatToHalfRNE(src[i]));
     }
 }
 
 // Helper: convert FP16 back to float for comparison
-static float fp16ToFloat(uint16_t h) { return _cvtsh_ss(h); }
+static float fp16ToFloat(uint16_t h) { return testHalfToFloat(h); }
 
 static void expectExactMatchU16(const uint16_t *ref, const uint16_t *test, size_t count,
                                 const std::string &label)
@@ -888,13 +1066,13 @@ TEST_F(ShmemSpinMPITest, BasicAllreduce2048)
 
 TEST_F(ShmemSpinMPITest, SharedMemoryNameUnlinkedAfterInitialize)
 {
-    const std::string name = backend_->shmName();
+    const std::string name = backend_->backingPath();
     ASSERT_FALSE(name.empty());
 
     errno = 0;
-    int fd = shm_open(name.c_str(), O_RDWR, 0);
-    EXPECT_EQ(fd, -1) << "ShmemSpinBackend should unlink its POSIX shm name after all ranks map it";
-    EXPECT_EQ(errno, ENOENT) << "Unexpected shm_open errno for unlinked name " << name;
+    int fd = ::open(name.c_str(), O_RDWR | O_NOFOLLOW);
+    EXPECT_EQ(fd, -1) << "ShmemSpinBackend should unlink its exact owned backing name after all ranks map it";
+    EXPECT_EQ(errno, ENOENT) << "Unexpected open errno for unlinked backing " << name;
     if (fd >= 0)
         close(fd);
 }
@@ -918,14 +1096,14 @@ TEST(Test__ShmemSpinBackend, ReinitializeUsesFreshSharedMemoryName)
 
     auto first = create_backend();
     ASSERT_TRUE(first->initialize(group)) << first->lastError();
-    const std::string first_name = first->shmName();
+    const std::string first_name = first->backingPath();
     ASSERT_FALSE(first_name.empty());
     first->shutdown();
     MPI_Barrier(MPI_COMM_WORLD);
 
     auto second = create_backend();
     ASSERT_TRUE(second->initialize(group)) << second->lastError();
-    const std::string second_name = second->shmName();
+    const std::string second_name = second->backingPath();
     ASSERT_FALSE(second_name.empty());
     EXPECT_NE(second_name, first_name)
         << "Reinitializing the same domain must not reuse a deterministic shm name";
@@ -933,48 +1111,30 @@ TEST(Test__ShmemSpinBackend, ReinitializeUsesFreshSharedMemoryName)
     MPI_Barrier(MPI_COMM_WORLD);
 }
 
-TEST(Test__ShmemSpinBackend, LegacyDeterministicNameDoesNotBlockInitialization)
+TEST(Test__ShmemSpinBackend, RootContainedArenaPreservesLiveNeighbor)
 {
-    const int rank = mpiRank();
-    const int size = mpiSize();
-    if (size < 2)
-    {
-        GTEST_SKIP() << "Requires MPI_PROCS >= 2";
-    }
-
-    const int domain_id = 424201;
-    const std::string legacy_name = "/llaminar_shmem_ar_" + std::to_string(domain_id);
-
-    if (rank == 0)
-    {
-        shm_unlink(legacy_name.c_str());
-        int fd = shm_open(legacy_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-        ASSERT_GE(fd, 0) << "Failed to create stale legacy shm object: " << strerror(errno);
-        ASSERT_EQ(ftruncate(fd, 4096), 0) << "Failed to size stale legacy shm object: " << strerror(errno);
-        close(fd);
+    const int rank=mpiRank(),size=mpiSize();
+    if(size<2)GTEST_SKIP()<<"Requires MPI_PROCS >= 2";
+    auto directory=MPISessionOwner::sharedDirectory();
+    ASSERT_TRUE(directory)<<"Actual owner required for shared backing";
+    MPISessionOwner::SharedFile neighbor;
+    if(rank==0) {
+        neighbor=directory->createExclusive("shmem-live-neighbor");
+        ASSERT_EQ(::ftruncate(neighbor.descriptor(),4096),0);
     }
     MPI_Barrier(MPI_COMM_WORLD);
-
-    auto upi = std::make_unique<UPICollectiveBackend>(MPI_COMM_WORLD, nullptr);
-    ShmemSpinBackend backend(domain_id, rank, std::move(upi));
-    DeviceGroup group = makeCpuDeviceGroup(size);
-    ASSERT_TRUE(backend.initialize(group)) << backend.lastError();
-    EXPECT_NE(backend.shmName(), legacy_name)
-        << "Backend should use a fresh per-run name instead of the legacy deterministic name";
-
-    float value = static_cast<float>(rank + 1);
-    ASSERT_TRUE(backend.allreduce(&value, 1, CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM));
-    EXPECT_FLOAT_EQ(value, static_cast<float>(size * (size + 1)) / 2.0f);
-
+    auto upi=std::make_unique<UPICollectiveBackend>(MPI_COMM_WORLD,nullptr);
+    ShmemSpinBackend backend(424201,rank,std::move(upi));
+    ASSERT_TRUE(backend.initialize(makeCpuDeviceGroup(size)))<<backend.lastError();
+    EXPECT_NE(backend.backingPath(),directory->path()+"/shmem-live-neighbor");
+    float value=static_cast<float>(rank+1);
+    ASSERT_TRUE(backend.allreduce(&value,1,CollectiveDataType::FLOAT32,CollectiveOp::ALLREDUCE_SUM));
+    EXPECT_FLOAT_EQ(value,static_cast<float>(size*(size+1))/2.0f);
     backend.shutdown();
     MPI_Barrier(MPI_COMM_WORLD);
-
-    if (rank == 0)
-    {
-        errno = 0;
-        int unlink_result = shm_unlink(legacy_name.c_str());
-        EXPECT_TRUE(unlink_result == 0 || errno == ENOENT)
-            << "Failed to cleanup stale legacy shm object: " << strerror(errno);
+    if(rank==0) {
+        EXPECT_NO_THROW(neighbor.requireExtent(4096));
+        EXPECT_TRUE(std::filesystem::exists(neighbor.path()));
     }
     MPI_Barrier(MPI_COMM_WORLD);
 }
@@ -1028,8 +1188,62 @@ TEST_F(ShmemSpinMPITest, RepeatedAllreduce)
         }
     }
 
-    // Each allreduce publishes both ready-to-read and read-complete epochs.
-    EXPECT_EQ(backend_->currentEpoch(), 200u);
+    // Double-buffered allreduce uses one cross-socket ready epoch per call (no trailing release barrier).
+    EXPECT_EQ(backend_->currentEpoch(), 100u);
+}
+
+TEST_F(ShmemSpinMPITest, DoubleBufferedAllreduceInterleavedWithAllgatherBroadcastGather)
+{
+    const size_t ar_count = 2560;
+    const size_t ag_count = 1024;
+    std::vector<float> ar_buf(ar_count);
+    std::vector<float> ag_send(ag_count);
+    std::vector<float> ag_recv(ag_count * static_cast<size_t>(size_), -1.0f);
+    std::vector<float> bcast_buf(ar_count);
+
+    for (int round = 0; round < 6; ++round)
+    {
+        // 3 consecutive single-barrier allreduces across alternating double-buffer slots
+        for (int k = 0; k < 3; ++k)
+        {
+            const float val = static_cast<float>(rank_ + 1) * static_cast<float>(round * 10 + k + 1);
+            std::fill(ar_buf.begin(), ar_buf.end(), val);
+            ASSERT_TRUE(backend_->allreduce(ar_buf.data(), ar_count,
+                                            CollectiveDataType::FLOAT32,
+                                            CollectiveOp::ALLREDUCE_SUM));
+            const float expected = rank_sum_ * static_cast<float>(round * 10 + k + 1);
+            EXPECT_FLOAT_EQ(ar_buf.front(), expected);
+            EXPECT_FLOAT_EQ(ar_buf.back(), expected);
+        }
+
+        // Native allgather must drain the deferred slot barrier cleanly before using the full arena.
+        for (size_t i = 0; i < ag_count; ++i)
+            ag_send[i] = static_cast<float>(rank_ * 1000 + round * 17) + static_cast<float>(i % 13);
+        ASSERT_TRUE(backend_->allgather(ag_send.data(), ag_recv.data(), ag_count,
+                                        CollectiveDataType::FLOAT32));
+        for (int r = 0; r < size_; ++r)
+        {
+            const float expected0 = static_cast<float>(r * 1000 + round * 17);
+            const float expected_last = expected0 + static_cast<float>((ag_count - 1) % 13);
+            EXPECT_FLOAT_EQ(ag_recv[static_cast<size_t>(r) * ag_count], expected0);
+            EXPECT_FLOAT_EQ(ag_recv[static_cast<size_t>(r) * ag_count + ag_count - 1], expected_last);
+        }
+
+        // Another allreduce followed immediately by native broadcast.
+        std::fill(ar_buf.begin(), ar_buf.end(), static_cast<float>(rank_ + 2));
+        ASSERT_TRUE(backend_->allreduce(ar_buf.data(), ar_count,
+                                        CollectiveDataType::FLOAT32,
+                                        CollectiveOp::ALLREDUCE_SUM));
+        EXPECT_FLOAT_EQ(ar_buf[0], rank_sum_ + static_cast<float>(size_));
+
+        const int root = round % size_;
+        std::fill(bcast_buf.begin(), bcast_buf.end(),
+                  rank_ == root ? static_cast<float>(77 + round) : -99.0f);
+        ASSERT_TRUE(backend_->broadcast(bcast_buf.data(), ar_count,
+                                        CollectiveDataType::FLOAT32, root));
+        EXPECT_FLOAT_EQ(bcast_buf.front(), static_cast<float>(77 + round));
+        EXPECT_FLOAT_EQ(bcast_buf.back(), static_cast<float>(77 + round));
+    }
 }
 
 /**
@@ -1114,7 +1328,8 @@ TEST_F(
  * @test NativePackedGatherIsSizeTotalAndComposesWithOtherProtocols
  *
  * A production packed route block can exceed the four-megabyte participant
- * slot. This test transfers one multi-chunk block per rank, verifies root-first
+ * slot. NP2/4/8 use the same original backend and complete live rank-major
+ * payload checks. This test transfers one multi-chunk block per rank, verifies root-first
  * participant layout, then alternates allreduce, empty/non-empty gather, and
  * broadcast without barriers. It catches epoch divergence between protocol
  * implementations and stale payload reuse at operation boundaries.
@@ -1123,14 +1338,12 @@ TEST_F(
     ShmemSpinMPITest,
     NativePackedGatherIsSizeTotalAndComposesWithOtherProtocols)
 {
-    if (size_ != 2)
-        GTEST_SKIP() << "Multi-chunk rooted publication economy targets two sockets";
-
     constexpr size_t record_width = 17u;
     const size_t base_records =
         ShmemSpinArena::CHUNK_CAPACITY / record_width + 3u;
     const size_t local_records = base_records + static_cast<size_t>(rank_);
-    const size_t root_capacity = 2u * base_records + 1u;
+    const size_t root_capacity = static_cast<size_t>(size_) * base_records +
+        static_cast<size_t>(size_) * static_cast<size_t>(size_ - 1) / 2u;
     std::vector<float> local(local_records * record_width);
     for (size_t element = 0u; element < local.size(); ++element)
     {
@@ -1159,20 +1372,16 @@ TEST_F(
             local.begin(),
             local.end(),
             gathered.begin()));
-        const size_t peer_offset = local.size();
-        EXPECT_FLOAT_EQ(
-            gathered[peer_offset],
-            static_cast<float>(4u * ShmemSpinArena::CHUNK_CAPACITY));
-        EXPECT_FLOAT_EQ(
-            gathered[peer_offset +
-                     ShmemSpinArena::CHUNK_CAPACITY - 1u],
-            static_cast<float>(
-                5u * ShmemSpinArena::CHUNK_CAPACITY - 1u));
-        EXPECT_FLOAT_EQ(
-            gathered.back(),
-            static_cast<float>(
-                4u * ShmemSpinArena::CHUNK_CAPACITY +
-                (base_records + 1u) * record_width - 1u));
+        size_t offset=local.size();
+        for(int source=1;source<size_;++source)
+        {
+            const size_t elements=(base_records+static_cast<size_t>(source))*record_width;
+            for(size_t element=0;element<elements;++element)
+                ASSERT_EQ(gathered[offset+element],static_cast<float>(
+                    static_cast<size_t>(source)*4u*ShmemSpinArena::CHUNK_CAPACITY+element));
+            offset+=elements;
+        }
+        EXPECT_EQ(offset,gathered.size());
     }
 
     constexpr size_t small_record_width = 3u;
@@ -1189,7 +1398,7 @@ TEST_F(
         EXPECT_FLOAT_EQ(reduced.back(), rank_sum_);
 
         /*
-         * Exercise every two-rank count combination, including repeated
+         * Exercise root/peer count combinations at each supported degree, including repeated
          * all-empty transactions. The asymmetric periods force a participant
          * to move quickly into the next transaction while its peer may still
          * be reading the reusable count slot, which directly regresses the
@@ -1204,22 +1413,20 @@ TEST_F(
             static_cast<float>(1000 * iteration + 100 * rank_ + 2),
             static_cast<float>(1000 * iteration + 100 * rank_ + 3),
         };
-        std::array<float, 2u * small_record_width> root_records{};
-        root_records.fill(-9.0f);
+        std::vector<float> root_records(static_cast<size_t>(size_)*small_record_width,-9.0f);
         gathered_records = 0u;
         ASSERT_TRUE(backend_->gatherVariableFloatRecordsToRoot(
             contributes ? record.data() : nullptr,
             record_count,
             rank_ == 0 ? root_records.data() : nullptr,
-            2u,
+            static_cast<size_t>(size_),
             small_record_width,
             0,
             gathered_records));
         if (rank_ == 0)
         {
-            const size_t expected_records =
-                static_cast<size_t>(iteration % 3 != 0) +
-                static_cast<size_t>(iteration % 2 != 0);
+            const size_t expected_records = static_cast<size_t>(iteration % 3 != 0) +
+                static_cast<size_t>(size_ - 1) * static_cast<size_t>(iteration % 2 != 0);
             EXPECT_EQ(gathered_records, expected_records);
         }
 
@@ -1527,7 +1734,7 @@ TEST_F(ShmemSpinMPITest, StressTest1000)
         EXPECT_FLOAT_EQ(data[count - 1], rank_sum_) << "Last element wrong at iter " << iter;
     }
 
-    EXPECT_EQ(backend_->currentEpoch(), 2000u);
+    EXPECT_EQ(backend_->currentEpoch(), 1000u);
 }
 
 TEST_F(ShmemSpinMPITest, NegativeAndZeroValues)
@@ -1555,8 +1762,7 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16)
 {
     const size_t count = 2048;
     uint16_t val = static_cast<uint16_t>(
-        _cvtss_sh(static_cast<float>(rank_ + 1),
-                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        testFloatToHalfRNE(static_cast<float>(rank_ + 1)));
     std::vector<uint16_t> data(count, val);
 
     ASSERT_TRUE(backend_->allreduce(data.data(), count,
@@ -1567,16 +1773,15 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16)
     // Start with rank 0 + rank 1, then accumulate remaining ranks
     uint16_t expected;
     {
-        uint16_t h0 = static_cast<uint16_t>(_cvtss_sh(1.0f, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-        uint16_t h1 = static_cast<uint16_t>(_cvtss_sh(2.0f, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-        float acc = _cvtsh_ss(h0) + _cvtsh_ss(h1);
-        expected = static_cast<uint16_t>(_cvtss_sh(acc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        uint16_t h0 = static_cast<uint16_t>(testFloatToHalfRNE(1.0f));
+        uint16_t h1 = static_cast<uint16_t>(testFloatToHalfRNE(2.0f));
+        float acc = testHalfToFloat(h0) + testHalfToFloat(h1);
+        expected = static_cast<uint16_t>(testFloatToHalfRNE(acc));
         for (int r = 2; r < size_; ++r)
         {
-            uint16_t hr = static_cast<uint16_t>(_cvtss_sh(static_cast<float>(r + 1),
-                                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-            acc = _cvtsh_ss(expected) + _cvtsh_ss(hr);
-            expected = static_cast<uint16_t>(_cvtss_sh(acc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            uint16_t hr = static_cast<uint16_t>(testFloatToHalfRNE(static_cast<float>(r + 1)));
+            acc = testHalfToFloat(expected) + testHalfToFloat(hr);
+            expected = static_cast<uint16_t>(testFloatToHalfRNE(acc));
         }
     }
 
@@ -1653,7 +1858,7 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16OddCount)
     const size_t count = 137;
     float rank_val = static_cast<float>(rank_ + 1);
     uint16_t val = static_cast<uint16_t>(
-        _cvtss_sh(rank_val, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        testFloatToHalfRNE(rank_val));
     std::vector<uint16_t> data(count, val);
 
     ASSERT_TRUE(backend_->allreduce(data.data(), count,
@@ -1661,12 +1866,12 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16OddCount)
                                     CollectiveOp::ALLREDUCE_SUM));
 
     // Compute expected via pairwise FP16 path
-    uint16_t expected = static_cast<uint16_t>(_cvtss_sh(1.0f, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    uint16_t expected = static_cast<uint16_t>(testFloatToHalfRNE(1.0f));
     for (int r = 1; r < size_; ++r)
     {
-        uint16_t hr = static_cast<uint16_t>(_cvtss_sh(static_cast<float>(r + 1), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-        float acc = _cvtsh_ss(expected) + _cvtsh_ss(hr);
-        expected = static_cast<uint16_t>(_cvtss_sh(acc, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        uint16_t hr = static_cast<uint16_t>(testFloatToHalfRNE(static_cast<float>(r + 1)));
+        float acc = testHalfToFloat(expected) + testHalfToFloat(hr);
+        expected = static_cast<uint16_t>(testFloatToHalfRNE(acc));
     }
 
     for (size_t i = 0; i < count; ++i)
@@ -1729,7 +1934,7 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16VaryingValues)
     {
         float val = static_cast<float>(rank_ * 100 + i) * 0.1f;
         data[i] = static_cast<uint16_t>(
-            _cvtss_sh(val, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            testFloatToHalfRNE(val));
     }
 
     ASSERT_TRUE(backend_->allreduce(data.data(), count,
@@ -1740,17 +1945,15 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16VaryingValues)
     {
         // Model exact pairwise FP16 arithmetic: FP16→FP32→add→FP16
         uint16_t h0 = static_cast<uint16_t>(
-            _cvtss_sh(static_cast<float>(i) * 0.1f,
-                      _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            testFloatToHalfRNE(static_cast<float>(i) * 0.1f));
         uint16_t expected = h0;
         for (int r = 1; r < size_; ++r)
         {
             uint16_t hr = static_cast<uint16_t>(
-                _cvtss_sh(static_cast<float>(r * 100 + i) * 0.1f,
-                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-            float sum = _cvtsh_ss(expected) + _cvtsh_ss(hr);
+                testFloatToHalfRNE(static_cast<float>(r * 100 + i) * 0.1f));
+            float sum = testHalfToFloat(expected) + testHalfToFloat(hr);
             expected = static_cast<uint16_t>(
-                _cvtss_sh(sum, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                testFloatToHalfRNE(sum));
         }
         EXPECT_EQ(data[i], expected) << "FP16 varying mismatch at index " << i;
     }
@@ -1807,15 +2010,14 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16SingleElement)
 {
     const size_t count = 1;
     uint16_t val = static_cast<uint16_t>(
-        _cvtss_sh(static_cast<float>(rank_ + 1),
-                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        testFloatToHalfRNE(static_cast<float>(rank_ + 1)));
     std::vector<uint16_t> data(count, val);
 
     ASSERT_TRUE(backend_->allreduce(data.data(), count,
                                     CollectiveDataType::FLOAT16,
                                     CollectiveOp::ALLREDUCE_SUM));
 
-    EXPECT_FLOAT_EQ(_cvtsh_ss(data[0]), rank_sum_);
+    EXPECT_FLOAT_EQ(testHalfToFloat(data[0]), rank_sum_);
 }
 
 TEST_F(ShmemSpinMPITest, AllreduceBF16SingleElement)
@@ -1844,8 +2046,7 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16MaxCount)
     // Boundary: exactly one chunk verifies no buffer overrun.
     const size_t count = ShmemSpinArena::CHUNK_CAPACITY;
     uint16_t val = static_cast<uint16_t>(
-        _cvtss_sh(static_cast<float>(rank_ + 1),
-                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        testFloatToHalfRNE(static_cast<float>(rank_ + 1)));
     std::vector<uint16_t> data(count, val);
 
     ASSERT_TRUE(backend_->allreduce(data.data(), count,
@@ -1854,9 +2055,9 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16MaxCount)
 
     // rank_sum_ is exact in FP16 for small integers
     // Spot-check first, middle, last
-    EXPECT_FLOAT_EQ(_cvtsh_ss(data[0]), rank_sum_);
-    EXPECT_FLOAT_EQ(_cvtsh_ss(data[count / 2]), rank_sum_);
-    EXPECT_FLOAT_EQ(_cvtsh_ss(data[count - 1]), rank_sum_);
+    EXPECT_FLOAT_EQ(testHalfToFloat(data[0]), rank_sum_);
+    EXPECT_FLOAT_EQ(testHalfToFloat(data[count / 2]), rank_sum_);
+    EXPECT_FLOAT_EQ(testHalfToFloat(data[count - 1]), rank_sum_);
 }
 
 TEST_F(ShmemSpinMPITest, AllreduceBF16MaxCount)
@@ -1890,7 +2091,7 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16Repeated)
     {
         float val = static_cast<float>(rank_ + 1);
         uint16_t fp16_val = static_cast<uint16_t>(
-            _cvtss_sh(val, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            testFloatToHalfRNE(val));
         std::vector<uint16_t> data(count, fp16_val);
 
         ASSERT_TRUE(backend_->allreduce(data.data(), count,
@@ -1899,9 +2100,9 @@ TEST_F(ShmemSpinMPITest, AllreduceFP16Repeated)
             << "FP16 repeated failed at iteration " << iter;
 
         // rank_sum_ is exact in FP16 for small integers
-        EXPECT_FLOAT_EQ(_cvtsh_ss(data[0]), rank_sum_)
+        EXPECT_FLOAT_EQ(testHalfToFloat(data[0]), rank_sum_)
             << "FP16 repeated mismatch at iteration " << iter;
-        EXPECT_FLOAT_EQ(_cvtsh_ss(data[count - 1]), rank_sum_)
+        EXPECT_FLOAT_EQ(testHalfToFloat(data[count - 1]), rank_sum_)
             << "FP16 repeated last element at iter " << iter;
     }
 }
@@ -1943,9 +2144,14 @@ TEST_F(ShmemSpinMPITest, SynchronizeWorks)
 
 int main(int argc, char **argv)
 {
+    if (auto terminal = llaminar2::MPISessionOwner::enterProcess(argc, argv))
+        return *terminal;
+    llaminar2::GPUDeviceProcessLifetime gpu_process_lifetime;
+
     MPI_Init(&argc, &argv);
     ::testing::InitGoogleTest(&argc, argv);
     int result = RUN_ALL_TESTS();
+    llaminar2::GPUDeviceProcessLifetime::retireActive();
     MPI_Finalize();
     return result;
 }

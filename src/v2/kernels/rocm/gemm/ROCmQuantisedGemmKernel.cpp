@@ -1,957 +1,20 @@
 /**
  * @file ROCmQuantisedGemmKernel.cpp
- * @brief ITensorGemm adapter implementation for ComposableKernel INT8 quantized GEMM
- *
- * This is the C++ adapter that wraps the CK INT8 GEMM kernel. It implements
- * the full ITensorGemm interface and can be compiled with the regular C++ compiler
- * (not hipcc), avoiding MPI/TensorKernels.h compilation issues with HIP headers.
- *
- * ## Architecture
- *
- * ```
- * ROCmQuantisedGemmKernel.cpp (this file, compiled with g++)
- *       │
- *       │ extern "C" function calls
- *       ▼
- * ROCmQuantisedGemmKernel_CK.hip (compiled with hipcc)
- *       │
- *       │ CK template instantiation (3-way dispatch)
- *       ▼
- * ComposableKernel DeviceGemmMultipleD_Dl (mk_nk_mn layout)
- *   - 32×32 kernel  for M ≤ 32  (decode: M=1 handled natively)
- *   - 64×64 kernel  for 32 < M < 128
- *   - 128×128 kernel for M ≥ 128 (prefill: peak throughput)
- * ```
- *
- * ## Weight Conversion Pipeline (packWeightsToROCm) - ONE-TIME AT LOAD
- *
- * Model weights are stored in various quantized formats (IQ4_NL, Q8_0, Q4_K, etc.).
- * This kernel requires symmetric INT8 quantization with per-output-feature scales.
- *
- * Weight conversion happens ONCE at model load time, entirely on CPU:
- *
- * 1. **Dequantize (CPU)**: Original quantized weights → FP32 via fp32_data()
- * 2. **Requantize (CPU)**: FP32 → INT8 with per-row scales (symmetric, [-127,127])
- * 3. **Upload (H2D)**: Copy INT8 weights + scales to GPU memory
- *
- * After loading, GPU only sees INT8 data - no format-specific decode on device.
- * This keeps VRAM usage minimal and avoids needing GPU kernels for each quant format.
- *
- * ## Memory Layout Convention (mk_nk_mn - optimized for 128x128 tiles)
- *
- * | Matrix        | Shape    | Memory Layout | Element Access          | CK View         |
- * |---------------|----------|---------------|-------------------------|-----------------|
- * | Model Weights | [N × K]  | Row-Major     | W[n,k] = data[n*K + k]  | ColMajor [K×N]  |
- * | Activations   | [M × K]  | Row-Major     | A[m,k] = data[m*K + k]  | RowMajor [M×K]  |
- * | Output        | [M × N]  | Row-Major     | C[m,n] = data[m*N + n]  | RowMajor [M×N]  |
- *
- * Key insight: Model weights [N×K] Row-Major == Column-Major [K×N]!
- * No transpose needed - we just reinterpret the layout for CK's mk_nk_mn convention.
- * This enables 128×128 tile sizes (4x larger than mk_kn_mn) for ~2-4x speedup.
- *
- * ## Two-Kernel Execution Path (PER-INFERENCE)
- *
- * Production path uses rocmQuantGemm_executeTwoKernel_cached():
- *   1. Upload FP32 activations to GPU (H2D)
- *   2. Quantize activations FP32→INT8 on GPU (rocmQuantGemm_quantizeActivationsBlockwise)
- *   3. CK INT8×INT8→INT32 GEMM (no scaling in kernel)
- *   4. Separate applyScales_kernel: E[m,n] = C_int32[m,n] * scale_A[m] * scale_B[n]
- *   5. Download FP32 output to host (D2H)
- *
- * Activation quantization happens ON GPU every inference call - this is the
- * per-row symmetric quantization that produces INT8 activations + scales.
- *
- * The two-kernel GEMM approach is required because CK's fused D-tensor scaling
- * doesn't support the per-row × per-column broadcast pattern we need.
- *
- * @see ROCmQuantisedGemmKernel_CK.hip for HIP kernel implementation
- * @see ROCmQuantisedGemmKernel.h for class documentation
- *
- * @author David Sanftenberg
- * @date January 2026
+ * @brief ROCmQuantisedGemmKernel lifecycle, weight conversion, workspace contract, and verifier dispatch.
  */
-
-#include "ROCmQuantisedGemmKernel.h"
-#include "kernels/rocm/gemm/ROCmGroupedVerifierLaunch.h"
-#include "ROCmQuantisedGemmWorkspaceContract.h"
-#include "transfer/TransferEngine.h"
-#include "../ROCmKernelBase.h"
-#include "ROCmWeightPacker.h"     // packWeightsToROCm, packNativeVNNI
-#include "backends/ComputeBackend.h" // DeviceManager
-#include "backends/DeviceId.h"       // DeviceId
-#include "tensors/Tensors.h"         // Q8_1Tensor, FP32Tensor, etc.
-#include "tensors/TensorSlice.h"     // TensorSlice - unwrap TP-sharded biases
-#include "tensors/BlockStructures.h" // Q8_1Block
-#include "tensors/FP16Utils.h"
-#include "tensors/IQQuantTables.h" // iq3s_grid, iq2xs_grid, ksigns_iq2xs etc.
-#include "tensors/TensorKernels.h"
-#include "tensors/KernelSnapshotInfo.h"
-#include "execution/local_execution/device/DeviceWorkspaceManager.h"
-#include "execution/local_execution/device/WorkspaceDescriptor.h"
-#include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "interfaces/IWorkspaceConsumer.h"
-#include "kernels/SlabGemmConfig.h"
-#include "utils/Logger.h"
-#include "utils/ROCmKernelProfiler.h"
-#include "utils/DebugEnv.h"
-#include "utils/Assertions.h"
-#include "utils/PerfStatsCollector.h"
-#include "utils/PrefillGraphBucketDefaults.h"
-#include "utils/WeightLoadingProfiler.h"
-
-#include <stdexcept>
-#include <vector>
-#include <cmath>
-#include <algorithm>
-#include <atomic>
-#include <string>
-#include <array>
-#include <mutex>
-#include <set>
-#include <unordered_map>
-
-#ifdef HAVE_ROCM
-#include <hip/hip_runtime.h>
-#endif
-#include <cstring>
-#include <chrono>
+#include "ROCmQuantisedGemmKernelInternal.h"
+#include "ROCmNativeQuantisedArchitecture.h"
 
 namespace llaminar2
 {
     namespace rocm
     {
-        namespace
+        namespace rqg_detail
         {
             std::atomic<uint32_t> g_rocm_gemm_workspace_slice_counter{1};
-            constexpr int ROCM_NATIVE_SMALL_M_WORKSPACE_BATCH_PROJECTIONS =
-                static_cast<int>(
-                    quantized_gemm_workspace::kFusedProjectionStreamCapacity);
-            constexpr int ROCM_NATIVE_SMALL_M_GRAPH_SAFE_KB_CAP =
-                quantized_gemm_workspace::kScatterKBlockCapacity;
-            thread_local bool g_rocm_native_vnni_decode_equivalent_scope = false;
-
-            int computeNativeVNNISmallMBatchedKBForValidation(
-                const std::array<int, 8> &Ns,
-                int num_projections,
-                int M,
-                int K)
-            {
-                (void)Ns;
-                (void)num_projections;
-                (void)M;
-                (void)K;
-
-                // The batched small-M kernel may choose different split-K
-                // counts as generated dispatch tables, verifier row layout,
-                // or tuning environment variables change.  The workspace
-                // contract is therefore cap-based: every projection receives
-                // enough storage for any graph-safe split-K launch instead of
-                // mirroring launcher heuristics in host-side slicing code.
-                return ROCM_NATIVE_SMALL_M_GRAPH_SAFE_KB_CAP;
-            }
-
-            /**
-             * @brief Publish a completed ROCm tensor write to the coherence system.
-             *
-             * ROCm GEMM entry points enqueue work directly into storage owned by a
-             * TensorBase. Merely returning success after the enqueue is insufficient:
-             * a tensor that remains marked SYNCED still advertises stale host bytes as
-             * current, and a consumer on another stream has no producer event to wait
-             * upon. This helper makes the write-completion contract identical for
-             * decode, grouped-verifier, and prefill paths.
-             *
-             * Mapped tensors retain their mapped ownership state while receiving the
-             * same event publication. Ordinary device allocations become
-             * DEVICE_AUTHORITATIVE. transitionToWithEvent records the event on the
-             * exact stream that enqueued the write, preserving asynchronous execution
-             * without a stream or device synchronization.
-             *
-             * @param output Tensor whose device allocation was written.
-             * @param device_id ROCm device ordinal that owns the allocation.
-             * @param stream Producer stream containing all writes to @p output.
-             */
-            void publishROCmTensorWrite(
-                TensorBase &output,
-                int device_id,
-                void *stream)
-            {
-                TransferEngine::publishDeviceWrite(
-                    &output,
-                    DeviceId::rocm(device_id),
-                    stream);
-            }
+            thread_local bool g_rocm_native_quantised_decode_equivalent_scope = false;
         }
 
-        // =====================================================================
-        // Forward declarations for HIP implementation
-        // =====================================================================
-        //
-        // Functions are defined across three .hip files:
-        //   - ROCmQuantisedGemmKernel.hip      : Common kernels + utilities (quantization, scaling, memory)
-        //   - ROCmQuantisedGemmKernel_CK.hip   : CK INT8 GEMM dispatch + kernel context
-        //   - ROCmQuantisedGemmKernel_INT8_VNNI.hip : VNNI prefill/decode kernels
-        //
-
-        // These functions are implemented in ROCmQuantisedGemmKernel_*.hip
-        extern "C"
-        {
-            // Blockwise quantize FP32 activations to INT8 with per-block scales (common .hip)
-            bool rocmQuantGemm_quantizeActivationsBlockwise(
-                const float *d_A_fp32,     // [M x K]
-                int8_t *d_A_int8,          // [M x K] output
-                float *d_scales_blockwise, // [M x blocks_per_row] output
-                int M, int K,
-                int rocm_device_id, void *stream,
-                int block_size = 32);
-
-            bool rocmQuantGemm_quantizeActivationsBlockwiseWithSums(
-                const float *d_A_fp32,       // [M x K]
-                int8_t *d_A_int8,            // [M x K] output
-                float *d_scales_blockwise,   // [M x blocks_per_row] output
-                int32_t *d_sums_blockwise,   // [M x blocks_per_row] output
-                int M, int K,
-                int rocm_device_id, void *stream,
-                int block_size = 32);
-
-            // Allocate INT8 buffer (common .hip)
-            bool rocmQuantGemm_allocInt8(int8_t **d_ptr, size_t count, int rocm_device_id);
-
-            // Free device memory (common .hip)
-            void rocmQuantGemm_freeDevice(void *d_ptr, int rocm_device_id);
-
-            // Memory management helpers (all common .hip)
-            bool rocmQuantGemm_allocFloat(float **d_ptr, size_t count, int rocm_device_id);
-            bool rocmQuantGemm_setDevice(int rocm_device_id);
-
-            // Apply scaling with full epilogue (common .hip) - matches CUDA's cudaQuantGemm_applyScaling
-            bool rocmQuantGemm_applyScaling(
-                const int32_t *d_C_int32, // [M×N] INT32 GEMM output
-                float *d_C_fp32,          // [M×N] FP32 output
-                const float *d_scales_A,  // [M] per-row scales
-                const float *d_scales_B,  // [N] per-column scales
-                int M, int N,
-                float alpha, float beta,
-                const float *d_C_existing, // For beta != 0 (nullable)
-                const float *d_bias,       // [N] optional bias (nullable)
-                int rocm_device_id, void *stream);
-
-            // Apply scale-A only (for grouped ratio-VNNI path where B-scales
-            // are already applied per-group in the GEMV kernel).
-            bool rocmQuantGemm_applyScaleA_fp32(
-                const float *d_C_fp32_grouped, // [M×N] FP32 with B-scales applied
-                float *d_output,               // [M×N] FP32 output
-                const float *d_scales_A,       // [M] per-row activation scales
-                int M, int N,
-                float alpha, float beta,
-                const float *d_C_existing,
-                const float *d_bias,
-                int rocm_device_id, void *stream);
-
-            bool rocmQuantGemm_applyFp32Epilogue(
-                float *d_output,
-                const float *d_bias,
-                int M, int N,
-                float alpha,
-                int rocm_device_id, void *stream);
-
-            bool rocmQuantGemm_applyFp32CombineEpilogue(
-                const float *d_computed,
-                float *d_output,
-                const float *d_existing,
-                const float *d_bias,
-                int M, int N,
-                float alpha, float beta,
-                int rocm_device_id, void *stream);
-
-            // In-place bias addition: output[m,n] += bias[n] (common .hip)
-            bool rocmQuantGemm_biasAdd(
-                float *d_output,     // [M × N] FP32 output (modified in-place)
-                const float *d_bias, // [N] bias vector
-                int M, int N,
-                int rocm_device_id, void *stream);
-
-            // =========================================================================
-            // GEMV kernel for decode (M=1) - bypasses CK INT8 GEMM entirely
-            // Defined in ROCmGemvKernel.hip
-            // =========================================================================
-
-            // INT8×INT8 GEMV with VNNI-packed weights: B is [K/4 × N × 4]
-            bool rocmGemv_int8_int8_int32_vnni(
-                const int8_t *d_A_int8,      // [K] INT8 activation vector
-                const int8_t *d_B_int8_vnni, // [K/4 × N × 4] VNNI-packed weights
-                int32_t *d_C_int32,          // [N] INT32 output vector
-                int N, int K,
-                int device_id, void *stream);
-
-            bool rocmGemv_int8_int8_fp32_vnni_blockwise_scaled(
-                const int8_t *d_A_int8,
-                const int8_t *d_B_int8_vnni,
-                float *d_C_fp32,
-                const float *d_scales_A_blockwise,
-                const float *d_scale_B,
-                int N, int K,
-                float alpha,
-                float beta,
-                const float *d_C_existing,
-                const float *d_bias,
-                int device_id, void *stream);
-
-            // Get current activation block size for blockwise quantization (32, 64, or 128)
-            int rocmGemv_int8_vnni_get_act_block_k();
-
-            // Native-VNNI GEMM: lossless decode with FP16 per-block scales (M>1 prefill).
-            // Supports all native-VNNI formats via codebook_id.
-            // Output is FP32 with scale_A applied inline — no separate epilogue needed.
-            // Halved HBM bandwidth vs INT8 GEMM (4.5 bpw vs 8 bpw for Q4_0/IQ4_NL).
-            // Public dispatcher for the physically sharded NativeVNNI GEMM TUs.
-            bool rocmGemm_native_vnni_fp32(
-                const int8_t *d_A_int8,
-                const uint8_t *d_payload,
-                const void *d_block_scales, // __half* (FP16 d)
-                const void *d_block_mins,   // __half* (FP16 m, nullable)
-                const void *d_block_emins,  // uint32_t* (packed FP16 emins, Q2_K only, else NULL)
-                float *d_output,
-                const float *d_scales_A,
-                const float *d_scales_A_blockwise, // [M × blocks_per_row] per-block scales (nullptr = row-wise)
-                int M, int N, int K,
-                uint8_t codebook_id,
-                int device_id, void *stream);
-
-            /** Execute physical NativeVNNI bytes with source math policy. */
-            bool rocmGemm_native_vnni_fp32_with_policy(
-                const int8_t *d_A_int8,
-                const uint8_t *d_payload,
-                const void *d_block_scales,
-                const void *d_block_mins,
-                const void *d_block_emins,
-                float *d_output,
-                const float *d_scales_A,
-                const float *d_scales_A_blockwise,
-                int M, int N, int K,
-                uint8_t codebook_id,
-                uint8_t arithmetic_policy_codebook_id,
-                int device_id, void *stream);
-
-            // Native-VNNI GEMV: lossless decode with FP16 per-block scales.
-            // Supports all ≤6-bit quantized formats via codebook_id:
-            //   Q-quants: Q4_0, Q4_1, Q5_0, Q5_1
-            //   K-quants: Q2_K, Q3_K, Q4_K (via Q4_1 codebook), Q5_K (via Q5_1 codebook), Q6_K
-            //   IQ-quants: IQ4_NL, IQ4_XS (via IQ4_NL codebook), IQ3_S, IQ3_XXS,
-            //              IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M
-            // Q8_0/Q8_1/Q8_K use the INT8-VNNI path instead (already 1 byte/element).
-            // Output is FP32 with scale_A applied inline — no epilogue kernel needed.
-            // Uses scatter+reduce pattern: KB=1 → direct, KB>1 → scatter+reduce.
-            bool rocmGemv_native_vnni_fp32(
-                const int8_t *d_A_int8,
-                const uint8_t *d_payload,
-                const void *d_block_scales, // __half* (FP16 d)
-                const void *d_block_mins,   // __half* (FP16 m), NULL for symmetric formats
-                const void *d_block_emins,  // uint32_t* (packed FP16 emins, Q2_K only, else NULL)
-                float *d_C_fp32,
-                const float *d_scale_A,
-                float *d_partial_fp32, // [KB_MAX × N] partial buffer (nullable when KB=1)
-                int N, int K,
-                uint8_t codebook_id,
-                int device_id, void *stream,
-                const float *d_scale_A_blockwise = nullptr);
-
-            /** Execute serial GEMV with distinct decoder and math policy. */
-            bool rocmGemv_native_vnni_fp32_with_policy(
-                const int8_t *d_A_int8,
-                const uint8_t *d_payload,
-                const void *d_block_scales,
-                const void *d_block_mins,
-                const void *d_block_emins,
-                float *d_C_fp32,
-                const float *d_scale_A,
-                float *d_partial_fp32,
-                int N, int K,
-                uint8_t codebook_id,
-                uint8_t arithmetic_policy_codebook_id,
-                int device_id, void *stream,
-                const float *d_scale_A_blockwise = nullptr);
-
-            bool rocmGemv_native_vnni_small_m_fp32(
-                const int8_t *d_A_int8,
-                const uint8_t *d_payload,
-                const void *d_block_scales, // __half* (FP16 d)
-                const void *d_block_mins,   // __half* auxiliary mins/scales, nullable for symmetric formats
-                const void *d_block_emins,  // uint32_t* packed emins, Q2_K only
-                float *d_C_fp32,
-                const float *d_scale_A_blockwise, // [M × blocks_per_row]
-                float *d_partial_fp32,            // [KB_MAX × M × N]
-                int M, int N, int K,
-                uint8_t codebook_id,
-                int device_id, void *stream);
-
-            bool rocmGemv_native_vnni_small_m_fp32_with_sums(
-                const int8_t *d_A_int8,
-                const uint8_t *d_payload,
-                const void *d_block_scales, // __half* (FP16 d)
-                const void *d_block_mins,   // __half* auxiliary mins/scales, nullable for symmetric formats
-                const void *d_block_emins,  // uint32_t* packed emins, Q2_K only
-                float *d_C_fp32,
-                const float *d_scale_A_blockwise, // [M × blocks_per_row]
-                const int32_t *d_sum_A_blockwise, // [M × blocks_per_row], nullable
-                float *d_partial_fp32,            // [KB_MAX × M × N]
-                int M, int N, int K,
-                uint8_t codebook_id,
-                int device_id, void *stream);
-
-
-            bool rocmGemv_native_vnni_small_m_batched_fp32_with_sums(
-                const int8_t *d_A_int8,
-                const uint8_t *const *d_payloads,
-                const uint16_t *const *d_block_scales,
-                const uint16_t *const *d_block_mins,
-                const uint32_t *const *d_block_emins,
-                const float *const *d_biases,
-                float *const *d_outputs,
-                const float *d_scale_A_blockwise, // [M × blocks_per_row]
-                const int32_t *d_sum_A_blockwise, // [M × blocks_per_row], nullable
-                float *const *d_partials,         // per-projection [KB_MAX × M × N]
-                const int *Ns,
-                int num_projections,
-                int M, int K,
-                uint8_t codebook_id,
-                int device_id, void *stream);
-
-
-
-            bool rocmGemv_native_vnni_small_m_batched_mixed_fp32_with_sums(
-                const int8_t *d_A_int8,
-                const uint8_t *const *d_payloads,
-                const uint16_t *const *d_block_scales,
-                const uint16_t *const *d_block_mins,
-                const uint32_t *const *d_block_emins,
-                const float *const *d_biases,
-                float *const *d_outputs,
-                const float *d_scale_A_blockwise, // [M × blocks_per_row]
-                const int32_t *d_sum_A_blockwise, // [M × blocks_per_row], nullable
-                float *const *d_partials,         // per-projection [KB_MAX × M × N]
-                const int *Ns,
-                const uint8_t *codebook_ids,
-                int num_projections,
-                int M, int K,
-                int device_id, void *stream);
-
-
-            void rocmGemv_native_vnni_set_tuning_overrides(int kb, int target_waves_per_cu);
-            void rocmGemv_native_vnni_set_decode_equivalent_m1_config(int enabled);
-            void rocmGemv_native_vnni_set_serial_partition_n(int n);
-            int rocmGemv_native_vnni_get_serial_partition_n();
-            bool rocmGemv_native_vnni_query_serial_m1_config(
-                uint8_t codebook_id,
-                int N,
-                int K,
-                int *kb,
-                int *target_waves_per_cu);
-            bool rocmGemv_native_vnni_query_generated_config(
-                uint8_t codebook_id,
-                int M,
-                int N,
-                int K,
-                int *kb,
-                int *target_waves_per_cu);
-
-            // =========================================================================
-            // Fused FP32→INT8 quantize + GEMV + scale kernel for decode (M=1)
-            // Eliminates 3-kernel pipeline: quantize → GEMV → applyScaling
-            // Single kernel does per-tile quantization in shared memory, INT8 dot
-            // products via v_dot4_i32_i8, and FP32 atomicAdd with scale application.
-            // Bias is applied separately via rocmQuantGemm_biasAdd (atomicAdd race).
-            // Defined in ROCmGemvKernel.hip
-            // =========================================================================
-            bool rocmGemv_fused_fp32_int8_vnni(
-                const float *d_A_fp32,       // [K] FP32 activation vector (unquantized)
-                const int8_t *d_B_int8_vnni, // [K/4 × N × 4] VNNI-packed INT8 weights
-                float *d_C_fp32,             // [N] FP32 output vector (zeroed by kernel)
-                const float *d_scales_B,     // [N] per-column weight scales
-                const float *d_bias,         // [N] optional bias (nullptr if none; applied via biasAdd)
-                int N, int K,
-                int device_id, void *stream);
-
-            // =========================================================================
-            // Fused scatter+reduce GEMV: 2-kernel pipeline replacing the 3-kernel
-            // (quantize → GEMV → scale) pipeline. Scatter kernel fuses FP32→INT8
-            // quantization + INT8 GEMV and writes unscaled FP32 partials.
-            // Reduce kernel sums partials and applies scale_B + bias.
-            // Eliminates memset, separate quant launch, and one kernel launch.
-            // For KB=1, falls back to single-kernel fused path internally.
-            // Defined in ROCmGemvKernel.hip
-            // =========================================================================
-            bool rocmGemv_fused_scatter_fp32_int8_vnni(
-                const float *d_A_fp32,       // [K] FP32 activations
-                const int8_t *d_B_int8_vnni, // [K/4 × N × 4] VNNI-packed weights
-                float *d_C_fp32,             // [N] FP32 output
-                const float *d_scales_B,     // [N] per-column weight scales
-                const float *d_bias,         // [N] optional bias (nullable)
-                float *d_partial_buf,        // [KB_MAX × N] pre-allocated partial buffer
-                int *d_counter,              // [ceil(N/128)] pre-allocated self-reduce counters
-                int N, int K,
-                float alpha, float beta,
-                const float *d_C_existing, // [N] used when beta != 0
-                int device_id, void *stream);
-
-            // =========================================================================
-            bool rocmGemv_int8_scatter_vnni_blockwise(
-                const int8_t *d_A_int8,
-                const int8_t *d_B_int8_vnni,
-                float *d_C_fp32,
-                const float *d_scales_A_blockwise,
-                const float *d_scales_B,
-                const float *d_bias,
-                float *d_partial_buf,
-                int *d_counter,
-                int N, int K,
-                float alpha, float beta,
-                const float *d_C_existing,
-                int device_id, void *stream);
-
-            // =========================================================================
-            // Batched INT8 scatter GEMV: multiple projections in 2 kernel launches.
-            // QKV: 6→2 launches, Gate/Up: 4→2 launches.
-            // Better reduce occupancy from batched grid.
-            // Defined in ROCmGemvKernel.hip
-            // =========================================================================
-            bool rocmGemv_int8_scatter_batched_vnni(
-                const int8_t *d_A_int8,              // [K] pre-quantized INT8 activations
-                const float *d_scale_A,              // [1] activation scale (device pointer)
-                float *d_partial_buf,                // [KB_MAX × max_N] partial buffer
-                int num_projections,                 // Number of projections (1..8)
-                const int8_t *const *d_B_ptrs,       // [num_proj] VNNI weight pointers
-                float *const *d_C_ptrs,              // [num_proj] FP32 output pointers
-                const float *const *d_scales_B_ptrs, // [num_proj] weight scale pointers
-                const float *const *d_bias_ptrs,     // [num_proj] bias pointers
-                const int *N_per_proj,               // [num_proj] output dimensions
-                int K,
-                float alpha, float beta,
-                int device_id, void *stream);
-
-            bool rocmGemv_int8_scatter_batched_vnni_blockwise(
-                const int8_t *d_A_int8,
-                const float *d_scales_A_blockwise,
-                float *d_partial_buf,
-                int num_projections,
-                const int8_t *const *d_B_ptrs,
-                float *const *d_C_ptrs,
-                const float *const *d_scales_B_ptrs,
-                const float *const *d_bias_ptrs,
-                const int *N_per_proj,
-                int K,
-                float alpha, float beta,
-                int device_id, void *stream);
-
-            bool rocmGemv_int8_int8_fp32_vnni_blockwise_scaled_batched(
-                const int8_t *d_A_int8,
-                const float *d_scales_A_blockwise,
-                int num_projections,
-                const int8_t *const *d_B_ptrs,
-                float *const *d_C_ptrs,
-                const float *const *d_scales_B_ptrs,
-                const float *const *d_bias_ptrs,
-                const int *N_per_proj,
-                int K,
-                float alpha, float beta,
-                int device_id, void *stream);
-
-            // =========================================================================
-            // PREFILL GEMM scaffold entrypoints (M>1)
-            //
-            // These functions are intentionally scaffold-first in early phases. They
-            // let C++ dispatch code route into a stable C API now, while HIP kernel
-            // internals are implemented incrementally behind the same ABI.
-            // =========================================================================
-
-            // INT8 VNNI native prefill GEMM scaffold: INT8 x INT8 -> INT32
-            // Defined in ROCmQuantisedGemmKernel_INT8_VNNI.hip.
-            bool rocmQuantGemm_int8_int8_int32_vnni_prefill(
-                const int8_t *d_A_int8,      // [M x K] row-major INT8 activations
-                const int8_t *d_B_int8_vnni, // [K/4 x N x 4] VNNI-packed INT8 weights
-                int32_t *d_C_int32,          // [M x N] row-major INT32 accumulators
-                int M, int N, int K,
-                int tile_variant,
-                int cpt,
-                int device_id, void *stream);
-
-            // INT8 VNNI native prefill GEMM split-K/grid-kpar variant.
-            // Defined in ROCmQuantisedGemmKernel_INT8_VNNI.hip.
-            bool rocmQuantGemm_int8_int8_int32_vnni_prefill_grid_kpar(
-                const int8_t *d_A_int8,
-                const int8_t *d_B_int8_vnni,
-                int32_t *d_C_int32,
-                int M, int N, int K,
-                int split_k_slices,
-                int tile_variant,
-                int cpt,
-                int kernel_body_variant,
-                int grid_swizzle_variant,
-                int device_id, void *stream);
-
-            // INT8 VNNI wide-tile V3 prefill GEMM (LDS double-buffered pipeline).
-            // kt_select: 8 or 16.  Auto-dispatched for K-heavy shapes (k >= n).
-            // Defined in ROCmQuantisedGemmKernel_INT8_VNNI.hip.
-            bool rocmQuantGemm_int8_int8_int32_vnni_prefill_wide_tile_v3(
-                const int8_t *d_A_int8,
-                const int8_t *d_B_int8_vnni,
-                int32_t *d_C_int32,
-                int M, int N, int K,
-                int kt_select,
-                int device_id, void *stream);
-
-            // INT8 VNNI wide-tile V7 prefill GEMM (N128 safe-tile split, branchless interior).
-            // kt_select: 8 or 16.  Auto-dispatched for N-heavy shapes (n > k).
-            // Defined in ROCmQuantisedGemmKernel_INT8_VNNI.hip.
-            bool rocmQuantGemm_int8_int8_int32_vnni_prefill_wide_tile_v7(
-                const int8_t *d_A_int8,
-                const int8_t *d_B_int8_vnni,
-                int32_t *d_C_int32,
-                int M, int N, int K,
-                int kt_select,
-                int device_id, void *stream);
-
-            // INT8 VNNI wide-tile V3 blockwise GEMM (activation scales baked in, FP32 output).
-            // KT=8 forced (1 block per tile). Caller applies weight-only epilogue.
-            // m_tile_override: -1=auto, or 16/32 to force specific M_TILE.
-            // Defined in ROCmQuantisedGemmKernel_INT8_VNNI.hip.
-            bool rocmQuantGemm_int8_int8_fp32_vnni_prefill_wide_tile_v3_blockwise(
-                const int8_t *d_A_int8,
-                const int8_t *d_B_int8_vnni,
-                float *d_C_fp32,
-                const float *d_scales_A_blockwise,
-                int M, int N, int K,
-                int device_id, void *stream,
-                int m_tile_override = -1,
-                int unroll_kk = -1);
-
-            // INT8 VNNI wide-tile V7 blockwise GEMM (activation scales baked in, FP32 output).
-            // KT=8 forced (1 block per tile). Caller applies weight-only epilogue.
-            // m_tile_override: -1=auto, or 16/32/64 to force specific M_TILE.
-            // Defined in ROCmQuantisedGemmKernel_INT8_VNNI.hip.
-            bool rocmQuantGemm_int8_int8_fp32_vnni_prefill_wide_tile_v7_blockwise(
-                const int8_t *d_A_int8,
-                const int8_t *d_B_int8_vnni,
-                float *d_C_fp32,
-                const float *d_scales_A_blockwise,
-                int M, int N, int K,
-                int device_id, void *stream,
-                int m_tile_override = -1,
-                int unroll_kk = -1);
-
-            // Weight-only scaling epilogue for blockwise GEMM output.
-            // Input is FP32 (activation scales already applied by blockwise kernel).
-            // Applies: output = alpha * input * scale_B[n] + beta*existing + bias
-            // Defined in ROCmQuantisedGemmKernel.hip.
-            bool rocmQuantGemm_applyScaling_weightOnly(
-                const float *d_C_fp32_in,
-                float *d_output,
-                const float *d_scales_B,
-                int M, int N,
-                float alpha, float beta,
-                const float *d_C_existing,
-                const float *d_bias,
-                int rocm_device_id, void *stream);
-        }
-
-        // =====================================================================
-        // 3-Way Dispatch - Optimized kernel selection based on M
-        // =====================================================================
-        //
-        // The .hip file implements 3-way dispatch using GemmMNPadding-enabled kernels:
-        //
-        //   ┌─────────────────────────────────────────────────────────────────┐
-        //   │ M ≤ 32?      ───YES───> 32×32 kernel (handles M=1 natively!)   │
-        //   │         │                                                       │
-        //   │         NO                                                      │
-        //   │         │                                                       │
-        //   │ 32 < M < 128? ─YES───> 64×64 kernel (good for small batches)   │
-        //   │         │                                                       │
-        //   │         NO                                                      │
-        //   │         │                                                       │
-        //   │ M >= 128  ───────────> 128×128 kernel (peak throughput)        │
-        //   └─────────────────────────────────────────────────────────────────┘
-        //
-        // Performance (FFN Up: K=3584, N=18944, MI50 gfx906):
-        //   M=1:   0.46ms, ~2.4 TFLOPS  (32×32 kernel, 2.6x faster than 128-pad)
-        //   M=32:  0.53ms, ~8.2 TFLOPS  (32×32 kernel)
-        //   M=64:  0.51ms, ~17 TFLOPS   (64×64 kernel, 1.3x faster than 128-pad)
-        //   M=128: 0.82ms, ~21 TFLOPS   (128×128 kernel)
-        //
-        // =====================================================================
-
-        // Minimum M that the 32×32 kernel can handle without explicit padding
-        // With GemmMNPadding, any M >= 1 works, but we keep 8 as the threshold
-        // for explicit padding to match the old code path (for safety)
-        constexpr int CK_MIN_M_FOR_EXPLICIT_PADDING = 8;
-        constexpr int CK_MIN_N = 32; // All kernels: minimum N
-        constexpr int CK_MIN_K = 32; // All kernels: minimum K
-
-        // Returns the padded M value needed (only for M < 8)
-        // The 32×32 kernel with GemmMNPadding handles most M values natively
-        inline int getPaddedM(int M)
-        {
-            return (M < CK_MIN_M_FOR_EXPLICIT_PADDING) ? CK_MIN_M_FOR_EXPLICIT_PADDING : M;
-        }
-
-        // Check if M needs explicit padding (rare - only M < 8)
-        inline bool needsMPadding(int M)
-        {
-            return M < CK_MIN_M_FOR_EXPLICIT_PADDING;
-        }
-
-        // =====================================================================
-        // PIMPL implementation struct
-        // =====================================================================
-
-        struct ROCmQuantisedGemmKernel::Impl
-        {
-            // Device memory for converted weights (only used when owns_weight_memory_ = true)
-            // VNNI-only on device: native-VNNI (≤6-bit) or INT8-VNNI (8-bit).
-            int8_t *d_weights_int8_vnni = nullptr;    // [K/4 x N x 4] VNNI layout (sole INT8 device copy)
-            float *d_scales_B = nullptr;              // [N] per-column scales
-            uint8_t *d_weights_native_vnni = nullptr; // [blocks_per_row × N × payload_bytes]
-            void *d_weights_native_scales = nullptr;  // [blocks_per_row × N] __half*
-            void *d_weights_native_mins = nullptr;    // [blocks_per_row × N] __half* (asymmetric only, else NULL)
-            void *d_weights_native_emins = nullptr;   // [blocks_per_row × N] uint32_t* (Q2_K only, packed {lo,hi} FP16 emins)
-            uint8_t native_vnni_codebook_id = 0;
-            uint32_t native_vnni_blocks_per_row = 0;
-            NativeVnniSourceIdentity native_source_identity;
-            NativeVnniReusableDeviceAllocationFormat native_allocation_format;
-            bool has_native_vnni = false;
-            void *startup_h2d_pinned_scales = nullptr;
-            void *startup_h2d_pinned_vnni = nullptr;
-            void *startup_h2d_pinned_native_vnni = nullptr;
-            void *startup_h2d_pinned_native_scales = nullptr;
-            void *startup_h2d_pinned_native_mins = nullptr;
-            void *startup_h2d_pinned_native_emins = nullptr;
-
-            // Work buffer pointers - obtained from workspace at execution time
-            // These are NOT owned by the kernel - they point into workspace-managed memory
-            int8_t *d_A_int8 = nullptr;            // [M x K] quantized activations
-            float *d_scales_A = nullptr;           // [M] per-row scales (row-wise mode)
-            float *d_scales_A_blockwise = nullptr; // [M x blocks_per_row] per-block scales (blockwise mode)
-            int32_t *d_sums_A_blockwise = nullptr; // [M x blocks_per_row] per-block quantized activation sums
-            int32_t *d_C_int32 = nullptr;          // [M x N] INT32 accumulator
-
-            // Transfer work buffers - also from workspace
-            float *d_A_fp32 = nullptr; // [M x K] input FP32
-            float *d_C_fp32 = nullptr; // [M x N] output FP32
-
-            // Scatter+reduce partial buffer (from workspace)
-            float *d_scatter_partial = nullptr; // [KB_MAX × N] FP32 scatter partials
-            float *d_scatter_partial_batched = nullptr; // [batch × KB_MAX × N] FP32 scatter partials
-            int *d_selfreduce_counters = nullptr; // [ceil(N / 128)] INT32 self-reduce counters
-
-            // Capacity tracking for workspace buffers (set during validateWorkspace)
-            size_t d_A_fp32_capacity = 0;
-            size_t d_C_fp32_capacity = 0;
-
-            // Workspace validation cache: skip redundant hash map lookups when
-            // the same workspace is re-validated across GEMM calls.
-            const void *validated_workspace = nullptr;
-
-            // Flag to track if we own weight memory
-            bool owns_weight_memory = false;
-
-            // ROCm device ID for proper cleanup
-            int rocm_device_id = 0;
-
-            ~Impl()
-            {
-                // Only free weight memory if we own it (not from ROCmPackedWeights cache)
-                if (owns_weight_memory)
-                {
-                    if (d_weights_int8_vnni)
-                        rocmQuantGemm_freeDevice(d_weights_int8_vnni, rocm_device_id);
-                    if (d_scales_B)
-                        rocmQuantGemm_freeDevice(d_scales_B, rocm_device_id);
-                    if (d_weights_native_vnni)
-                        rocmQuantGemm_freeDevice(d_weights_native_vnni, rocm_device_id);
-                    if (d_weights_native_scales)
-                        rocmQuantGemm_freeDevice(d_weights_native_scales, rocm_device_id);
-                    if (d_weights_native_mins)
-                        rocmQuantGemm_freeDevice(d_weights_native_mins, rocm_device_id);
-                    if (d_weights_native_emins)
-                        rocmQuantGemm_freeDevice(d_weights_native_emins, rocm_device_id);
-#ifdef HAVE_ROCM
-                    auto free_pinned = [](void *&ptr)
-                    {
-                        if (ptr)
-                        {
-                            (void)hipHostFree(ptr);
-                            ptr = nullptr;
-                        }
-                    };
-                    free_pinned(startup_h2d_pinned_scales);
-                    free_pinned(startup_h2d_pinned_vnni);
-                    free_pinned(startup_h2d_pinned_native_vnni);
-                    free_pinned(startup_h2d_pinned_native_scales);
-                    free_pinned(startup_h2d_pinned_native_mins);
-                    free_pinned(startup_h2d_pinned_native_emins);
-#endif
-                }
-                // Work buffers are NOT freed - they are owned by workspace
-            }
-        };
-
-        namespace
-        {
-            /**
-             * @brief Resolve the serial arithmetic authority for prepared bytes.
-             *
-             * Device execution may normalize source formats (notably a CPU
-             * promotion into codebook 23), but launch geometry must remain
-             * owned by the original source codebook. Constructors establish
-             * provenance once; reaching inference without it is a fatal
-             * lifecycle violation rather than permission to guess.
-             */
-            inline uint8_t requireNativeVNNIArithmeticPolicyCodebook(
-                uint8_t execution_codebook_id,
-                const NativeVnniSourceIdentity &source_identity)
-            {
-                if (!source_identity.present)
-                {
-                    throw std::logic_error(
-                        "[ROCmQuantisedGemmKernel] NativeVNNI execution lost "
-                        "source arithmetic identity for codebook " +
-                        std::to_string(
-                            static_cast<int>(execution_codebook_id)));
-                }
-                return canonicalDeviceVnniCodebookId(
-                    source_identity.codebook_id);
-            }
-
-            inline bool validatePointerDeviceOrLog(
-                const void *ptr,
-                int expected_device,
-                const char *pointer_name,
-                const char *scope)
-            {
-#if LLAMINAR_ASSERTIONS_ACTIVE
-                if (!ptr)
-                {
-                    LOG_ERROR("[" << scope << "] " << pointer_name << " is null");
-                    return false;
-                }
-
-                hipPointerAttribute_t attr{};
-                hipError_t err = hipPointerGetAttributes(&attr, ptr);
-                if (err == hipSuccess)
-                {
-                    if (attr.device != expected_device)
-                    {
-                        LOG_ERROR("[" << scope << "] " << pointer_name
-                                      << " on wrong device: ptr=" << ptr
-                                      << " attr.device=" << attr.device
-                                      << " expected=" << expected_device);
-                        return false;
-                    }
-                    return true;
-                }
-
-                LOG_WARN("[" << scope << "] hipPointerGetAttributes failed for " << pointer_name
-                             << " ptr=" << ptr << ": " << hipGetErrorString(err));
-                return true;
-#else
-                // Release builds: skip HIP runtime validation for performance.
-                // Each hipPointerGetAttributes() call costs ~1-5μs, and with ~8 calls
-                // per GEMM × ~280 GEMMs per decode token, this adds ~2-10ms per token.
-                (void)ptr;
-                (void)expected_device;
-                (void)pointer_name;
-                (void)scope;
-                return true;
-#endif
-            }
-
-            template <typename UploadT>
-            inline void freeStartupPinnedStaging(UploadT &upload)
-            {
-#ifdef HAVE_ROCM
-                auto free_if_set = [](void *&ptr)
-                {
-                    if (ptr)
-                    {
-                        const hipError_t err = hipHostFree(ptr);
-                        if (err != hipSuccess)
-                        {
-                            LOG_WARN("[ROCmQuantisedGemmKernel] hipHostFree failed for startup staging buffer: "
-                                     << hipGetErrorString(err));
-                        }
-                        ptr = nullptr;
-                    }
-                };
-
-                free_if_set(upload.startup_h2d_pinned_scales);
-                free_if_set(upload.startup_h2d_pinned_vnni);
-                free_if_set(upload.startup_h2d_pinned_native_vnni);
-                free_if_set(upload.startup_h2d_pinned_native_scales);
-                free_if_set(upload.startup_h2d_pinned_native_mins);
-#else
-                (void)upload;
-#endif
-            }
-
-            inline hipError_t startupMemcpyAsyncOrSync(
-                void *dst,
-                const void *src,
-                size_t bytes,
-                bool async_enabled,
-                void *stream,
-                void **pinned_staging_slot,
-                const char *log_scope,
-                const char *tensor_name)
-            {
-#ifdef HAVE_ROCM
-                if (pinned_staging_slot)
-                {
-                    *pinned_staging_slot = nullptr;
-                }
-
-                if (async_enabled)
-                {
-                    // Async path: stage through pinned host memory to avoid
-                    // ROCm hipMemcpy failures on pageable brk-heap addresses,
-                    // and to enable DMA overlap with other GPU work.
-                    const void *copy_src = src;
-                    if (bytes > 0 && pinned_staging_slot)
-                    {
-                        void *pinned_buf = nullptr;
-                        const hipError_t alloc_err = hipHostMalloc(&pinned_buf, bytes, hipHostMallocDefault);
-                        if (alloc_err == hipSuccess && pinned_buf)
-                        {
-                            std::memcpy(pinned_buf, src, bytes);
-                            *pinned_staging_slot = pinned_buf;
-                            copy_src = pinned_buf;
-                        }
-                        else
-                        {
-                            LOG_ERROR("[" << log_scope << "] hipHostMalloc failed for startup staging (" << tensor_name
-                                         << ", bytes=" << bytes << "): " << hipGetErrorString(alloc_err)
-                                         << ". Refusing pageable-host fallback.");
-                            return alloc_err;
-                        }
-                    }
-                    return hipMemcpyAsync(dst, copy_src, bytes, hipMemcpyHostToDevice, reinterpret_cast<hipStream_t>(stream));
-                }
-
-                LOG_ERROR("[" << log_scope << "] explicit H2D stream is required for startup upload ("
-                              << tensor_name << ", bytes=" << bytes << ")");
-                return hipErrorInvalidValue;
-#else
-                (void)dst;
-                (void)src;
-                (void)bytes;
-                (void)async_enabled;
-                (void)stream;
-                (void)pinned_staging_slot;
-                (void)log_scope;
-                (void)tensor_name;
-                return hipSuccess;
-#endif
-            }
-
-        }
 
         // =====================================================================
         // ROCmPackedWeights destructor
@@ -967,15 +30,15 @@ namespace llaminar2
                         rocmQuantGemm_freeDevice(upload.d_int8_data_vnni, device_id);
                     if (upload.d_scales)
                         rocmQuantGemm_freeDevice(upload.d_scales, device_id);
-                    if (upload.d_native_vnni_payload)
-                        rocmQuantGemm_freeDevice(upload.d_native_vnni_payload, device_id);
+                    if (upload.d_native_quantised_payload)
+                        rocmQuantGemm_freeDevice(upload.d_native_quantised_payload, device_id);
 #ifdef HAVE_ROCM
-                    if (upload.d_native_vnni_scales)
-                        rocmQuantGemm_freeDevice(upload.d_native_vnni_scales, device_id);
-                    if (upload.d_native_vnni_mins)
-                        rocmQuantGemm_freeDevice(upload.d_native_vnni_mins, device_id);
-                    if (upload.d_native_vnni_emins)
-                        rocmQuantGemm_freeDevice(upload.d_native_vnni_emins, device_id);
+                    if (upload.d_native_quantised_scales)
+                        rocmQuantGemm_freeDevice(upload.d_native_quantised_scales, device_id);
+                    if (upload.d_native_quantised_mins)
+                        rocmQuantGemm_freeDevice(upload.d_native_quantised_mins, device_id);
+                    if (upload.d_native_quantised_emins)
+                        rocmQuantGemm_freeDevice(upload.d_native_quantised_emins, device_id);
                     freeStartupPinnedStaging(upload);
                     if (upload.startup_h2d_stream)
                         (void)hipStreamDestroy(reinterpret_cast<hipStream_t>(upload.startup_h2d_stream));
@@ -993,131 +56,8 @@ namespace llaminar2
 
         // =====================================================================
         // Weight packing: see ROCmWeightPacker.cpp
-        // (packNativeVNNI, packWeightsToROCm_Q8_0_fast, packWeightsToROCm)
+        // (packNativeQuantised, packWeightsToROCm_Q8_0_fast, packWeightsToROCm)
         // =====================================================================
-
-        // =================================================================
-        // ConcurrentPrefillPool: lightweight stream/event pool for
-        // overlapping fused GEMM projections during prefill (M>1).
-        //
-        // Device scratch is never owned by this pool. Native-VNNI prefill does
-        // not need accumulator scratch, and concurrent decode takes disjoint
-        // slices from the graph-planned batched scatter workspace.
-        // =================================================================
-        struct ConcurrentPrefillPool
-        {
-            static constexpr int MAX_STREAMS =
-                ROCM_NATIVE_SMALL_M_WORKSPACE_BATCH_PROJECTIONS;
-
-            hipStream_t streams[MAX_STREAMS] = {};
-            hipEvent_t completion[MAX_STREAMS] = {};
-            hipEvent_t quant_ready = nullptr;
-            int count = 0;
-            int device_id = -1;
-            bool initialized = false;
-
-            void init(int dev_id, int num_streams)
-            {
-                if (initialized)
-                    return;
-                device_id = dev_id;
-                count = std::min(num_streams, MAX_STREAMS);
-                (void)hipSetDevice(dev_id);
-                for (int i = 0; i < count; ++i)
-                {
-                    (void)hipStreamCreateWithFlags(&streams[i], hipStreamNonBlocking);
-                    (void)hipEventCreateWithFlags(&completion[i], hipEventDisableTiming);
-                }
-                (void)hipEventCreateWithFlags(&quant_ready, hipEventDisableTiming);
-                initialized = true;
-                LOG_DEBUG("[ConcurrentPrefillPool] Initialized " << count
-                                                                 << " streams on device " << dev_id);
-            }
-
-            void destroy()
-            {
-                if (!initialized)
-                    return;
-                (void)hipSetDevice(device_id);
-                for (int i = 0; i < count; ++i)
-                {
-                    if (streams[i])
-                    {
-                        (void)hipStreamDestroy(streams[i]);
-                        streams[i] = nullptr;
-                    }
-                    if (completion[i])
-                    {
-                        (void)hipEventDestroy(completion[i]);
-                        completion[i] = nullptr;
-                    }
-                }
-                if (quant_ready)
-                {
-                    (void)hipEventDestroy(quant_ready);
-                    quant_ready = nullptr;
-                }
-                initialized = false;
-                count = 0;
-            }
-
-            ~ConcurrentPrefillPool() { destroy(); }
-        };
-
-        // =====================================================================
-        // Per-device shared ConcurrentPrefillPool singleton.
-        //
-        // Previously each ROCmQuantisedGemmKernel instance owned its own pool,
-        // which for a 64-layer model meant ~80 separate pools each with its own
-        // stream/event resources. The pool is purely ordering infrastructure,
-        // so a single shared per-device instance is sufficient.
-        // =====================================================================
-        static std::mutex &sharedPrefillPoolMutex()
-        {
-            static std::mutex m;
-            return m;
-        }
-
-        static std::unordered_map<int, std::unique_ptr<ConcurrentPrefillPool>> &sharedPrefillPools()
-        {
-            static std::unordered_map<int, std::unique_ptr<ConcurrentPrefillPool>> pools;
-            return pools;
-        }
-
-        static ConcurrentPrefillPool &getSharedPrefillPool(int device_id, int requested_streams)
-        {
-            std::lock_guard<std::mutex> lock(sharedPrefillPoolMutex());
-            auto &pools = sharedPrefillPools();
-            auto it = pools.find(device_id);
-            if (it == pools.end())
-            {
-                if (isGraphCaptureActive())
-                {
-                    throw std::runtime_error(
-                        "[ConcurrentGemm] Capture began before the ROCm projection "
-                        "stream/event pool was initialized");
-                }
-                auto pool = std::make_unique<ConcurrentPrefillPool>();
-                // Initialize with MAX_STREAMS so the pool can serve any
-                // caller's concurrency request without re-initialization.
-                pool->init(device_id, ConcurrentPrefillPool::MAX_STREAMS);
-                it = pools.emplace(device_id, std::move(pool)).first;
-            }
-            (void)requested_streams; // preserved for API compat
-            return *it->second;
-        }
-
-        // =====================================================================
-        // Constructor / Destructor
-        // =====================================================================
-
-        void ROCmQuantisedGemmKernel::clearSharedPrefillPools()
-        {
-            std::lock_guard<std::mutex> lock(sharedPrefillPoolMutex());
-            auto &pools = sharedPrefillPools();
-            // Pool destructor releases only stream/event infrastructure.
-            pools.clear();
-        }
 
         bool ROCmQuantisedGemmKernel::prepareFusedProjectionGraphCapture(
             size_t projection_count)
@@ -1135,10 +75,8 @@ namespace llaminar2
                 return false;
             }
 
-            auto &pool = getSharedPrefillPool(
-                rocm_device_id_,
-                static_cast<int>(projection_count));
-            return pool.initialized && pool.count > 0;
+            GPUDeviceContextPool::instance().retainAMDContext(rocm_device_id_)->prepareProjectionResources();
+            return true;
         }
 
         ROCmQuantisedGemmKernel::ROCmQuantisedGemmKernel(const TensorBase *weights, int rocm_device_id)
@@ -1163,7 +101,7 @@ namespace llaminar2
 
             // Validate it's a quantized type supported by this kernel
             TensorType wt = weights->native_type();
-            bool is_quantized = isNativeVnniFormat(wt) || isInt8VnniFormat(wt);
+            bool is_quantized = isNativeQuantisedFormat(wt) || isInt8VnniFormat(wt);
 
             if (!is_quantized)
             {
@@ -1176,12 +114,12 @@ namespace llaminar2
             impl_->rocm_device_id = rocm_device_id_; // Store device ID for cleanup
 
             const auto *unpackable = dynamic_cast<const IINT8Unpackable *>(weights);
-            const NativeVnniFormatInfo *format =
+            const NativeQuantisedFormatInfo *format =
                 unpackable ? unpackable->vnniFormatInfo() : nullptr;
             if (!format)
             {
                 throw std::runtime_error(
-                    "[ROCmQuantisedGemmKernel] Quantized tensor has no NativeVNNI source identity");
+                    "[ROCmQuantisedGemmKernel] Quantized tensor has no NativeQuantised source identity");
             }
             impl_->native_source_identity = {
                 .codebook_id = format->codebook_id,
@@ -1219,7 +157,7 @@ namespace llaminar2
             if (!impl_->native_source_identity.present)
             {
                 throw std::runtime_error(
-                    "[ROCmQuantisedGemmKernel] Pre-packed weights lost NativeVNNI source identity");
+                    "[ROCmQuantisedGemmKernel] Pre-packed weights lost NativeQuantised source identity");
             }
 
             LOG_TRACE("[ROCmQuantisedGemmKernel] Created (pre-packed) for " << N_ << "x" << K_
@@ -1228,12 +166,13 @@ namespace llaminar2
 
         ROCmQuantisedGemmKernel::ROCmQuantisedGemmKernel(
             int N, int K, int rocm_device_id,
-            uint8_t *d_native_vnni, void *d_native_scales,
+            uint8_t *d_native_quantised, void *d_native_scales,
             void *d_native_mins, void *d_native_emins,
             uint8_t codebook_id, uint32_t blocks_per_row,
             std::shared_ptr<void> lifetime_owner,
-            NativeVnniSourceIdentity source_identity,
-            NativeVnniReusableDeviceAllocationFormat allocation_format)
+            NativeQuantisedSourceIdentity source_identity,
+            NativeQuantisedReusableDeviceAllocationFormat allocation_format,
+            uint8_t metadata_layout)
             : weights_(nullptr),
               packed_(nullptr),
               lifetime_owner_(std::move(lifetime_owner)),
@@ -1245,53 +184,72 @@ namespace llaminar2
               slice_id_(g_rocm_gemm_workspace_slice_counter.fetch_add(1, std::memory_order_relaxed)),
               impl_(std::make_unique<Impl>())
         {
-            impl_->d_weights_native_vnni = d_native_vnni;
+            impl_->d_weights_native_quantised = d_native_quantised;
             impl_->d_weights_native_scales = d_native_scales;
             impl_->d_weights_native_mins = d_native_mins;
             impl_->d_weights_native_emins = d_native_emins;
-            impl_->native_vnni_codebook_id = codebook_id;
-            impl_->native_vnni_blocks_per_row = blocks_per_row;
-            const NativeVnniFormatInfo *source_format =
+            impl_->native_quantised_codebook_id = codebook_id;
+            impl_->native_quantised_blocks_per_row = blocks_per_row;
+            if (!nativeQuantisedLayoutValid(codebook_id, metadata_layout) ||
+                (metadata_layout && (!d_native_mins || d_native_emins || !d_native_scales ||
+                    (native_quantised_superblock::superblockCodeInPayload(codebook_id) &&
+                        d_native_scales != d_native_quantised))))
+                throw std::invalid_argument(
+                    "[ROCmQuantisedGemmKernel] invalid metadata layout for prepared weights");
+            impl_->native_metadata_layout = metadata_layout;
+            const NativeQuantisedFormatInfo *source_format =
                 source_identity.present
-                    ? native_vnni_formats::forSourceIdentity(
+                    ? native_quantised_formats::forSourceIdentity(
                           source_identity.codebook_id,
                           source_identity.is_superblock)
                     : nullptr;
             if (!source_format ||
                 !deviceVnniExecutionCompatibleWithSource(*source_format, codebook_id) ||
-                (codebook_id == kNativeVnniExpandedInt8MinCodebook && !d_native_mins))
+                ((codebook_id == 11 ||
+                  codebook_id == kNativeQuantisedIQ4XSSourceScaleCodebook) && !d_native_mins))
             {
                 throw std::invalid_argument(
                     "[ROCmQuantisedGemmKernel] Direct device weights require an exact, "
-                    "execution-compatible NativeVNNI source identity");
+                    "execution-compatible NativeQuantised source identity");
             }
             impl_->native_source_identity = source_identity;
             if (allocation_format.payload_bytes_per_block != 0)
             {
-                const auto execution_format =
-                    codebook_id == canonicalDeviceVnniCodebookId(
-                                       source_format->codebook_id)
-                        ? NativeVnniMigrationStableDeviceFormat{
-                              .codebook_id = codebook_id,
-                              .payload_bytes_per_block = static_cast<uint8_t>(
-                                  source_format->payload_bytes),
-                              .is_asymmetric = source_format->is_asymmetric,
-                              .has_emins = source_format->has_emins,
-                          }
-                        : migrationStableDeviceVnniFormat(*source_format);
+                const bool coded = cpu::native_quantised::migrationUsesSuperblockCodes(*source_format);
+                if (coded != (metadata_layout != 0) || (coded &&
+                    (allocation_format.payload_bytes_per_block != source_format->payload_bytes ||
+                        !allocation_format.has_mins || allocation_format.has_emins)))
+                    throw std::invalid_argument("[ROCmQuantisedGemmKernel] Reusable slot does not preserve the source's migration metadata layout");
+                const auto execution_format = canonicalDeviceVnniFormat(*source_format);
+                if (codebook_id != execution_format.codebook_id)
+                    throw std::invalid_argument("Reusable slot requires the canonical NativeQuantised execution codebook");
                 if (allocation_format.payload_bytes_per_block <
                         execution_format.payload_bytes_per_block ||
                     (execution_format.is_asymmetric &&
                      !allocation_format.has_mins) ||
-                    (execution_format.has_emins &&
+                    (!coded && execution_format.has_emins &&
                      !allocation_format.has_emins))
                 {
                     throw std::invalid_argument(
                         "[ROCmQuantisedGemmKernel] Reusable allocation cannot represent its live execution format");
                 }
             }
+            // Resident payloads do not imply resident IQ constants. This public
+            // constructor bypasses ensureWeightsConverted(), so finish the same
+            // existing generation-owned publication before exposing the engine.
+            // The owner initializes every GEMV/GEMM/MoE translation-unit table
+            // atomically; no table state or setup operation belongs to replay.
+            if (source_identity.codebook_id >= 11 &&
+                source_identity.codebook_id <= 17 &&
+                (isGraphCaptureActive() ||
+                 !ensureIQGridTablesInitialized(rocm_device_id_)))
+            {
+                throw std::runtime_error(
+                    "ROCm resident weight preparation could not publish "
+                    "destination IQ tables before capture");
+            }
             impl_->native_allocation_format = allocation_format;
-            impl_->has_native_vnni = true;
+            impl_->has_native_quantised = true;
             impl_->owns_weight_memory = false;
             impl_->rocm_device_id = rocm_device_id;
 
@@ -1305,62 +263,62 @@ namespace llaminar2
         ROCmQuantisedGemmKernel &ROCmQuantisedGemmKernel::operator=(ROCmQuantisedGemmKernel &&) noexcept = default;
 
         /**
-         * @brief Scoped ROCm NativeVNNI verifier dispatch contract.
+         * @brief Scoped ROCm NativeQuantised verifier dispatch contract.
          *
          * The grouped verifier has to match the normal M=1 serial decode path,
-         * not merely an idealized direct GEMV. ROCm NativeVNNI dispatch is
+         * not merely an idealized direct GEMV. ROCm NativeQuantised dispatch is
          * generated per shape and M; choosing a grouped-M split policy can alter
          * FP32 partial-reduction order relative to the serial baseline. While
          * this scope is active, every grouped verifier depth reuses the generated M=1
          * policy for the same projection shape. That keeps the path economical
          * and graph-capturable while preserving serial-decode equivalence.
          */
-        class ScopedNativeVNNIDecodeEquivalentDispatch final : public ITensorGemm::VerifierKernelModeScope
+        class ScopedNativeQuantisedDecodeEquivalentDispatch final : public ITensorGemm::VerifierKernelModeScope
         {
         public:
-            explicit ScopedNativeVNNIDecodeEquivalentDispatch(std::optional<DeviceRowRange> rows)
+            explicit ScopedNativeQuantisedDecodeEquivalentDispatch(std::optional<DeviceRowRange> rows)
                 : VerifierKernelModeScope(rows)
             {
-                previous_ = g_rocm_native_vnni_decode_equivalent_scope;
-                g_rocm_native_vnni_decode_equivalent_scope = true;
-                rocmGemv_native_vnni_set_decode_equivalent_m1_config(1);
+                previous_ = g_rocm_native_quantised_decode_equivalent_scope;
+                g_rocm_native_quantised_decode_equivalent_scope = true;
+                rocmGemv_native_quantised_set_decode_equivalent_m1_config(1);
             }
 
-            ~ScopedNativeVNNIDecodeEquivalentDispatch()
+            ~ScopedNativeQuantisedDecodeEquivalentDispatch()
             {
-                g_rocm_native_vnni_decode_equivalent_scope = previous_;
-                rocmGemv_native_vnni_set_decode_equivalent_m1_config(previous_ ? 1 : 0);
+                g_rocm_native_quantised_decode_equivalent_scope = previous_;
+                rocmGemv_native_quantised_set_decode_equivalent_m1_config(previous_ ? 1 : 0);
             }
 
-            ScopedNativeVNNIDecodeEquivalentDispatch(const ScopedNativeVNNIDecodeEquivalentDispatch &) = delete;
-            ScopedNativeVNNIDecodeEquivalentDispatch &operator=(const ScopedNativeVNNIDecodeEquivalentDispatch &) = delete;
+            ScopedNativeQuantisedDecodeEquivalentDispatch(const ScopedNativeQuantisedDecodeEquivalentDispatch &) = delete;
+            ScopedNativeQuantisedDecodeEquivalentDispatch &operator=(const ScopedNativeQuantisedDecodeEquivalentDispatch &) = delete;
 
         private:
             bool previous_ = false;
         };
 
         /**
-         * @brief Bind generated NativeVNNI geometry to the serial TP shard width.
+         * @brief Bind generated NativeQuantised geometry to the serial TP shard width.
          */
-        class ScopedNativeVNNISerialPartition final
+        class ScopedNativeQuantisedSerialPartition final
             : public ITensorGemm::OutputPartitionEquivalenceScope
         {
         public:
-            explicit ScopedNativeVNNISerialPartition(int serial_partition_n)
-                : previous_(rocmGemv_native_vnni_get_serial_partition_n())
+            explicit ScopedNativeQuantisedSerialPartition(int serial_partition_n)
+                : previous_(rocmGemv_native_quantised_get_serial_partition_n())
             {
-                rocmGemv_native_vnni_set_serial_partition_n(serial_partition_n);
+                rocmGemv_native_quantised_set_serial_partition_n(serial_partition_n);
             }
 
-            ~ScopedNativeVNNISerialPartition() override
+            ~ScopedNativeQuantisedSerialPartition() override
             {
-                rocmGemv_native_vnni_set_serial_partition_n(previous_);
+                rocmGemv_native_quantised_set_serial_partition_n(previous_);
             }
 
-            ScopedNativeVNNISerialPartition(
-                const ScopedNativeVNNISerialPartition &) = delete;
-            ScopedNativeVNNISerialPartition &operator=(
-                const ScopedNativeVNNISerialPartition &) = delete;
+            ScopedNativeQuantisedSerialPartition(
+                const ScopedNativeQuantisedSerialPartition &) = delete;
+            ScopedNativeQuantisedSerialPartition &operator=(
+                const ScopedNativeQuantisedSerialPartition &) = delete;
 
         private:
             int previous_ = 0;
@@ -1370,7 +328,7 @@ namespace llaminar2
         ROCmQuantisedGemmKernel::beginVerifierDecodeEquivalentScope(
             std::optional<DeviceRowRange> rows)
         {
-            return std::make_unique<ScopedNativeVNNIDecodeEquivalentDispatch>(rows);
+            return std::make_unique<ScopedNativeQuantisedDecodeEquivalentDispatch>(rows);
         }
 
         std::unique_ptr<ITensorGemm::OutputPartitionEquivalenceScope>
@@ -1386,48 +344,527 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "[ROCmQuantisedGemmKernel] Invalid replicated-output serial partition contract");
             }
-            return std::make_unique<ScopedNativeVNNISerialPartition>(
+            return std::make_unique<ScopedNativeQuantisedSerialPartition>(
                 serial_partition_columns);
+        }
+
+        std::unique_ptr<ITensorGemm::OutputPartitionEquivalenceScope>
+        ROCmQuantisedGemmKernel::beginOriginalOutputSliceScope(const OriginalOutputSlice &slice)
+        {
+            slice.require(this, static_cast<int>(N_), static_cast<int>(K_));
+            if (slice.device() != DeviceId::rocm(rocm_device_id_))
+                throw std::invalid_argument("Original output slice belongs to a foreign ROCm endpoint");
+            if (!impl_ || !(impl_->has_native_quantised && impl_->d_weights_native_quantised && impl_->d_weights_native_scales) ||
+                !impl_->native_source_identity.present)
+                throw std::invalid_argument("Original output slice requires ready source-authenticated native quantized weights");
+            return std::make_unique<ScopedNativeQuantisedSerialPartition>(slice.policyColumns());
         }
 
         bool ROCmQuantisedGemmKernel::weights_converted() const
         {
             /*
              * Prepared-weight ROCm kernels can be constructed directly from
-             * model-lifetime WeightVRAMPool native-VNNI descriptors.  The
+             * model-lifetime WeightVRAMPool native-quantised descriptors.  The
              * resident descriptor pointers are the execution contract for
              * grouped MoE verifier kernels; weights_converted_ remains the
              * legacy lazy-upload flag for host-weight constructors.
              */
             return weights_converted_ ||
                    (impl_ &&
-                    impl_->d_weights_native_vnni &&
+                    impl_->d_weights_native_quantised &&
                     impl_->d_weights_native_scales &&
-                    impl_->has_native_vnni &&
+                    impl_->has_native_quantised &&
                     N_ > 0 &&
                     K_ > 0 &&
-                    impl_->native_vnni_blocks_per_row > 0);
+                    impl_->native_quantised_blocks_per_row > 0);
         }
 
-        bool ROCmQuantisedGemmKernel::exportNativeVNNIMatrixDesc(DeviceNativeVNNIMatrixDesc &out)
+        WorkspaceRequirements ROCmQuantisedGemmKernel::q8ResidualCorrectionWorkspaceRequirements(int m, int n,
+                                                                                                 int k) const
+        {
+            validateQ8ResidualCorrectionGeometry(m, n, k);
+            NativeQuantisedSourceIdentity source;
+            if (!weights_converted() || !impl_ || !exportNativeQuantisedSourceIdentity(source) ||
+                n != static_cast<int>(N_) || k != static_cast<int>(K_))
+                throw std::invalid_argument(
+                    "TwoTerm ROCm requires already prepared original source and exact geometry");
+            const DeviceNativeQuantisedMatrixDesc descriptor{
+                .payload = impl_->d_weights_native_quantised,
+                .scales = impl_->d_weights_native_scales,
+                .mins = impl_->d_weights_native_mins,
+                .emins = impl_->d_weights_native_emins,
+                .n = n,
+                .k = k,
+                .blocks_per_row = impl_->native_quantised_blocks_per_row,
+                .codebook_id = impl_->native_quantised_codebook_id,
+                .allocation_payload_bytes_per_block = impl_->native_allocation_format.payload_bytes_per_block,
+                .allocation_has_mins = static_cast<std::uint8_t>(impl_->native_allocation_format.has_mins),
+                .allocation_has_emins = static_cast<std::uint8_t>(impl_->native_allocation_format.has_emins),
+                .source_codebook_id = source.codebook_id,
+                .source_is_superblock = static_cast<std::uint8_t>(source.is_superblock),
+                .source_identity_present = static_cast<std::uint8_t>(source.present),
+                .metadata_layout = impl_->native_metadata_layout};
+            (void)requireQ8ResidualNativeMatrix(descriptor, m, n, k);
+            if (q8ResidualNeedsIQTables(descriptor.codebook_id))
+            {
+                auto *backend = getROCmBackend();
+                const auto generation = backend ? backend->deviceRuntimeGeneration(rocm_device_id_) : 0;
+                if (!generation)
+                    throw std::logic_error("TwoTerm ROCm IQ prepared source generation is unavailable");
+                if (!isGraphCaptureActive())
+                {
+                    // Multiple cold graph builders may query this same prepared
+                    // engine. Publish once; no execution path enters this guard.
+                    std::call_once(impl_->residual_iq_once, [&] {
+                        NativeEmbeddingIQTables tables;
+                        if (!prepareNativeEmbeddingTablesROCm(rocm_device_id_, TensorType::IQ3_S, tables))
+                            throw std::logic_error("TwoTerm ROCm IQ table binding requires cold source setup");
+                        if (backend->deviceRuntimeGeneration(rocm_device_id_) != generation)
+                            throw std::logic_error("TwoTerm IQ backend generation changed during cold binding");
+                        impl_->residual_iq_tables = tables;
+                        impl_->residual_iq_generation.store(generation, std::memory_order_release);
+                    });
+                }
+                // Capture never waits on cold setup or attempts table binding.
+                // Acquire also makes the immutable pointer view safe to read.
+                if (impl_->residual_iq_generation.load(std::memory_order_acquire) != generation)
+                    throw std::logic_error("TwoTerm ROCm IQ declaration requires its original cold generation");
+            }
+            return gpuQ8ResidualCorrectionWorkspaceRequirements(m, n, k);
+        }
+
+        void ROCmQuantisedGemmKernel::multiply_q8_residual_corrected(const TensorBase *input,
+                                                                     TensorBase *output, DeviceRowRange rows,
+                                                                     int n, int k,
+                                                                     DeviceWorkspaceManager *workspace)
+        {
+            validateQ8ResidualCorrectionGeometry(rows.physicalRows(), n, k);
+            const DeviceId target = DeviceId::rocm(rocm_device_id_);
+            if (!workspace || workspace->device() != target || !input || !output || input == output ||
+                input->native_type() != TensorType::FP32 || output->native_type() != TensorType::FP32 ||
+                output->isMapped() || n != static_cast<int>(N_) || k != static_cast<int>(K_) ||
+                !weights_converted())
+                throw std::invalid_argument("Two-term ROCm Q8 requires prepared FP32 tensor operands, exact "
+                                            "participant workspace and immutable native weights");
+            validateQ8ResidualTensorCapacities(rows.physicalRows(), n, k, input->numel(), output->numel());
+            void *stream = gpu_stream_;
+            if (!stream)
+                throw std::invalid_argument("Two-term ROCm Q8 requires its exact producer stream");
+            if (q8ResidualNeedsIQTables(impl_->native_quantised_codebook_id))
+            {
+                auto *backend = getROCmBackend();
+                const auto generation = impl_->residual_iq_generation.load(std::memory_order_acquire);
+                if (!backend || !generation || backend->deviceRuntimeGeneration(rocm_device_id_) != generation)
+                    throw std::logic_error("TwoTerm ROCm IQ execution requires its original cold prepared generation");
+            }
+            DeviceNativeQuantisedMatrixDesc weights;
+            if (!exportNativeQuantisedMatrixDesc(weights))
+                throw std::logic_error("Prepared two-term ROCm Q8 source export failed");
+            (void)requireQ8ResidualNativeMatrix(weights, rows.physicalRows(), n, k);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(input), target, stream);
+            TransferEngine::requireDeviceOutput(output, target, stream);
+            const auto values = static_cast<std::size_t>(rows.physicalRows()) * k,
+                       scales = values / 32 * sizeof(float);
+            const auto requireBank = [&](const std::string &name, std::size_t bytes) -> void * {
+                auto *pointer = workspace->getBuffer(name);
+                if (!pointer || workspace->getBufferSize(name) < bytes)
+                    throw std::logic_error(
+                        "Two-term ROCm Q8 invocation lacks an admitted named activation bank");
+                return pointer;
+            };
+            rocmQ8ResidualCorrectedProjection(
+                {weights, rows, Q8ResidualQuantizerPolicy::ROCmFiniteHalfNativeReciprocal,
+                 static_cast<const float *>(input->gpu_data_ptr()),
+                 static_cast<float *>(output->gpu_data_ptr()),
+                 static_cast<signed char *>(requireBank(kGPUProjectionPrimaryQ8, values)),
+                 static_cast<signed char *>(requireBank(kGPUProjectionResidualQ8, values)),
+                 static_cast<float *>(requireBank(kGPUProjectionPrimaryQ8Scales, scales)),
+                 static_cast<float *>(requireBank(kGPUProjectionResidualQ8Scales, scales))},
+                stream, impl_->residual_iq_tables);
+            publishROCmTensorWrite(*output, rocm_device_id_, stream);
+        }
+
+        /** @copydoc ITensorGemm::multiply_hc_down_projection */
+        bool ROCmQuantisedGemmKernel::multiply_hc_down_projection(const HCDownProjectionInput& input,
+            TensorBase* output,int n,int k,DeviceWorkspaceManager* workspace,const HCDownOutputPublication* output_publication)
+        {
+            if(output_publication&&output_publication->producerProgram()==HCDownProducerProgram::GroupedM4Ordered)
+            {
+                constexpr int rows=4, columns=320, width=10240, partitions=16;
+                const auto target=DeviceId::rocm(rocm_device_id_);
+                (void)ExplicitGPUStream(gpu_stream_);
+                if(input.publication||!workspace||workspace->device()!=target||!workspace->isAllocated()||
+                   !output||output->isMapped()||&input.normalized==output||n!=columns||k!=width||
+                   input.normalized.native_type()!=TensorType::FP32||output->native_type()!=TensorType::FP32||
+                   input.normalized.numel()<rows*width||output->numel()<rows*columns)
+                    throw std::invalid_argument("Grouped HC-down reducer requires the original counted M4 storage");
+                DeviceNativeQuantisedMatrixDesc weights;
+                if(!inspectPreparedNativeQuantisedMatrixDesc(weights)||weights.codebook_id!=19||
+                   !weights.source_identity_present||weights.source_codebook_id!=19||weights.source_is_superblock)
+                    throw std::logic_error("Grouped HC-down reducer lost the original signed-Q8 source");
+                (void)requireQ8ResidualNativeMatrix(weights,rows,n,k);
+                const auto publication=output_publication->deviceView(output,workspace,gpu_stream_);
+                const auto requireBank=[&](const auto& name,std::size_t bytes) {
+                    void* data=workspace->getBuffer(name);
+                    if(!data||workspace->getBufferSize(name)<bytes)
+                        throw std::logic_error("Grouped HC-down reducer lost the exact original scratch extent");
+                    return data;
+                };
+                auto* codes=static_cast<int8_t*>(requireBank(GemmWorkspaceBuffers::QUANT_A,rows*width));
+                auto* scales=static_cast<float*>(requireBank(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE,
+                    rows*(width/32)*sizeof(float)));
+                auto* sums=static_cast<int32_t*>(requireBank(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE,
+                    rows*(width/32)*sizeof(int32_t)));
+                auto* partials=static_cast<float*>(requireBank(scatterPartialBufferName(),
+                    partitions*rows*columns*sizeof(float)));
+                TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&input.normalized),target,gpu_stream_);
+                TransferEngine::requireDeviceOutput(output,target,gpu_stream_);
+                auto mode=beginVerifierDecodeEquivalentScope(publication.rows);
+                if(!rocmQuantGemm_quantizeActivationsBlockwiseWithSums_rows(
+                    static_cast<const float*>(input.normalized.gpu_data_ptr()),codes,scales,sums,
+                    rows,width,rocm_device_id_,gpu_stream_,32,&publication.rows)||
+                   !rocm::enqueueGroupedHCDownReducePublish(codes,weights.payload,
+                    static_cast<const uint16_t*>(weights.scales),static_cast<float*>(output->gpu_data_ptr()),
+                    scales,sums,partials,rocm_device_id_,gpu_stream_,publication))
+                    return false;
+                PerfStatsCollector::addCounter("gemm","qfn_grouped_hc_down_reduce_publish_nodes",1.0,
+                    "gemm","rocm:"+std::to_string(rocm_device_id_));
+                output_publication->recordPublished();
+                publishROCmTensorWrite(*output,rocm_device_id_,gpu_stream_);
+                return true;
+            }
+            const auto target=DeviceId::rocm(rocm_device_id_);
+            (void)ExplicitGPUStream(gpu_stream_);
+            const int m = input.publication ? input.publication->rows() : 1;
+            if(!workspace||workspace->device()!=target||!workspace->isAllocated()||!output||output->isMapped()||
+                input.normalized.native_type()!=TensorType::FP32||output->native_type()!=TensorType::FP32||
+                &input.normalized==output||m<=0||n!=static_cast<int>(N_)||k!=static_cast<int>(K_)||k<=0||k%32||
+                input.normalized.numel()<static_cast<std::size_t>(m)*static_cast<std::size_t>(k)||
+                output->numel()<static_cast<std::size_t>(m)*static_cast<std::size_t>(n))
+                throw std::invalid_argument("HC-down publication requires original prepared plain ordinary operands");
+            if(m>1&&output_publication)
+                throw std::invalid_argument("HC-down reducer output publication is M1-only");
+            const auto publication=output_publication
+                ?std::optional{output_publication->deviceView(output,workspace,gpu_stream_)}:std::nullopt;
+            DeviceNativeQuantisedMatrixDesc weights;
+            if(!inspectPreparedNativeQuantisedMatrixDesc(weights))
+                throw std::logic_error("HC-down publication requires its original already-prepared native source");
+            (void)requireQ8ResidualNativeMatrix(weights,m,n,k);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&input.normalized),target,gpu_stream_);
+            TransferEngine::requireDeviceOutput(output,target,gpu_stream_);
+            auto* d_A_int8=static_cast<int8_t*>(workspace->getBuffer(GemmWorkspaceBuffers::QUANT_A));
+            auto* blockscales=static_cast<float*>(workspace->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE));
+            const auto quant_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(k);
+            const auto scale_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(k / 32) * sizeof(float);
+            if(!d_A_int8||!blockscales||workspace->getBufferSize(GemmWorkspaceBuffers::QUANT_A)<quant_bytes||
+                workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE)<scale_bytes)
+                throw std::logic_error("HC-down publication lost its original input scratch banks");
+            if(input.publication) {
+                input.publication->requireRead(input.normalized,*output,workspace,gpu_stream_);
+                if(input.publication->codes()!=d_A_int8||input.publication->scales()!=blockscales)
+                    throw std::logic_error("HC-down publication changed the original input bank binding");
+            } else {
+                if(!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
+                    static_cast<const float*>(input.normalized.gpu_data_ptr()),d_A_int8,blockscales,m,k,rocm_device_id_,gpu_stream_))
+                    return false;
+            }
+            auto* rowscale=static_cast<float*>(workspace->getBuffer(GemmWorkspaceBuffers::SCALES_A));
+            auto* partials=static_cast<float*>(workspace->getBuffer(scatterPartialBufferName()));
+            if(!rowscale||!partials)throw std::logic_error("HC-down publication lost original producer/reducer scratch");
+            const auto policy=requireNativeQuantisedArithmeticPolicyCodebook(weights.codebook_id,impl_->native_source_identity);
+            bool success = false;
+            if (m > 1)
+            {
+                float* d_out = static_cast<float*>(output->gpu_data_ptr());
+                float* d_temp_c = workspace->hasBuffer(GemmWorkspaceBuffers::TEMP_C_FP32)
+                    ? static_cast<float*>(workspace->getBuffer(GemmWorkspaceBuffers::TEMP_C_FP32))
+                    : nullptr;
+                float* d_gsk_partials = (d_temp_c && d_out != d_temp_c) ? d_temp_c : nullptr;
+                const size_t gsk_partials_bytes = d_gsk_partials
+                    ? workspace->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                const int* d_live_rows = activePrefillLiveRowsPtr(m);
+                if (!d_live_rows && input.publication)
+                    d_live_rows = input.publication->liveRows();
+                success = rocmGemm_native_quantised_fp32_with_policy_ex(
+                    d_A_int8, weights.payload, native_quantised_scale::metadataPlanes(weights),
+                    d_out, rowscale, blockscales, m, n, k, weights.codebook_id, policy,
+                    rocm_device_id_, gpu_stream_, d_gsk_partials, gsk_partials_bytes, d_live_rows);
+            }
+            else
+            {
+                success = publication
+                    ?enqueueNativeM1HCDownProjection(d_A_int8,weights.payload,weights.scales,weights.mins,weights.emins,
+                        static_cast<float*>(output->gpu_data_ptr()),rowscale,partials,n,k,weights.codebook_id,policy,
+                        rocm_device_id_,gpu_stream_,blockscales,*publication,output_publication->preparedProducer())
+                    :rocmGemv_native_quantised_fp32_with_policy(d_A_int8,weights.payload,
+                        native_quantised_scale::metadataPlanes(weights),static_cast<float*>(output->gpu_data_ptr()),
+                        rowscale,partials,n,k,weights.codebook_id,policy,rocm_device_id_,gpu_stream_,blockscales);
+            }
+            if(!success)return false;
+            if(output_publication)output_publication->recordPublished();
+            if(input.publication)input.publication->consumeRead();
+            publishROCmTensorWrite(*output,rocm_device_id_,gpu_stream_);
+            return true;
+        }
+
+        /** @brief Retain original native source admission while fusing HC input publication. */
+        void ROCmQuantisedGemmKernel::multiply_q8_residual_corrected(HCResidualDownInput hc,
+                                                                     TensorBase *output, DeviceRowRange rows,
+                                                                     int n, int k,
+                                                                     DeviceWorkspaceManager *workspace)
+        {
+            multiplyHCResidualDownWithPolicy(LocalGPUExpertKernelPolicy::Generic,std::move(hc),output,rows,n,k,workspace);
+        }
+
+        void ROCmQuantisedGemmKernel::multiplyHCResidualDownWithPolicy(LocalGPUExpertKernelPolicy policy,
+            HCResidualDownInput hc,TensorBase* output,DeviceRowRange rows,int n,int k,DeviceWorkspaceManager* workspace)
+        {
+            const auto*input=&hc.raw;auto*activated=&hc.activated;
+            validateHCResidualDownRows(rows,rows.physicalRows());
+            validateQ8ResidualCorrectionGeometry(rows.physicalRows(), n, k);
+            const DeviceId target = DeviceId::rocm(rocm_device_id_);
+            if (!workspace || workspace->device() != target || !input || !output || input == output ||
+                input->native_type() != TensorType::FP32 || output->native_type() != TensorType::FP32 ||
+                output->isMapped() || n != static_cast<int>(N_) || k != static_cast<int>(K_) ||
+                !weights_converted())
+                throw std::invalid_argument("Two-term ROCm Q8 requires prepared FP32 tensor operands, exact "
+                                            "participant workspace and immutable native weights");
+            validateQ8ResidualTensorCapacities(rows.physicalRows(), n, k, input->numel(), output->numel());
+            void *stream = gpu_stream_;
+            if (!stream)
+                throw std::invalid_argument("Two-term ROCm Q8 requires its exact producer stream");
+            if (q8ResidualNeedsIQTables(impl_->native_quantised_codebook_id))
+            {
+                auto *backend = getROCmBackend();
+                const auto generation = impl_->residual_iq_generation.load(std::memory_order_acquire);
+                if (!backend || !generation || backend->deviceRuntimeGeneration(rocm_device_id_) != generation)
+                    throw std::logic_error("TwoTerm ROCm IQ execution requires its original cold prepared generation");
+            }
+            DeviceNativeQuantisedMatrixDesc weights;
+            if (!exportNativeQuantisedMatrixDesc(weights))
+                throw std::logic_error("Prepared two-term ROCm Q8 source export failed");
+            (void)requireQ8ResidualNativeMatrix(weights, rows.physicalRows(), n, k);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(input), target, stream);
+            if(activated==output||activated->native_type()!=TensorType::FP32||activated->isMapped()||
+               activated->numel()<static_cast<std::size_t>(rows.physicalRows())*k)
+                throw std::invalid_argument("HC GPU requires its retained prepared FP32 activation output");
+            if(hc.prepublished) {
+                hc.prepublished->requirePublished(*input,*activated,rows,workspace,stream);
+                TransferEngine::requireDeviceInput(activated,target,stream);
+            } else TransferEngine::requireDeviceOutput(activated,target,stream);
+            TransferEngine::requireDeviceOutput(output, target, stream);
+            if(hc.short_k_read) {
+                const auto& read=*hc.short_k_read;
+                const auto physRows=static_cast<std::size_t>(rows.physicalRows());
+                if(read.normalized.native_type()!=TensorType::FP32||read.mixed.native_type()!=TensorType::FP32||
+                   read.mixed.isMapped()||(rows.physicalRows()!=1 && (rows.physicalRows()>128 || (n%8)!=0))||n%4||
+                   read.normalized.numel()<physRows*static_cast<std::size_t>(n)||
+                   read.mixed.numel()<physRows*static_cast<std::size_t>(n/4))
+                    throw std::invalid_argument("HC short-K read requires complete original FP32 branch/mixed operands");
+                TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&read.normalized),target,stream);
+                TransferEngine::requireDeviceOutput(&read.mixed,target,stream);
+            }
+            const auto values = static_cast<std::size_t>(rows.physicalRows()) * k,
+                       scales = values / 32 * sizeof(float);
+            const auto requireBank = [&](const std::string &name, std::size_t bytes) -> void * {
+                auto *pointer = workspace->getBuffer(name);
+                if (!pointer || workspace->getBufferSize(name) < bytes)
+                    throw std::logic_error(
+                        "Two-term ROCm Q8 invocation lacks an admitted named activation bank");
+                return pointer;
+            };
+            const GPUHCResidualDownPublication publication{
+                {weights, rows, Q8ResidualQuantizerPolicy::ROCmFiniteHalfNativeReciprocal,
+                 static_cast<const float *>(input->gpu_data_ptr()),
+                 static_cast<float *>(output->gpu_data_ptr()),
+                 static_cast<signed char *>(requireBank(kGPUProjectionPrimaryQ8, values)),
+                 static_cast<signed char *>(requireBank(kGPUProjectionResidualQ8, values)),
+                 static_cast<float *>(requireBank(kGPUProjectionPrimaryQ8Scales, scales)),
+                 static_cast<float *>(requireBank(kGPUProjectionResidualQ8Scales, scales))},
+                 static_cast<float*>(activated->gpu_data_ptr()),
+                 hc.prepublished?HCDownQ8PublicationSource::OriginalReducer:HCDownQ8PublicationSource::Standalone};
+            if(hc.short_k_read) {
+                const auto& read=*hc.short_k_read;
+                rocmHCResidualShortKReadQ8Projection({publication,
+                    static_cast<const float*>(read.normalized.gpu_data_ptr()),
+                    static_cast<float*>(read.mixed.gpu_data_ptr())},stream);
+                publishROCmTensorWrite(read.mixed, rocm_device_id_, stream);
+            } else rocmHCResidualDownQ8ProjectionWithPolicy(publication,stream,impl_->residual_iq_tables,
+                usesGFX906MI50Kernels(policy));
+            if(hc.prepublished)hc.prepublished->consume();
+            else publishROCmTensorWrite(*activated, rocm_device_id_, stream);
+            publishROCmTensorWrite(*output, rocm_device_id_, stream);
+        }
+
+        /**
+         * @brief Consume fused norm publication within the original prepared GEMM owner.
+         * @details Only the preparation launch changes. The same M1 native
+         * producer/reducer and source arithmetic policy immediately consume the
+         * original named workspace. No prepared activation escapes this call.
+         */
+        ROCmQuantisedGemmKernel::GatedNormExecutionBinding ROCmQuantisedGemmKernel::gatedNormExecutionBinding(
+            GatedRMSNormProjectionInput input,TensorBase* output,int n,int k,
+            DeviceWorkspaceManager* workspace) const
+        {
+            const auto target=DeviceId::rocm(rocm_device_id_);
+            const int m = input.rows;
+            if(!gatedNormSingleQ8BatchedGeometry(m,k,input.parameters)||!output||
+               output==&input.values||output==&input.gate||output==&input.gamma||
+               &input.values==&input.gate||&input.values==&input.gamma||
+               input.values.native_type()!=TensorType::FP32||input.gate.native_type()!=TensorType::FP32||
+               input.gamma.native_type()!=TensorType::FP32||output->native_type()!=TensorType::FP32||
+               input.values.current_device()!=std::optional{target}||input.gate.current_device()!=std::optional{target}||
+               input.gamma.current_device()!=std::optional{target}||output->current_device()!=std::optional{target}||
+               input.values.isMapped()||output->isMapped()||n!=static_cast<int>(N_)||k!=static_cast<int>(K_)||
+               input.values.numel()<static_cast<size_t>(m)*static_cast<size_t>(k)||
+               input.gate.numel()<static_cast<size_t>(m)*static_cast<size_t>(k)||
+               input.gamma.numel()<128||output->numel()<static_cast<size_t>(m)*static_cast<size_t>(n)||
+               !workspace||workspace!=workspace_||workspace->device()!=target||!workspace->isAllocated()||
+               !weights_converted()||currentProjectionRowWork(m)||countedVerifierRows(m))
+                throw std::invalid_argument("Gated-norm SingleQ8 requires its ordinary FP32 tensors, exact prepared source and original bound workspace");
+            DeviceNativeQuantisedMatrixDesc weights;
+            if(!inspectPreparedNativeQuantisedMatrixDesc(weights))
+                throw std::logic_error("Gated-norm SingleQ8 requires already-prepared native source planes");
+            const auto physical=requireQ8ResidualNativeMatrix(weights,m,n,k);
+            const auto requirements=getWorkspaceRequirements(m,n,k);
+            const auto requireBank=[&](const std::string& name,size_t minimum)->void* {
+                const auto* needed=requirements.find(name);
+                if(!needed)throw std::logic_error("Gated-norm SingleQ8 bank is absent from the original BOM");
+                minimum=std::max(minimum,needed->size_bytes);
+                auto* pointer=workspace->getBuffer(name);
+                if(!pointer||workspace->getBufferSize(name)<minimum)
+                    throw std::logic_error("Gated-norm SingleQ8 lacks an original admitted quantization/projection bank");
+                return pointer;
+            };
+            const auto quant_bytes = static_cast<size_t>(m) * static_cast<size_t>(k);
+            const auto scale_bytes = static_cast<size_t>(m) * static_cast<size_t>(k/32) * sizeof(float);
+            auto* quant=static_cast<std::int8_t*>(requireBank(GemmWorkspaceBuffers::QUANT_A,quant_bytes));
+            auto* scales=static_cast<float*>(requireBank(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE,scale_bytes));
+            auto* partials=static_cast<float*>(requireBank(scatterPartialBufferName(),sizeof(float)));
+            auto* row_scales=static_cast<float*>(requireBank(GemmWorkspaceBuffers::SCALES_A,sizeof(float)));
+            (void)requireBank(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE,
+                static_cast<size_t>(m)*static_cast<size_t>(k/32)*sizeof(std::int32_t));
+            const auto blocks=static_cast<size_t>(n)*weights.blocks_per_row;
+            const auto weight_meta=native_quantised_scale::metadataPlanes(weights);
+            const auto metadata_bytes=q8ResidualWeightMetadataBytes(weights);
+            const std::array writes{
+                Q8ResidualStorageSpan{input.values.gpu_data_ptr(),std::max(input.values.size_bytes(),quant_bytes*sizeof(float)),alignof(float)},
+                Q8ResidualStorageSpan{output->gpu_data_ptr(),std::max(output->size_bytes(),static_cast<size_t>(m)*static_cast<size_t>(n)*sizeof(float)),alignof(float)},
+                Q8ResidualStorageSpan{quant,workspace->getBufferSize(GemmWorkspaceBuffers::QUANT_A),16},
+                Q8ResidualStorageSpan{scales,workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE),alignof(float)},
+                Q8ResidualStorageSpan{partials,workspace->getBufferSize(scatterPartialBufferName()),alignof(float)}};
+            const std::array reads{
+                Q8ResidualStorageSpan{input.gate.gpu_data_ptr(),std::max(input.gate.size_bytes(),quant_bytes*sizeof(float)),alignof(float)},
+                Q8ResidualStorageSpan{input.gamma.gpu_data_ptr(),std::max(input.gamma.size_bytes(),size_t{128}*sizeof(float)),alignof(float)},
+                Q8ResidualStorageSpan{weights.payload,blocks*(weights.allocation_payload_bytes_per_block?
+                    weights.allocation_payload_bytes_per_block:physical.payload_bytes_per_block),16},
+                Q8ResidualStorageSpan{weights.scales,metadata_bytes.scales,
+                    weight_meta.coded()?1u:nativeQuantisedScalePlaneBytes(weights.codebook_id)},
+                Q8ResidualStorageSpan{weights.mins,metadata_bytes.secondary,
+                    weight_meta.coded()?native_quantised_superblock::superblockFieldBytes(weights.codebook_id):alignof(std::uint16_t)},
+                Q8ResidualStorageSpan{weights.emins,metadata_bytes.emins,alignof(std::uint32_t)},
+                Q8ResidualStorageSpan{workspace->getBuffer(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE),
+                    workspace->getBufferSize(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE),alignof(std::int32_t)},
+                Q8ResidualStorageSpan{row_scales,workspace->getBufferSize(GemmWorkspaceBuffers::SCALES_A),alignof(float)},
+                Q8ResidualStorageSpan{input.live_rows,input.live_rows?sizeof(int):0,alignof(int)}};
+            validateQ8ResidualStorage(writes,reads);
+            const rocm::GatedNormSingleQ8Input native{
+                static_cast<const float*>(input.values.gpu_data_ptr()),
+                static_cast<const float*>(input.gate.gpu_data_ptr()),
+                static_cast<const float*>(input.gamma.gpu_data_ptr()),
+                static_cast<float*>(input.values.gpu_data_ptr()),k,input.parameters,quant,scales,m,input.live_rows};
+            return {native,weights,row_scales,partials};
+        }
+
+        /** @copydoc validate_gated_rmsnorm_single_q8 */
+        void ROCmQuantisedGemmKernel::validate_gated_rmsnorm_single_q8(
+            GatedRMSNormProjectionInput input,TensorBase* output,int n,int k,
+            DeviceWorkspaceManager* workspace) const
+        { (void)gatedNormExecutionBinding(input,output,n,k,workspace); }
+
+        /** @copydoc multiply_gated_rmsnorm_single_q8 */
+        bool ROCmQuantisedGemmKernel::multiply_gated_rmsnorm_single_q8(
+            GatedRMSNormProjectionInput input,TensorBase* output,int n,int k,
+            DeviceWorkspaceManager* workspace)
+        {
+            (void)ExplicitGPUStream(gpu_stream_);
+            const auto native=gatedNormExecutionBinding(input,output,n,k,workspace);
+            const auto target=DeviceId::rocm(rocm_device_id_);
+            const int m = input.rows;
+            TransferEngine::requireDeviceInput(&input.values,target,gpu_stream_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&input.gate),target,gpu_stream_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase*>(&input.gamma),target,gpu_stream_);
+            TransferEngine::requireDeviceOutput(output,target,gpu_stream_);
+            if(!rocm::launchGatedNormSingleQ8(native.input,rocm_device_id_,gpu_stream_))return false;
+            const auto& weights=native.weights;
+            const auto policy = requireNativeQuantisedArithmeticPolicyCodebook(
+                impl_->native_quantised_codebook_id,impl_->native_source_identity);
+            bool success = false;
+            if (m > 1)
+            {
+                float* d_out = static_cast<float*>(output->gpu_data_ptr());
+                float* d_temp_c = workspace->hasBuffer(GemmWorkspaceBuffers::TEMP_C_FP32)
+                    ? static_cast<float*>(workspace->getBuffer(GemmWorkspaceBuffers::TEMP_C_FP32))
+                    : nullptr;
+                float* d_gsk_partials = (d_temp_c && d_out != d_temp_c &&
+                    d_temp_c != input.values.gpu_data_ptr() && d_temp_c != input.gate.gpu_data_ptr())
+                    ? d_temp_c : nullptr;
+                const size_t gsk_partials_bytes = d_gsk_partials
+                    ? workspace->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                success = rocmGemm_native_quantised_fp32_with_policy_ex(
+                    native.input.quant, weights.payload, native_quantised_scale::metadataPlanes(weights),
+                    d_out, native.row_scales, native.input.scales, m, n, k,
+                    weights.codebook_id, policy, rocm_device_id_, gpu_stream_,
+                    d_gsk_partials, gsk_partials_bytes, input.live_rows);
+            }
+            else
+            {
+                success = rocmGemv_native_quantised_fp32_with_policy(
+                    native.input.quant, weights.payload, native_quantised_scale::metadataPlanes(weights),
+                    static_cast<float*>(output->gpu_data_ptr()), native.row_scales, native.partials,
+                    n, k, weights.codebook_id, policy, rocm_device_id_, gpu_stream_, native.input.scales);
+            }
+            if(!success)return false;
+            publishROCmTensorWrite(input.values,rocm_device_id_,gpu_stream_);
+            publishROCmTensorWrite(*output,rocm_device_id_,gpu_stream_);
+            if(PerfStatsCollector::isDomainEnabled("gdn_output"))
+                PerfStatsCollector::addCounter("gdn_output","normalization_submission",1.,"gemm",
+                    "rocm:"+std::to_string(rocm_device_id_),PerfStatsCollector::Tags{
+                        {"preparation","fused_single_q8"},{"m",std::to_string(m)},{"n",std::to_string(n)},
+                        {"k",std::to_string(k)},{"norm_dim","128"},{"normalized_fp32","retained"},
+                        {"codebook",std::to_string(weights.codebook_id)},
+                        {"source_codebook",std::to_string(weights.source_codebook_id)},
+                        {"activation",std::to_string(static_cast<unsigned>(input.parameters.activation))}});
+            return true;
+        }
+
+        bool ROCmQuantisedGemmKernel::exportNativeQuantisedMatrixDesc(DeviceNativeQuantisedMatrixDesc &out)
         {
             out = {};
             ensureWeightsConverted();
 
-            if (!impl_ || !impl_->has_native_vnni ||
-                !impl_->d_weights_native_vnni || !impl_->d_weights_native_scales)
+            return inspectPreparedNativeQuantisedMatrixDesc(out);
+        }
+
+        /** @copydoc ITensorGemm::inspectPreparedNativeQuantisedMatrixDesc */
+        bool ROCmQuantisedGemmKernel::inspectPreparedNativeQuantisedMatrixDesc(DeviceNativeQuantisedMatrixDesc &out) const
+        {
+            out = {};
+            if (!impl_ || !impl_->has_native_quantised ||
+                !impl_->d_weights_native_quantised || !impl_->d_weights_native_scales)
             {
                 return false;
             }
 
-            out.payload = impl_->d_weights_native_vnni;
+            out.payload = impl_->d_weights_native_quantised;
             out.scales = impl_->d_weights_native_scales;
             out.mins = impl_->d_weights_native_mins;
             out.emins = impl_->d_weights_native_emins;
+            out.metadata_layout = impl_->native_metadata_layout;
             out.n = static_cast<int>(N_);
             out.k = static_cast<int>(K_);
-            out.blocks_per_row = impl_->native_vnni_blocks_per_row;
-            out.codebook_id = impl_->native_vnni_codebook_id;
+            out.blocks_per_row = impl_->native_quantised_blocks_per_row;
+            out.codebook_id = impl_->native_quantised_codebook_id;
             out.allocation_payload_bytes_per_block =
                 impl_->native_allocation_format.payload_bytes_per_block;
             out.allocation_has_mins = static_cast<uint8_t>(
@@ -1442,8 +879,8 @@ namespace llaminar2
             return out.valid();
         }
 
-        bool ROCmQuantisedGemmKernel::exportNativeVNNISourceIdentity(
-            NativeVnniSourceIdentity &out) const
+        bool ROCmQuantisedGemmKernel::exportNativeQuantisedSourceIdentity(
+            NativeQuantisedSourceIdentity &out) const
         {
             if (!impl_ || !impl_->native_source_identity.present)
             {
@@ -1451,7 +888,7 @@ namespace llaminar2
                 return false;
             }
             out = impl_->native_source_identity;
-            return native_vnni_formats::forSourceIdentity(
+            return native_quantised_formats::forSourceIdentity(
                        out.codebook_id, out.is_superblock) != nullptr;
         }
 
@@ -1460,7 +897,7 @@ namespace llaminar2
          *
          * This is the single source of truth for dispatch routing decisions.
          * The dispatch policy is:
-         *   - ≤6-bit weights (has_native_vnni) → NATIVE_VNNI
+         *   - ≤6-bit weights (has_native_quantised) → NATIVE_QUANTISED
          *   - 8-bit weights (d_weights_int8_vnni) → INT8_VNNI_NATIVE
          *   - Otherwise → UNSUPPORTED (no viable path)
          *
@@ -1483,10 +920,10 @@ namespace llaminar2
 
             // CK path retired. No fallback path available.
 
-            // ≤6-bit formats use native-VNNI (lossless decode, FP16 block scales)
-            if (impl_->has_native_vnni)
+            // ≤6-bit formats use native-quantised (lossless decode, FP16 block scales)
+            if (impl_->has_native_quantised)
             {
-                return PrefillDispatchPath::NATIVE_VNNI;
+                return PrefillDispatchPath::NATIVE_QUANTISED;
             }
 
             // 8-bit formats use INT8-VNNI (requantized symmetric INT8)
@@ -1496,8 +933,8 @@ namespace llaminar2
             }
 
             LOG_WARN("[ROCmQuantisedGemmKernel] No viable prefill dispatch path:"
-                     " has_native_vnni="
-                     << impl_->has_native_vnni
+                     " has_native_quantised="
+                     << impl_->has_native_quantised
                      << " d_weights_int8_vnni=" << (const void *)impl_->d_weights_int8_vnni
                      << " M=" << m << " N=" << n << " K=" << k);
             return PrefillDispatchPath::UNSUPPORTED;
@@ -1506,7 +943,7 @@ namespace llaminar2
         /**
          * @brief Try native M>1 prefill execution for INT8 VNNI or ratio-VNNI formats.
          *
-         * A false return means the selected INT8-VNNI or native-VNNI prefill
+         * A false return means the selected INT8-VNNI or native-quantised prefill
          * path could not execute. There is no retired CK fallback path; callers
          * must fail the operation instead of silently switching implementations.
          */
@@ -1521,7 +958,9 @@ namespace llaminar2
             float alpha, float beta,
             const char *callsite,
             void *stream_override,
-            int32_t *scratch_int32_override)
+            int32_t *scratch_int32_override,
+            float *gsk_partials_override,
+            size_t gsk_partials_bytes_override)
         {
             // Use overrides when provided (concurrent prefill dispatch)
             void *effective_stream = stream_override ? stream_override : gpu_stream_;
@@ -1530,8 +969,8 @@ namespace llaminar2
             {
                 switch (p)
                 {
-                case PrefillDispatchPath::NATIVE_VNNI:
-                    return "native_vnni";
+                case PrefillDispatchPath::NATIVE_QUANTISED:
+                    return "native_quantised";
                 case PrefillDispatchPath::INT8_VNNI_NATIVE:
                     return "int8_vnni_native";
                 case PrefillDispatchPath::UNSUPPORTED:
@@ -1607,12 +1046,12 @@ namespace llaminar2
                                               << reason << ")"); });
             };
 
-            // Native-VNNI path uses impl_->d_weights_native_scales (not d_scales_B),
-            // so d_scales_B may be null when only native-VNNI weights are present
+            // NativeQuantised path uses impl_->d_weights_native_scales (not d_scales_B),
+            // so d_scales_B may be null when only native-quantised weights are present
             // (e.g. weights loaded via GPU pipeline / MoE batch constructor).
-            const bool native_vnni_available = impl_ && impl_->has_native_vnni;
+            const bool native_quantised_available = impl_ && impl_->has_native_quantised;
             if (!impl_ || !d_A_int8 || !d_output || !d_scales_A ||
-                (!d_scales_B && !native_vnni_available))
+                (!d_scales_B && !native_quantised_available))
             {
                 LOG_WARN("[" << callsite << "] Prefill GEMM null pointer diagnostic:"
                                             " impl="
@@ -1648,16 +1087,16 @@ namespace llaminar2
             if (profiling_enabled)
                 kernel_start = std::chrono::high_resolution_clock::now();
 
-            if (path == PrefillDispatchPath::NATIVE_VNNI)
+            if (path == PrefillDispatchPath::NATIVE_QUANTISED)
             {
-                LOG_TRACE("[" << callsite << "] Trying native-VNNI prefill (M=" << m
+                LOG_TRACE("[" << callsite << "] Trying native-quantised prefill (M=" << m
                               << " N=" << n << " K=" << k << ")");
 
-                if (!impl_->d_weights_native_vnni || !impl_->d_weights_native_scales)
+                if (!impl_->d_weights_native_quantised || !impl_->d_weights_native_scales)
                 {
-                    LOG_WARN("[" << callsite << "] Native-VNNI prefill missing weight buffers:"
-                                                " d_weights_native_vnni="
-                                 << (const void *)impl_->d_weights_native_vnni
+                    LOG_WARN("[" << callsite << "] NativeQuantised prefill missing weight buffers:"
+                                                " d_weights_native_quantised="
+                                 << (const void *)impl_->d_weights_native_quantised
                                  << " d_weights_native_scales=" << (const void *)impl_->d_weights_native_scales);
                     logFallback("buffers");
                     return false;
@@ -1665,27 +1104,46 @@ namespace llaminar2
 
                 if (beta != 0.0f && d_output == impl_->d_C_fp32)
                 {
-                    LOG_WARN("[" << callsite << "] Native-VNNI prefill beta path needs a distinct existing-output buffer");
+                    LOG_WARN("[" << callsite << "] NativeQuantised prefill beta path needs a distinct existing-output buffer");
                     logFallback("native_beta_alias");
                     return false;
                 }
 
                 float *d_native_output = (beta != 0.0f) ? impl_->d_C_fp32 : d_output;
-                native_ok = rocmGemm_native_vnni_fp32_with_policy(
+                float *d_gsk_partials = nullptr;
+                size_t gsk_partials_bytes = 0;
+                if (beta == 0.0f)
+                {
+                    if (stream_override != nullptr)
+                    {
+                        if (gsk_partials_override && gsk_partials_bytes_override > 0 &&
+                            d_native_output != gsk_partials_override)
+                        {
+                            d_gsk_partials = gsk_partials_override;
+                            gsk_partials_bytes = gsk_partials_bytes_override;
+                        }
+                    }
+                    else if (impl_->d_C_fp32 && d_native_output != impl_->d_C_fp32 && workspace_)
+                    {
+                        d_gsk_partials = impl_->d_C_fp32;
+                        gsk_partials_bytes = workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32);
+                    }
+                }
+                const int *d_live_rows = activePrefillLiveRowsPtr(m);
+                native_ok = rocmGemm_native_quantised_fp32_with_policy_ex(
                     d_A_int8,
-                    impl_->d_weights_native_vnni,
-                    impl_->d_weights_native_scales,
-                    impl_->d_weights_native_mins,
-                    impl_->d_weights_native_emins,
+                    impl_->d_weights_native_quantised,
+                    impl_->nativeMetadataPlanes(),
                     d_native_output,
                     d_scales_A,
                     d_scales_A_blockwise,
                     m, n, k,
-                    impl_->native_vnni_codebook_id,
-                    requireNativeVNNIArithmeticPolicyCodebook(
-                        impl_->native_vnni_codebook_id,
+                    impl_->native_quantised_codebook_id,
+                    requireNativeQuantisedArithmeticPolicyCodebook(
+                        impl_->native_quantised_codebook_id,
                         impl_->native_source_identity),
-                    rocm_device_id_, effective_stream);
+                    rocm_device_id_, effective_stream,
+                    d_gsk_partials, gsk_partials_bytes, d_live_rows);
 
                 if (profiling_enabled)
                     kernel_end = std::chrono::high_resolution_clock::now();
@@ -1926,15 +1384,27 @@ namespace llaminar2
                     //   V7/MT64/U2 wins every shape×M in the perf sweep (1.02–1.45x
                     //   over best V3).  The old k>=n→V3 heuristic is retired.
                     //   Force overrides still take priority for experimentation.
-                    const bool use_v3 = bw_env.blockwise_force_v3   ? true
-                                        : bw_env.blockwise_force_v7 ? false
-                                                                    : false;
+                    // Q8 has a distinct prepared INT8 producer. Its measured
+                    // key cannot enter a low-bit decoder. Explicit diagnostic
+                    // controls retain precedence over the immutable overlay.
+                    const bool blockwise_override = bw_env.blockwise_force_v3 ||
+                        bw_env.blockwise_force_v7 || bw_env.blockwise_v3_mt >= 0 ||
+                        bw_env.blockwise_v7_mt >= 0 ||
+                        bw_env.blockwise_v3_unroll >= 0 ||
+                        bw_env.blockwise_v7_unroll >= 0;
+                    const auto exact = !has_manual_override && !blockwise_override
+                        ? selectDensePrefillExactConfig(
+                            19, m, n, k, DensePrefillWeightFamily::Int8Blockwise)
+                        : std::nullopt;
+                    const bool use_v3 = exact
+                        ? exact->producer == VNNIPrefillProducer::Int8BlockwiseV3
+                        : bw_env.blockwise_force_v3;
 
                     if (use_v3)
                     {
                         // V3 M_TILE scales with M for K>=N region (tuning data):
                         //   M <= 128 → MT16, M <= 256 → MT32, M > 256 → MT64
-                        int v3_mt = bw_env.blockwise_v3_mt;
+                        int v3_mt = exact ? exact->m_tile : bw_env.blockwise_v3_mt;
                         if (v3_mt == 0)
                         {
                             if (m <= 128)
@@ -1952,7 +1422,7 @@ namespace llaminar2
                             m, n, k,
                             rocm_device_id_, effective_stream,
                             v3_mt,
-                            bw_env.blockwise_v3_unroll);
+                            exact ? exact->unroll : bw_env.blockwise_v3_unroll);
                     }
                     else
                     {
@@ -1963,8 +1433,8 @@ namespace llaminar2
                             d_scales_A_blockwise,
                             m, n, k,
                             rocm_device_id_, effective_stream,
-                            bw_env.blockwise_v7_mt,
-                            bw_env.blockwise_v7_unroll);
+                            exact ? exact->m_tile : bw_env.blockwise_v7_mt,
+                            exact ? exact->unroll : bw_env.blockwise_v7_unroll);
                     }
 
                     if (native_ok)
@@ -2330,2827 +1800,6 @@ namespace llaminar2
             return true;
         }
 
-        // =====================================================================
-        // ITensorGemm interface - Implementation
-        // =====================================================================
-
-        bool ROCmQuantisedGemmKernel::multiply_tensor(
-            const TensorBase *A, TensorBase *C,
-            bool transpose_B,
-            float alpha, float beta,
-            const TensorBase *bias,
-            const IMPIContext *mpi_ctx,
-            int device_idx,
-            DeviceWorkspaceManager *workspace,
-            int activation_row_offset)
-        {
-            (void)mpi_ctx;
-            (void)device_idx;
-            (void)transpose_B; // Weights are always transposed for this kernel
-
-            if (!A || !C)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Null tensor");
-                return false;
-            }
-
-            // Get dimensions
-            int m = static_cast<int>(A->rows());
-            int k = static_cast<int>(A->cols());
-            int n = static_cast<int>(N_);
-
-            if (static_cast<size_t>(k) != K_)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] K mismatch: A.cols=" << k << " vs weight K=" << K_);
-                return false;
-            }
-
-            return multiply_tensor(A, C, m, n, k, transpose_B, alpha, beta, bias, mpi_ctx, device_idx, workspace, activation_row_offset);
-        }
-
-        bool ROCmQuantisedGemmKernel::multiply_tensor(
-            const TensorBase *A, TensorBase *C,
-            int m, int n, int k,
-            bool transpose_B,
-            float alpha, float beta,
-            const TensorBase *bias,
-            const IMPIContext *mpi_ctx,
-            int device_idx,
-            DeviceWorkspaceManager *workspace,
-            int activation_row_offset)
-        {
-            auto execution_stream =
-                static_cast<hipStream_t>(requireGPUStream());
-            ROCM_KERNEL_PROFILE_SCOPE_STREAM(
-                ROCmKernelType::GEMM, execution_stream);
-            (void)mpi_ctx;
-            (void)device_idx;
-            (void)transpose_B;
-
-            // Use passed workspace if provided, otherwise fall back to bound workspace
-            DeviceWorkspaceManager *ws = workspace ? workspace : workspace_;
-            DeviceWorkspaceManager *saved_workspace = workspace_;
-            if (ws && ws != workspace_)
-            {
-                // Temporarily bind passed workspace for this call
-                workspace_ = ws;
-            }
-            auto restore_workspace = [&](void *)
-            {
-                if (ws && ws != saved_workspace)
-                {
-                    workspace_ = saved_workspace;
-                }
-            };
-            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
-                (ws && ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
-                restore_workspace);
-
-            if (!A || !C)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Null tensor");
-                return false;
-            }
-
-            if (!validateROCmWorkspaceBinding(ws, rocm_device_id_, "ROCmQuantisedGemmKernel::multiply_tensor"))
-            {
-                return false;
-            }
-
-            if (m <= 0 || n <= 0 || k <= 0)
-            {
-                LOG_WARN("[ROCmQuantisedGemmKernel::multiply_tensor] Zero dimensions");
-                return true;
-            }
-
-            // Cast to FP32Tensor (only supported type for now)
-            auto *A_fp32 = dynamic_cast<const FP32Tensor *>(A);
-            auto *C_fp32 = dynamic_cast<FP32Tensor *>(C);
-
-            if (!A_fp32)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] A must be FP32Tensor (Q8_1 not yet supported)");
-                return false;
-            }
-            if (!C_fp32)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] C must be FP32Tensor");
-                return false;
-            }
-
-            /*
-             * Tensor kernels never own placement. The graph executor or a
-             * direct-kernel harness prepares storage first; this boundary only
-             * validates exact residency and joins the producer event.
-             */
-            const DeviceId target_device =
-                DeviceId::rocm(rocm_device_id_);
-            TransferEngine::requireDeviceInput(
-                const_cast<FP32Tensor *>(A_fp32),
-                target_device,
-                gpu_stream_);
-            if (beta != 0.0f)
-                TransferEngine::requireDeviceInput(
-                    C_fp32, target_device, gpu_stream_);
-            else
-                TransferEngine::requireDeviceOutput(
-                    C_fp32, target_device, gpu_stream_);
-
-            // Check if tensors are on GPU
-            const float *d_input = static_cast<const float *>(A_fp32->gpu_data_ptr());
-            float *d_output = static_cast<float *>(C_fp32->gpu_data_ptr());
-
-            // Apply activation row offset (used by LMHeadStage to process only last token)
-            if (activation_row_offset > 0 && d_input != nullptr)
-            {
-                d_input += static_cast<size_t>(activation_row_offset) * k;
-                LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] Applied activation_row_offset="
-                          << activation_row_offset << " (offset " << (static_cast<size_t>(activation_row_offset) * k) << " floats)");
-            }
-
-            const bool use_gpu_path = (d_input != nullptr) && (d_output != nullptr);
-            if (!use_gpu_path)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] GPU execution requires device-resident input and output tensors");
-                return false;
-            }
-
-            // Gate legacy phase timing behind LLAMINAR_PROFILE_KERNELS to eliminate ~18 chrono
-            // calls per GEMM (~630ns × 140 GEMMs/token = ~88μs/token).
-            const bool phase_timing = debugEnv().profile.enabled;
-            std::chrono::high_resolution_clock::time_point phase_start{};
-            std::chrono::high_resolution_clock::time_point phase_end{};
-
-            {
-                LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] Using GPU-to-GPU path (d_input="
-                          << d_input << ", d_output=" << d_output << ")");
-
-                if (!validatePointerDeviceOrLog(
-                        d_input, rocm_device_id_, "d_input", "ROCmQuantisedGemmKernel::multiply_tensor") ||
-                    !validatePointerDeviceOrLog(
-                        d_output, rocm_device_id_, "d_output", "ROCmQuantisedGemmKernel::multiply_tensor"))
-                {
-                    return false;
-                }
-            }
-
-            // =========================================================================
-            // DISPATCH POLICY (unified):
-            //
-            //   ≤6-bit weights (has_native_vnni) → native-VNNI GEMV/GEMM
-            //   8-bit weights (d_weights_int8_vnni) → INT8-VNNI GEMV/GEMM
-            //
-            // If both VNNI paths fail, that is a hard error.
-            // =========================================================================
-
-            // =========================================================================
-            // DECODE FAST PATH: M=1 GEMV (skips activation quantization + CK GEMM)
-            //
-            // For M=1 (single-token decode), the CK INT8 GEMM is catastrophically
-            // inefficient (2.4 TFLOPS = 8% of MI60 peak) because decode is
-            // bandwidth-bound, not compute-bound. Our custom GEMV kernel reads
-            // INT8 weights directly and multiplies with FP32 activations,
-            // eliminating:
-            //   1. FP32→INT8 activation quantization kernel
-            //   2. M-padding (hipMemset + hipMemcpy)
-            //   3. CK 32×32 tile overhead (wastes 31 of 32 rows)
-            //   4. INT32→FP32 scale application kernel
-            //
-            // Handles optional bias in a single fused kernel launch.
-            // =========================================================================
-            if (g_rocm_native_vnni_decode_equivalent_scope &&
-                m > 1)
-            {
-                ensureWeightsConverted();
-
-                int8_t *d_weights_vnni = impl_ ? impl_->d_weights_int8_vnni : nullptr;
-                float *d_scales_B = nullptr;
-                if (packed_)
-                {
-                    d_scales_B = packed_->d_scales;
-                }
-                else if (impl_)
-                {
-                    d_scales_B = impl_->d_scales_B;
-                }
-
-                if (!impl_ || (!impl_->has_native_vnni && !(d_weights_vnni && d_scales_B)))
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Small-M verifier path has no supported GEMV weights");
-                    return false;
-                }
-
-                const float *d_bias = nullptr;
-                if (bias)
-                {
-                    auto *bias_tensor = const_cast<TensorBase *>(bias);
-                    const auto target_device =
-                        DeviceId::rocm(rocm_device_id_);
-                    TransferEngine::requireDeviceInput(
-                        bias_tensor, target_device, gpu_stream_);
-
-                    d_bias = static_cast<const float *>(bias->gpu_data_ptr());
-                }
-
-                validateWorkspace();
-
-                if (d_weights_vnni &&
-                    !validatePointerDeviceOrLog(
-                        d_weights_vnni, rocm_device_id_, "d_weights_vnni", "ROCmQuantisedGemmKernel::multiply_tensor"))
-                {
-                    return false;
-                }
-                if (d_scales_B && !validatePointerDeviceOrLog(
-                                      d_scales_B, rocm_device_id_, "d_scales_B", "ROCmQuantisedGemmKernel::multiply_tensor"))
-                {
-                    return false;
-                }
-                if (!validatePointerDeviceOrLog(
-                        impl_->d_A_int8, rocm_device_id_, "workspace::QUANT_A", "ROCmQuantisedGemmKernel::multiply_tensor") ||
-                    !validatePointerDeviceOrLog(
-                        impl_->d_scales_A, rocm_device_id_, "workspace::SCALES_A", "ROCmQuantisedGemmKernel::multiply_tensor") ||
-                    !validatePointerDeviceOrLog(
-                        impl_->d_C_int32, rocm_device_id_, "workspace::ACC_INT32", "ROCmQuantisedGemmKernel::multiply_tensor"))
-                {
-                    return false;
-                }
-
-                const bool gemv_output_is_mapped = C_fp32->isMapped();
-                const bool gemv_output_needs_copyout = gemv_output_is_mapped || beta != 0.0f;
-
-                LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] Small-M GEMV verifier path M="
-                          << m << " N=" << n << " K=" << k
-                          << (d_bias ? " +bias" : ""));
-
-
-                const bool supports_native_small_m =
-                    impl_->has_native_vnni && m >= 2;
-                if (supports_native_small_m &&
-                    !gemv_output_needs_copyout && beta == 0.0f)
-                {
-                    if ((k % 32) != 0)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI small-M verifier requires K multiple of 32, got M="
-                                  << m << " K=" << k);
-                        return false;
-                    }
-
-                    if (!rocmQuantGemm_quantizeActivationsBlockwiseWithSums(
-                            d_input,
-                            impl_->d_A_int8,
-                            impl_->d_scales_A_blockwise,
-                            impl_->d_sums_A_blockwise,
-                            m,
-                            k,
-                            rocm_device_id_,
-                            gpu_stream_))
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI small-M blockwise activation quantization failed");
-                        return false;
-                    }
-
-                    if (!rocmGemv_native_vnni_small_m_fp32_with_sums_policy(
-                            impl_->d_A_int8,
-                            impl_->d_weights_native_vnni,
-                            impl_->d_weights_native_scales,
-                            impl_->d_weights_native_mins,
-                            impl_->d_weights_native_emins,
-                            d_output,
-                            impl_->d_scales_A_blockwise,
-                            impl_->d_sums_A_blockwise,
-                            impl_->d_scatter_partial,
-                            m, n, k,
-                            impl_->native_vnni_codebook_id,
-                            requireNativeVNNIArithmeticPolicyCodebook(
-                                impl_->native_vnni_codebook_id,
-                                impl_->native_source_identity),
-                            rocm_device_id_, gpu_stream_,
-                            VerifierKernelModeScope::rowsFor(m)))
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI small-M verifier GEMV failed");
-                        return false;
-                    }
-
-                    if (alpha != 1.0f || d_bias)
-                    {
-                        if (!rocmQuantGemm_applyFp32Epilogue(
-                                d_output,
-                                d_bias,
-                                m,
-                                n,
-                                alpha,
-                                rocm_device_id_,
-                                gpu_stream_))
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI small-M epilogue failed");
-                            return false;
-                        }
-                    }
-
-                    if (PerfStatsCollector::isDomainEnabled("kernel"))
-                    {
-                        PerfStatsCollector::addCounter(
-                            "kernel",
-                            "rocm_native_vnni_small_m_calls",
-                            1.0,
-                            "gemm",
-                            "rocm:" + std::to_string(rocm_device_id_),
-                            PerfStatsCollector::Tags{
-                                {"m", std::to_string(m)},
-                                {"codebook", std::to_string(static_cast<int>(impl_->native_vnni_codebook_id))},
-                                {"n", std::to_string(n)},
-                                {"k", std::to_string(k)}});
-
-                    }
-
-            if (PerfStatsCollector::isDomainEnabled("kernel"))
-                    {
-                        PerfStatsCollector::addCounter(
-                            "kernel",
-                            "rocm_native_vnni_small_m_rows",
-                            static_cast<double>(m),
-                            "gemm",
-                            "rocm:" + std::to_string(rocm_device_id_),
-                            PerfStatsCollector::Tags{
-                                {"m", std::to_string(m)},
-                                {"codebook", std::to_string(static_cast<int>(impl_->native_vnni_codebook_id))},
-                                {"n", std::to_string(n)},
-                                {"k", std::to_string(k)}});
-                    }
-
-                    publishROCmTensorWrite(*C, rocm_device_id_, gpu_stream_);
-                    return true;
-                }
-
-                for (int row = 0; row < m; ++row)
-                {
-                    const float *d_input_row = d_input + static_cast<size_t>(row) * k;
-                    float *d_output_row = d_output + static_cast<size_t>(row) * n;
-                    float *d_gemv_output = gemv_output_needs_copyout ? impl_->d_C_fp32 : d_output_row;
-
-                    if (!rocmQuantGemm_quantizeActivationsBlockwise(
-                            d_input_row,
-                            impl_->d_A_int8,
-                            impl_->d_scales_A_blockwise,
-                            1,
-                            k,
-                            rocm_device_id_,
-                            gpu_stream_))
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Small-M blockwise activation quantization failed at row "
-                                  << row);
-                        return false;
-                    }
-
-                    if (impl_->has_native_vnni)
-                    {
-                        if (!rocmGemv_native_vnni_fp32_with_policy(
-                                impl_->d_A_int8,
-                                impl_->d_weights_native_vnni,
-                                impl_->d_weights_native_scales,
-                                impl_->d_weights_native_mins,
-                                impl_->d_weights_native_emins,
-                                d_gemv_output,
-                                impl_->d_scales_A,
-                                impl_->d_scatter_partial,
-                                n, k,
-                                impl_->native_vnni_codebook_id,
-                                requireNativeVNNIArithmeticPolicyCodebook(
-                                    impl_->native_vnni_codebook_id,
-                                    impl_->native_source_identity),
-                                rocm_device_id_, gpu_stream_,
-                                impl_->d_scales_A_blockwise))
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Small-M native-VNNI GEMV failed at row "
-                                      << row);
-                            return false;
-                        }
-
-                        if (beta != 0.0f)
-                        {
-                            if (!rocmQuantGemm_applyFp32CombineEpilogue(
-                                    d_gemv_output,
-                                    d_gemv_output,
-                                    d_output_row,
-                                    d_bias,
-                                    1,
-                                    n,
-                                    alpha,
-                                    beta,
-                                    rocm_device_id_,
-                                    gpu_stream_))
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Small-M native-VNNI beta epilogue failed at row "
-                                          << row);
-                                return false;
-                            }
-                        }
-                        else if (alpha != 1.0f || d_bias)
-                        {
-                            if (!rocmQuantGemm_applyFp32Epilogue(
-                                    d_gemv_output,
-                                    d_bias,
-                                    1,
-                                    n,
-                                    alpha,
-                                    rocm_device_id_,
-                                    gpu_stream_))
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Small-M native-VNNI epilogue failed at row "
-                                          << row);
-                                return false;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        const float *d_existing = (beta != 0.0f) ? d_output_row : nullptr;
-                        bool int8_decode_ok = rocmGemv_int8_int8_fp32_vnni_blockwise_scaled(
-                            impl_->d_A_int8, d_weights_vnni, d_gemv_output,
-                            impl_->d_scales_A_blockwise, d_scales_B,
-                            n, k,
-                            alpha, beta,
-                            d_existing, d_bias,
-                            rocm_device_id_, gpu_stream_);
-
-                        if (!int8_decode_ok)
-                        {
-                            int8_decode_ok = rocmGemv_int8_scatter_vnni_blockwise(
-                                impl_->d_A_int8, d_weights_vnni, d_gemv_output, impl_->d_scales_A_blockwise, d_scales_B, d_bias,
-                                impl_->d_scatter_partial, impl_->d_selfreduce_counters,
-                                n, k, alpha, beta, d_existing,
-                                rocm_device_id_, gpu_stream_);
-                        }
-
-                        if (!int8_decode_ok)
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Small-M INT8 GEMV failed at row "
-                                      << row);
-                            return false;
-                        }
-                    }
-
-                    if (gemv_output_needs_copyout)
-                    {
-                        const hipError_t copy_err = hipMemcpyAsync(
-                            d_output_row,
-                            impl_->d_C_fp32,
-                            static_cast<size_t>(n) * sizeof(float),
-                            hipMemcpyDeviceToDevice,
-                            static_cast<hipStream_t>(gpu_stream_));
-                        if (copy_err != hipSuccess)
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Small-M GEMV output copy failed at row "
-                                      << row << ": " << hipGetErrorString(copy_err));
-                            return false;
-                        }
-                    }
-                }
-                publishROCmTensorWrite(*C, rocm_device_id_, gpu_stream_);
-                return true;
-            }
-
-            if (m == 1)
-            {
-                // Ensure weights are on device
-                ensureWeightsConverted();
-
-                // Option B: weights are stored as VNNI on device
-                int8_t *d_weights_vnni = impl_ ? impl_->d_weights_int8_vnni : nullptr;
-                float *d_scales_B = nullptr;
-                if (packed_)
-                {
-                    d_scales_B = packed_->d_scales;
-                }
-                else if (impl_)
-                {
-                    d_scales_B = impl_->d_scales_B;
-                }
-
-                if ((impl_ && impl_->has_native_vnni) || (d_weights_vnni && d_scales_B))
-                {
-                    // Resolve bias device pointer if present
-                    const float *d_bias = nullptr;
-                    if (bias)
-                    {
-                        auto *bias_tensor = const_cast<TensorBase *>(bias);
-                        const auto target_device =
-                            DeviceId::rocm(rocm_device_id_);
-                        TransferEngine::requireDeviceInput(
-                            bias_tensor, target_device, gpu_stream_);
-
-                        d_bias = static_cast<const float *>(bias->gpu_data_ptr());
-                    }
-
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] GEMV fast path M=1 N=" << n << " K=" << k
-                                                                                                 << (d_bias ? " +bias" : ""));
-
-                    // INT8 VNNI GEMV (only path — fp16/fp32 modes removed)
-                    if (!impl_)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] INT8 GEMV requires impl_ buffers");
-                        return false;
-                    }
-
-                    validateWorkspace();
-
-                    // =================================================================
-                    // CRITICAL: Detect mapped output memory (same fix as prefill).
-                    // Mapped memory is used for logits (CPU sampling needs host access).
-                    // GPU scattered writes to mapped memory go over PCIe (~1.6 GB/s)
-                    // instead of HBM (~1000 GB/s). For LM_Head M=1 N=152064 → 608KB,
-                    // this causes ~2700µs vs ~520µs expected from HBM bandwidth.
-                    // Fix: redirect kernel output to HBM workspace, then bulk DMA.
-                    // =================================================================
-                    const bool gemv_output_is_mapped = C_fp32->isMapped();
-                    const bool gemv_output_needs_copyout = gemv_output_is_mapped || beta != 0.0f;
-                    float *d_gemv_output = gemv_output_needs_copyout ? impl_->d_C_fp32 : d_output;
-                    if (gemv_output_is_mapped)
-                    {
-                        static std::once_flag gemv_mapped_once;
-                        std::call_once(gemv_mapped_once, [&]()
-                                       { LOG_WARN("[multiply_tensor] GEMV MAPPED OUTPUT REDIRECT: M=1 N=" << n
-                                                                                                          << " mapped_ptr=" << d_output
-                                                                                                          << " -> d_C_fp32=" << impl_->d_C_fp32
-                                                                                                          << " (" << (n * 4 / 1024) << " KB)"); });
-                    }
-
-                    if (d_weights_vnni &&
-                        !validatePointerDeviceOrLog(
-                            d_weights_vnni, rocm_device_id_, "d_weights_vnni", "ROCmQuantisedGemmKernel::multiply_tensor"))
-                    {
-                        return false;
-                    }
-                    // d_scales_B is only used by the INT8-VNNI path, not native-VNNI.
-                    // Native-VNNI weights use impl_->d_weights_native_scales instead.
-                    if (d_scales_B && !validatePointerDeviceOrLog(
-                                          d_scales_B, rocm_device_id_, "d_scales_B", "ROCmQuantisedGemmKernel::multiply_tensor"))
-                    {
-                        return false;
-                    }
-                    if (!validatePointerDeviceOrLog(
-                            impl_->d_A_int8, rocm_device_id_, "workspace::QUANT_A", "ROCmQuantisedGemmKernel::multiply_tensor") ||
-                        !validatePointerDeviceOrLog(
-                            impl_->d_scales_A, rocm_device_id_, "workspace::SCALES_A", "ROCmQuantisedGemmKernel::multiply_tensor") ||
-                        !validatePointerDeviceOrLog(
-                            impl_->d_C_int32, rocm_device_id_, "workspace::ACC_INT32", "ROCmQuantisedGemmKernel::multiply_tensor"))
-                    {
-                        return false;
-                    }
-
-                    // =====================================================================
-                    // Native-VNNI path: lossless Q4/IQ4 decode, FP16 block scales, scale_A inline.
-                    // Native GEMV produces FP32, then applies alpha/beta/bias with the shared epilogue when needed.
-                    // =====================================================================
-                    if (impl_->has_native_vnni)
-                    {
-                        if (!rocmQuantGemm_quantizeActivationsBlockwise(
-                                d_input, impl_->d_A_int8, impl_->d_scales_A_blockwise, m, k, rocm_device_id_, gpu_stream_))
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI blockwise activation quantization failed");
-                            return false;
-                        }
-
-                        if (!rocmGemv_native_vnni_fp32_with_policy(
-                                impl_->d_A_int8,
-                                impl_->d_weights_native_vnni,
-                                impl_->d_weights_native_scales,
-                                impl_->d_weights_native_mins,
-                                impl_->d_weights_native_emins,
-                                d_gemv_output,
-                                impl_->d_scales_A,
-                                impl_->d_scatter_partial,
-                                n, k,
-                                impl_->native_vnni_codebook_id,
-                                requireNativeVNNIArithmeticPolicyCodebook(
-                                    impl_->native_vnni_codebook_id,
-                                    impl_->native_source_identity),
-                                rocm_device_id_, gpu_stream_,
-                                impl_->d_scales_A_blockwise))
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI GEMV failed");
-                            return false;
-                        }
-
-                        if (beta != 0.0f)
-                        {
-                            if (!rocmQuantGemm_applyFp32CombineEpilogue(
-                                    d_gemv_output,
-                                    d_gemv_output,
-                                    d_output,
-                                    d_bias,
-                                    m,
-                                    n,
-                                    alpha,
-                                    beta,
-                                    rocm_device_id_,
-                                    gpu_stream_))
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI beta epilogue failed");
-                                return false;
-                            }
-                        }
-                        else if (alpha != 1.0f || d_bias)
-                        {
-                            if (!rocmQuantGemm_applyFp32Epilogue(
-                                    d_gemv_output,
-                                    d_bias,
-                                    m,
-                                    n,
-                                    alpha,
-                                    rocm_device_id_,
-                                    gpu_stream_))
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI epilogue failed");
-                                return false;
-                            }
-                        }
-                        // Bulk DMA from HBM workspace to output
-                        if (gemv_output_needs_copyout)
-                        {
-                            (void)hipMemcpyAsync(d_output, impl_->d_C_fp32,
-                                           static_cast<size_t>(n) * sizeof(float),
-                                           hipMemcpyDeviceToDevice,
-                                           static_cast<hipStream_t>(gpu_stream_));
-                        }
-                        publishROCmTensorWrite(*C, rocm_device_id_, gpu_stream_);
-                        return true;
-                    }
-
-                    // Use INT8 scatter+reduce GEMV when VNNI weights are available.
-                    if (d_weights_vnni)
-                    {
-                        if (!rocmQuantGemm_quantizeActivationsBlockwise(
-                                d_input, impl_->d_A_int8, impl_->d_scales_A_blockwise, m, k, rocm_device_id_, gpu_stream_))
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] INT8 blockwise activation quantization failed");
-                            return false;
-                        }
-
-                        const float *d_existing = (beta != 0.0f) ? d_output : nullptr;
-                        bool int8_decode_ok = rocmGemv_int8_int8_fp32_vnni_blockwise_scaled(
-                            impl_->d_A_int8, d_weights_vnni, d_gemv_output,
-                            impl_->d_scales_A_blockwise, d_scales_B,
-                            n, k,
-                            alpha, beta,
-                            d_existing, d_bias,
-                            rocm_device_id_, gpu_stream_);
-
-                        if (!int8_decode_ok)
-                        {
-                            int8_decode_ok = rocmGemv_int8_scatter_vnni_blockwise(
-                                impl_->d_A_int8, d_weights_vnni, d_gemv_output, impl_->d_scales_A_blockwise, d_scales_B, d_bias,
-                                impl_->d_scatter_partial, impl_->d_selfreduce_counters,
-                                n, k, alpha, beta, d_existing,
-                                rocm_device_id_, gpu_stream_);
-                        }
-
-                        if (!int8_decode_ok)
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] INT8 scatter GEMV failed");
-                            return false;
-                        }
-
-                        // Bulk DMA from HBM workspace to output
-                        if (gemv_output_needs_copyout)
-                        {
-                            (void)hipMemcpyAsync(d_output, impl_->d_C_fp32,
-                                           static_cast<size_t>(n) * sizeof(float),
-                                           hipMemcpyDeviceToDevice,
-                                           static_cast<hipStream_t>(gpu_stream_));
-                        }
-                        publishROCmTensorWrite(*C, rocm_device_id_, gpu_stream_);
-                        return true;
-                    }
-
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] M=1 decode has no supported GEMV path for alpha="
-                              << alpha << " beta=" << beta
-                              << " native_vnni=" << (impl_->has_native_vnni ? "true" : "false")
-                              << " int8_vnni=" << (d_weights_vnni ? "true" : "false"));
-                    return false;
-                }
-                // No VNNI weight pointers available for M=1 decode — this should
-                // not happen unless weights failed to upload.
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] M=1 decode: "
-                          "no native-VNNI or INT8-VNNI weights available");
-                return false;
-            }
-
-            // =========================================================================
-            // NATIVE VNNI PREFILL ROUTE (M>1)
-            //
-            // We defer actual native dispatch until after activation quantization,
-            // because both native prefill formats consume INT8 activations.
-            // =========================================================================
-
-            // Ensure weights are uploaded to device
-            if (phase_timing)
-                phase_start = std::chrono::high_resolution_clock::now();
-            ensureWeightsConverted();
-            if (phase_timing)
-            {
-                phase_end = std::chrono::high_resolution_clock::now();
-                double weights_ms = std::chrono::duration<double, std::milli>(phase_end - phase_start).count();
-                if (weights_ms > 1.0)
-                    LOG_TRACE("[ROCmGEMM::PHASES] ensureWeightsConverted: " << weights_ms << "ms");
-            }
-
-            // Get weight device pointers
-            // Option B: weights are stored as VNNI only. For CK GEMM (needs row-major),
-            // we repack VNNI→row-major into a shared workspace scratch buffer.
-            float *d_scales_B = nullptr;
-
-            if (packed_)
-            {
-                d_scales_B = packed_->d_scales;
-            }
-            else if (impl_)
-            {
-                d_scales_B = impl_->d_scales_B;
-            }
-
-            // Native-VNNI path uses impl_->d_weights_native_scales (not d_scales_B),
-            // so d_scales_B may be null when only native-VNNI weights are present
-            // (e.g. weights loaded via GPU pipeline / MoE batch constructor).
-            const bool native_vnni_available_mt = impl_ && impl_->has_native_vnni;
-            if (!d_scales_B && !native_vnni_available_mt)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Weight scales not uploaded to device");
-                return false;
-            }
-
-            if (d_scales_B && !validatePointerDeviceOrLog(
-                                  d_scales_B, rocm_device_id_, "d_scales_B", "ROCmQuantisedGemmKernel::multiply_tensor"))
-            {
-                return false;
-            }
-
-            // Validate and populate workspace pointers (includes d_B_rowmajor_scratch)
-            if (phase_timing)
-                phase_start = std::chrono::high_resolution_clock::now();
-            validateWorkspace();
-            if (phase_timing)
-            {
-                phase_end = std::chrono::high_resolution_clock::now();
-                double workbuf_ms = std::chrono::duration<double, std::milli>(phase_end - phase_start).count();
-                if (workbuf_ms > 1.0)
-                    LOG_TRACE("[ROCmGEMM::PHASES] validateWorkspace: " << workbuf_ms << "ms");
-            }
-
-            // Option B: Repack VNNI→row-major was used only by the CK fallback.
-            // CK is retired; the M>1 path dispatches native-VNNI / INT8-VNNI
-            // directly against `impl_->d_weights_int8_vnni` and never needs a
-            // row-major copy.
-
-            int8_t *d_A_int8 = impl_->d_A_int8;
-            float *d_scales_A = impl_->d_scales_A;
-            int32_t *d_C_int32 = impl_->d_C_int32;
-
-            if (!validatePointerDeviceOrLog(
-                    d_A_int8, rocm_device_id_, "workspace::QUANT_A", "ROCmQuantisedGemmKernel::multiply_tensor") ||
-                !validatePointerDeviceOrLog(
-                    d_scales_A, rocm_device_id_, "workspace::SCALES_A", "ROCmQuantisedGemmKernel::multiply_tensor") ||
-                !validatePointerDeviceOrLog(
-                    d_C_int32, rocm_device_id_, "workspace::ACC_INT32", "ROCmQuantisedGemmKernel::multiply_tensor"))
-            {
-                return false;
-            }
-
-            LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] Work buffers: A_int8=" << (void *)d_A_int8
-                                                                                         << " scales_A=" << (void *)d_scales_A << " C_int32=" << (void *)d_C_int32);
-
-            float *d_A_fp32_src = const_cast<float *>(d_input);
-            LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] Using GPU input directly: " << d_A_fp32_src);
-
-            LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] Now quantizing activations");
-
-            // Quantize activations FP32 → INT8 (blockwise)
-            // M=1 decode uses the GEMV path above with its own blockwise quantization.
-            if (phase_timing)
-                phase_start = std::chrono::high_resolution_clock::now();
-            {
-                const int act_block_k = rocmGemv_int8_vnni_get_act_block_k();
-                if (!rocmQuantGemm_quantizeActivationsBlockwise(d_A_fp32_src, d_A_int8, impl_->d_scales_A_blockwise, m, k, rocm_device_id_, gpu_stream_, act_block_k))
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Failed to blockwise-quantize activations");
-                    return false;
-                }
-            }
-            if (phase_timing)
-            {
-                phase_end = std::chrono::high_resolution_clock::now();
-                double quant_ms = std::chrono::duration<double, std::milli>(phase_end - phase_start).count();
-                if (quant_ms > 1.0)
-                    LOG_TRACE("[ROCmGEMM::PHASES] quantizeActivations: " << quant_ms << "ms");
-            }
-
-            // Attempt native dual-format prefill path first (INT8 VNNI or ratio-VNNI).
-            // If this returns false, we continue to the CK path below.
-            if (m > 1)
-            {
-                // CRITICAL OPTIMIZATION: Detect mapped (host-pinned) output memory.
-                // Mapped memory is used for logits (CPU sampling needs host-side access).
-                // GPU writes to mapped memory go over PCIe (~1.6 GB/s) instead of HBM
-                // (~1024 GB/s). For LM_Head (M=596, N=152064 → 362MB), this causes
-                // 226ms of PCIe writes vs. 0.35ms HBM + 30ms streaming D2H = 30ms.
-                //
-                // Fix: redirect scaling output to device workspace (d_C_fp32), then
-                // do a bulk hipMemcpyAsync to the mapped output.
-                const bool output_is_mapped = C_fp32->isMapped();
-                const bool output_needs_copyout = output_is_mapped;
-                float *d_prefill_output = output_needs_copyout ? impl_->d_C_fp32 : d_output;
-
-                // One-time diagnostic for mapped output redirect
-                if (output_is_mapped && n > 100000)
-                {
-                    static std::once_flag mapped_redirect_once;
-                    std::call_once(mapped_redirect_once, [&]()
-                                   { LOG_WARN("[multiply_tensor] MAPPED OUTPUT REDIRECT: LM_Head M=" << m << " N=" << n
-                                                                                                     << " gpu_ptr=" << d_output
-                                                                                                     << " -> d_C_fp32=" << impl_->d_C_fp32
-                                                                                                     << " (" << (static_cast<size_t>(m) * n * 4 / (1024 * 1024)) << " MB)"); });
-                }
-
-                const float *d_prefill_bias = nullptr;
-                if (bias)
-                {
-                    auto *bias_tensor = const_cast<TensorBase *>(bias);
-                    const auto target_device =
-                        DeviceId::rocm(rocm_device_id_);
-                    TransferEngine::requireDeviceInput(
-                        bias_tensor, target_device, gpu_stream_);
-
-                    d_prefill_bias = static_cast<const float *>(bias_tensor->gpu_data_ptr());
-                }
-
-                // Try native-VNNI GEMM first (halved HBM bandwidth for Q4_0/IQ4_NL)
-                // This path reads compact native-VNNI payloads (4.5 bpw) directly,
-                // decodes to INT8 in-register, and produces FP32 output with per-block
-                // FP16 scales applied inline — no separate scaling epilogue needed.
-                // Bias is applied via a lightweight biasAdd kernel after the GEMM.
-                if (impl_->has_native_vnni && alpha == 1.0f && beta == 0.0f)
-                {
-                    const uint8_t cb_id = impl_->native_vnni_codebook_id;
-                    {
-                        if (rocmGemm_native_vnni_fp32_with_policy(
-                                d_A_int8,
-                                impl_->d_weights_native_vnni,
-                                impl_->d_weights_native_scales,
-                                impl_->d_weights_native_mins,
-                                impl_->d_weights_native_emins,
-                                d_prefill_output,
-                                d_scales_A,
-                                impl_->d_scales_A_blockwise,
-                                m, n, k,
-                                cb_id,
-                                requireNativeVNNIArithmeticPolicyCodebook(
-                                    cb_id,
-                                    impl_->native_source_identity),
-                                rocm_device_id_, gpu_stream_))
-                        {
-                            LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_tensor] "
-                                      "Native-VNNI GEMM succeeded (M="
-                                      << m << " N=" << n << " K=" << k
-                                      << " codebook=" << static_cast<int>(cb_id)
-                                      << (d_prefill_bias ? " +bias" : "") << ")");
-
-                            // Apply bias if present (same post-kernel pattern as GEMV)
-                            if (d_prefill_bias)
-                            {
-                                if (!rocmQuantGemm_biasAdd(d_prefill_output, d_prefill_bias, m, n, rocm_device_id_, gpu_stream_))
-                                {
-                                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Native-VNNI GEMM bias add failed");
-                                    return false;
-                                }
-                            }
-
-                            // Copy from workspace to output if needed.
-                            if (output_needs_copyout)
-                            {
-                                const size_t nvnni_c_size = static_cast<size_t>(m) * n;
-                                const hipError_t copy_err = hipMemcpyAsync(
-                                    d_output,
-                                    d_prefill_output,
-                                    nvnni_c_size * sizeof(float),
-                                    hipMemcpyDeviceToDevice,
-                                    static_cast<hipStream_t>(gpu_stream_));
-                                if (copy_err != hipSuccess)
-                                {
-                                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Device-alias output publication failed: "
-                                              << hipGetErrorString(copy_err));
-                                    return false;
-                                }
-                            }
-                            publishROCmTensorWrite(*C, rocm_device_id_, gpu_stream_);
-                            return true;
-                        }
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] "
-                                  "Native-VNNI GEMM failed; refusing INT8 GEMM fallback");
-                        return false;
-                    }
-                }
-
-                if (tryPrefillNativeGemm(
-                        d_A_int8,
-                        d_prefill_output,
-                        d_scales_A,
-                        impl_->d_scales_A_blockwise,
-                        d_scales_B,
-                        d_prefill_bias,
-                        m, n, k,
-                        alpha, beta,
-                        "ROCmQuantisedGemmKernel::multiply_tensor"))
-                {
-                    // Copy from device workspace to final destination when scaling
-                    // was redirected away from d_output.
-                    if (output_is_mapped)
-                    {
-                        const size_t prefill_c_size = static_cast<size_t>(m) * n;
-                        // A mapped tensor exposes a device alias. Publish to
-                        // that alias on the executor stream and leave host
-                        // visibility to the explicit result boundary.
-                        const hipError_t copy_err = hipMemcpyAsync(
-                            d_output,
-                            impl_->d_C_fp32,
-                            prefill_c_size * sizeof(float),
-                            hipMemcpyDeviceToDevice,
-                            static_cast<hipStream_t>(gpu_stream_));
-                        if (copy_err != hipSuccess)
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Device-alias output publication failed: "
-                                      << hipGetErrorString(copy_err));
-                            return false;
-                        }
-                    }
-                    publishROCmTensorWrite(*C, rocm_device_id_, gpu_stream_);
-                    return true;
-                }
-
-                // Both VNNI paths failed for M>1 prefill — hard error.
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] M>1 prefill: "
-                          "both native-VNNI and INT8-VNNI paths failed (M="
-                          << m << " N=" << n << " K=" << k << ").");
-                return false;
-            }
-
-            // Unreachable: M>1 path always returns above via native/INT8-VNNI or hard error.
-            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor] Reached unreachable CK fallback sentinel");
-            return false;
-        }
-
-        bool ROCmQuantisedGemmKernel::multiply_tensor_timed(
-            const TensorBase * /*A*/, TensorBase * /*C*/,
-            int /*m*/, int /*n*/, int /*k*/,
-            float *kernel_time_ms)
-        {
-            // CK timed path retired. The timed variant existed solely to measure
-            // CK kernel execution time for benchmarking. Use multiply_tensor() for
-            // functional execution via native-VNNI / INT8-VNNI paths.
-            if (kernel_time_ms)
-                *kernel_time_ms = -1.0f;
-            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor_timed] CK timed path retired");
-            return false;
-        }
-
-        bool ROCmQuantisedGemmKernel::multiply_fused_tensor(
-            const TensorBase *input,
-            const std::vector<TensorProjectionDesc> &projections,
-            int m, int k,
-            const IMPIContext *mpi_ctx,
-            DeviceWorkspaceManager *workspace)
-        {
-            auto execution_stream =
-                static_cast<hipStream_t>(requireGPUStream());
-            const DeviceId target_device = DeviceId::rocm(rocm_device_id_);
-            ROCM_KERNEL_PROFILE_SCOPE_STREAM(
-                ROCmKernelType::GEMM, execution_stream);
-
-            // Use passed workspace if provided, otherwise fall back to bound workspace
-            DeviceWorkspaceManager *ws = workspace ? workspace : workspace_;
-            DeviceWorkspaceManager *saved_workspace = workspace_;
-            if (ws && ws != workspace_)
-            {
-                // Temporarily bind passed workspace for this call
-                workspace_ = ws;
-            }
-            auto restore_workspace = [&](void *)
-            {
-                if (ws && ws != saved_workspace)
-                {
-                    workspace_ = saved_workspace;
-                }
-            };
-            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
-                (ws && ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
-                restore_workspace);
-
-            if (!input || projections.empty())
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Null input or empty projections");
-                return false;
-            }
-
-            if (m <= 0 || k <= 0)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Invalid dimensions: m=" << m << " k=" << k);
-                return false;
-            }
-
-            /**
-             * Publish every fused projection through TensorBase's event-backed
-             * device-write transition.
-             *
-             * Fused GEMM launches write directly into caller-owned output tensors.
-             * Returning while those tensors remain SYNCED leaves their stale host
-             * bytes apparently valid and also gives a later consumer stream no
-             * producer event to wait on. Keep publication centralized so every
-             * optimized return path has the same ownership semantics.
-             */
-            const auto publish_projection_outputs = [&]()
-            {
-                for (const TensorProjectionDesc &projection : projections)
-                {
-                    auto *output = dynamic_cast<TensorBase *>(projection.output);
-                    if (!output)
-                    {
-                        throw std::logic_error(
-                            "ROCm fused GEMM output publication requires event-capable TensorBase storage");
-                    }
-                    publishROCmTensorWrite(
-                        *output,
-                        rocm_device_id_,
-                        gpu_stream_);
-                }
-            };
-
-            rocmQuantGemm_setDevice(rocm_device_id_);
-
-            // Step 1: Ensure input is on the GPU
-            const float *d_input = nullptr;
-            if (input->native_type() == TensorType::FP32)
-            {
-                auto *fp32_input = dynamic_cast<FP32Tensor *>(const_cast<TensorBase *>(input));
-                if (!fp32_input)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Failed to cast input to FP32Tensor");
-                    return false;
-                }
-                TransferEngine::requireDeviceInput(
-                    fp32_input,
-                    DeviceId::rocm(rocm_device_id_),
-                    gpu_stream_);
-                d_input = static_cast<const float *>(fp32_input->gpu_data_ptr());
-                // NOTE: Don't log fp32_input->data() here - it triggers D2H transfer!
-                LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Input GPU ptr=" << d_input);
-            }
-            else
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Unsupported input type: "
-                          << static_cast<int>(input->native_type()));
-                return false;
-            }
-
-            if (!d_input)
-            {
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Input has no GPU data");
-                return false;
-            }
-
-            // Step 2: Validate and populate workspace pointers (shared across all projections)
-            validateWorkspace();
-
-            // Step 3: Ensure all projection weights are on GPU before the native-VNNI
-            // pre-scan. has_native_vnni is only set by ensureWeightsConverted(), so we
-            // must call it on every projection kernel before checking the flag.
-            for (size_t pi = 0; pi < projections.size(); ++pi)
-            {
-                auto *rk = dynamic_cast<ROCmQuantisedGemmKernel *>(projections[pi].kernel);
-                if (rk)
-                    rk->ensureWeightsConverted();
-            }
-
-            // Step 4: Quantize activations ONCE (shared across all projections)
-            // All M=1 paths now use INT8 scatter kernels which require pre-quantized
-            // activations. For M>1, CK GEMM also uses pre-quantized activations.
-            //
-            // Blockwise quantization is supported when ALL projection kernels support it.
-            // - Native-VNNI (Q4_0/IQ4_NL): blockwise at any M.
-            // - INT8-VNNI (Q8_0/Q8_1): blockwise for both decode and prefill.
-            bool all_projections_native_vnni = true;
-            bool all_projections_have_vnni_weights = true;
-            for (size_t pi = 0; pi < projections.size(); ++pi)
-            {
-                auto *rk = dynamic_cast<ROCmQuantisedGemmKernel *>(projections[pi].kernel);
-                if (!rk || !rk->impl_ || !rk->impl_->has_native_vnni)
-                {
-                    all_projections_native_vnni = false;
-                }
-                if (!rk || !rk->impl_ || (!rk->impl_->has_native_vnni && !rk->impl_->d_weights_int8_vnni))
-                {
-                    all_projections_have_vnni_weights = false;
-                }
-                if (!all_projections_native_vnni && !all_projections_have_vnni_weights)
-                    break;
-            }
-            bool fused_uses_blockwise_shared_quant = false;
-            {
-                LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Quantizing activations once, m=" << m << " k=" << k);
-
-                const bool needs_block_sums =
-                    g_rocm_native_vnni_decode_equivalent_scope &&
-                    all_projections_native_vnni && m >= 2 && (k % 32) == 0;
-                const bool quant_ok = needs_block_sums
-                    ? rocmQuantGemm_quantizeActivationsBlockwiseWithSums(
-                          const_cast<float *>(d_input),
-                          impl_->d_A_int8,
-                          impl_->d_scales_A_blockwise,
-                          impl_->d_sums_A_blockwise,
-                          m, k, rocm_device_id_, gpu_stream_)
-                    : rocmQuantGemm_quantizeActivationsBlockwise(
-                          const_cast<float *>(d_input),
-                          impl_->d_A_int8,
-                          impl_->d_scales_A_blockwise,
-                          m, k, rocm_device_id_, gpu_stream_);
-                if (!quant_ok)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Blockwise activation quantization failed");
-                    return false;
-                }
-
-                fused_uses_blockwise_shared_quant = all_projections_have_vnni_weights;
-
-        if (m >= 2 && projections.size() >= 2 &&
-            PerfStatsCollector::isDomainEnabled("kernel"))
-                {
-                    PerfStatsCollector::addCounter(
-                        "kernel",
-                        "rocm_fused_small_m_shared_quant_calls",
-                        1.0,
-                        "gemm",
-                        "rocm:" + std::to_string(rocm_device_id_),
-                        PerfStatsCollector::Tags{
-                            {"m", std::to_string(m)},
-                            {"k", std::to_string(k)},
-                            {"projections", std::to_string(projections.size())}});
-
-                    if (m == 2)
-                    {
-                        PerfStatsCollector::addCounter(
-                            "kernel",
-                            "rocm_fused_m2_shared_quant_calls",
-                            1.0,
-                            "gemm",
-                            "rocm:" + std::to_string(rocm_device_id_),
-                            PerfStatsCollector::Tags{
-                                {"k", std::to_string(k)},
-                                {"projections", std::to_string(projections.size())}});
-                    }
-                }
-            }
-
-            // Step 5: Execute projections using the SHARED quantized activations
-            // For M=1, VNNI projections are batched into a single kernel dispatch.
-            // Native-VNNI (Q4/IQ4) and M>1 projections are dispatched individually.
-            bool all_success = true;
-
-            // Batched INT8 scatter GEMV collection arrays (for M=1 VNNI projections)
-            const int8_t *batch_B_ptrs[8] = {};
-            float *batch_C_ptrs[8] = {};
-            const float *batch_scales_B_ptrs[8] = {};
-            const float *batch_bias_ptrs[8] = {};
-            int batch_N[8] = {};
-            int batch_count = 0;
-
-            auto isGDNDecodeProjectionSet = [&]() -> bool
-            {
-                if (m != 1 || projections.size() != 4)
-                    return false;
-
-                constexpr std::array<const char *, 4> expected_names = {"qkv", "z", "alpha", "beta"};
-                for (size_t i = 0; i < expected_names.size(); ++i)
-                {
-                    const char *name = projections[i].name;
-                    if (!name || std::strcmp(name, expected_names[i]) != 0)
-                        return false;
-                }
-                return true;
-            };
-
-            /**
-             * Join every optional bias producer to the transaction root before
-             * the projection streams fork from quant_ready.  TP biases are
-             * TensorSlice wrappers around their presliced FP32 storage; treating
-             * the wrapper itself as FP32 silently drops the learned bias.  The
-             * root-stream join also makes an asynchronous startup publication an
-             * explicit dependency in eager execution and native graph capture.
-             */
-            const auto join_projection_biases_to_root =
-                [&](const char *callsite)
-            {
-                for (size_t pi = 0; pi < projections.size(); ++pi)
-                {
-                    const auto &projection = projections[pi];
-                    if (!projection.bias)
-                        continue;
-
-                    const TensorBase *bias_tensor = projection.bias;
-                    if (auto *slice =
-                            dynamic_cast<const TensorSlice *>(projection.bias))
-                    {
-                        bias_tensor = slice->inner();
-                    }
-
-                    auto *fp32_bias = dynamic_cast<FP32Tensor *>(
-                        const_cast<TensorBase *>(bias_tensor));
-                    if (!fp32_bias)
-                    {
-                        throw std::runtime_error(
-                            std::string("[") + callsite + "] Projection " +
-                            std::to_string(pi) + " bias is not FP32Tensor");
-                    }
-
-                    const auto current_device = fp32_bias->current_device();
-                    if (current_device.has_value() &&
-                        current_device->is_gpu() &&
-                        current_device.value() != target_device)
-                    {
-                        throw std::runtime_error(
-                            std::string("[") + callsite + "] Projection " +
-                            std::to_string(pi) + " bias is resident on " +
-                            current_device->to_string() + " instead of " +
-                            target_device.toString());
-                    }
-
-                    TransferEngine::requireDeviceInput(
-                        fp32_bias,
-                        target_device,
-                        execution_stream);
-                    if (!fp32_bias->gpu_data_ptr())
-                    {
-                        throw std::runtime_error(
-                            std::string("[") + callsite + "] Projection " +
-                            std::to_string(pi) +
-                            " bias has no device storage after root-stream join");
-                    }
-                }
-            };
-
-            // =========================================================================
-            // CONCURRENT PREFILL PATH: Multi-stream dispatch for M>1 projections
-            //
-            // When enabled (LLAMINAR_ROCM_CONCURRENT_PREFILL=1), overlaps fused GEMM
-            // projections on separate HIP streams.  Each projection gets its own
-            // stream + scratch buffer so blockwise V7 kernels can write intermediate
-            // results without conflicting.
-            //
-            // Prerequisites:
-            //   - M > 1 (prefill, not decode)
-            //   - >= 2 projections
-            //   - All projections have VNNI weights (tryPrefillNativeGemm path)
-            //   - No mapped outputs (those need shared d_C_fp32)
-            //
-            // DAG: quantization (main stream)
-            //        ├──> projection 0 (stream 0, scratch 0)
-            //        ├──> projection 1 (stream 1, scratch 1)
-            //        └──> ...
-            //      main stream waits on all completion events
-            // =========================================================================
-#ifdef HAVE_ROCM
-            const bool small_m_native_verifier_fused =
-                g_rocm_native_vnni_decode_equivalent_scope &&
-                all_projections_native_vnni && m >= 2;
-            if (m > 2 && projections.size() >= 2 &&
-                fused_uses_blockwise_shared_quant &&
-                all_projections_native_vnni &&
-                !small_m_native_verifier_fused &&
-                debugEnv().rocm.concurrent_prefill)
-            {
-                // Check eligibility: all outputs must be direct device memory (not BAR/mapped)
-                bool concurrent_eligible = true;
-                for (size_t i = 0; i < projections.size(); ++i)
-                {
-                    const auto &proj = projections[i];
-                    if (!proj.kernel || !proj.output)
-                    {
-                        concurrent_eligible = false;
-                        break;
-                    }
-                    auto *fp32_out = dynamic_cast<FP32Tensor *>(proj.output);
-                    if (!fp32_out)
-                    {
-                        concurrent_eligible = false;
-                        break;
-                    }
-                    if (fp32_out->isMapped())
-                    {
-                        concurrent_eligible = false;
-                        break;
-                    }
-                    auto *rk = dynamic_cast<ROCmQuantisedGemmKernel *>(proj.kernel);
-                    if (!rk || !rk->impl_)
-                    {
-                        concurrent_eligible = false;
-                        break;
-                    }
-                }
-
-                if (concurrent_eligible)
-                {
-                    const int num_proj = static_cast<int>(projections.size());
-                    auto &pool = getSharedPrefillPool(rocm_device_id_, num_proj);
-
-                    join_projection_biases_to_root("ConcurrentPrefill");
-
-                    // Record event after quantization completes on main stream
-                    (void)hipEventRecord(pool.quant_ready,
-                                   static_cast<hipStream_t>(gpu_stream_));
-
-                    for (int pi = 0; pi < num_proj; ++pi)
-                    {
-                        const auto &proj = projections[pi];
-                        auto *rocm_kernel = dynamic_cast<ROCmQuantisedGemmKernel *>(proj.kernel);
-                        const int n = proj.n;
-
-                        // Validate and prepare this projection's workspace
-                        rocm_kernel->validateWorkspace();
-
-                        // Get output pointer
-                        auto *fp32_output = dynamic_cast<FP32Tensor *>(proj.output);
-                        float *d_output = static_cast<float *>(fp32_output->gpu_data_ptr());
-
-                        if (!d_output)
-                        {
-                            throw std::runtime_error(
-                                "[ConcurrentPrefill] Projection " + std::to_string(pi) +
-                                " output has no GPU data (shape=" +
-                                std::to_string(fp32_output->rows()) + "x" +
-                                std::to_string(fp32_output->cols()) +
-                                ", coherence=" +
-                                std::to_string(static_cast<int>(fp32_output->coherenceState())) +
-                                ") — ensure scratch tensors call allocateOnDevice()");
-                        }
-
-                        // Get per-projection weight scales and bias
-                        const float *d_scales_B = nullptr;
-                        if (rocm_kernel->packed_)
-                        {
-                            d_scales_B = rocm_kernel->packed_->d_scales;
-                        }
-                        else if (rocm_kernel->impl_)
-                        {
-                            d_scales_B = rocm_kernel->impl_->d_scales_B;
-                        }
-                        if (!d_scales_B && !(rocm_kernel->impl_ && rocm_kernel->impl_->has_native_vnni))
-                        {
-                            LOG_WARN("[ConcurrentPrefill] Projection " << pi
-                                                                       << " (" << (proj.name ? proj.name : "?")
-                                                                       << ") d_scales_B=0 — packed_=" << (const void *)rocm_kernel->packed_
-                                                                       << " packed_->d_scales=" << (rocm_kernel->packed_ ? (const void *)rocm_kernel->packed_->d_scales : nullptr)
-                                                                       << " impl_=" << (const void *)rocm_kernel->impl_.get()
-                                                                       << " impl_->d_scales_B=" << (rocm_kernel->impl_ ? (const void *)rocm_kernel->impl_->d_scales_B : nullptr)
-                                                                       << " weights_converted=" << rocm_kernel->weights_converted_
-                                                                       << " N=" << rocm_kernel->N_ << " K=" << rocm_kernel->K_
-                                                                       << " device=" << rocm_kernel->rocm_device_id_);
-                        }
-                        const float *d_bias = nullptr;
-                        if (proj.bias)
-                        {
-                            const TensorBase *bias_tensor = proj.bias;
-                            if (auto *slice =
-                                    dynamic_cast<const TensorSlice *>(proj.bias))
-                            {
-                                bias_tensor = slice->inner();
-                            }
-                            auto *bias_fp32 = dynamic_cast<FP32Tensor *>(
-                                const_cast<TensorBase *>(bias_tensor));
-                            if (!bias_fp32)
-                            {
-                                throw std::runtime_error(
-                                    "[ConcurrentPrefill] Projection " +
-                                    std::to_string(pi) +
-                                    " bias is not FP32Tensor");
-                            }
-                            d_bias = static_cast<const float *>(
-                                bias_fp32->gpu_data_ptr());
-                            if (!d_bias)
-                            {
-                                throw std::runtime_error(
-                                    "[ConcurrentPrefill] Projection " +
-                                    std::to_string(pi) +
-                                    " bias lost its prejoined device storage");
-                            }
-                        }
-
-                        int stream_idx = pi % pool.count;
-
-                        // This stream waits for quantization to complete
-                        (void)hipStreamWaitEvent(pool.streams[stream_idx], pool.quant_ready, 0);
-
-                        // If projections > streams, wait for previous projection on this stream
-                        if (pi >= pool.count)
-                        {
-                            (void)hipStreamWaitEvent(pool.streams[stream_idx],
-                                               pool.completion[stream_idx], 0);
-                        }
-
-                        // Dispatch with stream + scratch overrides
-                        LOG_TRACE("[ConcurrentPrefill] Projection " << pi
-                                                                    << " (" << (proj.name ? proj.name : "?")
-                                                                    << ") M=" << m << " N=" << n << " K=" << k
-                                                                    << " on stream " << stream_idx);
-
-                        bool proj_ok = rocm_kernel->tryPrefillNativeGemm(
-                            impl_->d_A_int8,
-                            d_output,
-                            impl_->d_scales_A,
-                            impl_->d_scales_A_blockwise,
-                            d_scales_B,
-                            d_bias,
-                            m, n, k,
-                            1.0f, 0.0f,
-                            "ConcurrentPrefill",
-                            pool.streams[stream_idx],
-                            nullptr);
-
-                        if (!proj_ok)
-                        {
-                            throw std::runtime_error(
-                                "[ConcurrentPrefill] Projection " + std::to_string(pi) +
-                                " (" + std::string(proj.name ? proj.name : "?") +
-                                ") kernel launch failed on stream " + std::to_string(stream_idx) +
-                                " — cannot continue inference");
-                        }
-
-                        // Record completion event for this stream
-                        (void)hipEventRecord(pool.completion[stream_idx],
-                                       pool.streams[stream_idx]);
-                    }
-
-                    // All projections dispatched — main stream waits for completion
-                    for (int si = 0; si < std::min(num_proj, pool.count); ++si)
-                    {
-                        (void)hipStreamWaitEvent(
-                            static_cast<hipStream_t>(gpu_stream_),
-                            pool.completion[si], 0);
-                    }
-
-                    /* Prove the persistent side-stream prefill branch ran. */
-                if (PerfStatsCollector::isDomainEnabled("kernel"))
-                    {
-                        PerfStatsCollector::addCounter(
-                            "kernel",
-                            "rocm_fused_projection_stream_pool_calls",
-                            1.0,
-                            "gemm",
-                            "rocm:" + std::to_string(rocm_device_id_),
-                            PerfStatsCollector::Tags{
-                                {"mode", "prefill"},
-                                {"m", std::to_string(m)},
-                                {"k", std::to_string(k)},
-                                {"projections", std::to_string(num_proj)},
-                                {"streams", std::to_string(
-                                     std::min(num_proj, pool.count))}});
-                    }
-
-                    LOG_TRACE("[ConcurrentPrefill] All " << num_proj
-                                                         << " projections dispatched concurrently");
-
-                    // Restore workspace and return success
-                    if (ws && ws != saved_workspace)
-                        workspace_ = saved_workspace;
-                    publish_projection_outputs();
-                    return true;
-                }
-            }
-#endif // HAVE_ROCM
-
-            // =========================================================================
-            // CONCURRENT DECODE PATH: Multi-stream dispatch for M=1 GEMV projections
-            //
-            // When enabled globally (LLAMINAR_ROCM_CONCURRENT_DECODE=1) or for a
-            // scoped projection set (GDN), overlaps fused GEMV
-            // projections on separate HIP streams.  At small TP-sharded N dimensions,
-            // individual GEMVs may not saturate all CUs, so overlapping them can
-            // improve utilization.
-            //
-            // INT8-VNNI projections use rocmGemv_int8_int8_fp32_vnni_blockwise_scaled
-            //   which has no shared scratch dependency (atomicAdd to output).
-            // Native-VNNI projections use rocmGemv_native_vnni_fp32 which needs a
-            //   per-stream scatter_partial buffer from the pool.
-            //
-            // DAG: quantization (main stream)
-            //        ├──> projection 0 GEMV (stream 0)
-            //        ├──> projection 1 GEMV (stream 1)
-            //        └──> ...
-            //      main stream waits on all completion events
-            // =========================================================================
-#ifdef HAVE_ROCM
-            const bool use_concurrent_decode =
-                debugEnv().rocm.concurrent_decode ||
-                (debugEnv().rocm.gdn_concurrent_decode && isGDNDecodeProjectionSet());
-
-            if (m == 1 && projections.size() >= 2 &&
-                fused_uses_blockwise_shared_quant &&
-                use_concurrent_decode)
-            {
-                bool decode_concurrent_eligible = true;
-                for (size_t i = 0; i < projections.size(); ++i)
-                {
-                    const auto &proj = projections[i];
-                    if (!proj.kernel || !proj.output)
-                    {
-                        decode_concurrent_eligible = false;
-                        break;
-                    }
-                    auto *fp32_out = dynamic_cast<FP32Tensor *>(proj.output);
-                    if (!fp32_out)
-                    {
-                        decode_concurrent_eligible = false;
-                        break;
-                    }
-                    // Mapped outputs use shared d_C_fp32 — cannot overlap
-                    if (fp32_out->isMapped())
-                    {
-                        decode_concurrent_eligible = false;
-                        break;
-                    }
-                    auto *rk = dynamic_cast<ROCmQuantisedGemmKernel *>(proj.kernel);
-                    if (!rk || !rk->impl_)
-                    {
-                        decode_concurrent_eligible = false;
-                        break;
-                    }
-                }
-
-                if (decode_concurrent_eligible)
-                {
-                    const int num_proj = static_cast<int>(projections.size());
-                    auto &pool = getSharedPrefillPool(rocm_device_id_, num_proj);
-                    join_projection_biases_to_root("ConcurrentDecode");
-                    const std::string batched_partial_name =
-                        scatterPartialBatchedBufferName();
-                    const size_t batched_partial_bytes =
-                        workspace_->getBufferSize(batched_partial_name);
-                    if (!impl_->d_scatter_partial_batched ||
-                        batched_partial_bytes == 0)
-                    {
-                        throw std::runtime_error(
-                            "[ConcurrentDecode] Missing graph-planned batched "
-                            "scatter workspace");
-                    }
-
-                    /*
-                     * Match appendFusedProjectionWorkspaceRequirements(): a
-                     * stream reused by later projections owns one slice sized
-                     * to the widest projection assigned to it.  Prefix offsets
-                     * avoid the old equal-quarter layout, which forced a narrow
-                     * Q/K/V or GDN bundle to reserve four copies of its widest
-                     * member.
-                     */
-                    std::array<size_t,
-                               ROCM_NATIVE_SMALL_M_WORKSPACE_BATCH_PROJECTIONS>
-                        scatter_slot_columns{};
-                    for (int pi = 0; pi < num_proj; ++pi)
-                    {
-                        const int width = projections[static_cast<size_t>(pi)].n;
-                        if (width <= 0)
-                        {
-                            throw std::runtime_error(
-                                "[ConcurrentDecode] Fused projection has a non-positive width");
-                        }
-                        const size_t stream =
-                            static_cast<size_t>(pi % pool.count);
-                        scatter_slot_columns[stream] = std::max(
-                            scatter_slot_columns[stream],
-                            static_cast<size_t>(width));
-                    }
-                    std::array<size_t,
-                               ROCM_NATIVE_SMALL_M_WORKSPACE_BATCH_PROJECTIONS>
-                        scatter_slot_offsets{};
-                    size_t required_batched_bytes = 0;
-                    for (int stream = 0; stream < pool.count; ++stream)
-                    {
-                        scatter_slot_offsets[static_cast<size_t>(stream)] =
-                            required_batched_bytes;
-                        required_batched_bytes +=
-                            static_cast<size_t>(ROCM_NATIVE_SMALL_M_GRAPH_SAFE_KB_CAP) *
-                            scatter_slot_columns[static_cast<size_t>(stream)] *
-                            sizeof(float);
-                    }
-                    if (required_batched_bytes > batched_partial_bytes)
-                    {
-                        throw std::runtime_error(
-                            "[ConcurrentDecode] Graph-planned batched scatter "
-                            "workspace is smaller than the fused projection layout");
-                    }
-
-                    // Record event after quantization completes on main stream
-                    (void)hipEventRecord(pool.quant_ready,
-                                   static_cast<hipStream_t>(gpu_stream_));
-
-                    for (int pi = 0; pi < num_proj; ++pi)
-                    {
-                        const auto &proj = projections[pi];
-                        auto *rocm_kernel = dynamic_cast<ROCmQuantisedGemmKernel *>(proj.kernel);
-                        const int n = proj.n;
-
-                        auto *fp32_output = dynamic_cast<FP32Tensor *>(proj.output);
-                        float *d_output = static_cast<float *>(fp32_output->gpu_data_ptr());
-
-                        if (!d_output)
-                        {
-                            throw std::runtime_error(
-                                "[ConcurrentDecode] Projection " + std::to_string(pi) +
-                                " output has no GPU data — cannot continue inference");
-                        }
-
-                        const float *d_scales_B = rocm_kernel->impl_->d_scales_B;
-                        const float *d_bias = nullptr;
-                        if (proj.bias)
-                        {
-                            const TensorBase *bias_tensor = proj.bias;
-                            if (auto *slice =
-                                    dynamic_cast<const TensorSlice *>(proj.bias))
-                            {
-                                bias_tensor = slice->inner();
-                            }
-                            auto *bias_fp32 = dynamic_cast<FP32Tensor *>(
-                                const_cast<TensorBase *>(bias_tensor));
-                            if (!bias_fp32)
-                            {
-                                throw std::runtime_error(
-                                    "[ConcurrentDecode] Projection " +
-                                    std::to_string(pi) +
-                                    " bias is not FP32Tensor");
-                            }
-                            d_bias = static_cast<const float *>(
-                                bias_fp32->gpu_data_ptr());
-                            if (!d_bias)
-                            {
-                                throw std::runtime_error(
-                                    "[ConcurrentDecode] Projection " +
-                                    std::to_string(pi) +
-                                    " bias lost its prejoined device storage");
-                            }
-                        }
-
-                        int stream_idx = pi % pool.count;
-
-                        // This stream waits for quantization
-                        (void)hipStreamWaitEvent(pool.streams[stream_idx], pool.quant_ready, 0);
-
-                        // If reusing a stream, wait for its previous work
-                        if (pi >= pool.count)
-                        {
-                            (void)hipStreamWaitEvent(pool.streams[stream_idx],
-                                               pool.completion[stream_idx], 0);
-                        }
-
-                        bool proj_ok = false;
-
-                        if (rocm_kernel->impl_->has_native_vnni)
-                        {
-                            // Each stream receives its exact disjoint prefix
-                            // slice; a reused stream retains the widest width
-                            // assigned to that stream.
-                            const size_t required_partial_bytes =
-                                static_cast<size_t>(ROCM_NATIVE_SMALL_M_GRAPH_SAFE_KB_CAP) *
-                                static_cast<size_t>(n) * sizeof(float);
-                            const size_t stream_slot_bytes =
-                                static_cast<size_t>(ROCM_NATIVE_SMALL_M_GRAPH_SAFE_KB_CAP) *
-                                scatter_slot_columns[static_cast<size_t>(stream_idx)] *
-                                sizeof(float);
-                            if (required_partial_bytes > stream_slot_bytes)
-                            {
-                                throw std::runtime_error(
-                                    "[ConcurrentDecode] Batched scatter workspace "
-                                    "slot is too small for projection " +
-                                    std::to_string(pi));
-                            }
-                            auto *stream_partial =
-                                reinterpret_cast<float *>(
-                                    reinterpret_cast<unsigned char *>(
-                                        impl_->d_scatter_partial_batched) +
-                                    scatter_slot_offsets[
-                                        static_cast<size_t>(stream_idx)]);
-
-                            proj_ok = rocmGemv_native_vnni_fp32_with_policy(
-                                impl_->d_A_int8,
-                                rocm_kernel->impl_->d_weights_native_vnni,
-                                rocm_kernel->impl_->d_weights_native_scales,
-                                rocm_kernel->impl_->d_weights_native_mins,
-                                rocm_kernel->impl_->d_weights_native_emins,
-                                d_output,
-                                impl_->d_scales_A,
-                                stream_partial,
-                                n, k,
-                                rocm_kernel->impl_->native_vnni_codebook_id,
-                                requireNativeVNNIArithmeticPolicyCodebook(
-                                    rocm_kernel->impl_->native_vnni_codebook_id,
-                                    rocm_kernel->impl_->native_source_identity),
-                                rocm_device_id_, pool.streams[stream_idx],
-                                fused_uses_blockwise_shared_quant ? impl_->d_scales_A_blockwise : nullptr);
-                        }
-                        else
-                        {
-                            // INT8-VNNI GEMV: no shared scratch needed
-                            int8_t *d_vnni = rocm_kernel->impl_->d_weights_int8_vnni;
-                            if (!d_vnni)
-                            {
-                                throw std::runtime_error(
-                                    "[ConcurrentDecode] Projection " + std::to_string(pi) +
-                                    " has no INT8-VNNI weights — kernel not prepared");
-                            }
-
-                            proj_ok = rocmGemv_int8_int8_fp32_vnni_blockwise_scaled(
-                                impl_->d_A_int8, d_vnni, d_output,
-                                impl_->d_scales_A_blockwise, d_scales_B,
-                                n, k,
-                                1.0f, 0.0f,
-                                nullptr, d_bias,
-                                rocm_device_id_, pool.streams[stream_idx]);
-                        }
-
-                        if (!proj_ok)
-                        {
-                            throw std::runtime_error(
-                                "[ConcurrentDecode] Projection " + std::to_string(pi) +
-                                " GEMV kernel launch failed on stream " + std::to_string(pi % pool.count) +
-                                " — cannot continue inference");
-                        }
-
-                        if (rocm_kernel->impl_->has_native_vnni && d_bias)
-                        {
-                            if (!rocmQuantGemm_biasAdd(d_output, d_bias, m, n,
-                                                       rocm_device_id_, pool.streams[stream_idx]))
-                            {
-                                throw std::runtime_error(
-                                    "[ConcurrentDecode] Bias add failed for projection " +
-                                    std::to_string(pi) + " on stream " + std::to_string(stream_idx));
-                            }
-                        }
-
-                        (void)hipEventRecord(pool.completion[stream_idx],
-                                       pool.streams[stream_idx]);
-                    }
-
-                    // All projections dispatched — main stream waits for completion
-                    for (int si = 0; si < std::min(num_proj, pool.count); ++si)
-                    {
-                        (void)hipStreamWaitEvent(
-                            static_cast<hipStream_t>(gpu_stream_),
-                            pool.completion[si], 0);
-                    }
-
-                    /* Prove the persistent side-stream decode branch ran. */
-            if (PerfStatsCollector::isDomainEnabled("kernel"))
-                    {
-                        PerfStatsCollector::addCounter(
-                            "kernel",
-                            "rocm_fused_projection_stream_pool_calls",
-                            1.0,
-                            "gemm",
-                            "rocm:" + std::to_string(rocm_device_id_),
-                            PerfStatsCollector::Tags{
-                                {"mode", "decode"},
-                                {"m", std::to_string(m)},
-                                {"k", std::to_string(k)},
-                                {"projections", std::to_string(num_proj)},
-                                {"streams", std::to_string(
-                                     std::min(num_proj, pool.count))}});
-                    }
-
-                    LOG_TRACE("[ConcurrentDecode] All " << num_proj
-                                                        << " projections dispatched concurrently");
-
-                    if (ws && ws != saved_workspace)
-                        workspace_ = saved_workspace;
-                    publish_projection_outputs();
-                    return true;
-                }
-            }
-#endif // HAVE_ROCM
-
-#ifdef HAVE_ROCM
-            if (small_m_native_verifier_fused &&
-                projections.size() >= 2 &&
-                projections.size() <= 8)
-            {
-                std::array<const uint8_t *, 8> payloads{};
-                std::array<const uint16_t *, 8> scales{};
-                std::array<const uint16_t *, 8> mins{};
-                std::array<const uint32_t *, 8> emins{};
-                std::array<float *, 8> outputs{};
-                std::array<float *, 8> partials{};
-                std::array<const float *, 8> biases{};
-                std::array<int, 8> Ns{};
-                std::array<uint8_t, 8> codebooks{};
-
-                bool batched_eligible = true;
-                std::string batched_bypass_reason;
-                uint8_t common_codebook = 0;
-                bool have_common_codebook = false;
-                bool mixed_codebooks = false;
-
-                auto mark_batched_bypass = [&](std::string reason)
-                {
-                    if (batched_bypass_reason.empty())
-                        batched_bypass_reason = std::move(reason);
-                    batched_eligible = false;
-                };
-
-                for (size_t i = 0; i < projections.size(); ++i)
-                {
-                    const auto &proj = projections[i];
-                    auto *rocm_kernel = dynamic_cast<ROCmQuantisedGemmKernel *>(proj.kernel);
-                    auto *fp32_output = dynamic_cast<FP32Tensor *>(proj.output);
-                    if (!rocm_kernel || !rocm_kernel->impl_ || !rocm_kernel->impl_->has_native_vnni)
-                    {
-                        mark_batched_bypass("non_native_projection");
-                        break;
-                    }
-                    if (!fp32_output)
-                    {
-                        mark_batched_bypass("non_fp32_output");
-                        break;
-                    }
-                    if (fp32_output->isMapped())
-                    {
-                        mark_batched_bypass("mapped_output");
-                        break;
-                    }
-
-                    try
-                    {
-                        rocm_kernel->validateWorkspace();
-                    }
-                    catch (const std::exception &ex)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                  << " cannot validate graph workspace for batched small-M route: "
-                                  << ex.what());
-                        return false;
-                    }
-
-                    if (!rocm_kernel->impl_->d_weights_native_vnni ||
-                        !rocm_kernel->impl_->d_weights_native_scales ||
-                        !rocm_kernel->impl_->d_scatter_partial)
-                    {
-                        mark_batched_bypass("missing_native_buffers");
-                        break;
-                    }
-                    if (fp32_output->rows() < static_cast<size_t>(m) ||
-                        fp32_output->cols() < static_cast<size_t>(proj.n))
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                  << " output capacity too small for graph-native batched small-M route"
-                                  << " rows=" << fp32_output->rows()
-                                  << " cols=" << fp32_output->cols()
-                                  << " required_rows=" << m
-                                  << " required_cols=" << proj.n);
-                        return false;
-                    }
-
-                    const uint8_t codebook = rocm_kernel->impl_->native_vnni_codebook_id;
-                    if (!have_common_codebook)
-                    {
-                        common_codebook = codebook;
-                        have_common_codebook = true;
-                    }
-                    else if (common_codebook != codebook)
-                    {
-                        mixed_codebooks = true;
-                    }
-
-                    float *d_output = static_cast<float *>(fp32_output->gpu_data_ptr());
-                    if (!d_output)
-                    {
-                        mark_batched_bypass("missing_output_device_ptr");
-                        break;
-                    }
-
-                    const float *d_bias = nullptr;
-                    if (proj.bias)
-                    {
-                        if (proj.bias->native_type() != TensorType::FP32)
-                        {
-                            mark_batched_bypass("non_fp32_bias");
-                            break;
-                        }
-
-                        auto *bias_tensor = const_cast<TensorBase *>(proj.bias);
-                        const DeviceId target_device = DeviceId::rocm(rocm_device_id_);
-                        const auto current_dev = bias_tensor->current_device();
-                        if (current_dev.has_value() &&
-                            current_dev->is_gpu() &&
-                            current_dev.value() != target_device)
-                        {
-                            mark_batched_bypass("bias_wrong_gpu");
-                            break;
-                        }
-                        TransferEngine::requireDeviceInput(
-                            bias_tensor, target_device, gpu_stream_);
-                        d_bias = static_cast<const float *>(bias_tensor->gpu_data_ptr());
-
-                        if (!d_bias)
-                        {
-                            mark_batched_bypass("missing_bias_device_ptr");
-                            break;
-                        }
-                    }
-
-                    payloads[i] = rocm_kernel->impl_->d_weights_native_vnni;
-                    scales[i] = static_cast<const uint16_t *>(rocm_kernel->impl_->d_weights_native_scales);
-                    mins[i] = static_cast<const uint16_t *>(rocm_kernel->impl_->d_weights_native_mins);
-                    emins[i] = static_cast<const uint32_t *>(rocm_kernel->impl_->d_weights_native_emins);
-                    outputs[i] = d_output;
-                    partials[i] = nullptr;
-                    biases[i] = d_bias;
-                    Ns[i] = proj.n;
-                    codebooks[i] = codebook;
-
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Small-M batched projection "
-                              << i
-                              << " name=" << (proj.name ? proj.name : "?")
-                              << " kernel=" << static_cast<const void *>(rocm_kernel)
-                              << " output=" << static_cast<const void *>(outputs[i])
-                              << " n=" << proj.n);
-                }
-
-                if (batched_eligible)
-                {
-                    const int expected_kb = computeNativeVNNISmallMBatchedKBForValidation(
-                        Ns,
-                        static_cast<int>(projections.size()),
-                        m,
-                        k);
-                    if (static_cast<int>(projections.size()) > ROCM_NATIVE_SMALL_M_WORKSPACE_BATCH_PROJECTIONS)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Native-VNNI fused small-M batched route "
-                                  << "requires projection count <= "
-                                  << ROCM_NATIVE_SMALL_M_WORKSPACE_BATCH_PROJECTIONS
-                                  << " for declared graph workspace, got " << projections.size());
-                        return false;
-                    }
-
-                    float *batched_partial_base = impl_->d_scatter_partial_batched;
-                    const size_t batched_partial_bytes =
-                        workspace_
-                            ? workspace_->getBufferSize(GemmWorkspaceBuffers::ROCM_SCATTER_PARTIAL_BATCHED)
-                            : 0;
-                    size_t partial_offset_floats = 0;
-
-                    for (size_t i = 0; i < projections.size(); ++i)
-                    {
-                        const size_t required_projection_floats =
-                            static_cast<size_t>(std::max(1, expected_kb)) *
-                            // The launch reuses one physical tile for wider M;
-                            // match the declared arena instead of pricing all
-                            // logical rows as simultaneously resident partials.
-                            static_cast<size_t>(std::min(
-                                m, kDefaultNativeVNNIVerifierRowCapacity)) *
-                            static_cast<size_t>(Ns[i]);
-                        const size_t next_offset = partial_offset_floats + required_projection_floats;
-                        if (!batched_partial_base ||
-                            next_offset * sizeof(float) > batched_partial_bytes)
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Batched split-K partial arena "
-                                      << "is missing or too small"
-                                      << " bytes=" << batched_partial_bytes
-                                      << " required=" << (next_offset * sizeof(float))
-                                      << " expected_kb=" << expected_kb
-                                      << " m=" << m
-                                      << " projection=" << i
-                                      << " n=" << Ns[i]
-                                      << " projections=" << projections.size());
-                            return false;
-                        }
-                        partials[i] = batched_partial_base + partial_offset_floats;
-                        partial_offset_floats = next_offset;
-
-                        for (size_t j = i + 1; j < projections.size(); ++j)
-                        {
-                            if (outputs[i] == outputs[j])
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projections "
-                                          << i << " and " << j
-                                          << " share one output buffer in graph-native batched small-M route"
-                                          << " output=" << static_cast<const void *>(outputs[i]));
-                                return false;
-                            }
-                            if (partials[i] == partials[j])
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projections "
-                                          << i << " and " << j
-                                          << " share one split-K partial buffer in graph-native batched small-M route"
-                                          << " partial=" << static_cast<const void *>(partials[i])
-                                          << " expected_kb=" << expected_kb
-                                          << ". Each projection must receive a distinct slice from "
-                                          << GemmWorkspaceBuffers::ROCM_SCATTER_PARTIAL_BATCHED
-                                          << ".");
-                                return false;
-                            }
-                        }
-
-                        LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Small-M batched projection "
-                                  << i
-                                  << " partial=" << static_cast<const void *>(partials[i])
-                                  << " arena=" << GemmWorkspaceBuffers::ROCM_SCATTER_PARTIAL_BATCHED
-                                  << " offset_floats=" << (partial_offset_floats - required_projection_floats)
-                                  << " n=" << Ns[i]);
-                    }
-
-                    auto launch_group = [&](const std::vector<int> &indices,
-                                            int policy_kb = -1,
-                                            int policy_target_waves = -1) -> bool
-                    {
-                        std::array<const uint8_t *, 8> group_payloads{};
-                        std::array<const uint16_t *, 8> group_scales{};
-                        std::array<const uint16_t *, 8> group_mins{};
-                        std::array<const uint32_t *, 8> group_emins{};
-                        std::array<const float *, 8> group_biases{};
-                        std::array<float *, 8> group_outputs{};
-                        std::array<float *, 8> group_partials{};
-                        std::array<int, 8> group_Ns{};
-                        std::array<uint8_t, 8> group_codebooks{};
-
-                        bool group_mixed = false;
-                        const uint8_t group_codebook = codebooks[indices.front()];
-                        for (size_t group_slot = 0; group_slot < indices.size(); ++group_slot)
-                        {
-                            const int projection_index = indices[group_slot];
-                            group_payloads[group_slot] = payloads[projection_index];
-                            group_scales[group_slot] = scales[projection_index];
-                            group_mins[group_slot] = mins[projection_index];
-                            group_emins[group_slot] = emins[projection_index];
-                            group_biases[group_slot] = biases[projection_index];
-                            group_outputs[group_slot] = outputs[projection_index];
-                            group_partials[group_slot] = partials[projection_index];
-                            group_Ns[group_slot] = Ns[projection_index];
-                            group_codebooks[group_slot] = codebooks[projection_index];
-                            group_mixed = group_mixed || (codebooks[projection_index] != group_codebook);
-                        }
-
-                        const int group_count = static_cast<int>(indices.size());
-                        return group_mixed
-                            ? rocmGemv_native_vnni_small_m_batched_mixed_fp32_with_sums_policy(
-                                  impl_->d_A_int8,
-                                  group_payloads.data(),
-                                  group_scales.data(),
-                                  group_mins.data(),
-                                  group_emins.data(),
-                                  group_biases.data(),
-                                  group_outputs.data(),
-                                  impl_->d_scales_A_blockwise,
-                                  impl_->d_sums_A_blockwise,
-                                  group_partials.data(),
-                                  group_Ns.data(),
-                                  group_codebooks.data(),
-                                  group_count,
-                                  m, k,
-                                  rocm_device_id_,
-                                  gpu_stream_,
-                                  policy_kb,
-                                  policy_target_waves,
-                            VerifierKernelModeScope::rowsFor(m))
-                            : rocmGemv_native_vnni_small_m_batched_fp32_with_sums_policy(
-                                  impl_->d_A_int8,
-                                  group_payloads.data(),
-                                  group_scales.data(),
-                                  group_mins.data(),
-                                  group_emins.data(),
-                                  group_biases.data(),
-                                  group_outputs.data(),
-                                  impl_->d_scales_A_blockwise,
-                                  impl_->d_sums_A_blockwise,
-                                  group_partials.data(),
-                                  group_Ns.data(),
-                                  group_count,
-                                  m, k,
-                                  group_codebook,
-                                  rocm_device_id_,
-                                  gpu_stream_,
-                                  policy_kb,
-                                  policy_target_waves,
-                            VerifierKernelModeScope::rowsFor(m));
-                    };
-
-                    bool gemv_ok = true;
-                    if (g_rocm_native_vnni_decode_equivalent_scope)
-                    {
-                        struct GeneratedGroupPolicy
-                        {
-                            int kb = -1;
-                            int target_waves = -1;
-                        };
-
-                        std::vector<std::vector<int>> groups;
-                        std::vector<GeneratedGroupPolicy> group_policies;
-                        bool generated_grouping_available = true;
-                        for (size_t i = 0; i < projections.size(); ++i)
-                        {
-                            int policy_kb = -1;
-                            int policy_target_waves = -1;
-                            /*
-                             * Decode-equivalent verifier publication is a
-                             * state-commit path, not a generic M-aware GEMV
-                             * throughput path. Grouping projections by the
-                             * grouped-M table can choose a different split-K
-                             * policy than the row-by-row decode oracle, which
-                             * changes FP32 reduction order and breaks strict
-                             * row equivalence.
-                             *
-                             * Resolve and pass the serial-M1 policy explicitly
-                             * even when this call contains only one projection.
-                             * ROCm LocalTP invokes this method concurrently from
-                             * one host worker per device. The HIP launcher's
-                             * compatibility mode bit is process-global, so it
-                             * cannot be the authority for a per-worker verifier
-                             * transaction: one worker may leave its scope while
-                             * another is still dispatching. Explicit launch
-                             * parameters make the grouped operation independent
-                             * of that shared compatibility bit and preserve the
-                             * serial reduction geometry by construction.
-                             */
-                            if (!rocmGemv_native_vnni_query_serial_m1_config(
-                                    codebooks[i],
-                                    Ns[i],
-                                    k,
-                                    &policy_kb,
-                                    &policy_target_waves))
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection "
-                                          << i
-                                          << " has no serial-M1 NativeVNNI policy for decode-equivalent grouped verifier"
-                                          << " codebook=" << static_cast<int>(codebooks[i])
-                                          << " m=" << m
-                                          << " n=" << Ns[i]
-                                          << " k=" << k
-                                          << "; refusing serial-M1 fallback. Refresh the ROCm NativeVNNI decode dispatch table.");
-                                PerfStatsCollector::addCounter(
-                                    "kernel",
-                                    "rocm_native_vnni_small_m_generated_policy_miss",
-                                    1.0,
-                                    "gemm",
-                                    "rocm:" + std::to_string(rocm_device_id_),
-                                    PerfStatsCollector::Tags{
-                                        {"m", std::to_string(m)},
-                                        {"n", std::to_string(Ns[i])},
-                                        {"k", std::to_string(k)},
-                                        {"codebook", std::to_string(static_cast<int>(codebooks[i]))}});
-                                generated_grouping_available = false;
-                                break;
-                            }
-
-                            int group_index = -1;
-                            for (size_t group = 0; group < group_policies.size(); ++group)
-                            {
-                                if (group_policies[group].kb == policy_kb &&
-                                    group_policies[group].target_waves == policy_target_waves)
-                                {
-                                    group_index = static_cast<int>(group);
-                                    break;
-                                }
-                            }
-                            if (group_index < 0)
-                            {
-                                group_policies.push_back(GeneratedGroupPolicy{
-                                    policy_kb,
-                                    policy_target_waves});
-                                groups.emplace_back();
-                                group_index = static_cast<int>(groups.size() - 1);
-                            }
-                            groups[static_cast<size_t>(group_index)].push_back(static_cast<int>(i));
-                        }
-
-                        if (!generated_grouping_available)
-                        {
-                            return false;
-                        }
-
-                        for (size_t group_index = 0; group_index < groups.size(); ++group_index)
-                        {
-                            const GeneratedGroupPolicy &policy = group_policies[group_index];
-                            gemv_ok = gemv_ok && launch_group(
-                                                     groups[group_index],
-                                                     policy.kb,
-                                                     policy.target_waves);
-                        }
-                    }
-                    else
-                    {
-                        std::vector<int> all_indices;
-                        all_indices.reserve(projections.size());
-                        for (size_t i = 0; i < projections.size(); ++i)
-                            all_indices.push_back(static_cast<int>(i));
-                        gemv_ok = launch_group(all_indices);
-                    }
-                    if (!gemv_ok)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Native-VNNI fused small-M batched GEMV failed"
-                                  << " m=" << m << " k=" << k
-                                  << " projections=" << projections.size()
-                                  << " codebook=" << (mixed_codebooks ? std::string("mixed") : std::to_string(static_cast<int>(common_codebook))));
-                        return false;
-                    }
-
-        if (PerfStatsCollector::isDomainEnabled("kernel"))
-                    {
-                        PerfStatsCollector::addCounter(
-                            "kernel",
-                            "rocm_native_vnni_small_m_batched_calls",
-                            1.0,
-                            "gemm",
-                            "rocm:" + std::to_string(rocm_device_id_),
-                            PerfStatsCollector::Tags{
-                                {"m", std::to_string(m)},
-                                {"codebook", mixed_codebooks ? std::string("mixed") : std::to_string(static_cast<int>(common_codebook))},
-                                {"k", std::to_string(k)},
-                                {"projections", std::to_string(projections.size())}});
-
-                        if (mixed_codebooks)
-                        {
-                            PerfStatsCollector::addCounter(
-                                "kernel",
-                                "rocm_native_vnni_small_m_batched_mixed_calls",
-                                1.0,
-                                "gemm",
-                                "rocm:" + std::to_string(rocm_device_id_),
-                                PerfStatsCollector::Tags{
-                                    {"m", std::to_string(m)},
-                                    {"k", std::to_string(k)},
-                                    {"projections", std::to_string(projections.size())}});
-                        }
-
-                        for (size_t projection_index = 0; projection_index < projections.size(); ++projection_index)
-                        {
-                            const int n_value = Ns[projection_index];
-                            if (n_value <= 0)
-                                continue;
-                            PerfStatsCollector::addCounter(
-                                "kernel",
-                                "rocm_native_vnni_small_m_batched_projection_calls",
-                                1.0,
-                                "gemm",
-                                "rocm:" + std::to_string(rocm_device_id_),
-                                PerfStatsCollector::Tags{
-                                    {"m", std::to_string(m)},
-                                    {"codebook", std::to_string(static_cast<int>(codebooks[projection_index]))},
-                                    {"n", std::to_string(n_value)},
-                                    {"k", std::to_string(k)}});
-                        }
-                    }
-
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Batched native small-M verifier complete"
-                              << " M=" << m << " K=" << k
-                              << " projections=" << projections.size());
-                    publish_projection_outputs();
-                    return true;
-                }
-
-            if (PerfStatsCollector::isDomainEnabled("kernel") &&
-                !batched_bypass_reason.empty())
-                {
-                    PerfStatsCollector::addCounter(
-                        "kernel",
-                        "rocm_native_vnni_small_m_batched_bypasses",
-                        1.0,
-                        "gemm",
-                        "rocm:" + std::to_string(rocm_device_id_),
-                        PerfStatsCollector::Tags{
-                            {"m", std::to_string(m)},
-                            {"k", std::to_string(k)},
-                            {"projections", std::to_string(projections.size())},
-                            {"reason", batched_bypass_reason}});
-                }
-            }
-#endif // HAVE_ROCM
-
-            for (size_t i = 0; i < projections.size() && all_success; ++i)
-            {
-                const auto &proj = projections[i];
-                if (!proj.kernel || !proj.output)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i << " has null kernel or output");
-                    all_success = false;
-                    break;
-                }
-
-                // Get the ROCm kernel for this projection
-                auto *rocm_kernel = dynamic_cast<ROCmQuantisedGemmKernel *>(proj.kernel);
-                if (!rocm_kernel)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                             << " kernel is not a ROCmQuantisedGemmKernel");
-                    all_success = false;
-                    break;
-                }
-
-                const int n = proj.n;
-                LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                         << " (" << (proj.name ? proj.name : "unnamed") << "): m=" << m << " n=" << n << " k=" << k);
-
-                // Weights already converted in Step 3 (ensureWeightsConverted loop).
-                // Validate this projection's workspace is bound and populated.
-                rocm_kernel->validateWorkspace();
-
-                // Ensure output tensor is on device
-                if (proj.output->native_type() != TensorType::FP32)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                             << " output must be FP32, got " << static_cast<int>(proj.output->native_type()));
-                    all_success = false;
-                    break;
-                }
-
-                auto *fp32_output = dynamic_cast<FP32Tensor *>(proj.output);
-                if (!fp32_output)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Failed to cast output to FP32Tensor");
-                    all_success = false;
-                    break;
-                }
-
-                // Coherence handled automatically by DeviceGraphExecutor
-                float *d_output = static_cast<float *>(fp32_output->gpu_data_ptr());
-                if (!d_output)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Output has no GPU data for projection " << i);
-                    all_success = false;
-                    break;
-                }
-
-                // Get weight scales from this projection's kernel
-                float *d_scales_B = nullptr;
-
-                if (rocm_kernel->packed_)
-                {
-                    d_scales_B = rocm_kernel->packed_->d_scales;
-                }
-                else if (rocm_kernel->impl_)
-                {
-                    d_scales_B = rocm_kernel->impl_->d_scales_B;
-                }
-
-                // Native-VNNI path uses impl_->d_weights_native_scales (not d_scales_B),
-                // so d_scales_B may be null when only native-VNNI weights are present.
-                const bool native_vnni_fused = rocm_kernel->impl_ && rocm_kernel->impl_->has_native_vnni;
-                if (!d_scales_B && !native_vnni_fused)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i << " weight scales not on device");
-                    all_success = false;
-                    break;
-                }
-
-                // Resolve bias pointer early (needed by both GEMV and CK paths)
-                const float *d_bias = nullptr;
-                if (proj.bias)
-                {
-                    if (proj.bias->native_type() != TensorType::FP32)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                                 << " bias must be FP32, got " << static_cast<int>(proj.bias->native_type()));
-                        all_success = false;
-                        break;
-                    }
-
-                    auto *bias_tensor = const_cast<TensorBase *>(proj.bias);
-                    DeviceId target_device = DeviceId::rocm(rocm_device_id_);
-                    auto current_dev = bias_tensor->current_device();
-
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Proj " << i
-                                                                                       << " bias tensor=" << bias_tensor
-                                                                                       << " current_dev=" << (current_dev.has_value() ? current_dev->to_string() : "(none)")
-                                                                                       << " target_device=" << target_device.to_string()
-                                                                                       << " gpu_data_ptr=" << bias_tensor->gpu_data_ptr()
-                                                                                       << " rocm_device_id_=" << rocm_device_id_);
-
-                    if (current_dev.has_value() &&
-                        current_dev->is_gpu() &&
-                        current_dev.value() != target_device)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] MULTI-GPU CONFLICT: Bias tensor is on "
-                                  << current_dev->to_string() << " but we need ROCm:" << rocm_device_id_
-                                  << ". Ensure WeightPreloader::uploadNonGemmWeights() was called for this device.");
-                        all_success = false;
-                        break;
-                    }
-                    TransferEngine::requireDeviceInput(
-                        bias_tensor, target_device, gpu_stream_);
-                    d_bias = static_cast<const float *>(bias_tensor->gpu_data_ptr());
-
-                    if (!d_bias)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Bias has no GPU data for projection " << i);
-                        all_success = false;
-                        break;
-                    }
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                             << " using bias ptr=" << static_cast<const void *>(d_bias));
-                }
-
-                // =========================================================================
-                // DECODE FAST PATH: M=1 GEMV (skips CK GEMM entirely)
-                //
-                // For M=1 (single-token decode), we use a FUSED kernel that combines
-                // FP32→INT8 quantization + INT8×INT8 GEMV + FP32 scaling into a single
-                // kernel launch. This eliminates the entire 3-kernel pipeline:
-                //   1. quantizeActivationsQ8_kernel (eliminated - done in shared memory)
-                //   2. GEMV INT8×INT8→INT32 (fused)
-                //   3. applyScaling INT32→FP32 (eliminated - scale applied in-kernel)
-                //
-                // The fused kernel:
-                //   - Reads FP32 activations directly (no pre-quantization needed)
-                //   - Quantizes per-tile (256 elements) in shared memory via warp reduction
-                //   - Computes INT8 dot products using v_dot4_i32_i8
-                //   - Applies scale_A * scale_B and atomicAdd's FP32 result to output
-                //   - Bias applied separately (atomicAdd race prevents fusion)
-                //
-                // Result: 1 kernel instead of 3, eliminating ~3.6ms/token pipeline overhead.
-                // =========================================================================
-                if (m == 1)
-                {
-                    int8_t *d_vnni = rocm_kernel->impl_ ? rocm_kernel->impl_->d_weights_int8_vnni : nullptr;
-                    if (!rocm_kernel->impl_->has_native_vnni && !d_vnni)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i << " VNNI weights not on device");
-                        all_success = false;
-                        break;
-                    }
-
-                    // Native-VNNI path: lossless Q4/IQ4 decode with FP16 block scales
-                    if (rocm_kernel->impl_->has_native_vnni)
-                    {
-                        const bool output_is_mapped = fp32_output->isMapped();
-                        const bool output_needs_copyout = output_is_mapped;
-                        float *d_native_output = output_needs_copyout ? impl_->d_C_fp32 : d_output;
-
-                        // Activations are always pre-quantized above (Step 3)
-                        LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                                 << " NATIVE-VNNI GEMV M=1 N=" << n << " K=" << k
-                                                                                                 << (d_bias ? " +bias" : ""));
-
-                        if (!rocmGemv_native_vnni_fp32_with_policy(
-                                impl_->d_A_int8,
-                                rocm_kernel->impl_->d_weights_native_vnni,
-                                rocm_kernel->impl_->d_weights_native_scales,
-                                rocm_kernel->impl_->d_weights_native_mins,
-                                rocm_kernel->impl_->d_weights_native_emins,
-                                d_native_output,
-                                impl_->d_scales_A,
-                                impl_->d_scatter_partial,
-                                n, k,
-                                rocm_kernel->impl_->native_vnni_codebook_id,
-                                requireNativeVNNIArithmeticPolicyCodebook(
-                                    rocm_kernel->impl_->native_vnni_codebook_id,
-                                    rocm_kernel->impl_->native_source_identity),
-                                rocm_device_id_, gpu_stream_,
-                                fused_uses_blockwise_shared_quant ? impl_->d_scales_A_blockwise : nullptr))
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Native-VNNI GEMV failed for projection " << i);
-                            all_success = false;
-                            break;
-                        }
-
-                        if (d_bias)
-                        {
-                            if (!rocmQuantGemm_biasAdd(d_native_output, d_bias, m, n, rocm_device_id_, gpu_stream_))
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Native-VNNI bias add failed for projection " << i);
-                                all_success = false;
-                                break;
-                            }
-                        }
-
-                        // Copy back from workspace to d_output
-                        if (output_needs_copyout)
-                        {
-                            const size_t output_bytes = static_cast<size_t>(m) * n * sizeof(float);
-                            const hipError_t copy_err = hipMemcpyAsync(
-                                d_output,
-                                d_native_output,
-                                output_bytes,
-                                hipMemcpyDeviceToDevice,
-                                static_cast<hipStream_t>(gpu_stream_));
-                            if (copy_err != hipSuccess)
-                            {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Device-alias GEMV publication failed: "
-                                          << hipGetErrorString(copy_err));
-                                all_success = false;
-                                break;
-                            }
-                        }
-
-                        LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i << " native-VNNI GEMV complete");
-                        continue;
-                    }
-
-                    // BATCHED INT8 SCATTER PATH: collect pointers for single batched dispatch
-                    // All VNNI projections with the same K are batched into 2 kernel launches
-                    // (1 batched scatter + 1 batched reduce) instead of 2N individual launches.
-                    if (d_vnni && batch_count < 8)
-                    {
-                        LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                                 << " (" << (proj.name ? proj.name : "unnamed")
-                                                                                                 << ") BATCHED SCATTER collect: N=" << n << " K=" << k
-                                                                                                 << (d_bias ? " +bias" : ""));
-                        batch_B_ptrs[batch_count] = d_vnni;
-                        batch_C_ptrs[batch_count] = d_output;
-                        batch_scales_B_ptrs[batch_count] = d_scales_B;
-                        batch_bias_ptrs[batch_count] = d_bias;
-                        batch_N[batch_count] = n;
-                        batch_count++;
-                        continue; // Dispatch happens after the loop
-                    }
-
-                    // Fallback: single-projection INT8 scatter (batch overflow or no VNNI)
-                    if (d_vnni)
-                    {
-                        LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                                 << " SINGLE INT8 SCATTER M=1 N=" << n << " K=" << k);
-                        bool projection_ok = rocmGemv_int8_int8_fp32_vnni_blockwise_scaled(
-                            impl_->d_A_int8, d_vnni, d_output,
-                            impl_->d_scales_A_blockwise, d_scales_B,
-                            n, k,
-                            1.0f, 0.0f,
-                            nullptr, d_bias,
-                            rocm_device_id_, gpu_stream_);
-
-                        if (!projection_ok)
-                        {
-                            projection_ok = rocmGemv_int8_scatter_vnni_blockwise(
-                                impl_->d_A_int8, d_vnni, d_output,
-                                impl_->d_scales_A_blockwise, d_scales_B, d_bias,
-                                rocm_kernel->impl_->d_scatter_partial, rocm_kernel->impl_->d_selfreduce_counters,
-                                n, k, 1.0f, 0.0f, nullptr,
-                                rocm_device_id_, gpu_stream_);
-                        }
-
-                        if (!projection_ok)
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] INT8 scatter GEMV failed for projection " << i);
-                            all_success = false;
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                                 << " has no VNNI weights and is not native-VNNI");
-                        all_success = false;
-                        break;
-                    }
-
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i << " GEMV complete");
-                    continue; // Skip CK path below
-                }
-
-                // =========================================================================
-                // PREFILL PATH: M>1 CK GEMM
-                // =========================================================================
-
-                const bool output_is_mapped = fp32_output->isMapped();
-                const bool output_needs_copyout = output_is_mapped;
-                float *d_prefill_output = output_needs_copyout ? impl_->d_C_fp32 : d_output;
-
-                const bool supports_native_small_m =
-                    g_rocm_native_vnni_decode_equivalent_scope &&
-                    native_vnni_fused && m >= 2;
-                if (supports_native_small_m)
-                {
-                    if ((k % 32) != 0)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Native-VNNI fused small-M verifier requires K multiple of 32, got M="
-                                  << m << " K=" << k);
-                        all_success = false;
-                        break;
-                    }
-                    if (!impl_->d_A_int8 || !impl_->d_scales_A_blockwise || !impl_->d_sums_A_blockwise ||
-                        !rocm_kernel->impl_->d_weights_native_vnni ||
-                        !rocm_kernel->impl_->d_weights_native_scales ||
-                        !rocm_kernel->impl_->d_scatter_partial)
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Native-VNNI fused small-M verifier missing graph-native buffers"
-                                  << " A=" << static_cast<const void *>(impl_->d_A_int8)
-                                  << " scale_A_blockwise=" << static_cast<const void *>(impl_->d_scales_A_blockwise)
-                                  << " sum_A_blockwise=" << static_cast<const void *>(impl_->d_sums_A_blockwise)
-                                  << " weights=" << static_cast<const void *>(rocm_kernel->impl_->d_weights_native_vnni)
-                                  << " scales=" << static_cast<const void *>(rocm_kernel->impl_->d_weights_native_scales)
-                                  << " partial=" << static_cast<const void *>(rocm_kernel->impl_->d_scatter_partial));
-                        all_success = false;
-                        break;
-                    }
-
-                    if (!rocmGemv_native_vnni_small_m_fp32_with_sums_policy(
-                            impl_->d_A_int8,
-                            rocm_kernel->impl_->d_weights_native_vnni,
-                            rocm_kernel->impl_->d_weights_native_scales,
-                            rocm_kernel->impl_->d_weights_native_mins,
-                            rocm_kernel->impl_->d_weights_native_emins,
-                            d_prefill_output,
-                            impl_->d_scales_A_blockwise,
-                            impl_->d_sums_A_blockwise,
-                            rocm_kernel->impl_->d_scatter_partial,
-                            m, n, k,
-                            rocm_kernel->impl_->native_vnni_codebook_id,
-                            requireNativeVNNIArithmeticPolicyCodebook(
-                                rocm_kernel->impl_->native_vnni_codebook_id,
-                                rocm_kernel->impl_->native_source_identity),
-                            rocm_device_id_, gpu_stream_,
-                            VerifierKernelModeScope::rowsFor(m)))
-                    {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Native-VNNI fused small-M verifier GEMV failed for projection "
-                                  << i);
-                        all_success = false;
-                        break;
-                    }
-
-                    if (d_bias)
-                    {
-                        if (!rocmQuantGemm_applyFp32Epilogue(
-                                d_prefill_output,
-                                d_bias,
-                                m,
-                                n,
-                                1.0f,
-                                rocm_device_id_,
-                                gpu_stream_))
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Native-VNNI fused small-M epilogue failed for projection "
-                                      << i);
-                            all_success = false;
-                            break;
-                        }
-                    }
-
-                    if (output_needs_copyout)
-                    {
-                        const size_t output_bytes = static_cast<size_t>(m) * n * sizeof(float);
-                        const hipError_t copy_err = hipMemcpyAsync(
-                            d_output,
-                            d_prefill_output,
-                            output_bytes,
-                            hipMemcpyDeviceToDevice,
-                            static_cast<hipStream_t>(gpu_stream_));
-                        if (copy_err != hipSuccess)
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Device-alias grouped verifier publication failed: "
-                                      << hipGetErrorString(copy_err));
-                            all_success = false;
-                            break;
-                        }
-                    }
-
-                if (PerfStatsCollector::isDomainEnabled("kernel"))
-                    {
-                        PerfStatsCollector::addCounter(
-                            "kernel",
-                            "rocm_native_vnni_small_m_calls",
-                            1.0,
-                            "gemm",
-                            "rocm:" + std::to_string(rocm_device_id_),
-                            PerfStatsCollector::Tags{
-                                {"m", std::to_string(m)},
-                                {"codebook", std::to_string(static_cast<int>(rocm_kernel->impl_->native_vnni_codebook_id))},
-                                {"n", std::to_string(n)},
-                                {"k", std::to_string(k)},
-                                {"shared_quant", "true"}});
-
-                    }
-
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                             << " fused native small-M verifier complete");
-                    continue;
-                }
-
-                if (rocm_kernel->tryPrefillNativeGemm(
-                        impl_->d_A_int8,
-                        d_prefill_output,
-                        impl_->d_scales_A,
-                        impl_->d_scales_A_blockwise,
-                        d_scales_B,
-                        d_bias,
-                        m, n, k,
-                        1.0f, 0.0f,
-                        "ROCmQuantisedGemmKernel::multiply_fused_tensor"))
-                {
-                    // Copy back from workspace to d_output
-                    if (output_needs_copyout)
-                    {
-                        const size_t output_bytes = static_cast<size_t>(m) * n * sizeof(float);
-                        const hipError_t copy_err = hipMemcpyAsync(
-                            d_output,
-                            d_prefill_output,
-                            output_bytes,
-                            hipMemcpyDeviceToDevice,
-                            static_cast<hipStream_t>(gpu_stream_));
-                        if (copy_err != hipSuccess)
-                        {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Device-alias prefill publication failed: "
-                                      << hipGetErrorString(copy_err));
-                            all_success = false;
-                            break;
-                        }
-                    }
-
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                             << " native prefill complete");
-                    continue;
-                }
-
-                // Native prefill failed and CK is retired — hard error.
-                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Projection " << i
-                                                                                         << " native-VNNI prefill failed (m=" << m << " n=" << n << " k=" << k
-                                                                                         << "); CK fallback has been removed.");
-                all_success = false;
-                break;
-            }
-
-            // =========================================================================
-            // BATCHED INT8 SCATTER DISPATCH: process all collected VNNI projections
-            // in a single 2-kernel launch (1 batched scatter + 1 batched reduce).
-            //
-            // This replaces N individual kernel launches with 2, saving launch overhead
-            // and improving GPU utilization (especially for small-N projections like K/V
-            // which individually have only 4 n-blocks but batched with Q get 36).
-            // =========================================================================
-            if (batch_count > 0 && all_success)
-            {
-                LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Dispatching BATCHED INT8 SCATTER: "
-                          << batch_count << " projections, K=" << k);
-
-                bool batched_ok = false;
-                if (fused_uses_blockwise_shared_quant)
-                {
-                    batched_ok = rocmGemv_int8_int8_fp32_vnni_blockwise_scaled_batched(
-                        impl_->d_A_int8,
-                        impl_->d_scales_A_blockwise,
-                        batch_count,
-                        batch_B_ptrs,
-                        batch_C_ptrs,
-                        batch_scales_B_ptrs,
-                        batch_bias_ptrs,
-                        batch_N,
-                        k,
-                        1.0f, 0.0f,
-                        rocm_device_id_, gpu_stream_);
-
-                    if (!batched_ok)
-                    {
-                        batched_ok = rocmGemv_int8_scatter_batched_vnni_blockwise(
-                            impl_->d_A_int8,
-                            impl_->d_scales_A_blockwise,
-                            impl_->d_scatter_partial,
-                            batch_count,
-                            batch_B_ptrs,
-                            batch_C_ptrs,
-                            batch_scales_B_ptrs,
-                            batch_bias_ptrs,
-                            batch_N,
-                            k,
-                            1.0f, 0.0f,
-                            rocm_device_id_, gpu_stream_);
-                    }
-                }
-                else
-                {
-                    batched_ok = rocmGemv_int8_scatter_batched_vnni(
-                        impl_->d_A_int8,
-                        impl_->d_scales_A,
-                        impl_->d_scatter_partial,
-                        batch_count,
-                        batch_B_ptrs,
-                        batch_C_ptrs,
-                        batch_scales_B_ptrs,
-                        batch_bias_ptrs,
-                        batch_N,
-                        k,
-                        1.0f, 0.0f,
-                        rocm_device_id_, gpu_stream_);
-                }
-
-                if (!batched_ok)
-                {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Batched INT8 scatter dispatch failed");
-                    all_success = false;
-                }
-                else
-                {
-                    LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fused_tensor] Batched INT8 scatter complete: "
-                              << batch_count << " projections in 2 kernel launches");
-                }
-            }
-
-            // Restore original workspace binding
-            if (ws && ws != saved_workspace)
-            {
-                workspace_ = saved_workspace;
-            }
-
-            if (all_success)
-                publish_projection_outputs();
-            return all_success;
-        }
 
         bool ROCmQuantisedGemmKernel::multiply_fused_verifier_rows_decode_equivalent(
             const TensorBase *input,
@@ -5166,6 +1815,122 @@ namespace llaminar2
                 return false;
             }
             auto decode_equivalent_dispatch = beginVerifierDecodeEquivalentScope();
+            std::optional<NativeQuantisedVerifierBundleOperation> bundle_operation;
+            const auto *original_bundle = ScopedVerifierProjectionBundle::current();
+            const auto *declared_rows = VerifierKernelModeScope::rowsFor(m);
+            const auto original_rows = declared_rows ? *declared_rows : DeviceRowRange::fullyActive(m);
+            const bool materialized_head = original_bundle &&
+                original_bundle->kind() == VerifierProjectionBundleKind::MaterializedLMHead;
+            const bool admitted_extent = materialized_head
+                ? original_rows.captureIdentity() == DeviceRowRange::fullyActive(m).captureIdentity()
+                : ScopedCapturedVerifierExtent::current().matches(DeviceId::rocm(rocm_device_id_), original_rows);
+            if (original_bundle && m >= 2 && m <= 16 && workspace &&
+                original_bundle->matches(DeviceId::rocm(rocm_device_id_), input, original_rows, k, projections) &&
+                admitted_extent &&
+                (!materialized_head || (input && input->native_type() == TensorType::FP32 && !input->isMapped())) &&
+                !currentProjectionRowWork(m))
+            {
+                NativeQuantisedVerifierBundleOperation candidate{
+                    .kind = original_bundle->kind(), .device = rocm_device_id_, .k = k,
+                    .count = static_cast<int>(projections.size()), .rows = original_rows,
+                    .activations = static_cast<const int8_t *>(workspace->getBuffer(GemmWorkspaceBuffers::QUANT_A)),
+                    .activation_scales = static_cast<const float *>(workspace->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE)),
+                    .activation_sums = static_cast<const int32_t *>(workspace->getBuffer(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE))};
+                bool valid = candidate.activations && candidate.activation_scales && candidate.activation_sums &&
+                    (materialized_head ? candidate.count == 1 : candidate.count >= 2) &&
+                    candidate.count <= static_cast<int>(candidate.members.size());
+                for (int index = 0; valid && index < candidate.count; ++index)
+                {
+                    const auto &projection = projections[index];
+                    auto *owner = dynamic_cast<ROCmQuantisedGemmKernel *>(projection.kernel);
+                    DeviceNativeQuantisedMatrixDesc descriptor;
+                    const auto &slice = projection.original_output_slice;
+                    // Inspection only: preparation/allocation belongs to the
+                    // original stage. Unknown/mixed policies retain Dot4.
+                    valid = owner && owner->rocm_device_id_ == rocm_device_id_ &&
+                        owner->inspectPreparedNativeQuantisedMatrixDesc(descriptor) &&
+                        projection.output && !projection.output->isMapped() && !projection.bias &&
+                        (!materialized_head || projection.output->native_type() == TensorType::FP32) &&
+                        descriptor.n == projection.n && descriptor.k == k && descriptor.source_identity_present &&
+                        (!slice || (slice->firstColumn() == 0 && slice->physicalColumns() == slice->policyColumns()));
+                    if (valid)
+                    {
+                        candidate.members[index] = NativeQuantisedVerifierBundleMember::bind(
+                            descriptor, static_cast<float *>(projection.output->gpu_data_ptr()));
+                        valid = candidate.members[index].output != nullptr;
+                    }
+                }
+                if (valid) bundle_operation = candidate;
+            }
+            std::optional<NativeQuantisedGDNVerifierOperation> gdn_operation;
+            const auto *gdn_subgroup = ScopedVerifierGDNSubgroup::current();
+            if (gdn_subgroup && input && input->native_type()==TensorType::FP32 && m >= 2 && m <= 16 && workspace &&
+                gdn_subgroup->matches(DeviceId::rocm(rocm_device_id_),input,original_rows,k,projections) &&
+                ScopedCapturedVerifierExtent::current().matches(DeviceId::rocm(rocm_device_id_),original_rows) &&
+                !currentProjectionRowWork(m))
+            {
+                const auto &original = gdn_subgroup->original();
+                const auto all = original.projections();
+                NativeQuantisedGDNVerifierOperation candidate{
+                    .device=rocm_device_id_,.k=k,.input=input,.rows=original_rows,
+                    .precision=original.precision(),.correction_rows=original.correctionRows(),
+                    .activations=static_cast<const int8_t *>(workspace->getBuffer(GemmWorkspaceBuffers::QUANT_A)),
+                    .activation_scales=static_cast<const float *>(workspace->getBuffer(GemmWorkspaceBuffers::SCALES_A_BLOCKWISE)),
+                    .activation_sums=static_cast<const int32_t *>(workspace->getBuffer(GemmWorkspaceBuffers::SUMS_A_BLOCKWISE))};
+                bool valid = candidate.activations && candidate.activation_scales && candidate.activation_sums;
+                const std::array native_members{&candidate.qkv,&candidate.z};
+                const std::array controls{&candidate.alpha,&candidate.beta};
+                for (int role=0;valid && role<4;++role)
+                {
+                    const auto &projection=all[role];
+                    const auto &slice=projection.original_output_slice;
+                    valid=projection.output && projection.output->native_type()==TensorType::FP32 && !projection.output->isMapped() && !projection.bias &&
+                        (!slice || (slice->firstColumn()==0 && slice->physicalColumns()==slice->policyColumns()));
+                    if(!valid)break;
+                    auto *output=static_cast<float *>(projection.output->gpu_data_ptr());
+                    if(role<2)
+                    {
+                        auto *owner=dynamic_cast<ROCmQuantisedGemmKernel *>(projection.kernel);
+                        DeviceNativeQuantisedMatrixDesc descriptor;
+                        valid=owner && owner->rocm_device_id_==rocm_device_id_ && output &&
+                            owner->inspectPreparedNativeQuantisedMatrixDesc(descriptor) &&
+                            descriptor.n==projection.n && descriptor.k==k && descriptor.source_identity_present;
+                        if (valid)
+                            *native_members[role] = NativeQuantisedVerifierBundleMember::bind(descriptor, output);
+                    }
+                    else
+                    {
+                        auto *owner=dynamic_cast<ROCmFloatingPointGemmKernel *>(projection.kernel);
+                        ContiguousFloatingPointWeightDescriptor descriptor;
+                        valid=owner && owner->rocm_device_id()==rocm_device_id_ && output &&
+                            owner->exportContiguousFloatingPointWeights(descriptor) && descriptor.valid() &&
+                            descriptor.n==projection.n && descriptor.k==k;
+                        if(valid)*controls[role-2]={.engine=owner,.weights=descriptor,.output=output,
+                            .precision=owner->floatingActivationOperandPrecision()};
+                    }
+                }
+                if(valid)gdn_operation=candidate;
+            }
+            // Even an unmeasured nested API hides the enclosing native bundle.
+            const ScopedNativeQuantisedVerifierBundle original_native_bundle(bundle_operation);
+            const ScopedNativeQuantisedGDNVerifier original_native_gdn(gdn_operation);
+            std::optional<NativeQuantisedVerifierOperation> operation;
+            if (projections.size() == 1)
+            {
+                const auto &projection = projections.front();
+                auto *owner = dynamic_cast<ROCmQuantisedGemmKernel *>(projection.kernel);
+                const auto &slice = projection.original_output_slice;
+                const int policy_n = rocmGemv_native_quantised_get_serial_partition_n();
+                if (owner && owner->impl_ && owner->impl_->has_native_quantised &&
+                    projection.output && !projection.output->isMapped() && !projection.bias &&
+                    owner->rocm_device_id_ == rocm_device_id_ && projection.n == static_cast<int>(owner->N_) &&
+                    k == static_cast<int>(owner->K_) && (policy_n <= 0 || policy_n == projection.n) &&
+                    (!slice || (slice->firstColumn() == 0 && slice->physicalColumns() == slice->policyColumns())))
+                    operation = NativeQuantisedVerifierOperation{NativeQuantisedVerifierOperationKind::Projection,
+                        rocm_device_id_, m, projection.n, k, owner->impl_->d_weights_native_quantised,
+                        owner->impl_->native_source_identity};
+            }
+            const ScopedNativeQuantisedVerifierOperation original_operation(operation);
             return multiply_fused_tensor(input, projections, m, k, mpi_ctx, workspace);
         }
 
@@ -5177,6 +1942,10 @@ namespace llaminar2
             const IMPIContext *mpi_ctx,
             int device_idx)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             // Activation-activation GEMM is not supported by quantized kernel
             LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_activations] Not supported - use dedicated attention kernel");
             return false;
@@ -5191,6 +1960,10 @@ namespace llaminar2
             const IMPIContext *mpi_ctx,
             int device_idx)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             // Strided activation GEMM is not supported
             LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_activations_strided] Not supported");
             return false;
@@ -5289,8 +2062,8 @@ namespace llaminar2
 
         /**
          * @brief Materialize host/prepacked weights and their destination resources.
-         * @details Already-resident descriptors were prepared by the weight loader.
-         * Host-backed weights publish IQ constants here, once, before uploading
+         * @details Resident constructors publish their IQ constants before exposing
+         * the engine. Host-backed weights publish IQ constants here before uploading
          * weights. Pure CPU packing therefore needs no live GPU and replay retains
          * the existing immediate weights_converted_ fast path.
          * @throws std::runtime_error If destination IQ table publication fails.
@@ -5372,29 +2145,29 @@ namespace llaminar2
                             rocmQuantGemm_freeDevice(upload.d_scales, rocm_device_id_);
                             upload.d_scales = nullptr;
                         }
-                        if (upload.d_native_vnni_payload)
+                        if (upload.d_native_quantised_payload)
                         {
-                            rocmQuantGemm_freeDevice(upload.d_native_vnni_payload, rocm_device_id_);
-                            upload.d_native_vnni_payload = nullptr;
+                            rocmQuantGemm_freeDevice(upload.d_native_quantised_payload, rocm_device_id_);
+                            upload.d_native_quantised_payload = nullptr;
                         }
 #ifdef HAVE_ROCM
-                        if (upload.d_native_vnni_scales)
+                        if (upload.d_native_quantised_scales)
                         {
                             rocmQuantGemm_freeDevice(
-                                upload.d_native_vnni_scales, rocm_device_id_);
-                            upload.d_native_vnni_scales = nullptr;
+                                upload.d_native_quantised_scales, rocm_device_id_);
+                            upload.d_native_quantised_scales = nullptr;
                         }
-                        if (upload.d_native_vnni_mins)
+                        if (upload.d_native_quantised_mins)
                         {
                             rocmQuantGemm_freeDevice(
-                                upload.d_native_vnni_mins, rocm_device_id_);
-                            upload.d_native_vnni_mins = nullptr;
+                                upload.d_native_quantised_mins, rocm_device_id_);
+                            upload.d_native_quantised_mins = nullptr;
                         }
-                        if (upload.d_native_vnni_emins)
+                        if (upload.d_native_quantised_emins)
                         {
                             rocmQuantGemm_freeDevice(
-                                upload.d_native_vnni_emins, rocm_device_id_);
-                            upload.d_native_vnni_emins = nullptr;
+                                upload.d_native_quantised_emins, rocm_device_id_);
+                            upload.d_native_quantised_emins = nullptr;
                         }
 #endif
                     };
@@ -5481,17 +2254,17 @@ namespace llaminar2
                         // a persistent row-major copy per weight would double GPU
                         // memory usage (VNNI + row-major) and OOM on large models.
 
-                        // Upload native-VNNI payload + scales + mins (Q4_0, Q4_1, Q5_0, Q5_1,
+                        // Upload native-quantised payload + scales + mins (Q4_0, Q4_1, Q5_0, Q5_1,
                         // Q6_K, Q3_K, Q2_K, Q4_K, Q5_K, IQ4_NL, IQ4_XS, IQ3_S, IQ3_XXS,
                         // IQ2_S, IQ2_XS, IQ2_XXS, IQ1_S, IQ1_M)
-                        if (!packed_->native_vnni_payload.empty() && !packed_->native_vnni_scales.empty())
+                        if (!packed_->native_quantised_payload.empty() && !packed_->native_quantised_scales.empty())
                         {
                             // Allocate payload buffer
-                            if (!rocmQuantGemm_allocInt8(reinterpret_cast<int8_t **>(&upload.d_native_vnni_payload),
-                                                         packed_->native_vnni_payload.size(),
+                            if (!rocmQuantGemm_allocInt8(reinterpret_cast<int8_t **>(&upload.d_native_quantised_payload),
+                                                         packed_->native_quantised_payload.size(),
                                                          rocm_device_id_))
                             {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to alloc native-VNNI payload; refusing alternate GEMM path");
+                                LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to alloc native-quantised payload; refusing alternate GEMM path");
                                 cleanup_startup_device_upload();
                                 cleanup_startup_async_resources();
                                 return;
@@ -5499,17 +2272,17 @@ namespace llaminar2
                             else
                             {
                                 err = startupMemcpyAsyncOrSync(
-                                    upload.d_native_vnni_payload,
-                                    packed_->native_vnni_payload.data(),
-                                    packed_->native_vnni_payload.size() * sizeof(uint8_t),
+                                    upload.d_native_quantised_payload,
+                                    packed_->native_quantised_payload.data(),
+                                    packed_->native_quantised_payload.size() * sizeof(uint8_t),
                                     async_upload_enabled,
                                     upload.startup_h2d_stream,
-                                    &upload.startup_h2d_pinned_native_vnni,
+                                    &upload.startup_h2d_pinned_native_quantised,
                                     "ROCmQuantisedGemmKernel::ensureWeightsConverted",
-                                    "native_vnni_payload");
+                                    "native_quantised_payload");
                                 if (err != hipSuccess)
                                 {
-                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-VNNI payload: "
+                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised payload: "
                                               << hipGetErrorString(err)
                                               << "; refusing alternate GEMM path");
                                     cleanup_startup_device_upload();
@@ -5519,81 +2292,93 @@ namespace llaminar2
                             }
 
                             // Allocate FP16 scales buffer
-                            if (upload.d_native_vnni_payload)
+                            if (upload.d_native_quantised_payload)
                             {
-                                const size_t scales_bytes = packed_->native_vnni_scales.size() * sizeof(uint16_t);
+                                // Shared primary-plane uploader: rounded storage
+                                // capacity, exact live transfer (an odd one-byte
+                                // E8M0 plane never sends its unused storage byte).
                                 void *d_scales_tmp = nullptr;
-                                if (!rocmQuantGemm_allocInt8(
-                                        reinterpret_cast<int8_t **>(&d_scales_tmp),
-                                        scales_bytes,
-                                        rocm_device_id_))
+                                const auto scales_status = uploadNativeQuantisedPrimaryPlane(
+                                    packed_->native_quantised_codebook_id,
+                                    static_cast<size_t>(packed_->N) * packed_->native_quantised_blocks_per_row, 1,
+                                    packed_->native_quantised_scales.data(),
+                                    packed_->native_quantised_scales.size() * sizeof(uint16_t), &d_scales_tmp,
+                                    [&](size_t bytes) -> void *
+                                    {
+                                        void *slab = nullptr;
+                                        return rocmQuantGemm_allocInt8(
+                                                   reinterpret_cast<int8_t **>(&slab), bytes, rocm_device_id_)
+                                                   ? slab : nullptr;
+                                    },
+                                    [&](void *dst, const void *src, size_t bytes)
+                                    {
+                                        err = startupMemcpyAsyncOrSync(
+                                            dst,
+                                            src,
+                                            bytes,
+                                            async_upload_enabled,
+                                            upload.startup_h2d_stream,
+                                            &upload.startup_h2d_pinned_native_scales,
+                                            "ROCmQuantisedGemmKernel::ensureWeightsConverted",
+                                            "native_quantised_scales");
+                                        return err == hipSuccess;
+                                    });
+                                upload.d_native_quantised_scales = d_scales_tmp;
+                                if (scales_status == NativeQuantisedPrimaryPlaneUploadStatus::AllocationFailed)
                                 {
-                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-VNNI scales");
+                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-quantised scales");
                                     cleanup_startup_device_upload();
                                     cleanup_startup_async_resources();
                                     return;
                                 }
-                                upload.d_native_vnni_scales = d_scales_tmp;
-                                if (d_scales_tmp)
+                                if (scales_status == NativeQuantisedPrimaryPlaneUploadStatus::CopyFailed)
                                 {
-                                    err = startupMemcpyAsyncOrSync(
-                                        d_scales_tmp,
-                                        packed_->native_vnni_scales.data(),
-                                        scales_bytes,
-                                        async_upload_enabled,
-                                        upload.startup_h2d_stream,
-                                        &upload.startup_h2d_pinned_native_scales,
-                                        "ROCmQuantisedGemmKernel::ensureWeightsConverted",
-                                        "native_vnni_scales");
-                                    if (err != hipSuccess)
-                                    {
-                                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-VNNI scales: "
-                                                  << hipGetErrorString(err)
-                                                  << "; refusing alternate GEMM path");
-                                        cleanup_startup_device_upload();
-                                        cleanup_startup_async_resources();
-                                        return;
-                                    }
+                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised scales: "
+                                              << hipGetErrorString(err)
+                                              << "; refusing alternate GEMM path");
+                                    cleanup_startup_device_upload();
+                                    cleanup_startup_async_resources();
+                                    return;
                                 }
                             }
 
-                            if (upload.d_native_vnni_payload && upload.d_native_vnni_scales)
+                            if (upload.d_native_quantised_payload && upload.d_native_quantised_scales)
                             {
-                                LOG_DEBUG("[ROCmQuantisedGemmKernel] Uploaded native-VNNI payload="
-                                          << (packed_->native_vnni_payload.size() / 1024) << " KB scales="
-                                          << (packed_->native_vnni_scales.size() * 2 / 1024) << " KB");
+                                LOG_DEBUG("[ROCmQuantisedGemmKernel] Uploaded native-quantised payload="
+                                          << (packed_->native_quantised_payload.size() / 1024) << " KB scales="
+                                          << (packed_->native_quantised_scales.size() * 2 / 1024) << " KB");
                             }
 
                             // Allocate FP16 mins buffer (asymmetric formats: Q4_1, Q5_1)
-                            if (upload.d_native_vnni_payload && !packed_->native_vnni_mins.empty())
+                            if (upload.d_native_quantised_payload && !packed_->native_quantised_mins.empty())
                             {
-                                const size_t mins_bytes = packed_->native_vnni_mins.size() * sizeof(uint16_t);
+                                const size_t mins_bytes = packed_->native_quantised_mins.size() * sizeof(uint16_t);
                                 void *d_mins_tmp = nullptr;
                                 if (!rocmQuantGemm_allocInt8(
                                         reinterpret_cast<int8_t **>(&d_mins_tmp),
                                         mins_bytes,
                                         rocm_device_id_))
                                 {
-                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-VNNI mins");
+                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-quantised mins");
                                     cleanup_startup_device_upload();
                                     cleanup_startup_async_resources();
                                     return;
                                 }
-                                upload.d_native_vnni_mins = d_mins_tmp;
+                                upload.d_native_quantised_mins = d_mins_tmp;
                                 if (d_mins_tmp)
                                 {
                                     err = startupMemcpyAsyncOrSync(
                                         d_mins_tmp,
-                                        packed_->native_vnni_mins.data(),
+                                        packed_->native_quantised_mins.data(),
                                         mins_bytes,
                                         async_upload_enabled,
                                         upload.startup_h2d_stream,
                                         &upload.startup_h2d_pinned_native_mins,
                                         "ROCmQuantisedGemmKernel::ensureWeightsConverted",
-                                        "native_vnni_mins");
+                                        "native_quantised_mins");
                                     if (err != hipSuccess)
                                     {
-                                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-VNNI mins: "
+                                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised mins: "
                                                   << hipGetErrorString(err)
                                                   << "; refusing alternate GEMM path");
                                         cleanup_startup_device_upload();
@@ -5602,42 +2387,42 @@ namespace llaminar2
                                     }
                                     else
                                     {
-                                        LOG_DEBUG("[ROCmQuantisedGemmKernel] Uploaded native-VNNI mins="
+                                        LOG_DEBUG("[ROCmQuantisedGemmKernel] Uploaded native-quantised mins="
                                                   << (mins_bytes / 1024) << " KB");
                                     }
                                 }
                             }
 
                             // Allocate uint32 emins buffer (Q2_K only: packed {emin_lo, emin_hi} FP16)
-                            if (upload.d_native_vnni_payload && !packed_->native_vnni_emins.empty())
+                            if (upload.d_native_quantised_payload && !packed_->native_quantised_emins.empty())
                             {
-                                const size_t emins_bytes = packed_->native_vnni_emins.size() * sizeof(uint32_t);
+                                const size_t emins_bytes = packed_->native_quantised_emins.size() * sizeof(uint32_t);
                                 void *d_emins_tmp = nullptr;
                                 if (!rocmQuantGemm_allocInt8(
                                         reinterpret_cast<int8_t **>(&d_emins_tmp),
                                         emins_bytes,
                                         rocm_device_id_))
                                 {
-                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-VNNI emins");
+                                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-quantised emins");
                                     cleanup_startup_device_upload();
                                     cleanup_startup_async_resources();
                                     return;
                                 }
-                                upload.d_native_vnni_emins = d_emins_tmp;
+                                upload.d_native_quantised_emins = d_emins_tmp;
                                 if (d_emins_tmp)
                                 {
                                     err = startupMemcpyAsyncOrSync(
                                         d_emins_tmp,
-                                        packed_->native_vnni_emins.data(),
+                                        packed_->native_quantised_emins.data(),
                                         emins_bytes,
                                         async_upload_enabled,
                                         upload.startup_h2d_stream,
                                         &upload.startup_h2d_pinned_native_emins,
                                         "ROCmQuantisedGemmKernel::ensureWeightsConverted",
-                                        "native_vnni_emins");
+                                        "native_quantised_emins");
                                     if (err != hipSuccess)
                                     {
-                                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-VNNI emins: "
+                                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised emins: "
                                                   << hipGetErrorString(err)
                                                   << "; refusing alternate GEMM path");
                                         cleanup_startup_device_upload();
@@ -5646,14 +2431,14 @@ namespace llaminar2
                                     }
                                     else
                                     {
-                                        LOG_DEBUG("[ROCmQuantisedGemmKernel] Uploaded native-VNNI emins="
+                                        LOG_DEBUG("[ROCmQuantisedGemmKernel] Uploaded native-quantised emins="
                                                   << (emins_bytes / 1024) << " KB");
                                     }
                                 }
                             }
                         }
 
-                        if (packed_->int8_data_vnni.empty() && packed_->native_vnni_payload.empty())
+                        if (packed_->int8_data_vnni.empty() && packed_->native_quantised_payload.empty())
                         {
                             LOG_ERROR("[ROCmQuantisedGemmKernel] No VNNI layout available; refusing implicit CPU or alternate packing path.");
                             cleanup_startup_device_upload();
@@ -5694,27 +2479,27 @@ namespace llaminar2
                     auto &upload = upload_it->second;
                     packed_->d_int8_data_vnni = upload.d_int8_data_vnni;
                     packed_->d_scales = upload.d_scales;
-                    packed_->d_native_vnni_payload = upload.d_native_vnni_payload;
-                    packed_->d_native_vnni_scales = upload.d_native_vnni_scales;
-                    packed_->d_native_vnni_mins = upload.d_native_vnni_mins;
-                    packed_->d_native_vnni_emins = upload.d_native_vnni_emins;
+                    packed_->d_native_quantised_payload = upload.d_native_quantised_payload;
+                    packed_->d_native_quantised_scales = upload.d_native_quantised_scales;
+                    packed_->d_native_quantised_mins = upload.d_native_quantised_mins;
+                    packed_->d_native_quantised_emins = upload.d_native_quantised_emins;
                     packed_->uploaded = true;
                     packed_->rocm_device_id = rocm_device_id_;
 
                     // Point impl_ to packed_ device pointers
                     impl_->d_weights_int8_vnni = upload.d_int8_data_vnni;
                     impl_->d_scales_B = upload.d_scales;
-                    impl_->d_weights_native_vnni = upload.d_native_vnni_payload;
-                    impl_->d_weights_native_scales = upload.d_native_vnni_scales;
-                    impl_->d_weights_native_mins = upload.d_native_vnni_mins;
-                    impl_->d_weights_native_emins = upload.d_native_vnni_emins;
-                    impl_->native_vnni_codebook_id = packed_->native_vnni_codebook_id;
-                    impl_->native_vnni_blocks_per_row = packed_->native_vnni_blocks_per_row;
+                    impl_->d_weights_native_quantised = upload.d_native_quantised_payload;
+                    impl_->d_weights_native_scales = upload.d_native_quantised_scales;
+                    impl_->d_weights_native_mins = upload.d_native_quantised_mins;
+                    impl_->d_weights_native_emins = upload.d_native_quantised_emins;
+                    impl_->native_quantised_codebook_id = packed_->native_quantised_codebook_id;
+                    impl_->native_quantised_blocks_per_row = packed_->native_quantised_blocks_per_row;
                     impl_->native_source_identity = packed_->native_source_identity;
-                    impl_->has_native_vnni = (upload.d_native_vnni_payload != nullptr && upload.d_native_vnni_scales != nullptr);
+                    impl_->has_native_quantised = (upload.d_native_quantised_payload != nullptr && upload.d_native_quantised_scales != nullptr);
                     impl_->startup_h2d_pinned_scales = upload.startup_h2d_pinned_scales;
                     impl_->startup_h2d_pinned_vnni = upload.startup_h2d_pinned_vnni;
-                    impl_->startup_h2d_pinned_native_vnni = upload.startup_h2d_pinned_native_vnni;
+                    impl_->startup_h2d_pinned_native_quantised = upload.startup_h2d_pinned_native_quantised;
                     impl_->startup_h2d_pinned_native_scales = upload.startup_h2d_pinned_native_scales;
                     impl_->startup_h2d_pinned_native_mins = upload.startup_h2d_pinned_native_mins;
                     impl_->startup_h2d_pinned_native_emins = upload.startup_h2d_pinned_native_emins;
@@ -5732,21 +2517,21 @@ namespace llaminar2
                         packed_->int8_data.capacity() +
                         packed_->int8_data_vnni.capacity() +
                         packed_->scales.capacity() * sizeof(float) +
-                        packed_->native_vnni_payload.capacity() +
-                        packed_->native_vnni_scales.capacity() * sizeof(uint16_t) +
-                        packed_->native_vnni_mins.capacity() * sizeof(uint16_t);
+                        packed_->native_quantised_payload.capacity() +
+                        packed_->native_quantised_scales.capacity() * sizeof(uint16_t) +
+                        packed_->native_quantised_mins.capacity() * sizeof(uint16_t);
                     packed_->int8_data.clear();
                     packed_->int8_data.shrink_to_fit();
                     packed_->int8_data_vnni.clear();
                     packed_->int8_data_vnni.shrink_to_fit();
                     packed_->scales.clear();
                     packed_->scales.shrink_to_fit();
-                    packed_->native_vnni_payload.clear();
-                    packed_->native_vnni_payload.shrink_to_fit();
-                    packed_->native_vnni_scales.clear();
-                    packed_->native_vnni_scales.shrink_to_fit();
-                    packed_->native_vnni_mins.clear();
-                    packed_->native_vnni_mins.shrink_to_fit();
+                    packed_->native_quantised_payload.clear();
+                    packed_->native_quantised_payload.shrink_to_fit();
+                    packed_->native_quantised_scales.clear();
+                    packed_->native_quantised_scales.shrink_to_fit();
+                    packed_->native_quantised_mins.clear();
+                    packed_->native_quantised_mins.shrink_to_fit();
                     if (freed_bytes > 0)
                     {
                         LOG_DEBUG("[ROCmQuantisedGemmKernel] Released host packing buffers: "
@@ -5772,7 +2557,7 @@ namespace llaminar2
             }
 
             // Legacy path: upload the packed layouts produced by packWeightsToROCm.
-            // INT8 formats provide VNNI + scales; native-VNNI formats provide
+            // INT8 formats provide VNNI + scales; native-quantised formats provide
             // payload + per-block metadata for the dedicated native kernels.
             rocmQuantGemm_setDevice(rocm_device_id_);
 
@@ -5819,103 +2604,113 @@ namespace llaminar2
                 }
             }
 
-            // Upload native-VNNI payload + metadata when present.
-            if (!host_packed.native_vnni_payload.empty() && !host_packed.native_vnni_scales.empty())
+            // Upload native-quantised payload + metadata when present.
+            if (!host_packed.native_quantised_payload.empty() && !host_packed.native_quantised_scales.empty())
             {
-                if (!rocmQuantGemm_allocInt8(reinterpret_cast<int8_t **>(&impl_->d_weights_native_vnni),
-                                             host_packed.native_vnni_payload.size(),
+                if (!rocmQuantGemm_allocInt8(reinterpret_cast<int8_t **>(&impl_->d_weights_native_quantised),
+                                             host_packed.native_quantised_payload.size(),
                                              rocm_device_id_))
                 {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to alloc native-VNNI payload");
+                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to alloc native-quantised payload");
                     return;
                 }
 
-                err = hipMemcpy(impl_->d_weights_native_vnni,
-                                host_packed.native_vnni_payload.data(),
-                                host_packed.native_vnni_payload.size() * sizeof(uint8_t),
+                err = hipMemcpy(impl_->d_weights_native_quantised,
+                                host_packed.native_quantised_payload.data(),
+                                host_packed.native_quantised_payload.size() * sizeof(uint8_t),
                                 hipMemcpyHostToDevice);
                 if (err != hipSuccess)
                 {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-VNNI payload: "
+                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised payload: "
                               << hipGetErrorString(err));
                     return;
                 }
 
-                const size_t native_scales_bytes = host_packed.native_vnni_scales.size() * sizeof(uint16_t);
-                if (!rocmQuantGemm_allocInt8(
-                        reinterpret_cast<int8_t **>(&impl_->d_weights_native_scales),
-                        native_scales_bytes,
-                        rocm_device_id_))
+                // Shared primary-plane uploader (see the startup upload above).
+                void *d_native_scales = nullptr;
+                const auto native_scales_status = uploadNativeQuantisedPrimaryPlane(
+                    host_packed.native_quantised_codebook_id,
+                    static_cast<size_t>(host_packed.N) * host_packed.native_quantised_blocks_per_row, 1,
+                    host_packed.native_quantised_scales.data(),
+                    host_packed.native_quantised_scales.size() * sizeof(uint16_t), &d_native_scales,
+                    [&](size_t bytes) -> void *
+                    {
+                        void *slab = nullptr;
+                        return rocmQuantGemm_allocInt8(reinterpret_cast<int8_t **>(&slab), bytes, rocm_device_id_)
+                                   ? slab : nullptr;
+                    },
+                    [&](void *dst, const void *src, size_t bytes)
+                    {
+                        err = hipMemcpy(dst, src, bytes, hipMemcpyHostToDevice);
+                        return err == hipSuccess;
+                    });
+                impl_->d_weights_native_scales = d_native_scales;
+                if (native_scales_status == NativeQuantisedPrimaryPlaneUploadStatus::AllocationFailed)
                 {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-VNNI scales");
+                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-quantised scales");
                     return;
                 }
-
-                err = hipMemcpy(impl_->d_weights_native_scales,
-                                host_packed.native_vnni_scales.data(),
-                                native_scales_bytes,
-                                hipMemcpyHostToDevice);
-                if (err != hipSuccess)
+                if (native_scales_status == NativeQuantisedPrimaryPlaneUploadStatus::CopyFailed)
                 {
-                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-VNNI scales: "
+                    LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised scales: "
                               << hipGetErrorString(err));
                     return;
                 }
 
-                if (!host_packed.native_vnni_mins.empty())
+                if (!host_packed.native_quantised_mins.empty())
                 {
-                    const size_t native_mins_bytes = host_packed.native_vnni_mins.size() * sizeof(uint16_t);
+                    const size_t native_mins_bytes = host_packed.native_quantised_mins.size() * sizeof(uint16_t);
                     if (!rocmQuantGemm_allocInt8(
                             reinterpret_cast<int8_t **>(&impl_->d_weights_native_mins),
                             native_mins_bytes,
                             rocm_device_id_))
                     {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-VNNI mins");
+                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-quantised mins");
                         return;
                     }
 
                     err = hipMemcpy(impl_->d_weights_native_mins,
-                                    host_packed.native_vnni_mins.data(),
+                                    host_packed.native_quantised_mins.data(),
                                     native_mins_bytes,
                                     hipMemcpyHostToDevice);
                     if (err != hipSuccess)
                     {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-VNNI mins: "
+                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised mins: "
                                   << hipGetErrorString(err));
                         return;
                     }
                 }
 
-                if (!host_packed.native_vnni_emins.empty())
+                if (!host_packed.native_quantised_emins.empty())
                 {
-                    const size_t native_emins_bytes = host_packed.native_vnni_emins.size() * sizeof(uint32_t);
+                    const size_t native_emins_bytes = host_packed.native_quantised_emins.size() * sizeof(uint32_t);
                     if (!rocmQuantGemm_allocInt8(
                             reinterpret_cast<int8_t **>(&impl_->d_weights_native_emins),
                             native_emins_bytes,
                             rocm_device_id_))
                     {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-VNNI emins");
+                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to allocate native-quantised emins");
                         return;
                     }
 
                     err = hipMemcpy(impl_->d_weights_native_emins,
-                                    host_packed.native_vnni_emins.data(),
+                                    host_packed.native_quantised_emins.data(),
                                     native_emins_bytes,
                                     hipMemcpyHostToDevice);
                     if (err != hipSuccess)
                     {
-                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-VNNI emins: "
+                        LOG_ERROR("[ROCmQuantisedGemmKernel] Failed to upload native-quantised emins: "
                                   << hipGetErrorString(err));
                         return;
                     }
                 }
 
-                impl_->native_vnni_codebook_id = host_packed.native_vnni_codebook_id;
-                impl_->native_vnni_blocks_per_row = host_packed.native_vnni_blocks_per_row;
+                impl_->native_quantised_codebook_id = host_packed.native_quantised_codebook_id;
+                impl_->native_quantised_blocks_per_row = host_packed.native_quantised_blocks_per_row;
                 impl_->native_source_identity = host_packed.native_source_identity;
             }
 
-            impl_->has_native_vnni = (impl_->d_weights_native_vnni != nullptr &&
+            impl_->has_native_quantised = (impl_->d_weights_native_quantised != nullptr &&
                                       impl_->d_weights_native_scales != nullptr);
 
             impl_->owns_weight_memory = true; // We now own the device memory
@@ -5973,7 +2768,7 @@ namespace llaminar2
                 throw std::runtime_error(
                     "[ROCmQuantisedGemmKernel] Workspace missing required buffer: ACC_INT32");
             }
-            // Shared FP32 temp buffers (used by serial paths only)
+            // Persistent FP32 temporaries also own grouped verifier combine/copy.
             if (!workspace_->hasBuffer(GemmWorkspaceBuffers::TEMP_A_FP32))
             {
                 throw std::runtime_error(
@@ -6048,6 +2843,10 @@ namespace llaminar2
             int m, int n, int k,
             float alpha, float beta)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             // TODO: Implement in Phase 5
             return false;
         }
@@ -6056,6 +2855,10 @@ namespace llaminar2
             const Q8_1Block *d_A_q8, Q8_1Block *d_C_q8,
             int m, int n, int k)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             // TODO: Implement in Phase 5
             return false;
         }
@@ -6069,15 +2872,6 @@ namespace llaminar2
             bool hipOps_swiglu_fp32(
                 const float *gate, const float *up, float *output,
                 int size, int device_idx, void *stream);
-            bool hipOps_fused_swiglu_quantize_blockwise(
-                const float *gate, const float *up,
-                int8_t *A_int8, float *scales_A_blockwise,
-                int M, int K, int device_idx, void *stream);
-            bool hipOps_fused_swiglu_quantize_blockwise_with_sums(
-                const float *gate, const float *up,
-                int8_t *A_int8, float *scales_A_blockwise,
-                int32_t *sums_A_blockwise,
-                int M, int K, int device_idx, void *stream);
         }
 
         bool ROCmQuantisedGemmKernel::multiply_tensor_with_fused_swiglu(
@@ -6088,6 +2882,10 @@ namespace llaminar2
             float alpha, float beta,
             DeviceWorkspaceManager *workspace)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             (void)requireGPUStream();
 
             DeviceWorkspaceManager *ws = workspace ? workspace : workspace_;
@@ -6145,6 +2943,8 @@ namespace llaminar2
             }
 
             ensureWeightsConverted();
+            if (currentProjectionRowWork(m) && (!impl_ || !impl_->has_native_quantised))
+                throw std::invalid_argument("Decode projection work requires the prepared all-codebook NativeQuantised route");
             validateWorkspace();
 
             if (!impl_)
@@ -6154,7 +2954,7 @@ namespace llaminar2
                 return false;
             }
 
-            if (m > 1)
+            if (m > 1 || countedVerifierRows(m))
             {
                 // M>1 PREFILL: Fused SwiGLU + blockwise quantize → INT8 GEMM
                 if (!impl_->d_A_int8 || !impl_->d_scales_A_blockwise)
@@ -6166,15 +2966,15 @@ namespace llaminar2
 
                 // Step 1: Fused SwiGLU + blockwise quantize → d_A_int8 + d_scales_A_blockwise
                 const bool needs_block_sums =
-                    g_rocm_native_vnni_decode_equivalent_scope &&
-                    impl_->has_native_vnni && m >= 2 && (k % 32) == 0;
+                    g_rocm_native_quantised_decode_equivalent_scope &&
+                    impl_->has_native_quantised && (m >= 2 || countedVerifierRows(m)) && (k % 32) == 0;
                 const bool swiglu_quant_ok = needs_block_sums
-                    ? hipOps_fused_swiglu_quantize_blockwise_with_sums(
+                    ? hipOps_fused_swiglu_quantize_blockwise_with_sumsScoped(
                           d_gate, d_up,
                           impl_->d_A_int8, impl_->d_scales_A_blockwise,
                           impl_->d_sums_A_blockwise,
                           m, k, rocm_device_id_, gpu_stream_)
-                    : hipOps_fused_swiglu_quantize_blockwise(
+                    : hipOps_fused_swiglu_quantize_blockwiseScoped(
                           d_gate, d_up,
                           impl_->d_A_int8, impl_->d_scales_A_blockwise,
                           m, k, rocm_device_id_, gpu_stream_);
@@ -6185,55 +2985,53 @@ namespace llaminar2
                     return false;
                 }
 
-                // Step 2: Native-VNNI grouped verifier path. Once the explicit
+                // Step 2: NativeQuantised grouped verifier path. Once the explicit
                 // verifier API selects this route, runtime M must stay on the
                 // grouped decode-equivalent kernel instead of generic prefill.
                 const bool supports_native_small_m =
-                    g_rocm_native_vnni_decode_equivalent_scope &&
-                    impl_->has_native_vnni && m >= 2 &&
+                    g_rocm_native_quantised_decode_equivalent_scope &&
+                    impl_->has_native_quantised && (m >= 2 || countedVerifierRows(m)) &&
                     alpha == 1.0f && beta == 0.0f;
                 if (supports_native_small_m)
                 {
                     if ((k % 32) != 0)
                     {
                         LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor_with_fused_swiglu] "
-                                  "Native-VNNI fused SwiGLU small-M verifier requires K multiple of 32, got M="
+                                  "NativeQuantised fused SwiGLU small-M verifier requires K multiple of 32, got M="
                                   << m << " K=" << k);
                         return false;
                     }
 
                     if (!impl_->d_scatter_partial ||
-                        !impl_->d_weights_native_vnni ||
+                        !impl_->d_weights_native_quantised ||
                         !impl_->d_weights_native_scales)
                     {
                         LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor_with_fused_swiglu] "
-                                  "Native-VNNI fused SwiGLU small-M verifier missing graph-native buffers"
-                                  << " weights=" << static_cast<const void *>(impl_->d_weights_native_vnni)
+                                  "NativeQuantised fused SwiGLU small-M verifier missing graph-native buffers"
+                                  << " weights=" << static_cast<const void *>(impl_->d_weights_native_quantised)
                                   << " scales=" << static_cast<const void *>(impl_->d_weights_native_scales)
                                   << " partial=" << static_cast<const void *>(impl_->d_scatter_partial));
                         return false;
                     }
 
-                    if (!rocmGemv_native_vnni_small_m_fp32_with_sums_policy(
+                    if (!rocmGemv_native_quantised_small_m_fp32_with_sums_policy(
                             impl_->d_A_int8,
-                            impl_->d_weights_native_vnni,
-                            impl_->d_weights_native_scales,
-                            impl_->d_weights_native_mins,
-                            impl_->d_weights_native_emins,
+                            impl_->d_weights_native_quantised,
+                            impl_->nativeMetadataPlanes(),
                             d_C,
                             impl_->d_scales_A_blockwise,
                             impl_->d_sums_A_blockwise,
                             impl_->d_scatter_partial,
                             m, n, k,
-                            impl_->native_vnni_codebook_id,
-                            requireNativeVNNIArithmeticPolicyCodebook(
-                                impl_->native_vnni_codebook_id,
+                            impl_->native_quantised_codebook_id,
+                            requireNativeQuantisedArithmeticPolicyCodebook(
+                                impl_->native_quantised_codebook_id,
                                 impl_->native_source_identity),
                             rocm_device_id_, gpu_stream_,
                             VerifierKernelModeScope::rowsFor(m)))
                     {
                         LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_tensor_with_fused_swiglu] "
-                                  "Native-VNNI fused SwiGLU small-M verifier GEMV failed");
+                                  "NativeQuantised fused SwiGLU small-M verifier GEMV failed");
                         return false;
                     }
 
@@ -6241,26 +3039,26 @@ namespace llaminar2
                     {
                         PerfStatsCollector::addCounter(
                             "kernel",
-                            "rocm_native_vnni_small_m_calls",
+                            "rocm_native_quantised_small_m_calls",
                             1.0,
                             "gemm",
                             "rocm:" + std::to_string(rocm_device_id_),
                             PerfStatsCollector::Tags{
                                 {"m", std::to_string(m)},
-                                {"codebook", std::to_string(static_cast<int>(impl_->native_vnni_codebook_id))},
+                                {"codebook", std::to_string(static_cast<int>(impl_->native_quantised_codebook_id))},
                                 {"n", std::to_string(n)},
                                 {"k", std::to_string(k)},
                                 {"source", "fused_swiglu"}});
 
                         PerfStatsCollector::addCounter(
                             "kernel",
-                            "rocm_native_vnni_small_m_rows",
+                            "rocm_native_quantised_small_m_rows",
                             static_cast<double>(m),
                             "gemm",
                             "rocm:" + std::to_string(rocm_device_id_),
                             PerfStatsCollector::Tags{
                                 {"m", std::to_string(m)},
-                                {"codebook", std::to_string(static_cast<int>(impl_->native_vnni_codebook_id))},
+                                {"codebook", std::to_string(static_cast<int>(impl_->native_quantised_codebook_id))},
                                 {"n", std::to_string(n)},
                                 {"k", std::to_string(k)},
                                 {"source", "fused_swiglu"}});
@@ -6271,24 +3069,27 @@ namespace llaminar2
                 }
 
                 // Step 2 fallback for non-small-M prefill shapes.
-                if (impl_->has_native_vnni && alpha == 1.0f && beta == 0.0f)
+                if (impl_->has_native_quantised && alpha == 1.0f && beta == 0.0f)
                 {
-                    const uint8_t cb_id = impl_->native_vnni_codebook_id;
-                    if (rocmGemm_native_vnni_fp32_with_policy(
+                    const uint8_t cb_id = impl_->native_quantised_codebook_id;
+                    float *d_gsk_partials = (impl_->d_C_fp32 && d_C != impl_->d_C_fp32) ? impl_->d_C_fp32 : nullptr;
+                    const size_t gsk_partials_bytes = (d_gsk_partials && workspace_)
+                        ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                    const int *d_live_rows = activePrefillLiveRowsPtr(m);
+                    if (rocmGemm_native_quantised_fp32_with_policy_ex(
                             impl_->d_A_int8,
-                            impl_->d_weights_native_vnni,
-                            impl_->d_weights_native_scales,
-                            impl_->d_weights_native_mins,
-                            impl_->d_weights_native_emins,
+                            impl_->d_weights_native_quantised,
+                            impl_->nativeMetadataPlanes(),
                             d_C,
                             impl_->d_scales_A,
                             impl_->d_scales_A_blockwise,
                             m, n, k,
                             cb_id,
-                            requireNativeVNNIArithmeticPolicyCodebook(
+                            requireNativeQuantisedArithmeticPolicyCodebook(
                                 cb_id,
                                 impl_->native_source_identity),
-                            rocm_device_id_, gpu_stream_))
+                            rocm_device_id_, gpu_stream_,
+                            d_gsk_partials, gsk_partials_bytes, d_live_rows))
                     {
                         publishROCmTensorWrite(*output, rocm_device_id_, gpu_stream_);
                         return true;
@@ -6349,6 +3150,161 @@ namespace llaminar2
             }
         }
 
+        bool ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down(
+            const TensorBase *input,
+            ROCmQuantisedGemmKernel *gate_kernel,
+            ROCmQuantisedGemmKernel *up_kernel,
+            TensorBase *output,
+            int m, int d_model, int intermediate,
+            DeviceWorkspaceManager *workspace,
+            bool &executed)
+        {
+            executed = false;
+            if (!input || !gate_kernel || !up_kernel || !output ||
+                m < 32 || d_model <= 0 || intermediate <= 0 ||
+                (d_model % 32) != 0 || (intermediate % 32) != 0 ||
+                intermediate > d_model ||
+                VerifierKernelModeScope::active() ||
+                currentProjectionRowWork(m) ||
+                gate_kernel->rocm_device_id_ != rocm_device_id_ ||
+                up_kernel->rocm_device_id_ != rocm_device_id_)
+                return true;
+            if (rocm::nativeQuantisedHardwareForDevice(rocm_device_id_).architecture.major >= 11)
+                return true;
+
+            (void)requireGPUStream();
+            DeviceWorkspaceManager *ws = workspace ? workspace : workspace_;
+            DeviceWorkspaceManager *saved_workspace = workspace_;
+            if (ws && ws != workspace_)
+                workspace_ = ws;
+            auto restore_workspace = [&](void *) {
+                if (ws && ws != saved_workspace)
+                    workspace_ = saved_workspace;
+            };
+            std::unique_ptr<void, decltype(restore_workspace)> workspace_restore_guard(
+                (ws && ws != saved_workspace) ? static_cast<void *>(this) : nullptr,
+                restore_workspace);
+
+            gate_kernel->ensureWeightsConverted();
+            up_kernel->ensureWeightsConverted();
+            ensureWeightsConverted();
+            validateWorkspace();
+
+            if (!impl_ || !gate_kernel->impl_ || !up_kernel->impl_ ||
+                !impl_->has_native_quantised ||
+                !gate_kernel->impl_->has_native_quantised ||
+                !up_kernel->impl_->has_native_quantised ||
+                gate_kernel->impl_->native_quantised_codebook_id != 19 ||
+                up_kernel->impl_->native_quantised_codebook_id != 19 ||
+                !impl_->d_A_int8 || !impl_->d_scales_A_blockwise || !impl_->d_C_fp32 ||
+                !gate_kernel->impl_->d_weights_native_quantised ||
+                !gate_kernel->impl_->d_weights_native_scales ||
+                !up_kernel->impl_->d_weights_native_quantised ||
+                !up_kernel->impl_->d_weights_native_scales)
+                return true;
+
+            const uint8_t gate_policy = requireNativeQuantisedArithmeticPolicyCodebook(
+                19, gate_kernel->impl_->native_source_identity);
+            const uint8_t up_policy = requireNativeQuantisedArithmeticPolicyCodebook(
+                19, up_kernel->impl_->native_source_identity);
+            if (gate_policy != up_policy)
+                return true;
+
+            const auto *fp32_in = dynamic_cast<const FP32Tensor *>(input);
+            if (!fp32_in || !fp32_in->gpu_data_ptr() || !output->gpu_data_ptr())
+                return true;
+
+            float *d_gsk_partials = (output->gpu_data_ptr() != impl_->d_C_fp32) ? impl_->d_C_fp32 : nullptr;
+            const size_t gsk_partials_bytes = (d_gsk_partials && workspace_)
+                ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+            if (!d_gsk_partials || gsk_partials_bytes == 0 ||
+                ((reinterpret_cast<std::uintptr_t>(impl_->d_A_int8) |
+                  reinterpret_cast<std::uintptr_t>(gate_kernel->impl_->d_weights_native_quantised) |
+                  reinterpret_cast<std::uintptr_t>(up_kernel->impl_->d_weights_native_quantised) |
+                  reinterpret_cast<std::uintptr_t>(d_gsk_partials)) & 15u) != 0u)
+                return true;
+
+            int serial_m1_kblocks = 1;
+            if (!rocmGemv_native_quantised_query_serial_m1_config_with_policy(
+                    gate_policy, intermediate, d_model,
+                    &serial_m1_kblocks, nullptr) ||
+                serial_m1_kblocks < 1)
+                return true;
+            const int bpr = d_model / 32;
+            const int bpp = (bpr + serial_m1_kblocks - 1) / serial_m1_kblocks;
+            const int actual_parts = (bpr + bpp - 1) / bpp;
+            const size_t row_bytes =
+                static_cast<size_t>(actual_parts) * static_cast<size_t>(2 * intermediate) * sizeof(float);
+            const size_t max_rows = (row_bytes > 0) ? (gsk_partials_bytes / row_bytes) : 0;
+            const int gsk_mt = (m > 128 && max_rows >= 64) ? 64 : 32;
+            const size_t chunk_cap = (max_rows >= static_cast<size_t>(gsk_mt))
+                ? std::min(static_cast<size_t>(m), (max_rows / static_cast<size_t>(gsk_mt)) * static_cast<size_t>(gsk_mt))
+                : 0;
+            const int num_chunks = (chunk_cap > 0)
+                ? static_cast<int>((static_cast<size_t>(m) + chunk_cap - 1) / chunk_cap)
+                : 0;
+            if (num_chunks < 1 || num_chunks > 4)
+                return true;
+
+            // Admitted: execute the complete fused Gate+Up+SwiGLU-Q8+Down pipeline.
+            executed = true;
+            const DeviceId target_device = DeviceId::rocm(rocm_device_id_);
+            TransferEngine::requireDeviceInput(const_cast<TensorBase *>(input), target_device, gpu_stream_);
+            TransferEngine::requireDeviceOutput(output, target_device, gpu_stream_);
+
+            const float *d_input = static_cast<const float *>(input->gpu_data_ptr());
+            float *d_C = static_cast<float *>(output->gpu_data_ptr());
+            if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
+                    const_cast<float *>(d_input),
+                    impl_->d_A_int8,
+                    impl_->d_scales_A_blockwise,
+                    m, d_model, rocm_device_id_, gpu_stream_))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down] Blockwise quantization failed");
+                return false;
+            }
+
+            const int *d_live_rows = activePrefillLiveRowsPtr(m);
+            if (!rocmGemm_native_quantised_dual_q8_swiglu_quantize(
+                    impl_->d_A_int8,
+                    impl_->d_scales_A_blockwise,
+                    gate_kernel->impl_->d_weights_native_quantised,
+                    gate_kernel->impl_->d_weights_native_scales,
+                    up_kernel->impl_->d_weights_native_quantised,
+                    up_kernel->impl_->d_weights_native_scales,
+                    impl_->d_A_int8,
+                    impl_->d_scales_A_blockwise,
+                    d_gsk_partials, gsk_partials_bytes,
+                    m, intermediate, d_model,
+                    gate_policy, rocm_device_id_, gpu_stream_, d_live_rows))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down] Dual Q8 Gate+Up+SwiGLU kernel failed");
+                return false;
+            }
+
+            const uint8_t down_cb = impl_->native_quantised_codebook_id;
+            if (!rocmGemm_native_quantised_fp32_with_policy_ex(
+                    impl_->d_A_int8,
+                    impl_->d_weights_native_quantised,
+                    impl_->nativeMetadataPlanes(),
+                    d_C,
+                    impl_->d_scales_A,
+                    impl_->d_scales_A_blockwise,
+                    m, d_model, intermediate,
+                    down_cb,
+                    requireNativeQuantisedArithmeticPolicyCodebook(
+                        down_cb, impl_->native_source_identity),
+                    rocm_device_id_, gpu_stream_,
+                    d_gsk_partials, gsk_partials_bytes, d_live_rows))
+            {
+                LOG_ERROR("[ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down] Down NativeQuantised GEMM failed");
+                return false;
+            }
+
+            publishROCmTensorWrite(*output, rocm_device_id_, gpu_stream_);
+            return true;
+        }
+
         bool ROCmQuantisedGemmKernel::multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
             const TensorBase *gate,
             const TensorBase *up,
@@ -6365,6 +3321,14 @@ namespace llaminar2
                 return false;
             }
             auto decode_equivalent_dispatch = beginVerifierDecodeEquivalentScope();
+            std::optional<NativeQuantisedVerifierOperation> operation;
+            const int policy_n = rocmGemv_native_quantised_get_serial_partition_n();
+            if (impl_ && impl_->has_native_quantised && output && !output->isMapped() &&
+                n == static_cast<int>(N_) && k == static_cast<int>(K_) &&
+                alpha == 1.0f && beta == 0.0f && (policy_n <= 0 || policy_n == n))
+                operation = NativeQuantisedVerifierOperation{NativeQuantisedVerifierOperationKind::SwiGLUDown,
+                    rocm_device_id_, m, n, k, impl_->d_weights_native_quantised, impl_->native_source_identity};
+            const ScopedNativeQuantisedVerifierOperation original_operation(operation);
             return multiply_tensor_with_fused_swiglu(
                 gate, up, output, m, n, k, alpha, beta, workspace);
         }
@@ -6374,6 +3338,10 @@ namespace llaminar2
             int m, int n, int k,
             float alpha, float beta)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             return multiply_fp32_to_fp32_with_bias(d_A, d_C, nullptr, m, n, k, alpha, beta);
         }
 
@@ -6382,6 +3350,10 @@ namespace llaminar2
             int m, int n, int k,
             float alpha, float beta)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             (void)requireGPUStream();
 
             LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] m=" << m << " n=" << n << " k=" << k
@@ -6391,13 +3363,15 @@ namespace llaminar2
                                                                                       << " d_bias=" << static_cast<const void *>(d_bias));
 
             // DECODE FAST PATH: M=1 GEMV with fused bias
-            if (m == 1)
+            if (m == 1 && !countedVerifierRows(m))
             {
                 ensureWeightsConverted();
+            if (currentProjectionRowWork(m) && (!impl_ || !impl_->has_native_quantised))
+                throw std::invalid_argument("Decode projection work requires the prepared all-codebook NativeQuantised route");
                 // Option B: weights are VNNI and/or ratio-VNNI on device
                 int8_t *d_vnni = impl_ ? impl_->d_weights_int8_vnni : nullptr;
                 float *d_s = packed_ ? packed_->d_scales : (impl_ ? impl_->d_scales_B : nullptr);
-                if ((impl_ && impl_->has_native_vnni) || (d_vnni && d_s))
+                if ((impl_ && impl_->has_native_quantised) || (d_vnni && d_s))
                 {
                     LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] GEMV fast path M=1 +bias");
 
@@ -6409,35 +3383,33 @@ namespace llaminar2
 
                     validateWorkspace();
 
-                    // Native-VNNI path: lossless Q4/IQ4 decode, FP16 block scales, then optional alpha/beta/bias epilogue.
-                    if (impl_->has_native_vnni)
+                    // NativeQuantised path: lossless Q4/IQ4 decode, typed block metadata, then optional alpha/beta/bias epilogue.
+                    if (impl_->has_native_quantised)
                     {
-                        if (!rocmQuantGemm_quantizeActivationsBlockwise(
+                        if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
                                 d_A, impl_->d_A_int8, impl_->d_scales_A_blockwise, m, k, rocm_device_id_, gpu_stream_))
                         {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] Native-VNNI blockwise activation quantization failed");
+                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] NativeQuantised blockwise activation quantization failed");
                             return false;
                         }
 
                         float *d_native_output = (beta != 0.0f) ? impl_->d_C_fp32 : d_C;
-                        if (!rocmGemv_native_vnni_fp32_with_policy(
+                        if (!rocmGemv_native_quantised_fp32_with_policy(
                                 impl_->d_A_int8,
-                                impl_->d_weights_native_vnni,
-                                impl_->d_weights_native_scales,
-                                impl_->d_weights_native_mins,
-                                impl_->d_weights_native_emins,
+                                impl_->d_weights_native_quantised,
+                                impl_->nativeMetadataPlanes(),
                                 d_native_output,
                                 impl_->d_scales_A,
                                 impl_->d_scatter_partial,
                                 n, k,
-                                impl_->native_vnni_codebook_id,
-                                requireNativeVNNIArithmeticPolicyCodebook(
-                                    impl_->native_vnni_codebook_id,
+                                impl_->native_quantised_codebook_id,
+                                requireNativeQuantisedArithmeticPolicyCodebook(
+                                    impl_->native_quantised_codebook_id,
                                     impl_->native_source_identity),
                                 rocm_device_id_, gpu_stream_,
                                 impl_->d_scales_A_blockwise))
                         {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] Native-VNNI GEMV failed");
+                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] NativeQuantised GEMV failed");
                             return false;
                         }
 
@@ -6455,7 +3427,7 @@ namespace llaminar2
                                     rocm_device_id_,
                                     gpu_stream_))
                             {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] Native-VNNI beta epilogue failed");
+                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] NativeQuantised beta epilogue failed");
                                 return false;
                             }
                         }
@@ -6470,7 +3442,7 @@ namespace llaminar2
                                     rocm_device_id_,
                                     gpu_stream_))
                             {
-                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] Native-VNNI epilogue failed");
+                                LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] NativeQuantised epilogue failed");
                                 return false;
                             }
                         }
@@ -6481,7 +3453,7 @@ namespace llaminar2
                     // Bias handled inside scatter reduce kernel
                     if (alpha == 1.0f && beta == 0.0f && d_vnni)
                     {
-                        if (!rocmQuantGemm_quantizeActivationsBlockwise(
+                        if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
                                 d_A, impl_->d_A_int8, impl_->d_scales_A_blockwise, m, k, rocm_device_id_, gpu_stream_))
                         {
                             LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] INT8 blockwise activation quantization failed");
@@ -6508,7 +3480,7 @@ namespace llaminar2
                     }
 
                     // Fallback: blockwise quantize → blockwise GEMV for non-standard alpha/beta
-                    if (!rocmQuantGemm_quantizeActivationsBlockwise(
+                    if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
                             d_A, impl_->d_A_int8, impl_->d_scales_A_blockwise, m, k, rocm_device_id_, gpu_stream_))
                     {
                         LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] Activation quantization failed");
@@ -6566,41 +3538,46 @@ namespace llaminar2
 
             // Ensure weights converted and validate workspace
             ensureWeightsConverted();
+            if (currentProjectionRowWork(m) && (!impl_ || !impl_->has_native_quantised))
+                throw std::invalid_argument("Decode projection work requires the prepared all-codebook NativeQuantised route");
             validateWorkspace();
 
             // Step 1: Quantize FP32 activations to INT8 (blockwise)
-            if (!rocmQuantGemm_quantizeActivationsBlockwise(
+            if (!rocmQuantGemm_quantizeActivationsBlockwiseScoped(
                     d_A, impl_->d_A_int8, impl_->d_scales_A_blockwise, m, k, rocm_device_id_, gpu_stream_))
             {
                 LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] Blockwise activation quantization failed");
                 return false;
             }
 
-            // Step 1b: Try native-VNNI GEMM (halved HBM bandwidth, no epilogue)
-            // Same pattern as multiply_tensor and multiply_fp32_to_fp32: native-VNNI
+            // Step 1b: Try native-quantised GEMM (halved HBM bandwidth, no epilogue)
+            // Same pattern as multiply_tensor and multiply_fp32_to_fp32: native-quantised
             // produces final FP32 output with per-block scales applied inline.
             // Bias is applied via a lightweight biasAdd kernel after the GEMM.
-            if (m > 1 && impl_->has_native_vnni && alpha == 1.0f && beta == 0.0f)
+            if (m > 1 && impl_->has_native_quantised && alpha == 1.0f && beta == 0.0f)
             {
-                const uint8_t cb_id = impl_->native_vnni_codebook_id;
-                if (rocmGemm_native_vnni_fp32_with_policy(
+                const uint8_t cb_id = impl_->native_quantised_codebook_id;
+                float *d_gsk_partials = (impl_->d_C_fp32 && d_C != impl_->d_C_fp32) ? impl_->d_C_fp32 : nullptr;
+                const size_t gsk_partials_bytes = (d_gsk_partials && workspace_)
+                    ? workspace_->getBufferSize(GemmWorkspaceBuffers::TEMP_C_FP32) : 0;
+                const int *d_live_rows = activePrefillLiveRowsPtr(m);
+                if (rocmGemm_native_quantised_fp32_with_policy_ex(
                         impl_->d_A_int8,
-                        impl_->d_weights_native_vnni,
-                        impl_->d_weights_native_scales,
-                        impl_->d_weights_native_mins,
-                        impl_->d_weights_native_emins,
+                        impl_->d_weights_native_quantised,
+                        impl_->nativeMetadataPlanes(),
                         d_C,
                         impl_->d_scales_A,
                         impl_->d_scales_A_blockwise,
                         m, n, k,
                         cb_id,
-                        requireNativeVNNIArithmeticPolicyCodebook(
+                        requireNativeQuantisedArithmeticPolicyCodebook(
                             cb_id,
                             impl_->native_source_identity),
-                        rocm_device_id_, gpu_stream_))
+                        rocm_device_id_, gpu_stream_,
+                        d_gsk_partials, gsk_partials_bytes, d_live_rows))
                 {
                     LOG_TRACE("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] "
-                              "Native-VNNI GEMM succeeded (M="
+                              "NativeQuantised GEMM succeeded (M="
                               << m << " N=" << n << " K=" << k
                               << " codebook=" << static_cast<int>(cb_id) << " +bias)");
 
@@ -6608,14 +3585,14 @@ namespace llaminar2
                     {
                         if (!rocmQuantGemm_biasAdd(d_C, d_bias, m, n, rocm_device_id_, gpu_stream_))
                         {
-                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] Native-VNNI GEMM bias add failed");
+                            LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] NativeQuantised GEMM bias add failed");
                             return false;
                         }
                     }
                     return true;
                 }
                 LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] "
-                          "Native-VNNI GEMM failed; refusing INT8 GEMM fallback");
+                          "NativeQuantised GEMM failed; refusing INT8 GEMM fallback");
                 return false;
             }
 
@@ -6633,9 +3610,9 @@ namespace llaminar2
                 return true;
             }
 
-            // CK fallback retired — native-VNNI / INT8-VNNI are the only supported paths.
+            // CK fallback retired — native-quantised / INT8-VNNI are the only supported paths.
             LOG_ERROR("[ROCmQuantisedGemmKernel::multiply_fp32_to_fp32_with_bias] "
-                      "Native-VNNI and INT8-VNNI prefill both failed (m="
+                      "NativeQuantised and INT8-VNNI prefill both failed (m="
                       << m
                       << " n=" << n << " k=" << k << "); CK fallback has been removed.");
             return false;
@@ -6645,9 +3622,35 @@ namespace llaminar2
             const float *d_A, Q8_1Block *d_C_q8,
             int m, int n, int k)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             // TODO: Implement in Phase 5
             return false;
         }
 
     } // namespace rocm
 } // namespace llaminar2
+
+#include "ROCmPersistentHCRead.h"
+#include "ROCmFP32ProjectionLoadPolicy.h"
+namespace llaminar2::rocm {
+/** @copydoc resolvePersistentHCReadSources */
+void resolvePersistentHCReadSources(PersistentHCReadArgs& args,const ITensorGemm& down,
+ const ITensorGemm& up,const ITensorGemm* injection) {
+ if(isGraphCaptureActive()||!down.weights_converted()||!up.weights_converted()||
+    !down.inspectPreparedNativeQuantisedMatrixDesc(args.down_weights)||
+    !up.inspectPreparedNativeQuantisedMatrixDesc(args.up.weights))
+  throw std::invalid_argument("Persistent HC requires original already-prepared native source owners cold");
+ if(injection) {
+  ContiguousFloatingPointWeightDescriptor weights;
+  if(!injection->weights_converted()||!injection->exportContiguousFloatingPointWeights(weights)||
+     !weights.valid()||weights.type!=TensorType::FP32||weights.n!=4||weights.k!=args.down_weights.k)
+   throw std::invalid_argument("Persistent HC injection requires its original prepared contiguous FP32 four-row source");
+  args.injection.weights=static_cast<const float*>(weights.data);
+  args.injection.load_pairs=static_cast<int>(selectFP32ProjectionLoadPairs(1,4,1,weights.k));
+ } else if(args.injection.weights||args.injection.output)
+  throw std::invalid_argument("Persistent HC injection binding has no original prepared engine owner");
+}
+} // namespace llaminar2::rocm

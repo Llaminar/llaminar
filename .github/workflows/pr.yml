@@ -1,0 +1,29 @@
+# @file pr.yml
+# @brief Run protected master PR checks and retain the failed jobs' transcripts on the PR run.
+name: PR — Unit and preflight tests
+run-name: "PR #${{ github.event.pull_request.number }} — ${{ github.event.pull_request.head.sha }}"
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    # Drafts allocate no runner; ready_for_review starts the normal gate.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: PR
+    # A pinned reusable workflow lets PR merge refs use the restricted group.
+    uses: Llaminar/llaminar/.github/workflows/pr-tests.yml@master
+
+  failed-job-logs:
+    needs: unit
+    if: always() && (needs.unit.result == 'failure' || needs.unit.result == 'cancelled')
+    permissions:
+      actions: read
+    uses: ./.github/workflows/failed-job-logs.yml

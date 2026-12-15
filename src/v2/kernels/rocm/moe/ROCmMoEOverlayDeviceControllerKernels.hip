@@ -5,10 +5,13 @@
  * Every action is submitted to the caller's exact non-default stream. The
  * shared implementation performs only system-scope mapped-memory operations;
  * it does not synchronize, allocate, copy through the host, or infer topology.
+ * Constant-frequency service timing borrows the startup-admitted wall clock;
+ * launch recording never rediscovers hardware or substitutes a core clock.
  */
 
 #include "ROCmMoEOverlayDeviceControllerKernels.h"
 #include "execution/moe/MoEOverlayDeviceControllerDispatch.h"
+#include "backends/rocm/ROCmHardwareMetadata.h"
 
 #include <hip/hip_runtime.h>
 
@@ -67,6 +70,53 @@ extern "C" bool hipMoEOverlayRunDeviceControllerAction(
     return llaminar2::dispatchMoEOverlayControllerAction(
         launch->action, [&]<llaminar2::MoEOverlayDeviceControllerAction Action>()
         {
+            if constexpr (Action ==
+                llaminar2::MoEOverlayDeviceControllerAction::AuthorDynamicPolicy)
+            {
+                hipLaunchKernelGGL(
+                    llaminar2::moe_overlay_controller_device::
+                        authorDynamicPolicyPrepareHeaderKernel,
+                    dim3(1u),
+                    dim3(llaminar2::moe_overlay_controller_device::
+                             kControllerThreads),
+                    0u,
+                    reinterpret_cast<hipStream_t>(stream),
+                    *launch);
+                if (hipGetLastError() != hipSuccess)
+                    return false;
+                const std::uint32_t layer_grid =
+                    launch->policy_workspace.shape.layers > 0u
+                        ? launch->policy_workspace.shape.layers
+                        : 1u;
+                if (launch->policy_workspace.shape.targets <=
+                    llaminar2::moe_overlay_controller_device::
+                        kDynamicAuthorMaxSmemMatrixTargets)
+                {
+                    hipLaunchKernelGGL(
+                        llaminar2::moe_overlay_controller_device::
+                            authorDynamicPolicyPrepareLayersKernel<true>,
+                        dim3(layer_grid),
+                        dim3(llaminar2::moe_overlay_controller_device::
+                                 kControllerThreads),
+                        0u,
+                        reinterpret_cast<hipStream_t>(stream),
+                        *launch);
+                }
+                else
+                {
+                    hipLaunchKernelGGL(
+                        llaminar2::moe_overlay_controller_device::
+                            authorDynamicPolicyPrepareLayersKernel<false>,
+                        dim3(layer_grid),
+                        dim3(llaminar2::moe_overlay_controller_device::
+                                 kControllerThreads),
+                        0u,
+                        reinterpret_cast<hipStream_t>(stream),
+                        *launch);
+                }
+                if (hipGetLastError() != hipSuccess)
+                    return false;
+            }
             hipLaunchKernelGGL(
                 llaminar2::moe_overlay_controller_device::controllerActionKernel<Action>,
                 dim3(1u),
@@ -103,17 +153,13 @@ extern "C" bool hipMoEOverlayFinishServiceTelemetry(
     int device_ordinal,
     void *stream)
 {
-    int wall_clock_rate_khz = 0;
     if (!runtime_layer || !layer_telemetry || !sample || num_experts == 0u ||
-        !selectLaunchContext(device_ordinal, stream) ||
-        hipDeviceGetAttribute(
-            &wall_clock_rate_khz,
-            hipDeviceAttributeWallClockRate,
-            device_ordinal) != hipSuccess ||
-        wall_clock_rate_khz <= 0)
+        !selectLaunchContext(device_ordinal, stream))
     {
         return false;
     }
+    const auto wall_clock_rate_khz = llaminar2::rocmServiceWallClockRateKHz(
+        llaminar2::rocmHardwareMetadata().at(device_ordinal));
     hipLaunchKernelGGL(
         llaminar2::moe_overlay_service_device::finishServiceTelemetryKernel,
         dim3(1u),

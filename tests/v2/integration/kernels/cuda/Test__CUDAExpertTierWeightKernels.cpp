@@ -7,15 +7,33 @@
  * chunks on a non-default CUDA stream. It covers every reversible physical CPU
  * encoding, non-64-aligned N padding, non-zero chunk origins, both directions,
  * and strict launcher rejection before the performance harness is allowed to
- * measure these kernels.
+ * measure these kernels. Q6_K synthetic projections retain original half
+ * bases plus signed source coefficients in their unchanged metadata planes.
+ * IQ2_S synthetic tier metadata preserves original bases and coefficient bytes.
+ * IQ4_XS uses physical24/source4 and raw encoded6 coefficient words; IQ4_NL
+ * remains the independent physical4 control with no secondary plane.
+ * Fixture uploads complete on an explicit stream before publishing storage to
+ * independent non-blocking transfer lanes; pageable H2D staging is not completion.
+ * The coded MPI proof uses real rank-local CUDA endpoints and verifies the
+ * original device planes after transport publication, including untouched rows.
  */
 
+#include "../../../fixtures/transfer/ComponentTransferExecutionPoolFixtureAccess.h"
+#include "execution/moe/MoEOverlayMPIRemoteProjectionTransport.h"
+#include "utils/ExpertTierWeightWireTestOracle.h"
+#include "utils/GpuPreparedGemmHarness.h"
+
 #include "execution/moe/ExpertTierWeightStream.h"
+#include "backends/cuda/CUDAGraphCapture.h"
+#include "tensors/IQQuantTables.h"
 #include "kernels/KernelFactory.h"
+#include "loaders/GPUVramPreflight.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmKernel.h"
 #include "kernels/cuda/gemm/CUDAGroupedVerifierLaunch.h"
 #include "execution/moe/ExpertTierWeightTransferLane.h"
+#include "execution/moe/ExpertTierGpuBlobTransferLane.h"
 #include "execution/moe/GpuExpertSlotPool.h"
+#include "execution/moe/ExpertPreparedMemoryGeometry.h"
 #include "execution/moe/MoEOverlayGpuRemoteProjectionEndpoint.h"
 #include "execution/moe/MoEOverlayPhysicalResidencyFabric.h"
 #include "backends/BackendManager.h"
@@ -23,12 +41,14 @@
 #include "backends/IBackend.h"
 #include "kernels/cuda/gemm/CUDADeviceWorkspace.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
-#include "kernels/common/NativeVNNIGroupedDecodePolicy.h"
+#include "kernels/common/NativeQuantisedGroupedDecodePolicy.h"
 #include "kernels/cuda/repack/CUDAExpertTierWeightKernels.h"
 #include "tensors/TensorKernels.h"
 #include "tensors/VnniPackContext.h"
+#include "tensors/BlockStructures.h"
 #include "utils/DebugEnv.h"
 #include "utils/PerfStatsCollector.h"
+#include "utils/MPIContext.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "transfer/MappedTransferProgressEpoch.h"
 
@@ -37,6 +57,8 @@
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <mpi.h>
+#include "kernels/common/NativeQuantisedScaleLoad.h"
 
 #include <algorithm>
 #include <array>
@@ -50,23 +72,43 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
+
+namespace llaminar2::test
+{
+    /**
+     * @brief Evaluate production predicates with runtime device layout fields.
+     * @param layout Candidate format tuple.
+     * @param result Three device bytes receiving catalog/preserve/Q8 results.
+     * @param stream Exact non-default fixture stream.
+     * @return Native launch status.
+     */
+    cudaError_t launchExpertTierDeviceFormatPredicates(
+        ExpertTierWeightDeviceLayout layout, std::uint8_t *result, cudaStream_t stream);
+
+    /** @brief Exercise the production no-peer protocol with disjoint roots on one real CUDA device. */
+    struct ExpertTierGpuBlobRelayFixtureAccess
+    {
+        /** @return A real retained relay, allowing its logical endpoints to share the test GPU. */
+        static std::unique_ptr<ExpertTierGpuBlobTransferLane> make(ExpertTierGpuBlobTransferLane::Config config)
+        { return std::unique_ptr<ExpertTierGpuBlobTransferLane>(new ExpertTierGpuBlobTransferLane(std::move(config), true)); }
+    };
+}
 
 extern "C"
 {
     /** Initialize immutable CUDA IQ lookup tables used by production decode. */
-    bool cudaNativeVNNIInitIQGridTables_tuned();
-    void cudaNativeVNNIGemvTuned_setDecodeEquivalentM1Config(int enabled);
-    int cudaNativeVNNIGemvTuned_getDecodeEquivalentM1Config();
+    bool cudaNativeQuantisedInitIQGridTables_tuned();
+    void cudaNativeQuantisedGemvTuned_setDecodeEquivalentM1Config(int enabled);
+    int cudaNativeQuantisedGemvTuned_getDecodeEquivalentM1Config();
 
-    /** Production M=1 NativeVNNI inference kernel used by the overlap proof. */
-    bool cudaNativeVNNIGemvTuned_fp32(
+    /** Production M=1 NativeQuantised inference kernel used by the overlap proof. */
+    bool cudaNativeQuantisedGemvTuned_fp32(
         const std::int8_t *d_A_int8,
         const std::uint8_t *d_payload,
-        const std::uint16_t *d_scales,
-        const std::uint16_t *d_mins,
-        const std::uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         int N,
@@ -82,12 +124,10 @@ extern "C"
         CUDARowMajorWeights **rm_slot);
 
     /** Physical decoder plus independent source arithmetic identity. */
-    bool cudaNativeVNNIGemvTuned_fp32_withPolicy(
+    bool cudaNativeQuantisedGemvTuned_fp32_withPolicy(
         const std::int8_t *d_A_int8,
         const std::uint8_t *d_payload,
-        const std::uint16_t *d_scales,
-        const std::uint16_t *d_mins,
-        const std::uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         int N,
@@ -103,13 +143,11 @@ extern "C"
         CUDAGemvContext *gemv_ctx,
         CUDARowMajorWeights **rm_slot);
 
-    /** Production verifier-depth NativeVNNI kernel used by promotion parity. */
-    bool cudaNativeVNNIGemvTuned_small_m_fp32(
+    /** Production verifier-depth NativeQuantised kernel used by promotion parity. */
+    bool cudaNativeQuantisedGemvTuned_small_m_fp32(
         const std::int8_t *d_A_int8,
         const std::uint8_t *d_payload,
-        const std::uint16_t *d_scales,
-        const std::uint16_t *d_mins,
-        const std::uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         int M,
@@ -127,13 +165,11 @@ extern "C"
 
     /** Grouped physical decoder plus independent source arithmetic identity. */
 
-    /** Production dense-prefill NativeVNNI kernel used by promotion parity. */
-    bool cudaNativeVNNIPrefill_fp32(
+    /** Production dense-prefill NativeQuantised kernel used by promotion parity. */
+    bool cudaNativeQuantisedPrefill_fp32(
         const std::int8_t *d_A_int8,
         const std::uint8_t *d_payload,
-        const std::uint16_t *d_scales,
-        const std::uint16_t *d_mins,
-        const std::uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         const std::int32_t *d_sums_A_block,
@@ -150,12 +186,10 @@ extern "C"
         CUDAPrefillContext *prefill_ctx);
 
     /** Execute promoted bytes while preserving their source arithmetic tree. */
-    bool cudaNativeVNNIPrefill_fp32_withPolicy(
+    bool cudaNativeQuantisedPrefill_fp32_withPolicy(
         const std::int8_t *d_A_int8,
         const std::uint8_t *d_payload,
-        const std::uint16_t *d_scales,
-        const std::uint16_t *d_mins,
-        const std::uint32_t *d_emins,
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes d_meta,
         float *d_C_fp32,
         const float *d_scales_A_block,
         const std::int32_t *d_sums_A_block,
@@ -237,14 +271,14 @@ namespace llaminar2
         public:
             ScopedDecodeEquivalentM1()
                 : previous_(
-                      cudaNativeVNNIGemvTuned_getDecodeEquivalentM1Config())
+                      cudaNativeQuantisedGemvTuned_getDecodeEquivalentM1Config())
             {
-                cudaNativeVNNIGemvTuned_setDecodeEquivalentM1Config(1);
+                cudaNativeQuantisedGemvTuned_setDecodeEquivalentM1Config(1);
             }
 
             ~ScopedDecodeEquivalentM1()
             {
-                cudaNativeVNNIGemvTuned_setDecodeEquivalentM1Config(previous_);
+                cudaNativeQuantisedGemvTuned_setDecodeEquivalentM1Config(previous_);
             }
 
             ScopedDecodeEquivalentM1(const ScopedDecodeEquivalentM1 &) = delete;
@@ -361,18 +395,25 @@ namespace llaminar2
             }
 
             /**
-             * @brief Upload a complete host vector with a synchronous test copy.
+             * @brief Complete a fixture upload before independent streams use it.
              * @param source Host elements whose size must equal the allocation.
              * @return CUDA status; empty-to-empty uploads succeed without an API call.
+             * @throws std::runtime_error If the explicit copy stream cannot be created.
              */
-            [[nodiscard]] cudaError_t upload(const std::vector<T> &source) noexcept
+            [[nodiscard]] cudaError_t upload(const std::vector<T> &source)
             {
                 if (source.size() != elements_)
                     return cudaErrorInvalidValue;
                 if (elements_ == 0)
                     return cudaSuccess;
-                return cudaMemcpy(
-                    pointer_, source.data(), bytes(), cudaMemcpyHostToDevice);
+                TestCUDAStream copy_stream;
+                const auto status = cudaMemcpyAsync(
+                    pointer_, source.data(), bytes(), cudaMemcpyHostToDevice,
+                    copy_stream.native());
+                // Pageable H2D may return after staging, before DMA finishes.
+                // This cold fixture boundary must publish completed device bytes,
+                // not rely on legacy-stream ordering with non-blocking consumers.
+                return status == cudaSuccess ? copy_stream.synchronize() : status;
             }
 
             /**
@@ -411,7 +452,8 @@ namespace llaminar2
             projection.N = N;
             projection.K = K;
             projection.blocks_per_row = static_cast<std::uint32_t>(K / 32);
-            projection.source_codebook_id = format.codebook;
+            projection.source_codebook_id = format.codebook == kNativeQuantisedIQ4XSSourceScaleCodebook
+                ? uint8_t{4} : format.codebook;
             projection.codebook_id = format.codebook;
             projection.payload_bytes_per_block = format.payload_bytes;
             projection.is_asymmetric = format.asymmetric;
@@ -432,9 +474,7 @@ namespace llaminar2
                 {
                     std::uint8_t value = static_cast<std::uint8_t>(
                         (block * 37u + byte * 19u + 11u) & 0xffu);
-                    if (format.codebook == 19 ||
-                        format.codebook ==
-                            kNativeVnniExpandedInt8MinCodebook)
+                    if (format.codebook == 19)
                     {
                         value = static_cast<std::uint8_t>(
                             static_cast<std::int8_t>(
@@ -451,6 +491,43 @@ namespace llaminar2
                 {
                     projection.mins[block] = static_cast<std::uint16_t>(
                         0xa000u + (block % 0x0800u));
+                    if (format.codebook == 8)
+                    {
+                        // Author source metadata independently of packVnniBlock.
+                        // The secondary word contains signed bytes, not a half.
+                        const std::size_t source_index = block % N +
+                            static_cast<std::size_t>(N) * ((block / N) / 8);
+                        Q6_KBlock source{};
+                        source.d = static_cast<std::uint16_t>(
+                            0x2400u + (source_index % 0x0800u));
+                        source.scales[0] = static_cast<std::int8_t>(
+                            static_cast<int>((block * 37u + 11u) % 256u) - 128);
+                        source.scales[1] = static_cast<std::int8_t>(
+                            static_cast<int>((block * 19u + 71u) % 256u) - 128);
+                        projection.scales[block] = source.d;
+                        projection.mins[block] = static_cast<std::uint16_t>(
+                            static_cast<std::uint8_t>(source.scales[0])) |
+                            (static_cast<std::uint16_t>(
+                                 static_cast<std::uint8_t>(source.scales[1])) << 8);
+                    }
+                    if (format.codebook == kNativeQuantisedIQ4XSSourceScaleCodebook)
+                    {
+                        // Independent original half base repeated across its
+                        // eight32-value subblocks; encoded6 is raw, never half.
+                        const size_t source_index = block % N + size_t(N) * ((block / N) / 8);
+                        projection.scales[block] = uint16_t(0x2400u + source_index % 0x0800u);
+                        projection.mins[block] = uint16_t((block * 37u + 11u) & 63u);
+                    }
+                    if (format.codebook == 13)
+                    {
+                        // Exact original source half base and coefficient byte.
+                        const std::size_t source_index = block % N +
+                            static_cast<std::size_t>(N) * ((block / N) / 8);
+                        projection.scales[block] = static_cast<std::uint16_t>(
+                            0x2400u + (source_index % 0x0800u));
+                        projection.mins[block] = static_cast<std::uint8_t>(
+                            (block * 37u + 11u) & 0xffu);
+                    }
                 }
             }
             return projection;
@@ -461,7 +538,7 @@ namespace llaminar2
          * representation consumed by production GEMM and MoE kernels.
          * @param tensor Source tensor implementing `IINT8Unpackable`.
          * @return Complete host projection with original source provenance.
-         * @throws std::invalid_argument when the tensor is not NativeVNNI or
+         * @throws std::invalid_argument when the tensor is not NativeQuantised or
          *         its K dimension is not a whole execution block.
          */
         HostGpuExpertPackedProjection packProductionGpuProjection(
@@ -472,9 +549,9 @@ namespace llaminar2
             if (unpackable == nullptr || unpackable->vnniFormatInfo() == nullptr)
             {
                 throw std::invalid_argument(
-                    "all-format tier test requires a NativeVNNI tensor");
+                    "all-format tier test requires a NativeQuantised tensor");
             }
-            const NativeVnniFormatInfo &format =
+            const NativeQuantisedFormatInfo &format =
                 *unpackable->vnniFormatInfo();
             const int N = static_cast<int>(tensor.rows());
             const int K = static_cast<int>(tensor.cols());
@@ -487,18 +564,18 @@ namespace llaminar2
             projection.blocks_per_row = static_cast<std::uint32_t>(K / 32);
             projection.source_codebook_id = format.codebook_id;
             projection.codebook_id =
-                canonicalDeviceVnniCodebookId(format.codebook_id);
+                canonicalDeviceVnniCodebookId(format);
             projection.payload_bytes_per_block =
                 static_cast<std::uint8_t>(format.payload_bytes);
-            projection.is_asymmetric = format.is_asymmetric;
+            projection.is_asymmetric = canonicalDeviceVnniFormat(format).is_asymmetric;
             projection.is_superblock = format.is_superblock;
             projection.has_emins = format.has_emins;
 
             const std::size_t blocks =
                 static_cast<std::size_t>(N) * projection.blocks_per_row;
             projection.payload.resize(blocks * format.payload_bytes);
-            projection.scales.resize(blocks);
-            if (format.is_asymmetric)
+            projection.scales.assign(nativeQuantisedScalePlaneStorageWords(projection.codebook_id, blocks), 0);
+            if (canonicalDeviceVnniFormat(format).is_asymmetric)
                 projection.mins.resize(blocks);
             if (format.has_emins)
                 projection.emins.resize(blocks);
@@ -510,8 +587,9 @@ namespace llaminar2
             context.payload_bytes = format.payload_bytes;
             context.payload_array = projection.payload.data();
             context.scales_array = projection.scales.data();
+            context.primary_layout = gpuPrimaryScaleLayout(projection.codebook_id);
             context.mins_array =
-                format.is_asymmetric ? projection.mins.data() : nullptr;
+                canonicalDeviceVnniFormat(format).is_asymmetric ? projection.mins.data() : nullptr;
             context.emins_array =
                 format.has_emins ? projection.emins.data() : nullptr;
             // `packVnniBlock` is the same production source-format authority
@@ -524,17 +602,33 @@ namespace llaminar2
             return projection;
         }
 
+        /** @brief Borrow the actual on-device planes of a SourceNative loader publication. */
+        ExpertTierGpuConstProjectionView sourceNativeTierView(ITensorGemm &gemm, const NativeQuantisedFormatInfo &format)
+        {
+            DeviceNativeQuantisedMatrixDesc descriptor;
+            if (!gemm.exportNativeQuantisedMatrixDesc(descriptor))
+                throw std::invalid_argument("SourceNative loader did not publish a native projection");
+            const auto physical = canonicalDeviceVnniFormat(format);
+            const auto packed = makeGpuExpertPackedDescriptor(descriptor, physical.payload_bytes_per_block,
+                physical.is_asymmetric, physical.has_emins);
+            return {packed.ptrs.d_vnni, static_cast<const uint16_t *>(packed.ptrs.d_scales),
+                static_cast<const uint16_t *>(packed.ptrs.d_mins), static_cast<const uint32_t *>(packed.ptrs.d_emins),
+                packed.vnni_bytes, packed.scales_bytes, packed.mins_bytes, packed.emins_bytes, packed.metadata_layout};
+        }
+
         /**
          * @brief Build a read-only device view from owned test allocations.
          * @param payload Device payload owner.
          * @param scales Device scale owner.
          * @param mins Optional device minimum/secondary-scale owner.
+         * @param scales_bytes Exact live primary-plane bytes (storage may round up).
          * @return Exact-capacity source view.
          */
         ExpertTierGpuConstProjectionView makeConstView(
             const TestCUDABuffer<std::uint8_t> &payload,
             const TestCUDABuffer<std::uint16_t> &scales,
-            const TestCUDABuffer<std::uint16_t> &mins)
+            const TestCUDABuffer<std::uint16_t> &mins,
+            std::size_t scales_bytes)
         {
             return ExpertTierGpuConstProjectionView{
                 .payload = payload.data(),
@@ -542,7 +636,7 @@ namespace llaminar2
                 .mins = mins.data(),
                 .emins = nullptr,
                 .payload_bytes = payload.bytes(),
-                .scales_bytes = scales.bytes(),
+                .scales_bytes = scales_bytes,
                 .mins_bytes = mins.bytes(),
                 .emins_bytes = 0,
             };
@@ -553,12 +647,14 @@ namespace llaminar2
          * @param payload Device payload owner.
          * @param scales Device scale owner.
          * @param mins Optional device minimum/secondary-scale owner.
+         * @param scales_bytes Exact live primary-plane bytes (storage may round up).
          * @return Exact-capacity destination view.
          */
         ExpertTierGpuMutableProjectionView makeMutableView(
             TestCUDABuffer<std::uint8_t> &payload,
             TestCUDABuffer<std::uint16_t> &scales,
-            TestCUDABuffer<std::uint16_t> &mins)
+            TestCUDABuffer<std::uint16_t> &mins,
+            std::size_t scales_bytes)
         {
             return ExpertTierGpuMutableProjectionView{
                 .payload = payload.data(),
@@ -566,7 +662,7 @@ namespace llaminar2
                 .mins = mins.data(),
                 .emins = nullptr,
                 .payload_bytes = payload.bytes(),
-                .scales_bytes = scales.bytes(),
+                .scales_bytes = scales_bytes,
                 .mins_bytes = mins.bytes(),
                 .emins_bytes = 0,
             };
@@ -608,230 +704,570 @@ namespace llaminar2
                 if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
                     GTEST_SKIP() << "No CUDA device available";
                 ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-                ASSERT_TRUE(cudaNativeVNNIInitIQGridTables_tuned())
+                ASSERT_TRUE(cudaNativeQuantisedInitIQGridTables_tuned())
                     << "production IQ decode tables must be initialized";
             }
         };
 
-        /** Both CPU edge frontends must consume the canonical transfer receipt. */
-        enum class CapturedPackedClient { LocalTier, RemoteProjection };
-
-        /**
-         * @brief Prove every source format progresses under a captured future-reader fanout.
-         * @param client Production local or remote CPU edge, never a kernel-only surrogate.
-         *
-         * Every allocation, graph and event is prepared before the peer is held.
-         * The held graph makes native future readers unable to service the
-         * conversion; the graph-owned worker must finish both directions anyway.
-         * Its receipt, not wall time or PerfStats, releases each staging slice.
-         */
-        void proveCapturedPackedTransfer(CapturedPackedClient client)
+        /** @test Runtime CUDA predicates equal host results for every source tuple and malformed physical plane. */
+        TEST_F(CUDAExpertTierWeightKernelsTest, DeviceFormatPredicatesMatchCanonicalHostCatalog)
         {
-            const auto device = DeviceId::cuda(0);
-            auto &context = GPUDeviceContextPool::instance().getContext(device);
-            auto *backend = getBackendFor(device);
-            ASSERT_NE(backend, nullptr);
-            constexpr int N = 70, K = 256;
-            constexpr std::uint32_t chunk_units = 3u;
-            constexpr std::size_t readers = 32u;
-            const DeviceId devices[] = {device};
-            TransferEngine transfers;
-            for (const auto &format : test::quantizedVerifierFormats())
+            constexpr std::array fields{
+                &ExpertTierWeightDeviceLayout::gpu_source_codebook_id,
+                &ExpertTierWeightDeviceLayout::gpu_source_is_superblock,
+                &ExpertTierWeightDeviceLayout::gpu_codebook_id,
+                &ExpertTierWeightDeviceLayout::gpu_payload_bytes_per_block,
+                &ExpertTierWeightDeviceLayout::gpu_is_asymmetric,
+                &ExpertTierWeightDeviceLayout::gpu_has_emins};
+            std::vector<ExpertTierWeightDeviceLayout> candidates;
+            for (const auto &entry : native_quantised_formats::kAllSourceFormats)
             {
-                SCOPED_TRACE(format.label);
-                auto tensor = format.create({N, K}, 91037u);
-                auto source = packProductionGpuProjection(*tensor);
-                cpu::native_vnni::CPUNativeVNNIPackedWeights cpu;
-                ASSERT_TRUE(cpu::native_vnni::packWeightsCPUNativeVNNI(tensor.get(), cpu));
-                std::string error;
-                HostGpuExpertPackedProjection promoted;
-                ASSERT_TRUE(cpuToGpuExpertPackedReference(cpu, promoted, &error)) << error;
-                const auto *metadata = native_vnni_formats::forSourceIdentity(
-                    source.source_codebook_id, source.is_superblock);
-                ASSERT_NE(metadata, nullptr);
-                const auto down = makeGpuToCpuExpertTierWeightStreamManifest(*metadata,
-                    N, K, 901, 2, 5, ExpertTierWeightProjection::Down, chunk_units).deviceLayout();
-                const auto up = makeCpuToGpuExpertTierWeightStreamManifest(cpu,
-                    902, 2, 5, ExpertTierWeightProjection::Down, chunk_units).deviceLayout();
-
-                TestCUDABuffer<std::uint8_t> payload(source.payload.size()), output(promoted.payload.size());
-                TestCUDABuffer<std::uint16_t> scales(source.scales.size()), mins(source.mins.size()),
-                    output_scales(promoted.scales.size()), output_mins(promoted.mins.size());
-                TestCUDABuffer<std::uint32_t> emins(source.emins.size()), output_emins(promoted.emins.size());
-                ASSERT_EQ(payload.upload(source.payload), cudaSuccess);
-                ASSERT_EQ(scales.upload(source.scales), cudaSuccess);
-                ASSERT_EQ(mins.upload(source.mins), cudaSuccess);
-                ASSERT_EQ(emins.upload(source.emins), cudaSuccess);
-                const ExpertTierGpuConstProjectionView source_view{
-                    payload.data(), scales.data(), mins.data(), emins.data(),
-                    payload.bytes(), scales.bytes(), mins.bytes(), emins.bytes()};
-                const ExpertTierGpuMutableProjectionView destination_view{
-                    output.data(), output_scales.data(), output_mins.data(), output_emins.data(),
-                    output.bytes(), output_scales.bytes(), output_mins.bytes(), output_emins.bytes()};
-                const auto capacity = std::max(down.chunkBytes(chunk_units), up.chunkBytes(chunk_units));
-                auto execution = transfers.allocatePersistentTransferExecutionLanes(
-                    1u, device, "captured_packed_transfer");
-                auto epoch = MappedTransferProgressEpoch::create({
-                    .device = device, .slot_capacity = 2u, .execution_lane_capacity = 1u,
-                    .execution_streams = execution, .maximum_bytes = capacity,
-                    .name = "captured_packed_transfer", .perf_device = "CUDA:0"});
-                auto staging = transfers.allocatePersistentTransferStagingSlices(capacity, 1u, device).front();
-                std::unique_ptr<ExpertTierWeightTransferLane> local;
-                std::unique_ptr<MoEOverlayGpuRemoteProjectionLane> remote;
-                if (client == CapturedPackedClient::LocalTier)
+                const auto layout = makeGpuToCpuExpertTierWeightStreamManifest(*entry.metadata,
+                    70, 256, 1, 0, 0, ExpertTierWeightProjection::Down, 3).deviceLayout();
+                ASSERT_TRUE(layout.gpuFormatMatchesSource()) << entry.quant_type;
+                candidates.push_back(layout);
+                for (const auto field : fields)
                 {
-                    local = std::make_unique<ExpertTierWeightTransferLane>(ExpertTierWeightTransferLane::Config{
-                        .device = device, .staging = staging, .execution = execution.front(),
-                        .progress = BackgroundTransferProgressBinding::graphService(epoch),
-                        .lane_name = "captured_packed_local", .perf_device = "CUDA:0"});
-                    ASSERT_TRUE(local->materialize(&error)) << error;
+                    auto mutation = layout;
+                    mutation.*field ^= 1u;
+                    candidates.push_back(mutation);
                 }
-                else
-                {
-                    remote = std::make_unique<MoEOverlayGpuRemoteProjectionLane>(MoEOverlayGpuRemoteProjectionLane::Config{
-                        .device = device, .staging = staging, .execution = execution.front(),
-                        .progress = BackgroundTransferProgressBinding::graphService(epoch),
-                        .lane_name = "captured_packed_remote", .perf_device = "CUDA:0"});
-                    ASSERT_TRUE(remote->materialize(&error)) << error;
-                }
-                auto control = transfers.allocateMappedHostRegion((readers + 1u) * 64u, devices);
-                std::memset(control->mutableHostData(), 0, control->sizeBytes());
-                void *stream = nullptr, *terminal = nullptr;
-                std::vector<void *> observers;
-                std::unique_ptr<IGPUGraphCapture> graph;
-                auto branch = epoch->graphBranchFactory().create();
-                context.submitAndWait([&] {
-                    stream = context.getOrCreateAuxiliaryStream("captured_packed_inference");
-                    terminal = context.createEvent();
-                    for (std::size_t index = 0; index < readers; ++index)
-                        observers.push_back(context.getOrCreateAuxiliaryStream(
-                            "captured_packed_reader_" + std::to_string(index)));
-                    graph = context.createGraphCapture(stream);
-                    if (!stream || !terminal || !graph)
-                        throw std::runtime_error("Captured packed proof has incomplete setup");
-                    ScopedBackendGraphCapture capture(context, *graph, "captured packed progress");
-                    if (!capture.begin()) throw std::runtime_error("Captured packed proof did not begin");
-                    transfers.enqueueMappedTimelineWait64(*control, 0u, 1u, device, stream);
-                    capture.finish();
-                    if (!branch->attach(*graph) || !graph->instantiate())
-                        throw std::runtime_error("Captured packed service did not attach");
-                });
-
-                bool remote_acquired = false;
-                // Release the peer before any teardown/drain, even on a failed
-                // assertion. Pending commands retain their original leases.
-                auto release = [&](void *) {
-                    std::atomic_ref<std::uint64_t>(*static_cast<std::uint64_t *>(
-                        control->mutableHostData())).store(1u, std::memory_order_release);
-                    context.submitAndWait([&] {
-                        context.synchronizeStream(stream);
-                        for (auto *observer : observers) context.synchronizeStream(observer);
-                    });
-                    if (local && local->progress() == ExpertTierWeightTransferProgress::Pending)
-                        EXPECT_EQ(pollLaneToCompletion(*local), ExpertTierWeightTransferProgress::Ready);
-                    if (remote_acquired)
-                    {
-                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                        while (remote->poll(remote.get(), &error) == MoEOverlayGpuRemoteLaneProgress::Pending &&
-                               std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-                        EXPECT_TRUE(remote->release(remote.get(), &error)) << error;
-                        remote_acquired = false;
-                    }
-                    context.submitAndWait([&] { graph.reset(); context.destroyEvent(terminal); });
-                    branch.reset();
-                };
-                std::unique_ptr<void, decltype(release)> release_guard(control.get(), release);
-                context.submitAndWait([&] {
-                    if (!graph->launch() || !context.recordEventChecked(terminal, stream))
-                        throw std::runtime_error("Captured packed proof did not launch");
-                    for (std::size_t index = 0; index < readers; ++index)
-                        if (!context.waitEventChecked(terminal, observers[index]) ||
-                            !backend->copyDeviceVisibleRegionByKernelOnStream(
-                                control->deviceAlias(device, (index + 1u) * 64u), payload.data(),
-                                16u, 0, observers[index]))
-                            throw std::runtime_error("Captured packed future-reader submission failed");
-                });
-                std::vector<std::uint8_t> observed_cpu(cpu.native_interleaved.size());
-                if (local)
-                {
-                    ASSERT_TRUE(local->startGpuToCpu(down, source_view, observed_cpu,
-                        ExpertTierSourceReadiness::publishedResidencyBank(901), &error)) << error;
-                    ASSERT_EQ(pollLaneToCompletion(*local), ExpertTierWeightTransferProgress::Ready);
-                    EXPECT_TRUE(std::equal(observed_cpu.begin(), observed_cpu.end(),
-                        cpu.native_interleaved.begin(), cpu.native_interleaved.end()));
-                    ASSERT_TRUE(local->startCpuToGpu(up, cpu.native_interleaved, destination_view, &error)) << error;
-                    ASSERT_EQ(pollLaneToCompletion(*local), ExpertTierWeightTransferProgress::Ready);
-                }
-                else
-                {
-                    for (const bool to_cpu : {true, false})
-                    {
-                        const auto &layout = to_cpu ? down : up;
-                        for (std::uint32_t first = 0; first < layout.unit_count; first += chunk_units)
-                        {
-                            const auto count = std::min(chunk_units, layout.unit_count - first);
-                            const auto bytes = layout.chunkBytes(count);
-                            ASSERT_TRUE(remote->tryAcquire(remote.get()));
-                            remote_acquired = true;
-                            ASSERT_TRUE(remote->bindSourceReadiness(remote.get(),
-                                ExpertTierSourceReadiness::publishedResidencyBank(901), &error)) << error;
-                            if (to_cpu)
-                            {
-                                ASSERT_TRUE(remote->submitGpuToCpuRepack(remote.get(), layout,
-                                    source_view, first, count, &error)) << error;
-                            }
-                            else
-                            {
-                                ASSERT_TRUE(remote->submitCpuToGpuRepack(remote.get(), layout,
-                                    destination_view, first, count,
-                                    std::span(cpu.native_interleaved).subspan(layout.chunkBytes(first), bytes),
-                                    &error)) << error;
-                            }
-                            auto state = MoEOverlayGpuRemoteLaneProgress::Pending;
-                            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                            while (state == MoEOverlayGpuRemoteLaneProgress::Pending &&
-                                   std::chrono::steady_clock::now() < deadline)
-                            {
-                                state = remote->poll(remote.get(), &error);
-                                std::this_thread::yield();
-                            }
-                            ASSERT_EQ(state, MoEOverlayGpuRemoteLaneProgress::Ready) << error;
-                            if (to_cpu)
-                            {
-                                const auto bytes_out = remote->pinnedOutput(remote.get(), bytes);
-                                ASSERT_EQ(bytes_out.size(), bytes);
-                                EXPECT_TRUE(std::equal(bytes_out.begin(), bytes_out.end(),
-                                    cpu.native_interleaved.begin() + layout.chunkBytes(first)));
-                            }
-                            ASSERT_TRUE(remote->release(remote.get(), &error)) << error;
-                            remote_acquired = false;
-                        }
-                    }
-                }
-                EXPECT_EQ(epoch->stats().commands_published, epoch->stats().commands_completed);
-                EXPECT_GT(epoch->stats().bytes_completed, 0u);
-                release_guard.reset();
-                std::vector<std::uint8_t> actual_payload;
-                std::vector<std::uint16_t> actual_scales, actual_mins;
-                std::vector<std::uint32_t> actual_emins;
-                ASSERT_EQ(output.download(actual_payload), cudaSuccess);
-                ASSERT_EQ(output_scales.download(actual_scales), cudaSuccess);
-                ASSERT_EQ(output_mins.download(actual_mins), cudaSuccess);
-                ASSERT_EQ(output_emins.download(actual_emins), cudaSuccess);
-                EXPECT_EQ(actual_payload, promoted.payload);
-                EXPECT_EQ(actual_scales, promoted.scales);
-                EXPECT_EQ(actual_mins, promoted.mins);
-                EXPECT_EQ(actual_emins, promoted.emins);
+                auto malformed = layout;
+                malformed.gpu_codebook_id = 255;
+                ASSERT_FALSE(malformed.gpuFormatMatchesSource());
+                candidates.push_back(malformed);
+            }
+            TestCUDAStream stream;
+            TestCUDABuffer<std::uint8_t> results(candidates.size() * 3);
+            for (std::size_t i = 0; i < candidates.size(); ++i)
+                ASSERT_EQ(test::launchExpertTierDeviceFormatPredicates(
+                    candidates[i], results.data() + i * 3, stream.native()), cudaSuccess);
+            std::vector<std::uint8_t> observed(candidates.size() * 3);
+            ASSERT_EQ(cudaMemcpyAsync(observed.data(), results.data(), results.bytes(),
+                cudaMemcpyDeviceToHost, stream.native()), cudaSuccess);
+            ASSERT_EQ(stream.synchronize(), cudaSuccess);
+            for (std::size_t i = 0; i < candidates.size(); ++i)
+            {
+                SCOPED_TRACE(i);
+                const auto &layout = candidates[i];
+                EXPECT_EQ(observed[i * 3], layout.gpuFormatMatchesSource()) << "catalog";
+                EXPECT_EQ(observed[i * 3 + 1], expertTierPreservesNativeSingleScale(
+                    layout.cpu_encoding, layout.cpu_codebook_id)) << "native-single-scale";
+                EXPECT_EQ(observed[i * 3 + 2], cpu::native_quantised::isSignedInt8SingleScaleSource(
+                    layout.cpu_codebook_id)) << "signed-Q8";
             }
         }
 
-        /** All local CPU-tier source formats share captured conversion progress. */
-        TEST_F(CUDAExpertTierWeightKernelsTest, CapturedLocalPackedTransfersProgressAllFormats)
-        { proveCapturedPackedTransfer(CapturedPackedClient::LocalTier); }
+        /** @test Native CUDA migration preserves every coded plane through a phased, partial intersection. */
+        TEST_F(CUDAExpertTierWeightKernelsTest, FileDensityPlanesRoundTripMatchesSourceNative)
+        {
+            using namespace cpu::native_quantised;
+            namespace sb = native_quantised_superblock;
+            constexpr int N = 67, K = 512;
+            constexpr unsigned chunk_units = 3;
+            TestCUDAStream stream;
+            auto *gemv = cudaGemvContext_create(0);
+            ASSERT_NE(gemv, nullptr);
+            const auto destroy = std::unique_ptr<CUDAGemvContext, decltype(&cudaGemvContext_destroy)>(gemv, cudaGemvContext_destroy);
+            TestCUDABuffer<float> partials(NativeQuantisedGroupedDecodePolicy::maximum_k_partitions * N);
+            cudaGemvContext_bindWorkspace(gemv, partials.data(), partials.bytes());
+            TestCUDABuffer<int8_t> activation(K);
+            TestCUDABuffer<float> activation_scales(K / 32), source_result(N), promoted_result(N);
+            ASSERT_EQ(activation.upload(std::vector<int8_t>(K, 13)), cudaSuccess);
+            ASSERT_EQ(activation_scales.upload(std::vector<float>(K / 32, 0.05f)), cudaSuccess);
+            unsigned qualified_coded = 0, qualified_single_scale = 0;
+            for (const auto &format : test::quantizedVerifierFormats())
+            {
+                const auto *source = native_quantised_formats::forSourceIdentity(format.source_codebook_id, format.source_is_superblock);
+                ASSERT_NE(source, nullptr);
+                const bool coded = migrationUsesSuperblockCodes(*source);
+                if (!coded && !expertTierPreservesNativeSingleScale(preparedEncodingForSource(*source), source->codebook_id))
+                    continue;
+                SCOPED_TRACE(format.label);
+                const auto tensor = format.create({N, K}, 42);
+                CPUNativeQuantisedPackedWeights cpu;
+                ASSERT_TRUE(packWeightsCPUNativeQuantised(tensor.get(), cpu));
+                HostGpuExpertPackedProjection oracle;
+                std::string error;
+                ASSERT_TRUE(cpuToGpuExpertPackedReference(cpu, oracle, &error)) << error;
+                const auto cpu_bytes = cpu.readView().bytes();
+                const auto up = makeCpuToGpuExpertTierWeightStreamManifest(cpu, 11, 0, 4, ExpertTierWeightProjection::Down, chunk_units);
+                const auto down = makeGpuToCpuExpertTierWeightStreamManifest(*source, N, K, 12, 0, 4,
+                    ExpertTierWeightProjection::Down, chunk_units);
+                TestCUDABuffer<uint8_t> payload(oracle.payload.size()),
+                    codes(coded ? oracle.codes.size() : oracle.scaleLiveBytes()),
+                    headers(coded ? oracle.superblocks.size() : oracle.mins.size() * sizeof(uint16_t));
+                auto loaded = test::makeGpuPreparedGemm(tensor.get(), DeviceId::cuda(0));
+                DeviceNativeQuantisedMatrixDesc source_desc;
+                ASSERT_TRUE(loaded.kernel->exportNativeQuantisedMatrixDesc(source_desc));
+                const auto canonical = canonicalDeviceVnniFormat(*source);
+                const auto source_packed = makeGpuExpertPackedDescriptor(source_desc,
+                    canonical.payload_bytes_per_block, canonical.is_asymmetric, canonical.has_emins);
+                const auto live_codes = coded && !oracle.codes.empty() ? oracle.codes.size() - sb::kSuperblockCodePlanePadBytes : codes.bytes();
+                const ExpertTierGpuMutableProjectionView gpu{
+                    .payload = payload.data(), .scales = reinterpret_cast<uint16_t *>(live_codes ? codes.data() : payload.data()),
+                    .mins = reinterpret_cast<uint16_t *>(headers.data()), .payload_bytes = payload.bytes(),
+                    .scales_bytes = live_codes, .mins_bytes = headers.bytes(), .metadata_layout = oracle.metadata_layout};
+                const ExpertTierGpuConstProjectionView source_view{
+                    .payload = source_packed.ptrs.d_vnni,
+                    .scales = static_cast<const uint16_t *>(source_packed.ptrs.d_scales),
+                    .mins = static_cast<const uint16_t *>(source_packed.ptrs.d_mins),
+                    .payload_bytes = source_packed.vnni_bytes, .scales_bytes = source_packed.scales_bytes,
+                    .mins_bytes = source_packed.mins_bytes, .metadata_layout = source_packed.metadata_layout};
+                ASSERT_TRUE(source_view.validFor(down.deviceLayout()));
+                TestCUDABuffer<uint8_t> stage(up.deviceLayout().cpuStorage().maximumWireUnitBytes() * chunk_units);
+                const auto run = [&](const ExpertTierWeightDeviceLayout &upload, const ExpertTierWeightDeviceLayout &download,
+                    const ExpertTierGpuConstProjectionView &gpu_source, std::span<uint8_t> returned, bool capture_units = false) {
+                    size_t bytes = 0;
+                    EXPECT_EQ(upload.chunkBytes(0), 0u);
+                    for (unsigned first = 0; first < upload.unit_count; first += chunk_units)
+                    {
+                        const auto units = std::min(chunk_units, upload.unit_count - first);
+                        std::vector<uint8_t> wire(upload.chunkBytes(units, first));
+                        ASSERT_TRUE(gatherExpertTierCPUWeightChunk(upload, cpu_bytes, first, units, wire));
+                        const auto submit = [&] {
+                            return launchCpuToGpuExpertTierChunkCUDA(stage.data(), stage.bytes(), upload, first, units, gpu, stream.opaque()) &&
+                                   launchGpuToCpuExpertTierChunkCUDA(gpu_source, download, first, units, stage.data(), stage.bytes(), stream.opaque());
+                        };
+                        CUDAGraphCapture graph(stream.native(), 0);
+                        if (capture_units)
+                        {
+                            ScopedBackendGraphCapture capture(graph, "file-density expert tier units");
+                            ASSERT_TRUE(capture.begin());
+                            ASSERT_TRUE(submit());
+                            capture.finish();
+                            ASSERT_TRUE(graph.instantiate());
+                        }
+                        ASSERT_EQ(cudaMemcpyAsync(stage.data(), wire.data(), wire.size(), cudaMemcpyHostToDevice, stream.native()), cudaSuccess);
+                        ASSERT_TRUE(capture_units ? graph.launch() : submit());
+                        std::vector<uint8_t> observed(wire.size());
+                        ASSERT_EQ(cudaMemcpyAsync(observed.data(), stage.data(), observed.size(), cudaMemcpyDeviceToHost, stream.native()), cudaSuccess);
+                        ASSERT_EQ(stream.synchronize(), cudaSuccess);
+                        EXPECT_EQ(observed, wire);
+                        ASSERT_TRUE(scatterExpertTierCPUWeightChunk(download, observed, first, units, returned));
+                        bytes += observed.size();
+                    }
+                    EXPECT_EQ(bytes, upload.chunkBytes(upload.unit_count));
+                };
+                std::vector<uint8_t> received(cpu_bytes.size(), 0);
+                run(up.deviceLayout(), down.deviceLayout(), gpu.asConst(), received);
+                EXPECT_EQ(std::memcmp(received.data(), cpu_bytes.data(), received.size()), 0);
+                std::fill(received.begin(), received.end(), 0);
+                run(up.deviceLayout(), down.deviceLayout(), source_view, received);
+                ASSERT_EQ(std::memcmp(received.data(), cpu_bytes.data(), received.size()), 0)
+                    << "SourceNative and CPU source packing diverged before the projection";
 
-        /** MPI-facing projection lanes obey the identical capture/completion contract. */
-        TEST_F(CUDAExpertTierWeightKernelsTest, CapturedRemotePackedTransfersProgressAllFormats)
-        { proveCapturedPackedTransfer(CapturedPackedClient::RemoteProjection); }
+                const auto gemv_submit = [&](const ExpertTierGpuConstProjectionView &weights, float *output) {
+                    const DeviceNativeQuantisedMatrixDesc descriptor{.payload = weights.payload, .scales = weights.scales,
+                        .mins = weights.mins, .metadata_layout = weights.metadata_layout};
+                    return cudaNativeQuantisedGemvTuned_fp32_withPolicy(activation.data(), weights.payload,
+                        native_quantised_scale::metadataPlanes(descriptor), output, activation_scales.data(),
+                        N, K, 1, 0, nullptr, nullptr, oracle.codebook_id, canonicalDeviceVnniCodebookId(source->codebook_id), 0, stream.opaque(), gemv, nullptr);
+                };
+                ASSERT_TRUE(gemv_submit(source_view, source_result.data()));
+                ASSERT_TRUE(gemv_submit(gpu.asConst(), promoted_result.data()));
+                ASSERT_EQ(stream.synchronize(), cudaSuccess);
+                std::vector<float> expected, actual;
+                ASSERT_EQ(source_result.download(expected), cudaSuccess);
+                ASSERT_EQ(promoted_result.download(actual), cudaSuccess);
+                EXPECT_EQ(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)), 0);
+
+                // Ends inside the second source superblock, starts inside the first.
+                // This second invocation reuses dirty code words; transferring only
+                // the intersection must not depend on allocation initialization.
+                auto upload = up.deviceLayout(), download = down.deviceLayout();
+                upload.N = download.N = 65;
+                upload.N_padded = download.N_padded = 128;
+                upload.K = download.K = 352 - 96;
+                upload.blocks_per_row = download.blocks_per_row = upload.K / 32;
+                upload.cpu_first_column = download.cpu_first_column = 96;
+                upload.gpu_first_column = download.gpu_first_column = 96;
+                upload.cpu_first_row = download.cpu_first_row = 1;
+                upload.gpu_first_row = download.gpu_first_row = 1;
+                upload.unit_count = download.unit_count = 2 * upload.blocks_per_row;
+                ASSERT_TRUE(upload.valid());
+                ASSERT_TRUE(download.valid());
+                run(upload, download, source_view, received, true);
+                if (coded) ++qualified_coded;
+                else ++qualified_single_scale;
+            }
+            EXPECT_EQ(qualified_coded, 13u);
+            EXPECT_EQ(qualified_single_scale, 10u);
+        }
+
+        /** @test Original GPU K origins determine real shadow-slot capacity and both conversion directions. */
+        TEST_F(CUDAExpertTierWeightKernelsTest, CodedShadowSlotRetainsOriginalRootPhase)
+        {
+            constexpr int n = 67, cpu_k = 768;
+            constexpr unsigned chunk_units = 2;
+            constexpr auto role = ExpertTierWeightProjection::Down;
+            const auto device = DeviceId::cuda(0);
+            const auto &source = native_quantised_formats::Q4_K;
+            const auto format = ExpertWeightFormat::nativeQuantised(
+                {.codebook_id = source.codebook_id, .is_superblock = true, .present = true});
+            auto tensor = test::quantizedVerifierFormat("Q4_K").create({n, cpu_k}, 143);
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights cpu;
+            ASSERT_TRUE(cpu::native_quantised::packWeightsCPUNativeQuantised(tensor.get(), cpu));
+            const auto original = cpu.readView().bytes();
+            const auto upload_manifest = makeCpuToGpuExpertTierWeightStreamManifest(cpu, 1, 0, 0, role, chunk_units);
+            using Projection = MoEExpertProjectionOwnership::Projection;
+            const Projection whole{MoEProjectionResidence::ExpertOwner, n, cpu_k, 0, n, 0, cpu_k};
+            for (const auto [origin, k, header_words] : {std::tuple{32, 256, 2}, std::tuple{64, 224, 2}, std::tuple{224, 320, 3}})
+            {
+                SCOPED_TRACE(origin);
+                const Projection root{MoEProjectionResidence::ParticipantInputSlice, n, cpu_k, 0, n, origin, k};
+                const auto upload = upload_manifest.forIntersection(ExpertTierWeightProjectionIntersection::between(whole, root)).deviceLayout();
+                const auto download = makeGpuToCpuExpertTierWeightStreamManifest(source, n, k, 2, 0, 0, role, chunk_units).forIntersection(ExpertTierWeightProjectionIntersection::between(root, whole)).deviceLayout();
+                ASSERT_TRUE(upload.valid());
+                ASSERT_TRUE(download.valid());
+                const MoEOverlayProjectionWeightManifest local{.projection = role, .N = n, .K = k,
+                    .format = format, .first_column = origin};
+                const auto phase = local.gpuSuperblockPhase();
+                ASSERT_EQ(phase, origin / 32);
+                EXPECT_EQ(upload.gpu_superblock_phase, phase);
+                EXPECT_EQ(download.gpu_superblock_phase, phase);
+                auto pool = GpuExpertSlotPool::createForTest(getCUDABackend(), device, 0, 0, 1,
+                    {{.label = "down", .N = n, .K = k, .payload_bytes_per_block = 16,
+                      .is_asymmetric = true, .codebook_id = source.codebook_id, .format = format,
+                      .gpu_superblock_phase = phase}}, 0);
+                auto lease = pool->acquire(0);
+                ASSERT_TRUE(lease.has_value());
+                const auto &slot = lease->projections.front().slot;
+                const std::size_t payload = std::size_t(n) * (k / 32) * 16;
+                const std::size_t codes = (std::size_t(n) * (k / 32) * 12 + 7) / 8;
+                const std::size_t headers = n * header_words * sizeof(std::uint32_t);
+                ASSERT_EQ(slot.mins_bytes, headers);
+                ASSERT_EQ(nativeQuantisedLayoutPhase(slot.metadata_layout), phase);
+                const auto bom = resolveExpertPreparedProjectionMemoryGeometry(n, k, format,
+                    GPUPreparedWeightPoolLayout::MigrationReusable, phase);
+                EXPECT_EQ(bom.gpu_shadow_bytes, alignGPUWeightLoadAllocation(payload) +
+                    alignGPUWeightLoadAllocation(codes) + alignGPUWeightLoadAllocation(headers));
+                EXPECT_GT(bom.gpu_shadow_bytes, resolveExpertPreparedProjectionMemoryGeometry(n, k, format).gpu_shadow_bytes);
+                ExpertTierGpuMutableProjectionView gpu{
+                    .payload = slot.d_native_quantised_payload,
+                    .scales = static_cast<std::uint16_t *>(slot.d_native_quantised_scales),
+                    .mins = static_cast<std::uint16_t *>(slot.d_native_quantised_mins),
+                    .payload_bytes = payload, .scales_bytes = codes, .mins_bytes = headers,
+                    .metadata_layout = slot.metadata_layout};
+                ASSERT_TRUE(gpu.validFor(upload));
+                ASSERT_TRUE(gpu.validFor(download));
+                const auto capacity = chunk_units * upload.cpuStorage().maximumWireUnitBytes();
+                auto &transfers = TransferEngine::instance();
+                ExpertTierWeightTransferLane lane({.device = device,
+                    .staging = transfers.allocatePersistentTransferStagingSlices(capacity, 1, device).front(),
+                    .execution = test::ComponentTransferExecutionPoolFixtureAccess::allocate(transfers, 1, device,
+                        "cuda_phased_shadow_slot").front(),
+                    .progress = BackgroundTransferProgressBinding::nativeStream(),
+                    .lane_name = "cuda_phased_shadow_slot", .perf_device = device.toString()});
+                std::string error;
+                ASSERT_TRUE(lane.materialize(&error)) << error;
+                ASSERT_TRUE(lane.startCpuToGpu(upload, original, gpu, &error)) << error;
+                ASSERT_EQ(pollLaneToCompletion(lane), ExpertTierWeightTransferProgress::Ready);
+                std::vector<uint8_t> expected(original.size(), 0xa5), observed = expected;
+                for (unsigned first = 0; first < upload.unit_count; first += chunk_units)
+                {
+                    const auto count = std::min(chunk_units, upload.unit_count - first);
+                    std::vector<uint8_t> wire(upload.chunkBytes(count, first));
+                    ASSERT_TRUE(gatherExpertTierCPUWeightChunk(upload, original, first, count, wire));
+                    ASSERT_TRUE(scatterExpertTierCPUWeightChunk(download, wire, first, count, expected));
+                }
+                ASSERT_TRUE(lane.startGpuToCpu(download, gpu.asConst(), observed,
+                    ExpertTierSourceReadiness::publishedResidencyBank(1), &error)) << error;
+                ASSERT_EQ(pollLaneToCompletion(lane), ExpertTierWeightTransferProgress::Ready);
+                EXPECT_EQ(observed, expected);
+            }
+        }
+
+        /** @test A retained CUDA rectangle preserves neighboring code bits and untouched payload/header fields after reset. */
+        TEST_F(CUDAExpertTierWeightKernelsTest, CapturedCodedPeerRectanglePreservesShiftedNeighbors)
+        {
+            namespace sb = native_quantised_superblock;
+            constexpr unsigned N = 5, blocks = 9, stride = 12, bits = 12;
+            constexpr unsigned src_shift = 4, dst_shift = 0;
+            constexpr uint8_t book = 9;
+            constexpr auto layout = NativeQuantisedMetadataRepresentation::SuperblockCoded;
+            constexpr size_t payload_bytes = N * blocks * stride, header_bytes = N * 2 * sizeof(uint16_t);
+            constexpr size_t code_bytes = (N * blocks * bits + 7) / 8 + sb::kSuperblockCodePlanePadBytes;
+            const auto populate = [](size_t bytes, unsigned seed) {
+                std::vector<uint8_t> value(bytes);
+                for (size_t i = 0; i < bytes; ++i) value[i] = uint8_t(i * 137 + seed);
+                return value;
+            };
+            const auto src_payload = populate(payload_bytes, 31), src_codes = populate(code_bytes, 71), src_headers = populate(header_bytes, 11);
+            const auto initial_payload = populate(payload_bytes, 18), initial_codes = populate(code_bytes, 83), initial_headers = populate(header_bytes, 49);
+            TestCUDABuffer<uint8_t> input(payload_bytes), input_codes(code_bytes), input_headers(header_bytes);
+            TestCUDABuffer<uint8_t> output(payload_bytes), output_codes(code_bytes), output_headers(header_bytes);
+            ASSERT_EQ(input.upload(src_payload), cudaSuccess);
+            ASSERT_EQ(input_codes.upload(src_codes), cudaSuccess);
+            ASSERT_EQ(input_headers.upload(src_headers), cudaSuccess);
+            const CUDACodedPeerProjectionRectangle region{
+                .rows = 3, .blocks = 7, .payload_bytes = stride, .codebook = book,
+                .src_n = N, .dst_n = N, .src_row = 1, .dst_row = 2, .src_block = 2, .dst_block = 2,
+                .source = {.payload = input.data(), .scales = reinterpret_cast<uint16_t *>(input_codes.data()),
+                    .mins = reinterpret_cast<uint16_t *>(input_headers.data()), .metadata_layout = nativeQuantisedMetadataLayout(layout, 0, src_shift)},
+                .destination = {.payload = output.data(), .scales = reinterpret_cast<uint16_t *>(output_codes.data()),
+                    .mins = reinterpret_cast<uint16_t *>(output_headers.data()), .metadata_layout = nativeQuantisedMetadataLayout(layout, 0, dst_shift)}};
+            TestCUDAStream stream;
+            CUDAGraphCapture graph(stream.native(), 0);
+            {
+                ScopedBackendGraphCapture capture(graph, "coded peer rectangle");
+                ASSERT_TRUE(capture.begin());
+                ASSERT_TRUE(launchCUDACodedPeerProjectionRectangle(region, stream.opaque()));
+                capture.finish();
+            }
+            ASSERT_TRUE(graph.instantiate());
+            for (int repeat = 0; repeat < 3; ++repeat)
+            {
+                SCOPED_TRACE(repeat);
+                ASSERT_EQ(output.upload(initial_payload), cudaSuccess);
+                ASSERT_EQ(output_codes.upload(initial_codes), cudaSuccess);
+                ASSERT_EQ(output_headers.upload(initial_headers), cudaSuccess);
+                ASSERT_TRUE(graph.launch());
+                ASSERT_EQ(stream.synchronize(), cudaSuccess);
+                std::vector<uint8_t> actual_payload, actual_codes, actual_headers;
+                ASSERT_EQ(output.download(actual_payload), cudaSuccess);
+                ASSERT_EQ(output_codes.download(actual_codes), cudaSuccess);
+                ASSERT_EQ(output_headers.download(actual_headers), cudaSuccess);
+                for (unsigned block = 0; block < blocks; ++block)
+                    for (unsigned n = 0; n < N; ++n)
+                    {
+                        const auto i = block * N + n;
+                        const bool live = block >= 2 && n >= 2;
+                        EXPECT_EQ(std::memcmp(actual_payload.data() + i * stride,
+                            live ? src_payload.data() + (i - 1) * stride : initial_payload.data() + i * stride, stride), 0);
+                        EXPECT_EQ(sb::loadPackedBits(actual_codes.data(), i * bits + dst_shift, bits),
+                            live ? sb::loadPackedBits(src_codes.data(), (i - 1) * bits + src_shift, bits)
+                                 : sb::loadPackedBits(initial_codes.data(), i * bits + dst_shift, bits));
+                    }
+                for (unsigned i = 0; i < 2 * N; ++i)
+                    EXPECT_EQ(std::memcmp(actual_headers.data() + i * sizeof(uint16_t),
+                        i % N >= 2 ? src_headers.data() + (i - 1) * sizeof(uint16_t) : initial_headers.data() + i * sizeof(uint16_t), sizeof(uint16_t)), 0);
+                const auto code_end = (N * blocks * bits + 7) / 8;
+                EXPECT_TRUE(std::equal(actual_codes.begin() + code_end, actual_codes.end(), initial_codes.begin() + code_end));
+                EXPECT_EQ(actual_codes[code_end - 1] & 0xf0, initial_codes[code_end - 1] & 0xf0);
+            }
+        }
+
+        /**
+         * @brief Verify a compact CUDA relay rectangle against independent SourceNative allocations.
+         * @param name Source format fixture name.
+         * @param metadata Source format identity before device packing.
+         * @param expected_wire_bytes Exact live bytes across all chunks, including source headers.
+         * @param context Two real MPI ranks, or null for the in-process endpoint control.
+         * @param sender Rank that owns the original source in the MPI case.
+         */
+        void proveCodedRemoteGpuPlanes(const char *name, const NativeQuantisedFormatInfo &metadata,
+                                      std::size_t expected_wire_bytes,
+                                      const std::shared_ptr<MPIContext> &context = {}, int sender = 0)
+        {
+            namespace sb = native_quantised_superblock;
+            SCOPED_TRACE(name);
+            const auto device = DeviceId::cuda(0);
+            constexpr int src_n = 5, dst_n = 4, src_k = 512, dst_k = 256;
+            const auto &format = test::quantizedVerifierFormat(name);
+            const auto a = format.create({src_n, src_k}, 117);
+            const auto b = format.create({dst_n, dst_k}, 193);
+            const auto source_owner = std::make_shared<test::GpuPreparedGemm>(test::makeGpuPreparedGemm(a.get(), device));
+            const auto destination_owner = std::make_shared<test::GpuPreparedGemm>(test::makeGpuPreparedGemm(b.get(), device));
+            DeviceNativeQuantisedMatrixDesc src_desc, dst_desc;
+            ASSERT_TRUE(source_owner->kernel->exportNativeQuantisedMatrixDesc(src_desc));
+            ASSERT_TRUE(destination_owner->kernel->exportNativeQuantisedMatrixDesc(dst_desc));
+            const auto src = makeGpuExpertPackedDescriptor(src_desc, metadata.payload_bytes, metadata.is_asymmetric, metadata.has_emins);
+            const auto dst = makeGpuExpertPackedDescriptor(dst_desc, metadata.payload_bytes, metadata.is_asymmetric, metadata.has_emins);
+            const auto read = [](const void *pointer, size_t bytes) {
+                std::vector<uint8_t> result(bytes);
+                if (bytes != 0)
+                {
+                    TestCUDAStream stream;
+                    EXPECT_EQ(cudaMemcpyAsync(result.data(), pointer, bytes, cudaMemcpyDeviceToHost, stream.native()), cudaSuccess);
+                    EXPECT_EQ(stream.synchronize(), cudaSuccess);
+                }
+                return result;
+            };
+            const bool sends = !context || context->rank() == sender;
+            const bool receives = !context || context->rank() != sender;
+            const auto before_payload = receives ? read(dst.ptrs.d_vnni, dst.vnni_bytes) : std::vector<uint8_t>{};
+            const auto before_codes = receives ? read(dst.ptrs.d_scales, dst.scales_bytes) : std::vector<uint8_t>{};
+            const auto before_headers = receives ? read(dst.ptrs.d_mins, dst.mins_bytes) : std::vector<uint8_t>{};
+            const auto source_payload = receives ? read(src.ptrs.d_vnni, src.vnni_bytes) : std::vector<uint8_t>{};
+            const auto source_codes = receives ? read(src.ptrs.d_scales, src.scales_bytes) : std::vector<uint8_t>{};
+            const auto source_headers = receives ? read(src.ptrs.d_mins, src.mins_bytes) : std::vector<uint8_t>{};
+            using P = MoEExpertProjectionOwnership::Projection;
+            using R = MoEProjectionResidence;
+            const auto overlap = ExpertTierWeightProjectionIntersection::between(
+                P{R::ParticipantOutputSlice, 8, 512, 0, src_n, 0, src_k},
+                P{R::ParticipantInputSlice, 8, 512, 3, dst_n, 256, dst_k});
+            const NativeQuantisedSourceIdentity provenance{.codebook_id = metadata.codebook_id, .is_superblock = true, .present = true};
+            const MoEOverlayRemoteProjectionIdentity identity{
+                .expected_epoch = 811, .candidate_epoch = 812, .execution_fingerprint = {.low = 19, .high = 71},
+                .layer_idx = 0, .expert_id = 1, .projection = ExpertTierWeightProjection::Down,
+                .source_participant = sender, .destination_participant = 1 - sender,
+                .source_world_rank = sender, .destination_world_rank = 1 - sender, .source_device = device, .destination_device = device};
+            constexpr uint32_t capacity = 64;
+            const auto manifest = makeMoEOverlayRemoteGpuProjectionManifest(identity, src, provenance, capacity, overlap);
+            ASSERT_TRUE(manifest.carriesCodedGpuUnits());
+            ASSERT_EQ(manifest.total_bytes, expected_wire_bytes);
+            auto &transfers = TransferEngine::instance();
+            const unsigned lane_count = context ? 1 : 2;
+            const auto staging = transfers.allocatePersistentTransferStagingSlices(capacity, lane_count, device, HostTransferAccess::CrossProcessReadable);
+            const auto execution = test::ComponentTransferExecutionPoolFixtureAccess::allocate(transfers, lane_count, device, "cuda_coded_remote_relay");
+            const auto lane = [&](unsigned i) {
+                return std::make_shared<MoEOverlayGpuRemoteProjectionLane>(MoEOverlayGpuRemoteProjectionLane::Config{
+                    .device = device, .staging = staging.at(i), .execution = execution.at(i),
+                    .progress = BackgroundTransferProgressBinding::nativeStream(),
+                    .lane_name = "cuda_coded_remote_relay_" + std::to_string(i), .perf_device = device.toString()});
+            };
+            std::string error;
+            std::shared_ptr<MoEOverlayGpuRemoteProjectionLane> send, receive;
+            std::shared_ptr<MoEOverlayGpuRemoteProjectionSource> source;
+            std::shared_ptr<MoEOverlayGpuRemoteProjectionDestination> destination;
+            if (sends)
+            {
+                send = lane(0);
+                ASSERT_TRUE(send->materialize(&error)) << error;
+                source = std::make_shared<MoEOverlayGpuRemoteProjectionSource>(manifest, send, src,
+                    ExpertTierSourceReadiness::publishedResidencyBank(identity.expected_epoch), source_owner);
+            }
+            if (receives)
+            {
+                receive = lane(context ? 0 : 1);
+                ASSERT_TRUE(receive->materialize(&error)) << error;
+                destination = std::make_shared<MoEOverlayGpuRemoteProjectionDestination>(identity, receive,
+                    [&](const auto &, auto *binding, std::string *) {
+                        *binding = {.descriptor = dst, .engine = std::shared_ptr<ITensorGemm>(destination_owner, destination_owner->kernel)};
+                        return true;
+                    }, destination_owner);
+            }
+            const auto wait = [&](const auto &poll) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                auto progress = poll();
+                while (progress == MoEOverlayResidencyWaveProgress::Pending && std::chrono::steady_clock::now() < deadline)
+                {
+                    std::this_thread::yield();
+                    progress = poll();
+                }
+                return progress;
+            };
+            if (context)
+            {
+                // The peer owns the other endpoint; only the private MPI transport delivers chunks.
+                MoEOverlayMPIRemoteProjectionTransport transport({
+                    .mpi_context = context,
+                    .lane_budget = MoEOverlayRemoteProjectionLaneBudget::fromUniformCycles(1, 1, 1),
+                    .staging_capacity_bytes = capacity,
+                    .perf_device = "mpi_remote_projection_cuda_test",
+                });
+                auto reservation = transport.reserve(0, identity, source, destination);
+                ASSERT_EQ(reservation.status, MoEOverlayResidencyStageStartStatus::Started) << reservation.error;
+                ASSERT_NE(reservation.operation, nullptr);
+                ASSERT_EQ(wait([&] { return reservation.operation->poll(&error); }), MoEOverlayResidencyWaveProgress::Ready) << error;
+                const auto measurement = reservation.operation->completedMeasurement();
+                ASSERT_TRUE(measurement.has_value());
+                EXPECT_TRUE(measurement->valid());
+                EXPECT_EQ(measurement->bytes, expected_wire_bytes);
+            }
+            else
+            {
+                ASSERT_TRUE(destination->beginManifest(manifest, &error)) << error;
+                size_t wire_bytes = 0;
+                while (!destination->complete())
+                {
+                    MoEOverlayRemoteProjectionChunkView chunk;
+                    ASSERT_EQ(wait([&] { return source->pollNextChunk(&chunk, &error); }), MoEOverlayResidencyWaveProgress::Ready) << error;
+                    ASSERT_GT(chunk.payload.size(), 0u);
+                    ASSERT_LE(chunk.payload.size(), capacity);
+                    auto progress = destination->beginChunk(chunk.header, chunk.payload, &error);
+                    if (progress == MoEOverlayResidencyWaveProgress::Pending)
+                        progress = wait([&] { return destination->pollChunk(&error); });
+                    ASSERT_EQ(progress, MoEOverlayResidencyWaveProgress::Ready) << error;
+                    wire_bytes += chunk.payload.size();
+                    ASSERT_TRUE(source->acknowledgeChunkSent(chunk.header, &error)) << error;
+                }
+                ASSERT_TRUE(destination->publishFinal(&error)) << error;
+                EXPECT_EQ(wire_bytes, expected_wire_bytes);
+                EXPECT_EQ(send->stats().device_to_host_submissions, receive->stats().host_to_device_submissions);
+            }
+            if (sends)
+                EXPECT_GT(send->stats().device_to_host_submissions, 1u);
+            if (!receives)
+                return;
+            EXPECT_GT(receive->stats().host_to_device_submissions, 1u);
+            ASSERT_TRUE(destination->complete());
+
+            // Compare original physical bytes, not decoded values that could
+            // conceal a changed scale code or damage to a neighbouring row.
+            const auto payload_after = read(dst.ptrs.d_vnni, dst.vnni_bytes);
+            const auto codes_after = read(dst.ptrs.d_scales, dst.scales_bytes);
+            const auto headers_after = read(dst.ptrs.d_mins, dst.mins_bytes);
+            const auto code_bits = sb::superblockCodePlaneBits(metadata.codebook_id);
+            const auto header_bytes = sb::superblockFieldBytes(metadata.codebook_id);
+            const auto payload_bytes = metadata.payload_bytes;
+            if (code_bits == 0)
+            {
+                EXPECT_TRUE(codes_after.empty());
+                EXPECT_EQ(dst.ptrs.d_scales, static_cast<const void *>(dst.ptrs.d_vnni));
+            }
+            for (unsigned block = 0; block < dst_k / 32; ++block)
+                for (unsigned row = 0; row < dst_n; ++row)
+                {
+                    const auto index = block * dst_n + row;
+                    const auto original = (block + 8) * src_n + row + 3;
+                    const bool live = row < 2;
+                    EXPECT_EQ(std::memcmp(payload_after.data() + index * payload_bytes,
+                        live ? source_payload.data() + original * payload_bytes : before_payload.data() + index * payload_bytes, payload_bytes), 0);
+                    if (code_bits != 0)
+                        EXPECT_EQ(sb::loadPackedBits(codes_after.data(), index * code_bits, code_bits), live
+                            ? sb::loadPackedBits(source_codes.data(), original * code_bits, code_bits)
+                            : sb::loadPackedBits(before_codes.data(), index * code_bits, code_bits));
+                }
+            for (unsigned row = 0; row < dst_n; ++row)
+                EXPECT_EQ(std::memcmp(headers_after.data() + row * header_bytes,
+                    row < 2 ? source_headers.data() + (src_n + row + 3) * header_bytes : before_headers.data() + row * header_bytes,
+                    header_bytes), 0);
+        }
+
+#include "utils/ExpertTierCodedNoPeerRelayContract.inc"
+        /** @test The admitted CUDA no-peer lane preserves exact coded originals and shared guard bits. */
+        TEST_F(CUDAExpertTierWeightKernelsTest, CodedNoPeerHostRelayPreservesAllSourcePlanes)
+        {
+            proveCodedNoPeerHostRelay<TestCUDABuffer, TestCUDAStream, cudaSuccess>(
+                DeviceId::cuda(0),
+                [](void *output, const void *input, std::size_t bytes, cudaStream_t stream) {
+                    return cudaMemcpyAsync(output, input, bytes, cudaMemcpyDeviceToHost, stream);
+                }, launchCUDACodedPeerProjectionRectangle);
+        }
+
+        /** @test The in-process control delivers the same native CUDA endpoint contract without MPI. */
+        TEST_F(CUDAExpertTierWeightKernelsTest, CodedRemoteEndpointsPreserveOriginalGpuPlanes)
+        {
+            proveCodedRemoteGpuPlanes("Q3_K", native_quantised_formats::Q3_K, 220);
+        }
+
+        /** @test Two real MPI ranks relay in-payload and separate source codes in opposite directions. */
+        TEST_F(CUDAExpertTierWeightKernelsTest, CodedMpiRelayPreservesOriginalGpuPlanes)
+        {
+            int rank = -1, size = 0;
+            ASSERT_EQ(MPI_Comm_rank(MPI_COMM_WORLD, &rank), MPI_SUCCESS);
+            ASSERT_EQ(MPI_Comm_size(MPI_COMM_WORLD, &size), MPI_SUCCESS);
+            ASSERT_EQ(size, 2);
+            const auto context = std::make_shared<MPIContext>(rank, size, MPI_COMM_WORLD);
+            // 16 live blocks plus two header words per transfer. Q4_K's
+            // 12-bit codes occupy three bytes for each pair of live columns.
+            ASSERT_NO_FATAL_FAILURE(proveCodedRemoteGpuPlanes("IQ2_XXS", native_quantised_formats::IQ2_XXS, 132, context, 0));
+            ASSERT_NO_FATAL_FAILURE(proveCodedRemoteGpuPlanes("Q4_K", native_quantised_formats::Q4_K, 288, context, 1));
+        }
+
+#include "utils/ExpertTierCapturedPackedTransferContract.inc"
+        /** Existing capture progression coverage; original backend completion policy is explicit. */
+        TEST_F(CUDAExpertTierWeightKernelsTest,CapturedLocalPackedTransfersProgressAllFormats)
+        { proveCapturedPackedTransfer<TestCUDABuffer,cudaSuccess>(DeviceId::cuda(0),CapturedPackedClient::LocalTier); }
+        TEST_F(CUDAExpertTierWeightKernelsTest,CapturedRemotePackedTransfersProgressAllFormats)
+        { proveCapturedPackedTransfer<TestCUDABuffer,cudaSuccess>(DeviceId::cuda(0),CapturedPackedClient::RemoteProjection); }
+        /** Compact rectangle repetition uses the actual retained lane and exact completion extents. */
+        TEST_F(CUDAExpertTierWeightKernelsTest,CapturedLocalRectangularTransfersAllFormats)
+        { proveCapturedPackedTransfer<TestCUDABuffer,cudaSuccess>(DeviceId::cuda(0),CapturedPackedClient::LocalTier,true); }
+        TEST_F(CUDAExpertTierWeightKernelsTest,CapturedRemoteRectangularTransfersAllFormats)
+        { proveCapturedPackedTransfer<TestCUDABuffer,cudaSuccess>(DeviceId::cuda(0),CapturedPackedClient::RemoteProjection,true); }
 
         /**
          * @test TransferEngine exposes exactly the requested reusable CUDA queues.
@@ -848,8 +1284,7 @@ namespace llaminar2
             const std::string pool_name =
                 "cuda_expert_tier_execution_pool_contract";
 
-            const auto first = TransferEngine::instance()
-                                   .allocatePersistentTransferExecutionLanes(
+            const auto first = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                        lane_count,
                                        device,
                                        pool_name);
@@ -868,8 +1303,7 @@ namespace llaminar2
                 }
             }
 
-            const auto reused = TransferEngine::instance()
-                                    .allocatePersistentTransferExecutionLanes(
+            const auto reused = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                         lane_count,
                                         device,
                                         pool_name);
@@ -906,8 +1340,7 @@ namespace llaminar2
                                          staging_bytes,
                                          2u,
                                          device);
-            const auto execution = TransferEngine::instance()
-                                       .allocatePersistentTransferExecutionLanes(
+            const auto execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                            1u,
                                            device,
                                            "cuda_shared_execution_race_contract")
@@ -1039,18 +1472,29 @@ namespace llaminar2
             CUDAExpertTierWeightKernelsTest,
             ArbitraryOrderedChunksMatchCpuOracleByteForByte)
         {
-            const HostGpuExpertPackedProjection source =
-                makeProjection(GetParam());
-            ASSERT_TRUE(source.valid());
-
-            cpu::native_vnni::CPUNativeVNNIPackedWeights expected_cpu;
-            std::string error;
-            ASSERT_TRUE(gpuToCpuExpertPackedReference(
-                source, expected_cpu, &error)) << error;
-            const NativeVnniFormatInfo *source_format =
-                native_vnni_formats::forSourceIdentity(
-                    source.source_codebook_id, source.is_superblock);
+            using namespace cpu::native_quantised;
+            namespace sb = native_quantised_superblock;
+            const auto &param = GetParam();
+            auto source = makeProjection(param);
+            const auto *source_format = native_quantised_formats::forSourceIdentity(source.source_codebook_id, source.is_superblock);
             ASSERT_NE(source_format, nullptr);
+            const bool coded = migrationUsesSuperblockCodes(*source_format);
+            CPUNativeQuantisedPackedWeights expected_cpu;
+            std::string error;
+            std::unique_ptr<TensorBase> tensor;
+            std::optional<test::GpuPreparedGemm> loaded;
+            if (coded)
+            {
+                const char *name = source_format == &native_quantised_formats::IQ4_XS ? "IQ4_XS"
+                    : source_format == &native_quantised_formats::Q4_K ? "Q4_K" : "Q6_K";
+                tensor = test::quantizedVerifierFormat(name).create({size_t(source.N), size_t(source.K)}, 41097);
+                ASSERT_TRUE(packWeightsCPUNativeQuantised(tensor.get(), expected_cpu));
+                ASSERT_TRUE(cpuToGpuExpertPackedReference(expected_cpu, source, &error)) << error;
+                loaded.emplace(test::makeGpuPreparedGemm(tensor.get(), DeviceId::cuda(0)));
+            }
+            else
+                ASSERT_TRUE(gpuToCpuExpertPackedReference(source, expected_cpu, &error)) << error;
+            ASSERT_TRUE(source.valid());
             const ExpertTierWeightStreamManifest manifest =
                 makeGpuToCpuExpertTierWeightStreamManifest(
                     *source_format,
@@ -1071,11 +1515,11 @@ namespace llaminar2
             ASSERT_EQ(source_payload.upload(source.payload), cudaSuccess);
             ASSERT_EQ(source_scales.upload(source.scales), cudaSuccess);
             ASSERT_EQ(source_mins.upload(source.mins), cudaSuccess);
-            const auto source_view =
-                makeConstView(source_payload, source_scales, source_mins);
+            const auto source_view = loaded ? sourceNativeTierView(*loaded->kernel, *source_format)
+                : makeConstView(source_payload, source_scales, source_mins, source.scaleLiveBytes());
             ASSERT_TRUE(source_view.validFor(layout));
 
-            const std::size_t maximum_chunk_bytes = layout.chunkBytes(2);
+            const std::size_t maximum_chunk_bytes = 2 * layout.cpuStorage().maximumWireUnitBytes();
             TestCUDABuffer<std::uint8_t> device_cpu_chunk(maximum_chunk_bytes);
             TestCUDAStream stream;
 
@@ -1094,7 +1538,7 @@ namespace llaminar2
             {
                 const std::uint32_t units =
                     std::min<std::uint32_t>(2, layout.unit_count - first_unit);
-                const std::size_t bytes = layout.chunkBytes(units);
+                const std::size_t bytes = layout.chunkBytes(units,first_unit);
                 ASSERT_TRUE(launchGpuToCpuExpertTierChunkCUDA(
                     source_view, layout, first_unit, units,
                     device_cpu_chunk.data(), device_cpu_chunk.bytes(),
@@ -1104,10 +1548,8 @@ namespace llaminar2
                     cudaMemcpyDeviceToHost, stream.native()), cudaSuccess);
                 ASSERT_EQ(stream.synchronize(), cudaSuccess);
 
-                const auto expected_begin =
-                    expected_cpu.native_interleaved.begin() +
-                    static_cast<std::ptrdiff_t>(
-                        layout.chunkBytes(first_unit));
+                const auto expected_wire=test::expertTierWireOracle(layout,expected_cpu.native_interleaved,first_unit,units);
+                const auto expected_begin=expected_wire.begin();
                 EXPECT_TRUE(std::equal(
                     observed_chunk.begin(), observed_chunk.begin() + bytes,
                     expected_begin));
@@ -1128,11 +1570,15 @@ namespace llaminar2
             ASSERT_EQ(
                 promotion_layout.direction,
                 ExpertTierWeightConversionDirection::CpuToGpu);
-            TestCUDABuffer<std::uint8_t> destination_payload(source.payload.size());
-            TestCUDABuffer<std::uint16_t> destination_scales(source.scales.size());
-            TestCUDABuffer<std::uint16_t> destination_mins(source.mins.size());
-            auto destination_view = makeMutableView(
-                destination_payload, destination_scales, destination_mins);
+            const auto scales_storage = coded ? source.codes.size() : source.scaleLiveBytes();
+            const auto scales_live = coded && scales_storage ? scales_storage - sb::kSuperblockCodePlanePadBytes : scales_storage;
+            TestCUDABuffer<uint8_t> destination_payload(source.payload.size()), destination_scales(scales_storage),
+                destination_mins(coded ? source.superblocks.size() : source.mins.size() * sizeof(uint16_t));
+            const ExpertTierGpuMutableProjectionView destination_view{
+                .payload = destination_payload.data(),
+                .scales = reinterpret_cast<uint16_t *>(scales_storage ? destination_scales.data() : destination_payload.data()),
+                .mins = reinterpret_cast<uint16_t *>(destination_mins.data()), .payload_bytes = destination_payload.bytes(),
+                .scales_bytes = scales_live, .mins_bytes = destination_mins.bytes(), .metadata_layout = source.metadata_layout};
             ASSERT_TRUE(destination_view.validFor(promotion_layout));
             EXPECT_FALSE(launchCpuToGpuExpertTierChunkCUDA(
                 device_cpu_chunk.data(), device_cpu_chunk.bytes(),
@@ -1146,10 +1592,9 @@ namespace llaminar2
                 const std::uint32_t units =
                     std::min<std::uint32_t>(
                         2, promotion_layout.unit_count - first_unit);
-                const std::size_t bytes = promotion_layout.chunkBytes(units);
-                const std::uint8_t *host_source =
-                    expected_cpu.native_interleaved.data() +
-                    promotion_layout.chunkBytes(first_unit);
+                const std::size_t bytes = promotion_layout.chunkBytes(units,first_unit);
+                const auto expected_wire=test::expertTierWireOracle(promotion_layout,expected_cpu.native_interleaved,first_unit,units);
+                const std::uint8_t *host_source=expected_wire.data();
                 ASSERT_EQ(cudaMemcpyAsync(
                     device_cpu_chunk.data(), host_source, bytes,
                     cudaMemcpyHostToDevice, stream.native()), cudaSuccess);
@@ -1159,16 +1604,25 @@ namespace llaminar2
             }
             ASSERT_EQ(stream.synchronize(), cudaSuccess);
 
-            HostGpuExpertPackedProjection observed = source;
-            observed.payload.clear();
-            observed.scales.clear();
-            observed.mins.clear();
-            ASSERT_EQ(destination_payload.download(observed.payload), cudaSuccess);
-            ASSERT_EQ(destination_scales.download(observed.scales), cudaSuccess);
-            ASSERT_EQ(destination_mins.download(observed.mins), cudaSuccess);
-            EXPECT_EQ(observed.payload, source.payload);
-            EXPECT_EQ(observed.scales, source.scales);
-            EXPECT_EQ(observed.mins, source.mins);
+            std::vector<uint8_t> observed_payload, observed_primary, observed_secondary;
+            ASSERT_EQ(destination_payload.download(observed_payload), cudaSuccess);
+            ASSERT_EQ(destination_scales.download(observed_primary), cudaSuccess);
+            ASSERT_EQ(destination_mins.download(observed_secondary), cudaSuccess);
+            EXPECT_EQ(observed_payload, source.payload);
+            if (coded)
+            {
+                const auto bits = sb::superblockCodePlaneBits(source.codebook_id);
+                for (size_t index = 0; bits && index < size_t(source.N) * source.blocks_per_row; ++index)
+                    EXPECT_EQ(sb::loadPackedBits(observed_primary.data(), index * bits, bits),
+                        sb::loadPackedBits(source.codes.data(), index * bits, bits));
+                EXPECT_EQ(observed_secondary, source.superblocks);
+            }
+            else
+            {
+                EXPECT_EQ(std::memcmp(observed_primary.data(), source.scales.data(), scales_live), 0);
+                if (!observed_secondary.empty())
+                    EXPECT_EQ(std::memcmp(observed_secondary.data(), source.mins.data(), observed_secondary.size()), 0);
+            }
         }
 
         INSTANTIATE_TEST_SUITE_P(
@@ -1176,10 +1630,11 @@ namespace llaminar2
             CUDAExpertTierWeightKernelsTest,
             ::testing::Values(
                 FormatCase{0, 16, false, false, "Q4_0"},
-                FormatCase{4, 16, false, true, "IQ4"},
+                FormatCase{4, 16, false, false, "IQ4NL"},
+                FormatCase{kNativeQuantisedIQ4XSSourceScaleCodebook, 16, true, true, "IQ4XS"},
                 FormatCase{5, 16, true, true, "Q4K"},
                 FormatCase{8, 24, true, true, "Q6K"},
-                FormatCase{19, 32, false, false, "ExpandedInt8"}),
+                FormatCase{19, 32, false, false, "SignedInt8SingleScale"}),
             [](const ::testing::TestParamInfo<FormatCase> &info)
             {
                 return info.param.name;
@@ -1192,7 +1647,7 @@ namespace llaminar2
             constexpr int N = 70;
             constexpr int K = 256;
             constexpr std::uint32_t units_per_chunk = 4;
-            ASSERT_EQ(test::quantizedVerifierFormats().size(), 21u);
+            ASSERT_EQ(test::quantizedVerifierFormats().size(), 23u);
 
             TestCUDAStream stream;
             for (std::size_t format_index = 0;
@@ -1208,18 +1663,14 @@ namespace llaminar2
                     static_cast<std::uint32_t>(73001u + format_index));
                 ASSERT_NE(tensor, nullptr);
 
-                HostGpuExpertPackedProjection source =
-                    packProductionGpuProjection(*tensor);
-                std::string error;
-                ASSERT_TRUE(source.valid(&error)) << error;
-                cpu::native_vnni::CPUNativeVNNIPackedWeights expected_cpu;
-                ASSERT_TRUE(cpu::native_vnni::packWeightsCPUNativeVNNI(
+                cpu::native_quantised::CPUNativeQuantisedPackedWeights expected_cpu;
+                ASSERT_TRUE(cpu::native_quantised::packWeightsCPUNativeQuantised(
                     tensor.get(), expected_cpu));
 
-                const NativeVnniFormatInfo *source_format =
-                    native_vnni_formats::forSourceIdentity(
-                        source.source_codebook_id,
-                        source.is_superblock);
+                const NativeQuantisedFormatInfo *source_format =
+                    native_quantised_formats::forSourceIdentity(
+                        format.source_codebook_id,
+                        format.source_is_superblock);
                 ASSERT_NE(source_format, nullptr);
                 const auto manifest =
                     makeGpuToCpuExpertTierWeightStreamManifest(
@@ -1236,36 +1687,16 @@ namespace llaminar2
                 ASSERT_TRUE(layout.valid());
                 ASSERT_EQ(
                     expected_cpu.native_interleaved.size(),
-                    manifest.total_stream_bytes);
+                    manifest.deviceLayout().cpuStorageBytes());
 
-                TestCUDABuffer<std::uint8_t> source_payload(
-                    source.payload.size());
-                TestCUDABuffer<std::uint16_t> source_scales(
-                    source.scales.size());
-                TestCUDABuffer<std::uint16_t> source_mins(
-                    source.mins.size());
-                TestCUDABuffer<std::uint32_t> source_emins(
-                    source.emins.size());
-                ASSERT_EQ(source_payload.upload(source.payload), cudaSuccess);
-                ASSERT_EQ(source_scales.upload(source.scales), cudaSuccess);
-                ASSERT_EQ(source_mins.upload(source.mins), cudaSuccess);
-                ASSERT_EQ(source_emins.upload(source.emins), cudaSuccess);
-                const ExpertTierGpuConstProjectionView source_view{
-                    .payload = source_payload.data(),
-                    .scales = source_scales.data(),
-                    .mins = source_mins.data(),
-                    .emins = source_emins.data(),
-                    .payload_bytes = source_payload.bytes(),
-                    .scales_bytes = source_scales.bytes(),
-                    .mins_bytes = source_mins.bytes(),
-                    .emins_bytes = source_emins.bytes(),
-                };
+                auto loaded = test::makeGpuPreparedGemm(tensor.get(), DeviceId::cuda(0));
+                const auto source_view = sourceNativeTierView(*loaded.kernel, *source_format);
                 ASSERT_TRUE(source_view.validFor(layout));
 
                 TestCUDABuffer<std::uint8_t> device_chunk(
-                    layout.chunkBytes(units_per_chunk));
+                    units_per_chunk * layout.cpuStorage().maximumWireUnitBytes());
                 std::vector<std::uint8_t> observed(
-                    layout.chunkBytes(units_per_chunk));
+                    units_per_chunk * layout.cpuStorage().maximumWireUnitBytes());
                 for (std::uint32_t first_unit = 0;
                      first_unit < layout.unit_count;
                      first_unit += units_per_chunk)
@@ -1275,7 +1706,7 @@ namespace llaminar2
                             units_per_chunk,
                             layout.unit_count - first_unit);
                     const std::size_t bytes =
-                        layout.chunkBytes(unit_count);
+                        layout.chunkBytes(unit_count,first_unit);
                     ASSERT_TRUE(launchGpuToCpuExpertTierChunkCUDA(
                         source_view,
                         layout,
@@ -1291,10 +1722,8 @@ namespace llaminar2
                         cudaMemcpyDeviceToHost,
                         stream.native()), cudaSuccess);
                     ASSERT_EQ(stream.synchronize(), cudaSuccess);
-                    const auto expected_begin =
-                        expected_cpu.native_interleaved.begin() +
-                        static_cast<std::ptrdiff_t>(
-                            layout.chunkBytes(first_unit));
+                    const auto expected_wire=test::expertTierWireOracle(layout,expected_cpu.native_interleaved,first_unit,unit_count);
+                    const auto expected_begin=expected_wire.begin();
                     const auto mismatch = std::mismatch(
                         observed.begin(),
                         observed.begin() + bytes,
@@ -1322,16 +1751,16 @@ namespace llaminar2
             CUDAExpertTierWeightKernelsTest,
             PersistentBackgroundLaneRoundTripsWithoutBlockingSynchronization)
         {
-            const FormatCase format{19, 32, false, false, "ExpandedInt8"};
+            const FormatCase format{19, 32, false, false, "SignedInt8SingleScale"};
             const HostGpuExpertPackedProjection source =
                 makeProjection(format, 192, 256);
-            cpu::native_vnni::CPUNativeVNNIPackedWeights expected_cpu;
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights expected_cpu;
             std::string error;
             ASSERT_TRUE(gpuToCpuExpertPackedReference(
                 source, expected_cpu, &error)) << error;
 
             const auto *source_format =
-                native_vnni_formats::forSourceIdentity(19, false);
+                native_quantised_formats::forSourceIdentity(19, false);
             ASSERT_NE(source_format, nullptr);
             const auto demotion_manifest =
                 makeGpuToCpuExpertTierWeightStreamManifest(
@@ -1351,7 +1780,7 @@ namespace llaminar2
             ASSERT_EQ(source_payload.upload(source.payload), cudaSuccess);
             ASSERT_EQ(source_scales.upload(source.scales), cudaSuccess);
             const auto source_view =
-                makeConstView(source_payload, source_scales, source_mins);
+                makeConstView(source_payload, source_scales, source_mins, source.scaleLiveBytes());
 
             IBackend *backend = getCUDABackend();
             ASSERT_NE(backend, nullptr);
@@ -1369,8 +1798,7 @@ namespace llaminar2
                                    1u,
                                    DeviceId::cuda(0))
                                .front(),
-                .execution = TransferEngine::instance()
-                                 .allocatePersistentTransferExecutionLanes(
+                .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                      1u,
                                      DeviceId::cuda(0),
                                      "cuda_tier_round_trip")
@@ -1418,7 +1846,8 @@ namespace llaminar2
             auto destination_view = makeMutableView(
                 destination_payload,
                 destination_scales,
-                destination_mins);
+                destination_mins,
+                source.scaleLiveBytes());
             ASSERT_TRUE(lane.startCpuToGpu(
                 promotion_layout,
                 expected_cpu.native_interleaved,
@@ -1484,11 +1913,11 @@ namespace llaminar2
             ASSERT_NE(tensor, nullptr);
             const HostGpuExpertPackedProjection source =
                 packProductionGpuProjection(*tensor);
-            cpu::native_vnni::CPUNativeVNNIPackedWeights expected_cpu;
-            ASSERT_TRUE(cpu::native_vnni::packWeightsCPUNativeVNNI(
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights expected_cpu;
+            ASSERT_TRUE(cpu::native_quantised::packWeightsCPUNativeQuantised(
                 tensor.get(), expected_cpu));
             const auto *source_format =
-                native_vnni_formats::forSourceIdentity(
+                native_quantised_formats::forSourceIdentity(
                     source.source_codebook_id,
                     source.is_superblock);
             ASSERT_NE(source_format, nullptr);
@@ -1518,7 +1947,7 @@ namespace llaminar2
                 .mins = source_mins.data(),
                 .emins = source_emins.data(),
                 .payload_bytes = source_payload.bytes(),
-                .scales_bytes = source_scales.bytes(),
+                .scales_bytes = source.scaleLiveBytes(),
                 .mins_bytes = source_mins.bytes(),
                 .emins_bytes = source_emins.bytes(),
             };
@@ -1531,10 +1960,10 @@ namespace llaminar2
                                    .allocatePersistentTransferStagingSlices(
                                        layout.chunkBytes(units_per_chunk),
                                        1u,
-                                       DeviceId::cuda(device_ordinal))
+                                       DeviceId::cuda(device_ordinal),
+                                       HostTransferAccess::CrossProcessReadable)
                                    .front(),
-                    .execution = TransferEngine::instance()
-                                     .allocatePersistentTransferExecutionLanes(
+                    .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                          1u,
                                          DeviceId::cuda(device_ordinal),
                                          "cuda_secondary_device_remote_projection")
@@ -1645,8 +2074,7 @@ namespace llaminar2
                                    1u,
                                    DeviceId::cuda(0))
                                .front(),
-                .execution = TransferEngine::instance()
-                                 .allocatePersistentTransferExecutionLanes(
+                .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                      1u,
                                      DeviceId::cuda(0),
                                      "cuda_floating_tier_round_trip")
@@ -1722,11 +2150,44 @@ namespace llaminar2
                 ASSERT_EQ(
                     gpu_destination.download(observed_gpu), cudaSuccess);
                 EXPECT_EQ(observed_gpu, source);
+                // Same lane, original coordinate intersections and arbitrary
+                // floating K17. No quantized-block alignment is imposed here.
+                using P=MoEExpertProjectionOwnership::Projection;using R=MoEProjectionResidence;
+                const P originalSource{R::ParticipantOutputSlice,32,32,2,n,1,k};
+                const P originalTarget{R::ParticipantInputSlice,32,32,8,17,7,17};
+                const auto rectangle=ExpertTierWeightProjectionIntersection::between(originalSource,originalTarget);
+                const auto reverse=ExpertTierWeightProjectionIntersection::between(originalTarget,originalSource);
+                std::vector<uint8_t> rectangleCPU(size_t(17*17)*element_bytes,0xa5);
+                const auto beforeRectangleBytes=lane.stats().bytes_submitted;
+                void* rectangleReady=backend->createEvent(0);ASSERT_NE(rectangleReady,nullptr);
+                ASSERT_TRUE(backend->recordEvent(rectangleReady,0,producer_stream.opaque()));
+                ASSERT_TRUE(lane.startGpuToCpuContiguous(source_descriptor,rectangleCPU,
+                    ExpertTierSourceReadiness::producerEvent(rectangleReady),rectangle,&error)) << error;
+                ASSERT_EQ(pollLaneToCompletion(lane),ExpertTierWeightTransferProgress::Ready);
+                backend->destroyEvent(rectangleReady,0);
+                for(size_t row=0;row<17;++row)for(size_t column=0;column<17;++column)
+                    for(size_t byte=0;byte<element_bytes;++byte)
+                        EXPECT_EQ(rectangleCPU[(row*17+column)*element_bytes+byte],
+                            row<13?source[((row+6)*k+column+6)*element_bytes+byte]:uint8_t(0xa5));
+                ASSERT_EQ(gpu_destination.upload(std::vector<uint8_t>(bytes,0xa5)),cudaSuccess);
+                ASSERT_TRUE(lane.startCpuToGpuContiguous(rectangleCPU,destination_descriptor,reverse,&error)) << error;
+                ASSERT_EQ(pollLaneToCompletion(lane),ExpertTierWeightTransferProgress::Ready);
+                ASSERT_EQ(gpu_destination.download(observed_gpu),cudaSuccess);
+                for(size_t row=0;row<size_t(n);++row)for(size_t column=0;column<size_t(k);++column)
+                    for(size_t byte=0;byte<element_bytes;++byte) {
+                        const size_t index=(row*k+column)*element_bytes+byte;
+                        EXPECT_EQ(observed_gpu[index],row>=6 && column>=6?source[index]:uint8_t(0xa5));
+                    }
+                EXPECT_EQ(lane.stats().bytes_submitted-beforeRectangleBytes,size_t(2*13*17)*element_bytes);
+
             }
 
             const auto stats = lane.stats();
-            EXPECT_EQ(stats.transfers_started, 6u);
-            EXPECT_EQ(stats.transfers_completed, 6u);
+            // Each precision completes a whole projection and an original-coordinate
+            // rectangle in both directions on this same persistent lane.
+            const auto completed_per_direction = 2u * formats.size();
+            EXPECT_EQ(stats.transfers_started, 2u * completed_per_direction);
+            EXPECT_EQ(stats.transfers_completed, 2u * completed_per_direction);
             EXPECT_GT(stats.chunks_submitted, stats.transfers_completed);
             EXPECT_EQ(stats.inference_stream_waits, 0u);
             EXPECT_EQ(stats.blocking_synchronizations, 0u);
@@ -1741,7 +2202,7 @@ namespace llaminar2
                     [&](const PerfStatRecord &record)
                     {
                         return perfTag(record, "direction") == direction &&
-                               record.value == 3.0;
+                               record.value == static_cast<double>(completed_per_direction);
                     });
             };
             EXPECT_TRUE(observed_direction("gpu_to_cpu"));
@@ -1749,17 +2210,12 @@ namespace llaminar2
         }
 
         /**
-         * @test Promoted asymmetric CPU weights remain executable on CUDA.
+         * @test Partial-N Q5_1 remote promotion and demotion preserve every live byte.
          *
-         * Q5_1 loses its compact 5-bit representation in the CPU cold tier.
-         * Promotion must therefore publish execution codebook 23: signed INT8
-         * payload plus the original FP16 minimum. This test streams those real
-         * CPU-native bytes through the persistent production lane, then compares
-         * CUDA decode and verifier-depth output words against the original
-         * compact codebook-7 matrix. N=512,K=2048 deliberately selects a
-         * different generated serial split-K count for source codebook 7 and
-         * physical codebook 23 on Ampere, proving that promotion retains the
-         * source arithmetic policy rather than merely decoding equal values.
+         * N70/K96 retains a 128-column CPU allocation but communicates only
+         * 70 live columns. GPU payload and metadata are checked against the
+         * original CPU oracle. The final CPU allocation must contain exact
+         * live encoded planes and untouched poison in allocation-only columns.
          */
         TEST_F(
             CUDAExpertTierWeightKernelsTest,
@@ -1773,10 +2229,10 @@ namespace llaminar2
             auto tensor = format.create({N, K}, 0xc0da51u);
             ASSERT_NE(tensor, nullptr);
 
-            cpu::native_vnni::CPUNativeVNNIPackedWeights cpu_weights;
-            ASSERT_TRUE(cpu::native_vnni::packWeightsCPUNativeVNNI(
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights cpu_weights;
+            ASSERT_TRUE(cpu::native_quantised::packWeightsCPUNativeQuantised(
                 tensor.get(), cpu_weights));
-            ASSERT_TRUE(cpu_weights.usesExpandedInt8());
+            ASSERT_EQ(cpu_weights.encoding, cpu::native_quantised::CPUNativeQuantisedEncoding::Q5NativeSingleScale);
             ASSERT_TRUE(cpu_weights.is_asymmetric);
             HostGpuExpertPackedProjection expected_gpu;
             std::string error;
@@ -1785,7 +2241,7 @@ namespace llaminar2
                 << error;
             ASSERT_EQ(
                 expected_gpu.codebook_id,
-                kNativeVnniExpandedInt8MinCodebook);
+                format.source_codebook_id);
 
             const MoEOverlayRemoteProjectionIdentity promotion_identity{
                 .expected_epoch = promoted_epoch - 1,
@@ -1845,7 +2301,7 @@ namespace llaminar2
                 .is_asymmetric = expected_gpu.is_asymmetric,
                 .has_emins = expected_gpu.has_emins,
                 .vnni_bytes = destination_payload.bytes(),
-                .scales_bytes = destination_scales.bytes(),
+                .scales_bytes = expected_gpu.scaleLiveBytes(),
                 .mins_bytes = destination_mins.bytes(),
                 .emins_bytes = destination_emins.bytes(),
             };
@@ -1860,10 +2316,10 @@ namespace llaminar2
                                    .allocatePersistentTransferStagingSlices(
                                        promotion_manifest.maximum_chunk_bytes,
                                        1u,
-                                       DeviceId::cuda(0))
+                                       DeviceId::cuda(0),
+                                       HostTransferAccess::CrossProcessReadable)
                                    .front(),
-                    .execution = TransferEngine::instance()
-                                     .allocatePersistentTransferExecutionLanes(
+                    .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                          1u,
                                          DeviceId::cuda(0),
                                          "cuda_remote_q51_roundtrip")
@@ -1874,7 +2330,7 @@ namespace llaminar2
                 });
             ASSERT_TRUE(lane->materialize(&error)) << error;
 
-            const NativeVnniSourceIdentity source_identity{
+            const NativeQuantisedSourceIdentity source_identity{
                 .codebook_id = cpu_weights.codebook_id,
                 .is_superblock = cpu_weights.is_superblock,
                 .present = true,
@@ -1936,9 +2392,30 @@ namespace llaminar2
                 };
             MoEOverlayRemoteProjectionChunkCursor cursor(
                 promotion_manifest, cpu_regions);
+            ASSERT_TRUE(cursor.requiresCPUStaging());
+            // The original CPU root is gathered into one exclusive bounded
+            // send lane. Retain it until beginChunk/pollChunk reports the
+            // exact native copy complete before reusing it for the next chunk.
+            const auto send_staging = TransferEngine::instance().allocatePinnedHostBuffer(
+                promotion_manifest.maximum_chunk_bytes, DeviceId::cuda(0));
+            ASSERT_TRUE(send_staging->isBound());
+            ASSERT_EQ(send_staging->sizeBytes(), promotion_manifest.maximum_chunk_bytes);
+            ASSERT_LT(send_staging->sizeBytes(), cpu_regions[0].size());
+            ASSERT_LT(send_staging->sizeBytes(), promotion_manifest.total_bytes);
+            const std::span<std::uint8_t> send_bytes{
+                static_cast<std::uint8_t *>(send_staging->mutableData()), send_staging->sizeBytes()};
+            const auto source_hash = expertTierWeightBytesHash(cpu_regions[0]);
+            EXPECT_FALSE(cursor.takeNext().has_value());
+            EXPECT_FALSE(cursor.complete()); // Missing staging cannot advance source ownership.
             std::uint64_t promotion_chunks = 0;
-            while (auto chunk = cursor.takeNext())
+            std::uint64_t promotion_wire_bytes = 0;
+            while (auto chunk = cursor.takeNext(send_bytes))
             {
+                ASSERT_EQ(chunk->payload.data(), send_bytes.data());
+                ASSERT_GT(chunk->payload.size(), 0u);
+                ASSERT_LE(chunk->payload.size(), send_bytes.size());
+                ASSERT_EQ(chunk->header.payload_bytes, chunk->payload.size());
+                promotion_wire_bytes += chunk->payload.size();
                 auto progress = destination.beginChunk(
                     chunk->header, chunk->payload, &error);
                 const auto deadline = std::chrono::steady_clock::now() +
@@ -1954,6 +2431,8 @@ namespace llaminar2
                 ++promotion_chunks;
             }
             ASSERT_TRUE(cursor.complete());
+            EXPECT_EQ(promotion_wire_bytes, promotion_manifest.total_bytes);
+            EXPECT_EQ(expertTierWeightBytesHash(cpu_regions[0]), source_hash);
             ASSERT_TRUE(destination.complete());
             ASSERT_TRUE(destination.publishFinal(&error)) << error;
             ASSERT_NE(destination.preparedEngine(), nullptr);
@@ -1974,7 +2453,7 @@ namespace llaminar2
             EXPECT_EQ(observed_emins, expected_gpu.emins);
 
             const auto *source_format =
-                native_vnni_formats::forSourceIdentity(
+                native_quantised_formats::forSourceIdentity(
                     cpu_weights.codebook_id,
                     cpu_weights.is_superblock);
             ASSERT_NE(source_format, nullptr);
@@ -2019,12 +2498,21 @@ namespace llaminar2
                 ExpertTierSourceReadiness::publishedResidencyBank(
                     promoted_epoch),
                 source_lifetime);
-            MoEOverlayRemoteProjectionChunkValidator validator(
-                demotion_manifest);
-            std::vector<std::uint8_t> redemoted_cpu_bytes(
+            auto cpu_destination_owner = std::make_shared<std::vector<std::uint8_t>>(
                 cpu_weights.native_interleaved.size(), 0xa5u);
+            auto &redemoted_cpu_bytes = *cpu_destination_owner;
+            // Wire units are compact transfer order, not native interleaved
+            // CPU allocation offsets. Exercise the production destination's
+            // authenticated scatter into the original final representation.
+            MoEOverlayHostRemoteProjectionDestination cpu_destination(
+                demotion_identity,
+                {std::span<std::uint8_t>(redemoted_cpu_bytes), {}, {}, {}},
+                cpu_destination_owner,
+                demotion_manifest);
+            ASSERT_TRUE(cpu_destination.beginManifest(demotion_manifest, &error)) << error;
             std::uint64_t demotion_chunks = 0;
-            while (!validator.complete())
+            std::uint64_t demotion_wire_bytes = 0;
+            while (!cpu_destination.complete())
             {
                 MoEOverlayRemoteProjectionChunkView chunk;
                 auto progress = source.pollNextChunk(&chunk, &error);
@@ -2038,24 +2526,45 @@ namespace llaminar2
                 }
                 ASSERT_EQ(progress, MoEOverlayResidencyWaveProgress::Ready)
                     << error;
-                ASSERT_TRUE(validator.accept(
-                    chunk.header, chunk.payload, &error))
-                    << error;
-                std::memcpy(
-                    redemoted_cpu_bytes.data() + chunk.header.region_offset,
-                    chunk.payload.data(),
-                    chunk.payload.size());
+                ASSERT_EQ(cpu_destination.beginChunk(
+                              chunk.header, chunk.payload, &error),
+                          MoEOverlayResidencyWaveProgress::Ready) << error;
+                demotion_wire_bytes += chunk.payload.size();
                 ASSERT_TRUE(source.acknowledgeChunkSent(
                     chunk.header, &error))
                     << error;
                 ++demotion_chunks;
             }
+            EXPECT_EQ(demotion_wire_bytes, demotion_manifest.total_bytes);
+            ASSERT_TRUE(cpu_destination.publishFinal(&error)) << error;
             EXPECT_EQ(redemoted_cpu_bytes.size(),
                       cpu_weights.native_interleaved.size());
-            EXPECT_TRUE(std::equal(
-                redemoted_cpu_bytes.begin(),
-                redemoted_cpu_bytes.end(),
-                cpu_weights.native_interleaved.begin()));
+            // Original packing coordinates, not observed transfer writes,
+            // determine every expected byte, including untouched padding.
+            std::vector<std::uint8_t> expected_cpu_bytes(redemoted_cpu_bytes.size(), 0xa5u);
+            size_t live_bytes = 0;
+            const auto geometry = cpu_weights.geometry();
+            for (int block = 0; block < cpu_weights.blocks_per_row; ++block)
+                for (int row = 0; row < N; ++row)
+                {
+                    using cpu::native_quantised::Q5NativePayload;
+                    const auto unit = geometry.blockOffset(row / 64, block);
+                    const auto column = row % 64;
+                    const auto copy = [&](size_t offset, unsigned bytes) {
+                        std::memcpy(expected_cpu_bytes.data() + unit + offset, cpu_weights.native_interleaved.data() + unit + offset, bytes);
+                        live_bytes += bytes;
+                    };
+                    for (int group = 0; group < 4; ++group)
+                    {
+                        copy(Q5NativePayload::nibbleOffset(group, column), 4);
+                        copy(Q5NativePayload::fifthOffset(group, column), 1);
+                    }
+                    copy(cpu_weights.data_stride + column * 2, 2);
+                    copy(cpu_weights.data_stride + 64 * 2 + column * 2, 2);
+                }
+            EXPECT_EQ(demotion_wire_bytes, live_bytes);
+            EXPECT_LT(live_bytes, expected_cpu_bytes.size());
+            EXPECT_EQ(redemoted_cpu_bytes, expected_cpu_bytes);
             EXPECT_GT(promotion_chunks, 1u);
             EXPECT_GT(demotion_chunks, 1u);
 
@@ -2097,17 +2606,17 @@ namespace llaminar2
                 {static_cast<std::size_t>(N), static_cast<std::size_t>(K)},
                 seed);
             ASSERT_NE(tensor, nullptr);
-            const HostGpuExpertPackedProjection compact =
-                packProductionGpuProjection(*tensor);
-            ASSERT_EQ(compact.codebook_id, 7u);
-            ASSERT_TRUE(compact.is_asymmetric);
-
-            cpu::native_vnni::CPUNativeVNNIPackedWeights cpu_weights;
-            ASSERT_TRUE(cpu::native_vnni::packWeightsCPUNativeVNNI(
-                tensor.get(), cpu_weights));
-            ASSERT_TRUE(cpu_weights.usesExpandedInt8());
+            namespace sb = native_quantised_superblock;
+            const auto *source_format = native_quantised_formats::forSourceIdentity(format.source_codebook_id, format.source_is_superblock);
+            ASSERT_NE(source_format, nullptr);
+            auto compact = test::makeGpuPreparedGemm(tensor.get(), DeviceId::cuda(0));
+            const auto compact_view = sourceNativeTierView(*compact.kernel, *source_format);
+            const auto physical = canonicalDeviceVnniFormat(*source_format);
+            ASSERT_EQ(physical.codebook_id, 7);
+            ASSERT_TRUE(physical.is_asymmetric);
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights cpu_weights;
+            ASSERT_TRUE(cpu::native_quantised::packWeightsCPUNativeQuantised(tensor.get(), cpu_weights));
             ASSERT_TRUE(cpu_weights.is_asymmetric);
-
             const auto probe_manifest =
                 makeCpuToGpuExpertTierWeightStreamManifest(
                 cpu_weights,
@@ -2125,7 +2634,7 @@ namespace llaminar2
                 static_cast<std::uint32_t>(std::min<std::size_t>(
                     probe_layout.unit_count,
                     production_staging_bytes /
-                        probe_layout.cpu_block_stride));
+                        probe_layout.cpuStorage().maximumWireUnitBytes()));
             ASSERT_GT(production_units_per_chunk, 1u);
             const auto manifest = makeCpuToGpuExpertTierWeightStreamManifest(
                 cpu_weights,
@@ -2138,24 +2647,18 @@ namespace llaminar2
             ASSERT_TRUE(layout.valid());
             ASSERT_EQ(
                 layout.gpu_codebook_id,
-                kNativeVnniExpandedInt8MinCodebook);
+                physical.codebook_id);
             const std::size_t blocks =
                 static_cast<std::size_t>(N) * (K / 32);
 
             TestCUDABuffer<std::uint8_t> promoted_payload(
                 blocks * layout.gpu_payload_bytes_per_block);
-            TestCUDABuffer<std::uint16_t> promoted_scales(blocks);
-            TestCUDABuffer<std::uint16_t> promoted_mins(blocks);
+            const auto pad = compact_view.metadata_layout ? sb::kSuperblockCodePlanePadBytes : 0u;
+            TestCUDABuffer<uint8_t> promoted_scales(compact_view.scales_bytes + pad), promoted_mins(compact_view.mins_bytes);
             ExpertTierGpuMutableProjectionView promoted_view{
-                .payload = promoted_payload.data(),
-                .scales = promoted_scales.data(),
-                .mins = promoted_mins.data(),
-                .emins = nullptr,
-                .payload_bytes = promoted_payload.bytes(),
-                .scales_bytes = promoted_scales.bytes(),
-                .mins_bytes = promoted_mins.bytes(),
-                .emins_bytes = 0,
-            };
+                .payload = promoted_payload.data(), .scales = reinterpret_cast<uint16_t *>(promoted_scales.data()),
+                .mins = reinterpret_cast<uint16_t *>(promoted_mins.data()), .payload_bytes = promoted_payload.bytes(),
+                .scales_bytes = compact_view.scales_bytes, .mins_bytes = promoted_mins.bytes(), .metadata_layout = compact_view.metadata_layout};
             ASSERT_TRUE(promoted_view.validFor(layout));
 
             std::string error;
@@ -2167,8 +2670,7 @@ namespace llaminar2
                                    1u,
                                    DeviceId::cuda(0))
                                .front(),
-                .execution = TransferEngine::instance()
-                                 .allocatePersistentTransferExecutionLanes(
+                .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                      1u,
                                      DeviceId::cuda(0),
                                      "cuda_asymmetric_promotion_execution")
@@ -2187,20 +2689,7 @@ namespace llaminar2
                 pollLaneToCompletion(lane),
                 ExpertTierWeightTransferProgress::Ready);
 
-            /*
-             * Q5_1 no longer exists as compact five-bit bytes after the first
-             * promotion: the live GPU bank is the normalized asymmetric INT8
-             * representation.  Exercise the next migration hop from that
-             * exact published representation.  Reconstructing the original
-             * CPU execution bytes here proves that an arbitrary
-             * CPU -> GPU -> CPU tier cycle does not depend on stale compact
-             * source storage or a host shadow of the GPU bank.
-             */
-            const auto *source_format =
-                native_vnni_formats::forSourceIdentity(
-                    compact.source_codebook_id,
-                    compact.is_superblock);
-            ASSERT_NE(source_format, nullptr);
+            // Redemote the published destination, not the original SourceNative root.
             const GpuExpertPackedDescriptor promoted_descriptor{
                 .ptrs = {
                     .d_vnni = promoted_payload.data(),
@@ -2216,8 +2705,9 @@ namespace llaminar2
                     layout.gpu_payload_bytes_per_block,
                 .is_asymmetric = true,
                 .has_emins = false,
+                .metadata_layout = compact_view.metadata_layout,
                 .vnni_bytes = promoted_payload.bytes(),
-                .scales_bytes = promoted_scales.bytes(),
+                .scales_bytes = compact_view.scales_bytes,
                 .mins_bytes = promoted_mins.bytes(),
                 .emins_bytes = 0,
             };
@@ -2238,25 +2728,25 @@ namespace llaminar2
                 K,
                 0,
                 promoted_payload.data(),
-                promoted_scales.data(),
-                promoted_mins.data(),
+                promoted_view.scales,
+                promoted_view.mins,
                 nullptr,
                 layout.gpu_codebook_id,
                 static_cast<std::uint32_t>(K / 32),
                 slot_lifetime,
-                NativeVnniSourceIdentity{
-                    .codebook_id = compact.source_codebook_id,
-                    .is_superblock = compact.is_superblock,
+                NativeQuantisedSourceIdentity{
+                    .codebook_id = format.source_codebook_id,
+                    .is_superblock = format.source_is_superblock,
                     .present = true,
                 },
-                NativeVnniReusableDeviceAllocationFormat{
+                NativeQuantisedReusableDeviceAllocationFormat{
                     .payload_bytes_per_block =
                         layout.gpu_payload_bytes_per_block,
                     .has_mins = layout.gpu_is_asymmetric != 0,
-                    .has_emins = layout.gpu_has_emins != 0,
-                });
-            DeviceNativeVNNIMatrixDesc published_descriptor;
-            ASSERT_TRUE(promoted_engine->exportNativeVNNIMatrixDesc(
+                    .has_emins = !compact_view.metadata_layout && layout.gpu_has_emins != 0,
+                }, compact_view.metadata_layout);
+            DeviceNativeQuantisedMatrixDesc published_descriptor;
+            ASSERT_TRUE(promoted_engine->exportNativeQuantisedMatrixDesc(
                 published_descriptor));
             ASSERT_TRUE(published_descriptor.valid());
             EXPECT_EQ(published_descriptor.payload, promoted_payload.data());
@@ -2270,7 +2760,7 @@ namespace llaminar2
                 layout.gpu_codebook_id);
             EXPECT_EQ(
                 published_descriptor.arithmeticPolicyCodebookId(),
-                compact.source_codebook_id);
+                format.source_codebook_id);
             const auto redemotion_manifest =
                 makeGpuToCpuExpertTierWeightStreamManifest(
                     *source_format,
@@ -2285,16 +2775,16 @@ namespace llaminar2
             ASSERT_TRUE(redemotion_layout.valid());
             ASSERT_EQ(
                 redemotion_layout.gpu_codebook_id,
-                kNativeVnniExpandedInt8MinCodebook);
+                physical.codebook_id);
             const ExpertTierGpuConstProjectionView promoted_source_view{
                 .payload = promoted_payload.data(),
-                .scales = promoted_scales.data(),
-                .mins = promoted_mins.data(),
+                .scales = promoted_view.scales,
+                .mins = promoted_view.mins,
                 .emins = nullptr,
                 .payload_bytes = promoted_payload.bytes(),
-                .scales_bytes = promoted_scales.bytes(),
+                .scales_bytes = compact_view.scales_bytes,
                 .mins_bytes = promoted_mins.bytes(),
-                .emins_bytes = 0,
+                .emins_bytes = 0, .metadata_layout = compact_view.metadata_layout,
             };
             ASSERT_TRUE(promoted_source_view.validFor(redemotion_layout));
             std::vector<std::uint8_t> redemoted_cpu_bytes(
@@ -2317,12 +2807,7 @@ namespace llaminar2
                 redemoted_cpu_bytes.end(),
                 cpu_weights.native_interleaved.begin()));
 
-            TestCUDABuffer<std::uint8_t> compact_payload(compact.payload.size());
-            TestCUDABuffer<std::uint16_t> compact_scales(compact.scales.size());
-            TestCUDABuffer<std::uint16_t> compact_mins(compact.mins.size());
-            ASSERT_EQ(compact_payload.upload(compact.payload), cudaSuccess);
-            ASSERT_EQ(compact_scales.upload(compact.scales), cudaSuccess);
-            ASSERT_EQ(compact_mins.upload(compact.mins), cudaSuccess);
+
 
             const std::size_t activation_elements =
                 static_cast<std::size_t>(prefill_rows) * K;
@@ -2379,7 +2864,7 @@ namespace llaminar2
             ASSERT_NE(gemv_context, nullptr);
             TestCUDABuffer<float> partials(
                 static_cast<std::size_t>(
-                    NativeVNNIGroupedDecodePolicy::maximum_k_partitions) *
+                    NativeQuantisedGroupedDecodePolicy::maximum_k_partitions) *
                 verifier_rows * N);
             cudaGemvContext_bindWorkspace(
                 gemv_context,
@@ -2392,16 +2877,16 @@ namespace llaminar2
             std::size_t compact_prefill_workspace_bytes = 0;
             std::size_t promoted_prefill_workspace_bytes = 0;
             int planned_partitions = 1;
-            ASSERT_TRUE(cudaNativeVNNIPrefill_getWorkspacePlanWithPolicy(
-                compact.codebook_id,
-                compact.source_codebook_id,
+            ASSERT_TRUE(cudaNativeQuantisedPrefill_getWorkspacePlanWithPolicy(
+                physical.codebook_id,
+                format.source_codebook_id,
                 prefill_rows,
                 N,
                 K,
                 0,
                 &compact_prefill_workspace_bytes,
                 &planned_partitions));
-            ASSERT_TRUE(cudaNativeVNNIPrefill_getWorkspacePlanWithPolicy(
+            ASSERT_TRUE(cudaNativeQuantisedPrefill_getWorkspacePlanWithPolicy(
                 layout.gpu_codebook_id,
                 layout.gpu_source_codebook_id,
                 prefill_rows,
@@ -2430,16 +2915,15 @@ namespace llaminar2
                     static_cast<std::size_t>(rows) * N);
                 const auto launch = [&](
                     const std::uint8_t *payload,
-                    const std::uint16_t *scales,
-                    const std::uint16_t *mins,
+                    native_quantised_scale::NativeQuantisedMetadataPlanes metadata,
                     std::uint8_t codebook,
                     std::uint8_t arithmetic_policy_codebook,
                     float *output)
                 {
                     if (rows == 1)
                     {
-                        return cudaNativeVNNIGemvTuned_fp32_withPolicy(
-                            activation.data(), payload, scales, mins, nullptr,
+                        return cudaNativeQuantisedGemvTuned_fp32_withPolicy(
+                            activation.data(), payload, metadata,
                             output, activation_scales.data(), N, K,
                             1.0f, 0.0f, nullptr, nullptr, codebook,
                             arithmetic_policy_codebook, 0,
@@ -2447,33 +2931,30 @@ namespace llaminar2
                     }
                     if (rows == verifier_rows)
                     {
-                        return cudaNativeVNNIGemvTuned_small_m_fp32_withPolicy(
-                            activation.data(), payload, scales, mins, nullptr,
+                        return cudaNativeQuantisedGemvTuned_small_m_fp32_withPolicy(
+                            activation.data(), payload, metadata,
                             output, activation_scales.data(), rows, N, K,
                             1.0f, 0.0f, nullptr, nullptr, codebook,
                             arithmetic_policy_codebook, 0,
                             stream.opaque(), gemv_context, nullptr);
                     }
-                    return cudaNativeVNNIPrefill_fp32_withPolicy(
-                        activation.data(), payload, scales, mins, nullptr,
+                    return cudaNativeQuantisedPrefill_fp32_withPolicy(
+                        activation.data(), payload, metadata,
                         output, activation_scales.data(), activation_sums.data(),
                         rows, N, K, 1.0f, 0.0f, nullptr, nullptr, codebook,
                         arithmetic_policy_codebook, 0, stream.opaque(),
                         prefill_context);
                 };
                 ASSERT_TRUE(launch(
-                    compact_payload.data(),
-                    compact_scales.data(),
-                    compact_mins.data(),
-                    compact.codebook_id,
-                    compact.source_codebook_id,
+                    compact_view.payload,
+                    native_quantised_scale::metadataPlanes(DeviceNativeQuantisedMatrixDesc{
+                        .scales = compact_view.scales, .mins = compact_view.mins, .metadata_layout = compact_view.metadata_layout}),
+                    physical.codebook_id,
+                    format.source_codebook_id,
                     compact_output.data()));
                 ASSERT_TRUE(launch(
                     published_descriptor.payload,
-                    static_cast<const std::uint16_t *>(
-                        published_descriptor.scales),
-                    static_cast<const std::uint16_t *>(
-                        published_descriptor.mins),
+                    native_quantised_scale::metadataPlanes(published_descriptor),
                     published_descriptor.codebook_id,
                     published_descriptor.arithmeticPolicyCodebookId(),
                     promoted_output.data()));
@@ -2495,9 +2976,9 @@ namespace llaminar2
             }
 
             const auto decode_records = PerfStatsCollector::snapshot(
-                {"kernel.cuda_native_vnni_gemv_dispatch"});
+                {"kernel.cuda_native_quantised_gemv_dispatch"});
             const auto prefill_records = PerfStatsCollector::snapshot(
-                {"kernel.cuda_native_vnni_prefill_calls"});
+                {"kernel.cuda_native_quantised_prefill_calls"});
             const auto has_policy_record = [](
                 const std::vector<PerfStatRecord> &records,
                 int rows,
@@ -2521,22 +3002,22 @@ namespace llaminar2
                     });
             };
             EXPECT_TRUE(has_policy_record(
-                decode_records, 1, compact.codebook_id, compact.codebook_id));
+                decode_records, 1, physical.codebook_id, physical.codebook_id));
             EXPECT_TRUE(has_policy_record(
                 decode_records,
                 1,
                 layout.gpu_codebook_id,
-                compact.codebook_id));
+                physical.codebook_id));
             EXPECT_TRUE(has_policy_record(
                 decode_records,
                 verifier_rows,
                 layout.gpu_codebook_id,
-                compact.codebook_id));
+                physical.codebook_id));
             EXPECT_TRUE(has_policy_record(
                 prefill_records,
                 prefill_rows,
                 layout.gpu_codebook_id,
-                compact.codebook_id));
+                physical.codebook_id));
             EXPECT_FALSE(has_policy_record(
                 decode_records, 1, layout.gpu_codebook_id, 19));
             EXPECT_FALSE(has_policy_record(
@@ -2575,7 +3056,7 @@ namespace llaminar2
          *
          * The lower-level repack proof owns tightly sized test allocations. The
          * production physical fabric instead writes into a model-lifetime
-         * `GpuExpertSlotPool`: each NativeVNNI projection reserves the largest
+         * `GpuExpertSlotPool`: each NativeQuantised projection reserves the largest
          * supported payload/min/emins family and exposes only the arriving
          * format's logical regions. This regression closes that allocation
          * boundary so offset aliasing, capacity accounting, or slot-pool layout
@@ -2593,10 +3074,10 @@ namespace llaminar2
             auto tensor = format.create({N, K}, 0xc0da5b1u);
             ASSERT_NE(tensor, nullptr);
 
-            cpu::native_vnni::CPUNativeVNNIPackedWeights cpu_weights;
-            ASSERT_TRUE(cpu::native_vnni::packWeightsCPUNativeVNNI(
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights cpu_weights;
+            ASSERT_TRUE(cpu::native_quantised::packWeightsCPUNativeQuantised(
                 tensor.get(), cpu_weights));
-            ASSERT_TRUE(cpu_weights.usesExpandedInt8());
+            ASSERT_TRUE(cpu_weights.superblockCoded());
             ASSERT_TRUE(cpu_weights.is_asymmetric);
 
             HostGpuExpertPackedProjection expected;
@@ -2606,9 +3087,9 @@ namespace llaminar2
                 << error;
             ASSERT_EQ(
                 expected.codebook_id,
-                kNativeVnniExpandedInt8MinCodebook);
+                format.source_codebook_id);
 
-            const NativeVnniSourceIdentity source_identity{
+            const NativeQuantisedSourceIdentity source_identity{
                 .codebook_id = cpu_weights.codebook_id,
                 .is_superblock = cpu_weights.is_superblock,
                 .present = true,
@@ -2625,11 +3106,11 @@ namespace llaminar2
                     .label = "gate",
                     .N = N,
                     .K = K,
-                    .payload_bytes_per_block = 32,
+                    .payload_bytes_per_block = expected.payload_bytes_per_block,
                     .is_asymmetric = true,
-                    .has_emins = true,
+                    .has_emins = false,
                     .codebook_id = expected.codebook_id,
-                    .format = ExpertWeightFormat::nativeVnni(
+                    .format = ExpertWeightFormat::nativeQuantised(
                         source_identity),
                 }},
                 /*transfer_capacity=*/0);
@@ -2653,7 +3134,7 @@ namespace llaminar2
             const auto maximum_units = static_cast<std::uint32_t>(
                 std::min<std::size_t>(
                     probe_layout.unit_count,
-                    staging_bytes / probe_layout.cpu_block_stride));
+                    staging_bytes / probe_layout.cpuStorage().maximumWireUnitBytes()));
             ASSERT_GT(maximum_units, 0u);
             const auto manifest = makeCpuToGpuExpertTierWeightStreamManifest(
                 cpu_weights,
@@ -2670,27 +3151,26 @@ namespace llaminar2
             const std::size_t logical_payload_bytes =
                 logical_blocks * layout.gpu_payload_bytes_per_block;
             const std::size_t logical_scales_bytes =
-                logical_blocks * sizeof(std::uint16_t);
-            const std::size_t logical_mins_bytes =
-                logical_blocks * sizeof(std::uint16_t);
+                (logical_blocks * native_quantised_superblock::superblockCodePlaneBits(expected.codebook_id) + 7) / 8;
+            const std::size_t logical_mins_bytes = expected.superblocks.size();
             ASSERT_GE(slot.payload_bytes, logical_payload_bytes);
             ASSERT_GE(slot.scales_bytes, logical_scales_bytes);
             ASSERT_GE(slot.mins_bytes, logical_mins_bytes);
 
             ExpertTierGpuMutableProjectionView destination{
-                .payload = slot.d_native_vnni_payload,
+                .payload = slot.d_native_quantised_payload,
                 .scales = static_cast<std::uint16_t *>(
-                    slot.d_native_vnni_scales),
+                    slot.d_native_quantised_scales),
                 .mins = static_cast<std::uint16_t *>(
-                    slot.d_native_vnni_mins),
+                    slot.d_native_quantised_mins),
                 .emins = static_cast<std::uint32_t *>(
-                    slot.d_native_vnni_emins),
+                    slot.d_native_quantised_emins),
                 // The production descriptor exposes exact logical regions
                 // over the deliberately larger reusable slot allocation.
                 .payload_bytes = logical_payload_bytes,
                 .scales_bytes = logical_scales_bytes,
                 .mins_bytes = logical_mins_bytes,
-                .emins_bytes = 0u,
+                .emins_bytes = 0u, .metadata_layout = slot.metadata_layout,
             };
             ASSERT_TRUE(destination.validFor(layout));
 
@@ -2702,8 +3182,7 @@ namespace llaminar2
                                    1u,
                                    DeviceId::cuda(0))
                                .front(),
-                .execution = TransferEngine::instance()
-                                 .allocatePersistentTransferExecutionLanes(
+                .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                      1u,
                                      DeviceId::cuda(0),
                                      "cuda_production_shadow_slot_q5k")
@@ -2724,41 +3203,39 @@ namespace llaminar2
 
             std::vector<std::uint8_t> observed_payload(
                 expected.payload.size());
-            std::vector<std::uint16_t> observed_scales(
-                expected.scales.size());
-            std::vector<std::uint16_t> observed_mins(
-                expected.mins.size());
+            std::vector<std::uint8_t> observed_scales(logical_scales_bytes);
+            std::vector<std::uint8_t> observed_mins(logical_mins_bytes);
             ASSERT_EQ(
                 cudaMemcpy(
                     observed_payload.data(),
-                    slot.d_native_vnni_payload,
+                    slot.d_native_quantised_payload,
                     observed_payload.size(),
                     cudaMemcpyDeviceToHost),
                 cudaSuccess);
             ASSERT_EQ(
                 cudaMemcpy(
                     observed_scales.data(),
-                    slot.d_native_vnni_scales,
-                    observed_scales.size() * sizeof(std::uint16_t),
+                    slot.d_native_quantised_scales,
+                    observed_scales.size(),
                     cudaMemcpyDeviceToHost),
                 cudaSuccess);
             ASSERT_EQ(
                 cudaMemcpy(
                     observed_mins.data(),
-                    slot.d_native_vnni_mins,
-                    observed_mins.size() * sizeof(std::uint16_t),
+                    slot.d_native_quantised_mins,
+                    observed_mins.size(),
                     cudaMemcpyDeviceToHost),
                 cudaSuccess);
             EXPECT_EQ(observed_payload, expected.payload);
-            EXPECT_EQ(observed_scales, expected.scales);
-            EXPECT_EQ(observed_mins, expected.mins);
+            EXPECT_TRUE(std::equal(observed_scales.begin(), observed_scales.end(), expected.codes.begin()));
+            EXPECT_EQ(observed_mins, expected.superblocks);
             EXPECT_EQ(pool->slotForExpert(123, candidate_epoch), 0);
             EXPECT_EQ(lane.stats().blocking_synchronizations, 0u);
             EXPECT_EQ(lane.stats().inference_stream_waits, 0u);
         }
 
         /**
-         * @test Real NativeVNNI inference completes unchanged during migration.
+         * @test Real NativeQuantised inference completes unchanged during migration.
          *
          * The baseline and concurrent launches use the same production GEMV,
          * inputs, weights, and explicit inference stream. A 24-chunk demotion
@@ -2773,12 +3250,12 @@ namespace llaminar2
             const FormatCase format{0, 16, false, false, "Q4_0"};
             const HostGpuExpertPackedProjection source =
                 makeProjection(format, 192, 256);
-            cpu::native_vnni::CPUNativeVNNIPackedWeights expected_cpu;
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights expected_cpu;
             std::string error;
             ASSERT_TRUE(gpuToCpuExpertPackedReference(
                 source, expected_cpu, &error)) << error;
             const auto *source_format =
-                native_vnni_formats::forSourceIdentity(0, false);
+                native_quantised_formats::forSourceIdentity(0, false);
             ASSERT_NE(source_format, nullptr);
             const auto manifest = makeGpuToCpuExpertTierWeightStreamManifest(
                 *source_format,
@@ -2797,7 +3274,7 @@ namespace llaminar2
             TestCUDABuffer<std::uint16_t> mins(source.mins.size());
             ASSERT_EQ(payload.upload(source.payload), cudaSuccess);
             ASSERT_EQ(scales.upload(source.scales), cudaSuccess);
-            const auto source_view = makeConstView(payload, scales, mins);
+            const auto source_view = makeConstView(payload, scales, mins, source.scaleLiveBytes());
 
             std::vector<std::int8_t> host_activation(
                 static_cast<std::size_t>(source.K), 1);
@@ -2821,18 +3298,16 @@ namespace llaminar2
             ASSERT_NE(gemv_context, nullptr);
             TestCUDABuffer<float> gemv_partials(
                 static_cast<std::size_t>(
-                    NativeVNNIGroupedDecodePolicy::maximum_k_partitions) *
+                    NativeQuantisedGroupedDecodePolicy::maximum_k_partitions) *
                 static_cast<std::size_t>(source.N));
             cudaGemvContext_bindWorkspace(
                 gemv_context,
                 gemv_partials.data(),
                 gemv_partials.bytes());
-            ASSERT_TRUE(cudaNativeVNNIGemvTuned_fp32(
+            ASSERT_TRUE(cudaNativeQuantisedGemvTuned_fp32(
                 activation.data(),
                 payload.data(),
-                scales.data(),
-                nullptr,
-                nullptr,
+                ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes{scales.data(), nullptr, nullptr, 0},
                 baseline_output.data(),
                 activation_scales.data(),
                 source.N,
@@ -2865,8 +3340,7 @@ namespace llaminar2
                                    1u,
                                    DeviceId::cuda(0))
                                .front(),
-                .execution = TransferEngine::instance()
-                                 .allocatePersistentTransferExecutionLanes(
+                .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                      1u,
                                      DeviceId::cuda(0),
                                      "cuda_inference_overlap")
@@ -2885,12 +3359,10 @@ namespace llaminar2
                 ExpertTierSourceReadiness::producerEvent(source_ready),
                 &error)) << error;
 
-            ASSERT_TRUE(cudaNativeVNNIGemvTuned_fp32(
+            ASSERT_TRUE(cudaNativeQuantisedGemvTuned_fp32(
                 activation.data(),
                 payload.data(),
-                scales.data(),
-                nullptr,
-                nullptr,
+                ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes{scales.data(), nullptr, nullptr, 0},
                 concurrent_output.data(),
                 activation_scales.data(),
                 source.N,
@@ -2985,12 +3457,12 @@ namespace llaminar2
             const FormatCase format{0, 16, false, false, "Q4_0"};
             const HostGpuExpertPackedProjection source =
                 makeProjection(format, 1024, 256);
-            cpu::native_vnni::CPUNativeVNNIPackedWeights expected_cpu;
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights expected_cpu;
             std::string error;
             ASSERT_TRUE(gpuToCpuExpertPackedReference(
                 source, expected_cpu, &error)) << error;
             const auto *source_format =
-                native_vnni_formats::forSourceIdentity(0, false);
+                native_quantised_formats::forSourceIdentity(0, false);
             ASSERT_NE(source_format, nullptr);
             const auto manifest = makeGpuToCpuExpertTierWeightStreamManifest(
                 *source_format,
@@ -3009,7 +3481,7 @@ namespace llaminar2
             TestCUDABuffer<std::uint16_t> mins(source.mins.size());
             ASSERT_EQ(payload.upload(source.payload), cudaSuccess);
             ASSERT_EQ(scales.upload(source.scales), cudaSuccess);
-            const auto source_view = makeConstView(payload, scales, mins);
+            const auto source_view = makeConstView(payload, scales, mins, source.scaleLiveBytes());
 
             IBackend *backend = getCUDABackend();
             ASSERT_NE(backend, nullptr);
@@ -3043,24 +3515,33 @@ namespace llaminar2
             DeviceWorkspaceManager probe_workspace(device, 4096);
             constexpr int n = 64, k = 256;
             constexpr size_t blocks = n * (k / 32);
-            for (const auto &format : native_vnni_formats::kAllSourceFormats)
+            for (const auto &format : native_quantised_formats::kAllSourceFormats)
             {
                 SCOPED_TRACE(std::string(format.quant_type));
-                auto storage = std::make_shared<TestCUDABuffer<uint8_t>>(blocks * 40);
+                const auto allocation = gpuPreparedWeightPoolAllocation(*format.metadata, GPUPreparedWeightPoolLayout::MigrationReusable);
+                const auto book = canonicalDeviceVnniCodebookId(*format.metadata);
+                const bool coded = gpuPreparedSuperblockCoded(*format.metadata, GPUPreparedWeightPoolLayout::MigrationReusable, device);
+                const auto planes = coded ? NativeQuantisedMetadataPlaneBytes::coded(book, n, k / 32, 0)
+                    : NativeQuantisedMetadataPlaneBytes::of(blocks, book, allocation.has_mins, allocation.has_emins);
+                const auto primary = alignGPUWeightLoadAllocation(blocks * allocation.payload_bytes_per_block);
+                const auto secondary = alignGPUWeightLoadAllocation(primary + planes.scales);
+                const auto extended = alignGPUWeightLoadAllocation(secondary + planes.secondary);
+                auto storage = std::make_shared<TestCUDABuffer<uint8_t>>(extended + planes.emins);
                 auto *payload = storage->data();
-                auto *scales = reinterpret_cast<uint16_t *>(payload + blocks * 32);
-                auto *mins = scales + blocks;
-                auto *emins = reinterpret_cast<uint32_t *>(mins + blocks);
-                const NativeVnniSourceIdentity identity{
+                auto *scales = reinterpret_cast<uint16_t *>(planes.scales ? payload + primary : payload);
+                auto *mins = planes.secondary ? reinterpret_cast<uint16_t *>(payload + secondary) : nullptr;
+                auto *emins = planes.emins ? reinterpret_cast<uint32_t *>(payload + extended) : nullptr;
+                const auto layout = coded ? nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, 0, 0) : uint8_t{0};
+                const NativeQuantisedSourceIdentity identity{
                     .codebook_id = format.metadata->codebook_id,
                     .is_superblock = format.metadata->is_superblock,
                     .present = true,
                 };
                 auto serving = std::make_shared<cuda::CUDAQuantisedGemmKernel>(
                     n, k, 0, payload, scales, mins, emins,
-                    canonicalDeviceVnniCodebookId(identity.codebook_id), k / 32,
+                    canonicalDeviceVnniCodebookId(identity), k / 32,
                     storage, identity,
-                    NativeVnniReusableDeviceAllocationFormat{32, true, true});
+                    allocation, layout);
                 serving->setGPUStream(serving_stream.opaque());
                 serving->bindWorkspace(&serving_workspace);
                 auto probe = KernelFactory::createExpertServiceExecutionView(serving, device);
@@ -3073,9 +3554,9 @@ namespace llaminar2
                 EXPECT_EQ(serving->getGPUStream(), serving_stream.opaque());
                 EXPECT_EQ(serving->getWorkspace(), &serving_workspace);
 
-                DeviceNativeVNNIMatrixDesc expected, observed;
-                ASSERT_TRUE(serving->exportNativeVNNIMatrixDesc(expected));
-                ASSERT_TRUE(probe->exportNativeVNNIMatrixDesc(observed));
+                DeviceNativeQuantisedMatrixDesc expected, observed;
+                ASSERT_TRUE(serving->exportNativeQuantisedMatrixDesc(expected));
+                ASSERT_TRUE(probe->exportNativeQuantisedMatrixDesc(observed));
                 EXPECT_EQ(observed.payload, expected.payload);
                 EXPECT_EQ(observed.scales, expected.scales);
                 EXPECT_EQ(observed.mins, expected.mins);
@@ -3083,9 +3564,10 @@ namespace llaminar2
                 EXPECT_EQ(observed.n, expected.n);
                 EXPECT_EQ(observed.k, expected.k);
                 EXPECT_EQ(observed.codebook_id, expected.codebook_id);
-                EXPECT_EQ(observed.allocation_payload_bytes_per_block, 32);
-                NativeVnniSourceIdentity observed_identity;
-                ASSERT_TRUE(probe->exportNativeVNNISourceIdentity(observed_identity));
+                EXPECT_EQ(observed.allocation_payload_bytes_per_block, allocation.payload_bytes_per_block);
+                EXPECT_EQ(observed.metadata_layout, layout);
+                NativeQuantisedSourceIdentity observed_identity;
+                ASSERT_TRUE(probe->exportNativeQuantisedSourceIdentity(observed_identity));
                 EXPECT_EQ(observed_identity, identity);
                 EXPECT_THROW((void)KernelFactory::createExpertServiceExecutionView(
                     serving, DeviceId::rocm(0)), std::invalid_argument);
@@ -3160,5 +3642,213 @@ namespace llaminar2
                 EXPECT_TRUE(weight_lifetime.expired());
             }
         }
+        /**
+         * @test Actual captured IQ3_S tier movement preserves every source grid/sign.
+         *
+         * All512 source indices and16 sign nibbles occur at every quartet lane,
+         * with odd source coefficients, signed-zero/subnormal/max-finite bases,
+         * nonzero CPU-unit origins and partial N/K source tails. Both directions
+         * execute the production kernels in one retained transaction. The exact
+         * original payload/metadata and CPU source pack remain separate oracles.
+         */
+        TEST_F(CUDAExpertTierWeightKernelsTest,
+               IQ3SSourceTupleAllGridsAndSignsRoundTripCaptured)
+        {
+            constexpr int N = 512 * 16 + 1, K = 288, source_blocks = 2;
+            constexpr std::uint32_t capacity_units = ((N + 63) / 64) * (K / 32);
+            constexpr std::array<std::uint16_t,10> bases{
+                0x3c01,0xbc01,0x0000,0x8000,0x0001,0x8001,0x03ff,0x0401,0x7bff,0xfbff};
+            std::vector<std::uint8_t> raw(static_cast<std::size_t>(N) * source_blocks * sizeof(IQ3_SBlock));
+            auto *original = reinterpret_cast<IQ3_SBlock *>(raw.data());
+            for (int row = 0; row < N; ++row)
+                for (int sb = 0; sb < source_blocks; ++sb)
+                {
+                    auto &block = original[row * source_blocks + sb];
+                    block.d = bases[(row / 16 + sb) % bases.size()];
+                    for (unsigned sub = 0; sub < 8; ++sub)
+                    {
+                        const unsigned nibble = (row + sub + sb) & 15u;
+                        block.scales[sub / 2] |= static_cast<std::uint8_t>(nibble << (4 * (sub % 2)));
+                        for (unsigned group = 0; group < 8; ++group)
+                        {
+                            const unsigned index = (row / 16 + group + sb) % 512;
+                            const unsigned sign = (row + group) & 15u;
+                            block.qs[sub * 8 + group] = static_cast<std::uint8_t>(index);
+                            block.qh[sub] |= static_cast<std::uint8_t>((index >> 8) << group);
+                            block.signs[sub * 4 + group / 2] |= static_cast<std::uint8_t>(sign << (4 * (group % 2)));
+                        }
+                    }
+                }
+            auto tensor = std::make_shared<IQ3_STensor>(std::vector<std::size_t>{N,K},raw);
+            const auto source = packProductionGpuProjection(*tensor);
+            ASSERT_EQ(source.codebook_id,11);ASSERT_EQ(source.source_codebook_id,11);
+            ASSERT_EQ(source.payload_bytes_per_block,13);ASSERT_TRUE(source.is_asymmetric);
+            // Literal source fields authenticate the preparation boundary too.
+            for (int kb = 0; kb < K / 32; ++kb) for (int row = 0; row < N; ++row)
+            {
+                const auto &block = original[row * source_blocks + kb / 8];
+                const unsigned sub = kb % 8;const auto at = static_cast<std::size_t>(kb) * N + row;
+                ASSERT_EQ(source.scales[at],block.d);
+                ASSERT_EQ(source.mins[at],(block.scales[sub / 2] >> (4 * (sub % 2))) & 15u);
+                ASSERT_EQ(std::memcmp(source.payload.data() + at * 13,block.qs + sub * 8,8),0);
+                ASSERT_EQ(source.payload[at * 13 + 8],block.qh[sub]);
+                ASSERT_EQ(std::memcmp(source.payload.data() + at * 13 + 9,block.signs + sub * 4,4),0);
+            }
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights cpu;
+            ASSERT_TRUE(cpu::native_quantised::packWeightsCPUNativeQuantised(tensor.get(),cpu));
+            ASSERT_EQ(cpu.encoding,cpu::native_quantised::CPUNativeQuantisedEncoding::CompactMultiScale);
+            constexpr std::uint32_t first_unit = 1;
+            const auto *format = native_quantised_formats::forSourceIdentity(11,true);
+            ASSERT_NE(format,nullptr);
+            const auto probe = makeGpuToCpuExpertTierWeightStreamManifest(*format,N,K,405,3,7,ExpertTierWeightProjection::Down,capacity_units);
+            const auto demotion = probe.deviceLayout();
+            const auto promotion = makeCpuToGpuExpertTierWeightStreamManifest(cpu,406,3,7,ExpertTierWeightProjection::Down,capacity_units).deviceLayout();
+            ASSERT_TRUE(demotion.valid());ASSERT_TRUE(promotion.valid());
+            ASSERT_EQ(demotion.cpu_block_stride,cpu.geometry().block_stride);ASSERT_EQ(promotion.gpu_codebook_id,11);
+            const std::uint32_t units = demotion.unit_count - first_unit;
+            TestCUDAStream stream;
+            namespace sb = native_quantised_superblock;
+            auto loaded = test::makeGpuPreparedGemm(tensor.get(), DeviceId::cuda(0));
+            const auto in = sourceNativeTierView(*loaded.kernel, *format);
+            TestCUDABuffer<uint8_t> destination_payload(source.payload.size()),
+                destination_scales(in.scales_bytes + sb::kSuperblockCodePlanePadBytes), destination_coeff(in.mins_bytes);
+            TestCUDABuffer<uint8_t> chunk(demotion.chunkBytes(units,first_unit));
+            ExpertTierGpuMutableProjectionView out{.payload = destination_payload.data(),
+                .scales = reinterpret_cast<uint16_t *>(destination_scales.data()), .mins = reinterpret_cast<uint16_t *>(destination_coeff.data()),
+                .payload_bytes = destination_payload.bytes(), .scales_bytes = in.scales_bytes,
+                .mins_bytes = in.mins_bytes, .metadata_layout = in.metadata_layout};
+            ASSERT_TRUE(in.validFor(demotion));ASSERT_TRUE(out.validFor(promotion));
+            std::vector<std::uint8_t> observed_cpu(chunk.bytes()),observed_payload(source.payload.size());
+            std::vector<uint8_t> observed_scales(destination_scales.bytes()), observed_coeff(destination_coeff.bytes());
+            CUDAGraphCapture graph(stream.native(),0);
+            struct Pending
+            {
+                cudaStream_t stream;
+                /** @brief Join before graph, host vectors and device owners retire. */
+                ~Pending() { EXPECT_EQ(cudaStreamSynchronize(stream),cudaSuccess); }
+            } pending{stream.native()};
+            {
+                ScopedBackendGraphCapture capture(graph,"IQ3_S exact source tuple tier roundtrip");
+                ASSERT_TRUE(capture.begin());
+                ASSERT_TRUE(launchGpuToCpuExpertTierChunkCUDA(in,demotion,first_unit,units,chunk.data(),chunk.bytes(),stream.opaque()));
+                ASSERT_TRUE(launchCpuToGpuExpertTierChunkCUDA(chunk.data(),chunk.bytes(),promotion,first_unit,units,out,stream.opaque()));
+                capture.finish();
+            }
+            ASSERT_TRUE(graph.instantiate());
+            for (int replay = 0; replay < 3; ++replay)
+            {
+                ASSERT_EQ(cudaMemsetAsync(chunk.data(),0xa5,chunk.bytes(),stream.native()),cudaSuccess);
+                ASSERT_EQ(cudaMemsetAsync(destination_payload.data(),0xa5,destination_payload.bytes(),stream.native()),cudaSuccess);
+                ASSERT_EQ(cudaMemsetAsync(destination_scales.data(),0xa5,destination_scales.bytes(),stream.native()),cudaSuccess);
+                ASSERT_EQ(cudaMemsetAsync(destination_coeff.data(),0xa5,destination_coeff.bytes(),stream.native()),cudaSuccess);
+                ASSERT_TRUE(graph.launch());
+                ASSERT_EQ(cudaMemcpyAsync(observed_cpu.data(),chunk.data(),chunk.bytes(),cudaMemcpyDeviceToHost,stream.native()),cudaSuccess);
+                ASSERT_EQ(cudaMemcpyAsync(observed_payload.data(),destination_payload.data(),destination_payload.bytes(),cudaMemcpyDeviceToHost,stream.native()),cudaSuccess);
+                ASSERT_EQ(cudaMemcpyAsync(observed_scales.data(),destination_scales.data(),destination_scales.bytes(),cudaMemcpyDeviceToHost,stream.native()),cudaSuccess);
+                ASSERT_EQ(cudaMemcpyAsync(observed_coeff.data(),destination_coeff.data(),destination_coeff.bytes(),cudaMemcpyDeviceToHost,stream.native()),cudaSuccess);
+                ASSERT_EQ(stream.synchronize(),cudaSuccess);
+                EXPECT_EQ(std::memcmp(observed_cpu.data(),test::expertTierWireOracle(demotion,cpu.native_interleaved,first_unit,units).data(),chunk.bytes()),0) << "first_unit=" << first_unit;
+                for (int kb = 0; kb < K / 32; ++kb) for (int row = 0; row < N; ++row)
+                {
+                    const auto linear = static_cast<std::size_t>(kb) * N + row;
+                    const bool selected = static_cast<std::uint32_t>((row / 64) * (K / 32) + kb) >= first_unit;
+                    EXPECT_EQ(sb::loadPackedBits(observed_scales.data(), linear * 4, 4), selected ? source.mins[linear] : (linear % 2 ? 0xa : 5));
+                    if (kb % 8 == 0)
+                    {
+                        uint16_t base = 0;
+                        std::memcpy(&base, observed_coeff.data() + (size_t(kb / 8) * N + row) * 2, 2);
+                        EXPECT_EQ(base, source.scales[linear]); // Even a partial first superblock carries its original base.
+                    }
+                    for (unsigned byte = 0; byte < 13; ++byte)
+                        EXPECT_EQ(observed_payload[linear * 13 + byte],selected ? source.payload[linear * 13 + byte] : 0xa5u);
+                }
+            }
+        }
+
+        /**
+         * @test First CPU-origin IQ3 promotion preserves coded bytes without grid initialization.
+         *
+         * This is a standalone test, not the warmed IQ-table fixture. Its focused
+         * CTest starts a fresh process and performs no GPU source packing/GEMV or
+         * explicit table warmup. The real lane materialize method owns cold setup; migration does not decode the grid.
+         * Expected payload words come directly from the original source block.
+         */
+        TEST(CUDAIQ3SColdTierSetup, CPUOriginPromotionPreservesSourceWithoutWarmup)
+        {
+            int devices=0;
+            if(cudaGetDeviceCount(&devices)!=cudaSuccess||devices==0)GTEST_SKIP();
+            ASSERT_EQ(cudaSetDevice(0),cudaSuccess);
+            constexpr int N=1,K=256;
+            IQ3_SBlock original{};original.d=0x3c01u;
+            for(unsigned sub=0;sub<8;++sub)
+            {
+                original.scales[sub/2]|=std::uint8_t(((sub*3+1)&15u)<<(4*(sub%2)));
+                for(unsigned group=0;group<8;++group)
+                {
+                    const unsigned index=(sub*67+group*31+511)%512;
+                    original.qs[sub*8+group]=static_cast<std::uint8_t>(index);
+                    original.qh[sub]|=static_cast<std::uint8_t>((index>>8)<<group);
+                    original.signs[sub*4+group/2]|=static_cast<std::uint8_t>(((sub+group*3)&15u)<<(4*(group%2)));
+                }
+            }
+            std::vector<std::uint8_t> bytes(sizeof(original));std::memcpy(bytes.data(),&original,sizeof(original));
+            auto tensor=std::make_shared<IQ3_STensor>(std::vector<std::size_t>{N,K},bytes);
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights cpu;
+            ASSERT_TRUE(cpu::native_quantised::packWeightsCPUNativeQuantised(tensor.get(),cpu));
+            ASSERT_EQ(cpu.encoding,cpu::native_quantised::CPUNativeQuantisedEncoding::CompactMultiScale);
+            const auto layout=makeCpuToGpuExpertTierWeightStreamManifest(cpu,407,3,7,ExpertTierWeightProjection::Down,2).deviceLayout();
+            ASSERT_TRUE(layout.valid());ASSERT_EQ(layout.gpu_codebook_id,11);
+            TestCUDABuffer<std::uint8_t> payload(8*13);
+            namespace sb = native_quantised_superblock;
+            TestCUDABuffer<uint8_t> scales(4 + sb::kSuperblockCodePlanePadBytes);
+            TestCUDABuffer<uint16_t> base(1);
+            ExpertTierGpuMutableProjectionView destination{
+                .payload=payload.data(),.scales=reinterpret_cast<uint16_t *>(scales.data()),.mins=base.data(),
+                .payload_bytes=payload.bytes(),.scales_bytes=4,.mins_bytes=base.bytes(),
+                .metadata_layout=nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, 0, 0)};
+            ASSERT_TRUE(destination.validFor(layout));
+            const auto execution=::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
+                1u,DeviceId::cuda(0),"cuda_iq3_source_cold_promotion").front();
+            ExpertTierWeightTransferLane lane({
+                .device=DeviceId::cuda(0),
+                .staging=TransferEngine::instance().allocatePersistentTransferStagingSlices(
+                    2 * layout.cpuStorage().maximumWireUnitBytes(),1u,DeviceId::cuda(0)).front(),
+                .execution=execution,.progress=BackgroundTransferProgressBinding::nativeStream(),
+                .lane_name="cuda_iq3_source_cold_promotion",.perf_device="cuda:0"});
+            std::string error;
+            ASSERT_TRUE(lane.materialize(&error))<<error;
+            /** @brief Drain pending test work before lane/source/destination owners retire. */
+            struct Retire
+            {
+                ExpertTierWeightTransferLane &lane;cudaStream_t stream;
+                ~Retire()
+                {
+                    if(!lane.quiescent())
+                    {
+                        EXPECT_EQ(cudaStreamSynchronize(stream),cudaSuccess);
+                        (void)pollLaneToCompletion(lane);
+                    }
+                }
+            } retire{lane,reinterpret_cast<cudaStream_t>(execution.stream())};
+            ASSERT_TRUE(lane.startCpuToGpu(layout,cpu.native_interleaved,destination,&error))<<error;
+            ASSERT_EQ(pollLaneToCompletion(lane),ExpertTierWeightTransferProgress::Ready);
+            ASSERT_TRUE(lane.quiescent());
+            std::vector<std::uint8_t> actual_payload;
+            std::vector<uint8_t> actual_codes;
+            std::vector<uint16_t> actual_base;
+            ASSERT_EQ(payload.download(actual_payload),cudaSuccess);
+            ASSERT_EQ(scales.download(actual_codes),cudaSuccess);
+            ASSERT_EQ(base.download(actual_base),cudaSuccess);
+            for(unsigned sub=0;sub<8;++sub)
+            {
+                EXPECT_EQ(actual_base[0], original.d);
+                EXPECT_EQ(sb::loadPackedBits(actual_codes.data(), sub * 4, 4), (original.scales[sub/2]>>(4*(sub%2)))&15u);
+                EXPECT_EQ(std::memcmp(actual_payload.data()+sub*13,original.qs+sub*8,8),0);
+                EXPECT_EQ(actual_payload[sub*13+8],original.qh[sub]);
+                EXPECT_EQ(std::memcmp(actual_payload.data()+sub*13+9,original.signs+sub*4,4),0);
+            }
+        }
     } // namespace
 } // namespace llaminar2
+
+#include "CUDAExpertTierRectangularWeightContract.inc"

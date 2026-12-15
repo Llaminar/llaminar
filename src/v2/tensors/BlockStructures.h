@@ -38,6 +38,22 @@ namespace llaminar2
     };
     static_assert(sizeof(IQ4_NLBlock) == 18, "IQ4_NLBlock must be 18 bytes");
 
+    /**
+     * @brief MXFP4 block (exactly 17 bytes, GGML block_mxfp4) for 32 elements.
+     *
+     * @p e is the shared E8M0 exponent; @p qs holds FP4 E2M1 codes with the
+     * IQ4_NL nibble order. Values are mxfp4::kValues[code] * 2^(e - 128).
+     * The struct is byte-aligned, so blocks are packed with no padding.
+     */
+    struct MXFP4Block
+    {
+        uint8_t e;      ///< E8M0 shared exponent
+        uint8_t qs[16]; ///< Packed FP4 E2M1 codes (2 per byte)
+
+        static constexpr size_t BLOCK_SIZE = 32; ///< Elements per block
+    };
+    static_assert(sizeof(MXFP4Block) == 17, "MXFP4Block must be 17 bytes");
+
     /** @brief Q8_0 block: 8-bit quantization (32 elements per block, 34 bytes) */
     struct Q8_0Block
     {
@@ -391,6 +407,18 @@ namespace llaminar2
         int block_elements() const { return static_cast<int>(block_size); }
     };
 
+    /** @brief Q2_0 block: 2-bit symmetric quantization (64 elements per block, 18 bytes).
+     *  Layout mirrors GGML's block_q2_0: 4 consecutive 2-bit codes per byte in qs[16],
+     *  code q in [0..3] maps to ((int)q - 1) * d -> {-1, 0, +1, +2} * d.
+     */
+    struct Q2_0Block
+    {
+        uint16_t d;     ///< FP16 scale factor
+        uint8_t qs[16]; ///< 64 2-bit values packed (4 per byte, LSB-first)
+        static constexpr size_t BLOCK_SIZE = 64;
+    };
+    static_assert(sizeof(Q2_0Block) == 18, "Q2_0Block must be 18 bytes");
+
     /** @brief Q4_0 block: 4-bit quantization (32 elements per block, 18 bytes) */
     struct Q4_0Block
     {
@@ -491,14 +519,17 @@ namespace llaminar2
     };
     static_assert(sizeof(Q6_KBlock) == 210, "Q6_KBlock must be 210 bytes");
 
-    /** @brief Q8_K block: 8-bit K-quant super-block (256 elements, 288 bytes) */
+    /** @brief Q8_K block: FP32-scaled signed K-quant super-block (256 elements, 292 bytes) */
     struct Q8_KBlock
     {
+        float d;          ///< Original FP32 super-block scale; value is d * qs[i].
         int8_t qs[256];    ///< 8-bit quantized values
         int16_t bsums[16]; ///< Block sums for fast dot products
         static constexpr size_t BLOCK_SIZE = 256;
     };
-    static_assert(sizeof(Q8_KBlock) == 288, "Q8_KBlock must be 288 bytes");
+    static_assert(sizeof(Q8_KBlock) == 292, "Q8_KBlock must be 292 bytes");
+    static_assert(offsetof(Q8_KBlock, d) == 0 && offsetof(Q8_KBlock, qs) == 4 &&
+                  offsetof(Q8_KBlock, bsums) == 260, "Q8_K must match the GGUF source layout");
 
     // ========================================================================
     // IQ Formats (Importance Quantization, 256-element super-blocks)

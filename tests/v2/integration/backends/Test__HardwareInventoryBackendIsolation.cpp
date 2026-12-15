@@ -7,13 +7,16 @@
  * condition that exposed accidental foreign primary contexts during parity
  * campaign concurrency. CUDA provides an exact primary-context activity query;
  * ROCm isolation is observed at the Linux KFD device boundary without calling
- * HIP and thereby perturbing the state under test.
+ * HIP and thereby perturbing the state under test. Both public discovery
+ * authorities, HardwareInventory and DeviceRegistry, must respect the same
+ * policy through initial discovery and refresh.
  */
 
 #include <gtest/gtest.h>
 
 #include "app/MPIBootstrapPhase.h"
 #include "backends/HardwareInventory.h"
+#include "backends/DeviceRegistry.h"
 #include "backends/cuda/CUDADriverApi.h"
 #include "planning/ClusterInventoryGatherer.h"
 #include "utils/DebugEnv.h"
@@ -28,6 +31,7 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+#include <sched.h>
 
 using namespace llaminar2;
 
@@ -43,8 +47,14 @@ namespace
      */
     const HardwareInventory &publishedInventory()
     {
+        cpu_set_t caller_before{}, caller_after{};
+        if (sched_getaffinity(0,sizeof(caller_before),&caller_before)!=0)
+            throw std::runtime_error("Cannot observe original discovery caller affinity");
         auto &manager = DeviceManager::instance();
         manager.initialize(-1, false);
+        if (sched_getaffinity(0,sizeof(caller_after),&caller_after)!=0)
+            throw std::runtime_error("Cannot observe returned discovery caller affinity");
+        EXPECT_TRUE(CPU_EQUAL(&caller_before,&caller_after));
         const auto *observed = manager.hardware();
         if (!observed) throw std::runtime_error("DeviceManager did not publish hardware");
         const auto cluster_owner = gatherClusterInventory(nullptr);
@@ -52,7 +62,7 @@ namespace
         EXPECT_EQ(manager.hardware(), observed);
         EXPECT_EQ(cluster.world_size, 1);
         EXPECT_EQ(cluster.total_gpus, observed->cuda_device_count() + observed->rocm_device_count());
-        EXPECT_EQ(cluster.ranks.front().cpu.memory_bytes, observed->cpuDevice().total_memory_bytes);
+        EXPECT_EQ(cluster.ranks.front().cpu.memory_bytes, observed->cpuDevice(cluster.ranks.front().cpu.numa_node).total_memory_bytes);
         for (const auto &gpu : cluster.ranks.front().gpus)
         {
             EXPECT_FALSE(gpu.uuid.empty());
@@ -63,6 +73,14 @@ namespace
             if (found == devices.end())
                 throw std::runtime_error("Published GPU absent from hardware observation");
             EXPECT_EQ(gpu.uuid, found->uuid);
+        }
+        auto &registry = DeviceRegistry::instance();
+        registry.discover();
+        for (int refresh = 0; refresh < 2; ++refresh)
+        {
+            EXPECT_EQ(registry.deviceCount(DeviceType::CUDA), observed->cuda_devices.size());
+            EXPECT_EQ(registry.deviceCount(DeviceType::ROCm), observed->rocm_devices.size());
+            registry.refresh();
         }
         return *observed;
     }

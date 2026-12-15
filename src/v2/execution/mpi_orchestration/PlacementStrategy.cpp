@@ -8,6 +8,7 @@
 #include "PlacementStrategy.h"
 #include "placement/HeterogeneousMultiDomainStrategy.h"
 #include "../../utils/Logger.h"
+#include "../../tensors/BlockStructures.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -122,9 +123,9 @@ namespace llaminar2
         if (quant_type == "Q6_K")
             return 210.0f / 256.0f; // 0.820
 
-        // Q8_K: 288 bytes per 256 elements
+        // Include the original FP32 super-block scale in source storage.
         if (quant_type == "Q8_K")
-            return 288.0f / 256.0f; // 1.125
+            return static_cast<float>(sizeof(Q8_KBlock)) / Q8_KBlock::BLOCK_SIZE;
 
         // =================================================================
         // IQ (importance quantization) formats (256-element super-blocks)
@@ -132,6 +133,10 @@ namespace llaminar2
         // IQ1_S: 50 bytes per 256 elements
         if (quant_type == "IQ1_S")
             return 50.0f / 256.0f; // 0.195
+
+        // MXFP4: 17 bytes per 32 elements (E8M0 exponent + 16 code bytes)
+        if (quant_type == "MXFP4")
+            return 17.0f / 32.0f; // 0.531
 
         // IQ1_M: 56 bytes per 256 elements
         if (quant_type == "IQ1_M")
@@ -160,6 +165,10 @@ namespace llaminar2
         // IQ4_XS: 136 bytes per 256 elements
         if (quant_type == "IQ4_XS")
             return 136.0f / 256.0f; // 0.531
+
+        // Q2_0: 18 bytes per 64 elements (2B FP16 scale + 16B packed 2-bit)
+        if (quant_type == "Q2_0")
+            return 18.0f / 64.0f; // 0.28125
 
         // Default to Q4_0 estimate if unknown
         LOG_WARN("[getNativeBytesPerWeight] Unknown quant type '" << quant_type

@@ -6,6 +6,8 @@
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "execution/moe/MoEOverlayDeviceControllerKernels.h"
 #include "execution/moe/MoEOverlayDevicePlacementPolicy.h"
+#include "execution/moe/MoEOverlayAsyncContentionPolicy.h"
+#include "execution/moe/MoEOverlayLogicalTargetPolicy.h"
 #include "execution/moe/MoEOverlayCycleSearch.h"
 
 #include <gtest/gtest.h>
@@ -118,13 +120,13 @@ namespace llaminar2::test
             if (!input)
                 throw std::invalid_argument("test economy input is null");
             std::vector<std::int32_t> priorities;
-            for (const auto &participant : input->participants)
+            for (const auto &participant : input->targets)
                 priorities.push_back(participant.tier_priority);
             std::sort(priorities.begin(), priorities.end());
             priorities.erase(
                 std::unique(priorities.begin(), priorities.end()),
                 priorities.end());
-            for (auto &participant : input->participants)
+            for (auto &participant : input->targets)
             {
                 participant.tier_index = static_cast<std::int32_t>(
                     std::lower_bound(
@@ -144,6 +146,7 @@ namespace llaminar2::test
             economy.phase_expert_demand.assign(
                 kMoEOverlayDeviceControllerDemandPhaseCount * plane_words,
                 0u);
+            input->selected_demand.assign(plane_words, 0u);
             for (std::uint32_t layer = 0u;
                  layer < input->num_layers;
                  ++layer)
@@ -154,7 +157,7 @@ namespace llaminar2::test
                 {
                     std::uint64_t demand = 0u;
                     for (std::uint32_t participant = 0u;
-                         participant < input->participants.size();
+                         participant < input->targets.size();
                          ++participant)
                     {
                         demand += moe_rebalance_policy::
@@ -166,6 +169,7 @@ namespace llaminar2::test
                                         input->num_experts +
                                     expert]);
                     }
+                    input->selected_demand[static_cast<std::size_t>(layer) * input->num_experts + expert] = demand;
                     economy.phase_expert_demand[
                         (static_cast<std::size_t>(
                              kMoEOverlayDeviceControllerEconomyPrefillPhase) *
@@ -176,12 +180,13 @@ namespace llaminar2::test
                 }
             }
             economy.service_costs.assign(
-                static_cast<std::size_t>(economy.tier_count) *
+                input->targets.size() *
                     input->num_layers *
                     kMoEOverlayDeviceControllerEconomyServicePhaseCount,
                 0u);
-            for (std::uint32_t tier = 0u; tier < economy.tier_count; ++tier)
+            for (std::uint32_t target = 0u; target < input->targets.size(); ++target)
             {
+                const auto tier = static_cast<std::uint32_t>(input->targets[target].tier_index);
                 for (std::uint32_t layer = 0u;
                      layer < input->num_layers;
                      ++layer)
@@ -192,7 +197,7 @@ namespace llaminar2::test
                          ++phase)
                     {
                         economy.service_costs[
-                            (static_cast<std::size_t>(tier) *
+                            (static_cast<std::size_t>(target) *
                                  input->num_layers +
                              layer) *
                                 kMoEOverlayDeviceControllerEconomyServicePhaseCount +
@@ -201,15 +206,15 @@ namespace llaminar2::test
                 }
             }
             economy.migration_costs.assign(
-                input->participants.size() * input->participants.size() *
+                input->targets.size() * input->targets.size() *
                     input->num_layers,
                 {});
             for (std::uint32_t source = 0u;
-                 source < input->participants.size();
+                 source < input->targets.size();
                  ++source)
             {
                 for (std::uint32_t destination = 0u;
-                     destination < input->participants.size();
+                     destination < input->targets.size();
                      ++destination)
                 {
                     if (source == destination)
@@ -220,7 +225,7 @@ namespace llaminar2::test
                     {
                         economy.migration_costs[
                             (static_cast<std::size_t>(source) *
-                                 input->participants.size() +
+                                 input->targets.size() +
                              destination) *
                                 input->num_layers +
                             layer] = {
@@ -253,9 +258,10 @@ namespace llaminar2::test
                  participant < priorities.size();
                  ++participant)
             {
-                result.participants.push_back({
-                    .participant_id = participant,
+                result.targets.push_back({
+                    .vertex_index = participant,
                     .tier_priority = priorities[participant],
+                    .target = MoEOverlayRouteTarget::whole(static_cast<std::int32_t>(participant)),
                 });
             }
             result.collected_state.assign(
@@ -290,8 +296,8 @@ namespace llaminar2::test
             std::int32_t participant)
         {
             return static_cast<std::size_t>(std::count(
-                plan.candidate_owner.begin(),
-                plan.candidate_owner.end(),
+                plan.candidate_vertex.begin(),
+                plan.candidate_vertex.end(),
                 participant));
         }
 
@@ -313,10 +319,14 @@ namespace llaminar2::test
                 EXPECT_EQ(command.payload_bytes, 4096u);
                 EXPECT_EQ(command.source_epoch, 7u);
                 EXPECT_EQ(command.candidate_epoch, 8u);
-                EXPECT_NE(command.source_participant,
-                          command.destination_participant);
-                const auto axis = static_cast<MoEOverlayDeviceMovementAxis>(
-                    command.flags);
+                ASSERT_TRUE(command.source_target.isWhole());
+                ASSERT_TRUE(command.destination_target.isWhole());
+                EXPECT_NE(command.source_target.word(),
+                          command.destination_target.word());
+                EXPECT_GE(moeOverlayMovementCycle(command.flags), 1u);
+                EXPECT_LE(moeOverlayMovementCycle(command.flags),
+                          plan.evidence.accepted_cycles);
+                const auto axis = moeOverlayMovementAxis(command.flags);
                 EXPECT_TRUE(
                     axis == MoEOverlayDeviceMovementAxis::TierResidency ||
                     axis ==
@@ -327,16 +337,47 @@ namespace llaminar2::test
                     continue;
                 const auto &previous = plan.commands[index - 1u];
                 EXPECT_TRUE(
-                    previous.destination_participant <
-                        command.destination_participant ||
-                    (previous.destination_participant ==
-                         command.destination_participant &&
+                    previous.destination_target.word() <
+                        command.destination_target.word() ||
+                    (previous.destination_target.word() ==
+                         command.destination_target.word() &&
                      (previous.layer < command.layer ||
                       (previous.layer == command.layer &&
                        previous.expert < command.expert))));
             }
         }
     } // namespace
+
+    /** @test Actual measured policy author retains every admitted original group. */
+    TEST(Test__MoEOverlayDevicePlacementPolicy, AuthoredCycleIdsSurviveTwoAndFiveCycleBudgets)
+    {
+        for (const std::uint32_t budget : {2u, 5u})
+        {
+            auto policy_input = input(
+                {0, 0, 17, 17},
+                {2, 2, 3, 3, 0, 0, 1, 1},
+                {800, 700, 600, 500, 40, 30, 20, 10}, budget);
+            const auto first = policy_input.collected_state;
+            policy_input.num_layers = 2u;
+            policy_input.collected_state.assign(4u * 2u * 8u, 0u);
+            for (std::uint32_t participant = 0u; participant < 4u; ++participant)
+                for (std::uint32_t layer = 0u; layer < 2u; ++layer)
+                    std::copy_n(first.begin() + participant * 8u, 8u,
+                        policy_input.collected_state.begin() + (participant * 2u + layer) * 8u);
+            policy_input.payload_bytes_per_layer = {4096u, 4096u};
+            policy_input.command_capacity = 16u;
+            attachMeasuredEconomy(&policy_input);
+            const auto plan = MoEOverlayDevicePlacementPolicyReference::planDynamic(policy_input);
+            ASSERT_EQ(plan.evidence.accepted_cycles, budget);
+            expectCanonicalCommands(plan);
+            for (std::uint32_t id = 1u; id <= budget; ++id)
+            {
+                const auto count = std::count_if(plan.commands.begin(), plan.commands.end(),
+                    [id](const auto &entry) { return moeOverlayMovementCycle(entry.flags) == id; });
+                EXPECT_GE(count, 2);
+            }
+        }
+    }
 
     TEST(Test__MoEOverlayDevicePlacementPolicy,
          AdversarialTwoPriorityLayoutPromotesHotExpertsAndDemotesColdExperts)
@@ -436,8 +477,7 @@ namespace llaminar2::test
         bool advances_participant = false;
         for (const auto &command : plan.commands)
         {
-            const auto axis = static_cast<MoEOverlayDeviceMovementAxis>(
-                command.flags);
+            const auto axis = moeOverlayMovementAxis(command.flags);
             advances_tier = advances_tier ||
                 axis == MoEOverlayDeviceMovementAxis::TierResidency ||
                 axis == MoEOverlayDeviceMovementAxis::Combined;
@@ -483,7 +523,7 @@ namespace llaminar2::test
             /*maximum_cycles=*/2u);
         policy_input.num_layers = 2u;
         policy_input.collected_state.assign(
-            policy_input.participants.size() * policy_input.num_layers *
+            policy_input.targets.size() * policy_input.num_layers *
                 policy_input.num_experts,
             0u);
         for (std::uint32_t layer = 0u;
@@ -527,8 +567,7 @@ namespace llaminar2::test
         bool advances_participant = false;
         for (const auto &command : plan.commands)
         {
-            const auto axis = static_cast<MoEOverlayDeviceMovementAxis>(
-                command.flags);
+            const auto axis = moeOverlayMovementAxis(command.flags);
             advances_tier = advances_tier ||
                 axis == MoEOverlayDeviceMovementAxis::TierResidency ||
                 axis == MoEOverlayDeviceMovementAxis::Combined;
@@ -565,8 +604,7 @@ namespace llaminar2::test
             plan.commands.end(),
             [](const auto &command)
             {
-                return static_cast<MoEOverlayDeviceMovementAxis>(
-                           command.flags) ==
+                return moeOverlayMovementAxis(command.flags) ==
                        MoEOverlayDeviceMovementAxis::ParticipantPlacement;
             }));
         for (std::int32_t participant = 0; participant < 4; ++participant)
@@ -830,9 +868,9 @@ namespace llaminar2::test
         policy_input.num_layers = kLayers;
         policy_input.payload_bytes_per_layer.assign(kLayers, 4096u);
         policy_input.collected_state.assign(
-            policy_input.participants.size() * kLayers * experts, 0u);
+            policy_input.targets.size() * kLayers * experts, 0u);
         for (std::size_t participant = 0u;
-             participant < policy_input.participants.size();
+             participant < policy_input.targets.size();
              ++participant)
         {
             for (std::uint32_t layer = 0u; layer < kLayers; ++layer)
@@ -955,4 +993,186 @@ namespace llaminar2::test
         EXPECT_EQ(saturated.updated_phase_count, kMaximum);
         EXPECT_EQ(saturated.combined_count, kMaximum);
     }
+    TEST(Test__MoEOverlayDevicePlacementPolicy,
+         Track100AsyncWallPricingUnlocksProfitableHiddenTransferSwaps)
+    {
+        // Two same-tier participants with severe skew: swap reduces makespan by
+        // 50 activations/window -> 50 * 10 ns = 500 ns/window.
+        // With 256-token horizon, 1 routed expert/token, 100 observed activations:
+        // legacy blocking gain = floor(500 * 256 / 100) = 1280 ns,
+        // transfer_and_repack_ns = 10'000 ns (background DMA), interference = 100 ns.
+        // Legacy blocking rejects (1280 <= 10'100); Track 100 async pricing with
+        // token_period_ns = 1'000'000 ns has lag = ceil(10'000 / 1'000'000) = 1 token,
+        // effective_horizon = 255, gain = floor(500 * 255 / 100) = 1275 ns,
+        // exposed cost = 100 ns -> net = 1175 ns > 0 -> ACCEPTED!
+        auto legacy_input = input(
+            /*priorities=*/{0, 0},
+            /*owners=*/{0, 0, 1, 1},
+            /*counts=*/{50, 50, 0, 0},
+            /*maximum_cycles=*/2u);
+        legacy_input.economy->payoff_horizon_tokens = 256u;
+        legacy_input.economy->routed_experts_per_token = 1u;
+        for (auto &cost : legacy_input.economy->migration_costs)
+        {
+            if (cost.transfer_and_repack_ns != 0u)
+            {
+                cost.transfer_and_repack_ns = 10'000u;
+                cost.inference_interference_ns = 100u;
+            }
+        }
+        const auto legacy_plan =
+            MoEOverlayDevicePlacementPolicyReference::planDynamic(legacy_input);
+        EXPECT_EQ(legacy_plan.evidence.accepted_cycles, 0u);
+        EXPECT_EQ(legacy_plan.evidence.economy_flags, 0u);
+
+        auto async_input = legacy_input;
+        async_input.economy->token_period_ns = 1'000'000u;
+        const auto async_plan =
+            MoEOverlayDevicePlacementPolicyReference::planDynamic(async_input);
+        EXPECT_EQ(async_plan.evidence.accepted_cycles, 1u);
+        EXPECT_EQ(
+            async_plan.evidence.economy_flags,
+            moe_rebalance_policy::kEconomyFlagAsyncWallPricing);
+        EXPECT_EQ(async_plan.evidence.projected_service_gain_ns, 1'275u);
+        EXPECT_EQ(async_plan.evidence.projected_inference_interference_ns, 100u);
+        EXPECT_EQ(async_plan.evidence.projected_net_benefit_ns, 1'175u);
+        EXPECT_TRUE(async_plan.evidence.improves());
+    }
+
+    TEST(Test__MoEOverlayDevicePlacementPolicy,
+         Track97SameTierSkewMaskedByOtherTierAndTiedStragglersIsPriced)
+    {
+        // Participant 0 is tier 0 (fast GPU, high load masking tier 1 on global max).
+        // Participants 1, 2, 3, 4 are tier 1 (4xMI50): p1 and p2 are tied stragglers
+        // at 40 activations each; p3 and p4 sit at 0. Even though tier 0 has
+        // service 1000 * 100 = 100'000 > tier 1 max (40 * 100 = 4000), Track 97
+        // prices the tier-1 same-tier swap via tied-peak multiplicity drop and
+        // accepts same-tier skew relief.
+        auto policy_input = input(
+            /*priorities=*/{0, 1, 1, 1, 1},
+            /*owners=*/{0, 0, 1, 1, 2, 2, 3, 3, 4, 4},
+            /*counts=*/{500, 500, 20, 20, 20, 20, 0, 0, 0, 0},
+            /*maximum_cycles=*/2u);
+        // Make tier 0 service dominate global max while tier 1 is 100 ns/act.
+        for (std::uint32_t p = 0u; p < 5u; ++p)
+        {
+            for (std::uint32_t ph = 0u;
+                 ph < kMoEOverlayDeviceControllerEconomyServicePhaseCount;
+                 ++ph)
+            {
+                policy_input.economy->service_costs[
+                    p * kMoEOverlayDeviceControllerEconomyServicePhaseCount + ph] =
+                    (p == 0u) ? 1000u : 100u;
+            }
+        }
+        policy_input.economy->payoff_horizon_tokens = 256u;
+        policy_input.economy->token_period_ns = 1'000'000u;
+        const auto plan =
+            MoEOverlayDevicePlacementPolicyReference::planDynamic(policy_input);
+        EXPECT_GE(plan.evidence.accepted_cycles, 1u);
+        EXPECT_GT(plan.evidence.same_priority_moves, 0u);
+        EXPECT_TRUE(plan.evidence.improves());
+    }
+
+    TEST(Test__MoEOverlayDevicePlacementPolicy,
+         Track103MultiLayerKnapsackPrioritizesHighValueLaterLayers)
+    {
+        // 6 layers, wave cap = 3 cycles, per-layer cap = 2 cycles.
+        // Layers 0..3 have tiny skew (counts 10 vs 0); Layer 4 has huge skew
+        // (counts 1000 vs 0, 2 cycles available); Layer 5 has medium skew (500 vs 0).
+        // Sequential scan would exhaust all 3 slots in Layers 0..1; Track 103 MCKP
+        // must allocate 2 cycles to Layer 4 and 1 cycle to Layer 5!
+        constexpr std::uint32_t kLayers = 6u;
+        constexpr std::uint32_t kExperts = 4u;
+        MoEOverlayDevicePlacementPolicyInput policy_input;
+        policy_input.num_layers = kLayers;
+        policy_input.num_experts = kExperts;
+        policy_input.base_epoch = 1u;
+        policy_input.layer_start_cursor = 0u;
+        policy_input.minimum_window_activations = 1u;
+        policy_input.maximum_cycles_per_wave = 3u;
+        policy_input.dynamic_maximum_cycles_per_layer = 2u;
+        policy_input.command_capacity = 64u;
+        policy_input.payload_bytes_per_layer.assign(kLayers, 4096u);
+        policy_input.targets = {
+            {.vertex_index = 0u, .tier_priority = 0, .tier_index = 0, .target = MoEOverlayRouteTarget::whole(0)},
+            {.vertex_index = 1u, .tier_priority = 0, .tier_index = 0, .target = MoEOverlayRouteTarget::whole(1)},
+        };
+        policy_input.collected_state.assign(2u * kLayers * kExperts, 0u);
+        policy_input.selected_demand.assign(kLayers * kExperts, 0u);
+        const std::array<std::uint64_t, kLayers> hot_by_layer = {
+            60u, 60u, 60u, 60u, 100u, 80u};
+        const std::array<std::uint64_t, kLayers> cold_by_layer = {
+            40u, 40u, 40u, 40u, 0u, 20u};
+        for (std::uint32_t l = 0u; l < kLayers; ++l)
+        {
+            const std::array<std::uint64_t, kExperts> cnts = {
+                hot_by_layer[l], hot_by_layer[l], cold_by_layer[l], cold_by_layer[l]};
+            const std::array<std::uint32_t, kExperts> own = {0u, 0u, 1u, 1u};
+            for (std::uint32_t e = 0u; e < kExperts; ++e)
+            {
+                policy_input.selected_demand[l * kExperts + e] = cnts[e];
+                policy_input.collected_state[(own[e] * kLayers + l) * kExperts + e] =
+                    moe_rebalance_policy::packCollectedState(
+                        cnts[e], 0u, true, false, true);
+            }
+        }
+        attachMeasuredEconomy(&policy_input);
+        policy_input.economy->token_period_ns = 1'000'000u;
+        const auto plan =
+            MoEOverlayDevicePlacementPolicyReference::planDynamic(policy_input);
+        EXPECT_GT(plan.evidence.accepted_cycles, 0u);
+        bool touched_layer4 = false;
+        bool touched_layer5 = false;
+        for (const auto &cmd : plan.commands)
+        {
+            if (cmd.layer == 4u)
+                touched_layer4 = true;
+            if (cmd.layer == 5u)
+                touched_layer5 = true;
+        }
+        EXPECT_TRUE(touched_layer4) << "MCKP must pick highest-value Layer 4";
+        EXPECT_TRUE(touched_layer5) << "MCKP must pick second-highest Layer 5";
+    }
+
+    TEST(Test__MoEOverlayDevicePlacementPolicy,
+         Track100UnmeasuredAsyncContentionFloorRejectsLowRoiNoiseAndAcceptsHotCycles)
+    {
+        // When calibration runs without synthetic inference (interference == 0),
+        // unmeasured PCIe/HBM2 contention is priced at transfer/12 (~8.3%) + publish_fence_ns.
+        // Transfer = 48'000'000 ns -> floor = 4'000'000 ns; fence = 3'500'000 ns -> exposed = 7'500'000 ns.
+        const auto low_roi =
+            moe_rebalance_policy::evaluateAsyncPayoffWithContentionFloor(
+            /*window_service_gain_ns=*/1'000'000u,
+            /*payoff_horizon_tokens=*/256u,
+            /*routed_experts_per_token=*/1u,
+            /*observed_activations=*/64u,
+            /*transfer_and_repack_ns=*/48'000'000u,
+            /*inference_interference_ns=*/0u,
+            /*token_period_ns=*/10'000'000u,
+            /*extra_async_delay_ns=*/0u,
+            /*publish_fence_ns=*/moe_rebalance_policy::kDefaultCertifiedPublishFenceNs);
+        EXPECT_EQ(low_roi.exposed_cost_ns, 7'500'000u);
+        EXPECT_EQ(low_roi.projected_net_benefit_ns, 0u);
+
+        const auto hot_roi =
+            moe_rebalance_policy::evaluateAsyncPayoffWithContentionFloor(
+            /*window_service_gain_ns=*/3'000'000u,
+            /*payoff_horizon_tokens=*/256u,
+            /*routed_experts_per_token=*/1u,
+            /*observed_activations=*/64u,
+            /*transfer_and_repack_ns=*/48'000'000u,
+            /*inference_interference_ns=*/0u,
+            /*token_period_ns=*/10'000'000u,
+            /*extra_async_delay_ns=*/0u,
+            /*publish_fence_ns=*/moe_rebalance_policy::kDefaultCertifiedPublishFenceNs);
+        EXPECT_EQ(hot_roi.exposed_cost_ns, 7'500'000u);
+        EXPECT_GT(hot_roi.projected_service_gain_ns, hot_roi.exposed_cost_ns);
+        EXPECT_EQ(
+            hot_roi.projected_net_benefit_ns,
+            hot_roi.projected_service_gain_ns - hot_roi.exposed_cost_ns);
+    }
+    /** @brief Recorded global demand remains once-only when every selected expert is external to the root. */
+    /** @brief A source-proven singleton cohort obeys complete-fragment receipts rather than whole-cache rules. */
+    /** @brief The original heuristic emits original cohort tags and consumes distinct complete-target prices. */
 } // namespace llaminar2::test

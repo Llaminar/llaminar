@@ -6,26 +6,43 @@
  *
  * Encapsulates runtime parameters that affect inference behavior but are not
  * part of the model architecture (which comes from GGUF metadata).
+ *
+ * Typed MoE maintenance policy is a complete value identity: defaulted equality
+ * includes every scheduling, capacity, ownership and explicit optional setting.
+ * Admission observers compare the original request with resolved configuration
+ * and execution-plan publication through that identity; normalization must not
+ * silently substitute a different maintenance mode or erase an explicit value.
+ * CPU serial storage declarations survive admission and runtime projection.
  */
 
 #pragma once
+
+#include "collective/RankOrderedNativeResources.h"
 
 #include "../../backends/ComputeBackend.h"
 #include "../../utils/CPUFeatures.h"
 #include "../../utils/DebugEnv.h"
 #include "../../utils/Logger.h"
+#include "../../loaders/ImmutableRowTablePolicy.h"
+#include "../local_execution/graph/ReadAheadScheduling.h"
 #include "RoutedExpertPolicy.h"
+#include "OrdinaryTerminalProjectionCapacity.h"
 #include "MTPDepthDefaults.h"
 #include "MTPDepthPolicyTypes.h"
+#include "MTPDepthPolicyScope.h"
 #include "../mtp/MTPConditionForwardPurpose.h"
+#include "../mtp/MTPVerifierGraphFamily.h"
 #include "../moe/DeviceMoERebalancePolicyShared.h"
+#include "kernels/common/LMHeadShadowScreenContract.h"
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstddef>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -35,6 +52,12 @@
 
 namespace llaminar2
 {
+    class RetainedHostServiceDeclarations;
+
+    class NativeContextPreparation;
+    struct CPUSerialExpertStorageAdmission;
+    class ResolvedImmutableRowTablePlacement;
+
 
     /**
      * @brief Fused attention execution backend
@@ -545,6 +568,7 @@ namespace llaminar2
         MTPDepthPolicyMode mode = MTPDepthPolicyMode::Fixed;
         MTPDepthPolicyBackend backend = MTPDepthPolicyBackend::Any;
         MTPDepthPolicyModelClass model_class = MTPDepthPolicyModelClass::Any;
+        MTPDepthPolicyScope scope; ///< Frozen runtime projection; never request-authored.
         int min_depth = 1;
         int max_depth = 0;     ///< 0 selects the complete supported adaptive range.
         int initial_depth = 0; ///< 0 derives from a policy-specific default.
@@ -644,6 +668,13 @@ namespace llaminar2
          * and preserves the single-participant Q8 accumulation contract.
          */
         ReplicatedPerParticipant,
+
+        /**
+         * Frontend intent only: resolve from the complete terminal/continuation
+         * domain and model architecture before memory admission. Never legal in
+         * an executable graph or memory plan.
+         */
+        Automatic,
     };
 
     /**
@@ -676,6 +707,8 @@ namespace llaminar2
             return "tensor-parallel";
         case MTPSidecarDensePolicy::ReplicatedPerParticipant:
             return "replicated-per-participant";
+        case MTPSidecarDensePolicy::Automatic:
+            return "auto";
         }
         return "unknown";
     }
@@ -689,11 +722,35 @@ namespace llaminar2
         const std::string &value)
     {
         const std::string normalized = normalizeRoutedExpertPolicyToken(value);
+        if (normalized == "auto")
+            return MTPSidecarDensePolicy::Automatic;
         if (normalized == "tensor-parallel")
             return MTPSidecarDensePolicy::TensorParallel;
         if (normalized == "replicated-per-participant")
             return MTPSidecarDensePolicy::ReplicatedPerParticipant;
         return std::nullopt;
+    }
+
+    /**
+     * @brief Return whether a sidecar dense policy binds a complete predictor block locally.
+     * @param policy Sealed physical sidecar dense placement policy.
+     * @return True only for `ReplicatedPerParticipant`.
+     * @throws std::logic_error if unresolved frontend automatic intent reaches a consumer.
+     */
+    inline bool mtpSidecarDenseIsReplicated(
+        MTPSidecarDensePolicy policy)
+    {
+        switch (policy)
+        {
+        case MTPSidecarDensePolicy::TensorParallel:
+            return false;
+        case MTPSidecarDensePolicy::ReplicatedPerParticipant:
+            return true;
+        case MTPSidecarDensePolicy::Automatic:
+            throw std::logic_error(
+                "MTP sidecar-dense auto policy must be resolved by topology compilation before admission or graph construction");
+        }
+        throw std::logic_error("Invalid MTP sidecar-dense policy");
     }
 
     /**
@@ -843,6 +900,9 @@ namespace llaminar2
 
         /** A multi-rank GlobalTP domain must assemble vocabulary shards. */
         GlobalVocabularyAllGather,
+
+        /** A homogeneous rank-local GPU graph assembles every participant's live rows. */
+        NativeLocalVocabularyAllGather,
     };
 
     /**
@@ -855,12 +915,13 @@ namespace llaminar2
             MTPTerminalLogitsLayout::FullVocabularyPerParticipant;
         bool sidecar_produces_logits = false;
         bool spans_multiple_global_ranks = false;
+        bool native_local_gpu_tp = false; ///< Explicit local native domain, independent of MPI PP ranks.
     };
 
     /**
      * @brief Resolve the terminal logits collective from complete typed policy.
      * @param request Output ownership and execution-topology facts.
-     * @return `GlobalVocabularyAllGather` only when every prerequisite is true.
+     * @return The explicit native-local or global gather for a sharded projection.
      *
      * KV-only shifted-prefill graphs set `sidecar_produces_logits=false` and
      * therefore never acquire a dummy terminal collective. Mirrored heads set
@@ -870,12 +931,14 @@ namespace llaminar2
     inline MTPTerminalLogitsCollective resolveMTPTerminalLogitsCollective(
         const MTPTerminalLogitsCollectiveRequest &request) noexcept
     {
-        return request.sidecar_produces_logits &&
-                       request.spans_multiple_global_ranks &&
-                       request.layout ==
-                           MTPTerminalLogitsLayout::VocabularyShardPerParticipant
-                   ? MTPTerminalLogitsCollective::GlobalVocabularyAllGather
-                   : MTPTerminalLogitsCollective::None;
+        if (!request.sidecar_produces_logits || request.layout !=
+                MTPTerminalLogitsLayout::VocabularyShardPerParticipant)
+            return MTPTerminalLogitsCollective::None;
+        if (request.native_local_gpu_tp)
+            return MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather;
+        return request.spans_multiple_global_ranks
+            ? MTPTerminalLogitsCollective::GlobalVocabularyAllGather
+            : MTPTerminalLogitsCollective::None;
     }
 
     /**
@@ -946,7 +1009,8 @@ namespace llaminar2
          * Low-level runtime construction starts with a concrete mirrored policy.
          * The public OrchestrationConfig instead starts with Automatic intent;
          * ExecutionPlanBuilder resolves it once to vocabulary shards for CPU
-         * continuation and mirrors otherwise, before admission. This runtime
+         * continuation and measured dense-Qwen RTX 3090/MI50 local TP2, and
+         * mirrors other accelerator domains before admission. This runtime
          * value then owns both graph layout and physical-weight accounting.
          */
         MTPTerminalHeadPolicy terminal_head_policy =
@@ -1051,13 +1115,13 @@ namespace llaminar2
     resolveMTPShiftedKVHeadLayout(
         const MTPRuntimeConfig &config,
         bool dense_tensor_parallel,
-        int participant_count) noexcept
+        int participant_count)
     {
+        const bool replicated = mtpSidecarDenseIsReplicated(config.sidecar_dense_policy);
         return retainsMTPGraphCapacity(config) &&
                        dense_tensor_parallel &&
                        participant_count > 1 &&
-                       config.sidecar_dense_policy ==
-                           MTPSidecarDensePolicy::ReplicatedPerParticipant
+                       replicated
                    ? MTPShiftedKVHeadLayout::FullModelPerParticipant
                    : MTPShiftedKVHeadLayout::PrimaryTensorParallelShard;
     }
@@ -1132,13 +1196,15 @@ namespace llaminar2
     [[nodiscard]] inline MTPRequestPolicy makeMTPRequestPolicy(
         const MTPRuntimeConfig &config)
     {
+        auto depth_policy = config.depth_policy;
+        depth_policy.scope = {};
         return {
             .enabled = config.enabled,
             .draft_tokens = config.draft_tokens,
             .verify_mode = config.verify_mode,
             .require_terminal_hidden_for_full_hit =
                 config.require_terminal_hidden_for_full_hit,
-            .depth_policy = config.depth_policy,
+            .depth_policy = depth_policy,
         };
     }
 
@@ -1163,6 +1229,8 @@ namespace llaminar2
             return "MTP request verification mode is invalid";
 
         const MTPDepthPolicyConfig &depth = policy.depth_policy;
+        if (depth.scope != MTPDepthPolicyScope{})
+            return "MTP request cannot author frozen learned-policy scope";
         const bool known_depth_mode =
             depth.mode == MTPDepthPolicyMode::Fixed ||
             depth.mode == MTPDepthPolicyMode::Observe ||
@@ -1258,13 +1326,33 @@ namespace llaminar2
     }
 
     /**
+     * @brief Count scalar verifier widths in the admitted immutable family.
+     * @param config Immutable admitted capacity, independent of active depth.
+     * @param family Required execution-owned family; never inferred from depth.
+     * @return Canonical grouped width count, excluding existing ordinary M1.
+     * @throws std::invalid_argument for an unknown family.
+     * @throws std::overflow_error when depth plus one is not representable.
+     */
+    [[nodiscard]] inline std::size_t resolveMTPRetainedVerifierWidthCount(
+        const MTPRuntimeConfig &config, MTPVerifierGraphFamily family)
+    {
+        const int depth = resolveMTPRetainedDraftCapacity(config);
+        if (depth == std::numeric_limits<int>::max())
+            throw std::overflow_error("MTP retained verifier row capacity overflows int");
+        const auto count = mtpVerifierGraphFamilyWidthCount(depth + 1, family);
+        return retainsMTPGraphCapacity(config) ? count : 0u;
+    }
+
+    /**
      * @brief Count complete model forwards retained by the MTP serving family.
      * @param config Frozen runtime and graph-capacity policy.
-     * @return All condition purposes and two verifiers when capacity is retained.
+     * @param family Required execution-owned family shared with materialization.
+     * @return All condition purposes and both outcomes at every retained width.
      *
-     * The MTP serving family owns speculative and committed condition forwards plus two grouped
-     * verifier forwards (greedy terminal reduction and stochastic/disabled
-     * terminal reduction). These are complete transformer graphs, not small
+     * The MTP serving family owns speculative and committed condition forwards
+     * plus greedy and stochastic/disabled grouped verifiers at every admitted
+     * width. Fixed request depth may be smaller than retained capacity without
+     * discovering a new graph after admission. These are complete transformer graphs, not small
      * controller fragments, and must therefore pay the per-layer graph-memory
      * charge. Keeping this count beside retained-depth resolution prevents the
      * materializer and memory admission from classifying the same graphs
@@ -1272,10 +1360,11 @@ namespace llaminar2
      */
     [[nodiscard]] inline std::size_t
     resolveMTPRetainedServingForwardModelGraphIdentityCount(
-        const MTPRuntimeConfig &config) noexcept
+        const MTPRuntimeConfig &config, MTPVerifierGraphFamily family)
     {
+        const auto widths = resolveMTPRetainedVerifierWidthCount(config, family);
         return retainsMTPGraphCapacity(config)
-                   ? kMTPConditionForwardPurposes.size() + std::size_t{2}
+                   ? kMTPConditionForwardPurposes.size() + std::size_t{2} * widths
                    : std::size_t{0};
     }
 
@@ -1716,14 +1805,14 @@ namespace llaminar2
     {
         std::ostringstream out;
         out << "dense=" << denseParallelPolicyToString(policy.dense)
-            << ",routed_compute="
+            << ",expert_compute="
             << routedExpertComputePolicyToString(policy.routed_compute)
-            << ",routed_phase="
+            << ",expert_phase="
             << routedExpertPhasePolicyToString(policy.routed_phase)
-            << ",routed_decode_assignment="
+            << ",expert_decode_assignment="
             << routedExpertAssignmentPolicyToString(
                    policy.routed_decode_assignment)
-            << ",routed_prefill_assignment="
+            << ",expert_prefill_assignment="
             << routedExpertAssignmentPolicyToString(
                    policy.routed_prefill_assignment);
         return out.str();
@@ -1952,8 +2041,10 @@ namespace llaminar2
     struct MoERebalanceRuntimeConfig
     {
         MoERebalanceRuntimeMode mode = MoERebalanceRuntimeMode::Dynamic;
-        int window_size = 256;
-        int max_window_size = 4096;
+        int window_size = static_cast<int>(
+            moe_rebalance_policy::kDefaultMaintenanceWindowTokens);
+        int max_window_size = static_cast<int>(
+            moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens);
         float window_growth_factor = 1.5f;
         /**
          * @brief Expected routed-token lifetime available to repay one move.
@@ -2060,6 +2151,9 @@ namespace llaminar2
          */
         int device_initial_maintenance_period_tokens = -1;
         bool release_raw_expert_weights = false;
+
+        /** @brief Exact policy identity, including explicit optional scheduling values. */
+        bool operator==(const MoERebalanceRuntimeConfig &) const = default;
     };
 
     /**
@@ -2108,6 +2202,16 @@ namespace llaminar2
      */
     struct RuntimeConfig
     {
+        /** Original selected-worker source owner; immutable mandatory BOM precedes all optional quotas. */
+        std::shared_ptr<NativeContextPreparation> native_context_preparation;
+        std::vector<RankOrderedNativeResources> rank_ordered_resources; ///< Original LocalTP's cold native connector quote.
+
+        /// Optional startup intent resolved before participant BOMs; never a live DebugEnv
+        /// reference.
+        qwen4exp::QwenSparseAttentionSetupRequest attention_setup_request;
+        /// Immutable projection copied directly from admitted attention device inputs.
+        std::shared_ptr<const std::vector<qwen4exp::QwenSparseAttentionParticipantProgram>>
+            attention_participants;
         /// Maximum sequence length (buffer allocation sizing)
         int max_seq_len = 4096;
 
@@ -2121,6 +2225,9 @@ namespace llaminar2
          */
         int resident_graph_rows = 0;
 
+        /** Authored ordinary output-row demand, frozen before model admission. */
+        OrdinaryTerminalProjectionCapacity ordinary_terminal_projection;
+
         /**
          * @brief ExpertOverlay prefill authority, when one is required.
          *
@@ -2130,6 +2237,8 @@ namespace llaminar2
          * distributed.
          */
         OverlayPrefillScheduleContract overlay_prefill_schedule;
+        /// Exact frozen CPU endpoint/worker root declarations retained with admission.
+        std::vector<std::shared_ptr<const CPUSerialExpertStorageAdmission>> cpu_serial_expert_storage;
 
         /// Maximum active request batch size for runner-owned state.
         int batch_size = 1;
@@ -2147,7 +2256,7 @@ namespace llaminar2
         /// Explicit KV cache precision (AUTO defaults to FP16)
         KVCachePrecision kv_cache_precision = KVCachePrecision::AUTO;
 
-        /// Optional explicit transport precision for TP allreduces.
+        /// Optional native GPU TP sum precision; empty selects global FP16.
         std::string tp_allreduce_precision_override;
 
         /// Routed MoE expert execution mode.
@@ -2169,6 +2278,19 @@ namespace llaminar2
         /// Cross-request prefix-state cache configuration.
         PrefixCacheRuntimeConfig prefix_cache;
 
+        /// Explicit native PLE table storage; file capacity is not prepared-weight memory.
+        ImmutableRowTablePolicy ngram_table_policy;
+        /** Internal explicit phase policy, projected unchanged into planning and native graph construction. */
+        ImmutableLookupSchedule ngram_lookup_schedule=ImmutableLookupSchedule::ConsumerScheduled;
+        /** Canonical setup-selected concrete tier and exact physical consumers.
+         * Absence is permitted before final PMA selection or for models without PLE.
+         * Runtime graph/materialization must never infer concrete storage from Auto. */
+        std::shared_ptr<const ResolvedImmutableRowTablePlacement> ngram_table_placement;
+        /** Rank-local immutable pre-quota declarations only; never a live owner or wire pointer. */
+        std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
+        /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy (sealed before certificate minting). */
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
+
         /// Multi-token prediction speculative decode configuration.
         MTPRuntimeConfig mtp;
 
@@ -2177,7 +2299,25 @@ namespace llaminar2
         explicit RuntimeConfig(int max_seq_len_) : max_seq_len(max_seq_len_) {}
 
         /**
-         * @brief Create RuntimeConfig by parsing raw strings from OrchestrationConfig
+         * @brief Parse the runtime policy and freeze its setup-only attention schedule.
+         * @param max_seq_len Admitted per-request logical context capacity.
+         * @param batch_size Requested batch before the existing MTP normalization.
+         * @param activation_precision_str Authored activation precision spelling.
+         * @param kv_cache_precision_str Authored native KV precision spelling.
+         * @param fused_backend Explicit ordinary fused-attention backend.
+         * @param routed_expert_compute_policy Typed routed-expert ownership policy.
+         * @param moe_hot_expert_cache Existing hot-expert cache configuration.
+         * @param moe_routed_prefill Existing routed-prefill execution configuration.
+         * @param moe_rebalance Existing expert rebalance configuration.
+         * @param prefix_cache Existing retained-prefix policy and capacity.
+         * @param mtp Existing captured speculative-generation policy.
+         * @param tp_allreduce_precision_override Existing explicit collective precision.
+         * @param ngram_table_policy Typed immutable-table admission policy.
+         * @return Value-owned runtime policy passed unchanged to planning/graph adapters.
+         * @throws std::exception For invalid authored precision, batch or table policy.
+         * @details Setup is read here once; later reloads cannot mutate the copied
+         * intent in a retained runtime. The actual participant resolves one concrete
+         * arithmetic/schedule pair before its BOM; factories only consume that admission.
          */
         static RuntimeConfig fromOrchestrationConfig(
             int max_seq_len,
@@ -2191,9 +2331,16 @@ namespace llaminar2
             MoERebalanceRuntimeConfig moe_rebalance = {},
             PrefixCacheRuntimeConfig prefix_cache = {},
             MTPRuntimeConfig mtp = {},
-            std::string tp_allreduce_precision_override = {})
+            std::string tp_allreduce_precision_override = {},
+            ImmutableRowTablePolicy ngram_table_policy = {})
         {
             RuntimeConfig rc;
+            // Freeze once, before planning. Later DebugEnv::reload cannot change
+            // the admitted value copied through participant and graph adapters.
+            rc.attention_setup_request = {debugEnv().attention.qfn_sparse_attention,
+                                          debugEnv().attention.qfn_sparse_attention_phase_schedule};
+            rc.ngram_lookup_schedule=debugEnv().execution.qfn_ngram_lookup_schedule.value_or(
+                ImmutableLookupSchedule::ConsumerScheduled);
             rc.max_seq_len = max_seq_len;
             rc.batch_size = resolveRuntimeBatchSizeForMTP(batch_size, mtp);
             rc.activation_precision = parseActivationPrecision(activation_precision_str);
@@ -2205,6 +2352,8 @@ namespace llaminar2
             rc.moe_routed_prefill = moe_routed_prefill;
             rc.moe_rebalance = moe_rebalance;
             rc.prefix_cache = prefix_cache;
+            ngram_table_policy.validate();
+            rc.ngram_table_policy = ngram_table_policy;
             rc.mtp = mtp;
             return rc;
         }
@@ -2298,7 +2447,7 @@ namespace llaminar2
             {
                 LOG_INFO("AUTO activation precision: ROCm device supports FP16 → selecting FP16");
                 LOG_INFO("  Device: " << device.name);
-                LOG_INFO("  Expected: 50% memory bandwidth, matrix core acceleration");
+                LOG_INFO("  Activation storage: FP16; kernel arithmetic is selected per operation");
                 return ActivationPrecision::FP16;
             }
             else if (device.supports_bf16)

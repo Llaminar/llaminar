@@ -28,7 +28,7 @@ The current builds target the following hardware:
 |---|---|
 | x86-64 CPUs | Separate AVX512-VNNI and AVX2 images |
 | NVIDIA GPUs | CUDA `sm86`, initially tested on RTX 3090 |
-| AMD GPUs | ROCm `gfx906`, including the Instinct MI50 |
+| AMD GPUs | ROCm `gfx906` (Instinct MI50) and `gfx1100` (Radeon RX 7900 XTX) |
 
 You can combine supported CPUs and GPUs in the same deployment, including
 NVIDIA and AMD cards together. The [recipes below](#e2e-tested-auto-recipes)
@@ -41,6 +41,7 @@ Use a GGUF file from one of these supported model families:
 * Qwen 2.5 (dense)
 * Qwen 3 (dense)
 * Qwen 3.5/3.6 (dense and MoE), including Qwen 3.8 dense GGUFs
+* Qwen Flash Next (MoE)
 
 The tested examples below include Qwen 3.8 27B, Qwen 3.6 MoE 35B,
 Ornith 1.5 MoE 35B, and Qwen 3.5 MoE 122B.
@@ -84,16 +85,15 @@ Choose the image that matches your **CPU**, even if you will run inference on a
 GPU. Both images support CPU, NVIDIA, and AMD execution. If your CPU does not
 support AVX512-VNNI, use the AVX2 image.
 
-| Host CPU | Certified release (default) | Nightly development |
+| Host CPU | Latest `master` (default) | Pinned release tag |
 |---|---|---|
-| AVX512-VNNI | `ghcr.io/llaminar/llaminar:master` | `ghcr.io/llaminar/llaminar:develop` |
-| AVX2 | `ghcr.io/llaminar/llaminar:master-avx2` | `ghcr.io/llaminar/llaminar:develop-avx2` |
+| AVX512-VNNI | `ghcr.io/llaminar/llaminar:master` | `ghcr.io/llaminar/llaminar:<tag>` |
+| AVX2 | `ghcr.io/llaminar/llaminar:master-avx2` | `ghcr.io/llaminar/llaminar:<tag>-avx2` |
 
-Use `master` for the latest tested release. The optional `develop` tags provide
-nightly builds with newer changes; they pass unit and integration preflight
-tests but have not completed release certification. These tags move as new
-images are published. To keep a deployment on one version, use a dated release
-tag or image digest from the [release notes](https://github.com/Llaminar/llaminar/releases/latest).
+Use `master` (or `master-avx2`) for the latest build from `master`. Every push
+to `master` builds and publishes updated `master` and source-SHA runtime images.
+To pin a deployment to a vetted, certified release, use a release tag (`v*` or
+`YYYY-MM-DD.N`) or image digest from the [release notes](https://github.com/Llaminar/llaminar/releases/latest).
 
 Set `MODEL_DIR` to the folder where you downloaded your model. Docker makes
 that folder available as `/models` inside the container, so `LLAMINAR_MODEL`
@@ -105,7 +105,7 @@ export MODEL_DIR=/opt/llaminar-models
 export LLAMINAR_MODEL=/models/Qwen3.8-27B-IQ4_XS.gguf
 export LLAMINAR_IMAGE=ghcr.io/llaminar/llaminar:master
 # For an AVX2 host, use ghcr.io/llaminar/llaminar:master-avx2 instead.
-# For a nightly build, use the corresponding develop tag in the table above.
+# For a pinned certified release, use a release tag from the table above.
 
 docker pull "$LLAMINAR_IMAGE"
 
@@ -193,6 +193,10 @@ device-group IDs instead of assuming a particular `render` or `video` GID.
 The examples use host networking and a private 16 GiB shared-memory allowance
 for MPI/GPU collectives. Do not add Docker `-p` port mappings with host networking,
 or combine `--ipc=host` with `--shm-size` expecting it to resize the host's memory.
+Keep private IPC for independent containers: ROCm SMI's shared recursive mutexes
+identify owners by thread ID. If IPC sharing is explicitly needed, pair
+`--ipc=host` with `--pid=host`, or pair `--ipc=container:NAME` with
+`--pid=container:NAME`, so unrelated threads cannot appear to own the same lock.
 
 </details>
 
@@ -216,20 +220,185 @@ You can add these options to the command when you need them:
 |---|---|
 | Use only AMD, NVIDIA, or CPU compute | `--only-backends rocm`, `cuda`, or `cpu` |
 | Allow a longer conversation | Increase `--context-length`, within available memory |
-| Enable multi-token prediction (MTP) | Add `--mtp --mtp-depth-policy dynamic`; the GGUF must include MTP weights |
+| Require multi-token prediction (MTP) | Add `--mtp`; the GGUF must include complete MTP weights |
+| Disable MTP on a GGUF with MTP weights | Add `--no-mtp` |
 | Connect from another machine | Change to `--host 0.0.0.0` and use the server's IP address |
 
-MTP lets the model propose and verify several output tokens at a time. Dynamic
-depth adapts how many it proposes. It works with both ordinary temperature-based
+QFN can explicitly partition its original native table by head with
+`--ngram-storage vram --ngram-distribution fixed-head-sharded`. This requires
+full-main homogeneous rank-local GPU tensor parallelism of degree2,4,or8 in
+its declared communicator order. PP, CPU, mixed backends, cross-rank TP and
+hosted/adaptive storage are rejected before preparation. Native shard lengths
+follow original head offsets and may differ; PMA admits the complete fixed
+execution plus original native ranges after higher-priority owners are frozen.
+`--ngram-distribution replicated` remains the default, including whole-VRAM
+replication; Automatic never selects head sharding. This component is not a
+qualification claim for distributed serving.
+
+Models with native ngram tables select storage with `--ngram-storage auto`
+(the default), `vram`, `ram`, or `mmap`. Automatic admission first fixes model
+weights, expert placement, KV/context, graph rows, workspace and every other
+consumer, then chooses VRAM, RAM, or bounded SSD mmap from the remaining
+canonical memory plan. VRAM keeps one original native-format table on each GPU
+that executes PLE; a real CPU PLE consumer makes VRAM ineligible. RAM and mmap
+share one rank-local host table. Explicit choices must fit and never retry a
+cheaper mode. The mmap mode reads the original GGUF through bounded read-only
+file mappings; model-file staging is a separate source-storage policy.
+`--ngram-mmap-window-bytes` sets the page-aligned mapping extent (default 65,536
+bytes), and `--ngram-mmap-window-count` sets the maximum retained mappings
+(default 1,024). The resolved mode stays fixed after admission, including on an
+allocation or SSD-read failure.
+
+`--ngram-storage host-adaptive-ram-ssd` explicitly selects one CPU-owned native
+RAM cache over that bounded SSD source. It supports CPU lookup and the existing
+hosted GPU lookup service; it does not create GPU cache pools or change Automatic
+selection. Set both `--ngram-cache-max-rows` and `--ngram-cache-bytes` to bound the
+optional cache; the latter includes its native payload and all slot/index/policy
+metadata. Both default to zero, which is a valid SSD response service without
+RAM cache slots. Mandatory SSD windows, request metadata and lookup execution
+are admitted before expert quotas; optional slots use only the final complete
+PMA plan after other owners are fixed. Admission can resolve fewer slots than
+the requested ceilings without changing mode, model placement or graph rows.
+`--ngram-cache-aging-accesses` (65,536),
+`--ngram-cache-protected-numerator` (3), and
+`--ngram-cache-protected-denominator` (4) freeze the experimental policy: aged
+frequency controls admission and probation/protected logical recency controls
+eviction. These fields are valid only for this explicit mode. Native source
+identity and row bytes are preserved, and SSD/source failure is fatal. GPU
+adaptive residency, cross-rank cache sharding and adaptive no-SSD are not
+implemented by this host mode.
+
+`--ngram-storage gpu-adaptive-vram-ram-ssd` is the explicit experimental
+GPU-coordinated native cache over a local subordinate CPU RAM/SSD source. Its
+admission scope includes one full-main CUDA or ROCm continuation and homogeneous
+ConsumerLocal TP2/4/8, request batch1. The cohort retains one CPU provider, optional RAM cache and I/O
+worker, with disjoint request frames and a local GPU cache for each participant.
+This source-backing choice does not expand admitted compute/transport topology. Auto
+and host-adaptive storage do not select it. Each newly admitted degree still requires native
+admission, execution, numerical and performance qualification; its declaration
+alone does not establish any of those results.
+
+`--ngram-gpu-cache-placement consumer-local` explicitly retains that original
+policy. A declared storage cohort uses, for example,
+`--ngram-gpu-cache-placement '0:cuda:0/64/1048576,0:rocm:0/64/1048576@0:cuda:0'`:
+ordered `rank:backend:ordinal/maximum_rows/byte_ceiling` owners precede the exact
+`@rank:backend:ordinal` coordinator. YAML uses `ngram.gpu_cache_placement` with
+the same grammar. This arm uses per-owner ceilings and requires both consumer-local
+GPU ceilings to remain zero. Storage owners do not become compute or expert domains. The
+coordinator must be the original sole PLE consumer and have an explicit owner
+entry, including at C0. Cross-rank and same-vendor remote materialization reject.
+Opposite-vendor declarations still require the original admitted directed
+transport and complete retained remote transaction implementation; declaration,
+source-owner initialization and checked geometry alone do not qualify inference.
+
+A declared shared pool can additionally request **participant-local hot caches**
+with `--ngram-local-cache-max-rows` and `--ngram-local-cache-bytes`. This is a
+separate optional arm: omission retains shared-only execution; explicitly setting
+zero keeps the combined C0 path and its mandatory miss/response storage. It is
+valid only with declared rank-local placement, and cannot be combined with the
+independent `consumer-local` placement. Local caches belong to actual PLE
+consumers, not to storage-only pool owners. Lookups follow local native VRAM,
+then the shared GPU pool, then the original RAM/SSD source. Full-RAM backing
+ends at RAM and retains no redundant bounded RAM cache.
+
+Local caps cover native payload plus local slot/directory/policy metadata,
+independently of pool and source-cache caps. All mandatory obligations, including
+the bounded local miss/response/ready roots, must fit first. Optional local slots
+are admitted before optional pool slots, followed by RAM cache slots; frozen
+model, expert and KV grants are never reopened. Opaque setup/event resources
+remain separately charged by the same physical-memory authority. A positive
+ceiling is not a guaranteed grant.
+
+`--ngram-local-cache-aging-accesses`,
+`--ngram-local-cache-protected-numerator` and
+`--ngram-local-cache-protected-denominator` retain the existing deterministic
+frequency/probation/protected policy (defaults 65,536/3/4). YAML uses
+`ngram.local_cache_max_rows`, `local_cache_bytes`, `local_cache_aging_accesses`,
+`local_cache_protected_numerator` and `local_cache_protected_denominator`.
+The lossless configuration's
+`ngram_table_policy.gpu_adaptive.local_hot_cache` record can additionally carry
+`consumer_overrides`, using the existing participant/row/byte-ceiling records;
+duplicate or non-consumer endpoints reject. An absent or null record preserves
+shared-only intent, while an explicit zero-valued record preserves combined C0.
+Speculative fetches must not receive consumed-demand policy credit. Declaration
+or metadata/BOM tests alone do not qualify native execution, MTP, read-ahead,
+numerics or performance for this combined path.
+
+Use `--ngram-gpu-cache-max-rows` / `--ngram-gpu-cache-bytes` for GPU payload plus
+metadata, and `--ngram-source-cache-max-rows` / `--ngram-source-cache-bytes` for
+the subordinate CPU cache. Both ceilings per cache default to zero, preserving
+the same explicit mode and mandatory original source response path. `--ngram-source-backing ssd`
+(the default; YAML `ngram.source_backing: ssd`) retains bounded SSD mappings with
+the optional bounded RAM cache. `--ngram-source-backing ram` materializes the
+entire original native table once in the existing host source owner, shared by
+all declared consumers; it is not an oversized cache or a separate table per
+GPU. Full-RAM backing requires both source-cache ceilings to be zero and rejects
+redundant RAM caching. GPU cache placement/ceilings and all existing source,
+PMA, graph/event and terminal-retirement requirements stay in force. Insufficient
+RAM is a hard admission failure, never a switch to SSD. Full-RAM source observations
+use `gpu_subordinate_full_ram` and must report zero mapping-window work.
+Mandatory source,
+protocol and request scratch precede expert/KV grants; optional GPU slots then
+RAM slots fit only after higher priorities freeze. Positive requested limits
+are ceilings, not guaranteed reservations. Each prefix has independent
+`-aging-accesses`, `-protected-numerator`, and `-protected-denominator` options
+with defaults 65,536/3/4. Existing `--ngram-cache-*` options belong solely to the
+host-adaptive mode and cannot be mixed into this arm, regardless of flag order.
+YAML `ngram` keys are `storage`, `gpu_cache_max_rows`, `gpu_cache_bytes`,
+`gpu_aging_accesses`, `gpu_protected_numerator`, `gpu_protected_denominator`,
+`source_cache_max_rows`, `source_cache_bytes`, `source_aging_accesses`,
+`source_protected_numerator`, and `source_protected_denominator`; the unchanged
+`mmap_window_bytes` / `mmap_window_count` bound the original SSD service.
+
+MTP is enabled automatically when the GGUF includes complete learned MTP heads.
+Dynamic depth is the default and adapts how many tokens the model proposes and
+verifies at a time. `--no-mtp` supports ordinary decoding on the same GGUF across
+single-device, TP, PP, and multi-device MoE layouts. It works with ordinary temperature-based
 chat sampling and greedy requests; you do not need an extra verification flag.
 Prefix caching, which reuses work from
 previous prompts, is enabled by default. If you expose the server to other
 machines, use a trusted network or an authenticated proxy.
 
+Chat requests use the loaded model card's general text sampling recommendations;
+explicit request values take precedence per field. Embedded GGUF identity selects
+the audited Qwen2.5 Instruct, Qwen3, Qwen3.5 dense/MoE, Qwen3.6 dense/MoE and
+Qwen3.8 dense profiles in `src/v2/models/ModelGenerationPolicy.cpp`. Pinned official
+sources and independent numeric expectations live in
+`tests/v2/unit/models/Test__ModelGenerationPolicy.cpp`. Task-specific coding or
+vision presets remain explicit client overrides.
+
+The omitted thinking option uses the model's default. Qwen2.5 Instruct and
+Qwen3.5 0.8B/2B default to non-thinking; the other audited models default to
+thinking. Both `enable_thinking` and `chat_template_kwargs.enable_thinking`
+select the sampling and template mode; conflicting values are rejected.
+Qwen3.8-27B's thinking defaults are temperature 1.0, top-p 0.95, top-k 20 and
+presence penalty 0; non-thinking uses 0.7, 0.8, 20 and 1.5 respectively.
+
+`repetition_penalty` is a positive finite factor, with 1 meaning neutral. It
+scales logits for tokens in the prompt or generated output before additive
+presence/frequency penalties, which count generated tokens only. Qwen2.5's
+model defaults are 1.1 for 0.5B/1.5B and 1.05 for larger Instruct models.
+Clients can send earlier assistant reasoning in `messages[].reasoning_content`.
+Template policy follows the loaded revision: Qwen3.8 retains its GGUF template,
+including default `xhigh` reasoning and reasoning history across user turns.
+The maintained Qwen3.5/3.6 template applies only to those identified revisions.
+An explicit `--chat-template` selection takes precedence.
+
 Head placement is automatic too: CPU tensor-parallel execution splits the
-vocabulary projection across participants; CUDA and ROCm keep a mirrored head.
+vocabulary projection across participants. Dense Qwen3.8 27B with a Q6_K head
+and dynamic MTP also uses vocabulary shards on a local pair of RTX 3090 or
+MI50 cards with the measured two- or fifteen-draft graph envelope and a
+replicated sidecar. Qwen Flash Next's native Q8_0 head also uses vocabulary
+shards on four local MI50s with RCCL, equal full-model tensor-parallel shares,
+batch size one, and MTP disabled with no reserved draft capacity. Other CUDA
+and ROCm configurations keep a mirrored head.
 For experiments, `--mtp-terminal-head-policy vocabulary-sharded` or
 `--mtp-terminal-head-policy mirrored-full-vocabulary` overrides that choice.
+Similarly, `--mtp-sidecar-dense-policy auto` defaults to `tensor-parallel` on
+homogeneous multi-GPU Qwen Flash Next domains (reusing the TP-sharded predictor
+weights and shifted KV cache) and `replicated-per-participant` elsewhere, and
+can be overridden with `--mtp-sidecar-dense-policy tensor-parallel` or
+`--mtp-sidecar-dense-policy replicated-per-participant`.
 
 Wait for the server to become ready, then use another terminal:
 
@@ -292,6 +461,7 @@ planner, add any of these options to `plan` or to an automatic `serve` command:
 |---|---|
 | Only ROCm compute | `--only-backends rocm` |
 | Exactly two ROCm devices, with automatic placement | `--only-backends rocm --auto-device-counts rocm=2` |
+| Two automatic PP stages with four devices each | `--only-strategies pp --auto-pipeline-stage-widths 4,4` |
 | Consider only tensor or pipeline parallelism | `--only-strategies tp,pp` |
 | Prefer AMD when two choices have similar estimated performance | `--prefer-backend rocm` |
 | Optimize for roughly 512 prompt tokens and 384 output tokens | `--plan-workload 512,384` |
@@ -299,8 +469,33 @@ planner, add any of these options to `plan` or to an automatic `serve` command:
 
 Auto may choose fewer devices if it expects them to be faster. Set
 `--auto-device-counts` when you want an exact count; otherwise leave it out.
+`--auto-pipeline-stage-widths` fixes the ordered stage participant counts and
+restricts selection to pipeline parallelism. Every width must be positive;
+repeated widths and other stage counts are supported. The planner selects physical
+devices and assigns one contiguous layer range per stage, proportional to its
+participant count. Integer remainders are assigned deterministically, with at
+least one layer per stage. Explicit applied plans retain their own layer ranges.
+Combine it with exact backend counts to constrain
+the whole pipeline, for example `--only-backends rocm --auto-device-counts rocm=8
+--auto-pipeline-stage-widths 4,4`. YAML uses `planning.pipeline_stage_widths: 4,4`.
+A width hint cannot be combined with applied placement or a strategy filter that
+excludes PP; incompatible complete device totals fail before discovery.
+Independent candidate admissions use the configured OpenMP worker budget in
+bounded batches. Capacity checks and final selection remain deterministic.
+
 For CPUs, a device count means NUMA nodes: groups of CPU cores with their own
 local memory, often one per socket. It does not mean a thread count.
+
+Automatic GPU placement samples directed physical transfers at startup using a
+small, fixed set of payload sizes and repeats. The same measurements serve every
+candidate; the planner does not benchmark every possible GPU group. Direct peer
+copies and measured host-staging legs remain distinct from native collective
+timings. Allreduce, equal allgather, and counted gathers have separate native
+measurements. Cost estimates include live payloads, required control traffic,
+and observed shared PCIe link limits; unmeasured subsets remain estimates.
+The resulting placement estimate can prefer faster measured links over
+switch locality. Equal-cost choices favor mutually accessible cards with shorter
+observed PCIe paths. Startup logs report calibration setup and sampling time.
 
 `--plan-workload` helps estimate performance for your expected request size;
 it does not send a prompt or limit the output. You can
@@ -340,7 +535,10 @@ Before running a recipe, download its named GGUF into `MODEL_DIR` and select
 the matching NVIDIA, AMD, mixed-GPU, or CPU-only `DEVICE_ARGS` setup. All
 examples use dynamic MTP and FP16 KV-cache storage. Multi-device MoE examples
 also enable dynamic expert movement, so busy experts can move between devices
-as demand changes. Model activations remain FP32.
+as demand changes. Model activations remain FP32. Native GPU TP sums default
+to FP16 transport for dense and MoE models, including decode rows. Use
+`--tp-allreduce-precision fp32` for an explicit FP32 policy. Graph-declared
+lossless assembly and canonical rank-order folds keep their FP32 contracts.
 
 The commands ask auto to use a particular device count and strategy. The
 planner still chooses the individual devices, how layers or experts are
@@ -548,17 +746,15 @@ docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
 <details>
 <summary>2 CUDA GPUs · experts shared across both cards</summary>
 
-Spread Ornith's experts across two NVIDIA GPUs. Dynamic movement can rebalance
-the experts as the workload changes. The planner calls this same-vendor layout
-`tp`, which is why that option appears in the command.
+The planner splits each expert across both NVIDIA GPUs. The two cards
+work on every selected expert together. They form one resident tier, so
+there is no destination tier for a promotion or demotion.
 
 ```bash
 docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
   -m /models/Ornith-1.5-35B-Q4_K_M.gguf --context-length 8192 \
   --auto --only-backends cuda --auto-device-counts cuda=2 \
-  --only-strategies tp --kv-cache-precision fp16 \
-  --mtp --mtp-depth-policy dynamic \
-  --moe-routed-expert-owner-order ordinal --moe-residency-maintenance dynamic
+  --only-strategies tp --kv-cache-precision fp16
 ```
 
 </details>
@@ -566,16 +762,14 @@ docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
 <details>
 <summary>2 ROCm GPUs · experts shared across both cards</summary>
 
-Spread Ornith's experts across two AMD GPUs, with dynamic movement to rebalance
-their work. As in the NVIDIA example, the planner calls this layout `tp`.
+Both AMD GPUs hold a shard of each expert. As in the NVIDIA example, the
+planner enables dynamic MTP when the GGUF includes a complete predictor.
 
 ```bash
 docker run --rm "${COMMON_RUN[@]}" "${DEVICE_ARGS[@]}" "$LLAMINAR_IMAGE" serve \
   -m /models/Ornith-1.5-35B-Q4_K_M.gguf --context-length 8192 \
   --auto --only-backends rocm --auto-device-counts rocm=2 \
-  --only-strategies tp --kv-cache-precision fp16 \
-  --mtp --mtp-depth-policy dynamic \
-  --moe-routed-expert-owner-order ordinal --moe-residency-maintenance dynamic
+  --only-strategies tp --kv-cache-precision fp16
 ```
 
 </details>
@@ -608,8 +802,9 @@ processes on the same machine.
 ExpertOverlay lets different groups of devices hold different experts. The
 planner chooses which group runs the main model and generates the answer
 (the *continuation*), then uses the other groups for additional expert work.
-It also sets their memory budgets. Dynamic movement can move frequently used
-experts to faster groups and balance the load within each group.
+It also sets their memory budgets. Dynamic movement can promote frequently
+used experts to a faster tier. If a tier uses tensor sharding, its
+participants share the work of each expert placed there.
 
 <details>
 <summary>2 CUDA GPUs + 2 CPU NUMA nodes</summary>
@@ -859,6 +1054,38 @@ or `observe` to collect demand information without moving them. The separate
 layout. Extra cached copies of experts are controlled by `--moe-hot-expert-cache`,
 which is off by default.
 
+With the default dynamic maintenance policy, automatic planning selects
+`tensor-sharded` for every MoE model on a
+homogeneous GPU TP group owned by one MPI rank when the weights can be
+split into native blocks. It also selects this layout for single-request
+serving with a GPU TP continuation and a CPU TP expert tier on the same
+host. Each tier splits every expert it owns across its participants.
+Dynamic maintenance can promote or demote a whole expert, repartitioning
+its weights for the destination tier. A single fully resident tier keeps
+its experts in place. Startup enables dynamic MTP when the model provides
+complete learned predictor weights, either embedded or in a supplied sidecar.
+CPU-only automatic TP currently distributes whole experts across sockets.
+If you select `observe`, a GPU/CPU plan can collect demand from the sharded
+continuation's routing tickets. A single GPU TP tier uses a layout with
+per-expert observation support.
+
+On the tuned four-MI50 Qwen Flash Next layout with 640 intermediate columns,
+each card owns 160 routed and 160 shared expert columns. Small FP32 reductions
+use direct peer transfer when the driver confirms every directed peer link.
+Manual placement continues to follow the declared domain policy.
+To compare against whole experts on the same GPU tier, use
+`--moe-routed-expert-compute apportioned` (or add `;expert_compute=apportioned`
+to that tier). The `gate-up-owned-down-columns` alternative requires GPUs
+from the same backend and MPI rank.
+
+Domain policy keys identify the expert work explicitly: `expert_compute` chooses
+the weight layout, `expert_phase` chooses phase behavior, and
+`expert_decode_assignment` / `expert_prefill_assignment` choose row assignment.
+`apportioned` distributes complete experts; `tensor-sharded` splits every
+expert's matrices across the domain and combines its partial outputs. The tier
+limit counts logical experts in either mode. A declared policy still requires
+a supported execution path for its topology.
+
 For more tuning options, see `serve --help` and the
 [configuration guide](AGENTS.md#run-and-inspect-configuration). To inspect
 your explicit layout before serving, add `--dry-run --explain-placement`.
@@ -902,12 +1129,63 @@ the VMs afterward.
 
 </details>
 
+### MPI runtime files
+
+MPI selects the native local-copy mechanism for the installed host and runtime
+(for example, CMA on supported Linux hosts). Llaminar preserves explicit native
+MPI settings in both self-launched and externally launched jobs; standard MCA
+environment or launcher options remain available to the operator.
+
+Llaminar enters its process owner before MPI or model startup. The same owner
+retains temporary runtime files and shared-memory backing until the application,
+MPI launcher and their local daemon children have exited. Each run uses fresh
+private directories, so a reused PID cannot reopen another run's files.
+
+If you launch MPI yourself, keep that launcher's ownership explicit:
+
+```bash
+llaminar_mpi_session --session-base /tmp -- mpirun -np 2 -- llaminar2 describe
+```
+
+The inner `--` separates native MPI options from application arguments. The
+owner sets runtime file locations; MPI `--tmpdir`, location MCA overrides and
+exports of those location variables conflict with that ownership and are
+rejected. Native `mca_base_env_list` exports are also unsupported in this owned
+launch contract; use `-x` for non-location variables. Application arguments after
+the native `--` remain untouched. A bare external `mpirun` remains responsible for its own job files;
+an application rank never deletes its parent launcher's files or live peers.
+Install the matching `llaminar_mpi_session` helper beside Llaminar on each host,
+with its `llaminar_mpi_components/mca_schizo_llaminar.so` asset. Owned launches
+require this native component built for the selected OpenMPI 4.1.6 ABI. Its
+native fork hook publishes each daemon's own temporary/shared roots to that
+daemon's ranks; ranks authenticate this publication before MPI initialization.
+OpenMPI's default component selection remains intact. An explicit SCHIZO
+selector must include `llaminar` (or avoid excluding it); replacing the owned
+component search path or disabling dynamic components is rejected.
+
+Project shared-memory creators (ShmemSpin and the two node-local MoE channels)
+use regular mmap files inside the authenticated owner directory. Participants
+validate the creator's original file identity and exact extent before mapping.
+These creators reject an unowned external MPI launch; use the wrapper above.
+Native communication-library file lifetimes remain part of their separately
+qualified SDK closure.
+
+The guardian also handles abrupt application or launcher exits. If the guardian
+itself is killed, it cannot certify retirement, so its original private roots
+remain for explicit recovery. New runs use different roots; no startup scans or
+deletes unrelated files in `/tmp` or `/dev/shm`.
+
 ## Benchmarks
 
 Want to see how your own hardware performs? The `benchmark` command loads the
 model, warms it up, and measures prompt processing and answer generation.
 It uses the same production runtime as the server. Stop other inference jobs
 on the same devices before running it.
+
+For an ordered prompt/MTP request sweep under one admitted runtime, use
+[`--benchmark-campaign`](docs/benchmark-campaigns.md). It retains one immutable
+sampling cohort, validates every input before the first request, and preserves
+completed cell JSON files if a later request fails.
 
 ### Run a benchmark and save the result
 
@@ -946,8 +1224,8 @@ Build in Release mode for representative performance:
 
 </details>
 
-To measure MTP, add `--mtp --mtp-depth-policy dynamic` for a model that includes
-MTP weights. Save it as a separate result so you can compare with MTP off.
+Models with complete MTP weights use dynamic MTP by default. Add `--no-mtp` to
+measure ordinary decoding and save a separate result for comparison.
 
 ### Read the numbers
 
@@ -981,6 +1259,9 @@ For sampled generation, set `--temperature`, `--top-k`, and `--top-p` explicitly
 the same sampling settings apply with MTP on or off.
 Leave profiling and debug options off while measuring throughput.
 
+For offline diagnosis of adaptive MTP decisions, use the bounded
+[controller trace replay workflow](tests/v2/unit/mtp/README.md).
+
 For comparisons with other engines, the JSON field
 `throughput_tokens_per_sec.decode_after_prefill` excludes the first output
 token produced at the end of prefill. Use matching token counts and timing
@@ -1008,7 +1289,7 @@ results. Each configuration's AVX512 result sets the scale for its pair of bars.
 
 ![Published-image prefill and decode benchmarks](benchmarks/production/published/benchmarks.svg)
 
-Tested image source: [`ff61316f3184`](https://github.com/Llaminar/llaminar/commit/ff61316f3184a2846201445833c6fd4687d4142e). Both AVX512 and AVX2 passed the full HTTP E2E suite before measurement.
+Tested image source: [`557f0f97d15d`](https://github.com/Llaminar/llaminar/commit/557f0f97d15d447850b77b7ce4e91bb0663331b3). Both AVX512 and AVX2 passed the full HTTP E2E suite before measurement.
 [Exact configurations, image digests and samples](benchmarks/production/published/results.json). This is E2E/benchmark evidence, not full production-image certification.
 
 <!-- published-benchmarks:end -->
@@ -1016,6 +1297,10 @@ Tested image source: [`ff61316f3184`](https://github.com/Llaminar/llaminar/commi
 </details>
 
 Release benchmarks run after both images pass their full HTTP E2E suites.
+Master PRs then run real OpenCode app-development sessions across every blessed
+E2E configuration on both images, checking tool parsing, progress, native output
+and bounded resource use. Model-authored app quality is reported separately;
+tool errors must remain below 5%.
 CI also tracks [previous best results](benchmarks/production/high_water.json)
 to catch performance regressions. See the
 [production CI guide](docs/production-ci.md) for the release process and the
@@ -1023,8 +1308,95 @@ to catch performance regressions. See the
 
 ## HTTP diagnostics
 
-For debugging or automated checks, the API can return token IDs and runtime
-statistics alongside an answer.
+Query lightweight serving statistics while a generation is running:
+
+```bash
+curl -s http://localhost:8080/stats | python3 -m json.tool
+curl -X PUT http://localhost:8080/stats
+```
+
+`GET /stats` reports the admitted model, topology, context and cache budgets;
+active/queued requests; cumulative and last-request token counts, timings,
+prefix reuse and MTP acceptance; and actual HTTP status-code counts. It reads
+bounded host observations and never queries or synchronizes the GPU. The
+inference worker stays serialized; up to 32 generation responses may be
+admitted, with excess requests receiving HTTP 503. Independent HTTP capacity
+keeps stats and discovery available while generations wait.
+
+`resources` contains process RSS/peak RSS, anonymous/file/shared RSS, swap,
+threads, open descriptors, CPU time/interval utilization and I/O counters;
+host memory, load averages and pressure; cgroup memory limits/events and CPU
+counters; and capacity, available space and inodes for the working, model and
+enabled cache filesystems. Filesystem figures describe the containing volume;
+prefix-tier occupancy remains in `prefix_cache.storage`. RSS, cgroup file cache
+and shared-memory mappings describe different scopes and must not be summed.
+
+One background sampler collects these OS observations every five seconds.
+GET and PUT only use its cached publication and never trigger or wait for an
+OS probe. `resources.collection` reports sample time, age, cadence, attempts,
+staleness and the last collection error. A failed refresh retains the last
+successful sample with its original timestamp. Unavailable sections are
+explicit, rather than reporting zero usage. PUT does not reset OS gauges.
+
+`PUT /stats` starts a new measurement epoch and returns its `epoch` number.
+It resets counters and the last-request record without clearing the prefix
+cache, changing the model, or interrupting inference. A request already
+executing remains visible under `requests.active`, but its eventual outcome
+is excluded from the new epoch. `active_in_current_epoch` makes that boundary
+explicit. Queued requests are counted when the inference worker starts them.
+Uptime and request sequence numbers continue across resets.
+
+| Field | Meaning |
+|---|---|
+| `timings.ttft` | Time from chat-route arrival to the first nonterminal model token observed by the handler, including reasoning; measured at native batch publication boundaries |
+| `timings.first_output` | Time to the first successfully written SSE text, reasoning or tool delta; role announcements and usage/finish frames do not count |
+| `timings.queue`, `service`, `latency` | Route arrival to handler start, handler lifetime including cleanup, and their sum |
+| `throughput.prefill_tokens_per_second` | Sum of logical uncached prompt tokens divided by summed prefill wall time, including cache lookup/restore |
+| `throughput.effective_prompt_tokens_per_second` | Full prompt tokens divided by the same prefill time, showing cache-assisted effective throughput |
+| `throughput.decode_tokens_per_second` | Committed output tokens, including stop tokens, divided by decode/publication wall time |
+| `prefix_cache.request_hit_rate` | Requests with a full or partial match divided by eligible lookups |
+| `prefix_cache.token_reuse_rate` | Matched tokens divided by requested tokens, weighted across requests |
+| `prefix_cache.storage.tiers.ram`, `.disk` | Enabled/initialized state, payload `used_bytes`, `capacity_bytes`, and `utilization_percent`; RAM sums participant bytes, while shared disk archives count once |
+| `prefix_cache.storage.churn` | Completed RAM-to-disk demotions, disk-to-RAM hydrations, per-tier capacity evictions, actual disk payload writes and metadata-only backing reuse; each has `operations` and `bytes` |
+| `mtp.acceptance_rate` | Accepted speculative draft tokens divided by all attempted draft tokens; rejected transactions do not count discarded suffix tokens |
+| `last_request` | Atomically published terminal outcome, with sequence, age in seconds, usage and per-request rates; remains the previous outcome while the next request runs |
+| `http.status_codes` | Finished responses from all routes, including errors and stats calls; an SSE generation error can follow HTTP 200 headers |
+
+Cache occupancy remains visible after `PUT /stats`; churn counters start from
+zero. A background transfer committed after the reset belongs to the new epoch,
+even if its request began earlier. Disabled tiers report zero capacity/usage and
+null utilization. Enabled tiers report null usage/utilization until their cache
+initializes. The RAM gauge counts installed payload keys; outstanding restore or
+writer aliases can retain physical storage after a key retires. The disk gauge
+counts active payloads, excluding append history, metadata and retained obsolete
+inodes. Per-instance revisions and observation ages describe the owner's last
+publication; HTTP polling does not refresh them. Statistics cover the serving
+rank and its process-shared archives. Peer-process archive changes appear when
+the archive owner next refreshes its index during normal work. No stats request
+scans storage, hashes payloads, joins maintenance or contacts remote ranks.
+
+Timing distributions contain sample counts, totals, averages, minima and maxima.
+Rates without a denominator and unobserved timings are `null`. Throughput uses
+ratios of totals; it never averages per-request rates. Prefill token counts are
+logical request-authority observations, not padded or per-device kernel work.
+Failed requests without a terminal summary do not invent token/cache counters.
+HTTP counts update after transmission, so each stats/reset response enters the
+next snapshot. `schema_version`, `epoch`, `snapshot_unix_seconds`,
+`collection_seconds` and `last_request.age_seconds` identify freshness and scope.
+
+For debugging or automated checks, the API can also return token IDs and
+runtime statistics alongside an answer.
+
+RAM and disk prefix payloads are immutable and carry an opaque version identity.
+Reuse checks only that identity, layout and section metadata; it never hashes or
+checksums cache payloads. Disk restore reads consumed sections once into their
+final RAM owners. Archive format 3 keeps the metadata journal in `.kvcache` and
+immutable payload files in the adjacent `.blocks` directory. Durable eviction
+unlinks retired payloads immediately; readers retain only their selected inodes.
+Compaction copies metadata only, so ongoing writes cannot accumulate obsolete
+payload copies while maintenance catches up. Small metadata records retain
+integrity checks. Older formats are rejected intact; use a fresh cache directory
+when upgrading the archive format.
 
 <details>
 <summary>Request token IDs, prefix-cache statistics, and MTP details</summary>
@@ -1050,11 +1422,29 @@ without driving maintenance.
 
 ## Development
 
+### CI and branch approvals
+
+PRs into `master` build AVX512 and AVX2 test images in parallel on separate
+self-hosted runners (alongside the native ARM64 check). Each runs the complete
+device-free Unit suite and the host lane of production preflight; all three
+checks and owner approval are required. AVX2 also runs every hardware-supported
+production preflight test in a separate GPU container, including CUDA, ROCm,
+mixed-backend and exclusive lanes. Explicit hardware requirements record
+unavailable topologies as unqualified; missing GPUs, selected-test failures and
+skips block the gate. After merge to `master`, standard GitHub-hosted Ubuntu
+runners build the AVX512, AVX2, and ARM64 Release runtime images in parallel and
+publish `master`, `master-avx2`, `master-arm64`, and source-SHA tags. Each x86
+ISA prepares its toolchain cache in a separate job before building the runtime.
+Both workflows cache complete toolchain images keyed by dependency inputs and
+ISA. Full release certification and tagged GitHub releases run separately on
+vetted `master` commits. Different PRs can run concurrently; a new `master` push
+cancels any older image build. See [the CI workflow](docs/production-ci.md).
+
 ### Build from source
 
 The recommended development environment is the repository's
-[devcontainer](.devcontainer/README.md). It supplies the toolchains and the
-patched NCCL/RCCL dependencies required for capture. Open it in VS Code and run
+[devcontainer](.devcontainer/README.md). It supplies the toolchains and patched NCCL. The local build command below
+prepares RCCL from the same pinned sources and settings as the runtime image. Open it in VS Code and run
 the Build Release or Build Integration task, or follow the
 [terminal/SSH workflow](.devcontainer/SSH_CODEX.md).
 
@@ -1064,6 +1454,7 @@ For a Release build inside that environment:
 LLAMINAR_NINJA_BIN="$(command -v ninja)"
 cmake -B build_v2_release -S src/v2 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMINAR_BUILD_RCCL_FROM_SOURCE=ON \
   -DCMAKE_MAKE_PROGRAM:FILEPATH="${LLAMINAR_NINJA_BIN}"
 cmake --build build_v2_release --parallel
 ```
@@ -1082,6 +1473,208 @@ scripts/docker/build-runtime-image.sh --cpu-isa AVX512 --tag llaminar:local
 Use `--cpu-isa AVX2` for an AVX2 image. A local image is not CI-certified merely
 because it built successfully.
 
+### Linux ARM64 runtime
+
+On DGX Spark, use the native ARM64 CPU and CUDA image. The runtime includes
+CUDA code for GB10 (`sm_121`) and baseline NEON CPU kernels.
+
+```bash
+docker pull ghcr.io/llaminar/llaminar:master-arm64
+docker run --rm --gpus all ghcr.io/llaminar/llaminar:master-arm64 --help
+```
+
+To build the same runtime locally on an ARM64 host:
+
+```bash
+scripts/docker/build-runtime-image.sh --variant cuda --cpu-isa NEON --tag llaminar:spark
+```
+
+### AArch64 portability checks
+
+The native macOS inference runtime is incomplete.
+The compiler envelope selects NEON on AArch64 without x86 flags. Native vector,
+SwiGLU, RoPE and anchored AQ8 key primitives have focused numerical tests;
+grouped prepared projections cover the quantized source catalog. Complete
+factory/arena wiring, other attention/kernel families and the Linux-specific
+memory, topology and MPI lifecycle still need porting to macOS.
+
+To build the focused device-free checks on an Apple Silicon Mac with Xcode
+Command Line Tools, CMake/CTest 4 or newer, Ninja, Python 3, GoogleTest, OpenMP,
+MPI headers/libraries and optional ccache installed (Homebrew packages:
+`cmake ninja python googletest libomp open-mpi ccache`). Test builds require
+CTest's actual timeout-owner JSON properties; runtime signal support in older
+CTest versions alone does not satisfy that evidence contract. Container tool
+pins are owned by `scripts/docker/install-system-deps.sh`.
+
+```bash
+OMP_PREFIX="$(brew --prefix libomp)"
+cmake -S tests/v2/portability -B build_arm_portability -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_MAKE_PROGRAM:FILEPATH="$(command -v ninja)" \
+  '-DOpenMP_CXX_FLAGS:STRING=-Xpreprocessor -fopenmp' \
+  -DOpenMP_CXX_INCLUDE_DIR:PATH="${OMP_PREFIX}/include" \
+  -DOpenMP_CXX_LIB_NAMES:STRING=omp \
+  -DOpenMP_omp_LIBRARY:FILEPATH="${OMP_PREFIX}/lib/libomp.dylib"
+cmake --build build_arm_portability --parallel
+ctest --test-dir build_arm_portability --output-on-failure --parallel
+```
+
+This test-only project compiles production primitive/projection/attention-key
+leaves and shares their registrations with the normal Unit/preflight gates.
+The ownership-header regression uses the real MPI SDK without initializing MPI;
+it does not qualify the production session runtime's separate ABI requirements.
+It is not a server build or the complete production gate. `LLAMINAR_CPU_ISA=NEON` names a
+compiler envelope, not a complete inference capability. A separate build with
+`-DLLAMINAR_CPU_ISA=NEON_DOTPROD` exercises signed dot-product instructions on
+hardware that advertises them, and `-DLLAMINAR_CPU_ISA=NEON_I8MM` adds the
+Int8 matrix-multiply (SMMLA) extension, for example on DGX Spark (GB10). An
+I8MM binary refuses to start without native I8MM; its arithmetic level and
+runtime spelling remain `neon-dotprod`, because SMMLA publishes the same exact
+integer sums. Incompatible architecture/ISA selections fail;
+runtime diagnostic requests (`LLAMINAR_ISA_LEVEL=neon` or `neon-dotprod`) must
+also fit the compiled envelope and native capabilities. They never downgrade
+an unsupported request to scalar. The
+[native ARM kernel plan](docs/v2/projects/2026-11/ARM_CPU_INFERENCE_KERNEL_PLAN.md)
+tracks the full numerical, runtime, exact-overlay and `Perf__` qualification scope.
+
+For isolated AQ8 codec tuning, this build also exposes the canonical `Perf__`
+target. Run timing separately from CTest/profilers; it is not full inference or
+the final ARM performance gate:
+
+```bash
+cmake --build build_arm_portability --parallel --target v2_perf_cpu_attention_key_q8
+./build_arm_portability/v2_perf_cpu_attention_key_q8 \
+  --head-dim 128 --heads 128 --iterations 1000 --workers 1 \
+  --isa neon --operation encode
+```
+
+Use `decode` for reconstruction and 64/128/256 for the physical head width.
+Explicit ISA requests must match the compiled/native instruction family.
+
+### Projection arithmetic diagnostics
+
+Qwen GDN MoE alpha/beta projections with floating-point source weights use
+FP16 weights and activations with FP32 accumulation by default. Quantized
+controls keep their original arithmetic policy. For a Q8_0 control, that
+policy decodes the source into FP32 weights. Dense models retain native
+arithmetic because matched canaries found higher decode KL with half alpha/beta operands. CUDA and ROCm
+use the same model scope. The default policy is
+`LLAMINAR_GDN_PROJECTION_ARITHMETIC=fp16_moe_alpha_beta`.
+QKV, Z and output projections retain their native weights and arithmetic.
+The explicit `fp16_alpha_beta` policy requires floating alpha/beta weights
+and selects half controls for both dense and MoE experiments.
+Select `native` explicitly for the original arithmetic; `fp16` applies half
+operands to all GDN projections and `fp32` selects full floating operands.
+Router precision and Q8 expert GEMM stay unchanged. Planning, prepared engines
+and prefix-cache identity include the selected policy.
+
+For Qwen Flash Next, keep `fp16_moe_alpha_beta` when comparing router precision
+alone; selecting `fp16` additionally applies half operands to QKV, Z and output
+projections. Both retain FP32 accumulation and recurrent-state arithmetic.
+Full floating GDN policies cannot be combined with the QFN QKV or GDN-output
+`two_term_q8` diagnostics, which require original native quantized operands.
+
+### QFN hyperconnection activation correction
+
+`LLAMINAR_QFN_HC_UP_ACTIVATION=single_q8|two_term_q8` selects the
+activation approximation for quantized HC-up projections. The default is
+`two_term_q8`; select `single_q8` explicitly to use one activation term.
+TwoTerm quantizes
+both the primary activation and its residual, applies each to the same original
+prepared weights, and adds the two completed results. Every canonical NativeQuantised
+source format retains its original weight values, codebook, scales and minima;
+no weight requantization is introduced. CPU, CUDA and ROCm use the same policy.
+Original FP32, FP16 and BF16 HC weights retain their native floating operation
+and do not reserve Q8 correction buffers. The policy is fixed before admission,
+participates in graph and prefix-cache identity, and does not change HC-down,
+GDN, attention-output or expert arithmetic.
+
+### Router arithmetic diagnostics
+
+Qwen Flash Next (`qwen4exp`) defaults to FP16 router weights and hidden
+operands with FP32 accumulation on CPU, CUDA and ROCm. Its GDN default remains
+native QKV, Z and output projections with FP16 alpha/beta controls. Other model
+families retain their existing native router default. Explicit
+`LLAMINAR_MOE_ROUTER_ARITHMETIC=native` restores the native router diagnostic;
+`fp16` and `native_hadamard32` remain explicit choices for every family. Planning,
+prepared weights, startup observations and prefix identity use the resolved
+policy, so omitted QFN routing and explicit `fp16` share the same identity.
+
+`LLAMINAR_MOE_ROUTER_ARITHMETIC=fp16` selects FP16 weights and hidden operands
+with FP32 accumulation and routing reductions on CPU, CUDA and ROCm. It can
+be used independently or together with
+`LLAMINAR_GDN_PROJECTION_ARITHMETIC=fp16`. Quantized expert GEMMs still consume
+the original hidden state through their own Q8 activation preparation.
+
+For FP32 router source weights, the native CUDA policy uses FP32 routing in
+ordinary prefill and Q8 routing in decode and serial-equivalent verification.
+The native ROCm policy uses Q8 in both phases. These router choices are separate
+from the Q8 activation arithmetic used by quantized expert GEMM.
+
+`LLAMINAR_MOE_ROUTER_ARITHMETIC=native_hadamard32` rotates floating source
+router weights and activations together before their first Q8 conversion.
+It leaves floating router paths unchanged and restores the original activation
+basis for expert GEMM. Already quantized source weights are not requantized.
+
+CUDA Q8 prefill uses INT8 tensor cores with exact INT32 block products and
+the serial router's FP32 reduction tree. Tiles depend on the complete M/N/K
+geometry and GPU block capacity. Sparse output grids cooperate across K with
+an exact shared-memory tree; dense grids group output tiles and minimize tails.
+Power-of-two K specialization is independent of model, expert count and batch
+size. Larger batches retain tensor cores. Decode and MTP verification retain
+their serial-equivalent Q8 kernel.
+
+For an explicit CUDA comparison using Q8 in both phases, select
+`LLAMINAR_CUDA_MOE_ROUTER_PREFILL=q8`; its default is `fp32`.
+The Q8 prefill option requires enabled Q8 routing and an FP32 prepared router
+gate. An incompatible floating operand override is rejected. Pair this option
+with `native_hadamard32` to rotate both CUDA phases. Prefix-cache identity
+includes both choices. Compare full-model accuracy and phase throughput before
+choosing an arithmetic policy; lower router error alone does not guarantee
+lower final-logit divergence. `src/v2/utils/DebugEnv.h` owns these diagnostic
+settings.
+
+### Diagnostic MoE ordinary-prefill route transport
+
+`LLAMINAR_DIAGNOSTIC_MOE_PREFILL_ROUTE_TRANSPORT=mapped_sparse` or
+`native_collective` explicitly selects the existing transport for ordinary
+prefill in a rank-local multi-GPU ExpertOverlay continuation. The default is
+unchanged. Rank startup reads the key through `DebugEnv` once and copies the
+parsed enum into the existing phase-aware graph configuration; environment
+changes and request reset cannot alter retained graphs. Decode, grouped MTP
+verification, and MTP sidecars keep the actual topology's default transport.
+
+This is an opt-in diagnostic for matched capture/byte/economy experiments,
+not a calibrated production policy. It preserves driver P2P facts and the
+existing transfer owner; it adds no kernel or automatic error path. A native
+collective cannot span CUDA and ROCm. Empty/unknown values, incomplete topology,
+unsupported Rank layouts, and conflicting preselected policies fail explicitly.
+Unset the variable before starting a new process to return to normal selection.
+
+### NativeQuantised exact collection
+
+`scripts/refresh_native_quantised_dispatch_tables.sh` selects modern model
+work by default: Qwen3.5, Qwen3.6, explicit Qwen3.8 identities, QFN, and
+physical shapes shared with those families. It excludes Qwen2.5/Qwen3-only
+new jobs without removing runtime support or installed exact keys. The source
+catalog currently declares no explicit Qwen3.8 geometry; collection does not
+invent it. Modern `--surface all` covers decode/MTP and routed experts;
+ordinary dense-prefill collection is parked.
+
+`--resume` preserves the saved model scope and original evidence identities.
+Use `--model-scope all-retained` for an explicit full retained inventory, with
+a separate output directory when changing scope. CPU
+`--reuse-completed-root PATH` authenticates compatible completed owner receipts
+and collects missing jobs; it preserves their original producer and raw data.
+For CUDA/ROCm `--surface decode` (including MTP), the same flag retains
+completed shapes from an original native collection or superset when its exact
+producer, published hardware context, serial policy, phase, formats, device
+ordinals and timing floors match. Original raw artifacts and context remain
+receipt-bound; only missing shapes launch. `--resume` revalidates those original
+references. Pre-install M1 timings cannot be relabeled as clocks of a later
+rebuilt producer. Historical routed-MoE receipts omit actual hardware identity,
+so their cross-root reuse is inadmissible; resume their original corpus instead.
+
 ### Optional corpora
 
 Ordinary checkouts, builds, Docker images, and Unit/preflight tests do not
@@ -1091,10 +1684,11 @@ require downloading large corpora. Published data lives in
 
 ```bash
 GIT_LFS_SKIP_SMUDGE=1 git submodule update --init -- corpora
-git -C corpora lfs pull --include 'native_vnni_dispatch/cpu/**' --exclude ''
+git -C corpora lfs pull --include '<family>/<selected-generation>/**' --exclude ''
 ```
 
-Narrow the include pattern to the desired generation. Publish corpus payloads
+Use the directory names recorded by the selected corpus generation; source
+renames do not rename already published data artifacts. Publish corpus payloads
 in that repository, then update the source gitlink; do not add them to the
 source tree or Docker build context.
 
@@ -1132,6 +1726,13 @@ ownership, and the NUMA node for that rank. From there, model-specific config
 builders create a `GraphConfig`, and the runtime chooses either a
 `DeviceGraphOrchestrator` for one device or a `RankOrchestrator` for local
 multi-device tensor or pipeline parallelism.
+
+Prompt tokenization uses the GGUF's declared byte-BPE pre-tokenizer (`qwen2`,
+`qwen35`, `llama-bpe`, or `gpt-2`) and preserves its Unicode and whitespace
+boundaries before merging. Qwen policies apply their declared NFC normalization,
+including canonical composition of accented characters. Missing or unsupported
+policies fail admission. CMake fetches pinned PCRE2 and utf8proc source archives
+and links them statically; serving needs no additional Unicode runtime packages.
 
 ### MPI, NUMA, and CPU Scaling
 
@@ -1236,3 +1837,17 @@ Production inference currently supports FP32 model activations only.
 `--activation-precision fp32` is the default; other activation modes fail as
 unimplemented. KV-cache precision and model/expert weight formats are separate
 settings and retain their own supported formats.
+
+### QFN GDN QKV arithmetic diagnostic
+
+`LLAMINAR_QFN_GDN_QKV_ACTIVATION=single_q8|two_term_q8` selects the
+activation operand precision for original main-decoder GDN mixed-QKV
+projections. The default remains `single_q8`. This setup-only setting is
+independent of the HC-up, GDN-output and FA-output activation selectors and
+of `LLAMINAR_GDN_PROJECTION_ARITHMETIC`. The explicit `two_term_q8` arm
+requires the complete unchanged original native quantized matrix, one request's
+authenticated query rows and the existing prepared-weight/workspace owners;
+partial dense TP and converted GDN weight representations are rejected.
+It does not select FA, predictor, Z, alpha or beta arithmetic. This diagnostic
+introduces no default or model-qualification promotion; focused backend and
+canonical numerical qualification remain required.

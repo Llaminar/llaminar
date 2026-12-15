@@ -1,11 +1,29 @@
+/**
+ * @file WeightMemoryEstimator.cpp
+ * @brief Typed source/prepared weight geometry contributions for physical admission.
+ *
+ * Estimation follows the same native embedding block contract as materialization.
+ * It contributes exact representation bytes to existing admission owners; it is
+ * not a second live allocation ledger. Tied lookup and LM-head representations
+ * remain distinct physical consumers of one logical source tensor.
+ */
+#include "loaders/GPUPreparedWeightPoolLayout.h"
 #include "planning/WeightMemoryEstimator.h"
+#include "planning/PreparedWeightPhysicalUses.h"
 #include "planning/ModelMemoryProfile.h"
+#include "planning/PlanningModelMetadata.h"
 #include "planning/WeightShardGeometry.h"
-#include "kernels/common/EmbedQ8Block.h"
-#include "kernels/common/PreparedEmbeddingWeights.h"
+#include "kernels/cpu/gemm/CPUWeightPreparationMemory.h"
+#include "loaders/PreparedWeightIdentityContract.h"
+#include "execution/local_execution/graph/SchemaFactoryRegistry.h"
+#include "memory/CPUStorageRoot.h"
+#include "execution/moe/MoEExpertProjectionOwnership.h"
+#include "kernels/common/NativeEmbeddingLayout.h"
+#include "tensors/NativeQuantisedScalePlane.h"
 #include "loaders/PreparedWeightRepresentationContract.h"
+#include "utils/DebugEnv.h"
 #include "tensors/BlockStructures.h"
-#include "tensors/NativeVnniFormatInfo.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 
 #include <algorithm>
 #include <limits>
@@ -18,13 +36,17 @@
  * @brief Estimates native and prepared weight memory across CPU and GPU devices.
  *
  * Native estimates mirror GGUF block layouts from BlockStructures.h. GPU estimates
- * mirror the separated native-VNNI layout used by WeightVRAMPool/CUDA/ROCm packers:
+ * mirror the separated native-quantised layout used by WeightVRAMPool/CUDA/ROCm packers:
  * per-32-value payload bytes plus FP16 scales and optional FP16 mins/Q2_K emins.
- * CPU estimates intentionally preserve the existing VNNI-expanded planning model.
+ * CPU estimates preserve each actual matrix instance and the canonical final allocator footprint.
  */
 
 namespace llaminar2
 {
+    PlanningWeightSourcePolicy PlanningWeightSourcePolicy::current() {
+        return {{},debugEnv().gemm.gdn_projection_arithmetic,debugEnv().gemm.moe_router_arithmetic};
+    }
+
     namespace
     {
         struct NativeBlockLayout
@@ -63,6 +85,8 @@ namespace llaminar2
             {"IQ3_S", sizeof(IQ3_SBlock), IQ3_SBlock::BLOCK_SIZE},
             {"IQ1_S", sizeof(IQ1_SBlock), IQ1_SBlock::BLOCK_SIZE},
             {"IQ1_M", sizeof(IQ1_MBlock), IQ1_MBlock::BLOCK_SIZE},
+            {"MXFP4", sizeof(MXFP4Block), MXFP4Block::BLOCK_SIZE},
+            {"Q2_0", sizeof(Q2_0Block), Q2_0Block::BLOCK_SIZE},
         };
 
         const NativeBlockLayout *findNativeBlockLayout(const std::string &quant_type)
@@ -82,8 +106,8 @@ namespace llaminar2
 
         bool isEmbeddingTensor(const std::string &name)
         {
-            return name.find("token_embd") != std::string::npos ||
-                   name.find("embed_tokens") != std::string::npos;
+            return name == "token_embd.weight" || name == "embed_tokens.weight" ||
+                   name == "model.embed_tokens.weight";
         }
 
         bool isLMHeadTensor(const std::string &name)
@@ -121,28 +145,46 @@ namespace llaminar2
             return (bytes + alignment - 1) & ~(alignment - 1);
         }
 
-        /** @brief Price one model-owned FP32 representation without overflow. */
-        size_t preparedFp32Bytes(size_t elements, DeviceId device)
+        /** @brief Price one model-owned floating representation without overflow. */
+        size_t preparedFloatingBytes(size_t elements, DeviceId device, size_t scalar_bytes)
         {
             if (elements >
-                std::numeric_limits<size_t>::max() / sizeof(float))
+                std::numeric_limits<size_t>::max() / scalar_bytes)
             {
                 throw std::overflow_error(
-                    "Prepared FP32 weight allocation overflows size_t");
+                    "Prepared floating weight allocation overflows size_t");
             }
-            const size_t bytes = elements * sizeof(float);
+            const size_t bytes = elements * scalar_bytes;
             return device.is_gpu()
                        ? alignUp(bytes, kWeightPoolAlignment)
                        : bytes;
         }
 
+        /**
+         * @param coded Whether the prepared matrix stores superblock-coded
+         *        metadata (gpuPreparedSuperblockCoded for its device/layout).
+         * @param complete_columns Whether the matrix spans the source's full K;
+         *        a column shard's superblock phase is unknown here, so its
+         *        superblock plane is priced at the worst phase (conservative).
+         */
         size_t exactGpuPackedMatrixBytes(
             size_t rows,
             size_t columns,
-            const NativeVnniFormatInfo &format)
+            const NativeQuantisedFormatInfo &format,
+            bool coded = false,
+            bool complete_columns = true)
         {
-            const NativeVnniPackedRegionSizes regions =
-                nativeVnniPackedRegionSizes(rows, columns, format);
+            NativeQuantisedPackedRegionSizes regions =
+                nativeQuantisedPackedRegionSizes(rows, columns, format);
+            if (coded)
+            {
+                const auto planes = NativeQuantisedMetadataPlaneBytes::coded(
+                    canonicalDeviceVnniCodebookId(format), rows, static_cast<uint32_t>(columns / 32),
+                    complete_columns ? 0u : 7u);
+                regions.scales_bytes = planes.scales;
+                regions.mins_bytes = planes.secondary;
+                regions.emins_bytes = 0;
+            }
 
             /*
              * WeightVRAMPool starts every independently-addressable region at
@@ -267,6 +309,16 @@ namespace llaminar2
         return kind_ != Kind::SelectedRoutedExpertsOnly;
     }
 
+    DeviceWeightResidency DeviceWeightResidency::withProjectionOwnership(
+        const MoEExpertProjectionOwnership &ownership) const
+    {
+        if (!selectsRoutedExperts() || ownership.geometry().experts != model_expert_count_)
+            throw std::invalid_argument("Projection residency requires a matching selected expert inventory");
+        auto result = *this;
+        result.projection_ownership_ = std::make_shared<const MoEExpertProjectionOwnership>(ownership);
+        return result;
+    }
+
     bool DeviceWeightResidency::selectsRoutedExperts() const noexcept
     {
         return kind_ != Kind::FullModel;
@@ -317,12 +369,12 @@ namespace llaminar2
             return 4.0f;
 
         if (const auto *format =
-                native_vnni_formats::forQuantType(quant_type))
+                native_quantised_formats::forQuantType(quant_type))
         {
-            const size_t metadata_bytes =
-                sizeof(uint16_t) +
-                (format->is_asymmetric ? sizeof(uint16_t) : 0) +
-                (format->has_emins ? sizeof(uint32_t) : 0);
+            const auto physical = canonicalDeviceVnniFormat(*format);
+            const auto planes = NativeQuantisedMetadataPlaneBytes::of(
+                1u, physical.codebook_id, physical.is_asymmetric, format->has_emins);
+            const size_t metadata_bytes = planes.scales + planes.secondary + planes.emins;
             return static_cast<float>(
                        static_cast<size_t>(format->payload_bytes) +
                        metadata_bytes) /
@@ -359,8 +411,42 @@ namespace llaminar2
         const DeviceWeightResidency &residency,
         const std::optional<DeviceShardingAssignment>
             &tensor_parallel_assignment,
-        WeightComponentScope components)
+        WeightComponentScope components, CPUStoragePlacement native_source_placement,PlanningWeightSourcePolicy source_policy)
     {
+        return estimateImpl(profile, device, shard_index, total_shards, first_layer, last_layer, residency,
+            tensor_parallel_assignment, components, nullptr, PreparedWeightUseIntent::PublishCreator, native_source_placement,source_policy);
+    }
+
+    WeightEstimate WeightMemoryEstimator::estimatePhysical(PreparedWeightPhysicalUses &uses,
+        PreparedWeightUseIntent intent, const ModelMemoryProfile &profile, DeviceId device,
+        int shard_index, int total_shards, int first_layer, int last_layer,
+        const DeviceWeightResidency &residency,
+        const std::optional<DeviceShardingAssignment> &tensor_parallel_assignment, WeightComponentScope components, CPUStoragePlacement native_source_placement,PlanningWeightSourcePolicy source_policy)
+    {
+        uses.requireScope(profile, device, components);
+        return estimateImpl(profile, device, shard_index, total_shards, first_layer, last_layer, residency,
+            tensor_parallel_assignment, components, &uses, intent, native_source_placement,source_policy);
+    }
+
+    WeightEstimate WeightMemoryEstimator::estimateImpl(
+        const ModelMemoryProfile &profile,
+        DeviceId device,
+        int shard_index,
+        int total_shards,
+        int first_layer,
+        int last_layer,
+        const DeviceWeightResidency &residency,
+        const std::optional<DeviceShardingAssignment>
+            &tensor_parallel_assignment,
+        WeightComponentScope components, PreparedWeightPhysicalUses *uses, PreparedWeightUseIntent intent,
+        CPUStoragePlacement native_source_placement,const PlanningWeightSourcePolicy &source_policy)
+    {
+        if(source_policy.source_tensor_index)source_policy.source_tensor_index->requireProfile(profile);
+        const auto sourceRole=[&](const TensorSizeInfo &tensor) {
+            if(source_policy.source_tensor_index)
+                if(const auto role=source_policy.source_tensor_index->roleForOriginal(tensor))return *role;
+            return inferWeightRole(tensor.name);
+        };
         if (total_shards <= 0 || shard_index < 0 ||
             shard_index >= total_shards)
         {
@@ -395,25 +481,16 @@ namespace llaminar2
             }
         }
 
-        bool owns_embedding = false;
-        bool owns_terminal = false;
-        switch (components)
-        {
-        case WeightComponentScope::EmbeddingAndTerminal:
-            owns_embedding = owns_terminal = true;
-            break;
-        case WeightComponentScope::Embedding: owns_embedding = true; break;
-        case WeightComponentScope::Terminal: owns_terminal = true; break;
-        case WeightComponentScope::Intermediate:
-        case WeightComponentScope::LayersOnly: break;
-        default:
-            throw std::invalid_argument("Weight estimate has an invalid global component scope");
-        }
+        const bool owns_embedding = weightScopeOwnsEmbedding(components);
+        const bool owns_terminal = weightScopeOwnsTerminal(components);
 
         WeightEstimate est;
         const WeightShardGeometryResolver geometry_resolver(
             profile, device, shard_index, total_shards, tensor_parallel_assignment);
-        const bool has_explicit_lm_head = std::any_of(
+        // A sealed canonical head proves presence without rescanning the source.
+        // Keep the legacy predicate for aliases not classified as LMHead.
+        const bool has_explicit_lm_head = (source_policy.source_tensor_index &&
+            source_policy.source_tensor_index->firstTensorWithRole(WeightRole::LMHead).has_value()) || std::any_of(
             profile.tensors.begin(),
             profile.tensors.end(),
             [](const TensorSizeInfo &tensor)
@@ -427,6 +504,10 @@ namespace llaminar2
         // head sharding when it differs from embedding sharding.
         const auto accumulate = [&](const TensorSizeInfo &t, bool count_native)
         {
+            const WeightRole role = sourceRole(t);
+            // Native ngram capacity belongs to one CPU row-store owner, never
+            // to each participant's prepared matrix/embedding representation.
+            if (role == WeightRole::ImmutableRowTable) return;
             // Filter by PP layer range
             if (t.layer_index >= 0)
             {
@@ -448,15 +529,29 @@ namespace llaminar2
                 }
                 selected_routed_experts =
                     residency.selectedRoutedExpertsForLayer(t.layer_index);
-                if (selected_routed_experts == 0)
+                if (selected_routed_experts == 0 && !residency.projectionOwnership())
                     return;
             }
 
-            const auto geometry = geometry_resolver.resolve(t,
-                routed_expert_tensor && residency.selectsRoutedExperts()
-                    ? std::optional<size_t>(static_cast<size_t>(selected_routed_experts))
-                    : std::nullopt);
+            const auto geometry = [&] {
+                if(source_policy.source_tensor_index)
+                    if(const auto view=source_policy.source_tensor_index->classifyOriginal(t)) {
+                        if(routed_expert_tensor&&residency.projectionOwnership())return geometry_resolver.resolve(*view,*residency.projectionOwnership(),
+                            static_cast<size_t>(selected_routed_experts));
+                        return geometry_resolver.resolve(*view,routed_expert_tensor&&residency.selectsRoutedExperts()
+                            ?std::optional<size_t>(static_cast<size_t>(selected_routed_experts)):std::nullopt);
+                    }
+                return routed_expert_tensor && residency.projectionOwnership()
+                ? geometry_resolver.resolve(t, *residency.projectionOwnership(),
+                    static_cast<size_t>(selected_routed_experts))
+                : geometry_resolver.resolve(t,
+                    routed_expert_tensor && residency.selectsRoutedExperts()
+                        ? std::optional<size_t>(static_cast<size_t>(selected_routed_experts))
+                        : std::nullopt);
+            }();
             const size_t selected_elements = geometry.elements();
+            if (selected_elements == 0)
+                return;
             const size_t native = selectedElementBytes(
                 t.native_bytes, selected_elements, t.elements);
 
@@ -465,19 +560,66 @@ namespace llaminar2
 
             // Compute the exact runtime representation selected by loading.
             size_t device_size;
-            const WeightRole role = inferWeightRole(t.name);
             const auto prepared_representation =
                 PreparedWeightRepresentationContract::resolve(
-                    role, std::string_view(t.quant_type));
-            if (prepared_representation ==
-                ModelPreparedWeightRepresentation::FP32)
+                    role, std::string_view(t.quant_type), t.name, profile.architecture,
+                    source_policy.gdn_projection_arithmetic, source_policy.moe_router_arithmetic);
+            if (device.is_cpu())
+            {
+                const auto type = tensorTypeFromName(t.quant_type);
+                if (!type) throw std::invalid_argument("CPU final weight estimate has unknown original source format: " + t.quant_type);
+                const auto operand = PreparedWeightRepresentationContract::operandPrecision(role,*type,t.name,profile.architecture,
+                    source_policy.gdn_projection_arithmetic,source_policy.moe_router_arithmetic);
+                const auto precision = PreparedWeightRepresentationContract::resolveCPUWeightPrecision(
+                    role,*type,WeightPrecision::NATIVE,prepared_representation,operand);
+                TensorType final_type=*type;
+                if (precision==WeightPrecision::CONVERT_TO_FP32) final_type=TensorType::FP32;
+                else if (precision==WeightPrecision::CONVERT_TO_FP16) final_type=TensorType::FP16;
+                else if (precision==WeightPrecision::CONVERT_TO_BF16) final_type=TensorType::BF16;
+                const auto &matrix=geometry.matrix();
+                const auto classification=PreparedWeightIdentityContract::classifyOriginalMatrix(role,device);
+                bool gemm=matrix && classification==PreparedGemmClassification::Gemm;
+                if (matrix && classification==PreparedGemmClassification::RequiresSchema)
+                    gemm=!SchemaFactoryRegistry::getWeightShardingConfig(profile.architecture).isNonGemmWeight(t.name);
+                const auto checked_product=[](size_t a,size_t b) {
+                    if (b && a>std::numeric_limits<size_t>::max()/b)
+                        throw std::overflow_error("CPU final weight physical extent overflows");
+                    return a*b;
+                };
+                const auto placement=native_source_placement;
+                const bool floating=final_type==TensorType::FP32 || final_type==TensorType::FP16 || final_type==TensorType::BF16;
+                if (gemm && !floating)
+                {
+                    // Each expert is prepared independently. Padding N only
+                    // after flattening E would underprice every short expert.
+                    const auto footprint=CPUWeightPreparationMemory::sourceNative(
+                        tensorTypeName(final_type),matrix->rows,matrix->columns);
+                    device_size=checked_product(placement.physicalBytes<uint8_t>(footprint.persistent_payload_bytes),matrix->instances);
+                }
+                else if (floating)
+                {
+                    const size_t instances=gemm?matrix->instances:1;
+                    const size_t elements=gemm?checked_product(matrix->rows,matrix->columns):selected_elements;
+                    device_size=checked_product(final_type==TensorType::FP32?
+                        placement.physicalBytes<float>(elements):placement.physicalBytes<uint16_t>(elements),instances);
+                }
+                else
+                {
+                    // Lookup tables, scalar parameters and native resident
+                    // parents own their actual encoded root, not VNNI padding.
+                    device_size=placement.physicalBytes<uint8_t>(native);
+                    if (isEmbeddingTensor(t.name)) est.prepared_embedding_bytes+=device_size;
+                }
+            }
+            else if (prepared_representation != ModelPreparedWeightRepresentation::SourceNative)
             {
                 /*
                  * These bytes replace the source codebook in the persistent
                  * execution pool. The same typed contract is consumed by
                  * WeightManager before it constructs that pool.
                  */
-                device_size = preparedFp32Bytes(selected_elements, device);
+                device_size = preparedFloatingBytes(selected_elements, device,
+                    prepared_representation == ModelPreparedWeightRepresentation::FP16 ? sizeof(uint16_t) : sizeof(float));
             }
             else if (device.is_gpu())
             {
@@ -486,8 +628,8 @@ namespace llaminar2
                     profile.d_model > 0)
                 {
                     /*
-                     * GPU embedding lookup consumes the universal EmbedQ8
-                     * representation, not the GEMM-native packed layout.
+                     * GPU embedding lookup consumes original native source blocks,
+                     * not a requantized or GEMM-native packed representation.
                      * A model with tied output weights also needs a separate
                      * GEMM representation because the LM head performs a
                      * matrix multiply over the same logical source tensor.
@@ -504,16 +646,15 @@ namespace llaminar2
                         selected_elements /
                         static_cast<size_t>(profile.d_model);
                     device_size =
-                        PreparedEmbeddingWeights::allocationBytes(
-                            local_rows,
-                            profile.d_model);
+                        NativeEmbeddingLayout::forFormat(
+                            t.quant_type, local_rows, profile.d_model).byte_size;
                     est.prepared_embedding_bytes += device_size;
 
                 }
                 else
                 {
                     if (const auto *format =
-                            native_vnni_formats::forQuantType(t.quant_type);
+                            native_quantised_formats::forQuantType(t.quant_type);
                         format && t.K > 0)
                     {
                         // Packing is a function of N and K, not merely N*K.
@@ -524,7 +665,17 @@ namespace llaminar2
                         const size_t rows = matrix
                             ? matrix->rows * matrix->instances : selected_elements / t.K;
                         const size_t columns = matrix ? matrix->columns : t.K;
-                        device_size = exactGpuPackedMatrixBytes(rows, columns, *format);
+                        // Immutable source-native weights on a codable device
+                        // store superblock-coded metadata (same predicate as the pool).
+                        const bool coded = gpuPreparedSuperblockCoded(
+                            *format, GPUPreparedWeightPoolLayout::SourceNative, device);
+                        // The shard geometry carries no source column origin:
+                        // unequal TP assignments are only 32-aligned, so a
+                        // superblock-wide slice may still start mid-superblock.
+                        // Any column subset is therefore priced at the worst
+                        // superblock phase (at most one extra word per row).
+                        device_size = exactGpuPackedMatrixBytes(rows, columns, *format, coded,
+                                                                columns == static_cast<size_t>(t.K));
                     }
                     else
                     {
@@ -537,17 +688,20 @@ namespace llaminar2
                 }
             }
             else
+                throw std::invalid_argument("Final weight estimate requires a CPU or GPU allocator");
+            if (uses && std::holds_alternative<PreparedWeightPhysicalAlias>(
+                    uses->record(profile, device, t, geometry, geometry_resolver.sourceStorageView(t), intent)))
             {
-                // CPU: VNNI packing
-                float bytes_per_weight = getCPUPackedBytesPerWeight(t.quant_type);
-                device_size = static_cast<size_t>(
-                    static_cast<float>(selected_elements) * bytes_per_weight);
+                // The actual prepared store retains the earlier root and its
+                // original owner. Native source inventory stays descriptive;
+                // this logical use requires no second persistent allocation.
+                return;
             }
             if (device.is_gpu() && isEmbeddingTensor(t.name) &&
                 !isQuantizedFormat(t.quant_type))
             {
                 // "Prepared" describes the graph-ready lookup view, not only
-                // the EmbedQ8 representation. Native floating lookup reads a
+                // a derived quantized representation. Native floating lookup reads a
                 // raw device allocation prepared by WeightManager. Publish its
                 // existing bytes as a component so a mirrored vocabulary view
                 // is admitted beside the primary shard. This is a subset of
@@ -559,10 +713,9 @@ namespace llaminar2
             est.device_bytes += device_size;
         };
 
-        for (const auto &t : profile.tensors)
-        {
+        const auto addTensor=[&](const TensorSizeInfo &t) {
             if (t.layer_index < 0 && components == WeightComponentScope::LayersOnly)
-                continue;
+                return;
             if (isEmbeddingTensor(t.name))
             {
                 if (owns_embedding)
@@ -576,19 +729,27 @@ namespace llaminar2
                     accumulate(head, !owns_embedding);
                     const auto tied_bytes = est.lm_head_bytes - previous_head;
                     est.tied_lm_head_bytes += tied_bytes;
-                    // CPU's existing prepared-source contract shares a tied
-                    // tensor within the same participant. A GPU has a separate
-                    // GEMM pool entry, including for FP32/FP16/BF16 sources.
-                    if (device.is_cpu() && owns_embedding)
+                    // Floating CPU execution borrows the SAME genuine final
+                    // raw owner. Native lookup bytes and VNNI packed output
+                    // are distinct physical layouts on CPU as well as GPU.
+                    const auto original_type=tensorTypeFromName(t.quant_type);
+                    if (device.is_cpu() && owns_embedding && original_type &&
+                        (*original_type==TensorType::FP32 || *original_type==TensorType::FP16 || *original_type==TensorType::BF16))
                         est.device_bytes = before;
                 }
-                continue;
+                return;
             }
             if (!owns_terminal &&
-                (isLMHeadTensor(t.name) || inferWeightRole(t.name) == WeightRole::OutputNorm))
-                continue;
+                (isLMHeadTensor(t.name) || sourceRole(t) == WeightRole::OutputNorm))
+                return;
             accumulate(t, true);
-        }
+        };
+
+        if(source_policy.source_tensor_index) {
+            for(const auto index:source_policy.source_tensor_index->globalTensorIndices())addTensor(profile.tensors[index]);
+            source_policy.source_tensor_index->forEachLayerTensor(std::max(0,first_layer),last_layer,
+                [&](size_t index){addTensor(profile.tensors[index]);});
+        } else for(const auto &tensor:profile.tensors)addTensor(tensor);
 
         return est;
     }

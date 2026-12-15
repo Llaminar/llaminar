@@ -3,17 +3,21 @@
  * @brief C++ implementation of CUDA Flash Attention kernel methods
  *
  * Implements ITensorAttention interface by delegating to CUDA kernels
- * defined in CUDAFlashAttentionKernels.cu. Decode uses a capacity-stable KV
+ * defined in CUDAFlashAttentionShardImpl.cu.inc. Decode uses a capacity-stable KV
  * split envelope and the same ordered scalar/grouped reduction in every
  * determinism mode; determinism does not serialize a whole attention head.
  * Native FP16, BF16 and FP32 cache storage shares that grouped decode contract.
  * Native prefill converts only on-chip WMMA operands, never the stored cache.
+ * Capture publication, physical summary admission and concrete compute use the
+ * same native head/visibility facts; large M cannot select an older body.
  *
  * @author David Sanftenberg
  */
 
+#include "kernels/attention/AttentionHeadMapping.h"
 #include "CUDAFlashAttentionKernelT.h"
 #include "CUDAFlashAttentionLaunchPolicy.h"
+#include "CUDAFlashAttentionHardware.h"
 #include "../../../backends/cuda/CUDAGraphCapture.h"
 #include "../../../backends/IWorkerGPUContext.h"
 #include "../../../execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -164,7 +168,7 @@ extern "C"
         int gqa_n_rep);
 
     // Flash Decoding with Q8_1 KV cache — fused inline dequant, no workspace
-    int cudaFlashAttn_decode_q8_1(
+    int cudaFlashAttn_decode_q8_1_hadamard(
         const float *Q, const void *K_cache_q8, const void *V_cache_q8, float *O,
         float *O_partial, float *m_partial, float *l_partial,
         int batch_size, int kv_len,
@@ -174,7 +178,10 @@ extern "C"
         void *stream,
         int device_idx,
         int head_start,
-        int gqa_n_rep);
+        int gqa_n_rep,
+        std::uint8_t k_basis_raw,
+        std::uint8_t v_basis_raw,
+        int rotary_dim);
 
     // Flash Decoding with TQ8 K / TQ4 V — fused rotation + centroid attention
     int cudaFlashAttn_decode_tqkv(
@@ -236,9 +243,15 @@ extern "C"
         const void *src, float *dst,
         int cols_per_row, int max_kv_len,
         const void *device_params, void *stream);
-    int cudaFlashAttn_dequant_q8_1_to_fp32_dynamic(
+    int cudaFlashAttn_dequant_q8_1_to_fp32_hadamard(
         const void *src, float *dst,
-        int cols, int max_kv_len,
+        int rows, int cols, int head_dim,
+        std::uint8_t basis_raw, int rotary_dim,
+        void *stream);
+    int cudaFlashAttn_dequant_q8_1_to_fp32_hadamard_dynamic(
+        const void *src, float *dst,
+        int cols, int head_dim, int max_kv_len,
+        std::uint8_t basis_raw, int rotary_dim,
         const void *device_params, void *stream);
 }
 
@@ -258,6 +271,9 @@ namespace llaminar2
 
         /**
          * @brief Resolve one CUDA prefill graph plan from immutable geometry.
+         * @param geometry Complete captured dimensions, native operands and head mapping.
+         * @param device_idx Device whose immutable SM count owns this plan.
+         * @return The exact physical plan, or an invalid plan for rejected geometry.
          *
          * CUDA device properties are setup-time inputs. The returned mode is
          * embedded in graph capture and never re-evaluated from a live sequence
@@ -266,33 +282,29 @@ namespace llaminar2
          * invalid context request.
          */
         static fa2_policy::FA2PrefillParallelPlan resolvePrefillPlanForDevice(
-            int batch_size,
-            int query_rows,
-            int local_query_heads,
-            int head_dim,
-            int kv_capacity,
-            int device_idx,
-            const attention::AttentionExecutionPolicy &execution_policy)
+            const attention::AttentionPrefillCaptureGeometry &geometry,
+            int device_idx)
         {
-            cudaDeviceProp properties{};
-            const cudaError_t status =
-                cudaGetDeviceProperties(&properties, device_idx);
-            if (status != cudaSuccess)
-            {
-                LOG_ERROR("[CUDAFlashAttentionKernelT] Failed to query CUDA prefill capture geometry for device "
-                          << device_idx << ": " << cudaGetErrorString(status));
-                return {};
-            }
+            const auto physical = fa2_policy::bindCUDAFA2Hardware(
+                cudaHardwareMetadata().at(device_idx));
 
             return fa2_policy::selectFA2PrefillParallelPlan({
-                .batch_size = batch_size,
-                .query_rows = query_rows,
-                .local_query_heads = local_query_heads,
-                .head_dim = head_dim,
-                .kv_capacity = kv_capacity,
-                .sm_count = properties.multiProcessorCount,
+                .batch_size = geometry.batch_size,
+                .query_rows = geometry.query_rows,
+                .local_query_heads = geometry.local_query_heads,
+                .head_dim = geometry.head_dim,
+                .kv_capacity = geometry.kv_capacity,
+                .sm_count = physical.sm_count,
                 .requested_axis =
-                    execution_policy.prefill_parallel_axis,
+                    geometry.execution_policy.prefill_parallel_axis,
+                .visible_kv_heads = geometry.visible_kv_heads,
+                .head_start = geometry.head_start,
+                .replicated_gqa_n_rep = geometry.replicated_gqa_n_rep,
+                .native_kv_format = geometry.native_kv_format,
+                .visibility = geometry.visibility,
+                .query_warp_groups_override = debugEnv().attention.cuda_fa2_q_warp_groups,
+                .pv_warps_override = debugEnv().attention.cuda_fa2_hd256_pv_warps,
+                .tile_kv_override = debugEnv().attention.cuda_fa2_tile_kv,
             });
         }
 
@@ -342,6 +354,9 @@ namespace llaminar2
                      std::to_string(plan.query_grid_blocks)},
                     {"context_partitions",
                      std::to_string(plan.max_context_partitions)},
+                    {"summary_capacity", std::to_string(plan.summary_capacity)},
+                    {"summary_layout", plan.summary_layout == fa2_policy::FA2PrefillSummaryLayout::TensorCompactFour
+                        ? "tensor_compact_four" : "canonical_256"},
                     {"context_partition_slots",
                      std::to_string(plan.context_partition_slots)},
                     {"device_direct_partition_limit",
@@ -375,52 +390,27 @@ namespace llaminar2
             int n_heads,
             int device_idx)
         {
-            if (kv_capacity <= 1 || n_heads <= 0)
-                return 1;
+            return fa2_policy::selectCUDAFlashDecodeSplitEnvelope(
+                cudaHardwareMetadata().at(device_idx), kv_capacity, n_heads);
+        }
 
-            // Get SM count (cached per device via static array)
-            static int sm_count_cache[8] = {0};
-            int num_sms = sm_count_cache[device_idx & 7];
-            if (num_sms == 0)
-            {
-                const cudaError_t status = cudaDeviceGetAttribute(
-                    &num_sms,
-                    cudaDevAttrMultiProcessorCount,
-                    device_idx);
-                if (status != cudaSuccess || num_sms <= 0)
-                {
-                    throw std::runtime_error(
-                        "[CUDAFlashAttentionKernelT] Cannot construct a stable "
-                        "decode launch envelope because CUDA did not publish a "
-                        "positive SM count for device " +
-                        std::to_string(device_idx) +
-                        " (status=" +
-                        std::to_string(static_cast<int>(status)) + ")");
-                }
-                sm_count_cache[device_idx & 7] = num_sms;
-            }
-
-            // Max concurrent blocks from register pressure (61 regs → 4 blocks/SM)
-            constexpr int MAX_BLOCKS_PER_SM = 4;
-            int max_concurrent = MAX_BLOCKS_PER_SM * num_sms;
-
-            // Floor division: stay at or below capacity to avoid tail-wave inefficiency
-            int desired_splits = max_concurrent / n_heads;
-
-            // Clamp: each split needs enough work (MIN_KV_PER_SPLIT positions)
-            int max_splits_by_kv = kv_capacity / MIN_KV_PER_SPLIT;
-            if (max_splits_by_kv < 1)
-                max_splits_by_kv = 1;
-
-            int num_splits = desired_splits;
-            if (num_splits > max_splits_by_kv)
-                num_splits = max_splits_by_kv;
-            if (num_splits > MAX_NUM_SPLITS)
-                num_splits = MAX_NUM_SPLITS;
-            if (num_splits < 1)
-                num_splits = 1;
-
-            return num_splits;
+        static int computeGQADecodeSplitEnvelopeForDevice(
+            int kv_capacity,
+            int n_heads,
+            int n_kv_heads,
+            int head_dim,
+            int device_idx,
+            int head_start = 0,
+            int gqa_n_rep = 0)
+        {
+            return fa2_policy::selectCUDAFlashDecodeSplitEnvelopeForGQA(
+                cudaHardwareMetadata().at(device_idx),
+                kv_capacity,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                head_start,
+                gqa_n_rep);
         }
 
         static int sanitizeSmallDecodeQueryRows(int query_rows)
@@ -723,10 +713,11 @@ namespace llaminar2
                 return false;
             }
 
-            // GQA validation
-            if (n_heads % n_kv_heads != 0)
+            // Replicated KV uses the original global Q origin/ratio. Local
+            // divisibility is required only for independently sharded KV.
+            if (!attention::isValidHeadMapping({n_heads,n_kv_heads,head_start,gqa_n_rep}))
             {
-                LOG_ERROR("[CUDAFlashAttentionKernelT<FP32>] n_heads must be divisible by n_kv_heads");
+                LOG_ERROR("[CUDAFlashAttentionKernelT<FP32>] invalid local or replicated GQA head mapping");
                 return false;
             }
 
@@ -747,10 +738,14 @@ namespace llaminar2
                 // Flash Decoding for single-token decode
                 const int launch_kv_capacity =
                     dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
-                const int num_splits = computeDecodeSplitEnvelopeForDevice(
+                const int num_splits = computeGQADecodeSplitEnvelopeForDevice(
                     launch_kv_capacity,
                     n_heads,
-                    device_idx);
+                    n_kv_heads,
+                    head_dim,
+                    device_idx,
+                    head_start,
+                    gqa_n_rep);
 
                 if (!allocateWorkspace(n_heads, head_dim, num_splits))
                 {
@@ -1031,27 +1026,33 @@ namespace llaminar2
 
                     if (K->native_type() == TensorType::Q8_1)
                     {
+                        const auto &hpol = execution_policy.q81_hadamard;
                         int k_ret, v_ret;
                         if (d_attn_params)
                         {
-                            constexpr int MAX_KV_LEN = 4096;
-                            k_ret = cudaFlashAttn_dequant_q8_1_to_fp32_dynamic(
+                            const int max_kv_rows =
+                                dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : std::max(kv_len, 4096);
+                            k_ret = cudaFlashAttn_dequant_q8_1_to_fp32_hadamard_dynamic(
                                 K->gpu_data_ptr(), d_k_tmp,
-                                static_cast<int>(logical_cols), MAX_KV_LEN,
+                                static_cast<int>(logical_cols), head_dim, max_kv_rows,
+                                static_cast<std::uint8_t>(hpol.k_basis), hpol.rotary_dim,
                                 d_attn_params, stream_);
-                            v_ret = cudaFlashAttn_dequant_q8_1_to_fp32_dynamic(
+                            v_ret = cudaFlashAttn_dequant_q8_1_to_fp32_hadamard_dynamic(
                                 V->gpu_data_ptr(), d_v_tmp,
-                                static_cast<int>(logical_cols), MAX_KV_LEN,
+                                static_cast<int>(logical_cols), head_dim, max_kv_rows,
+                                static_cast<std::uint8_t>(hpol.v_basis), 0,
                                 d_attn_params, stream_);
                         }
                         else
                         {
-                            k_ret = cudaFlashAttn_dequant_q8_1_to_fp32(
+                            k_ret = cudaFlashAttn_dequant_q8_1_to_fp32_hadamard(
                                 K->gpu_data_ptr(), d_k_tmp,
-                                static_cast<int>(rows), static_cast<int>(logical_cols), stream_);
-                            v_ret = cudaFlashAttn_dequant_q8_1_to_fp32(
+                                static_cast<int>(rows), static_cast<int>(logical_cols), head_dim,
+                                static_cast<std::uint8_t>(hpol.k_basis), hpol.rotary_dim, stream_);
+                            v_ret = cudaFlashAttn_dequant_q8_1_to_fp32_hadamard(
                                 V->gpu_data_ptr(), d_v_tmp,
-                                static_cast<int>(rows), static_cast<int>(logical_cols), stream_);
+                                static_cast<int>(rows), static_cast<int>(logical_cols), head_dim,
+                                static_cast<std::uint8_t>(hpol.v_basis), 0, stream_);
                         }
                         if (k_ret != 0 || v_ret != 0)
                         {
@@ -1098,13 +1099,13 @@ namespace llaminar2
                     : kv_len;
             const fa2_policy::FA2PrefillParallelPlan prefill_plan =
                 resolvePrefillPlanForDevice(
-                    batch_size,
-                    seq_len,
-                    n_heads,
-                    head_dim,
-                    launch_kv_capacity,
-                    dev,
-                    execution_policy);
+                    {.batch_size = batch_size, .query_rows = seq_len,
+                     .local_query_heads = n_heads, .head_dim = head_dim,
+                     .kv_capacity = launch_kv_capacity, .execution_policy = execution_policy,
+                     .native_kv_format = use_nativekv_direct ? K->native_type() : TensorType::FP32,
+                     .visibility = attention::attentionVisibilityPolicy(causal, window_size, mask_ptr != nullptr),
+                     .visible_kv_heads = n_kv_heads, .head_start = head_start,
+                     .replicated_gqa_n_rep = gqa_n_rep}, dev);
             if (!prefill_plan.valid)
             {
                 LOG_ERROR("[CUDAFlashAttentionKernelT<FP32>::compute_tensor] Invalid declared CUDA prefill capture plan"
@@ -1156,10 +1157,14 @@ namespace llaminar2
                     // DECODE: native 16-bit KV loads expand only in registers
                     const int launch_kv_capacity =
                         dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
-                    const int num_splits = computeDecodeSplitEnvelopeForDevice(
+                    const int num_splits = computeGQADecodeSplitEnvelopeForDevice(
                         launch_kv_capacity,
                         n_heads,
-                        dev);
+                        n_kv_heads,
+                        head_dim,
+                        dev,
+                        head_start,
+                        gqa_n_rep);
 
                     if (!allocateWorkspace(n_heads, head_dim, num_splits))
                     {
@@ -1232,10 +1237,14 @@ namespace llaminar2
                     const int launch_kv_capacity =
                         dynamic_attn_kv_stride_ > 0 ? dynamic_attn_kv_stride_ : kv_len;
                     const int max_num_splits =
-                        computeDecodeSplitEnvelopeForDevice(
+                        computeGQADecodeSplitEnvelopeForDevice(
                             launch_kv_capacity,
                             n_heads,
-                            dev);
+                            n_kv_heads,
+                            head_dim,
+                            dev,
+                            head_start,
+                            gqa_n_rep);
                     int result;
                     {
                         CUDA_KERNEL_PROFILE_SCOPE_STREAM(
@@ -1425,8 +1434,9 @@ namespace llaminar2
 
                 int result;
                 {
+                    const auto &hpol = execution_policy.q81_hadamard;
                     CUDA_KERNEL_PROFILE_SCOPE_STREAM(CUDAKernelType::FLASH_ATTN_DECODE, stream_);
-                    result = cudaFlashAttn_decode_q8_1(
+                    result = cudaFlashAttn_decode_q8_1_hadamard(
                         Q_ptr, K_q8_ptr, V_q8_ptr, output_ptr,
                         static_cast<float *>(partial_output_buf_),
                         static_cast<float *>(partial_m_buf_),
@@ -1434,7 +1444,10 @@ namespace llaminar2
                         batch_size, kv_len,
                         n_heads, n_kv_heads, head_dim,
                         num_splits, d_attn_params, stream_, dev,
-                        head_start, gqa_n_rep);
+                        head_start, gqa_n_rep,
+                        static_cast<std::uint8_t>(hpol.k_basis),
+                        static_cast<std::uint8_t>(hpol.v_basis),
+                        hpol.rotary_dim);
                 }
                 if (result != 0)
                 {
@@ -1691,10 +1704,12 @@ namespace llaminar2
             const IMPIContext *mpi_ctx,
             int device_idx,
             int head_start,
-            int gqa_n_rep)
+            int gqa_n_rep,
+            const attention::AttentionExecutionPolicy &execution_policy)
         {
             (void)window_size;
             (void)mpi_ctx;
+            (void)execution_policy;
 
             const int total_rows = request_count * query_rows;
             if (!Q || !K || !V || !output ||
@@ -1776,7 +1791,14 @@ namespace llaminar2
             }
 
             const int max_num_splits =
-                computeDecodeSplitEnvelopeForDevice(max_kv_len, n_heads, dev);
+                computeGQADecodeSplitEnvelopeForDevice(
+                    max_kv_len,
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    dev,
+                    head_start,
+                    gqa_n_rep);
             if (!allocateWorkspace(n_heads, head_dim, max_num_splits))
             {
                 LOG_ERROR("[CUDAFlashAttentionKernelT<FP32>::compute_device_request_batch_decode_equivalent] Workspace binding failed");
@@ -1904,7 +1926,7 @@ namespace llaminar2
                 .local_kv_heads = n_heads,
                 .head_dim = head_dim,
                 .context_rows = max_kv_len,
-                .decode_splits = MAX_NUM_SPLITS,
+                .decode_splits = attention_workspace::kMaximumCUDAGQADecodeSplits,
                 .include_device_params = true,
                 .include_fp32_kv_conversion = true,
             };
@@ -1921,7 +1943,7 @@ namespace llaminar2
 
             LOG_TRACE("[CUDAFlashAttentionKernelT<FP32>::getWorkspaceRequirements] "
                       << "batch=" << batch_size << " n_heads=" << n_heads << " head_dim=" << head_dim
-                      << " num_splits=" << MAX_NUM_SPLITS
+                      << " num_splits=" << attention_workspace::kMaximumCUDAGQADecodeSplits
                       << " max_kv_len=" << max_kv_len
                       << " => partial_output=" << (partial_output->size_bytes / 1024) << "KB"
                       << ", partial_m=" << partial_m->size_bytes << "B"
@@ -2237,13 +2259,7 @@ namespace llaminar2
             {
                 const fa2_policy::FA2PrefillParallelPlan capture_plan =
                     resolvePrefillPlanForDevice(
-                        prefill_capture.batch_size,
-                        prefill_capture.query_rows,
-                        prefill_capture.local_query_heads,
-                        prefill_capture.head_dim,
-                        prefill_capture.kv_capacity,
-                        device_idx_,
-                        prefill_capture.execution_policy);
+                        prefill_capture, device_idx_);
                 if (!capture_plan.valid)
                 {
                     LOG_ERROR("[CUDAFlashAttentionKernelT<FP32>] Invalid prefill plan before device attention-param publication");

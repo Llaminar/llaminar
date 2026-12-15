@@ -11,8 +11,11 @@
 #pragma once
 #include "planning/WeightShardGeometry.h"
 #include "loaders/PreparedWeightRepresentationContract.h"
+#include "execution/moe/MoEExpertProjectionOwnership.h"
 #include <array>
 #include <cstddef>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -22,14 +25,26 @@ namespace llaminar2
 {
     class AdmittedOrchestrationCandidate;
     class PlanningModelMetadata;
+    class MoEExpertShardCohort;
 
     /** @brief Main-model invocation; retained sidecar capacity is not another phase. */
     enum class PlanningMainForwardPhase { Prefill, Decode };
 
     /** @brief Semantic work family, shared by operand compilation and representative sampling. */
-    enum class PlanningOrdinaryWeightKind { Projection, Router, Embedding, NonProjection, Unclassified };
+    enum class PlanningOrdinaryWeightKind { Projection, Router, Embedding, NonProjection, ExternalLookup, Unclassified };
     /** @return The one main-forward classification of a semantic role; unknown roles stay explicit. */
     PlanningOrdinaryWeightKind planningOrdinaryWeightKind(WeightRole role) noexcept;
+
+    /** @return Whether the operand belongs only to the final PP stage; HC remains replicated within that stage. */
+    bool planningTerminalWeight(WeightRole role, int layer) noexcept;
+    /**
+     * @brief Retain actual live projection rows independently from terminal stage placement.
+     * @param role Original semantic source role, not a source format or residency count.
+     * @param rows Positive live main-forward token rows.
+     * @return One compact ordinary norm/head row, or all live rows for other work including terminal HC.
+     * @throws std::invalid_argument for nonpositive live rows.
+     */
+    int planningWeightInvocationRows(WeightRole role, int rows);
 
     /** @brief A source operand and its canonical prepared scalar representation. */
     struct PlanningWeightOperand
@@ -40,12 +55,14 @@ namespace llaminar2
         std::string source_format;
         ModelPreparedWeightRepresentation representation;
         WeightShardGeometry geometry;
+        FloatingActivationOperandPrecision operand_precision = FloatingActivationOperandPrecision::Native; ///< Immutable observed arithmetic family.
 
         /** @return Actual runtime scalar/codebook label, not an assumed source format. */
         std::string_view executionFormat() const noexcept
         {
             return representation == ModelPreparedWeightRepresentation::FP32
-                ? std::string_view{"F32"} : std::string_view{source_format};
+                ? std::string_view{"F32"} : representation == ModelPreparedWeightRepresentation::FP16
+                    ? std::string_view{"F16"} : std::string_view{source_format};
         }
     };
 
@@ -62,7 +79,7 @@ namespace llaminar2
     using PlanningOrdinaryWeightWork = std::variant<PlanningProjectionWeight, PlanningRouterWeight,
         PlanningEmbeddingWeight, PlanningNonProjectionWeight, PlanningUnclassifiedWeight>;
 
-    /** @brief How a participant issues complete expert FFNs in this graph phase. */
+    /** @brief How a participant issues owned projections in this graph phase. */
     enum class PlanningExpertExecution
     {
         OwnedExperts, ///< One owner executes each selected expert in its admitted quota.
@@ -95,13 +112,16 @@ namespace llaminar2
          * @param assignment_participants Assignment degree only for BalancedReplicaAssignment;
          *        other policies require one because their eligible population is already local.
          */
-        PlanningExpertExecutionShare(PlanningExpertExecution execution, int experts, int assignment_participants = 1);
+        PlanningExpertExecutionShare(PlanningExpertExecution execution, int experts,
+            int assignment_participants = 1, int tier_index = -1);
         /** @return Graph-phase semantics, including whether balance is only an assumption. */
         PlanningExpertExecution execution() const noexcept { return execution_; }
         /** @return Eligible complete experts, not tensor elements or physical byte capacity. */
         int experts() const noexcept { return experts_; }
         /** @return Explicit assignment divisor; replicated decode always returns one. */
         int assignmentParticipants() const noexcept { return assignment_participants_; }
+        /** @return Original logical tier coordinate (-1 when unbound to a multi-tier overlay). */
+        int tierIndex() const noexcept { return tier_index_; }
         /**
          * @brief Expected complete expert rows/calls under a declared uniform top-k model.
          * @param model_experts Positive total router population E.
@@ -117,10 +137,19 @@ namespace llaminar2
     private:
         PlanningExpertExecution execution_;
         int experts_, assignment_participants_;
+        int tier_index_ = -1;
+    };
+
+    /** @brief A physical participant in an original logical expert shard cohort. */
+    struct PlanningRoutedShardWork
+    {
+        int tier_index; ///< Original logical tier coordinate.
+        std::shared_ptr<const MoEExpertShardCohort> cohort; ///< Capacity-bound source and ordered membership.
+        std::size_t member; ///< Original coordinate within that cohort.
     };
 
     /**
-     * @brief One complete expert FFN shape at a routed layer.
+     * @brief Source FFN geometry and projection-specific work at a routed layer.
      *
      * Each operand describes exactly one expert, independent of resident copies.
      * Routing multiplies invocation rows using a separately declared distribution;
@@ -133,9 +162,26 @@ namespace llaminar2
         int routes_per_token;
         std::array<PlanningWeightOperand, 3> gate_up_down;
         std::vector<PlanningExpertExecutionShare> execution_shares; ///< Distinct logical tier bindings on this endpoint.
+        std::optional<PlanningRoutedShardWork> shard_work; ///< Present for an original jointly owned tensor shard.
+        std::optional<MoEExpertProjectionOwnership> projection_ownership; ///< Borrowed-by-value admitted layout; absent for whole FFNs.
 
-        /** @return Sum of this endpoint's disjoint tier populations under uniform routing. */
+        /** @return Sum of owner-local populations; fixed down slices are priced separately. */
         PlanningExpertWorkExpectation uniformExpectation(size_t token_rows) const;
+        /**
+         * @brief Resolve one invoked matrix through the admitted preparation contract.
+         * @param role Gate, up or down; unrelated weight roles are rejected.
+         * @return One local matrix, preserving its complete K and source format.
+         * @throws std::exception for incompatible source/ownership geometry.
+         */
+        WeightShardMatrix projectionMatrix(WeightRole role) const;
+        /**
+         * @brief Price the routing population actually consumed by one projection.
+         * @param role Gate, up or down.
+         * @param token_rows Logical routing rows, including zero.
+         * @return Owner-local expectation for movable projections; all router
+         *         experts for a fixed output slice, even at zero gate/up quota.
+         */
+        PlanningExpertWorkExpectation projectionExpectation(WeightRole role, size_t token_rows) const;
     };
 
     /** @brief Exact rank/device ownership and phase-selected model operands. */
@@ -163,8 +209,28 @@ namespace llaminar2
      * Attention/KV/GDN arithmetic, collectives, MTP acceptance, execution order and
      * fused overlap are deliberately not invented here. A complete cost evaluator
      * must additionally price those graph operations and its routing assumptions.
+     * Original roles and layer indices are retained by the immutable source;
+     * participant compilation visits globals and owned layers without reparsing
+     * tensor names or scanning unowned model layers.
      */
     std::vector<PlanningParticipantWeightWork> compilePlanningForwardWeightWork(
         const PlanningModelMetadata &model, const AdmittedOrchestrationCandidate &candidate,
         PlanningMainForwardPhase phase);
+
+    /**
+     * @brief Compile one M=1 MTP draft-hop weight work inventory on tail-stage participants.
+     * @param model Same immutable model descriptor used for candidate admission.
+     * @param candidate Successfully admitted compiler output carrying MTP sidecar policy.
+     * @return One entry per admitted device plan in candidate order; non-tail
+     *         participants carry empty ordinary and routed operand lists.
+     * @throws std::exception for missing matrix geometry, incomplete expert triplets
+     *         or inconsistent compiled predictor ownership.
+     *
+     * Kept separate from @ref compilePlanningForwardWeightWork so main-forward
+     * accounting never conflates retained sidecar weights with main-model layers.
+     * Honors exact admitted @ref MTPSidecarDensePolicy, terminal head sharding,
+     * and routed-expert tier ownership (including cross-tier overlays).
+     */
+    std::vector<PlanningParticipantWeightWork> compilePlanningMTPDraftHopWork(
+        const PlanningModelMetadata &model, const AdmittedOrchestrationCandidate &candidate);
 }

@@ -1,3 +1,11 @@
+/**
+ * @file CUDAWeightPacker.cpp
+ * @brief CUDA native format execution and original-source tuple preservation.
+ * IQ4_XS physical format 24 preserves the original half base and raw six-bit
+ * coefficient in separate 16-bit planes. Its LUT payload and source4 reduction
+ * schedule are unchanged; the coefficient is storage metadata, never a minimum.
+ */
+
 #include "CUDAWeightPacker.h"
 
 #include "CUDAQuantisedGemmKernel.h"
@@ -20,7 +28,7 @@ namespace llaminar2::cuda
 
     namespace
     {
-        bool canPackNativeVNNICUDA(const TensorBase *tensor)
+        bool canPackNativeQuantisedCUDA(const TensorBase *tensor)
         {
             if (!tensor)
             {
@@ -42,12 +50,12 @@ namespace llaminar2::cuda
             return (tensor->cols() % 32) == 0;
         }
 
-        bool packNativeVNNICUDA(const TensorBase *tensor, CUDAPackedWeights &out)
+        bool packNativeQuantisedCUDA(const TensorBase *tensor, CUDAPackedWeights &out)
         {
             const auto *quant_accessor = dynamic_cast<const IINT8Unpackable *>(tensor);
             if (!quant_accessor)
             {
-                LOG_ERROR("[packNativeVNNICUDA] Tensor type "
+                LOG_ERROR("[packNativeQuantisedCUDA] Tensor type "
                           << tensorTypeName(tensor->native_type())
                           << " does not implement IINT8Unpackable");
                 return false;
@@ -56,7 +64,7 @@ namespace llaminar2::cuda
             const auto *info = quant_accessor->vnniFormatInfo();
             if (!info)
             {
-                LOG_ERROR("[packNativeVNNICUDA] Missing VNNI format info for tensor type "
+                LOG_ERROR("[packNativeQuantisedCUDA] Missing VNNI format info for tensor type "
                           << tensorTypeName(tensor->native_type()));
                 return false;
             }
@@ -65,17 +73,22 @@ namespace llaminar2::cuda
             const int K = static_cast<int>(tensor->cols());
             if ((K % 32) != 0)
             {
-                LOG_ERROR("[packNativeVNNICUDA] K=" << K << " not divisible by 32 for "
+                LOG_ERROR("[packNativeQuantisedCUDA] K=" << K << " not divisible by 32 for "
                                                     << tensorTypeName(tensor->native_type()));
                 return false;
             }
+            // Self-describing geometry: the uploaders derive exact live extents from it.
+            out.N = N;
+            out.K = K;
 
+            const auto physical = canonicalDeviceVnniFormat(*info);
             const int blocks_per_row = K / 32;
-            out.native_vnni.assign(static_cast<size_t>(blocks_per_row) * N * info->payload_bytes, uint8_t{0});
-            out.native_scales.assign(static_cast<size_t>(blocks_per_row) * N, uint16_t{0});
+            out.native_quantised.assign(static_cast<size_t>(blocks_per_row) * N * info->payload_bytes, uint8_t{0});
+            out.native_scales.assign(nativeQuantisedScalePlaneStorageWords(
+                physical.codebook_id, static_cast<size_t>(blocks_per_row) * N), uint16_t{0});
             out.native_mins.clear();
             out.native_emins.clear();
-            if (info->is_asymmetric)
+            if (physical.is_asymmetric)
             {
                 out.native_mins.assign(static_cast<size_t>(blocks_per_row) * N, uint16_t{0});
             }
@@ -83,7 +96,7 @@ namespace llaminar2::cuda
             {
                 out.native_emins.assign(static_cast<size_t>(blocks_per_row) * N, uint32_t{0});
             }
-            out.native_codebook_id = canonicalDeviceVnniCodebookId(info->codebook_id);
+            out.native_codebook_id = physical.codebook_id;
             out.native_blocks_per_row = static_cast<uint32_t>(blocks_per_row);
             out.native_source_identity = {
                 .codebook_id = info->codebook_id,
@@ -97,10 +110,11 @@ namespace llaminar2::cuda
             ctx.K = K;
             ctx.blocks_per_row = blocks_per_row;
             ctx.payload_bytes = info->payload_bytes;
-            ctx.payload_array = out.native_vnni.data();
+            ctx.payload_array = out.native_quantised.data();
             ctx.scales_array = out.native_scales.data();
-            ctx.mins_array = info->is_asymmetric ? out.native_mins.data() : nullptr;
+            ctx.mins_array = physical.is_asymmetric ? out.native_mins.data() : nullptr;
             ctx.emins_array = info->has_emins ? out.native_emins.data() : nullptr;
+            ctx.primary_layout = gpuPrimaryScaleLayout(physical.codebook_id);
 
 #pragma omp parallel for schedule(static)
             for (int n = 0; n < N; ++n)
@@ -119,8 +133,8 @@ namespace llaminar2::cuda
     {
         for (auto &[device_id, upload] : device_uploads)
         {
-            if (upload.d_native_vnni)
-                cudaQuantGemm_freeDevice(upload.d_native_vnni, device_id);
+            if (upload.d_native_quantised)
+                cudaQuantGemm_freeDevice(upload.d_native_quantised, device_id);
             if (upload.d_native_scales)
                 cudaQuantGemm_freeDevice(upload.d_native_scales, device_id);
             if (upload.d_native_mins)
@@ -131,8 +145,8 @@ namespace llaminar2::cuda
 
         if (device_uploads.empty())
         {
-            if (d_native_vnni)
-                cudaQuantGemm_freeDevice(d_native_vnni, cuda_device_id);
+            if (d_native_quantised)
+                cudaQuantGemm_freeDevice(d_native_quantised, cuda_device_id);
             if (d_native_scales)
                 cudaQuantGemm_freeDevice(d_native_scales, cuda_device_id);
             if (d_native_mins)
@@ -144,15 +158,15 @@ namespace llaminar2::cuda
 
     CUDAPackedWeightFamily classifyCUDAPackedWeightFamily(TensorType /*type*/)
     {
-        return CUDAPackedWeightFamily::NativeVNNI;
+        return CUDAPackedWeightFamily::NativeQuantised;
     }
 
     const char *cudaPackedWeightFamilyName(CUDAPackedWeightFamily family)
     {
         switch (family)
         {
-        case CUDAPackedWeightFamily::NativeVNNI:
-            return "NativeVNNI";
+        case CUDAPackedWeightFamily::NativeQuantised:
+            return "NativeQuantised";
         default:
             return "Unknown";
         }
@@ -166,9 +180,9 @@ namespace llaminar2::cuda
             return false;
         }
 
-        out.preferred_family = CUDAPackedWeightFamily::NativeVNNI;
-        out.active_family = CUDAPackedWeightFamily::NativeVNNI;
-        out.native_vnni.clear();
+        out.preferred_family = CUDAPackedWeightFamily::NativeQuantised;
+        out.active_family = CUDAPackedWeightFamily::NativeQuantised;
+        out.native_quantised.clear();
         out.native_scales.clear();
         out.native_mins.clear();
         out.native_emins.clear();
@@ -181,25 +195,25 @@ namespace llaminar2::cuda
         out.K = K;
         out.N = N;
 
-        if (!canPackNativeVNNICUDA(tensor))
+        if (!canPackNativeQuantisedCUDA(tensor))
         {
-            LOG_ERROR("[packWeightsToCUDA] NativeVNNI packing not available for "
+            LOG_ERROR("[packWeightsToCUDA] NativeQuantised packing not available for "
                       << tensorTypeName(tensor->native_type()) << " " << N << "x" << K
                       << " (no Int8Expanded fallback — TC/CUTLASS paths have been removed)");
             return false;
         }
 
-        if (!packNativeVNNICUDA(tensor, out))
+        if (!packNativeQuantisedCUDA(tensor, out))
         {
-            LOG_ERROR("[packWeightsToCUDA] NativeVNNI packing failed for "
+            LOG_ERROR("[packWeightsToCUDA] NativeQuantised packing failed for "
                       << tensorTypeName(tensor->native_type()) << " " << N << "x" << K);
             return false;
         }
 
         LOG_DEBUG("[packWeightsToCUDA] Packed " << N << "x" << K
-                                                << " weights with active_family=NativeVNNI"
+                                                << " weights with active_family=NativeQuantised"
                                                 << " source_type=" << tensorTypeName(tensor->native_type())
-                                                << " native_vnni_bytes=" << out.native_vnni.size()
+                                                << " native_quantised_bytes=" << out.native_quantised.size()
                                                 << ")");
         return true;
     }
@@ -211,6 +225,8 @@ namespace llaminar2::cuda
     extern "C"
     {
         bool cudaQuantGemm_uploadRawBytes(const void *h_src, void **d_dst, size_t bytes, int cuda_device_id);
+        int cudaQuantGemm_uploadPrimaryPlane(uint8_t physical_codebook, size_t blocks_per_chunk, size_t chunks,
+                                             const void *h_src, size_t host_bytes, void **d_dst, int cuda_device_id);
         void cudaQuantGemm_freeDevice(void *d_ptr, int cuda_device_id);
     }
 
@@ -253,8 +269,20 @@ namespace llaminar2::cuda
             return true;
         };
 
+        // Primary plane: the shared uploader sends each expert's exact live extent.
+        auto uploadScales = [&]() -> bool
+        {
+            void *d_mem = nullptr;
+            const int status = cudaQuantGemm_uploadPrimaryPlane(
+                codebook_id, static_cast<size_t>(rows_per_expert) * blocks_per_row,
+                static_cast<size_t>(num_experts), all_scales.data(),
+                all_scales.size() * sizeof(uint16_t), &d_mem, cuda_device_id);
+            upload.d_scales = static_cast<uint16_t *>(d_mem);
+            return status == 0;
+        };
+
         if (!uploadArray(all_vnni, &upload.d_vnni) ||
-            !uploadArray(all_scales, &upload.d_scales) ||
+            !uploadScales() ||
             !uploadArray(all_mins, &upload.d_mins) ||
             !uploadArray(all_emins, &upload.d_emins))
         {
@@ -339,23 +367,27 @@ namespace llaminar2::cuda
 
         const int blocks_per_row = K / 32;
 
+        const auto physical = canonicalDeviceVnniFormat(*info);
         auto batch = std::make_shared<MoEBatchPackedWeightsCUDA>();
         batch->num_experts = num_experts;
         batch->rows_per_expert = rows_per_expert;
         batch->K = K;
         batch->blocks_per_row = blocks_per_row;
-        batch->codebook_id = canonicalDeviceVnniCodebookId(info->codebook_id);
+        batch->codebook_id = physical.codebook_id;
 
         // Per-expert sizes
         batch->vnni_bytes_per_expert = static_cast<size_t>(blocks_per_row) * rows_per_expert * info->payload_bytes;
-        batch->scales_per_expert = static_cast<size_t>(blocks_per_row) * rows_per_expert;
-        batch->mins_per_expert = info->is_asymmetric ? batch->scales_per_expert : 0;
-        batch->emins_per_expert = info->has_emins ? batch->scales_per_expert : 0;
+        // Strides are in elements of each plane's storage type; the primary
+        // plane may be narrower than the per-block secondary/emin planes.
+        const size_t blocks_per_expert = static_cast<size_t>(blocks_per_row) * rows_per_expert;
+        batch->scales_per_expert = nativeQuantisedScalePlaneStorageWords(physical.codebook_id, blocks_per_expert);
+        batch->mins_per_expert = physical.is_asymmetric ? blocks_per_expert : 0;
+        batch->emins_per_expert = info->has_emins ? blocks_per_expert : 0;
 
         // Allocate contiguous slabs
         batch->all_vnni.assign(static_cast<size_t>(num_experts) * batch->vnni_bytes_per_expert, uint8_t{0});
         batch->all_scales.assign(static_cast<size_t>(num_experts) * batch->scales_per_expert, uint16_t{0});
-        if (info->is_asymmetric)
+        if (physical.is_asymmetric)
             batch->all_mins.assign(static_cast<size_t>(num_experts) * batch->mins_per_expert, uint16_t{0});
         if (info->has_emins)
             batch->all_emins.assign(static_cast<size_t>(num_experts) * batch->emins_per_expert, uint32_t{0});
@@ -378,12 +410,13 @@ namespace llaminar2::cuda
             ctx.payload_bytes = info->payload_bytes;
             ctx.payload_array = batch->all_vnni.data() + e * batch->vnni_bytes_per_expert;
             ctx.scales_array = batch->all_scales.data() + e * batch->scales_per_expert;
-            ctx.mins_array = info->is_asymmetric
+            ctx.mins_array = physical.is_asymmetric
                                  ? batch->all_mins.data() + e * batch->mins_per_expert
                                  : nullptr;
             ctx.emins_array = info->has_emins
                                   ? batch->all_emins.data() + e * batch->emins_per_expert
                                   : nullptr;
+            ctx.primary_layout = gpuPrimaryScaleLayout(physical.codebook_id);
 
 #pragma omp parallel for schedule(static)
             for (int n = 0; n < rows_per_expert; ++n)

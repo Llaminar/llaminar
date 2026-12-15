@@ -59,7 +59,7 @@ TEST(PlanningModelMetadata, DescriptorRoundTripPreservesExactProfileBytesAndMain
 {
     for (const auto format : {"F32", "F16", "BF16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0",
             "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ1_S", "IQ1_M", "IQ2_XXS",
-            "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS"})
+            "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS", "MXFP4"})
     {
         auto profile = metadataProfile();
         profile.tensors.front().quant_type = format;
@@ -69,6 +69,24 @@ TEST(PlanningModelMetadata, DescriptorRoundTripPreservesExactProfileBytesAndMain
         EXPECT_EQ(restored.mainLayerCount(), 48);
         EXPECT_EQ(restored.memoryProfile().serialize(), profile.serialize());
         EXPECT_EQ(restored.serialize(), bytes);
+    }
+}
+
+/** @test The placement policy receives native head provenance from the canonical directory. */
+TEST(PlanningModelMetadata, TerminalHeadProvenanceSurvivesDescriptorPublication)
+{
+    auto profile = metadataProfile();
+    EXPECT_FALSE(PlanningModelMetadata(profile, 48).executionModelConfig().terminal_head_source.present);
+    profile.tensors.push_back({.name = "output.weight", .quant_type = "Q6_K"});
+    auto metadata = PlanningModelMetadata::deserialize(PlanningModelMetadata(profile, 48).serialize());
+    const auto source = metadata.executionModelConfig().terminal_head_source;
+    EXPECT_TRUE(source.present);
+    EXPECT_TRUE(source.is_superblock);
+    EXPECT_EQ(source.codebook_id, native_quantised_formats::Q6_K.codebook_id);
+    for (const auto format : {"F32", "F16", "BF16"})
+    {
+        profile.tensors.back().quant_type = format;
+        EXPECT_FALSE(PlanningModelMetadata(profile, 48).executionModelConfig().terminal_head_source.present);
     }
 }
 
@@ -150,11 +168,13 @@ TEST(PlanningModelMetadata, RetainedSourceDoesNotReopenOrRelocateItsLoader)
     EXPECT_THROW((void)moved.loader(), std::logic_error);
 }
 
-TEST(PlanningModelMetadata, UploadExtentUsesTheWholeDirectoryAndRejectsEmptyPayloads)
+TEST(PlanningModelMetadata, UploadExtentExcludesNativeRowTableAndRejectsEmptyPreparedInventory)
 {
     GGUFModel model;
     EXPECT_THROW((void)maximumGGUFTensorPayloadBytes(model), std::invalid_argument);
     model.tensors = {{.name = "first", .size_bytes = 123}, {.name = "largest", .size_bytes = 456},
         {.name = "last", .size_bytes = 10}};
+    EXPECT_EQ(maximumGGUFTensorPayloadBytes(model), 456u);
+    model.tensors.push_back({.name = "per_layer_token_embd.weight", .size_bytes = 320001536ull * 90});
     EXPECT_EQ(maximumGGUFTensorPayloadBytes(model), 456u);
 }

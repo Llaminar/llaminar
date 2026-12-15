@@ -9,23 +9,75 @@
  * interpretation of a sampled token.
  */
 #pragma once
+#include "MTPDepthTransactionTrace.h"
 
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 
+#include "DeviceGenerationInitialization.h"
+#include "DeviceGenerationControlLayout.h"
 #include "execution/config/MTPDepthDefaults.h"
-#include "execution/mtp/MTPDepthLearnedPolicy.h"
+#include "execution/config/MTPDepthPolicyScope.h"
+#include "execution/mtp/MTPDynamicPolicy2.h"
+#include "execution/mtp/MTPShiftedCacheOrigin.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define LLAMINAR_SAMPLING_HD __host__ __device__ inline
+#define LLAMINAR_DEPTH_CONTROL_HD __host__ __device__ __forceinline__
 #else
 #define LLAMINAR_SAMPLING_HD inline
+#define LLAMINAR_DEPTH_CONTROL_HD inline
 #endif
 
 namespace llaminar2::sampling_math
 {
+    /**
+     * @brief Apply the sign-aware repetition law before additive history penalties.
+     * @param value Original logit of a token present in the live history.
+     * @param repetition Positive finite request factor; one preserves neutral arithmetic.
+     * @param additive Combined presence, frequency and optional DRY adjustment.
+     * @return Adjusted logit; callers leave unseen tokens untouched.
+     */
+    LLAMINAR_SAMPLING_HD float penalizedLogit(float value, float repetition, float additive)
+    {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        // Sampling is a probability law. Keep round-to-nearest division and a
+        // distinct subtraction even when surrounding model kernels use fast math.
+        if (repetition != 1.0f)
+            value = value < 0.0f ? __fmul_rn(value, repetition) : __fdiv_rn(value, repetition);
+        return __fsub_rn(value, additive);
+#else
+        if (repetition != 1.0f)
+            value = value < 0.0f ? value * repetition : value / repetition;
+        return value - additive;
+#endif
+    }
+
+    /**
+     * @brief Packed prompt membership plus generated frequency in one arena word.
+     *
+     * Repetition observes the complete prompt and output; OpenAI presence and
+     * frequency observe output only. A reserved positive bit records immutable
+     * prompt membership without a second vocabulary allocation or live ledger.
+     * Generated counts occupy the lower 30 bits and retain the flag on increment.
+     */
+    struct TokenPenaltyHistory
+    {
+        static constexpr int32_t prompt_bit = int32_t{1} << 30;
+        static constexpr int32_t count_mask = prompt_bit - 1;
+        /** @return Generated frequency, excluding immutable prompt membership. */
+        LLAMINAR_SAMPLING_HD static int generatedCount(int32_t encoded) { return encoded & count_mask; }
+        /** @return Whether this token appeared in the admitted prompt. */
+        LLAMINAR_SAMPLING_HD static bool inPrompt(int32_t encoded) { return (encoded & prompt_bit) != 0; }
+        /** @return Whether increment preserves the count and membership fields. */
+        LLAMINAR_SAMPLING_HD static bool canIncrement(int32_t encoded)
+        { return encoded >= 0 && generatedCount(encoded) != count_mask; }
+        /** @return Encoded history with prompt membership set, preserving frequency. */
+        LLAMINAR_SAMPLING_HD static int32_t withPrompt(int32_t encoded) { return encoded | prompt_bit; }
+    };
+
     constexpr int kMaxTopK = 256;
 
     /**
@@ -38,7 +90,7 @@ namespace llaminar2::sampling_math
      * value-owned launch parameters only.
      */
     constexpr int kSpeculativeBatchMaxRows =
-        kDefaultNativeVNNIVerifierRowCapacity - 1;
+        kDefaultNativeQuantisedVerifierRowCapacity - 1;
     constexpr int kSpeculativeBatchMaxOutputTokens =
         kSpeculativeBatchMaxRows + 1;
     constexpr int kSpeculativeBatchMaxStopTokens = 8;
@@ -238,6 +290,108 @@ namespace llaminar2::sampling_math
     static_assert(
         sizeof(MTPFirstTransactionDiagnosticRecord) % sizeof(int32_t) == 0,
         "The arena stores the first-transaction diagnostic as whole INT32 words");
+
+    inline constexpr uint32_t kMTP2CalibrationTailMagic = 0x4D545032u;
+
+    /**
+     * @brief Exact 296-byte Dynamic MTP 2.0 PAV + hop-histogram accumulator
+     *        occupying the unused trailing bytes of `MTPDiagnosticRecordStorage`
+     *        (`3616 + 296 == 3912`, zero extra arena bytes, `PRIV = 0`).
+     *
+     * Populated ONLY when untimed `LLAMINAR_MTP_DEPTH_TRANSACTION_TRACE=1` is
+     * enabled during calibration captures; never touched in production decode.
+     */
+    struct MTP2CalibrationTail
+    {
+        uint32_t magic = 0u;
+        uint32_t tx_count = 0u;
+        uint16_t pav_trials[16] = {};
+        uint16_t pav_accepts[16] = {};
+        uint8_t hop_bin_counts[14][16] = {};
+    };
+    static_assert(sizeof(MTP2CalibrationTail) == 296u);
+    static_assert(std::is_trivially_copyable_v<MTP2CalibrationTail>);
+
+    struct MTPDepthTransactionTraceWithMTP2
+    {
+        MTPDepthTransactionTrace depth_transaction_trace;
+        MTP2CalibrationTail mtp2_calibration;
+    };
+    static_assert(sizeof(MTPDepthTransactionTraceWithMTP2) == sizeof(MTPFirstTransactionDiagnosticRecord));
+
+    /** @brief Mutually exclusive views of the SAME already admitted arena bank.
+     * No mode owns concurrent bytes; capture binds exactly one interpretation.
+     */
+    union alignas(MTPFirstTransactionDiagnosticRecord) MTPDiagnosticRecordStorage
+    {
+        MTPFirstTransactionDiagnosticRecord first_transaction;
+        MTPDepthTransactionTrace depth_transaction_trace;
+        MTPDepthTransactionTraceWithMTP2 trace_with_mtp2;
+        /** @brief Host terminal destination starts the transaction trace view without allocating. */
+        MTPDiagnosticRecordStorage() : trace_with_mtp2{} {}
+    };
+    static_assert(sizeof(MTPDiagnosticRecordStorage) == sizeof(MTPFirstTransactionDiagnosticRecord));
+    static_assert(alignof(MTPDiagnosticRecordStorage) == alignof(MTPFirstTransactionDiagnosticRecord));
+    static_assert(std::is_trivially_copyable_v<MTPDiagnosticRecordStorage>);
+
+    /** @brief Zero the 296-byte MTP 2.0 PAV calibration accumulator (`PRIV = 0`). */
+    LLAMINAR_SAMPLING_HD void clear_mtp2_calibration_tail(MTP2CalibrationTail *tail) noexcept
+    {
+        if (!tail)
+            return;
+        tail->magic = kMTP2CalibrationTailMagic;
+        tail->tx_count = 0u;
+        for (int b = 0; b < 16; ++b)
+        {
+            tail->pav_trials[b] = 0u;
+            tail->pav_accepts[b] = 0u;
+        }
+        for (int h = 0; h < 14; ++h)
+        {
+            for (int b = 0; b < 16; ++b)
+                tail->hop_bin_counts[h][b] = 0u;
+        }
+    }
+
+    /**
+     * @brief Accumulate Track 107 strictly-censored PAV counts + per-hop q-bin
+     *        histograms from `control[Mtp2DraftConfQ0..7]` (`PRIV = 0`).
+     */
+    LLAMINAR_SAMPLING_HD void record_mtp2_calibration_tail(
+        const int *control,
+        int played_depth,
+        int accepted_prefix,
+        MTP2CalibrationTail *tail) noexcept
+    {
+        if (!control || !tail || played_depth <= 0 || played_depth > 15 ||
+            accepted_prefix < 0 || accepted_prefix > played_depth)
+        {
+            return;
+        }
+        tail->magic = kMTP2CalibrationTailMagic;
+        ++tail->tx_count;
+        for (int h = 0; h < played_depth; ++h)
+        {
+            const uint32_t word = static_cast<uint32_t>(
+                control[kDeviceGenerationControlMtp2DraftConfQ0 + (h >> 1)]);
+            const uint32_t q15 = (h & 1) ? ((word >> 16u) & 0xFFFFu) : (word & 0xFFFFu);
+            // q15 in [0..32767] -> 16 equal-width bins [0..15] via >> 11.
+            uint32_t bin = q15 >> 11u;
+            if (bin >= 16u)
+                bin = 15u;
+            const int hop_row = (h < 14) ? h : 13;
+            if (tail->hop_bin_counts[hop_row][bin] < 255u)
+                ++tail->hop_bin_counts[hop_row][bin];
+            // Strict Track 107 censoring: ONLY hops <= accepted_prefix are verified!
+            if (h <= accepted_prefix)
+            {
+                if (tail->pav_trials[bin] < 65535u)
+                    ++tail->pav_trials[bin];
+                if (h < accepted_prefix && tail->pav_accepts[bin] < 65535u)
+                    ++tail->pav_accepts[bin];
+            }
+        }
+    }
 
     /**
      * @brief Return the exact IEEE-754 bit pattern used by sampling math.
@@ -528,6 +682,10 @@ namespace llaminar2::sampling_math
         int demote_zero_accept_rate_ppm = 300'000;
         int demote_acceptance_rate_ppm = 550'000;
         MTPLearnedDepthPolicyContext learned;
+        bool enable_per_hop_stopping = false;
+
+        /** @return Every immutable admission policy field, excluding all live controller state. */
+        bool operator==(const DeviceGenerationPolicy &) const = default;
 
         /**
          * @brief Construct a hard-pinned policy for tests and fixed-depth lanes.
@@ -622,7 +780,8 @@ namespace llaminar2::sampling_math
                 demote_acceptance_rate_ppm >= 0 &&
                 demote_acceptance_rate_ppm <= kRateScale;
             return mode_valid && learned.valid() &&
-                   (!learned.enabled || mode == DeviceGenerationPolicyMode::Dynamic) && minimum_depth > 0 &&
+                   (!learned.enabled || mode == DeviceGenerationPolicyMode::Dynamic) &&
+                   (!enable_per_hop_stopping || mode == DeviceGenerationPolicyMode::Dynamic) && minimum_depth > 0 &&
                    maximum_depth >= minimum_depth &&
                    maximum_depth <= kMaximumSupportedDraftDepth &&
                    initial_depth >= minimum_depth &&
@@ -651,72 +810,11 @@ namespace llaminar2::sampling_math
      * CPU unit tests can exhaustively prove the same state machine without a GPU.
      * The response-token payload lives in a separate persistent arena row.
      */
-    enum DeviceGenerationControlIndex : int
-    {
-        kDeviceGenerationControlOk = 0,
-        kDeviceGenerationControlResponseTokenCount = 1,
-        kDeviceGenerationControlRemainingTokenCount = 2,
-        kDeviceGenerationControlModelStopped = 3,
-        kDeviceGenerationControlRequestComplete = 4,
-        kDeviceGenerationControlTransactionCount = 5,
-        kDeviceGenerationControlNextLeadingCommittedOutputCount = 6,
-        kDeviceGenerationControlTransactionCommitBudget = 7,
-        kDeviceGenerationControlAcceptedSpeculativeTokenCount = 8,
-        kDeviceGenerationControlRejectedTransactionCount = 9,
-        kDeviceGenerationControlConsumedVerifierRowCount = 10,
-        kDeviceGenerationControlErrorCode = 11,
-        /** Total main-graph state rows committed across every transaction. */
-        kDeviceGenerationControlPublishedStateCommitCount = 12,
-        /** Active SWITCH selector and number of speculative comparison rows. */
-        kDeviceGenerationControlCurrentDraftDepth = 13,
-        /** Logical verifier width, including the leading condition row. */
-        kDeviceGenerationControlActiveVerifierRowCount = 14,
-        kDeviceGenerationControlMinimumDraftDepth = 15,
-        kDeviceGenerationControlMaximumDraftDepth = 16,
-        kDeviceGenerationControlDepthPolicyMode = 17,
-        kDeviceGenerationControlDepthWindowSize = 18,
-        kDeviceGenerationControlDepthMinimumSamples = 19,
-        kDeviceGenerationControlDepthCooldownSteps = 20,
-        kDeviceGenerationControlDepthPromoteConsecutiveWindows = 21,
-        kDeviceGenerationControlDepthPromoteFullAcceptRatePPM = 22,
-        kDeviceGenerationControlDepthDemoteZeroAcceptRatePPM = 23,
-        kDeviceGenerationControlDepthDemoteAcceptanceRatePPM = 24,
-        kDeviceGenerationControlDepthStepsSinceChange = 25,
-        kDeviceGenerationControlDepthPromotionStreak = 26,
-        kDeviceGenerationControlDepthWindowVerifierRuns = 27,
-        kDeviceGenerationControlDepthWindowAttemptedTokens = 28,
-        kDeviceGenerationControlDepthWindowAcceptedTokens = 29,
-        kDeviceGenerationControlDepthWindowRejectedTokens = 30,
-        kDeviceGenerationControlDepthWindowRollbacks = 31,
-        kDeviceGenerationControlDepthWindowFullAccepts = 32,
-        kDeviceGenerationControlDepthWindowZeroAccepts = 33,
-        kDeviceGenerationControlDepthWindowAcceptedPrefixSum = 34,
-        kDeviceGenerationControlDepthEvaluatedWindows = 35,
-        kDeviceGenerationControlDepthUpdates = 36,
-        kDeviceGenerationControlDepthPromotions = 37,
-        kDeviceGenerationControlDepthDemotions = 38,
-        kDeviceGenerationControlDepthLastRecommendedDepth = 39,
-        /** Sum of device-selected speculative widths across transactions. */
-        kDeviceGenerationControlAttemptedDraftTokenCount = 40,
-        /** Sum of logical verifier widths, including each condition row. */
-        kDeviceGenerationControlVerifierTokenCount = 41,
-        /** Device-selected draft width of the most recently committed transaction. */
-        kDeviceGenerationControlLastTransactionDraftDepth = 42,
-        /** Response tokens appended by the most recently committed transaction. */
-        kDeviceGenerationControlLastTransactionEmittedTokenCount = 43,
-        /** Number of MoE layers that moved current-batch LLEP payloads. */
-        kDeviceGenerationControlCurrentBatchLLEPMovementLayerCount = 44,
-        /** Number of MoE layers that executed rows away from their static owner. */
-        kDeviceGenerationControlCurrentBatchLLEPNonOwnerAssignmentLayerCount = 45,
-        /** Immutable learned policy keys; observations remain device-owned. */
-        kDeviceGenerationControlLearnedDepthEnabled = 46,
-        kDeviceGenerationControlLearnedDepthBackend = 47,
-        kDeviceGenerationControlLearnedDepthModelClass = 48,
-        kDeviceGenerationControlLearnedDepthVerifyMode = 49,
-        /** Proof that generated rules, including holds, controlled live windows. */
-        kDeviceGenerationControlLearnedDepthMatchedWindows = 50,
-        kDeviceGenerationControlCount = 51,
-    };
+    // The lightweight layout is also consumed by native model-work counters.
+
+
+    static_assert(DeviceGenerationPolicy::kMaximumSupportedDraftDepth <= 15,
+        "Controller transaction trace requires explicit schema expansion beyond four-bit draft depths");
 
     /**
      * @brief Response ownership of verifier row zero at controller admission.
@@ -803,6 +901,10 @@ namespace llaminar2::sampling_math
         InvalidVerifierTransactionIdentity = 13,
         InvalidOrdinarySample = 14,
         InvalidOrdinaryTransition = 15,
+        InvalidContinuation = 16,
+        InvalidRequestSeed = 17, ///< A captured verifier consumed an unadmitted zero seed.
+        ImmutableStorageFailure = 18, ///< Captured immutable RAM/mmap row service failed authenticated native I/O.
+        InvalidDepthTransactionTrace = 19, ///< Diagnostic transaction trace binding/count is malformed or exceeded its bounded bank.
     };
 
     /**
@@ -824,8 +926,8 @@ namespace llaminar2::sampling_math
     struct DeviceGenerationDispatchTicket
     {
         static constexpr uint32_t kMagic = 0x4D545044u; // "MTPD"
-        static constexpr uint32_t kABIVersion = 2u;
-        static constexpr uint32_t kWordCount = 13u;
+        static constexpr uint32_t kABIVersion = 3u;
+        static constexpr uint32_t kWordCount = 14u;
         static constexpr size_t kWireBytes =
             static_cast<size_t>(kWordCount) * sizeof(uint32_t);
 
@@ -850,6 +952,12 @@ namespace llaminar2::sampling_math
          * value to reconstruct response contents or mutate generation state.
          */
         int32_t committed_output_tokens = 0;
+        /**
+         * Immutable 1-bit branch selector for device-resident H-14 prompt-suffix
+         * drafting (`0` = retained neural sidecar branch, `1` = retained zero-sidecar
+         * suffix verifier branch). Exposes no draft tokens or mutable model state.
+         */
+        int32_t next_suffix_active = 0;
 
         /** @brief Reconstruct the request epoch without relying on host layout. */
         LLAMINAR_SAMPLING_HD uint64_t sessionEpoch() const
@@ -874,10 +982,10 @@ namespace llaminar2::sampling_math
         /**
          * @brief Authenticate this snapshot against the active request owner.
          *
-         * A transaction count of zero is valid immediately after admission but
-         * is never sufficient to schedule a continuation.  Callers observing a
-         * completed first transaction additionally require a strictly positive
-         * count before choosing a graph branch.
+         * Transaction zero is the fresh native admission snapshot. Only an
+         * explicitly authenticated ContinueResponse start may select its first
+         * retained branch from that ticket. Ordinary completed-transaction
+         * observers require strictly positive contiguous ordinals.
          */
         LLAMINAR_SAMPLING_HD bool matchesLifecycle(
             uint64_t expected_session_epoch,
@@ -890,7 +998,8 @@ namespace llaminar2::sampling_math
                    (complete == 0 || complete == 1) &&
                    transaction_count >= 0 && next_draft_depth >= 0 &&
                    maintenance_due >= 0 && maintenance_due <= 1 &&
-                   committed_output_tokens >= 0;
+                   committed_output_tokens >= 0 &&
+                   (next_suffix_active == 0 || next_suffix_active == 1);
         }
 
         /** @brief Compare only fields that must agree across mirrored ranks. */
@@ -903,13 +1012,52 @@ namespace llaminar2::sampling_math
                    error_code == other.error_code &&
                    maintenance_due == other.maintenance_due &&
                    committed_output_tokens ==
-                       other.committed_output_tokens;
+                       other.committed_output_tokens &&
+                   next_suffix_active == other.next_suffix_active;
         }
     };
 
     static_assert(
         sizeof(DeviceGenerationDispatchTicket) ==
         DeviceGenerationDispatchTicket::kWireBytes);
+
+    /**
+     * @brief Compare every immutable depth-policy word with its admitted value.
+     * @param control Resident or terminal controller row; never null.
+     * @param policy Immutable request policy to authenticate.
+     * @return Whether continuation and terminal publication retain that policy.
+     */
+    LLAMINAR_SAMPLING_HD bool device_generation_policy_matches(
+        const int *control, const DeviceGenerationPolicy &policy)
+    {
+        return control[kDeviceGenerationControlDepthPolicyMode] == static_cast<int>(policy.mode) &&
+            control[kDeviceGenerationControlInitialDraftDepth] == policy.initial_depth &&
+            control[kDeviceGenerationControlMinimumDraftDepth] == policy.minimum_depth &&
+            control[kDeviceGenerationControlMaximumDraftDepth] == policy.maximum_depth &&
+            control[kDeviceGenerationControlDepthWindowSize] == policy.window_size &&
+            control[kDeviceGenerationControlDepthMinimumSamples] == policy.minimum_samples &&
+            control[kDeviceGenerationControlDepthCooldownSteps] == policy.cooldown_steps &&
+            control[kDeviceGenerationControlDepthPromoteConsecutiveWindows] == policy.promote_consecutive_windows &&
+            control[kDeviceGenerationControlDepthPromoteFullAcceptRatePPM] == policy.promote_full_accept_rate_ppm &&
+            control[kDeviceGenerationControlDepthDemoteZeroAcceptRatePPM] == policy.demote_zero_accept_rate_ppm &&
+            control[kDeviceGenerationControlDepthDemoteAcceptanceRatePPM] == policy.demote_acceptance_rate_ppm &&
+            control[kDeviceGenerationControlLearnedDepthEnabled] == static_cast<int>(policy.learned.enabled) &&
+            control[kDeviceGenerationControlLearnedDepthBackend] == static_cast<int>(policy.learned.backend) &&
+            control[kDeviceGenerationControlLearnedDepthModelClass] == static_cast<int>(policy.learned.model_class) &&
+            control[kDeviceGenerationControlLearnedDepthVerifyMode] == static_cast<int>(policy.learned.verify_mode) &&
+            control[kDeviceGenerationControlLearnedScopeWidthPolicy] == static_cast<int>(policy.learned.scope.verifier_width_policy) &&
+            control[kDeviceGenerationControlLearnedScopeTPWidth] == static_cast<int>(policy.learned.scope.tp_width) &&
+            control[kDeviceGenerationControlLearnedScopePPStages] == static_cast<int>(policy.learned.scope.pp_stages) &&
+            control[kDeviceGenerationControlLearnedScopeRetainedDepth] == static_cast<int>(policy.learned.scope.retained_depth) &&
+            control[kDeviceGenerationControlLearnedScopeHiddenDim] == static_cast<int>(policy.learned.scope.hidden_dim) &&
+            control[kDeviceGenerationControlLearnedScopeMainLayers] == static_cast<int>(policy.learned.scope.main_layers) &&
+            control[kDeviceGenerationControlLearnedScopeExpertCount] == static_cast<int>(policy.learned.scope.expert_count) &&
+            control[kDeviceGenerationControlLearnedScopeExpertsPerToken] == static_cast<int>(policy.learned.scope.experts_per_token) &&
+            control[kDeviceGenerationControlLearnedScopeComputeCapabilityMajor] == policy.learned.scope.compute_capability_major &&
+            control[kDeviceGenerationControlLearnedScopeComputeCapabilityMinor] == policy.learned.scope.compute_capability_minor &&
+            control[kDeviceGenerationControlMtp2PerHopStopEnabled] ==
+                ((policy.mode == DeviceGenerationPolicyMode::Dynamic && policy.enable_per_hop_stopping) ? 1 : 0);
+    }
 
     /**
      * @brief Initialize the stable identity of a host-scheduling ticket.
@@ -942,6 +1090,7 @@ namespace llaminar2::sampling_math
             static_cast<int32_t>(DeviceGenerationError::InvalidInitialization);
         ticket->maintenance_due = 0;
         ticket->committed_output_tokens = 0;
+        ticket->next_suffix_active = 0;
         return true;
     }
 
@@ -1073,7 +1222,8 @@ namespace llaminar2::sampling_math
     LLAMINAR_SAMPLING_HD bool publish_device_generation_dispatch_ticket(
         int *control,
         const uint32_t *maintenance_due,
-        DeviceGenerationDispatchTicket *ticket)
+        DeviceGenerationDispatchTicket *ticket,
+        const uint32_t *next_suffix_active = nullptr)
     {
         if (!control || !ticket || !ticket->hasValidABI())
             return false;
@@ -1096,6 +1246,8 @@ namespace llaminar2::sampling_math
         ticket->maintenance_due = due <= 1u ? static_cast<int32_t>(due) : 0;
         ticket->committed_output_tokens =
             control[kDeviceGenerationControlResponseTokenCount];
+        const uint32_t suffix_flag = next_suffix_active ? *next_suffix_active : 0u;
+        ticket->next_suffix_active = (suffix_flag != 0u) ? 1 : 0;
         return true;
     }
 
@@ -1114,6 +1266,9 @@ namespace llaminar2::sampling_math
      * @param initial_leading_row_disposition Whether verifier row zero is a new
      *        response token or an already-emitted correction carried from the
      *        preceding controller.
+     * @param initialization Request identity and explicit fresh/continuation
+     *        boundary. A continuation preserves only device-owned learner state;
+     *        response and reporting counters restart for the next publication.
      * @return true when the initialized controller is valid.
      */
     LLAMINAR_SAMPLING_HD bool initialize_device_generation_control(
@@ -1123,15 +1278,76 @@ namespace llaminar2::sampling_math
         int *control,
         DeviceGenerationLeadingRowDisposition
             initial_leading_row_disposition =
-                DeviceGenerationLeadingRowDisposition::PendingResponse)
+                DeviceGenerationLeadingRowDisposition::PendingResponse,
+        const DeviceGenerationInitialization &initialization = {})
     {
         if (!control)
             return false;
 
-        for (int i = 0; i < kDeviceGenerationControlCount; ++i)
-            control[i] = 0;
+        // Prefill is a real native forward before response admission. Its
+        // first error belongs to the request, not the response window; only
+        // the ordered request reset may clear it under this explicit policy.
+        if (initialization.forward_failure_policy ==
+                DeviceGenerationForwardFailurePolicy::PreserveUntilRequestReset &&
+            control[kDeviceGenerationControlErrorCode] !=
+                static_cast<int>(DeviceGenerationError::None))
+            return fail_device_generation_control(control, DeviceGenerationError::InvalidInitialization);
 
-        if (max_new_tokens < 0 ||
+        const bool continuing = initialization.kind == DeviceGenerationAdmissionKind::ContinueResponse;
+        if (continuing)
+        {
+            if (max_new_tokens <= 0 || response_capacity <= 0 || max_new_tokens > response_capacity ||
+                !valid_device_generation_leading_row_disposition(initial_leading_row_disposition))
+                return fail_device_generation_control(control, DeviceGenerationError::InvalidInitialization);
+            // Neither a new epoch nor an unfinished/EOS/failed controller may
+            // borrow adaptation from a previous response. Check before writes.
+            if (!initialization.valid() ||
+                !initialization.prior_tickets->matchesLifecycle(
+                    initialization.session_epoch, initialization.workspace_generation) ||
+                depth_policy.isForwardOnly() ||
+                control[kDeviceGenerationControlOk] != 1 ||
+                control[kDeviceGenerationControlRequestComplete] != 1 ||
+                control[kDeviceGenerationControlModelStopped] != 0 ||
+                control[kDeviceGenerationControlErrorCode] != static_cast<int>(DeviceGenerationError::None) ||
+                control[kDeviceGenerationControlRemainingTokenCount] != 0 ||
+                control[kDeviceGenerationControlTransactionCommitBudget] != 0 ||
+                control[kDeviceGenerationControlTransactionCount] <= 0)
+                return fail_device_generation_control(control, DeviceGenerationError::InvalidContinuation);
+            if (!depth_policy.valid() || !device_generation_policy_matches(control, depth_policy) ||
+                control[kDeviceGenerationControlCurrentDraftDepth] < depth_policy.minimum_depth ||
+                control[kDeviceGenerationControlCurrentDraftDepth] > depth_policy.maximum_depth)
+                return fail_device_generation_control(control, DeviceGenerationError::InvalidDepthPolicy);
+        }
+        for (int i = 0; i < kDeviceGenerationControlCount; ++i)
+        {
+            // Partial observations, cooldown, hysteresis and the current
+            // selector span response windows. Reporting counters do not: the
+            // terminal consumer adds each window exactly once to PerfStats.
+            const bool learner_word = i == kDeviceGenerationControlCurrentDraftDepth ||
+                i == kDeviceGenerationControlDepthLastRecommendedDepth ||
+                (i >= kDeviceGenerationControlDepthStepsSinceChange &&
+                 i <= kDeviceGenerationControlDepthWindowAcceptedPrefixSum) ||
+                (i >= kDeviceGenerationControlDepthUtilityPhase &&
+                 i <= kDeviceGenerationControlDepthUtilityWindowEmitted) ||
+                (i >= kDeviceGenerationControlMtp2PrefixHist0 &&
+                 i <= kDeviceGenerationControlMtp2PrefixHist7) ||
+                (i >= kDeviceGenerationControlMtp2EmaLBits &&
+                 i <= kDeviceGenerationControlMtp2LambdaBits);
+            // Fixed-head and adaptive PLE perform real native prefill before the first
+            // response admission. Its request-reset owner already cleared these
+            // observations. Keep that initial work once; continuation windows
+            // restart observations so prior terminal totals are never added twice.
+            const bool pre_response_lookup =
+                !continuing &&
+                initialization.forward_failure_policy ==
+                    DeviceGenerationForwardFailurePolicy::PreserveUntilRequestReset &&
+                i >= kDeviceGenerationControlFixedHeadCallsLow &&
+                i <= kDeviceGenerationControlAdaptiveFailedFramesHigh;
+            if ((!continuing || !learner_word) && !pre_response_lookup)
+                control[i] = 0;
+        }
+
+        if (!initialization.valid() || max_new_tokens < 0 ||
             response_capacity <= 0 ||
             max_new_tokens > response_capacity)
         {
@@ -1158,13 +1374,17 @@ namespace llaminar2::sampling_math
 
         control[kDeviceGenerationControlOk] = 1;
         control[kDeviceGenerationControlRemainingTokenCount] = max_new_tokens;
+        // Explicit forced output may advance the logical-sequence mailbox
+        // between publications. Its admitted condition owns this boundary;
+        // the previous response's carry bit is not a second mailbox authority.
         control[kDeviceGenerationControlNextLeadingCommittedOutputCount] =
             initial_leading_committed_output_count;
-        control[kDeviceGenerationControlCurrentDraftDepth] =
-            depth_policy.initial_depth;
+        if (!continuing)
+            control[kDeviceGenerationControlCurrentDraftDepth] = depth_policy.initial_depth;
+        control[kDeviceGenerationControlInitialDraftDepth] = depth_policy.initial_depth;
         control[kDeviceGenerationControlActiveVerifierRowCount] =
             depth_policy.isOrdinary() || depth_policy.isForwardOnly()
-                ? 0 : depth_policy.initial_depth + 1;
+                ? 0 : control[kDeviceGenerationControlCurrentDraftDepth] + 1;
         control[kDeviceGenerationControlMinimumDraftDepth] =
             depth_policy.minimum_depth;
         control[kDeviceGenerationControlMaximumDraftDepth] =
@@ -1185,15 +1405,151 @@ namespace llaminar2::sampling_math
             depth_policy.demote_zero_accept_rate_ppm;
         control[kDeviceGenerationControlDepthDemoteAcceptanceRatePPM] =
             depth_policy.demote_acceptance_rate_ppm;
-        control[kDeviceGenerationControlDepthStepsSinceChange] =
-            depth_policy.cooldown_steps;
-        control[kDeviceGenerationControlDepthLastRecommendedDepth] =
-            depth_policy.initial_depth;
+        if (!continuing)
+        {
+            control[kDeviceGenerationControlDepthStepsSinceChange] = depth_policy.cooldown_steps;
+            control[kDeviceGenerationControlDepthLastRecommendedDepth] = depth_policy.initial_depth;
+        }
         control[kDeviceGenerationControlLearnedDepthEnabled] = depth_policy.learned.enabled ? 1 : 0;
         control[kDeviceGenerationControlLearnedDepthBackend] = static_cast<int>(depth_policy.learned.backend);
         control[kDeviceGenerationControlLearnedDepthModelClass] = static_cast<int>(depth_policy.learned.model_class);
         control[kDeviceGenerationControlLearnedDepthVerifyMode] = static_cast<int>(depth_policy.learned.verify_mode);
+        control[kDeviceGenerationControlLearnedScopeWidthPolicy] = static_cast<int>(depth_policy.learned.scope.verifier_width_policy);
+        control[kDeviceGenerationControlLearnedScopeTPWidth] = static_cast<int>(depth_policy.learned.scope.tp_width);
+        control[kDeviceGenerationControlLearnedScopePPStages] = static_cast<int>(depth_policy.learned.scope.pp_stages);
+        control[kDeviceGenerationControlLearnedScopeRetainedDepth] = static_cast<int>(depth_policy.learned.scope.retained_depth);
+        control[kDeviceGenerationControlLearnedScopeHiddenDim] = static_cast<int>(depth_policy.learned.scope.hidden_dim);
+        control[kDeviceGenerationControlLearnedScopeMainLayers] = static_cast<int>(depth_policy.learned.scope.main_layers);
+        control[kDeviceGenerationControlLearnedScopeExpertCount] = static_cast<int>(depth_policy.learned.scope.expert_count);
+        control[kDeviceGenerationControlLearnedScopeExpertsPerToken] = static_cast<int>(depth_policy.learned.scope.experts_per_token);
+        control[kDeviceGenerationControlLearnedScopeComputeCapabilityMajor] = depth_policy.learned.scope.compute_capability_major;
+        control[kDeviceGenerationControlLearnedScopeComputeCapabilityMinor] = depth_policy.learned.scope.compute_capability_minor;
+
+        // Initialize Dynamic MTP 2.0 (Regime B) per-transaction and renewal-rate state.
+        control[kDeviceGenerationControlMtp2SurvivalBits] = mtp2::floatToWord(1.0f);
+        control[kDeviceGenerationControlMtp2PerHopContinueFlag] =
+            depth_policy.isOrdinary() || depth_policy.isForwardOnly() ? 0 : 1;
+        control[kDeviceGenerationControlMtp2IssuedDraftCount] = 0;
+        control[kDeviceGenerationControlMtp2PerHopStopEnabled] =
+            (depth_policy.mode == DeviceGenerationPolicyMode::Dynamic &&
+             depth_policy.enable_per_hop_stopping)
+                ? 1
+                : 0;
+        if (!continuing)
+        {
+            mtp2::MTPPrefixHistogram32B::clear(
+                control + kDeviceGenerationControlMtp2PrefixHist0);
+            const int mtp2_idx = mtp2::selectGeneratedMTPDynamicPolicy2Index(
+                depth_policy.learned.backend,
+                depth_policy.learned.model_class,
+                depth_policy.learned.verify_mode,
+                depth_policy.learned.scope.verifier_width_policy,
+                depth_policy.learned.scope.tp_width,
+                depth_policy.learned.scope.pp_stages);
+            const float raw_lambda = mtp2::lookupGeneratedMTP2InitialLambda(mtp2_idx);
+            const float init_lambda = raw_lambda > 0.0f ? raw_lambda : 0.00025f;
+            const float raw_prior = mtp2::lookupGeneratedMTP2PriorTokens(mtp2_idx);
+            const float prior_l = raw_prior > 0.0f ? raw_prior : 4.0f;
+            const float prior_t = mtp2::mtp2DivRn(prior_l, init_lambda);
+            control[kDeviceGenerationControlMtp2EmaLBits] = mtp2::floatToWord(prior_l);
+            control[kDeviceGenerationControlMtp2EmaTBits] = mtp2::floatToWord(prior_t);
+            control[kDeviceGenerationControlMtp2LambdaBits] = mtp2::floatToWord(init_lambda);
+        }
+
         return true;
+    }
+
+    /**
+     * @brief Resolve the immutable Dynamic MTP 2.0 profile index from a resident
+     *        generation controller row (`PRIV = 0`, pure scalar return).
+     */
+    LLAMINAR_SAMPLING_HD int
+    resolve_device_generation_mtp2_policy_index(const int *control) noexcept
+    {
+        return mtp2::selectGeneratedMTPDynamicPolicy2Index(
+            static_cast<MTPDepthPolicyBackend>(control[kDeviceGenerationControlLearnedDepthBackend]),
+            static_cast<MTPDepthPolicyModelClass>(control[kDeviceGenerationControlLearnedDepthModelClass]),
+            static_cast<MTPVerifyMode>(control[kDeviceGenerationControlLearnedDepthVerifyMode]),
+            static_cast<MTPVerifierPhysicalWidthPolicy>(
+                control[kDeviceGenerationControlLearnedScopeWidthPolicy]),
+            control[kDeviceGenerationControlLearnedScopeTPWidth],
+            control[kDeviceGenerationControlLearnedScopePPStages]);
+    }
+
+    /**
+     * @brief Execute Track 106 per-hop confidence stopping right after draft
+     *        hop `draft_slot` (`0..14`) publishes its token (`PRIV = 0`).
+     *
+     * Always stores packed Q15 confidence in `DraftConfQ0..7` for terminal
+     * calibration telemetry (including `Fixed` mode `fixed_d15` capture).
+     * In `Dynamic` mode, updates `S_{d+1} = S_d * phi(q_d)`, compares against
+     * `lambda * c_d`, and publishes `PerHopContinueFlag`, `IssuedDraftCount`,
+     * `CurrentDraftDepth`, and `ActiveVerifierRowCount` without host syncs.
+     */
+    LLAMINAR_DEPTH_CONTROL_HD bool mtp2_after_draft_hop_device(
+        int draft_slot,
+        float confidence_q,
+        int *control) noexcept
+    {
+        if (!control || control[kDeviceGenerationControlOk] == 0 ||
+            draft_slot < 0 || draft_slot >= static_cast<int>(mtp2::kMaxDraftDepth))
+        {
+            return false;
+        }
+        // Pack Q15 confidence into the 8-word (16 x uint16) telemetry bank.
+        const uint32_t u_slot = static_cast<uint32_t>(draft_slot);
+        const uint32_t q_word_idx =
+            static_cast<uint32_t>(kDeviceGenerationControlMtp2DraftConfQ0) + (u_slot >> 1u);
+        const uint32_t q_shift = (u_slot & 1u) ? 16u : 0u;
+        const uint32_t q15 = static_cast<uint32_t>(mtp2::packConfidenceQ15(confidence_q));
+        const uint32_t prev_packed = static_cast<uint32_t>(control[q_word_idx]);
+        control[q_word_idx] = static_cast<int32_t>(
+            (prev_packed & ~(0xFFFFu << q_shift)) | (q15 << q_shift));
+
+        if (control[kDeviceGenerationControlDepthPolicyMode] !=
+            static_cast<int>(DeviceGenerationPolicyMode::Dynamic))
+        {
+            return true;
+        }
+
+        const uint32_t issued = u_slot + 1u;
+        const uint32_t min_d = static_cast<uint32_t>(
+            control[kDeviceGenerationControlMinimumDraftDepth] > 0
+                ? control[kDeviceGenerationControlMinimumDraftDepth]
+                : 1);
+        const uint32_t max_d = static_cast<uint32_t>(
+            control[kDeviceGenerationControlMaximumDraftDepth] > 0
+                ? control[kDeviceGenerationControlMaximumDraftDepth]
+                : 1);
+
+        float survival = (draft_slot == 0)
+            ? 1.0f
+            : mtp2::wordToFloat(control[kDeviceGenerationControlMtp2SurvivalBits]);
+        const float lambda =
+            mtp2::wordToFloat(control[kDeviceGenerationControlMtp2LambdaBits]);
+        const int mtp2_idx = resolve_device_generation_mtp2_policy_index(control);
+        const float calibrated_p = mtp2::lookupGeneratedMTP2PAV(mtp2_idx, confidence_q);
+        const float cut_us = mtp2::lookupGeneratedMTP2Cut(mtp2_idx, issued);
+        const bool cont = mtp2::afterDraftHopScalar(
+            issued, min_d, max_d, calibrated_p, lambda, cut_us, survival);
+
+        control[kDeviceGenerationControlMtp2SurvivalBits] = mtp2::floatToWord(survival);
+        control[kDeviceGenerationControlMtp2IssuedDraftCount] = static_cast<int>(issued);
+        control[kDeviceGenerationControlMtp2PerHopContinueFlag] = cont ? 1 : 0;
+        if (control[kDeviceGenerationControlMtp2PerHopStopEnabled] != 0)
+        {
+            // Advance selector to `issued + 1` when continuing so CUDA's per-slot
+            // `IfDeviceSelectorAtLeast(slot + 1)` conditional node admits the next
+            // draft slot; freeze at `issued` when stopping so all remaining slots
+            // are skipped on device and verifier_preparation consumes exact `issued`.
+            const uint32_t next_selector_raw = cont ? (issued + 1u) : issued;
+            const uint32_t next_selector = next_selector_raw < min_d
+                ? min_d
+                : (next_selector_raw > max_d ? max_d : next_selector_raw);
+            control[kDeviceGenerationControlCurrentDraftDepth] = static_cast<int>(next_selector);
+            control[kDeviceGenerationControlActiveVerifierRowCount] = static_cast<int>(issued + 1u);
+        }
+        return cont;
     }
 
     /**
@@ -1528,7 +1884,7 @@ namespace llaminar2::sampling_math
             return fail_device_generation_control(control, DeviceGenerationError::InvalidOrdinarySample);
         }
         int32_t *const count = history.counts + request * history.request_stride + sampled;
-        if (*count < 0 || *count == INT32_MAX)
+        if (!TokenPenaltyHistory::canIncrement(*count))
         {
             frontier.publication_ok_flags[request] = 0;
             return fail_device_generation_control(control, DeviceGenerationError::InvalidOrdinarySample);
@@ -1644,21 +2000,113 @@ namespace llaminar2::sampling_math
                static_cast<int64_t>(denominator) * threshold_ppm;
     }
 
+    /** @brief Consume exactly the real controller's R/A/Z/F window.
+     * @param control Sole resident row.
+     */
+    LLAMINAR_DEPTH_CONTROL_HD void consume_device_generation_depth_window(int *control)
+    {
+        for (int i = kDeviceGenerationControlDepthWindowVerifierRuns;
+             i <= kDeviceGenerationControlDepthWindowAcceptedPrefixSum; ++i) control[i] = 0;
+    }
+
+    /** @brief Apply one actual selector change without inventing a second parent.
+     * @param next Depth selected by the actual parent plus reversible gate.
+     * @param current Selector used for the just-committed transaction.
+     * @param control Sole resident selector and reporting bank.
+     */
+    LLAMINAR_DEPTH_CONTROL_HD void apply_device_generation_depth_change(int next, int current, int *control)
+    {
+        if (next == current) return;
+        control[kDeviceGenerationControlCurrentDraftDepth] = next;
+        control[kDeviceGenerationControlActiveVerifierRowCount] = next + 1;
+        control[kDeviceGenerationControlDepthStepsSinceChange] = 0;
+        ++control[kDeviceGenerationControlDepthUpdates];
+        if (next > current) ++control[kDeviceGenerationControlDepthPromotions];
+        else ++control[kDeviceGenerationControlDepthDemotions];
+    }
+
+    /**
+     * @brief Validate the existing eligible bank before any append can mutate it.
+     * @param current Positive current depth shared by all observations in this window.
+     * @param accepted_prefix Validated next eligible prefix, within the current depth.
+     * @param control Sole canonical row; this helper performs no writes.
+     * @return Whether prior counts are possible and every next increment fits.
+     *
+     * R/A/Z/F must describe one integer prefix population, not merely individually
+     * bounded words. Checked widened arithmetic proves attempted=R*depth,
+     * accepted+rejected=attempted, prefixSum=accepted, and the nonzero/nonfull
+     * interior bounds. A rollback cannot belong to a full prefix. Valid R below
+     * INT32_MAX also reserves one increment for rollback/full/zero counts. Keep
+     * these temporary scalar checks before learned-scope/gate temporaries become
+     * live; no array, model state, cost profile, allocation or transfer is used.
+     */
+    LLAMINAR_DEPTH_CONTROL_HD bool valid_device_generation_prior_depth_window(
+        int current, int accepted_prefix, const int *control)
+    {
+        if (!control || current <= 0 || current > DeviceGenerationPolicy::kMaximumSupportedDraftDepth ||
+            accepted_prefix < 0 || accepted_prefix > current)
+            return false;
+        for (int word = kDeviceGenerationControlDepthWindowVerifierRuns;
+             word <= kDeviceGenerationControlDepthWindowAcceptedPrefixSum; ++word)
+            if (control[word] < 0) return false;
+        if (control[kDeviceGenerationControlDepthStepsSinceChange] < 0 ||
+            control[kDeviceGenerationControlDepthStepsSinceChange] == INT32_MAX ||
+            control[kDeviceGenerationControlDepthWindowVerifierRuns] == INT32_MAX)
+            return false;
+        const int64_t runs = control[kDeviceGenerationControlDepthWindowVerifierRuns];
+        const int64_t accepted = control[kDeviceGenerationControlDepthWindowAcceptedTokens];
+        const int64_t full = control[kDeviceGenerationControlDepthWindowFullAccepts];
+        const int64_t zero = control[kDeviceGenerationControlDepthWindowZeroAccepts];
+        if (control[kDeviceGenerationControlDepthWindowAttemptedTokens] != runs * current ||
+            accepted + control[kDeviceGenerationControlDepthWindowRejectedTokens] !=
+                control[kDeviceGenerationControlDepthWindowAttemptedTokens] ||
+            control[kDeviceGenerationControlDepthWindowAcceptedPrefixSum] != accepted ||
+            full + zero > runs ||
+            control[kDeviceGenerationControlDepthWindowRollbacks] > runs - full)
+            return false;
+        const int64_t interior = runs - full - zero;
+        const int64_t interior_accepted = accepted - full * current;
+        if ((current == 1 && (interior != 0 || accepted != full)) ||
+            (current > 1 && (interior_accepted < interior ||
+                interior_accepted > (current - 1) * interior)))
+            return false;
+        return control[kDeviceGenerationControlDepthWindowAttemptedTokens] <= INT32_MAX - current &&
+            accepted <= INT32_MAX - accepted_prefix &&
+            control[kDeviceGenerationControlDepthWindowRejectedTokens] <= INT32_MAX - (current - accepted_prefix) &&
+            control[kDeviceGenerationControlDepthWindowAcceptedPrefixSum] <= INT32_MAX - accepted_prefix;
+    }
+
     /**
      * @brief Record one verifier outcome and publish the next device depth.
      *
      * The transition intentionally uses only integer counters. Fixed mode does
      * no adaptive bookkeeping. Observe mode evaluates the same windows and
      * records `LastRecommendedDepth` while retaining the active selector.
-     * Dynamic mode applies one-step promotion/demotion with cooldown and
-     * promotion hysteresis. The complete policy state remains in this row and
-     * is consumed by the next native SWITCH iteration without host polling.
+     * On a measured scope Dynamic ranks every admitted depth using exact
+     * same-exposure prefix bounds and runs actual reversible trials in either
+     * direction after admitted same-target confirmation across disjoint completed
+     * windows. Word39/26 project that target/streak only on this measured path;
+     * other scopes retain their declared learned/generic history meanings.
+     * Pending completion precedes the parent/cooldown and
+     * remains sole comparison owner until its minimum target sample completes.
+     * Complete policy state remains in this row and is consumed by the next
+     * native SWITCH iteration without host polling.
+     * @param accepted_prefix Actual accepted speculative prefix at the active depth.
+     * @param rollback Actual response transaction rollback observation.
+     * @param budget_limited Excludes clipped transactions from eligible evidence.
+     * @param control Sole mutable generation-controller row.
+     * @param publication Actual validated output/state publication at this commit.
+     * @return False after terminally invalidating a malformed controller.
      */
-    LLAMINAR_SAMPLING_HD bool record_device_generation_depth_observation(
+    // Keep the resident controller in its caller: an outlined GPU helper must
+    // preserve callee-saved registers, which can spill even when its arithmetic
+    // fits in registers. This changes no validation or integer reduction order.
+    LLAMINAR_DEPTH_CONTROL_HD bool record_device_generation_depth_observation(
         int accepted_prefix,
         bool rollback,
         bool budget_limited,
-        int *control)
+        int *control,
+        const MTPPublicationWitness &publication)
     {
         if (!control || control[kDeviceGenerationControlOk] == 0)
             return false;
@@ -1680,9 +2128,15 @@ namespace llaminar2::sampling_math
                 control,
                 DeviceGenerationError::InvalidDepthPolicy);
         }
+        if (!publication.valid() || publication.newlyEmittedTokens() !=
+                static_cast<uint32_t>(control[kDeviceGenerationControlLastTransactionEmittedTokenCount]))
+            return fail_device_generation_control(control, DeviceGenerationError::InvalidCompactOutcome);
         if (mode == static_cast<int>(DeviceGenerationPolicyMode::Fixed) ||
-            budget_limited)
+            budget_limited || publication.modelStopped())
         {
+            control[kDeviceGenerationControlMtp2SurvivalBits] = mtp2::floatToWord(1.0f);
+            control[kDeviceGenerationControlMtp2PerHopContinueFlag] = 1;
+            control[kDeviceGenerationControlMtp2IssuedDraftCount] = 0;
             return true;
         }
 
@@ -1691,6 +2145,130 @@ namespace llaminar2::sampling_math
             return fail_device_generation_control(
                 control,
                 DeviceGenerationError::InvalidVerifierCounts);
+        }
+
+        // This exact publication identity establishes the population to which
+        // prefix truncation bounds apply. Stops and clipped work were excluded
+        // above; physical output/cost accounting still includes those outcomes.
+        if (publication.publishedStateTokens() != static_cast<uint32_t>(accepted_prefix + 1))
+            return fail_device_generation_control(control, DeviceGenerationError::InvalidVerifierCounts);
+
+        // Validate prior window counters BEFORE mutating any MTP 2.0 or window
+        // telemetry word so corrupted state fails fatally with zero mutation.
+        if (!valid_device_generation_prior_depth_window(current, accepted_prefix, control))
+            return fail_device_generation_control(control, DeviceGenerationError::InvalidDepthPolicy);
+
+        // Track 105 & 106 unified update: record exact 32B prefix histogram and
+        // update online ratio-of-EMAs renewal rate lambda = EMA(L)/EMA(T).
+        const int mtp2_issued = control[kDeviceGenerationControlMtp2IssuedDraftCount];
+        const int played_depth = (mtp2_issued > 0 && mtp2_issued <= maximum) ? mtp2_issued : current;
+        mtp2::MTPPrefixHistogram32B::record(
+            control + kDeviceGenerationControlMtp2PrefixHist0,
+            static_cast<uint32_t>(accepted_prefix));
+        {
+            const int mtp2_idx = resolve_device_generation_mtp2_policy_index(control);
+            const float cost_us = mtp2::lookupGeneratedMTP2TransactionCostUs(
+                mtp2_idx, static_cast<uint32_t>(played_depth));
+            const float ema_eta = mtp2::lookupGeneratedMTP2EmaEta(mtp2_idx);
+            if (cost_us > 0.0f)
+            {
+                float ema_l = mtp2::wordToFloat(control[kDeviceGenerationControlMtp2EmaLBits]);
+                float ema_t = mtp2::wordToFloat(control[kDeviceGenerationControlMtp2EmaTBits]);
+                const float new_lambda = mtp2::updateRenewalRateEMA(
+                    ema_l, ema_t,
+                    static_cast<float>(accepted_prefix + 1),
+                    cost_us, ema_eta);
+                control[kDeviceGenerationControlMtp2EmaLBits] = mtp2::floatToWord(ema_l);
+                control[kDeviceGenerationControlMtp2EmaTBits] = mtp2::floatToWord(ema_t);
+                if (new_lambda > 0.0f)
+                    control[kDeviceGenerationControlMtp2LambdaBits] = mtp2::floatToWord(new_lambda);
+            }
+        }
+        // Reset per-hop transaction state for the upcoming transaction.
+        control[kDeviceGenerationControlMtp2SurvivalBits] = mtp2::floatToWord(1.0f);
+        control[kDeviceGenerationControlMtp2PerHopContinueFlag] = 1;
+        control[kDeviceGenerationControlMtp2IssuedDraftCount] = 0;
+
+        // When per-hop Dynamic MTP 2.0 drove this transaction (Regime B: CUDA
+        // native conditional loop), record transaction telemetry, consume the
+        // per-transaction window so DeviceGenerationContract runs < window_size
+        // holds strictly, and reset CurrentDraftDepth to the admitted envelope
+        // cap for the next transaction's hop-0 entry.
+        if (mode == static_cast<int>(DeviceGenerationPolicyMode::Dynamic) &&
+            control[kDeviceGenerationControlMtp2PerHopStopEnabled] != 0 &&
+            mtp2_issued > 0)
+        {
+            const int prev_rec = control[kDeviceGenerationControlDepthLastRecommendedDepth];
+            ++control[kDeviceGenerationControlDepthEvaluatedWindows];
+            if (prev_rec > 0 && played_depth != prev_rec)
+            {
+                ++control[kDeviceGenerationControlDepthUpdates];
+                if (played_depth > prev_rec)
+                    ++control[kDeviceGenerationControlDepthPromotions];
+                else
+                    ++control[kDeviceGenerationControlDepthDemotions];
+                control[kDeviceGenerationControlDepthStepsSinceChange] = 0;
+            }
+            else
+            {
+                ++control[kDeviceGenerationControlDepthStepsSinceChange];
+            }
+            control[kDeviceGenerationControlDepthLastRecommendedDepth] = played_depth;
+            consume_device_generation_depth_window(control);
+            control[kDeviceGenerationControlCurrentDraftDepth] = maximum;
+            control[kDeviceGenerationControlActiveVerifierRowCount] = maximum + 1;
+            return true;
+        }
+
+        // Regime A Dynamic MTP 2.0 (ROCm HostScheduledCapturedTransactions and
+        // TieredOverlay exact-row families where mid-transaction conditionals
+        // are absent): exact 32B prefix-histogram counterfactual repricing +
+        // Kaplan-Meier tail over the exact hardware cost ledger (`PRIV = 0`).
+        if (mode == static_cast<int>(DeviceGenerationPolicyMode::Dynamic) &&
+            control[kDeviceGenerationControlLearnedDepthEnabled] != 0 &&
+            control[kDeviceGenerationControlMtp2PerHopStopEnabled] == 0)
+        {
+            const int mtp2_idx = resolve_device_generation_mtp2_policy_index(control);
+            if (mtp2_idx >= 0)
+            {
+                ++control[kDeviceGenerationControlDepthWindowVerifierRuns];
+                control[kDeviceGenerationControlDepthWindowAttemptedTokens] += current;
+                control[kDeviceGenerationControlDepthWindowAcceptedTokens] += accepted_prefix;
+                control[kDeviceGenerationControlDepthWindowRejectedTokens] += current - accepted_prefix;
+                control[kDeviceGenerationControlDepthWindowAcceptedPrefixSum] += accepted_prefix;
+                control[kDeviceGenerationControlDepthWindowRollbacks] += rollback ? 1 : 0;
+                control[kDeviceGenerationControlDepthWindowFullAccepts] += (accepted_prefix == current) ? 1 : 0;
+                control[kDeviceGenerationControlDepthWindowZeroAccepts] += (accepted_prefix == 0) ? 1 : 0;
+                ++control[kDeviceGenerationControlDepthStepsSinceChange];
+
+                const int runs = control[kDeviceGenerationControlDepthWindowVerifierRuns];
+                const int window_size = control[kDeviceGenerationControlDepthWindowSize];
+                const int min_samples = control[kDeviceGenerationControlDepthMinimumSamples];
+                const int base_cadence = min_samples > 0 ? min_samples : (window_size > 0 ? window_size : 4);
+                const int max_cadence = window_size > min_samples ? window_size : min_samples;
+                const int eval_cadence = (max_cadence > 0 && base_cadence > max_cadence)
+                    ? max_cadence
+                    : base_cadence;
+                if (runs >= eval_cadence)
+                {
+                    const uint32_t next_depth_u = mtp2::selectNextDepthFromHistogram32B(
+                        control + kDeviceGenerationControlMtp2PrefixHist0,
+                        static_cast<uint32_t>(current),
+                        static_cast<uint32_t>(minimum),
+                        static_cast<uint32_t>(maximum),
+                        [mtp2_idx](uint32_t d) noexcept -> float {
+                            return mtp2::lookupGeneratedMTP2TransactionCostUs(mtp2_idx, d);
+                        });
+                    const int next_depth = static_cast<int>(next_depth_u);
+                    ++control[kDeviceGenerationControlDepthEvaluatedWindows];
+                    control[kDeviceGenerationControlDepthLastRecommendedDepth] = next_depth;
+                    apply_device_generation_depth_change(next_depth, current, control);
+                    consume_device_generation_depth_window(control);
+                    mtp2::MTPPrefixHistogram32B::decayHalf(
+                        control + kDeviceGenerationControlMtp2PrefixHist0);
+                }
+                return true;
+            }
         }
 
         ++control[kDeviceGenerationControlDepthWindowVerifierRuns];
@@ -1731,37 +2309,10 @@ namespace llaminar2::sampling_math
         const int full_accepts =
             control[kDeviceGenerationControlDepthWindowFullAccepts];
 
-        // The generated table is the same one used by the CPU owner. A learned
-        // hold must suppress generic promotion/demotion, not look like a miss.
-        const MTPLearnedDepthPolicyContext learned_context{
-            .enabled = control[kDeviceGenerationControlLearnedDepthEnabled] != 0,
-            .backend = static_cast<MTPDepthPolicyBackend>(control[kDeviceGenerationControlLearnedDepthBackend]),
-            .model_class = static_cast<MTPDepthPolicyModelClass>(control[kDeviceGenerationControlLearnedDepthModelClass]),
-            .verify_mode = static_cast<MTPVerifyMode>(control[kDeviceGenerationControlLearnedDepthVerifyMode])};
-        if (!learned_context.valid())
-            return fail_device_generation_control(control, DeviceGenerationError::InvalidDepthPolicy);
-        const auto learned = matchMTPLearnedDepthPolicy(
-            learned_context, current,
-            {.attempted = static_cast<uint64_t>(attempted), .accepted = static_cast<uint64_t>(accepted),
-             .runs = static_cast<uint64_t>(verifier_runs), .zero_accepts = static_cast<uint64_t>(zero_accepts),
-             .full_accepts = static_cast<uint64_t>(full_accepts)});
-        const int learned_target = current + learned.depth_delta < minimum ? minimum
-            : current + learned.depth_delta > maximum ? maximum : current + learned.depth_delta;
-        // As on CPU, a learned move can use the minimum-sample window. Holds
-        // retain evidence until the full window instead of resetting it early.
-        const bool learned_move_ready = cooldown_complete && learned.matched &&
-            learned_target != current &&
-            verifier_runs >= control[kDeviceGenerationControlDepthMinimumSamples];
-        if (verifier_runs < required_samples && !learned_move_ready)
+        if (verifier_runs < required_samples)
             return true;
 
-        if (cooldown_complete && learned.matched)
-        {
-            recommended = learned_target;
-            promotion_streak = 0;
-            ++control[kDeviceGenerationControlLearnedDepthMatchedWindows];
-        }
-        else if (cooldown_complete && current > minimum &&
+        if (cooldown_complete && current > minimum &&
             device_generation_rate_at_least(
                 zero_accepts,
                 verifier_runs,
@@ -1803,34 +2354,16 @@ namespace llaminar2::sampling_math
             promotion_streak = 0;
         }
 
+
         control[kDeviceGenerationControlDepthPromotionStreak] =
             promotion_streak;
         control[kDeviceGenerationControlDepthLastRecommendedDepth] =
             recommended;
         ++control[kDeviceGenerationControlDepthEvaluatedWindows];
 
-        if (mode == static_cast<int>(DeviceGenerationPolicyMode::Dynamic) &&
-            recommended != current)
-        {
-            control[kDeviceGenerationControlCurrentDraftDepth] = recommended;
-            control[kDeviceGenerationControlActiveVerifierRowCount] =
-                recommended + 1;
-            control[kDeviceGenerationControlDepthStepsSinceChange] = 0;
-            ++control[kDeviceGenerationControlDepthUpdates];
-            if (recommended > current)
-                ++control[kDeviceGenerationControlDepthPromotions];
-            else
-                ++control[kDeviceGenerationControlDepthDemotions];
-        }
-
-        control[kDeviceGenerationControlDepthWindowVerifierRuns] = 0;
-        control[kDeviceGenerationControlDepthWindowAttemptedTokens] = 0;
-        control[kDeviceGenerationControlDepthWindowAcceptedTokens] = 0;
-        control[kDeviceGenerationControlDepthWindowRejectedTokens] = 0;
-        control[kDeviceGenerationControlDepthWindowRollbacks] = 0;
-        control[kDeviceGenerationControlDepthWindowFullAccepts] = 0;
-        control[kDeviceGenerationControlDepthWindowZeroAccepts] = 0;
-        control[kDeviceGenerationControlDepthWindowAcceptedPrefixSum] = 0;
+        if (mode == static_cast<int>(DeviceGenerationPolicyMode::Dynamic))
+            apply_device_generation_depth_change(recommended, current, control);
+        consume_device_generation_depth_window(control);
         return true;
     }
 
@@ -1850,6 +2383,7 @@ namespace llaminar2::sampling_math
      * @param response_tokens Persistent device response row.
      * @param response_capacity Capacity of @p response_tokens.
      * @param control Mutable controller row.
+     * @param trace Optional exclusive bounded transaction trace bank.
      * @return true when the transaction was appended, or when the request was
      *         already complete and therefore required no mutation.
      */
@@ -1860,7 +2394,9 @@ namespace llaminar2::sampling_math
         int meta_stride,
         int32_t *response_tokens,
         int response_capacity,
-        int *control)
+        int *control,
+        MTPDepthTransactionTrace *trace = nullptr,
+        MTP2CalibrationTail *mtp2_cal = nullptr)
     {
         if (!control || !compact_tokens || !compact_meta || !response_tokens ||
             output_token_stride <= 0 ||
@@ -1897,6 +2433,10 @@ namespace llaminar2::sampling_math
             compact_meta[kSpecBatchMetaAcceptedSpeculativePrefix];
         const int consumed_rows =
             compact_meta[kSpecBatchMetaConsumedVerifierRows];
+        const int live_depth =
+            control[kDeviceGenerationControlCurrentDraftDepth];
+        const int live_verifier_rows =
+            control[kDeviceGenerationControlActiveVerifierRowCount];
 
         if (output_count <= 0 || output_count > output_token_stride ||
             leading_count < 0 || leading_count > 1 ||
@@ -1913,8 +2453,13 @@ namespace llaminar2::sampling_math
                 DeviceGenerationError::LeadingCommittedRowMismatch);
         }
         if (verifier_state_count < 0 || verifier_state_count > output_count ||
-            accepted_prefix < 0 || consumed_rows < 0)
+            verifier_state_count > live_verifier_rows ||
+            accepted_prefix < 0 || accepted_prefix > live_depth ||
+            consumed_rows < 0 || consumed_rows > live_verifier_rows)
         {
+            // Validate before publishing any response bytes. Fixed policies and
+            // budget-limited transactions intentionally skip depth learning;
+            // that cannot make captured inactive capacity valid verifier work.
             return fail_device_generation_control(
                 control,
                 DeviceGenerationError::InvalidVerifierCounts);
@@ -1945,6 +2490,39 @@ namespace llaminar2::sampling_math
                 DeviceGenerationError::ResponseCapacityExceeded);
         }
 
+        const bool model_stopped = compact_meta[kSpecBatchMetaStoppedOnOutput] != 0;
+        const int transaction_budget = control[kDeviceGenerationControlTransactionCommitBudget];
+        const int published_state_count = verifier_state_count < transaction_budget
+            ? verifier_state_count : transaction_budget;
+        MTPPublicationWitness publication;
+        if (!MTPPublicationWitness::fromCounts(output_count, leading_count, published_state_count,
+                model_stopped, &publication))
+            return fail_device_generation_control(control, DeviceGenerationError::InvalidCompactOutcome);
+
+        if (trace)
+        {
+            const int previous_transactions = control[kDeviceGenerationControlTransactionCount];
+            if (previous_transactions < 0 || previous_transactions >= kMTPDepthTransactionTraceCapacity ||
+                (previous_transactions != 0 && (trace->magic != kMTPDepthTransactionTraceMagic ||
+                 trace->version != kMTPDepthTransactionTraceVersion || trace->record_words != 3 ||
+                 trace->capacity != kMTPDepthTransactionTraceCapacity)))
+                return fail_device_generation_control(control, DeviceGenerationError::InvalidDepthTransactionTrace);
+            if (previous_transactions == 0)
+            {
+                trace->magic = kMTPDepthTransactionTraceMagic;
+                trace->version = kMTPDepthTransactionTraceVersion;
+                trace->record_words = 3;
+                trace->capacity = kMTPDepthTransactionTraceCapacity;
+                // Actual validated control before the first response/state
+                // append. External QSA/lookup words are retained evidence,
+                // never claimed reproducible by controller-input replay.
+                for (int word = 0; word < kDeviceGenerationControlCount; ++word)
+                    trace->initial_control[word] = control[word];
+                if (mtp2_cal)
+                    clear_mtp2_calibration_tail(mtp2_cal);
+            }
+        }
+
         for (int i = 0; i < newly_emitted_count; ++i)
         {
             response_tokens[response_count + i] =
@@ -1953,10 +2531,6 @@ namespace llaminar2::sampling_math
 
         const int next_response_count = response_count + newly_emitted_count;
         const int next_remaining_count = remaining_count - newly_emitted_count;
-        const bool model_stopped =
-            compact_meta[kSpecBatchMetaStoppedOnOutput] != 0;
-        const int transaction_budget =
-            control[kDeviceGenerationControlTransactionCommitBudget];
         /*
          * The compact outcome describes every physically evaluated verifier
          * row, while the transaction budget describes the serial-visible
@@ -1973,10 +2547,6 @@ namespace llaminar2::sampling_math
          * consumed by derive_speculative_publication_metadata() so response,
          * KV, and recurrent-state ownership advance as one transaction.
          */
-        const int published_state_count =
-            verifier_state_count < transaction_budget
-                ? verifier_state_count
-                : transaction_budget;
         const bool has_emitted_pending_condition =
             !model_stopped && output_count > published_state_count;
         const bool rejected_transaction =
@@ -2017,11 +2587,27 @@ namespace llaminar2::sampling_math
             newly_emitted_count;
         control[kDeviceGenerationControlErrorCode] =
             static_cast<int>(DeviceGenerationError::None);
-        return record_device_generation_depth_observation(
-            accepted_prefix,
-            rejected_transaction,
-            budget_limited,
-            control);
+        if (!record_device_generation_depth_observation(
+                accepted_prefix, rejected_transaction, budget_limited, control, publication)) return false;
+        if (trace)
+        {
+            MTPDepthTransactionTraceRecord encoded;
+            if (!packMTPDepthTransactionTraceRecord(
+                    {.pre_depth = active_depth, .accepted_prefix = accepted_prefix,
+                     .post_depth = control[kDeviceGenerationControlCurrentDraftDepth],
+                     .rollback = rejected_transaction, .budget_limited = budget_limited,
+                     .incoming_debt = publication.incomingDebt(), .outgoing_debt = publication.outgoingDebt(),
+                     .model_stopped = publication.modelStopped(),
+                     .recommended_depth = control[kDeviceGenerationControlDepthLastRecommendedDepth],
+                     .token_witness = next_response_count,
+                     .evaluated_windows = control[kDeviceGenerationControlDepthEvaluatedWindows]}, &encoded))
+                return fail_device_generation_control(control, DeviceGenerationError::InvalidDepthTransactionTrace);
+            // Exactly one lane owns TransactionCount and its matching trace row.
+            trace->records[control[kDeviceGenerationControlTransactionCount] - 1] = encoded;
+            if (mtp2_cal && !budget_limited && !publication.modelStopped())
+                record_mtp2_calibration_tail(control, active_depth, accepted_prefix, mtp2_cal);
+        }
+        return true;
     }
 
     /**
@@ -2047,7 +2633,22 @@ namespace llaminar2::sampling_math
 
     LLAMINAR_SAMPLING_HD uint64_t splitmix64(uint64_t x)
     {
+#if defined(__CUDA_ARCH__)
+        // CUDA 13.0 ptxas for sm_121 (GB10) lowers this 64-bit immediate add,
+        // once folded with a preceding `seed + position * 8`, to a 32-bit
+        // IADD3 of the low word only: the high constant and the carry vanish
+        // and every seeded MTP draw differs from the host oracle (driver PTX
+        // JIT and other architectures are unaffected). An explicit 32-bit
+        // add-with-carry chain is bit-identical to the 64-bit addition and
+        // cannot be fused into that lowering.
+        unsigned int lo = static_cast<unsigned int>(x);
+        unsigned int hi = static_cast<unsigned int>(x >> 32);
+        asm("add.cc.u32 %0, %0, 0x7F4A7C15;\n\taddc.u32 %1, %1, 0x9E3779B9;"
+            : "+r"(lo), "+r"(hi));
+        x = (static_cast<uint64_t>(hi) << 32) | lo;
+#else
         x += 0x9E3779B97F4A7C15ull;
+#endif
         x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
         x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
         return x ^ (x >> 31);
@@ -2845,6 +3446,60 @@ namespace llaminar2::sampling_math
     }
 
     /**
+     * @brief Reduce exactly the live verifier rows of a resident transaction.
+     *
+     * Captured comparison capacity is storage, not a semantic row count. A
+     * carried condition grants an extra response slot at a commit boundary,
+     * but never grants an extra draft beyond the device-selected depth. The
+     * producer places the bonus sample at that live depth in @p row_tokens;
+     * the separate capacity bonus is used only when the full capture is live.
+     *
+     * @param first_token Device-owned condition token for verifier row zero.
+     * @param row_tokens Target decisions followed by the live bonus sample.
+     * @param row_accepted Acceptance decisions, or null for greedy comparison.
+     * @param greedy_draft_tokens Draft row including its leading condition.
+     * @param comparison_capacity Number of retained comparison slots.
+     * @param stop_tokens Request stop-token inventory.
+     * @param stop_token_count Number of entries in the stop inventory.
+     * @param capacity_bonus_token Bonus at the full captured depth.
+     * @param has_bonus_token Whether the producer supplies a bonus sample.
+     * @param control Sole device-owned generation controller.
+     * @param out_tokens Compact output buffer.
+     * @param out_token_capacity Writable compact token extent.
+     * @param out_meta Canonical compact metadata row.
+     */
+    LLAMINAR_SAMPLING_HD void
+    summarize_speculative_verify_batch_device_generation_controls(
+        int first_token, const int *row_tokens, const int *row_accepted,
+        const int *greedy_draft_tokens, int comparison_capacity,
+        const int *stop_tokens, int stop_token_count,
+        const int *capacity_bonus_token, int has_bonus_token,
+        const int *control, int *out_tokens, int out_token_capacity,
+        int *out_meta)
+    {
+        const int depth = control
+            ? control[kDeviceGenerationControlCurrentDraftDepth] : 0;
+        if (!control || control[kDeviceGenerationControlOk] == 0 ||
+            depth <= 0 || depth > comparison_capacity ||
+            control[kDeviceGenerationControlActiveVerifierRowCount] != depth + 1 ||
+            !row_tokens || (has_bonus_token && !capacity_bonus_token))
+        {
+            initialize_invalid_speculative_batch_outcome(
+                out_tokens, out_token_capacity, out_meta);
+            return;
+        }
+        const int ready_token = has_bonus_token
+            ? (depth < comparison_capacity ? row_tokens[depth] : *capacity_bonus_token)
+            : -1;
+        summarize_speculative_verify_batch_at_commit_boundary(
+            first_token, row_tokens, row_accepted, depth,
+            stop_tokens, stop_token_count, ready_token, has_bonus_token,
+            control[kDeviceGenerationControlTransactionCommitBudget],
+            out_tokens, out_token_capacity, out_meta, greedy_draft_tokens,
+            control[kDeviceGenerationControlNextLeadingCommittedOutputCount]);
+    }
+
+    /**
      * @brief Derive live-state publication rows from compact verifier metadata.
      *
      * The compact stochastic verifier summary intentionally has two different
@@ -3015,6 +3670,7 @@ namespace llaminar2::sampling_math
      * @param response_capacity Persistent response-row capacity.
      * @param control Persistent generation-controller row.  Its current
      *        transaction budget is the sole publication limit.
+     * @param trace Optional exclusive bounded transaction trace bank; its append shares this commit.
      * @return true only when response and publication state were both committed.
      */
     LLAMINAR_SAMPLING_HD bool
@@ -3035,7 +3691,9 @@ namespace llaminar2::sampling_math
         int *out_ok,
         int32_t *out_next_condition_token = nullptr,
         int *out_all_drafts_accepted = nullptr,
-        int *out_stopped = nullptr)
+        int *out_stopped = nullptr,
+        MTPDepthTransactionTrace *trace = nullptr,
+        MTP2CalibrationTail *mtp2_cal = nullptr)
     {
         /*
          * Validate every required address and geometry before either helper can
@@ -3138,7 +3796,7 @@ namespace llaminar2::sampling_math
                 meta_stride,
                 response_tokens,
                 response_capacity,
-                control))
+                control, trace, mtp2_cal))
         {
             *out_ok = 0;
             request_meta[kSpecBatchMetaOk] = 0;
@@ -3157,10 +3815,11 @@ namespace llaminar2::sampling_math
      * prefixes.  This helper therefore accepts only the canonical primary
      * output: base count, committed target count, and publication validity.
      *
-     * Depth `d` is `d + 1` rows behind the main model.  The shifted target is
-     * `max(0, main_target - d - 1)`, while its accepted count is the delta from
-     * the correspondingly shifted pre-transaction base.  This preserves ring
-     * head movement at short prefixes without inventing a second commit limit.
+     * The frozen model origin defines the exact prefix offset. Ordinary depth
+     * `d` trails main by `d+1`; QFN depth0 retains the visible token-zero seed
+     * and therefore has offset0. The accepted count is the delta between the
+     * correspondingly projected primary endpoints. No second commit limit or
+     * device-count mirror participates.
      */
     LLAMINAR_SAMPLING_HD void
     derive_shifted_speculative_publication_metadata_from_primary(
@@ -3170,7 +3829,7 @@ namespace llaminar2::sampling_math
         int mtp_depth,
         int *out_target_cached_tokens,
         int *out_accepted_state_count,
-        int *out_ok)
+        int *out_ok, MTPShiftedCacheOrigin origin=MTPShiftedCacheOrigin::SuccessorPairsOnly)
     {
         if (out_target_cached_tokens)
             *out_target_cached_tokens = 0;
@@ -3179,13 +3838,13 @@ namespace llaminar2::sampling_math
         if (out_ok)
             *out_ok = 0;
 
-        if (mtp_depth < 0 ||
+        if (mtpShiftedPrefixOffset(origin,mtp_depth)<0 ||
             base_cached_tokens < 0 ||
             main_target_cached_tokens < base_cached_tokens ||
             main_publication_ok == 0)
             return;
 
-        const int shift = mtp_depth + 1;
+        const int shift = mtpShiftedPrefixOffset(origin,mtp_depth);
         const int base_shifted =
             base_cached_tokens > shift ? base_cached_tokens - shift : 0;
         const int target_shifted =
@@ -3433,3 +4092,4 @@ namespace llaminar2::sampling_math
 } // namespace llaminar2::sampling_math
 
 #undef LLAMINAR_SAMPLING_HD
+#undef LLAMINAR_DEPTH_CONTROL_HD

@@ -2,9 +2,12 @@
  * @file Q4_0Tensor.cpp
  * @brief Q4_0 quantized tensor implementation (4-bit per weight, 8.0x compression)
  * @author David Sanftenberg
+ * Aligned final storage keeps its original CPU allocator identity and lease;
+ * row views inherit that endpoint without copying native blocks.
  */
 
 #include "TensorClasses.h"
+#include "../utils/OpenMPUtils.h"
 #include "VnniPackContext.h"
 #include "../kernels/KernelFactory.h"
 #include "TensorClasses.h"
@@ -36,16 +39,18 @@ namespace llaminar2
 
     Q4_0Tensor::Q4_0Tensor(
         const std::vector<size_t> &shape,
-        AlignedVector<uint8_t> raw_data)
+        AlignedVector<uint8_t> raw_data, DeviceId device)
         : shape_(shape),
           is_view_(false),
           raw_data_(std::move(raw_data)),
           raw_data_ptr_(nullptr),
           view_byte_offset_(0),
           parent_(nullptr),
-          device_(DeviceId::cpu()),
+          device_(device),
           device_blocks_(nullptr)
     {
+        if (!device.is_valid() || !device.is_cpu())
+            throw std::invalid_argument("Q4_0Tensor owned native storage requires its exact CPU allocator");
         if (shape.empty())
         {
             throw std::invalid_argument("Q4_0Tensor: shape cannot be empty");
@@ -77,7 +82,7 @@ namespace llaminar2
           raw_data_ptr_(parent_raw_data),
           view_byte_offset_(byte_offset),
           parent_(parent),
-          device_(DeviceId::cpu()),
+          device_(parent ? parent->home_device() : DeviceId::cpu()),
           device_blocks_(nullptr)
     {
     }
@@ -359,6 +364,7 @@ namespace llaminar2
             const uint8_t *data_ptr = is_view_ ? (raw_data_ptr_ + view_byte_offset_) : raw_data_.data();
             const Q4_0Block *blocks = reinterpret_cast<const Q4_0Block *>(data_ptr);
             size_t blocks_per_row = (shape_[1] + Q4_0Block::BLOCK_SIZE - 1) / Q4_0Block::BLOCK_SIZE;
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static) if (total_elements > 10000)
             for (size_t r = 0; r < shape_[0]; ++r)
             {
@@ -393,6 +399,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -407,6 +414,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -423,6 +431,7 @@ namespace llaminar2
 
         const size_t num_blocks = (total_elements + block_size - 1) / block_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx)
         {
@@ -613,6 +622,43 @@ namespace llaminar2
         const auto *blk = &typed_data()[static_cast<size_t>(source_n) * ctx.blocks_per_row + b];
         std::memcpy(vnniPayloadDst(ctx, linear), blk->qs, 16);
         ctx.scales_array[linear] = blk->d;
+    }
+
+
+    void Q4_0Tensor::unpack_superblock_to_int8(
+        size_t row_idx,
+        size_t superblock_idx,
+        int8_t *output,
+        float *scales,
+        float *mins) const
+    {
+        const size_t blocks_per_row = (shape_[1] + Q4_0Block::BLOCK_SIZE - 1) / Q4_0Block::BLOCK_SIZE;
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
+        const Q4_0Block *blocks = reinterpret_cast<const Q4_0Block *>(data_ptr);
+        const size_t base_block = superblock_idx * 8;
+        const Q4_0Block *src = &blocks[row_idx * blocks_per_row + base_block];
+
+        // Unpack 8 consecutive blocks (8 × 32 = 256 elements)
+        for (int i = 0; i < 8; ++i)
+        {
+            simd::unpack_q4_0_to_int8(src[i], output + i * 32);
+        }
+
+        if (scales)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                scales[i] = fp16_to_fp32(src[i].d);
+            }
+        }
+        if (mins)
+        {
+            for (int i = 0; i < 8; ++i)
+            {
+                mins[i] = 0.0f; // Q4_0 is symmetric
+            }
+        }
     }
 
 } // namespace llaminar2

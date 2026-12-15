@@ -9,11 +9,22 @@
  * individual captured nodes never write PCIe-mapped host pages. Keeping that
  * ordering explicit preserves every parity checkpoint without multiplying
  * host-memory packets or runtime completion objects.
+ * Optional native stage observers receive setup-only immutable capture scopes
+ * on each stage's exact bound stream. They remain outside the serving closure;
+ * graph replay never emits host callbacks or performs diagnostic readbacks.
  * @author David Sanftenberg
  * @date December 2025
  */
 
+#include "snapshots/SnapshotNativeSource.h"
+#include "snapshots/SnapshotStorageLayout.h"
+#include "../../../snapshots/SnapshotSemanticObservation.h"
+#include "utils/OpenMPUtils.h"
+#include "utils/OpenMPTeamForkEvidence.h"
 #include "DeviceGraphExecutor.h"
+#include "../../compute_stages/IGraphOutputDemand.h"
+#include "RetainedHostServiceProgram.h"
+#include "RetainedParentTicketServiceWorker.h"
 #include "RetainedParentTicketServiceWorker.h"
 #include "StageVerifier.h"
 #include "DeviceGraphCaptureController.h"
@@ -33,6 +44,7 @@
 #include "../../../backends/GPUDeviceContextPool.h"
 #include "../../../backends/IGPUGraphCapture.h"
 #include "../../../backends/IWorkerGPUContext.h"
+#include "NativeGraphStageAnnotation.h"
 #include "../../../backends/BackendManager.h"
 #include "../../../transfer/TransferEngine.h"
 #include "../../../loaders/PreparedWeightStore.h"
@@ -129,7 +141,12 @@ namespace llaminar2
             std::vector<std::vector<uint8_t>> *compacted_outputs)
         {
             if (!logical_rows || !logical_rows->active())
+            {
+                if (snapshot_info && std::any_of(snapshot_info->outputs.begin(), snapshot_info->outputs.end(),
+                    [](const auto &out) { return std::holds_alternative<SnapshotCompactRows>(out.row_layout); }))
+                    throw std::logic_error("Compact row diagnostics require explicit logical request geometry");
                 return true;
+            }
 
             if (!snapshot_info || !compacted_outputs)
             {
@@ -168,6 +185,28 @@ namespace llaminar2
                  ++output_index)
             {
                 auto &output = snapshot_info->outputs[output_index];
+                if(!std::holds_alternative<std::monostate>(output.semantic_extent)) continue;
+                if (const auto *compact_rows = std::get_if<SnapshotCompactRows>(&output.row_layout))
+                {
+                    if (batch_size != 1 || compact_rows->capacity != static_cast<int>(physical_token_rows) ||
+                        logical_token_rows > std::size_t(std::numeric_limits<int>::max()) ||
+                        !output.data || !output.dtype || std::string_view(output.dtype) != "FP32" ||
+                        output.rows * output.cols * sizeof(float) != output.byte_size)
+                        throw std::logic_error("Compact row snapshot disagrees with its terminal observation geometry");
+                    std::vector<float> projected;
+                    auto owned = projectSnapshotOwnedRows(
+                        {static_cast<const float *>(output.data), output.rows * output.cols},
+                        *compact_rows, static_cast<int>(logical_token_rows), output.cols, projected);
+                    auto &bytes = (*compacted_outputs)[output_index];
+                    bytes.resize(projected.size() * sizeof(float));
+                    std::memcpy(bytes.data(), projected.data(), bytes.size());
+                    output.data = bytes.data();
+                    output.rows = logical_token_rows;
+                    output.byte_size = bytes.size();
+                    output.tensor = nullptr;
+                    output.row_layout = std::move(owned);
+                    continue;
+                }
                 if (output.rows != physical_token_rows)
                     continue;
                 if (!output.data || output.rows == 0 ||
@@ -829,6 +868,28 @@ namespace llaminar2
     DeviceGraphExecutor &DeviceGraphExecutor::operator=(
         DeviceGraphExecutor &&) noexcept = default;
 
+    void DeviceGraphExecutor::setRetainedParentTicketServiceWorker(std::unique_ptr<PreparedRetainedHostService> worker,const std::shared_ptr<PhysicalMemoryAuthority>& memory)
+    {
+        setRetainedParentTicketServiceWorker(RetainedHostServiceBorrow::own(std::move(worker)),memory);
+    }
+
+    void DeviceGraphExecutor::setRetainedParentTicketServiceWorker(RetainedHostServiceBorrow worker,const std::shared_ptr<PhysicalMemoryAuthority>& memory)
+    {
+        if(retained_parent_ticket_service_worker_ || !worker ||
+           worker->program().role()!=RetainedHostServiceRole::ExecutorParentTicket || !worker->worker().idle() ||
+           worker->memory().get()!=memory.get()||worker->memory().owner_before(memory)||memory.owner_before(worker->memory()))
+            throw std::logic_error("Executor requires one original unused admitted ticket-service owner");
+        retained_parent_ticket_service_worker_=std::move(worker);
+    }
+
+    bool DeviceGraphExecutor::hasRetainedParentTicketServiceWorker()const noexcept{return bool(retained_parent_ticket_service_worker_);}
+    void DeviceGraphExecutor::requireRetainedParentTicketServiceProgram(const RetainedHostServiceProgram& program,const std::shared_ptr<PhysicalMemoryAuthority>& memory)const
+    {
+        if(!retained_parent_ticket_service_worker_||retained_parent_ticket_service_worker_->program().identity()!=program.identity()||
+           retained_parent_ticket_service_worker_->memory().get()!=memory.get()||retained_parent_ticket_service_worker_->memory().owner_before(memory)||memory.owner_before(retained_parent_ticket_service_worker_->memory()))
+            throw std::logic_error("Executor CPU service lost original immutable declaration/PMA");
+    }
+
     void DeviceGraphExecutor::setGraphSnapshotMemoryReservation(
         std::shared_ptr<PhysicalMemoryOwnerReservation> reservation)
     {
@@ -861,6 +922,9 @@ namespace llaminar2
 
     bool DeviceGraphExecutor::execute(ComputeGraph &graph, IDeviceContext *ctx)
     {
+        graph.requireExecutable();
+        if(graph.retainedStorageBoundary() || graph.readAheadBranch())
+            throw std::logic_error("Immutable storage graph cannot enter eager execution; retain its complete native parent");
         if (!ctx)
         {
             LOG_ERROR("[DeviceGraphExecutor] Null device context");
@@ -892,6 +956,7 @@ namespace llaminar2
 
     bool DeviceGraphExecutor::executeSequential(ComputeGraph &graph, IDeviceContext *ctx)
     {
+        graph.requireExecutable();
         return runStages(graph, ctx, StageRunPolicy::full());
     }
 
@@ -900,6 +965,7 @@ namespace llaminar2
         IDeviceContext *ctx,
         GraphSnapshotManifest &snapshot_manifest)
     {
+        graph.requireExecutable();
         if (!ctx)
         {
             LOG_ERROR("[DeviceGraphExecutor] Null device context");
@@ -937,6 +1003,7 @@ namespace llaminar2
                                                 const std::unordered_set<std::string> *collective_nodes,
                                                 GraphSnapshotManifest *snapshot_manifest)
     {
+        graph.requireExecutable();
         StageRunPolicy policy = StageRunPolicy::fastDecode();
         /*
          * Eager fast decode has no captured D2D snapshot nodes.  When a parity
@@ -960,6 +1027,7 @@ namespace llaminar2
         const std::unordered_set<std::string> *collective_nodes,
         GraphSnapshotManifest *snapshot_manifest)
     {
+        graph.requireExecutable();
         if (!ctx || !ctx->isGPU())
         {
             LOG_ERROR(
@@ -1070,6 +1138,39 @@ namespace llaminar2
         return true;
     }
 
+    void DeviceGraphExecutor::sealGraphOutputDemands(ComputeGraph& graph)
+    {
+        if(isGraphCaptureActive())
+            throw std::logic_error("Graph output demand must be sealed before capture");
+        for(const auto& name:graph.getExecutionOrder())
+        {
+            auto* node=graph.getNode(name);
+            if(!node||!node->stage)continue;
+            auto* demand=dynamic_cast<IGraphOutputDemand*>(node->stage.get());
+            if(!demand)continue;
+            const auto declaration=demand->coldSnapshotPublicationDeclaration();
+            if(!declaration)continue;
+            if(!arena_)
+                throw std::logic_error("Cold graph output demand requires its canonical BufferArena");
+            std::unordered_set<std::string> declared_names;
+            for(const auto& output:declaration->outputs)
+                if(!output.name||!*output.name||!declared_names.insert(output.name).second)
+                    throw std::invalid_argument("Cold snapshot output names must be nonempty and unique");
+            std::vector<std::string> selected;
+            // A disabled callback has no observation consumer. A configured
+            // callback is never called here: the original descriptor-aware
+            // full-stage/singleton filter alone selects possible publications.
+            if(config_.snapshot_callback&&shouldCaptureSnapshotStage(name,*declaration))
+                for(const auto& output:declaration->outputs)
+                {
+                    StageDumpInfo singleton=*declaration;
+                    singleton.outputs.clear();singleton.outputs.push_back(output);
+                    if(shouldCaptureSnapshotStage(name,singleton))selected.emplace_back(output.name);
+                }
+            demand->sealGraphOutputDemand(graph,*arena_,selected,snapshot_configuration_epoch_);
+        }
+    }
+
     bool DeviceGraphExecutor::allocateGraphStorageForCapture(
         ComputeGraph &graph,
         IDeviceContext *ctx,
@@ -1094,6 +1195,7 @@ namespace llaminar2
             return false;
         }
 
+        sealGraphOutputDemands(graph);
         std::unordered_set<ITensor *> allocated;
         for (const auto &name : graph.getExecutionOrder())
         {
@@ -1358,7 +1460,8 @@ namespace llaminar2
             if (!node || !node->stage)
                 continue;
 
-            node->stage->setGPUStream(producer_stream);
+            void *const snapshot_stream=graph.executionStreamForNode(name,producer_stream);
+            node->stage->setGPUStream(snapshot_stream);
 
             DeviceId target_device = node->device.is_valid() ? node->device : node->stage->device();
             if (!target_device.is_valid())
@@ -1367,7 +1470,7 @@ namespace llaminar2
             if (!prepareGraphSnapshotCopies(
                     *node,
                     target_device,
-                    producer_stream,
+                    snapshot_stream,
                     manifest))
             {
                 LOG_ERROR("[DeviceGraphExecutor] Failed to prepare graph snapshots for stage '"
@@ -1414,7 +1517,6 @@ namespace llaminar2
             return false;
         }
 
-        constexpr size_t kSlotAlignment = alignof(float);
         size_t required_bytes = 0;
         size_t slot_count = 0;
         DeviceId arena_device = DeviceId::invalid();
@@ -1457,25 +1559,34 @@ namespace llaminar2
                     return false;
                 }
 
-                if (required_bytes >
-                    std::numeric_limits<size_t>::max() -
-                        (kSlotAlignment - 1))
+                try
                 {
-                    LOG_ERROR("[DeviceGraphExecutor] Graph snapshot arena alignment overflow");
+                    // Reuse the prepared immutable copy geometry, never live
+                    // count contents. Relative metadata alignment also requires
+                    // an aligned slot base after an odd legacy FP32 payload.
+                    const auto layout = snapshotStorageLayout({
+                        copy.byte_size,
+                        std::holds_alternative<std::monostate>(copy.semantic_extent)
+                            ? std::nullopt
+                            : std::optional(copy.semantic_copy.geometry)});
+                    if (copy.storage_bytes != layout.storage_bytes ||
+                        copy.metadata_offset_bytes != layout.metadata_offset_bytes)
+                    {
+                        LOG_ERROR("[DeviceGraphExecutor] Snapshot descriptor storage changed before arena binding"
+                                  << " stage='" << stage_name << "' output='" << copy.name << "'");
+                        return false;
+                    }
+                    const auto slot = placeSnapshotStorageSlot(required_bytes, layout);
+                    copy.storage_offset_bytes = slot.offset_bytes;
+                    required_bytes = slot.end_bytes;
+                }
+                catch (const std::exception &error)
+                {
+                    LOG_ERROR("[DeviceGraphExecutor] Graph snapshot arena layout rejected"
+                              << " stage='" << stage_name << "' output='" << copy.name
+                              << "': " << error.what());
                     return false;
                 }
-                const size_t aligned_offset =
-                    (required_bytes + kSlotAlignment - 1) &
-                    ~(kSlotAlignment - 1);
-                if (copy.storage_bytes >
-                    std::numeric_limits<size_t>::max() - aligned_offset)
-                {
-                    LOG_ERROR("[DeviceGraphExecutor] Graph snapshot arena size overflow at stage '"
-                              << stage_name << "' output '" << copy.name << "'");
-                    return false;
-                }
-                copy.storage_offset_bytes = aligned_offset;
-                required_bytes = aligned_offset + copy.storage_bytes;
                 ++slot_count;
             }
         }
@@ -2072,32 +2183,18 @@ namespace llaminar2
                 return false;
             }
 
-            auto *source = dynamic_cast<TensorBase *>(output.tensor);
-            const auto source_device = source ? source->current_device() : std::optional<DeviceId>{};
-            const void *source_ptr = output.tensor->gpu_data_ptr();
-            if ((source_device.has_value() && !source_device->is_gpu()) ||
-                !source_ptr)
+            const auto source=SnapshotNativeSource::bind(*output.tensor,target_device,
+                output.tensor_byte_offset,output_byte_size);
+            if(!source)
             {
                 LOG_ERROR("[DeviceGraphExecutor] Stage '" << node.name
-                                                         << "' tensor-backed snapshot output '"
-                                                         << (output.name ? output.name : "<unnamed>")
-                                                         << "' has no stable GPU source during "
-                                                         << (record_device_copy ? "copy recording" : "snapshot preparation"));
+                          << "' tensor-backed snapshot output '" << output_name
+                          << "' lacks an in-bounds source on its exact native owner during "
+                          << (record_device_copy ? "copy recording" : "snapshot preparation"));
                 return false;
             }
-
-            const DeviceId copy_device =
-                (source_device.has_value() && source_device->is_gpu())
-                    ? *source_device
-                    : target_device;
-            if (!copy_device.is_gpu())
-            {
-                LOG_ERROR("[DeviceGraphExecutor] Stage '" << node.name
-                                                         << "' snapshot output '"
-                                                         << (output.name ? output.name : "<unnamed>")
-                                                         << "' has no GPU source device");
-                return false;
-            }
+            const void* source_ptr=source->data();
+            const DeviceId copy_device=source->device();
 
             if (record_device_copy)
             {
@@ -2108,6 +2205,9 @@ namespace llaminar2
                  * describe different tensors. Fail at the recording boundary
                  * instead of silently reconciling the legacy live dump view.
                  */
+                auto nativeOutput=output;nativeOutput.data=source_ptr;
+                const auto nativeCopy=std::holds_alternative<std::monostate>(output.semantic_extent)
+                    ? DiagnosticSnapshotCopyArgs{} : snapshotCopyArgs(nativeOutput,nullptr,nullptr,true,copy_device);
                 const bool descriptor_matches =
                     copy.descriptor_finalized &&
                     copy.name == output_name &&
@@ -2117,7 +2217,13 @@ namespace llaminar2
                     copy.element_size == output.element_size &&
                     copy.byte_size == output_byte_size &&
                     copy.device == copy_device &&
-                    copy.source_ptr == source_ptr;
+                    copy.source_ptr == source_ptr &&
+                    copy.row_layout == output.row_layout &&
+                    copy.semantic_extent == output.semantic_extent &&
+                    copy.semantic_copy.frontier == nativeCopy.frontier &&
+                    copy.semantic_copy.liveRows == nativeCopy.liveRows &&
+                    copy.semantic_copy.counts == nativeCopy.counts &&
+                    copy.semantic_copy.work.captureIdentity() == nativeCopy.work.captureIdentity();
                 if (!descriptor_matches)
                 {
                     LOG_ERROR("[DeviceGraphExecutor] Stage '" << node.name
@@ -2150,13 +2256,23 @@ namespace llaminar2
                 copy.byte_size = output_byte_size;
                 copy.device = copy_device;
                 copy.source_ptr = source_ptr;
+                copy.row_layout = output.row_layout;
+                copy.semantic_extent = output.semantic_extent;
                 copy.descriptor_finalized = true;
-                const size_t storage_elements =
-                    std::max<size_t>(
-                        1,
-                        (copy.byte_size + sizeof(float) - 1) /
-                            sizeof(float));
-                copy.storage_bytes = storage_elements * sizeof(float);
+                const bool authored = !std::holds_alternative<std::monostate>(copy.semantic_extent);
+                if (authored)
+                {
+                    auto nativeOutput=output;nativeOutput.data=source_ptr;
+                    // Count tensors are already prepared by their stage contracts;
+                    // their native pointers become immutable capture identity.
+                    copy.semantic_copy=snapshotCopyArgs(nativeOutput,nullptr,nullptr,true,copy_device);
+                }
+                const auto layout = snapshotStorageLayout({copy.byte_size,
+                    authored ? std::optional(copy.semantic_copy.geometry) : std::nullopt});
+                copy.storage_bytes = layout.storage_bytes;
+                copy.metadata_offset_bytes = layout.metadata_offset_bytes;
+                if (authored && !snapshot_manifest.semantic_copier)
+                    snapshot_manifest.semantic_copier=DiagnosticSnapshotCopy::prepare(copy_device);
             }
 
             if (!record_device_copy)
@@ -2194,12 +2310,13 @@ namespace llaminar2
                 return false;
             }
 
-            if (!backend->deviceCopyAsync(
-                    dst_ptr,
-                    source_ptr,
-                    copy.byte_size,
-                    copy_device.gpu_ordinal(),
-                    producer_stream))
+            bool copySubmitted=true;
+            if(!std::holds_alternative<std::monostate>(copy.semantic_extent)) {
+                auto args=copy.semantic_copy;args.destination=dst_ptr;
+                args.metadata=reinterpret_cast<SnapshotObservedHeader *>(static_cast<std::byte *>(dst_ptr)+copy.metadata_offset_bytes);
+                snapshot_manifest.semantic_copier->capture(args,producer_stream);
+            } else copySubmitted=backend->deviceCopyAsync(dst_ptr,source_ptr,copy.byte_size,copy_device.gpu_ordinal(),producer_stream);
+            if (!copySubmitted)
             {
                 LOG_ERROR("[DeviceGraphExecutor] Graph snapshot D2D copy failed for stage '"
                           << node.name << "' output '" << copy.name << "' bytes="
@@ -2267,14 +2384,74 @@ namespace llaminar2
             snapshot_manifest.storage_device,
             producer_stream);
         const auto download_begin = std::chrono::steady_clock::now();
-        if (!snapshot_manifest.storage_arena->ensureOnHost(producer_stream))
+        size_t acquiredBytes=0;
+        if(snapshot_manifest.semantic_copier)
         {
-            LOG_ERROR("[DeviceGraphExecutor] Failed to bulk-download graph snapshot arena"
-                      << " device="
-                      << snapshot_manifest.storage_device.toString()
-                      << " bytes="
-                      << snapshot_manifest.storage_required_bytes);
-            return false;
+            // This is the explicit diagnostic terminal boundary. Counts are
+            // observed here only; no value is supplied back to inference.
+            auto *backend=getBackendFor(snapshot_manifest.storage_device);
+            if(!backend) throw std::logic_error("Diagnostic terminal has no exact source backend");
+            const int ordinal=snapshot_manifest.storage_device.gpu_ordinal();
+            auto *event=backend->createEvent(ordinal);
+            if(!event) throw std::runtime_error("Diagnostic terminal could not create its observation event");
+            struct EventOwner {
+                IBackend *backend;void *event;int ordinal;
+                ~EventOwner(){backend->destroyEvent(event,ordinal);}
+            } eventOwner{backend,event,ordinal};
+            auto finishPhase=[&] {
+                if(!backend->recordEvent(event,ordinal,producer_stream)||!backend->waitForEvent(event,ordinal))
+                    throw std::runtime_error("Diagnostic terminal count/payload publication failed");
+            };
+            auto *host=static_cast<std::byte *>(const_cast<void *>(snapshot_manifest.storage_arena->raw_data()));
+            auto acquire=[&](size_t offset,size_t bytes) {
+                if(!bytes) return;
+                TransferEngine::enqueueDiagnosticObservation(snapshot_manifest.storage_arena.get(),offset,
+                    host+offset,bytes,snapshot_manifest.storage_device,producer_stream);
+                acquiredBytes+=bytes;
+            };
+            // Required headers precede any count-derived payload transfer.
+            // Legacy slots retain their unchanged full mathematical extent;
+            // neither alignment holes nor typed dead capacity are downloaded.
+            for(const auto &[name,stage]:snapshot_manifest.stage_copies)for(const auto &copy:stage.outputs)
+                if(std::holds_alternative<std::monostate>(copy.semantic_extent)) acquire(copy.storage_offset_bytes,copy.byte_size);
+                else acquire(copy.storage_offset_bytes+copy.metadata_offset_bytes,sizeof(SnapshotObservedHeader));
+            finishPhase();
+            for(const auto &[name,stage]:snapshot_manifest.stage_copies)for(const auto &copy:stage.outputs)
+            {
+                if(std::holds_alternative<std::monostate>(copy.semantic_extent)) continue;
+                const auto *header=reinterpret_cast<const SnapshotObservedHeader *>(host+copy.storage_offset_bytes+copy.metadata_offset_bytes);
+                const auto shape=validateSnapshotObservedHeader(copy.semantic_extent,*header,copy.rows,copy.cols,copy.element_size);
+                if(shape.offsetBytes) acquire(copy.storage_offset_bytes+copy.metadata_offset_bytes+sizeof(*header),shape.offsetBytes);
+                else acquire(copy.storage_offset_bytes,shape.payloadBytes);
+            }
+            finishPhase();
+            bool selections=false;
+            for(const auto &[name,stage]:snapshot_manifest.stage_copies)for(const auto &copy:stage.outputs)
+            {
+                if(const auto *authored=std::get_if<SnapshotAuthoredTokenRows>(&copy.semantic_extent)) {
+                    selections=true;
+                    const auto *header=reinterpret_cast<const SnapshotObservedHeader *>(host+copy.storage_offset_bytes+copy.metadata_offset_bytes);
+                    const auto shape=validateSnapshotObservedHeader(copy.semantic_extent,*header,copy.rows,copy.cols,copy.element_size);
+                    validateSnapshotAuthoredTokenRows(*authored,{reinterpret_cast<const SnapshotAuthoredTokenRowRecord *>(header+1),static_cast<std::size_t>(snapshotProjectionRequestCount(authored->work))},shape);
+                    acquire(copy.storage_offset_bytes,shape.payloadBytes);continue;
+                }
+                if(!std::holds_alternative<SnapshotCountedSelectionRows>(copy.semantic_extent)) continue;
+                selections=true;
+                const auto *header=reinterpret_cast<const SnapshotObservedHeader *>(host+copy.storage_offset_bytes+copy.metadata_offset_bytes);
+                const auto shape=validateSnapshotObservedHeader(copy.semantic_extent,*header,copy.rows,copy.cols,copy.element_size);
+                validateSnapshotSelectionOffsets({reinterpret_cast<const std::uint64_t *>(header+1),shape.rows+1},shape,copy.cols,copy.element_size);
+                acquire(copy.storage_offset_bytes,shape.payloadBytes);
+            }
+            if(selections) finishPhase();
+            snapshot_manifest.observed_download_bytes+=acquiredBytes;
+        }
+        else
+        {
+            if(!snapshot_manifest.storage_arena->ensureOnHost(producer_stream)) {
+                LOG_ERROR("[DeviceGraphExecutor] Failed to bulk-download legacy graph snapshot arena");
+                return false;
+            }
+            acquiredBytes=snapshot_manifest.storage_required_bytes;
         }
         const auto download_end = std::chrono::steady_clock::now();
         ++snapshot_manifest.bulk_download_count;
@@ -2287,7 +2464,7 @@ namespace llaminar2
         PerfStatsCollector::addCounter(
             "forward_graph",
             "snapshot_device_arena_bulk_download_bytes",
-            static_cast<double>(snapshot_manifest.storage_required_bytes),
+            static_cast<double>(acquiredBytes),
             "diagnostic",
             snapshot_manifest.storage_device.toString());
         PerfStatsCollector::recordTimingNs(
@@ -2398,6 +2575,18 @@ namespace llaminar2
              * replacing the offset pointer with the arena base address.
              */
             output.tensor = nullptr;
+            output.semantic_extent=copy.semantic_extent;
+            if(!std::holds_alternative<std::monostate>(copy.semantic_extent)) {
+                output.observed_header=reinterpret_cast<const SnapshotObservedHeader *>(arena_host_bytes+copy.storage_offset_bytes+copy.metadata_offset_bytes);
+                const auto shape=validateSnapshotObservedHeader(copy.semantic_extent,*output.observed_header,copy.rows,copy.cols,copy.element_size);
+                if(const auto *authored=std::get_if<SnapshotAuthoredTokenRows>(&copy.semantic_extent))
+                    output.observed_authored_rows={reinterpret_cast<const SnapshotAuthoredTokenRowRecord *>(output.observed_header+1),static_cast<std::size_t>(snapshotProjectionRequestCount(authored->work))};
+                else if(shape.offsetBytes) output.observed_row_offsets={reinterpret_cast<const std::uint64_t *>(output.observed_header+1),shape.rows+1};
+            }
+            // A compact producer's physical rows acquire logical coordinates
+            // only at terminal observation. Restore the exact frozen ownership
+            // before projection; re-querying a live stage would break identity.
+            output.row_layout = copy.row_layout;
             snapshot_info.outputs.push_back(output);
         }
 
@@ -2424,6 +2613,8 @@ namespace llaminar2
     {
         if (!config_.snapshot_callback)
             return true;
+        if (producer_stream_override && reinterpret_cast<std::uintptr_t>(producer_stream_override) <= 2)
+            throw std::invalid_argument("Graph snapshot publication requires an exact non-default producer stream");
 
         const auto &order = graph.getExecutionOrder();
         if (order.empty())
@@ -2471,15 +2662,20 @@ namespace llaminar2
                     continue;
 
                 found_gpu_snapshot_producer = true;
-                void *const stage_stream = node->stage->gpuStream();
-                if (!arena_producer_stream)
-                    arena_producer_stream = stage_stream;
-                if (!producer_stream_override &&
-                    stage_stream != arena_producer_stream)
+                // A composed parent's explicit producer owns the recorded
+                // snapshot writes. Its child stages may have withdrawn their
+                // cold-recording stream; never query that obsolete authority.
+                if (!producer_stream_override)
                 {
-                    LOG_ERROR(
-                        "[DeviceGraphExecutor] Graph snapshot arena has multiple producer streams without an explicit graph-stream override");
-                    return false;
+                    void *const stage_stream = node->stage->gpuStream();
+                    if (!arena_producer_stream)
+                        arena_producer_stream = stage_stream;
+                    if (stage_stream != arena_producer_stream)
+                    {
+                        LOG_ERROR(
+                            "[DeviceGraphExecutor] Graph snapshot arena has multiple producer streams without an explicit graph-stream override");
+                        return false;
+                    }
                 }
             }
             if (!found_gpu_snapshot_producer || !arena_producer_stream)
@@ -2925,6 +3121,9 @@ namespace llaminar2
         const std::unordered_set<std::string> *collective_nodes,
         GraphSnapshotManifest *snapshot_manifest)
     {
+        graph.requireExecutable();
+        if(graph.readAheadBranch() && !currentGraphCaptureDependencyLedger())
+            throw std::logic_error("Read-ahead requires the complete native captured event DAG; eager stage replay is forbidden");
         // Set GPU device once for the entire pass
         DeviceGraphCaptureController::prepareDeviceForGraphCapture(ctx);
 
@@ -2956,6 +3155,10 @@ namespace llaminar2
         // =====================================================================
         const bool timeline_requested = PerfStatsCollector::gpuStageEventTimingEnabled();
         const bool timeline_active = policy.timeline && timeline_requested && ctx->isGPU() && !isGraphCaptureActive();
+        StageTimeline *captured_timeline =
+            (isGraphCaptureActive() && captured_stage_timeline_ && ctx->isGPU())
+                ? captured_stage_timeline_
+                : nullptr;
         // Per-stage CPU timing performs a clock read plus structured-map
         // publication for every graph node. Keep that instrumentation behind
         // its exact family gate so collecting an unrelated MTP or collective
@@ -2963,32 +3166,133 @@ namespace llaminar2
         const bool cpu_stage_timing_active =
             PerfStatsCollector::cpuStageTimingEnabled() && ctx && !ctx->isGPU();
         IWorkerGPUContext *timeline_gpu_ctx = nullptr;
-        if (timeline_active)
+        if (timeline_active || captured_timeline)
         {
             timeline_gpu_ctx = tryGetWorkerContext(ctx->deviceId(), config_);
             if (timeline_gpu_ctx)
             {
-                stage_timeline_.ensureCapacity(timeline_gpu_ctx, schedule.size());
-                stage_timeline_.resetTimings();
+                StageTimeline &active_tl = captured_timeline ? *captured_timeline : stage_timeline_;
+                active_tl.ensureCapacity(timeline_gpu_ctx, schedule.size());
+                active_tl.resetTimings();
 
                 // Stage metadata is graph-shape specific; refresh it for each profiled execution.
                 for (size_t i = 0; i < schedule.size(); ++i)
                 {
                     auto *node = schedule[i].node;
                     if (node && node->stage)
-                        stage_timeline_.setStageInfo(i, node->name, node->stage->type());
+                        active_tl.setStageInfo(i, node->name, node->stage->type());
                 }
-                stage_timeline_info_populated_ = true;
+                if (!captured_timeline)
+                    stage_timeline_info_populated_ = true;
             }
         }
 
         auto total_start = std::chrono::high_resolution_clock::now();
+
+        // Coalesce contiguous CPU retained-team megakernel + small CPU collective runs into ONE
+        // single OpenMP parallel region during pure-CPU fast decode, eliminating ~95 inter-stage
+        // OpenMP fork/joins per token (e.g. all 48 QFN layers execute inside 1 team).
+        const bool all_cpu_schedule = !ctx->isGPU() && std::all_of(
+            schedule.begin(), schedule.end(),
+            [](const auto &entry) {
+                if (!entry.node || !entry.node->stage)
+                    return false;
+                const DeviceId dev = entry.node->device.is_valid()
+                    ? entry.node->device
+                    : entry.node->stage->device();
+                return dev.is_cpu();
+            });
+        const bool retained_cpu_team_eligible =
+            all_cpu_schedule && !cpu_stage_timing_active && !collective_ctx_ &&
+            !isGraphCaptureActive() && !policy.coherence && !policy.weight_coherence &&
+            !policy.validation && !policy.profiling && !policy.stage_dump &&
+            !policy.snapshot_callback && !config_.snapshot_callback &&
+            !debugEnv().execution.trace_stages && !debugEnv().validation.sync_each_stage;
 
         // =====================================================================
         // Main execution loop — every path goes through here
         // =====================================================================
         for (size_t i = 0; i < schedule.size(); ++i)
         {
+            if (retained_cpu_team_eligible &&
+                schedule[i].node && schedule[i].node->stage &&
+                schedule[i].node->stage->cpuRetainedTeamMode() != IComputeStage::CPURetainedTeamMode::None)
+            {
+                size_t run_end = i;
+                bool has_collective_team = false;
+                while (run_end < schedule.size() && schedule[run_end].node && schedule[run_end].node->stage)
+                {
+                    const auto mode = schedule[run_end].node->stage->cpuRetainedTeamMode();
+                    if (mode == IComputeStage::CPURetainedTeamMode::None)
+                        break;
+                    if (mode == IComputeStage::CPURetainedTeamMode::CollectiveTeam)
+                        has_collective_team = true;
+                    ++run_end;
+                }
+                if (has_collective_team && run_end - i >= 2u)
+                {
+                    for (size_t k = i; k < run_end; ++k)
+                    {
+                        auto *run_node = schedule[k].node;
+                        if (cancellationRequested(run_node->name))
+                            return false;
+                        if (run_node->stage->graphLaunchPreparationPolicy() ==
+                                GraphLaunchPreparationPolicy::HostEntry &&
+                            !run_node->stage->prepareGraphLaunch(ctx, nullptr))
+                        {
+                            notifyStageFailure(run_node->name, "CPU stage metadata preparation failed");
+                            return false;
+                        }
+                        run_node->stage->prepareForRetainedTeam(ctx);
+                    }
+                    std::atomic<bool> run_ok{true};
+                    std::atomic<size_t> failed_idx{run_end};
+                    OMP_LAYER_PARALLEL({
+                        for (size_t k = i; k < run_end; ++k)
+                        {
+                            if (!run_ok.load(std::memory_order_relaxed))
+                                break;
+                            auto *st = schedule[k].node->stage.get();
+                            if (st->cpuRetainedTeamMode() == IComputeStage::CPURetainedTeamMode::CollectiveTeam)
+                            {
+                                // Every CollectiveTeam stage ends on an implicit OpenMP barrier
+                                // that publishes both its output writes and identical status across
+                                // all workers, so no redundant second barrier is needed here.
+                                if (!st->execute(ctx))
+                                {
+                                    failed_idx.store(k, std::memory_order_relaxed);
+                                    run_ok.store(false, std::memory_order_relaxed);
+                                    _Pragma("omp barrier")
+                                }
+                            }
+                            else
+                            {
+                                if (omp_get_thread_num() == 0)
+                                {
+                                    if (!st->execute(ctx))
+                                    {
+                                        failed_idx.store(k, std::memory_order_relaxed);
+                                        run_ok.store(false, std::memory_order_relaxed);
+                                    }
+                                }
+                                _Pragma("omp barrier")
+                            }
+                        }
+                    });
+                    if (!run_ok.load(std::memory_order_relaxed))
+                    {
+                        const size_t fidx = std::min(failed_idx.load(std::memory_order_relaxed), run_end - 1u);
+                        LOG_ERROR("[DeviceGraphExecutor] Retained CPU team stage failed: "
+                                  << schedule[fidx].node->name);
+                        notifyStageFailure(schedule[fidx].node->name, "retained CPU team stage execution returned false");
+                        return false;
+                    }
+                    stats_.total_stages_executed += (run_end - i);
+                    i = run_end - 1u;
+                    continue;
+                }
+            }
+
             auto *node = schedule[i].node;
             const bool is_coll = schedule[i].is_collective;
 
@@ -3008,7 +3312,7 @@ namespace llaminar2
                 return false;
             }
             void *stage_timeline_stream = nullptr;
-            if (timeline_active && timeline_gpu_ctx)
+            if ((timeline_active || captured_timeline) && timeline_gpu_ctx)
             {
                 stage_timeline_stream = node->stage->gpuStream();
                 if (!stage_timeline_stream)
@@ -3017,6 +3321,12 @@ namespace llaminar2
 
             if (timeline_active && timeline_gpu_ctx)
                 stage_timeline_.recordStart(i, timeline_gpu_ctx, stage_timeline_stream);
+            else if (captured_timeline && timeline_gpu_ctx && stage_timeline_stream &&
+                     !graph.isSideLaneProducer(node->name))
+            {
+                if (!captured_timeline->recordCapturedStart(i, timeline_gpu_ctx, stage_timeline_stream))
+                    return false;
+            }
 
             if (debugEnv().vram_trace && ctx->isGPU())
             {
@@ -3030,6 +3340,15 @@ namespace llaminar2
             const auto cpu_stage_start =
                 cpu_stage_timing_active ? PerfStatsCollector::Clock::now()
                                         : PerfStatsCollector::Clock::time_point{};
+            /* The stage's owner cell rides the same explicit gate that costs
+             * the clock read: stage timing serializes waves onto this
+             * executor thread, so the cell delta attributes the stage's forks
+             * exactly; concurrent executor scopes own their own cells and
+             * only the process total is shared. */
+            const std::optional<llaminar::v2::OpenMPTeamForkScope> openmp_forks_of_stage =
+                cpu_stage_timing_active
+                    ? std::optional<llaminar::v2::OpenMPTeamForkScope>{std::in_place}
+                    : std::nullopt;
             bool stage_ok = false;
             try
             {
@@ -3093,6 +3412,16 @@ namespace llaminar2
                         {"source", "device_graph_executor"},
                         {"stage_type", stage_type_name},
                         {"index", std::to_string(i)}});
+                /* The fork cell rides the same owned boundary as the clock
+                 * pair, so one gate costs both observations; the publisher
+                 * owns the family gate and the record shape. */
+                llaminar::v2::publishOpenMPTeamForkStage(
+                    *openmp_forks_of_stage,
+                    node->name,
+                    executionPhasePerfName(GraphExecutorStats::currentPhase()),
+                    ctx->deviceId(),
+                    i,
+                    stage_type_name);
             }
 
             if (debugEnv().vram_trace && ctx->isGPU())
@@ -3125,6 +3454,12 @@ namespace llaminar2
 
             if (timeline_active && timeline_gpu_ctx)
                 stage_timeline_.recordStop(i, timeline_gpu_ctx, stage_timeline_stream);
+            else if (captured_timeline && timeline_gpu_ctx && stage_timeline_stream &&
+                     !graph.isSideLaneProducer(node->name))
+            {
+                if (!captured_timeline->recordCapturedStop(i, timeline_gpu_ctx, stage_timeline_stream))
+                    return false;
+            }
         }
 
         // =====================================================================
@@ -3155,6 +3490,25 @@ namespace llaminar2
             stats_.total_flops += graph.totalEstimatedFlops();
         }
 
+        // This is successful CPU runtime execution evidence, independent of
+        // optional profiling totals. Empty, failed and setup-only schedules
+        // never reach this publication. Keep tags bounded by graph geometry;
+        // counts describe completed C++ graph invocations, not tokens/stages.
+        if (ctx->deviceId().is_cpu() &&
+            policy.graph_recording_authority ==
+                StageRunPolicy::GraphRecordingAuthority::RuntimeExecution &&
+            PerfStatsCollector::isDomainEnabled("forward_graph"))
+        {
+            PerfStatsCollector::addCounter(
+                "forward_graph", "host_graph_completed_calls", 1.0,
+                executionPhasePerfName(GraphExecutorStats::currentPhase()),
+                ctx->deviceId().toString(),
+                PerfStatsCollector::Tags{
+                    {"source", "device_graph_executor"},
+                    {"authority", "runtime_execution"},
+                    {"stages", std::to_string(schedule.size())}});
+        }
+
         // After first successful pass, all weight tensors are confirmed on-device.
         // Subsequent graph rebuilds (e.g., after clear_cache) skip per-node
         // weight coherence since weight data never moves between forwards.
@@ -3182,12 +3536,34 @@ namespace llaminar2
          * advances the frozen dependency plan only after the complete canonical
          * stage runner succeeds; exceptions and false returns leave the
          * transaction failed and cannot expose a partially recorded producer.
+         * Diagnostic attribution shares that success boundary, but owns only
+         * native topology metadata; the canonical stage still owns all work.
          */
-        ScopedGraphCaptureStage capture_stage(node.stage.get());
+        ScopedGraphCaptureStage capture_stage(node.stage.get(),node.stage->gpuStream());
+        std::optional<NativeGraphStageAnnotationScope> annotation;
+        const auto annotation_observer = nativeGraphStageAnnotationObserver();
+        const DeviceId stage_device = node.device.is_valid() ? node.device : node.stage->device();
+        if (isGraphCaptureActive() && annotation_observer && stage_device.is_gpu())
+            annotation.emplace(annotation_observer, stage_device, node.stage->gpuStream(),
+                node.name.c_str(), computeStageTypeName(node.stage->type()));
+        // HostEntry is independent of run policy: prepare before input
+        // diagnostics and before collective intercepts can bypass the checked
+        // runner. Preparation only retains immutable addresses, never live words.
+        if (stage_device.is_cpu() &&
+            node.stage->graphLaunchPreparationPolicy() == GraphLaunchPreparationPolicy::HostEntry)
+        {
+            if (!ctx || ctx->deviceId() != stage_device)
+                throw std::logic_error("CPU metadata preparation requires its exact context: " + node.name);
+            if (!node.stage->prepareGraphLaunch(ctx, nullptr))
+                throw std::runtime_error("CPU stage metadata preparation failed before input diagnostics: " + node.name);
+        }
         const bool success = runStageImpl(
             node, ctx, policy, is_collective, snapshot_manifest);
         if (success)
+        {
             capture_stage.complete();
+            if (annotation) annotation->complete();
+        }
         return success;
     }
 
@@ -3978,6 +4354,7 @@ namespace llaminar2
         ComputeGraph &graph,
         const std::unordered_map<DeviceId, IDeviceContext *> &contexts)
     {
+        graph.requireExecutable();
 
         if (contexts.empty())
         {
@@ -4058,6 +4435,7 @@ namespace llaminar2
         RetainedMultiDeviceExecutionPlan &plan,
         std::string *error)
     {
+        graph.requireExecutable();
         auto fail = [&](const std::string &reason)
         {
             plan.clear();
@@ -4239,6 +4617,7 @@ namespace llaminar2
         const RetainedMultiDeviceExecutionPlan &plan,
         std::string *error)
     {
+        if(plan.graph)plan.graph->requireExecutable();
         auto fail = [&](const std::string &reason)
         {
             if (error)
@@ -4319,6 +4698,16 @@ namespace llaminar2
             const auto stage_begin =
                 cpu_stage_timing ? PerfStatsCollector::Clock::now()
                                  : PerfStatsCollector::Clock::time_point{};
+            /* CPU fork attribution rides the same gate as the clock read; a
+             * GPU stage executes no OpenMP fork and constructs no owner, so
+             * it publishes no fork record. Waves are serial while this family
+             * is active, so the cell belongs to exactly this entry even with
+             * mixed devices; concurrent executor scopes stay independent. */
+            const bool cpu_fork_attribution = cpu_stage_timing && entry.device.is_cpu();
+            const std::optional<llaminar::v2::OpenMPTeamForkScope> openmp_forks_of_stage =
+                cpu_fork_attribution
+                    ? std::optional<llaminar::v2::OpenMPTeamForkScope>{std::in_place}
+                    : std::nullopt;
             bool stage_ok = false;
             if (general_stage_controller)
             {
@@ -4336,7 +4725,21 @@ namespace llaminar2
                  * the exact manual boundary; no generic arena or graph-state
                  * transition remains to perform around execute().
                  */
+                std::optional<NativeGraphStageAnnotationScope> annotation;
+                const auto observer = nativeGraphStageAnnotationObserver();
+                const DeviceId stage_device = node->device.is_valid() ? node->device : node->stage->device();
+                if (isGraphCaptureActive() && observer && stage_device.is_gpu())
+                    annotation.emplace(observer, stage_device, node->stage->gpuStream(),
+                        node->name.c_str(), computeStageTypeName(node->stage->type()));
+                // This retained direct branch bypasses runStage(), so it owns
+                // the same CPU preparation boundary. The diagnostic branch above
+                // delegates to runStage() and must not prepare twice.
+                if (stage_device.is_cpu() &&
+                    node->stage->graphLaunchPreparationPolicy() == GraphLaunchPreparationPolicy::HostEntry &&
+                    !node->stage->prepareGraphLaunch(ctx, nullptr))
+                    throw std::runtime_error("CPU stage metadata preparation failed before retained execution: " + node->name);
                 stage_ok = node->stage->execute(ctx);
+                if (stage_ok && annotation) annotation->complete();
             }
 
             if (cpu_stage_timing)
@@ -4356,6 +4759,17 @@ namespace llaminar2
                      {"index", std::to_string(index)},
                      {"stage_type",
                       computeStageTypeName(node->stage->type())}});
+                if (cpu_fork_attribution)
+                {
+                    llaminar::v2::publishOpenMPTeamForkStage(
+                        *openmp_forks_of_stage,
+                        node->name,
+                        executionPhasePerfName(
+                            GraphExecutorStats::currentPhase()),
+                        entry.device,
+                        index,
+                        computeStageTypeName(node->stage->type()));
+                }
             }
             return stage_ok;
         };

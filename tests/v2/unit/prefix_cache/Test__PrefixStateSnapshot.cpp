@@ -6,7 +6,10 @@
  * record. Boundary planning never invents a rewind of recurrent model state.
  */
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cstring>
 #include <limits>
+#include <stdexcept>
 
 #include "execution/prefix_cache/PrefixStateSnapshot.h"
 #include "execution/prefix_cache/PrefixTerminalLogitsSlice.h"
@@ -100,6 +103,49 @@ TEST(PrefixTerminalLogitsSlice, InvalidVocabularyOrStorageIsRejected)
     reject({0, max / sizeof(float) + 1}, {0, 1}, max - max % sizeof(float));
 }
 
+/** @brief Accepted row identity and vocabulary offset jointly select the live payload. */
+TEST(PrefixTerminalLogitsSlice, AcceptedVerifierRowSelectsExactVocabularyAndExcludesCapacity)
+{
+    constexpr size_t rows = 4, stride = 16, vocabulary = 11;
+    std::vector<float> producer(rows * stride, -777.0f);
+    for (size_t row = 0; row < rows; ++row)
+        for (size_t column = 0; column < vocabulary; ++column)
+            producer[row * stride + column] = static_cast<float>(100 * row + column);
+    for (size_t row = 0; row < rows; ++row)
+    {
+        const PrefixLogitsRowSelection selection(row, rows, 17);
+        const auto slice = PrefixTerminalLogitsSlice::resolveSelectedRow(
+            {0, vocabulary}, {3, 5}, stride * sizeof(float), selection, 17);
+        EXPECT_EQ(slice.byteOffset(), (row * stride + 3) * sizeof(float));
+        EXPECT_EQ(slice.byteCount(), 5 * sizeof(float));
+        std::vector<float> canonical(5, -999.0f);
+        std::memcpy(canonical.data(), reinterpret_cast<const uint8_t *>(producer.data()) +
+                    slice.byteOffset(), slice.byteCount());
+        for (size_t column = 0; column < canonical.size(); ++column)
+            EXPECT_EQ(canonical[column], static_cast<float>(100 * row + 3 + column));
+    }
+    const auto local = PrefixTerminalLogitsSlice::resolveSelectedRow(
+        {37, 11}, {40, 5}, stride * sizeof(float), PrefixLogitsRowSelection(2, rows, 17), 17);
+    EXPECT_EQ(local.byteOffset(), (2 * stride + 3) * sizeof(float));
+}
+
+/** @brief Request reset/restore invalidates old selected rows before any payload read. */
+TEST(PrefixTerminalLogitsSlice, AcceptedVerifierRowRejectsStaleSessionAndInvalidGeometry)
+{
+    const PrefixLogitsRowSelection old_request(1, 2, 17);
+    EXPECT_THROW(PrefixTerminalLogitsSlice::resolveSelectedRow(
+        {0, 8}, {0, 8}, 32, old_request, 18), std::invalid_argument);
+    const auto new_request = PrefixTerminalLogitsSlice::resolveSelectedRow(
+        {0, 8}, {0, 8}, 32, PrefixLogitsRowSelection(0, 1, 18), 18);
+    EXPECT_EQ(new_request.byteOffset(), 0u);
+    EXPECT_THROW(PrefixLogitsRowSelection(0, 0, 17), std::invalid_argument);
+    EXPECT_THROW(PrefixLogitsRowSelection(2, 2, 17), std::invalid_argument);
+    constexpr size_t max = std::numeric_limits<size_t>::max();
+    EXPECT_THROW(PrefixTerminalLogitsSlice::resolveSelectedRow(
+        {0, 1}, {0, 1}, max - max % sizeof(float),
+        PrefixLogitsRowSelection(1, 2, 17), 17), std::invalid_argument);
+}
+
 /** @brief One pre-tail frontier preserves cache/routing alignment without overflow. */
 TEST(Test__PrefixStateSnapshot, ReusableCheckpointRespectsLiveAndStableBoundaries)
 {
@@ -120,6 +166,82 @@ TEST(Test__PrefixStateSnapshot, ReusableCheckpointRespectsLiveAndStableBoundarie
     admission.block_size = std::numeric_limits<int>::max() - 1;
     EXPECT_FALSE(admission.reusablePrefillCheckpoint(
         std::numeric_limits<int>::max(), 0, std::numeric_limits<int>::max()));
+}
+
+/** @test Scheduling preserves canonical frontiers and rejects malformed admission. */
+TEST(Test__PrefixStateSnapshot, HarvestScheduleSealsCanonicalFrontiers)
+{
+    PrefixLookupResult hit;
+    EXPECT_THROW(PrefixHarvestSchedule::forPrefill(hit, 365, 0), std::invalid_argument);
+    hit.supported = hit.cache_enabled = true;
+    hit.block_size = 64;
+    hit.checkpoint_policy = PrefixCheckpointPolicy::ReusableBoundary;
+    const auto schedule = PrefixHarvestSchedule::forPrefill(hit, 365, 0, 96);
+    EXPECT_EQ(schedule.promptTokens(), 365);
+    EXPECT_EQ(schedule.reusableCheckpoints(), std::vector<int>({192}));
+    EXPECT_TRUE(PrefixHarvestSchedule::forPrefill(hit, 365, 365).reusableCheckpoints().empty());
+    EXPECT_TRUE(PrefixHarvestSchedule::forPrefill(hit, 365, 320).reusableCheckpoints().empty());
+    EXPECT_THROW(PrefixHarvestSchedule::forPrefill(hit, 365, -1), std::invalid_argument);
+    EXPECT_THROW(PrefixHarvestSchedule::forPrefill(hit, 365, 366), std::invalid_argument);
+    EXPECT_THROW(PrefixHarvestSchedule::forPrefill(hit, 365, 0, -1), std::invalid_argument);
+}
+
+/** @test A rewritten history can restore an earlier state without linear snapshot growth. */
+TEST(Test__PrefixStateSnapshot, SparseCheckpointsPreserveLeadingHistoryWithinLogarithmicBound)
+{
+    PrefixLookupResult admission;
+    admission.supported = admission.cache_enabled = true;
+    admission.block_size = 64;
+    admission.checkpoint_policy = PrefixCheckpointPolicy::ReusableBoundary;
+    const auto original = PrefixHarvestSchedule::forPrefill(admission, 234506, 0);
+    EXPECT_EQ(original.reusableCheckpoints(),
+        std::vector<int>({4096, 8192, 16384, 32768, 65536, 131072, 234496}));
+    // Observed history rewrite: the common leading tokens end before either
+    // old terminal archive. A sparse checkpoint is independently restorable.
+    const auto boundary = std::upper_bound(original.reusableCheckpoints().begin(),
+        original.reusableCheckpoints().end(), 6212);
+    ASSERT_NE(boundary, original.reusableCheckpoints().begin());
+    EXPECT_EQ(*std::prev(boundary), 4096);
+    const auto resumed = PrefixHarvestSchedule::forPrefill(admission, 20416, 4096);
+    EXPECT_EQ(resumed.reusableCheckpoints(), std::vector<int>({8192, 16384, 20352}));
+    const auto ordinary = PrefixHarvestSchedule::forPrefill(admission, 234571, 234506);
+    EXPECT_EQ(ordinary.reusableCheckpoints(), std::vector<int>({234560}))
+        << "Growing conversations must not rearchive earlier sparse checkpoints";
+    EXPECT_TRUE(PrefixHarvestSchedule::forPrefill(admission, 234506, 234506)
+                    .reusableCheckpoints().empty());
+    EXPECT_EQ(PrefixHarvestSchedule::forPrefill(admission, 4097, 0)
+                  .reusableCheckpoints(), std::vector<int>({4096}));
+    EXPECT_LE(PrefixHarvestSchedule::forPrefill(admission,
+        std::numeric_limits<int>::max(), 0).reusableCheckpoints().size(), 20u);
+}
+
+/** @test Ragged routing windows, large alignments and restored ranges share one safe schedule. */
+TEST(Test__PrefixStateSnapshot, SparseCheckpointsRespectEveryAlignmentAndRestoreBoundary)
+{
+    PrefixLookupResult admission;
+    admission.supported = admission.cache_enabled = true;
+    admission.checkpoint_policy = PrefixCheckpointPolicy::ReusableBoundary;
+    for (const int block : {1, 3, 64, 257, 4097, 65537, std::numeric_limits<int>::max() - 1})
+        for (const int window : {0, 1, 96, 1024, 4097, std::numeric_limits<int>::max()})
+            for (const int prompt : {1, 64, 4096, 4097, 8192, 20416, 262144, std::numeric_limits<int>::max()})
+                for (const int restored : {0, prompt / 3, prompt - 1, prompt})
+                {
+                    admission.block_size = block;
+                    const auto schedule = PrefixHarvestSchedule::forPrefill(admission, prompt, restored, window);
+                    EXPECT_LE(schedule.reusableCheckpoints().size(), 20u);
+                    int previous = restored;
+                    for (const int frontier : schedule.reusableCheckpoints())
+                    {
+                        EXPECT_GT(frontier, previous);
+                        EXPECT_LT(frontier, prompt);
+                        EXPECT_EQ(frontier % block, 0);
+                        if (window > 0) EXPECT_EQ(frontier % window, 0);
+                        previous = frontier;
+                    }
+                }
+    admission.block_size = 64;
+    admission.checkpoint_policy = PrefixCheckpointPolicy::TerminalOnly;
+    EXPECT_TRUE(PrefixHarvestSchedule::forPrefill(admission, 262144, 0).reusableCheckpoints().empty());
 }
 
 /** @brief Disabled, unsupported, and attention-only caches retain one terminal harvest. */
@@ -154,6 +276,25 @@ TEST(Test__PrefixStateSnapshot, ClampedToRetainsEarlierCheckpointTerminalState)
     EXPECT_TRUE(clamped.has_terminal_hidden);
     EXPECT_TRUE(clamped.has_terminal_logits);
     EXPECT_EQ(clamped.checkpoint_policy, PrefixCheckpointPolicy::ReusableBoundary);
+}
+
+/** @test Terminal-only admission cannot be mistaken for a complete restore chain. */
+TEST(Test__PrefixStateSnapshot, HarvestAdmissionRejectsConsumedChainRestore)
+{
+    PrefixLookupResult lookup;
+    lookup.supported = lookup.cache_enabled = true;
+    lookup.block_size = 4;
+    lookup.cached_tokens = 8;
+    lookup.blocks.push_back(makeBlock(0, 0, 4, false, false, false, false));
+    lookup.blocks.push_back(makeBlock(1, 4, 4, false, false, false, true));
+    EXPECT_EQ(lookup.restoreBlocks().size(), 2u);
+    const auto harvest = lookup.forHarvest(8);
+    ASSERT_EQ(harvest.blocks.size(), 1u);
+    EXPECT_THROW(harvest.restoreBlocks(), std::logic_error);
+    EXPECT_THROW(harvest.clampedTo(8).restoreBlocks(), std::logic_error);
+    EXPECT_THROW(harvest.forHarvest(8).restoreBlocks(), std::logic_error);
+    EXPECT_THROW(lookup.forHarvest(0).restoreBlocks(), std::logic_error);
+    EXPECT_EQ(lookup.clampedTo(4).restoreBlocks().size(), 1u);
 }
 
 TEST(Test__PrefixStateSnapshot, ClampedToKeepsTerminalPartialBlock)
@@ -380,6 +521,26 @@ TEST(Test__PrefixStateSnapshot, MoveLeavesSourceEmptyForNestedPayloadHandles)
     EXPECT_TRUE(assigned.device_sequence_state_checkpoints.front().valid());
     ASSERT_EQ(assigned.blocks.size(), 2u);
     EXPECT_EQ(assigned.blocks.back().hybrid_payload, source_block_payload);
+}
+
+/** @brief Snapshot copy/move preserves physical recurrence provenance beside every payload. */
+TEST(Test__PrefixStateSnapshot, RecurrenceFormatSurvivesSnapshotCopyAndMove)
+{
+    PrefixStateSnapshot snapshot;
+    snapshot.valid = true;
+    PrefixBlockHandle block;
+    block.layout.includes_hybrid_state = true;
+    block.layout.hybrid_device_state_bytes = 64 * 65 * sizeof(float);
+    block.layout.hybrid_state_bytes = block.layout.hybrid_device_state_bytes;
+    block.layout.hybrid_device_recurrence_layout =
+        GDNRecurrenceStateLayout::ValueMajorKeyContiguous;
+    snapshot.blocks.push_back(block);
+    auto copy = snapshot;
+    PrefixStateSnapshot moved = std::move(copy);
+    ASSERT_EQ(moved.blocks.size(), 1u);
+    EXPECT_EQ(moved.blocks.front().layout, snapshot.blocks.front().layout);
+    EXPECT_EQ(moved.blocks.front().layout.hybrid_device_recurrence_layout,
+              GDNRecurrenceStateLayout::ValueMajorKeyContiguous);
 }
 
 } // namespace llaminar2

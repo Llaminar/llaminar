@@ -58,12 +58,31 @@ namespace llaminar2
         Apportioned,
 
         /**
-         * Every participant owns a tensor shard of every routed expert.  All
-         * participants compute each selected expert and reduce its partial down
-         * projection.  This is routed-expert tensor parallelism, not whole-expert
-         * apportionment.
+         * Every participant owns matching intermediate-F slices: gate/up output
+         * rows and down input columns. All participants compute each selected
+         * expert, retain its intermediate locally, and reduce partial down
+         * outputs. Unequal source-aligned F intervals are legal. This physical
+         * policy is separate from combining routed/shared partials before that
+         * reduction and from selecting a native collective algorithm.
          */
         TensorSharded,
+
+        /**
+         * Gate/up pairs follow one movable expert owner; every participant
+         * retains a fixed full-K output-column slice of every down projection.
+         * Native intermediate and output-column allgathers preserve the serial
+         * arithmetic. This is a distinct physical mode, never a reinterpretation
+         * or automatic replacement of explicit Apportioned whole-expert ownership.
+         */
+        GateUpOwnedDownColumns,
+
+        /**
+         * Request intent only. Inventory binding selects projection ownership
+         * for one rank-local homogeneous multi-GPU tier, or whole-expert
+         * ownership for other topologies. Never pass this value to allocation
+         * or graph lowering: those consumers require a concrete physical mode.
+         */
+        Automatic,
     };
 
     /**
@@ -190,6 +209,9 @@ namespace llaminar2
 
         /** Every participant executes every selected row from its full replica. */
         FullyReplicatedLocal,
+
+        /** Every original cohort member executes its local F fragment; outputs require the declared cohort reduction. */
+        IntermediateShardLocal,
     };
 
     /**
@@ -423,6 +445,10 @@ namespace llaminar2
             return "apportioned";
         case RoutedExpertComputePolicy::TensorSharded:
             return "tensor-sharded";
+        case RoutedExpertComputePolicy::GateUpOwnedDownColumns:
+            return "gate-up-owned-down-columns";
+        case RoutedExpertComputePolicy::Automatic:
+            return "auto";
         }
         return "unknown";
     }
@@ -499,6 +525,8 @@ namespace llaminar2
             return "participant-assigned";
         case RoutedExpertRowExecutionPolicy::FullyReplicatedLocal:
             return "fully-replicated-local";
+        case RoutedExpertRowExecutionPolicy::IntermediateShardLocal:
+            return "intermediate-shard-local";
         }
         return "unknown";
     }
@@ -616,18 +644,23 @@ namespace llaminar2
      * @brief Parse a canonical routed-expert compute policy.
      * @param value CLI or YAML value naming the physical expert distribution.
      * @return The typed policy, or `std::nullopt` when the value is not one of
-     *         `replicated`, `apportioned`, or `tensor-sharded`.
+     *         `auto`, `replicated`, `apportioned`, `tensor-sharded`, or
+     *         `gate-up-owned-down-columns`.
      */
     inline std::optional<RoutedExpertComputePolicy> parseRoutedExpertComputePolicy(
         const std::string &value)
     {
         const std::string normalized = normalizeRoutedExpertPolicyToken(value);
+        if (normalized == "auto")
+            return RoutedExpertComputePolicy::Automatic;
         if (normalized == "replicated")
             return RoutedExpertComputePolicy::Replicated;
         if (normalized == "apportioned")
             return RoutedExpertComputePolicy::Apportioned;
         if (normalized == "tensor-sharded")
             return RoutedExpertComputePolicy::TensorSharded;
+        if (normalized == "gate-up-owned-down-columns")
+            return RoutedExpertComputePolicy::GateUpOwnedDownColumns;
         return std::nullopt;
     }
 

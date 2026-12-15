@@ -48,6 +48,13 @@ The graph is participant-local. Cross-device or cross-rank movement is an
 explicit collective or pipeline transfer. A compute stage must not conceal a
 nested multi-device graph.
 
+`DeviceGraphOrchestratorServingGraphFamily.cpp` owns the physical implementation
+of cold serving-family preparation: prefill, ordinary decode, exact MTP variants
+and the ordered reset/seal. These remain methods of the same orchestrator, with
+the same arena, workspace and captured-executable owners. The internal
+`MTPGraphPolicyScopes` implementation is shared by setup and live forwarding;
+file placement introduces no alternate policy or execution owner.
+
 ## 2. Application and configuration
 
 ### 2.1 Application lifecycle
@@ -125,8 +132,11 @@ reclassify connections from measured bandwidth.
 
 Cluster publication uses the complete driver-visible hardware observation,
 not DeviceManager's socket-local execution view. CPU affinity binds the CPU
-endpoint but never removes GPUs on another socket; the planner uses GPU NUMA
-identity to prefer an owner later. This applies equally to plan, describe and
+endpoint but never removes GPUs on another socket. Execution and native
+calibration ownership require the GPU's observed NUMA node to equal its rank's
+observed CPU NUMA node. Visibility alone grants no execution ownership; unknown
+locality cannot authorize a GPU. A one-rank launch publishes its exact observed
+node too; a genuinely unqualified whole-host CPU observation remains CPU-only. This applies equally to plan, describe and
 serve, including hostfiles with just one discovery rank on a multi-socket host.
 Projecting another view reuses that observation without driver rediscovery.
 
@@ -201,12 +211,14 @@ CPU zero or a rank-derived hostname. Domain compilation preserves endpoint,
 parent rank and proportional work as one tuple when sorting participants.
 The same tuple supplies named global-stage construction and rank-local plans.
 
-`RankHardwareOwnership` is the shared CPU ownership query used by ordinary
-placement and ExpertOverlay binding. Bound ranks own their observed NUMA
-endpoint; whole-host observations require explicit physical-node detail.
+`RankHardwareOwnership` supplies the shared CPU and GPU ownership queries used
+by ordinary placement, ExpertOverlay binding and native preparation. Bound
+ranks own their observed CPU NUMA endpoint; whole-host CPU observations require
+explicit physical-node detail. GPU execution ownership requires two known,
+equal GPU and rank CPU NUMA identities, including cache-only, coordinator and
+follower roles. Explicit remote owners are rejected rather than rebound.
 Neither MPI local-rank order nor NUMA-node count establishes a physical ID.
-GPU owner preference compares its observed locality with observed CPU affinity,
-so reordered communicators and moved cards retain the correct physical owner.
+Reordered communicators preserve the original physical owner.
 
 ### 2.2 User configuration
 
@@ -394,7 +406,9 @@ origin is explicit in its BOM: only local GGUF reading needs reader staging.
 
 `PlanningKernelServiceCatalog` collects those observations before root-only
 candidate pricing. Reporter selection uses physical node, backend and GPU UUID,
-deduplicating ordinal-remapped visibility and preferring observed NUMA affinity.
+deduplicating ordinal-remapped visibility among reporters with matching
+observed GPU and rank CPU NUMA identities. A remote observer cannot substitute
+for a missing local GPU reporter.
 CPU observations remain qualified by discovery rank, observed NUMA scope and
 the measured worker/ISA identity; a whole-host measurement is not a socket
 measurement. Neither receipt contents nor elapsed time can assign rank or
@@ -509,9 +523,10 @@ precision to match its samples.
 
 `PlanningCommunicationService` collects native collective, GPU/host and host-MPI evidence
 through the existing failure-atomic discovery publication. Its sample basis is
-physical, not per candidate: maximal homogeneous rank-visible GPU groups are
-deduplicated by node/backend/UUID set, with one common affinity-preferred rank
-observing each group. The communicator itself keeps that rank's production
+physical, not per candidate: maximal homogeneous NUMA-local executable GPU
+groups are deduplicated by node/backend/UUID set, with one eligible local rank
+observing each group. Cross-rank CPU communication keeps its actual participant
+and payload identities; GPU locality does not erase those communication edges. The communicator itself keeps that rank's production
 ordinal order; UUID sorting is only a deduplication key, never a replacement
 ring order. Receipts retain the actual ordered group, reporting rank, native
 wire precision, payload and both completed graph phases. They do not certify
@@ -530,9 +545,14 @@ capacity query or live ledger.
 
 `PlanningHostDeviceMeasurement` uses that same collection transaction for DMA
 and mapped-kernel byte copies in both directions. Each observation binds the
-physical GPU to the reporting rank's host first-touch scope; GPU affinity does
-not relabel those pages. TransferEngine supplies the prepared exact-stream lane
-and canonical mapped backing extent. Retained graph timing excludes setup,
+physical GPU's original NUMA-local executor to a distinct original same-machine
+host first-touch rank and its observed NUMA. The host role owns the PMA-backed
+shared pages and touches them before registration; only the GPU role owns native
+execution. Same-rank samples use that same protocol with one participant. Existing
+all-rank agreement retains both roles through graph and registration retirement.
+No GPU visibility or another rank's curve substitutes for either ownership role.
+TransferEngine supplies the prepared exact-stream lane and canonical mapped
+backing extent. Retained graph timing excludes setup,
 fresh host publication and exact-byte readback verification. These are byte
 primitives, not complete activation-packet/wait-kernel service; full request
 dependency/cost composition remains a separate responsibility.
@@ -646,6 +666,19 @@ that same rank. A pipeline head cannot sample another rank's absent logits;
 the tail is selected by topology, not by rank numbering. Local graphs leave
 the enclosing plan's existing continuation authority unchanged.
 
+`ContinuationRequestGroup` retains the resolved continuation membership once
+during runner admission. The outer PREFILL tag and three-word progress header
+still reach the execution world; prompt tokens reach only continuation graphs.
+Expert-only followers allocate no prompt vector and receive no token payload:
+their model work is driven by authenticated sparse transaction tickets. A sole
+continuation rank needs no prompt collective. Multi-rank continuation uses the
+same persistent subgroup for prompt distribution and prefix/KV consensus, with
+the command root translated from execution-rank to subgroup order. Ordinary
+TP/PP retains its declared world-consumer policy. Real-MPI preflight observes
+actual collective extents, excluded followers and consecutive command ordering;
+`orchestration_command.prompt_payload_bytes` reports logical endpoint traffic
+without becoming membership or progress authority.
+
 ### 3.3 Three execution tiers
 
 `IInferenceRunner` is the common rank/device execution contract.
@@ -661,6 +694,16 @@ participant and a `RankOrchestrator` when a local domain has multiple devices
 or pipeline stages. `StageRunnerFactory` applies the same rule for every local
 stage owned by a `GlobalOrchestrator` and keeps each stage's collective context
 and prepared-weight store alive with its runner.
+
+`RankOrchestratorConfig` owns the pure PP child projection used by both
+single-device and nested-TP construction. An expert runtime belongs to one
+`MoEOverlayPipelineStageBinding`: its main-layer interval, retained terminal
+MTP capacity, ordered continuation participants, initial owner map, histogram
+and prepared-bank registry must agree. TP siblings share that binding; a PP
+parent cannot broadcast its model-wide authority into every child. All stage
+handoffs are validated before the first child materializes weights, and their
+runtime owners remain alive until the child graphs retire. These are ownership
+contracts, not another physical-memory admission or accounting surface.
 
 `MultiDomainOrchestrator`, `ModelExecutor`, and
 `HeterogeneousLayerExecutor` remain in the tree, but they are not the primary
@@ -799,6 +842,15 @@ snapshot callbacks, cancellation, and stage-failure publication. Diagnostics
 may materialize tensors on the host, but that behavior is outside the normal
 inference path.
 
+Native capture owners run `NativeGraphDependencyReduction` once at executable
+instantiation, after composition is sealed. It removes only ordinary completion
+edges already implied by other retained full-completion paths. CUDA's special
+ports/programmatic dependencies remain untouched and never supply a completion
+proof; child/control node bodies retain their own ownership. This setup compiler
+preserves every happens-before relation while reducing redundant native scheduler
+storage. It changes no buffers, arithmetic or priorities and performs no replay
+work. Its observations are not another physical-memory ledger.
+
 Serving logs consume `IOrchestrationRunner::requestRuntimeSummary()`: a value
 projected from existing request outcomes and the validated terminal ledger.
 Obtaining it must not inspect child runners, query device state, transfer data,
@@ -848,6 +900,19 @@ common typed rank-initialization consensus before physical budgets are
 exchanged; a phase mismatch is fatal, not another rejected memory shape.
 Neither input builder owns live admission arithmetic or chooses a topology.
 
+For the explicit gate/up-owned projection mode, `MoEProjectionArenaGeometry`
+defines the shared packet envelope (original route IDs plus unchanged existing
+activation bits). `DeviceCountedAllGather::memoryFor` contributes the exact
+directed-channel and extent-bank BOM to `MemoryPlanner`. The rank-local domain
+materializes one fabric before graph construction on proven no-P2P membership;
+any enabled peer edge retains the native collective. Inventory projection uses
+backend-filtered matrix order, not physical ordinals or measured latency.
+`MoEProjectionPipeline` binds these admitted owners and exposes the exchange as
+a collective node. Runtime grouping writes the local live byte count; receivers
+consume only authenticated producer lengths. No layer owns a second transport
+bank or downloads counts. These intermediate-channel changes do not provide a
+live-count native P2P primitive or remove bucket padding from column reductions.
+
 KV admission requires both `KVCacheFamily` and storage precision. The main
 hybrid cache retains its family through FA-only pipeline slices; shifted MTP
 caches are independently attention-only. `KVCacheMemoryEstimator` supplies
@@ -863,11 +928,46 @@ same role. Disjoint PP followers retain rollback state for their own main
 layers but never allocate shifted predictor caches; the terminal vocabulary
 owner retains those caches. A same-layer TP replica is not a PP follower.
 
+The explicit single-GPU adaptive ngram policy uses separate native physical
+slot, policy/coordinator and source roots retained by the original ModelContext.
+`AdaptiveImmutableLookupGeometry` derives their exact C0 floor and selected
+slot-dependent root portions from the same native layout factories. The final
+existing PMA candidate adds those portions and optional GPU/RAM caches to the
+frozen execution plan; explicit GPU cache limits include native/source bank
+growth. Original PLE hashes remain packed INT64 values. The flat PLE builder
+expands the original device-owned token range by sixteen heads and wires the
+complete retained source/owner transaction between hashing and projections.
+Frame work is observed before grants retire, then committed to the original
+terminal controller only after every source/owner/coordinator retirement. This
+single-GPU implementation does not admit distributed owners or replace the
+separate typed transport and continuation qualification obligations.
+
 `PhysicalMemoryAuthority` owns the canonical physical admission, reservation,
 materialization, and release ledger. Planners contribute typed BOMs, not live
 capacity arithmetic. Opaque native graph pools are admitted as complete retained
 families through `GPUGraphMemoryContract`; an individual pool-growth observation
 is diagnostic evidence, not bytes owned by the graph that triggered it.
+
+Opaque context, lookup-ordering, remote-graph and retained CPU-service resources
+use conservative rounded allowances selected by supported backend and typed
+resource family. Native loader admission owns ABI compatibility. Development
+source/provider fingerprints, historical object sizes and measured population
+counts do not select these allowances. Current stack, guard, object and explicit
+buffer geometry remains exact; rank planning carries that original declaration
+through the existing pricing protocol and validates it again at local binding.
+Declared resource multiplicity contributes to the same PMA plan. Runtime samples
+are health and regression evidence, never byte-exact opaque admission ceilings.
+
+GPU planning samplers separate persistent native execution-context storage
+from executable storage before instantiation. After sealing a CUDA graph,
+`IGPUGraphCapture::prepareRuntimeContextStorage` inspects its actual kernel-local
+requirements and uses an exactly reversible cold footprint probe. The authority
+protects every unmaterialized owner, then grants `NativeExecutionContext` leases
+for the measured growth; the backend retains leases, never a parallel byte ledger.
+Graph retirement cannot release them. Only successful exclusive native-context
+reset releases this ownership. HIP authenticates the same preparation boundary
+without inventing CUDA's stack-limit expansion. These queries and limit changes
+are startup work, never recording or replay work.
 
 Explicit RAM/VRAM ceilings enter ordinary and overlay admission through the
 same `PhysicalMemoryAuthority::admissionCapacity` operation, including a GPU's
@@ -887,12 +987,68 @@ the resolved placement plan into graph setup and retained-runner reuse. Rolling
 transfer lanes remain unchanged, and admission never switches Dynamic or an
 enabled cache off. The grant is geometry, not a parallel physical-byte ledger.
 
+`resolvePipelineCapacity` admits ordered stage inputs through that same capacity
+implementation. Distinct fixed contributions on a shared CPU/GPU allocator add
+to one BOM; conflicting observations or alternate names for one allocator are
+errors. All fixed banks, exact quotas and migration sources precede optional
+placement. Compact layer quotas and copy counts stay local to each stage, while
+every result retains the same complete admission certificate. A bounded cache
+search first proves all stage minima together, then maximizes grants in authored
+stage order without changing retained grants. Shared backing contributes once;
+mutually exclusive setup storage uses the canonical typed envelope before
+admission. This setup API does not construct or publish stage runtime owners.
+
+`ResolvedRankOrchestration` preserves an authored local MoE pipeline as the
+parent execution plan and publishes immutable `ResolvedMoEPipelineStage` child
+projections. Each child retains its global main interval, terminal roles, actual
+participants and collective policy, with one hardware-bound expert authority.
+Parent placement selectors are absent from child configurations; local stage
+edges never become fabricated MPI neighbors. These values describe topology,
+not admitted runtime owners.
+
+`MoEOverlayMemoryPlanInputs` requires the authored boundary when pricing a
+pipeline child and checks it against the rank, retained family and controller
+capacity. Full parent tensor metadata stays intact. Main capture frontiers use
+the owned main-layer count; routed evidence and CPU setup probes use the exact
+owned routed interval, including retained terminal sidecars. The local fixed-BOM
+planner requires that graph-family identity explicitly and cannot inspect a
+neighbor's source matrices as part of the child's workspace estimate.
+
 `MTPGraphOwnerPlan` supplies the same general/bounded-helper owner partition to
 ordinary and ExpertOverlay admission. `ComputeGraph` declares the executable
 memory class as captured topology. Before native instantiation, CUDA/HIP inspect
 the helper's actual node count and kinds; nested/control graphs cannot claim a
 small flat-helper reservation. Request reset preserves this class and graph
 identity. The guard adds no replay-time queries or ordering edges.
+
+`DeviceGenerationExecutionPolicy` declares the complete parent boundary before
+capture and memory admission. Hosted MTP retains every verifier width from two
+through capacity plus one, selected by the existing authenticated depth ticket.
+Native conditional parents retain their bounded family and dynamic maximum
+shape. Each exact width owns its original model-forward identity, preparation,
+publication and stochastic helper geometry; cold capture never fabricates a
+sibling signature by editing a live key. Publication and pipeline follower
+parents are counted per query program, while stochastic helper families remain
+shared. `MTPGraphOwnerPlan` owns these directory counts. Serving inventory requires
+explicit family, parent role and generation domain; each GPU validates their
+consistency. Pipeline scope authentication and retained admission identity also
+include that domain. Ordinary auxiliary owners follow the declared policy and
+sampling role, so hosted CUDA has the same required children as hosted ROCm.
+Prefill has one query program; fixed decode/condition/verifier forwards retain
+all main-model query programs independently of snapshot topology variants.
+The initial transaction executes only its selected depth. Before publishing the
+complete hosted family, setup materializes any unused chained predictor and
+draft-publication slots from authenticated persistent owners without launching
+them. A shallow first request cannot leave deeper branches uninitialized, and
+request reset cannot depend on executing drafts to recreate graph topology.
+Hosted dynamic response continuation enters this retained family through the
+native admission ticket at transaction zero, preserving the device-owned learned
+depth. Typed entry authenticates the unchanged family without materializing or
+replacing children; later tickets retain strict positive contiguous ordinals.
+Publication exports resolve their requested physical width directly, independent
+of any setup-selected child. Continuation stages its condition and terminal
+hidden state through their ordered device publications, with no host depth or
+token shadow becoming execution authority.
 
 ### 6.2 Weight lifecycle
 
@@ -1025,6 +1181,13 @@ extends the source lifetime through its read. Retained PP replay imports its
 single newly written ingress buffer before launch; cached residency is not
 proof of fresh-byte readiness. CPU-visible and cross-vendor host boundaries
 likewise acquire the source event before observing its bytes.
+
+Native collective resource ownership is scoped to the declared device group.
+The rank-local coordinator's communicator family serves both collectives and
+copies; a backend must not create an additional all-visible-device copy group.
+Device visibility is inventory, not permission to acquire contexts, buffers or
+proxy threads outside that membership. The CUDA device-scope preflight observes
+primary-context activation without initializing the excluded devices itself.
 
 Every successful forward publishes its graph-declared result tensor after
 launch, including deferred decode and verifier execution. A private sampler
@@ -1263,6 +1426,54 @@ harvest, promotion/demotion, and device rehydration are explicit lifecycle
 operations. Cache fingerprints include model/graph policy needed to reject an
 incompatible state image.
 
+`PrefixHarvestSchedule` seals the common restored boundary's reusable and
+terminal publication frontiers before prefill. Rank and pipeline composites
+forward each child's own lookup identity with that same schedule. Recurrent
+caches retain aligned frontiers starting at 4,096 tokens and doubling
+thereafter, plus the nearest aligned pre-tail frontier. This bounded geometric
+policy preserves earlier leading prefixes when any client rewrites history;
+it consumes only newly computed state and does not replay restored tokens.
+Attention-only caches need no extra recurrent checkpoints. Every frontier
+respects cache-block and routed-prefill alignment, and existing PMA tier budgets
+still own all archive bytes. Checkpoints are neither pinned indefinitely nor
+given a separate capacity reservation.
+Participant storage prepares only the missing record geometry, counting shared KV/MTP keys
+once and retaining exact full-hit terminal archives. This starts necessary LRU
+victim persistence early enough to overlap computation; it never reserves RAM
+or treats queued bytes as physically free. The RAM backend's PMA reservation
+remains the sole allocation admission authority, including request/DMA aliases.
+
+GPU RAM tiers materialize their complete admitted pinned backing during setup
+through `TransferEngine`. `PrefixHostArena` places serialized byte ranges inside
+that fixed allocation; it does not maintain another physical-memory budget.
+Eviction retires a cache-key incarnation, while shared request, restore and disk
+writer handles retain its range. Once the last alias retires, a nonblocking query
+of its exact published producer event permits reuse. Pending ranges cannot be
+cleared or overwritten, and an unpublished prepared edge is fatal. Only final
+arena teardown may join pending events before freeing backing and returning its
+PMA claim. Request reset and archive hydration reuse that same allocation.
+MoE runtime extensions own independent ranges in the same arena, so device-hot
+replicas can retain only their portable metadata. CPU archives retain individual
+vector allocation claims. Cache-key equality does not establish allocation
+identity: stale aliases cannot retire or attach state to a newer incarnation.
+
+`DiskPrefixStorageBackend` owns one ordered `PrefixArchivePersistence` worker
+per shared archive. Native payload readiness, write and fsync execute
+there; early request preparation polls immutable identity-bound receipts. At
+the intentional RAM/SSD storage boundary, required publication completes only
+the specific pending receipts needed for its actual PMA allocation, never the
+entire writer queue. A short producer finishing before durable writes is not
+permission to skip its terminal archive. Selected disk hydration similarly
+completes its known swap dependencies instead of manufacturing a miss. Queued
+payloads retain their original physical owners, including cancelled puts:
+completion publishes only after their source aliases retire. Replacements and
+tombstones preserve FIFO incarnation order, and native failure seals the
+authority. No GPU stream/device synchronization or native payload I/O moves to
+the request thread. Administrative purge and terminal storage disposal
+join its actual work before archive backing retires. They are not inference
+admission operations. Verified disk hydration retains its original inode across
+pending capacity and background archive replacement.
+
 Terminal-logit archival binds the latest ordered producer to the archive's
 logical vocabulary interval through `PrefixTerminalLogitsSlice`. A gathered
 full row and a local shard are different physical surfaces for the same token
@@ -1438,6 +1649,22 @@ penalty-history or shifted-predictor storage; all such mixtures fail before
 enqueue. The role participates in graph identity. This participant-local
 operation alone does not supply the pipeline command/activation transport or
 certify a complete speculative pipeline program.
+
+Only `CompactOutcome` embeds a host commit-row limit. `BoundedGeneration`
+derives its live limit from the device response ledger and rejects a second
+host limit; its materializer does not carry the streaming window's compact
+clipping policy into capture identity. A change in leading-row disposition
+therefore updates device data without rebuilding the publication graph.
+
+Captured stochastic outcomes consume request seeds from the same arena-owned
+`SAMPLING_REQUEST_SEEDS` bank as ordinary sampling. Request admission publishes
+that bank through the existing controller event; reset clears data and the next
+admission supplies fresh seed bytes. Both serial-equivalent verification and
+one-hot probability rejection retain the seed address in capture identity,
+never its contents. Zero seed data fails the device controller before any
+outcome can commit. Standalone kernel probes may select a scalar seed explicitly;
+binding both scalar and device seed authorities is invalid. Changing request
+entropy alone preserves the outcome graph and its complete generation parent.
 
 Verifier preparation has the matching explicit `VerifierInputOwner` and
 `PipelineFollower` roles (`Unbound` cannot execute). The owner assembles tokens,
@@ -1615,7 +1842,7 @@ The test hierarchy mirrors ownership:
 1. Extend the typed kernel interface only when the operation contract changes.
 2. Register backend dispatch through `KernelFactory`.
 3. Preserve exact arithmetic and backend symmetry where supported.
-4. Use the matching CPU, CUDA, ROCm, or NativeVNNI tuning skill for correctness
+4. Use the matching CPU, CUDA, ROCm, or NativeQuantised tuning skill for correctness
    and economy gates.
 
 ## 12. Source map

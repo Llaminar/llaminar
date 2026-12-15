@@ -17,19 +17,29 @@
  */
 
 #pragma once
+#include "execution/mtp/MTPShiftedCacheOrigin.h"
 
 #include "DeviceType.h"
+#include "collective/NativeCollectiveCompletion.h"
+#include "backends/NativeAllocationCaptureLease.h"
 #include "GenerationPenaltyHistory.h"
 #include "kernels/common/GenerationLogicalState.h"
+#include "kernels/common/DeviceGenerationInitialization.h"
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace llaminar2
 {
+    enum class NativeCountedAllGatherPreparation : std::uint8_t;
+    enum class NativePipelineByteOperation : std::uint8_t;
+    struct NativePipelineByteInvocation;
+
     class TransferEngine;
     struct CapturedTransferChannelDeviceBinding;
-    enum class CapturedTransferBoundaryOperation : std::uint32_t;
+    struct PipelineActivationFanoutValidation;
+    struct CapturedTransferChannelBatch;
+    struct CapturedTransferPackedMessage;
     struct MappedTransferProgressClaim;
     struct MappedTransferProgressCommand;
     struct MappedTransferProgressCompletion;
@@ -216,6 +226,7 @@ namespace llaminar2
 
     namespace sampling_math
     {
+        struct MTPDepthTransactionTrace;
         struct DeviceGenerationPolicy;
         struct OrdinaryGenerationPublication;
         enum class DeviceGenerationLeadingRowDisposition : int32_t;
@@ -249,6 +260,41 @@ namespace llaminar2
     class IBackend
     {
     public:
+        /**
+         * @brief Seal one collective-owned native completion frame on its exact stream.
+         * @param memory Persistent admitted participant metadata, cleared once during setup.
+         * @param degree Actual original membership, without a fixed participant cap.
+         * @param table Capture-frozen semantic message key.
+         * @param admission Capture-frozen admitted packet bytes.
+         * @param preparation Cold Initialize clears the admitted bank/resolves kernels; captured Advance only seals the next invocation.
+         * @param device_id Original local GPU ordinal.
+         * @param stream Exact non-null stream after local extent production.
+         * @param outgoing Optional original aligned request counter for actual native sends.
+         * @return Whether the preparation launch was accepted; never reads a count on host.
+         */
+        virtual bool enqueueNativeCountedAllGatherFrame(void *memory, std::size_t degree,
+            std::uint64_t table, std::uint64_t admission, NativeCountedAllGatherPreparation preparation, int device_id, void *stream, unsigned long long *outgoing = nullptr)
+        { (void)memory;(void)degree;(void)table;(void)admission;(void)preparation;(void)device_id;(void)stream;(void)outgoing;return false; }
+        /**
+         * @brief Prepare/validate one native pipeline endpoint using its original live row root.
+         * @param invocation Exact admitted frame, message, signed rows and native authority.
+         * @param operation Cold initialization or one captured scalar preparation/validation node.
+         * @param device_id Original local GPU ordinal. @param stream Exact non-null producer stream.
+         * @return Whether the native scalar operation was accepted; no host count readback occurs.
+         */
+        virtual bool enqueueNativePipelineByteFrame(const NativePipelineByteInvocation &invocation,
+            NativePipelineByteOperation operation, int device_id, void *stream)
+        { (void)invocation; (void)operation; (void)device_id; (void)stream; return false; }
+        /** @brief Validate actual native receipts on the exact stream before dependent publication.
+         * @param memory Same persistent participant frame. @param degree Actual original membership.
+         * @param original Native authority captured before retirement. @param device_id Original GPU ordinal.
+         * @param stream Exact stream after all native payload launches.
+         * @return Whether validation was enqueued; unsupported implementations reject. */
+        virtual bool validateNativeCountedAllGatherFrame(void *memory, std::size_t degree,
+            ncclLlaminarCompletionAuthority original, int device_id, void *stream)
+        { (void)memory;(void)degree;(void)original;(void)device_id;(void)stream;return false; }
+
+
         virtual ~IBackend() = default;
 
         // ====================================================================
@@ -545,6 +591,25 @@ namespace llaminar2
         virtual void *allocate(size_t bytes, int device_id) = 0;
 
         /**
+         * @brief Allocate device memory coherent with direct GPU-to-GPU peer writes.
+         *
+         * On CUDA, standard device allocations are already L2-coherent with peer
+         * BAR1 writes observed through cache-volatile loads (__ldcv), so CUDA
+         * inherits @ref allocate. On ROCm, PCIe peer BAR writes bypass the
+         * receiver's L2 cache, so ROCmBackend overrides this to allocate uncached
+         * device memory (`hipDeviceMallocUncached`) under the same canonical
+         * pointer registry and capture-lease contract as @ref allocate.
+         *
+         * @param bytes Number of bytes to allocate
+         * @param device_id GPU device ID (0-based)
+         * @return Pointer to allocated memory (nullptr on failure); release with @ref free.
+         */
+        virtual void *allocatePeerCoherent(size_t bytes, int device_id)
+        {
+            return allocate(bytes, device_id);
+        }
+
+        /**
          * @brief Free device memory
          *
          * @param ptr Device pointer to free (may be nullptr)
@@ -558,6 +623,20 @@ namespace llaminar2
          * **Thread Safety**: Caller must ensure device is set before calling
          */
         virtual void free(void *ptr, int device_id) = 0;
+
+        /** @brief Borrow a positive span from the exact existing native allocation record.
+         * @param pointer First consumed byte, including legal interior views.
+         * @param bytes Consumed retained extent.
+         * @param device_id Exact backend-local allocator ordinal.
+         * @return Immutable allocation-record borrow, without device work.
+         * @throws std::logic_error If this backend has no native GPU allocation authority.
+         * @throws std::invalid_argument If the span is missing, foreign or undersized.
+         */
+        virtual NativeAllocationCaptureLease retainNativeAllocation(
+            const void* pointer, size_t bytes, int device_id) {
+            (void)pointer; (void)bytes; (void)device_id;
+            throw std::logic_error("Backend has no captured native-allocation authority");
+        }
 
         /**
          * @brief Set device memory to a byte value
@@ -609,6 +688,7 @@ namespace llaminar2
          * @param pad_token_id Token id written to inactive bucket rows.
          * @param device_id GPU ordinal owning every pointer.
          * @param stream Exact graph execution stream.
+         * @param require_exact_rows Reject a device-computed extent shorter than the frozen graph width.
          * @param out_token_ids_device Stable INT32 token bucket.
          * @param out_position_ids_device Stable INT32 absolute-position bucket.
          * @param out_real_rows_device Device INT32 logical row count for this bucket.
@@ -623,6 +703,7 @@ namespace llaminar2
             int request_row_capacity,
             int bucket_seq_len,
             int pad_token_id,
+            bool require_exact_rows,
             int device_id,
             void *stream,
             void *out_token_ids_device,
@@ -637,6 +718,7 @@ namespace llaminar2
             (void)request_row_capacity;
             (void)bucket_seq_len;
             (void)pad_token_id;
+            (void)require_exact_rows;
             (void)device_id;
             (void)stream;
             (void)out_token_ids_device;
@@ -1134,6 +1216,103 @@ namespace llaminar2
          * transfer, host observation, event operation, or synchronization is
          * permitted. All pointers are device-resident and @p stream is mandatory.
          */
+        /**
+         * @brief Enqueue shard-local deterministic argmax packing `(value, __int_as_float(global_id))` pairs.
+         *
+         * Reduces only `[vocab_offset, vocab_offset + local_cols)` per row (with optional speculative
+         * branch history penalties) into `2` FP32 words per active row so the subsequent collective
+         * transports `8 * live_rows` bytes instead of the full vocabulary shard.
+         */
+        virtual bool enqueueArgmaxF32RowsShardLocalToPairsDevice(
+            const void *local_logits_device,
+            int rows,
+            int local_cols,
+            int vocab_offset,
+            const void *verifier_input_tokens_device,
+            const void *generated_token_counts_device,
+            const void *penalty_policy_device,
+            const void *active_rows_device,
+            void *out_pairs_device,
+            void *partial_vals,
+            void *partial_idxs,
+            int partial_capacity,
+            int device_id,
+            void *stream)
+        {
+            (void)local_logits_device; (void)rows; (void)local_cols; (void)vocab_offset;
+            (void)verifier_input_tokens_device; (void)generated_token_counts_device;
+            (void)penalty_policy_device; (void)active_rows_device; (void)out_pairs_device;
+            (void)partial_vals; (void)partial_idxs; (void)partial_capacity;
+            (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Pack this shard's runner-up logit (`pairs_output[2]`) from already-produced
+         *        partial `(val, idx)` buffers into the 16-byte `(top1_val, top1_idx, top2_val, 0)`
+         *        draft shard-argmax quad prior to cross-TP AllGather.
+         */
+        virtual bool enqueuePackShardTop2ConfidenceFromPartialsDevice(
+            void *pairs_output_device,
+            const void *partial_vals_device,
+            const void *partial_idxs_device,
+            int scan_count,
+            int vocab_offset,
+            bool indices_are_local,
+            int device_id,
+            void *stream)
+        {
+            (void)pairs_output_device; (void)partial_vals_device; (void)partial_idxs_device;
+            (void)scan_count; (void)vocab_offset; (void)indices_are_local;
+            (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Finalize `participants` gathered `(value, global_id[, second_val, pad])` slots into MTP chain draft slots.
+         */
+        virtual bool enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+            const void *gathered_pairs_device,
+            int participants,
+            void *out_value_device,
+            void *out_index_device,
+            void *chain_condition_token_device,
+            void *chain_position_id_device,
+            int chain_position_increment,
+            int device_id,
+            void *stream,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0,
+            int pair_stride = 2)
+        {
+            (void)gathered_pairs_device; (void)participants; (void)out_value_device;
+            (void)out_index_device; (void)chain_condition_token_device;
+            (void)chain_position_id_device; (void)chain_position_increment;
+            (void)device_id; (void)stream;
+            (void)generation_control_device; (void)draft_slot; (void)pair_stride;
+            return false;
+        }
+
+        /**
+         * @brief Finalize rank-major `[participants, rows, 2]` gathered shard-argmax pairs per active row.
+         */
+        virtual bool enqueueFinalizeShardArgmaxRowsDevice(
+            const void *gathered_pairs_device,
+            int rows,
+            int participants,
+            const void *active_rows_device,
+            void *out_values_device,
+            void *out_indices_device,
+            int device_id,
+            void *stream,
+            int output_stride = 1)
+        {
+            (void)gathered_pairs_device; (void)rows; (void)participants;
+            (void)active_rows_device; (void)out_values_device; (void)out_indices_device;
+            (void)device_id; (void)stream; (void)output_stride;
+            return false;
+        }
+
         virtual bool enqueueArgmaxF32BatchedRowsAndPublishMTPChainDevice(
             const void *data_device,
             int rows,
@@ -1148,7 +1327,9 @@ namespace llaminar2
             void *partial_vals,
             void *partial_idxs,
             int partial_capacity,
-            int output_stride = 1)
+            int output_stride = 1,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0)
         {
             (void)data_device;
             (void)rows;
@@ -1164,6 +1345,8 @@ namespace llaminar2
             (void)partial_idxs;
             (void)partial_capacity;
             (void)output_stride;
+            (void)generation_control_device;
+            (void)draft_slot;
             return false;
         }
 
@@ -1222,7 +1405,7 @@ namespace llaminar2
             float frequency_penalty,
             bool first_token_already_in_history,
             int device_id,
-            void *stream)
+            void *stream, float repetition_penalty = 1.0f)
         {
             (void)controls_device;
             (void)presence_penalty;
@@ -1230,6 +1413,7 @@ namespace llaminar2
             (void)first_token_already_in_history;
             (void)device_id;
             (void)stream;
+            (void)repetition_penalty;
             return false;
         }
 
@@ -1426,19 +1610,59 @@ namespace llaminar2
         }
 
         /**
+         * @brief Commit one direct MTP output and its successor fresh-logits frontier.
+         *
+         * The same captured scalar launch increments the original target token's
+         * durable history and clears only the resident first-token history bit.
+         * A successful nonterminal direct output is then committed through the
+         * shifted/main model row before any successor sampler may execute; its
+         * successor first target is therefore new and not yet in durable history.
+         * Grouped carry publication and AlreadyPublished dispositions never call
+         * this interface. It does not rewrite admitted penalty magnitudes.
+         *
+         * @param token_device Original device scalar containing this direct output.
+         * @param vocab_size Exact admitted vocabulary extent.
+         * @param generated_token_counts_device Existing durable history owner.
+         * @param penalty_policy_device Original mutable MTPGreedyPenaltyPolicy owner.
+         * @param device_id Exact backend-local participant ordinal.
+         * @param stream Exact non-null original target producer stream.
+         * @return True only when the complete single-writer transition was queued.
+         */
+        virtual bool enqueueCommitMTPDirectTokenHistoryDevice(
+            const void *token_device,
+            int vocab_size,
+            void *generated_token_counts_device,
+            void *penalty_policy_device,
+            int device_id,
+            void *stream)
+        {
+            (void)token_device;
+            (void)vocab_size;
+            (void)generated_token_counts_device;
+            (void)penalty_policy_device;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
+
+        /**
          * @brief GPU-side top-k selection over FP32 data
          *
-         * Finds the k largest elements (value and index) entirely on the GPU.
-         * Results are in descending order of value (highest first).
-         * Used for top-k/top-p sampling to avoid a full D2H transfer.
+         * Finds the min(k, n) largest elements (value and index) entirely on the
+         * GPU. Results are written in descending order of value (lower index wins
+         * ties) to out_values[0..min(k, n)-1] and out_indices[0..min(k, n)-1].
+         * When k > n, the remaining tail slots [n, k) are explicitly sentinel-filled
+         * with (-infinity, -1) so reused caller buffers can never leak stale entries.
+         * Used for bounded top-k/top-p sampling to avoid a full D2H transfer.
          *
          * @param data_device Device pointer to FP32 data
-         * @param n Number of elements
-         * @param k Number of top elements to select (1..256)
+         * @param n Number of elements (> 0)
+         * @param k Number of top elements to select (1..256; > 256 returns false)
          * @param device_id Device where data resides
-         * @param out_values Host buffer for k float values (descending order)
-         * @param out_indices Host buffer for k int indices
-         * @return true if executed on device, false if not supported
+         * @param out_values Host buffer for k float values (descending order, non-null)
+         * @param out_indices Host buffer for k int indices (non-null)
+         * @return true if executed on device, false if unsupported or invalid arguments
          */
         virtual bool topKF32(const void *data_device, int n, int k, int device_id,
                              float *out_values, int *out_indices, void *stream)
@@ -1633,6 +1857,53 @@ namespace llaminar2
             (void)scratch_indices_device;
             (void)scratch_capacity;
             (void)active_rows_device;
+            return false;
+        }
+
+        /**
+         * @brief Build compact distributions without modifying canonical logits.
+         * @copydetails enqueueBuildTopKTopPDistributionsF32Device
+         * @param history Original complete durable/speculative history binding.
+         *
+         * Apply the serial penalty law when each candidate is loaded, before
+         * Top-K selection. Reduction, tie breaking, top-p and normalization are
+         * identical to the raw builder. Only admitted compact/scratch outputs
+         * are written; inactive rows and the entire raw input remain untouched.
+         */
+        virtual bool enqueueBuildTopKTopPDistributionsF32WithHistoryDevice(
+            const void *data_device,
+            int row_count,
+            int n,
+            int row_stride,
+            int top_k,
+            float top_p,
+            float temperature,
+            int device_id,
+            void *stream,
+            void *out_token_ids_device,
+            int out_stride,
+            void *out_probs_device,
+            void *scratch_values_device,
+            void *scratch_indices_device,
+            int scratch_capacity,
+            const GenerationPenaltyHistory &history)
+        {
+            (void)data_device;
+            (void)row_count;
+            (void)n;
+            (void)row_stride;
+            (void)top_k;
+            (void)top_p;
+            (void)temperature;
+            (void)device_id;
+            (void)stream;
+            (void)out_token_ids_device;
+            (void)out_stride;
+            (void)out_probs_device;
+            (void)scratch_values_device;
+            (void)scratch_indices_device;
+            (void)scratch_capacity;
+            (void)history;
             return false;
         }
 
@@ -2124,6 +2395,16 @@ namespace llaminar2
          *
          * Implementations must only enqueue work on `stream`; they must not
          * allocate, synchronize, or use a default/null GPU stream.
+         *
+         * @param generation_control_device Optional resident generation controller.
+         *        With this binding, seeded one-hot verification consumes only
+         *        its live draft depth and samples the live bonus target row.
+         *        Target and token output bindings then require row_count + 1
+         *        slots; acceptance outputs require row_count slots. Inactive
+         *        capacity is neither consumed nor written.
+         * @param threshold_seed_device Admitted UINT64 request seed. This and the
+         *        scalar seed are mutually exclusive. Captured generation binds the
+         *        resident bank; zero contents fail the device controller.
          */
         virtual bool enqueueSpeculativeVerifyDistributionsF32DeviceThresholdsBatchDeviceTokens(
             const void *target_token_ids_device,
@@ -2147,7 +2428,9 @@ namespace llaminar2
             int inverse_sample_first_logical_position = 0,
             int inverse_sample_vocab_size = 0,
             const void *threshold_base_position_device = nullptr,
-            int threshold_position_offset = 0)
+            int threshold_position_offset = 0,
+            const int *generation_control_device = nullptr,
+            const uint64_t *threshold_seed_device = nullptr)
         {
             (void)target_token_ids_device;
             (void)target_probs_device;
@@ -2171,6 +2454,8 @@ namespace llaminar2
             (void)inverse_sample_vocab_size;
             (void)threshold_base_position_device;
             (void)threshold_position_offset;
+            (void)generation_control_device;
+            (void)threshold_seed_device;
             return false;
         }
 
@@ -2591,13 +2876,16 @@ namespace llaminar2
          *        logical depth supplies the bonus sample. This distinction lets
          *        one maximum-capacity executable serve every MTP depth without
          *        recapture or a host-authored launch parameter.
-         * @param threshold_seed Immutable request sampling seed.
+         * @param threshold_seed Explicit scalar seed for standalone kernel callers;
+         *        zero when threshold_seed_device owns the request seed.
          * @param threshold_position_device Resident pre-verifier base position.
          * @param threshold_position_offset Logical offset of comparison row zero.
          * @param verifier_input_tokens_device Materialized `[first, drafts...]` row.
          * @param stop_tokens_device Fixed-width, `-1`-padded stop-token row.
          * @param generation_control_device Resident transaction budget/control row.
-         * @param sampled_target_tokens_device Persistent sampled-row destination.
+         * @param sampled_target_tokens_device Persistent row_count + 1 sampled
+         *        slots. Inactive logical rows inside that physical extent are
+         *        cleared; memory beyond the declared extent is never touched.
          * @param out_tokens_device Compact committed-token destination.
          * @param out_meta_device Compact speculative metadata destination.
          * @param first_transaction_diagnostic_device Optional backend-neutral
@@ -2605,6 +2893,9 @@ namespace llaminar2
          *        `MTPFirstTransactionDiagnosticRecord`. A non-null pointer
          *        selects the diagnostic kernel specialization; production
          *        callers leave it null and pay no row-hash/copy cost.
+         * @param threshold_seed_device Admitted UINT64 request seed. This and the
+         *        scalar seed are mutually exclusive. Captured generation binds the
+         *        resident bank; zero contents fail the device controller.
          */
         virtual bool
         enqueueSampleAndSummarizeSerialEquivalentSpeculativeBatchDeviceGenerationControls(
@@ -2625,7 +2916,8 @@ namespace llaminar2
             void *sampled_target_tokens_device,
             void *out_tokens_device,
             void *out_meta_device,
-            void *first_transaction_diagnostic_device = nullptr)
+            void *first_transaction_diagnostic_device = nullptr,
+            const uint64_t *threshold_seed_device = nullptr)
         {
             (void)target_token_ids_device;
             (void)target_probs_device;
@@ -2645,6 +2937,7 @@ namespace llaminar2
             (void)out_tokens_device;
             (void)out_meta_device;
             (void)first_transaction_diagnostic_device;
+            (void)threshold_seed_device;
             return false;
         }
 
@@ -2965,6 +3258,19 @@ namespace llaminar2
          * later speculative transaction mutates @p control_device and appends to
          * @p response_tokens_device on explicit streams; no per-transaction host
          * mirror participates in the lifecycle.
+         *
+         * @param request_count Live independent request rows.
+         * @param max_new_tokens Response budget for this publication window.
+         * @param depth_policy Immutable request depth policy.
+         * @param initial_leading_row_disposition Whether the condition was already emitted.
+         * @param response_token_stride Physical response row capacity in tokens.
+         * @param response_tokens_device Persistent response storage; inactive bytes are untouched.
+         * @param control_stride Physical controller row capacity in INT32 words.
+         * @param control_device Persistent authoritative controller rows.
+         * @param device_id Device owning every supplied pointer.
+         * @param stream Exact producer stream ordered after the previous terminal event.
+         * @param initialization Explicit fresh/continuation boundary and device ticket identity.
+         * @return Whether initialization was enqueued; device validation failures are fatal.
          */
         virtual bool enqueueInitializeDeviceGeneration(
             int request_count,
@@ -2977,8 +3283,10 @@ namespace llaminar2
             int control_stride,
             void *control_device,
             int device_id,
-            void *stream)
+            void *stream,
+            const sampling_math::DeviceGenerationInitialization &initialization = {})
         {
+            (void)initialization;
             (void)request_count;
             (void)max_new_tokens;
             (void)depth_policy;
@@ -3058,6 +3366,33 @@ namespace llaminar2
         }
 
         /**
+         * @brief Initialize dispatch tickets with an optional device-resident
+         *        H-14 prompt-suffix active predicate (`next_suffix_active_device`).
+         */
+        virtual bool enqueueInitializeDeviceGenerationDispatchTicketWithSuffix(
+            uint64_t session_epoch,
+            uint64_t workspace_generation,
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)next_suffix_active_device;
+            return enqueueInitializeDeviceGenerationDispatchTicket(
+                session_epoch,
+                workspace_generation,
+                control_device,
+                control_stride,
+                request_count,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
+        /**
          * @brief Publish one immutable scheduling snapshot per request row.
          *
          * The graph-captured kernel reads only the authoritative generation
@@ -3066,6 +3401,78 @@ namespace llaminar2
          * by a HIP host scheduler.  No response token, compact verifier outcome,
          * cache position, or sampler state crosses this interface.
          */
+        /**
+         * @brief Return whether this backend supports direct GPU-to-mapped-host
+         *        publication of immutable 64B scheduling tickets with system fence.
+         */
+        [[nodiscard]] virtual bool supportsMappedHostDispatchTicketPublication() const noexcept
+        {
+            return false;
+        }
+
+        /**
+         * @brief Publish one immutable scheduling snapshot per request row and
+         *        mirror directly into host-mapped pinned memory when non-null.
+         */
+        virtual bool enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)mapped_host_tickets_device;
+            return enqueuePublishDeviceGenerationDispatchTickets(
+                control_device,
+                control_stride,
+                request_count,
+                maintenance_due_device,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
+        /**
+         * @brief Publish immutable scheduling snapshots with an optional
+         *        device-resident H-14 prompt-suffix active predicate.
+         */
+        virtual bool enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream)
+        {
+            (void)next_suffix_active_device;
+            if (mapped_host_tickets_device && supportsMappedHostDispatchTicketPublication())
+            {
+                return enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+                    control_device,
+                    control_stride,
+                    request_count,
+                    maintenance_due_device,
+                    dispatch_tickets_device,
+                    mapped_host_tickets_device,
+                    device_id,
+                    stream);
+            }
+            return enqueuePublishDeviceGenerationDispatchTickets(
+                control_device,
+                control_stride,
+                request_count,
+                maintenance_due_device,
+                dispatch_tickets_device,
+                device_id,
+                stream);
+        }
+
         virtual bool enqueuePublishDeviceGenerationDispatchTickets(
             void *control_device,
             int control_stride,
@@ -3080,6 +3487,64 @@ namespace llaminar2
             (void)request_count;
             (void)maintenance_due_device;
             (void)dispatch_tickets_device;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Post-admission device initialization for the H-14 prompt-suffix
+         *        automaton (`Fresh` and `ContinueResponse`).
+         */
+        virtual bool enqueueInitializePromptSuffixAfterAdmission(
+            void *sam_base_device,
+            const void *first_condition_token_device,
+            const void *generation_control_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
+            bool append_first_condition_token,
+            bool is_continue_response,
+            bool allow_initial_probe,
+            int initial_draft_depth,
+            int device_id,
+            void *stream)
+        {
+            (void)sam_base_device;
+            (void)first_condition_token_device;
+            (void)generation_control_device;
+            (void)draft_tokens_device;
+            (void)draft_token_capacity;
+            (void)append_first_condition_token;
+            (void)is_continue_response;
+            (void)allow_initial_probe;
+            (void)initial_draft_depth;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Graph-captured per-transaction commit, Track 77C/D profitability
+         *        gate update, and next-transaction prompt-suffix probe on device.
+         */
+        virtual bool enqueueCommitAndProbePromptSuffix(
+            void *sam_base_device,
+            const void *response_tokens_device,
+            int response_token_capacity,
+            const void *generation_control_device,
+            const void *outcome_meta_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
+            int device_id,
+            void *stream)
+        {
+            (void)sam_base_device;
+            (void)response_tokens_device;
+            (void)response_token_capacity;
+            (void)generation_control_device;
+            (void)outcome_meta_device;
+            (void)draft_tokens_device;
+            (void)draft_token_capacity;
             (void)device_id;
             (void)stream;
             return false;
@@ -3174,6 +3639,8 @@ namespace llaminar2
          * The call is allocation-free, graph-capturable, and requires the exact
          * non-null producer stream.  A validation failure publishes `out_ok=0`
          * and terminally invalidates the controller row.
+         * @param depth_transaction_trace_device Optional typed transaction trace view of the
+         * existing exclusive diagnostic bank; only a scalar request may bind it.
          */
         virtual bool enqueueCommitDeviceGenerationAndDeriveSpeculativePublicationMetadata(
             const void *output_tokens_device,
@@ -3201,7 +3668,8 @@ namespace llaminar2
             void *out_next_verifier_condition_tokens_device = nullptr,
             const void *verifier_input_tokens_device = nullptr,
             int verifier_input_token_stride = 0,
-            void *out_committed_verifier_identity_device = nullptr)
+            void *out_committed_verifier_identity_device = nullptr,
+            sampling_math::MTPDepthTransactionTrace *depth_transaction_trace_device = nullptr)
         {
             (void)output_tokens_device;
             (void)output_token_stride;
@@ -3229,6 +3697,7 @@ namespace llaminar2
             (void)verifier_input_tokens_device;
             (void)verifier_input_token_stride;
             (void)out_committed_verifier_identity_device;
+            (void)depth_transaction_trace_device;
             return false;
         }
 
@@ -3315,13 +3784,15 @@ namespace llaminar2
             void *stream,
             void *out_target_cached_tokens_device,
             void *out_accepted_state_counts_device,
-            void *out_ok_device)
+            void *out_ok_device,
+            MTPShiftedCacheOrigin origin=MTPShiftedCacheOrigin::SuccessorPairsOnly)
         {
             (void)base_cached_tokens_device;
             (void)main_target_cached_tokens_device;
             (void)main_publication_ok_device;
             (void)request_count;
             (void)mtp_depth;
+            (void)origin;
             (void)device_id;
             (void)stream;
             (void)out_target_cached_tokens_device;
@@ -3656,11 +4127,30 @@ namespace llaminar2
             return false;
         }
 
+        /**
+         * @brief Admit immutable prompt membership into the device-owned token history.
+         * @param counts_device Persistent packed history row, already reset on its producer.
+         * @param unique_tokens Sorted unique host token IDs; only this live extent is transferred.
+         * @param token_count Number of unique prompt tokens.
+         * @param vocab_size Logical vocabulary size and preallocated sparse workspace bound.
+         * @param device_id Owning GPU ordinal.
+         * @param stream Exact non-null admission stream; no capture or synchronization.
+         * @return Whether the complete copy, transform and reuse publication were enqueued.
+         */
+        virtual bool initializePromptRepetitionHistory(
+            void *counts_device, const int32_t *unique_tokens, int token_count,
+            int vocab_size, int device_id, void *stream)
+        {
+            (void)counts_device; (void)unique_tokens; (void)token_count;
+            (void)vocab_size; (void)device_id; (void)stream;
+            return false;
+        }
+
         virtual bool applyLogitPenaltiesF32(void *logits_device,
                                             const int *token_ids_host,
                                             const float *penalties_host,
                                             int num_penalties, int vocab_size,
-                                            int device_id, void *stream)
+                                            int device_id, void *stream, float repetition_penalty = 1.0f)
         {
             (void)logits_device;
             (void)token_ids_host;
@@ -3669,6 +4159,7 @@ namespace llaminar2
             (void)vocab_size;
             (void)device_id;
             (void)stream;
+            (void)repetition_penalty;
             return false; // Not supported by default
         }
 
@@ -3693,7 +4184,7 @@ namespace llaminar2
                                                     const void *token_ids_device,
                                                     const void *penalties_device,
                                                     int num_penalties, int vocab_size,
-                                                    int device_id, void *stream)
+                                                    int device_id, void *stream, float repetition_penalty = 1.0f)
         {
             (void)logits_device;
             (void)token_ids_device;
@@ -3702,6 +4193,7 @@ namespace llaminar2
             (void)vocab_size;
             (void)device_id;
             (void)stream;
+            (void)repetition_penalty;
             return false;
         }
 
@@ -4093,6 +4585,44 @@ namespace llaminar2
             return false;
         }
 
+        /** @brief One bounded device-to-mapped-host segment inside a fused batch publication. */
+        struct MappedHostCopySegment
+        {
+            void *dst = nullptr;
+            const void *src = nullptr;
+            size_t bytes = 0u;
+        };
+
+        /**
+         * @brief Copy a small batch of bounded device regions to mapped host
+         *        aliases and publish one system-release timeline word in a
+         *        single kernel node.
+         *
+         * @param segments Exact bounded device->mapped-host segments (1..6).
+         * @param segment_count Number of active entries in @p segments.
+         * @param publication_signal Optional mapped-host 64-bit release word.
+         * @param publication_value Value release-stored after all copies join.
+         * @param device_id Exact source GPU ordinal.
+         * @param stream Exact non-null stream whose event owns publication.
+         * @return True only when the fused kernel launch was accepted.
+         */
+        virtual bool copyDeviceVisibleRegionsAndPublishByKernelOnStream(
+            const MappedHostCopySegment *segments,
+            size_t segment_count,
+            uint64_t *publication_signal,
+            uint64_t publication_value,
+            int device_id,
+            void *stream)
+        {
+            (void)segments;
+            (void)segment_count;
+            (void)publication_signal;
+            (void)publication_value;
+            (void)device_id;
+            (void)stream;
+            return false;
+        }
+
         /**
          * @brief Resolve both mapped-copy kernels before concurrent execution.
          * @param device_id Exact GPU whose module generation must be prepared.
@@ -4109,7 +4639,7 @@ namespace llaminar2
         }
 
         /**
-         * @brief Prepare the two retained-channel boundary kernels before capture.
+         * @brief Prepare every complete retained-channel lowering before capture.
          * @param device_id Exact local GPU ordinal.
          * @param timeout_ms Positive bounded peer-wait policy from TransferEngine.
          * @param timeout_ticks Receives the immutable device-clock timeout bound.
@@ -4124,21 +4654,68 @@ namespace llaminar2
         }
 
         /**
-         * @brief Lower one TransferEngine-owned acquire/publication node on an exact stream.
-         * @param binding Validated mapped aliases, private cursor and exact message.
-         * @param operation Typed boundary; byte copying is the intervening parallel node.
-         * @param device_id Exact local GPU interpreting every pointer.
-         * @param stream Non-null stream supplied by the transfer authority.
-         * @return Whether the native kernel submission succeeded.
-         * This backend bridge never allocates, waits on the host or mutates a
-         * host shadow. Asynchronous semantic failures trap and surface through
-         * the ordinary fatal backend event/query path.
+         * @brief Lower one complete TransferEngine-owned acquire/copy/publication operation.
+         * @param binding Validated aliases, private cursor and immutable extent authority.
+         * @param destination Exact retained destination alias, sized for the captured maximum.
+         * @param source Exact retained source alias with the same bounded capacity.
+         * @param device_id GPU owning the cursor and interpreting both aliases.
+         * @param stream Exact non-null stream supplied by TransferEngine.
+         * @return Whether the complete native operation was submitted successfully.
+         *
+         * TransferEngine owns this infrastructure boundary. Backend lowering may
+         * fuse protocol phases but may not omit them or retry a different path.
+         * All launch geometry is capture-stable; only the acquired extent controls accesses.
+         * Zero bytes perform no payload access, not a host-side skipped message.
+         * No allocation, host wait or host shadow is permitted. Asynchronous
+         * semantic failures trap and surface through normal fatal event queries.
          */
-        virtual bool enqueueCapturedTransferChannelBoundary(
+        virtual bool enqueueCapturedTransferChannel(
             const CapturedTransferChannelDeviceBinding &binding,
-            CapturedTransferBoundaryOperation operation, int device_id, void *stream)
+            void *destination, const void *source, int device_id, void *stream)
         {
-            (void)binding; (void)operation; (void)device_id; (void)stream;
+            (void)binding; (void)destination; (void)source; (void)device_id; (void)stream;
+            return false;
+        }
+
+        /** @brief Validate completed native activation fanout before dependent model/KV nodes.
+         * @param binding Original received header, local rows and actual native completion authority.
+         * @param device_id Exact local GPU. @param stream Explicit original participant stream.
+         * @return Whether one bounded validation node was enqueued; semantic mismatches trap on device.
+         * Production calls this through TransferEngine after the WHOLE native prefix operation.
+         * No allocation, host count readback or alternate payload path is permitted. */
+        virtual bool enqueuePipelineActivationFanoutValidation(
+            const PipelineActivationFanoutValidation &binding, int device_id, void *stream)
+        { (void)binding; (void)device_id; (void)stream; return false; }
+
+        /**
+         * @brief Lower independent original endpoints in bounded same-role native packets.
+         * @param batch Immutable retained aliases; backend fills only copy launch geometry.
+         * @param device_id Exact GPU of every original cursor.
+         * @param stream Exact non-null acquired or ordinary stream.
+         * @return True only after every selected native launch is accepted.
+         *
+         * This changes launch scheduling, never ownership, useful wire bytes,
+         * timeout, count authority or retirement. There is no shared batch state.
+         * Unsupported backends fail before submission; no alternate path is tried.
+         */
+        virtual bool enqueueCapturedTransferChannelBatch(
+            const CapturedTransferChannelBatch &batch, int device_id, void *stream)
+        {
+            (void)batch; (void)device_id; (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Enqueue one single-CTA packed multi-field scatter/gather transfer on a channel.
+         * @param packet Validated single-channel binding + contiguous 4-byte-aligned field table.
+         * @param device_id Exact local GPU ordinal.
+         * @param stream Exact non-null execution/capture stream.
+         * @return True only when the native fused kernel launch succeeds.
+         */
+        virtual bool enqueueCapturedTransferChannelPacked(
+            const CapturedTransferPackedMessage &packet, int device_id, void *stream)
+        {
+            (void)packet; (void)device_id; (void)stream;
             return false;
         }
 
@@ -4417,6 +4994,7 @@ namespace llaminar2
          * that a GPU stream matches the backend before calling recordEvent).
          */
         virtual DeviceType backendDeviceType() const = 0;
+
     };
 
 } // namespace llaminar2

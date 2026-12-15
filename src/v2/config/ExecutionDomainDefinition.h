@@ -13,6 +13,7 @@
 #include "config/CollectiveBackendType.h"
 #include "execution/config/RoutedExpertPolicy.h"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
@@ -54,7 +55,7 @@ namespace llaminar2
         bool allow_single_scope = true;
         ///< Permit `scope=global` for the consuming configuration surface.
         bool allow_global_scope = true;
-        ///< Require a `routed_compute=` policy in this domain declaration.
+        ///< Require a `expert_compute=` policy in this domain declaration.
         bool require_routed_expert_compute = false;
         ///< Permit routed-expert policy fields on this configuration surface.
         bool allow_routed_expert_compute = true;
@@ -154,8 +155,22 @@ namespace llaminar2
         /** @brief Return true when LLEP may schedule among complete residents. */
         bool supportsLeastLoadedResidentAssignment() const;
 
-        /** @brief Return true when every expert may be tensor-sharded here. */
+        /** @brief Accept positive original tensor-domain geometry, including CPU TP1 and rank-local GPU TP1; no native readiness is implied. */
         bool supportsRoutedExpertTensorSharding() const;
+
+        /**
+         * @brief Seal routed compute intent using the bound topology, not a name.
+         * @param routed_tier_count Number of declared routed-expert tiers.
+         * @return Explicit compute unchanged; otherwise the concrete default.
+         * @throws std::invalid_argument if automatic intent still has AUTO scope.
+         *
+         * One rank-local homogeneous multi-GPU tier uses movable gate/up and
+         * fixed down columns. CPU, cross-rank, heterogeneous and multi-tier
+         * topologies use whole-expert ownership. A least-loaded row assignment
+         * explicitly requires complete expert residents and selects that mode.
+         */
+        [[nodiscard]] RoutedExpertComputePolicy resolveRoutedComputePolicy(
+            std::size_t routed_tier_count) const;
 
         /** @brief Return the stable logical identity used by placement references. */
         std::string logicalIdentity() const { return name; }

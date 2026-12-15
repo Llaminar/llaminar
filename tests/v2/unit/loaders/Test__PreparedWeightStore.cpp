@@ -4,6 +4,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <array>
 
 #include "loaders/PreparedWeightStore.h"
 #include "loaders/PreparedDeviceAllocationLedger.h"
@@ -51,6 +52,14 @@ namespace
         return std::make_unique<Q8_0Tensor>(std::vector<size_t>{rows, cols}, std::move(raw_data));
     }
 
+    /**
+     * @brief Construct valid native-layout metadata without allocating device storage.
+     * @param tensor Synthetic native source retained by the calling test.
+     * @param device Exact device used for store identity and metadata validation.
+     * @return Metadata-only handle for registration and ownership-ledger tests.
+     * @throws std::invalid_argument If the fixture source has unsupported geometry.
+     * @throws std::overflow_error If its source backing extent overflows size_t.
+     */
     PreparedEmbeddingHandle makeEmbeddingHandle(TensorBase *tensor, DeviceId device)
     {
         PreparedEmbeddingHandle handle;
@@ -58,6 +67,11 @@ namespace
         handle.device_id = device;
         handle.weights = std::make_shared<PreparedEmbeddingWeights>();
         handle.weights->device_id = device;
+        handle.weights->layout = NativeEmbeddingLayout::forSource(
+            tensor->native_type(), tensor->rows(), static_cast<int>(tensor->cols()));
+        handle.weights->vocab_size = tensor->rows();
+        handle.weights->total_vocab = tensor->rows();
+        handle.weights->d_model = static_cast<int>(tensor->cols());
         return handle;
     }
 }
@@ -287,6 +301,49 @@ TEST(Test__PreparedWeightStore, AdoptsPreparedGemmByCanonicalNameAfterHostPayloa
     EXPECT_TRUE(later_tensor->hasPreparedDeviceState());
 }
 
+/** @brief Same-name and same-shape prepared weights cannot alias different operand arithmetic. */
+TEST(Test__PreparedWeightStore, AdoptionRejectsDifferentProjectionPrecision)
+{
+    using Factory = llaminar::v2::kernels::KernelFactory;
+    PreparedWeightStore store(ModelContextId{99});
+    FP16Tensor prepared(std::vector<size_t>{8, 32});
+    auto original = makeStoreBinding(934, "blk.0.ssm_alpha.weight", DeviceId::cpu());
+    original.tensor = &prepared;
+    original.floating_operand_precision = FloatingActivationOperandPrecision::FP16RNE;
+    auto handle = std::make_shared<Factory::PreparedGemmHandle>();
+    handle->tensor = &prepared;
+    handle->device_id = DeviceId::cpu();
+    handle->kind = Factory::GemmPreparationKind::FLOATING_POINT;
+    handle->prepared_weights = std::make_shared<Factory::PreparedGemmWeights>();
+    handle->prepared_weights->kind = handle->kind;
+    store.registerPreparedGemmHandle(original, PreparedWeightKind::CpuPackedGemm,
+        DeviceId::cpu(), std::move(handle));
+    FP16Tensor same_storage(std::vector<size_t>{8, 32});
+    FP32Tensor other_storage(std::vector<size_t>{8, 32});
+    for (const auto precision : {FloatingActivationOperandPrecision::Native,
+                                FloatingActivationOperandPrecision::FP32})
+    {
+        auto requested = makeStoreBinding(935, original.identity.canonical_name, DeviceId::cpu());
+        requested.tensor = &same_storage;
+        requested.floating_operand_precision = precision;
+        requested.prepared = PreparedWeightRef{ModelContextId{99}, requested.binding_id,
+            PreparedWeightKind::CpuPackedGemm, DeviceId::cpu()};
+        EXPECT_FALSE(store.adoptPreparedGemmForBinding(requested, DeviceId::cpu()));
+    }
+    auto wrong_format = makeStoreBinding(936, original.identity.canonical_name, DeviceId::cpu());
+    wrong_format.tensor = &other_storage;
+    wrong_format.floating_operand_precision = FloatingActivationOperandPrecision::FP16RNE;
+    wrong_format.prepared = PreparedWeightRef{ModelContextId{99}, wrong_format.binding_id,
+        PreparedWeightKind::CpuPackedGemm, DeviceId::cpu()};
+    EXPECT_FALSE(store.adoptPreparedGemmForBinding(wrong_format, DeviceId::cpu()));
+    auto matching = makeStoreBinding(937, original.identity.canonical_name, DeviceId::cpu());
+    matching.tensor = &same_storage;
+    matching.floating_operand_precision = FloatingActivationOperandPrecision::FP16RNE;
+    matching.prepared = PreparedWeightRef{ModelContextId{99}, matching.binding_id,
+        PreparedWeightKind::CpuPackedGemm, DeviceId::cpu()};
+    EXPECT_TRUE(store.adoptPreparedGemmForBinding(matching, DeviceId::cpu()));
+}
+
 TEST(Test__PreparedWeightStore, ExactBindingReuseRestoresStoreOwnedTensorAuthority)
 {
     PreparedWeightStore store(ModelContextId{99});
@@ -476,7 +533,7 @@ TEST(Test__PreparedWeightStore, CountsUniquePreparedEmbeddingAllocationBytes)
     first_binding.tensor = tensor.get();
 
     auto handle = makeEmbeddingHandle(tensor.get(), DeviceId::rocm(0));
-    handle.weights->byte_size = 4096u;
+    const size_t native_bytes = handle.weights->layout.byte_size;
     store.registerPreparedEmbeddingFromPipeline(
         first_binding, DeviceId::rocm(0), &handle);
 
@@ -489,7 +546,7 @@ TEST(Test__PreparedWeightStore, CountsUniquePreparedEmbeddingAllocationBytes)
 
     EXPECT_EQ(
         store.preparedEmbeddingAllocationBytesForDevice(DeviceId::rocm(0)),
-        4096u);
+        native_bytes);
     EXPECT_EQ(
         store.preparedEmbeddingAllocationBytesForDevice(DeviceId::rocm(1)),
         0u);
@@ -642,8 +699,11 @@ TEST(Test__PreparedWeightStore, ResolvesSlicedGemmKernelByPreparedRef)
     auto binding = makeStoreBinding(13, "blk.0.ffn_down.weight", DeviceId::cpu());
     binding.tensor = tensor.get();
 
-    auto ref = store.registerPreparedForTest(
-        binding, PreparedWeightKind::CpuPackedGemm, DeviceId::cpu());
+    const std::array<const TensorBase *, 1> full{tensor.get()};
+    const std::array<test::CPUPreparedStoreTestSlice, 1> slices{{{tensor.get(), 0, 512}}};
+    test::admitCPUPreparedStoreForTest(store, full, DeviceId::cpu(),
+        PhysicalMemoryOwner::PrimaryModelWeights, slices);
+    auto ref = store.prepareGemm(binding);
 
     auto *first = store.slicedGemmKernel(ref, 0, 512);
     ASSERT_NE(first, nullptr);
@@ -715,4 +775,133 @@ TEST(Test__PreparedWeightStore, RejectsEmptyPreparedKind)
     EXPECT_THROW(store.registerPreparedForTest(
                      binding, PreparedWeightKind::None, DeviceId::cpu()),
                  std::runtime_error);
+}
+
+/** @test Pipeline registration rejects altered native source geometry before adoption. */
+TEST(Test__PreparedWeightStore, NativeEmbeddingRejectsForeignLayoutMetadata)
+{
+    PreparedWeightStore store(ModelContextId{99});
+    auto tensor = makeQ8_0Tensor(64, 96);
+    auto binding = makeStoreBinding(901, "token_embd.weight", DeviceId::cuda(0));
+    binding.identity.role = WeightRole::Embedding;
+    binding.tensor = tensor.get();
+    auto handle = makeEmbeddingHandle(tensor.get(), DeviceId::cuda(0));
+    handle.weights->layout.row_stride_bytes += 1;
+    EXPECT_THROW(store.registerPreparedEmbeddingFromPipeline(binding, DeviceId::cuda(0), &handle), std::runtime_error);
+    handle.weights->layout = NativeEmbeddingLayout::forSource(TensorType::Q8_1, 64, 96);
+    EXPECT_THROW(store.registerPreparedEmbeddingFromPipeline(binding, DeviceId::cuda(0), &handle), std::runtime_error);
+}
+
+/**
+ * @brief A real prepared engine cannot publish a contradictory operand identity.
+ *
+ * Both directions use the actual public CPU preparation factory and physical
+ * half weights without executing GEMM. A rejected registration leaves neither
+ * tensor prepared-state publication nor a store entry; a matching retry succeeds.
+ */
+TEST(Test__PreparedWeightStore, RegistrationRejectsRealKernelPrecisionMismatchBeforePublication)
+{
+    using Factory = llaminar::v2::kernels::KernelFactory;
+    for (const auto actual : {FloatingActivationOperandPrecision::Native,
+                             FloatingActivationOperandPrecision::FP16RNE})
+    {
+        FP16Tensor tensor(std::vector<size_t>{8, 32});
+        PreparedWeightStore store(ModelContextId{99});
+        auto handle = Factory::prepareGemmHandleLocal(&tensor, DeviceId::cpu(),
+            Factory::GemmPreparationKind::AUTO, actual);
+        ASSERT_TRUE(handle);
+        ASSERT_TRUE(handle->prepared_weights);
+        ASSERT_NE(handle->prepared_weights->kernel, nullptr);
+        auto binding = makeStoreBinding(938, "blk.0.ssm_alpha.weight", DeviceId::cpu());
+        binding.tensor = &tensor;
+        binding.floating_operand_precision = actual == FloatingActivationOperandPrecision::Native
+            ? FloatingActivationOperandPrecision::FP16RNE : FloatingActivationOperandPrecision::Native;
+        EXPECT_THROW(store.registerPreparedGemmHandle(binding, PreparedWeightKind::CpuPackedGemm,
+            DeviceId::cpu(), handle), std::invalid_argument);
+        EXPECT_FALSE(store.preparedRefForBinding(binding.binding_id, DeviceId::cpu()).has_value());
+        EXPECT_FALSE(tensor.hasPreparedDeviceState());
+        binding.floating_operand_precision = actual;
+        const auto ref = store.registerPreparedGemmHandle(binding, PreparedWeightKind::CpuPackedGemm,
+            DeviceId::cpu(), handle);
+        EXPECT_TRUE(store.contains(ref));
+        EXPECT_TRUE(tensor.hasPreparedDeviceState());
+    }
+}
+
+#include "PreparedCPUWeightTensorLifecycle.inc"
+
+/** @test Candidate replacement removes old names/tensors and retains only actual sole store owners. */
+TEST(Test__PreparedWeightStore, IndexedAdoptionReplacementResetAndAliasLifetime)
+{
+    using Factory=llaminar::v2::kernels::KernelFactory;
+    const auto device=DeviceId::cpu();
+    PreparedWeightStore store(ModelContextId{99});
+    auto first=std::make_shared<FP32Tensor>(std::vector<size_t>{8,8});
+    auto replacement=std::make_shared<FP32Tensor>(std::vector<size_t>{8,8});
+    auto query=std::make_shared<FP32Tensor>(std::vector<size_t>{8,8});
+    const auto registerOwner=[&](uint64_t id,const char* name,const auto& tensor){
+        auto b=makeStoreBinding(id,name,device);b.tensor_owner=tensor;b.tensor=tensor.get();
+        auto h=std::make_shared<Factory::PreparedGemmHandle>();h->tensor=b.tensor;h->device_id=device;
+        h->prepared_weights=std::make_shared<Factory::PreparedGemmWeights>();
+        std::weak_ptr weak=h;
+        store.registerPreparedGemmHandle(b,PreparedWeightKind::CpuPackedGemm,device,std::move(h));
+        return weak;
+    };
+    const auto request=[&](uint64_t id,const char* name,TensorBase* tensor){
+        auto b=makeStoreBinding(id,name,device);b.tensor=tensor;
+        b.prepared=PreparedWeightRef{ModelContextId{99},id,PreparedWeightKind::CpuPackedGemm,device};return b;
+    };
+    auto old=registerOwner(8001,"old.weight",first);
+    auto live=registerOwner(8001,"new.weight",replacement);
+    EXPECT_TRUE(old.expired());
+    auto staleName=request(8002,"old.weight",query.get());
+    auto staleTensor=request(8003,"unrelated.weight",first.get());
+    EXPECT_FALSE(store.adoptPreparedGemmForBinding(staleName,device));
+    EXPECT_FALSE(store.adoptPreparedGemmForBinding(staleTensor,device));
+    auto byName=request(8004,"new.weight",query.get());
+    ASSERT_TRUE(store.adoptPreparedGemmForBinding(byName,device));
+    auto byTensor=request(8005,"other-name.weight",replacement.get());
+    ASSERT_TRUE(store.adoptPreparedGemmForBinding(byTensor,device));
+    EXPECT_EQ(store.size(),3u);
+    EXPECT_FALSE(live.expired());
+    // A failed replacement cannot erase either original lookup membership.
+    auto invalid=makeStoreBinding(8001,"invalid.weight",device);invalid.tensor=replacement.get();
+    EXPECT_THROW(store.registerPreparedForTest(invalid,PreparedWeightKind::None,device),std::runtime_error);
+    auto afterFailure=request(8006,"new.weight",query.get());
+    EXPECT_TRUE(store.adoptPreparedGemmForBinding(afterFailure,device));
+    store.clear();EXPECT_TRUE(live.expired());
+    auto afterClear=request(8007,"new.weight",query.get());
+    EXPECT_FALSE(store.adoptPreparedGemmForBinding(afterClear,device));
+    auto next=registerOwner(8001,"next.weight",replacement);
+    auto afterReinsert=request(8008,"next.weight",query.get());
+    ASSERT_TRUE(store.adoptPreparedGemmForBinding(afterReinsert,device));
+    store.releaseAllPreparedState();EXPECT_TRUE(next.expired());
+    auto afterRelease=request(8009,"next.weight",query.get());
+    EXPECT_FALSE(store.adoptPreparedGemmForBinding(afterRelease,device));
+}
+
+/** @test A matching bucket is only a candidate; exact kind/device and complete slice/arithmetic still decide adoption. */
+TEST(Test__PreparedWeightStore, IndexedCandidatesKeepKindDeviceAndOriginalIdentity)
+{
+    using Factory=llaminar::v2::kernels::KernelFactory;
+    PreparedWeightStore store(ModelContextId{99});
+    FP32Tensor source(std::vector<size_t>{8,8}),other(std::vector<size_t>{8,8});
+    auto original=makeStoreBinding(8101,"indexed.weight",DeviceId::cpu());original.tensor=&source;
+    auto handle=std::make_shared<Factory::PreparedGemmHandle>();handle->tensor=&source;handle->device_id=DeviceId::cpu();
+    handle->prepared_weights=std::make_shared<Factory::PreparedGemmWeights>();
+    store.registerPreparedGemmHandle(original,PreparedWeightKind::CpuPackedGemm,DeviceId::cpu(),std::move(handle));
+    for(unsigned defect=0;defect<6;++defect){
+        auto b=makeStoreBinding(8102+defect,original.identity.canonical_name,DeviceId::cpu());b.tensor=&other;
+        b.prepared=PreparedWeightRef{ModelContextId{99},b.binding_id,PreparedWeightKind::CpuPackedGemm,DeviceId::cpu()};
+        auto device=DeviceId::cpu();
+        if(defect==0)b.prepared->kind=PreparedWeightKind::CudaInt8PackedGemm;
+        if(defect==1)device=DeviceId::cuda(0);
+        if(defect==2)b.floating_operand_precision=FloatingActivationOperandPrecision::FP32;
+        if(defect==3){b.slice.row_start=1;b.slice.row_count=7;}
+        if(defect==4)b.identity.model_id=ModelContextId{100};
+        if(defect==5){b.binding_id=original.binding_id;b.identity.canonical_name="collision.weight";}
+        if(defect>=4)EXPECT_THROW(store.adoptPreparedGemmForBinding(b,device),std::runtime_error);
+        else EXPECT_FALSE(store.adoptPreparedGemmForBinding(b,device));
+    }
+    EXPECT_EQ(store.size(),1u);
 }

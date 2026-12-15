@@ -14,6 +14,7 @@
 
 #include "backends/IGPUGraphCapture.h"
 #include "execution/mtp/HostedDeviceGenerationLifecycle.h"
+#include "execution/mtp/DeviceGenerationContract.h"
 #include "kernels/common/SamplingMath.h"
 
 #include <algorithm>
@@ -31,13 +32,28 @@ namespace
     using ControlRow = std::array<int, kDeviceGenerationControlCount>;
     using MetaRow = std::array<int, kSpeculativeBatchMetaCount>;
 
+    /** @brief Author explicit publisher counts for direct controller-only observations.
+     * @param control The fixture's sole row, whose append-owned delta is supplied.
+     * @param outputs Actual authored compact output extent. @param leading Already emitted rows.
+     * @param published Actual authored state-publication extent.
+     * @return A validated transient witness; no acceptance count supplies its geometry.
+     */
+    llaminar2::MTPPublicationWitness authoredPublication(ControlRow &control,
+        int outputs, int leading, int published)
+    {
+        llaminar2::MTPPublicationWitness witness;
+        EXPECT_TRUE(llaminar2::MTPPublicationWitness::fromCounts(outputs, leading, published, false, &witness));
+        control[kDeviceGenerationControlLastTransactionEmittedTokenCount] = static_cast<int>(witness.newlyEmittedTokens());
+        return witness;
+    }
+
     /**
      * @brief Prove the controller handoff admits only the complete transaction cycle.
      */
     TEST(Test__DeviceGenerationController, FatalTransitionsPreserveFirstFailure)
     {
-        for (int first = 1; first <= static_cast<int>(DeviceGenerationError::InvalidOrdinaryTransition); ++first)
-        for (int later = 1; later <= static_cast<int>(DeviceGenerationError::InvalidOrdinaryTransition); ++later)
+        for (int first = 1; first <= static_cast<int>(DeviceGenerationError::InvalidContinuation); ++first)
+        for (int later = 1; later <= static_cast<int>(DeviceGenerationError::InvalidContinuation); ++later)
         {
             ControlRow control{};
             control[kDeviceGenerationControlOk] = 1;
@@ -50,6 +66,42 @@ namespace
             EXPECT_EQ(control[kDeviceGenerationControlRequestComplete], 1);
             EXPECT_EQ(control[kDeviceGenerationControlTransactionCommitBudget], 0);
         }
+    }
+
+    /** @test Continuation authenticates the same exact branch range used to bind its retained family. */
+    TEST(Test__DeviceGenerationController, RetainedSpeculativeContinuationDepthRangeContract)
+    {
+        using llaminar2::DeviceGenerationSpeculativeDepthRange;
+        using llaminar2::deviceGenerationSpeculativeDepthRange;
+        for (const int depth : {1, 2, 3, 15})
+        {
+            const auto fixed = DeviceGenerationPolicy::fixed(depth);
+            const auto original = fixed;
+            const auto range = deviceGenerationSpeculativeDepthRange(fixed);
+            ASSERT_TRUE(range.has_value());
+            EXPECT_EQ(*range, (DeviceGenerationSpeculativeDepthRange{depth, depth}));
+            EXPECT_EQ(fixed, original) << "Continuation must not rewrite the original request policy";
+            auto observe = fixed;
+            observe.mode = DeviceGenerationPolicyMode::Observe;
+            observe.minimum_depth = 1;
+            observe.maximum_depth = 15;
+            EXPECT_EQ(deviceGenerationSpeculativeDepthRange(observe), range);
+            auto dynamic = observe;
+            dynamic.mode = DeviceGenerationPolicyMode::Dynamic;
+            EXPECT_EQ(deviceGenerationSpeculativeDepthRange(dynamic),
+                (std::optional<DeviceGenerationSpeculativeDepthRange>{DeviceGenerationSpeculativeDepthRange{1, 15}}));
+            auto different = DeviceGenerationPolicy::fixed(depth == 15 ? 1 : depth + 1);
+            EXPECT_NE(deviceGenerationSpeculativeDepthRange(different), range)
+                << "A different fixed width cannot authenticate an already retained parent";
+        }
+        EXPECT_FALSE(deviceGenerationSpeculativeDepthRange(DeviceGenerationPolicy::ordinary()));
+        EXPECT_FALSE(deviceGenerationSpeculativeDepthRange(DeviceGenerationPolicy::forwardOnly()));
+        auto invalid = DeviceGenerationPolicy::fixed(3);
+        invalid.maximum_depth = 2;
+        EXPECT_FALSE(deviceGenerationSpeculativeDepthRange(invalid));
+        invalid = DeviceGenerationPolicy::fixed(3);
+        invalid.mode = static_cast<DeviceGenerationPolicyMode>(255);
+        EXPECT_FALSE(deviceGenerationSpeculativeDepthRange(invalid));
     }
 
     TEST(
@@ -114,6 +166,91 @@ namespace
             [](void *, void *) { return true; }));
         ASSERT_TRUE(handoff.retireAfterHostCompletion(2));
         EXPECT_TRUE(handoff.inactive());
+    }
+
+    /**
+     * @test A one-token original follower response closes its real published frontier.
+     *
+     * The source can emit the initial prefill sample with no follower forward.
+     * A later response may already own a retained forward stream, or an initial
+     * MTP verifier may have published committed state. All three frontiers must
+     * close through the original event/borrow lifecycle, without double borrowing
+     * or pretending a no-forward admission had already launched a graph.
+     */
+    TEST(Test__DeviceGenerationController, OriginalPipelineFollowerTerminalReadinessLifecycle)
+    {
+        using llaminar2::DeviceGenerationStateHandoff;
+        using llaminar2::DeviceGenerationStatePublicationKind;
+        using llaminar2::DeviceTimelineRole;
+        enum class InitialFrontier { PrefillSampleOnly, PriorForward, CommittedVerifier };
+        void *const admission = reinterpret_cast<void *>(0x11000);
+        void *const controller = reinterpret_cast<void *>(0x12000);
+        void *const verifier = reinterpret_cast<void *>(0x13000);
+        void *const bridge = reinterpret_cast<void *>(0x14000);
+        for (const auto initial : {InitialFrontier::PrefillSampleOnly, InitialFrontier::PriorForward,
+                                  InitialFrontier::CommittedVerifier})
+        {
+            DeviceGenerationStateHandoff handoff;
+            for (int request = 0; request < 3; ++request)
+            {
+                ASSERT_TRUE(handoff.inactive());
+                ASSERT_TRUE(handoff.publish(DeviceGenerationStatePublicationKind::Admission,
+                    admission, 1, [] { return true; }));
+                int terminal_acquires = 0;
+                if (initial == InitialFrontier::PriorForward)
+                {
+                    ASSERT_TRUE(handoff.borrow(controller, DeviceTimelineRole::DeviceGenerationController,
+                        1, [&](void *producer, void *consumer) {
+                            EXPECT_EQ(producer, admission);
+                            EXPECT_EQ(consumer, controller);
+                            return true;
+                        }));
+                }
+                else if (initial == InitialFrontier::CommittedVerifier)
+                {
+                    ASSERT_TRUE(handoff.borrow(verifier, DeviceTimelineRole::AllPositionVerifier,
+                        1, [](void *, void *) { return true; }));
+                    ASSERT_TRUE(handoff.publish(DeviceGenerationStatePublicationKind::CommittedTransaction,
+                        verifier, 1, [] { return true; }));
+                }
+                if (initial != InitialFrontier::PriorForward)
+                {
+                    // This rejected operation is the original production defect:
+                    // a published admission/commit is not a terminal writer borrow.
+                    bool unpublished_terminal_callback = false;
+                    EXPECT_FALSE(handoff.publish(DeviceGenerationStatePublicationKind::Terminal,
+                        controller, 1, [&] { unpublished_terminal_callback = true; return true; }));
+                    EXPECT_FALSE(unpublished_terminal_callback);
+                    EXPECT_TRUE(handoff.published());
+                    const auto original_producer = handoff.frontierStream();
+                    EXPECT_FALSE(handoff.borrow(controller, DeviceTimelineRole::DeviceGenerationController,
+                        1, [](void *, void *) { return false; }));
+                    EXPECT_EQ(handoff.frontierStream(), original_producer);
+                    ASSERT_TRUE(handoff.borrow(controller, DeviceTimelineRole::DeviceGenerationController,
+                        1, [&](void *producer, void *consumer) {
+                            EXPECT_EQ(producer, initial == InitialFrontier::PrefillSampleOnly ? admission : verifier);
+                            EXPECT_EQ(consumer, controller);
+                            ++terminal_acquires;
+                            return true;
+                        }));
+                }
+                EXPECT_EQ(terminal_acquires, initial == InitialFrontier::PriorForward ? 0 : 1);
+                ASSERT_TRUE(handoff.borrowed());
+                EXPECT_EQ(handoff.frontierStream(), controller);
+                EXPECT_EQ(handoff.borrowerRole(), DeviceTimelineRole::DeviceGenerationController);
+                EXPECT_FALSE(handoff.borrow(controller, DeviceTimelineRole::DeviceGenerationController,
+                    1, [](void *, void *) { ADD_FAILURE() << "A prior retained body must not acquire twice"; return true; }));
+                ASSERT_TRUE(handoff.publish(DeviceGenerationStatePublicationKind::Terminal,
+                    controller, 1, [] { return true; }));
+                ASSERT_TRUE(handoff.borrow(bridge, DeviceTimelineRole::HostResultBridge,
+                    1, [&](void *producer, void *consumer) {
+                        EXPECT_EQ(producer, controller);
+                        EXPECT_EQ(consumer, bridge);
+                        return true;
+                    }));
+                EXPECT_TRUE(handoff.retireAfterHostCompletion(1));
+            }
+        }
     }
 
     /**
@@ -726,7 +863,7 @@ TEST(Test__DeviceGenerationController, DynamicPolicyPromotesAndDemotesAcrossEver
             /*accepted_prefix=*/depth,
             /*rollback=*/false,
             /*budget_limited=*/false,
-            control.data()));
+            control.data(), authoredPublication(control, depth + 1, 0, depth + 1)));
         EXPECT_EQ(
             control[kDeviceGenerationControlCurrentDraftDepth],
             depth + 1);
@@ -751,7 +888,7 @@ TEST(Test__DeviceGenerationController, DynamicPolicyPromotesAndDemotesAcrossEver
             /*accepted_prefix=*/0,
             /*rollback=*/true,
             /*budget_limited=*/false,
-            control.data()));
+            control.data(), authoredPublication(control, 2, 0, 1)));
         EXPECT_EQ(
             control[kDeviceGenerationControlCurrentDraftDepth],
             depth - 1);
@@ -788,7 +925,7 @@ TEST(Test__DeviceGenerationController, ObservePolicyCannotMutateActiveGeometry)
         /*accepted_prefix=*/4,
         /*rollback=*/false,
         /*budget_limited=*/false,
-        control.data()));
+        control.data(), authoredPublication(control, 5, 0, 5)));
 
     EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], 4);
     EXPECT_EQ(control[kDeviceGenerationControlActiveVerifierRowCount], 5);
@@ -796,6 +933,142 @@ TEST(Test__DeviceGenerationController, ObservePolicyCannotMutateActiveGeometry)
     EXPECT_EQ(control[kDeviceGenerationControlDepthUpdates], 0);
     EXPECT_EQ(control[kDeviceGenerationControlDepthPromotions], 0);
     EXPECT_EQ(control[kDeviceGenerationControlDepthEvaluatedWindows], 1);
+}
+
+/**
+ * @brief Streaming publication cannot erase a partially learned depth window.
+ *
+ * Short response windows share one request. Compare their learner with an
+ * uninterrupted request after every observation, including cooldown and
+ * promotion hysteresis. Terminal reporting counters belong to each window;
+ * summing them must equal the uninterrupted controller without double counting.
+ */
+TEST(Test__DeviceGenerationController, StreamingPublicationWindowsPreserveAdaptiveState)
+{
+    for (const auto mode : {DeviceGenerationPolicyMode::Fixed,
+                           DeviceGenerationPolicyMode::Observe,
+                           DeviceGenerationPolicyMode::Dynamic})
+    for (const int observations_per_window : {1, 4, 16})
+    {
+        SCOPED_TRACE(static_cast<int>(mode));
+        SCOPED_TRACE(observations_per_window);
+        auto policy = DeviceGenerationPolicy::fixed(1);
+        policy.mode = mode;
+        if (mode != DeviceGenerationPolicyMode::Fixed)
+            policy.maximum_depth = 15;
+        policy.window_size = 32;
+        policy.minimum_samples = 32;
+        policy.cooldown_steps = 40;
+        policy.promote_consecutive_windows = 2;
+        ControlRow streamed{}, uninterrupted{};
+        DeviceGenerationDispatchTicket ticket{};
+        ASSERT_TRUE(initialize_device_generation_dispatch_ticket(17, 41, &ticket));
+        ASSERT_TRUE(initialize_device_generation_control(4096, 4096, policy, uninterrupted.data()));
+        int evaluated = 0, updates = 0;
+        for (int window = 0; window < 256 / observations_per_window; ++window)
+        {
+            ASSERT_TRUE(initialize_device_generation_control(16, 16, policy, streamed.data(),
+                DeviceGenerationLeadingRowDisposition::PendingResponse,
+                {.kind = window == 0 ? DeviceGenerationAdmissionKind::NewRequest
+                                     : DeviceGenerationAdmissionKind::ContinueResponse,
+                 .session_epoch = 17, .workspace_generation = 41, .prior_tickets = &ticket}));
+            for (int observation = 0; observation < observations_per_window; ++observation)
+            {
+                const bool full_accept = window * observations_per_window + observation < 192;
+                for (auto *control : {&streamed, &uninterrupted})
+                    ASSERT_TRUE(record_device_generation_depth_observation(
+                        full_accept ? (*control)[kDeviceGenerationControlCurrentDraftDepth] : 0,
+                        !full_accept, false, control->data(), authoredPublication(*control,
+                            full_accept ? (*control)[kDeviceGenerationControlCurrentDraftDepth] + 1 : 2,
+                            0, full_accept ? (*control)[kDeviceGenerationControlCurrentDraftDepth] + 1 : 1)));
+                EXPECT_EQ(streamed[kDeviceGenerationControlCurrentDraftDepth],
+                          uninterrupted[kDeviceGenerationControlCurrentDraftDepth]);
+                for (int word = kDeviceGenerationControlDepthStepsSinceChange;
+                     word <= kDeviceGenerationControlDepthWindowAcceptedPrefixSum; ++word)
+                    ASSERT_EQ(streamed[word], uninterrupted[word]) << "word=" << word;
+                EXPECT_EQ(streamed[kDeviceGenerationControlDepthLastRecommendedDepth],
+                          uninterrupted[kDeviceGenerationControlDepthLastRecommendedDepth]);
+            }
+            evaluated += streamed[kDeviceGenerationControlDepthEvaluatedWindows];
+            updates += streamed[kDeviceGenerationControlDepthUpdates];
+            // Only the response window closes; the request has not hit EOS.
+            streamed[kDeviceGenerationControlRequestComplete] = 1;
+            streamed[kDeviceGenerationControlRemainingTokenCount] = 0;
+            streamed[kDeviceGenerationControlResponseTokenCount] = 16;
+            streamed[kDeviceGenerationControlTransactionCount] = observations_per_window;
+        }
+        EXPECT_EQ(evaluated, uninterrupted[kDeviceGenerationControlDepthEvaluatedWindows]);
+        EXPECT_EQ(updates, uninterrupted[kDeviceGenerationControlDepthUpdates]);
+        // A true request boundary clears adaptation even at the same addresses.
+        ControlRow fresh{};
+        ASSERT_TRUE(initialize_device_generation_control(16, 16, policy, fresh.data()));
+        ASSERT_TRUE(initialize_device_generation_control(16, 16, policy, streamed.data()));
+        EXPECT_EQ(streamed, fresh);
+    }
+}
+
+/** @brief Stale identity, changed policy and invalid terminal boundaries fail closed. */
+TEST(Test__DeviceGenerationController, StreamingContinuationRejectsInvalidBoundaries)
+{
+    auto policy = DeviceGenerationPolicy::fixed(2);
+    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+    policy.minimum_depth = 1;
+    policy.maximum_depth = 15;
+    ControlRow terminal{};
+    ASSERT_TRUE(initialize_device_generation_control(16, 16, policy, terminal.data()));
+    terminal[kDeviceGenerationControlRequestComplete] = 1;
+    terminal[kDeviceGenerationControlRemainingTokenCount] = 0;
+    terminal[kDeviceGenerationControlResponseTokenCount] = 16;
+    terminal[kDeviceGenerationControlTransactionCount] = 8;
+    terminal[kDeviceGenerationControlNextLeadingCommittedOutputCount] = 1;
+    DeviceGenerationDispatchTicket ticket{};
+    ASSERT_TRUE(initialize_device_generation_dispatch_ticket(17, 41, &ticket));
+    const DeviceGenerationInitialization continuation{
+        .kind = DeviceGenerationAdmissionKind::ContinueResponse,
+        .session_epoch = 17, .workspace_generation = 41, .prior_tickets = &ticket};
+    for (int fault = 0; fault < 27; ++fault)
+    {
+        SCOPED_TRACE(fault);
+        auto control = terminal;
+        auto changed_policy = policy;
+        auto boundary = continuation;
+        auto leading = DeviceGenerationLeadingRowDisposition::AlreadyEmitted;
+        switch (fault)
+        {
+        case 0: boundary.session_epoch = 18; break;
+        case 1: boundary.workspace_generation = 42; break;
+        case 2: boundary.prior_tickets = nullptr; break;
+        case 3: control[kDeviceGenerationControlRequestComplete] = 0; break;
+        case 4: control[kDeviceGenerationControlModelStopped] = 1; break;
+        case 5: control[kDeviceGenerationControlRemainingTokenCount] = 1; break;
+        case 6: control[kDeviceGenerationControlTransactionCommitBudget] = 1; break;
+        case 7: control[kDeviceGenerationControlTransactionCount] = 0; break;
+        case 8: leading = static_cast<DeviceGenerationLeadingRowDisposition>(99); break;
+        case 9: control[kDeviceGenerationControlOk] = 0; break;
+        case 10: changed_policy.initial_depth = 3; break;
+        case 11: changed_policy.minimum_depth = 2; break;
+        case 12: changed_policy.maximum_depth = 14; break;
+        case 13: ++changed_policy.window_size; break;
+        case 14: ++changed_policy.minimum_samples; break;
+        case 15: ++changed_policy.cooldown_steps; break;
+        case 16: ++changed_policy.promote_consecutive_windows; break;
+        case 17: --changed_policy.promote_full_accept_rate_ppm; break;
+        case 18: --changed_policy.demote_zero_accept_rate_ppm; break;
+        case 19: --changed_policy.demote_acceptance_rate_ppm; break;
+        case 20: changed_policy.mode = DeviceGenerationPolicyMode::Observe; break;
+        case 21: control[kDeviceGenerationControlLearnedDepthEnabled] = 1; break;
+        case 22: ++control[kDeviceGenerationControlLearnedDepthBackend]; break;
+        case 23: ++control[kDeviceGenerationControlLearnedDepthModelClass]; break;
+        case 24: ++control[kDeviceGenerationControlLearnedDepthVerifyMode]; break;
+        case 25: control[kDeviceGenerationControlCurrentDraftDepth] = 0; break;
+        case 26: control[kDeviceGenerationControlCurrentDraftDepth] = 16; break;
+        }
+        EXPECT_FALSE(initialize_device_generation_control(16, 16, changed_policy,
+            control.data(), leading, boundary));
+        EXPECT_EQ(control[kDeviceGenerationControlOk], 0);
+        EXPECT_EQ(control[kDeviceGenerationControlRequestComplete], 1);
+        EXPECT_NE(control[kDeviceGenerationControlErrorCode], 0);
+    }
 }
 
 TEST(Test__DeviceGenerationController,
@@ -879,6 +1152,81 @@ TEST(Test__DeviceGenerationController,
     EXPECT_EQ(control[kDeviceGenerationControlDepthUpdates], 2);
     EXPECT_EQ(control[kDeviceGenerationControlDepthPromotions], 2);
     EXPECT_EQ(control[kDeviceGenerationControlDepthDemotions], 0);
+}
+
+/**
+ * @brief Sweep live/capacity separation after carries, stops and rejections.
+ *
+ * Each compact outcome is compared with an independent serial-width reducer,
+ * then admitted to the real response/depth controller. Poisoned inactive rows
+ * must never become accepted drafts or a bonus token, at any retained depth.
+ */
+TEST(Test__DeviceGenerationController,
+     ProbabilityRejectionSummaryNeverConsumesInactiveCapacity)
+{
+    using namespace llaminar2::sampling_math;
+    constexpr int capacity = DeviceGenerationPolicy::kMaximumSupportedDraftDepth;
+    std::array<int32_t, capacity + 1> tokens{};
+    std::array<int32_t, capacity + 1> drafts{};
+    std::array<int, capacity> accepted{};
+    for (int row = 0; row <= capacity; ++row)
+        tokens[row] = drafts[row] = 100 + row;
+    const int first = 99;
+    for (const auto mode : {DeviceGenerationPolicyMode::Fixed,
+                            DeviceGenerationPolicyMode::Observe,
+                            DeviceGenerationPolicyMode::Dynamic})
+    for (int retained = 1; retained <= capacity; ++retained)
+        for (int depth = retained; depth >= 1; --depth)
+            for (int carry : {0, 1})
+                for (int budget = 1; budget <= depth + 1; ++budget)
+                    for (int rejection = -1; rejection < depth; ++rejection)
+                        for (int stop : {-1, 0, depth})
+                        {
+                            SCOPED_TRACE(::testing::Message() << "capacity=" << retained
+                                << " depth=" << depth << " carry=" << carry
+                                << " budget=" << budget << " reject=" << rejection
+                                << " stop=" << stop);
+                            DeviceGenerationPolicy policy;
+                            policy.mode = mode;
+                            policy.initial_depth = depth;
+                            policy.minimum_depth = mode == DeviceGenerationPolicyMode::Fixed ? depth : 1;
+                            policy.maximum_depth = mode == DeviceGenerationPolicyMode::Fixed ? depth : retained;
+                            ControlRow control{};
+                            ASSERT_TRUE(initialize_device_generation_control(
+                                256, 256, policy, control.data(), carry
+                                    ? DeviceGenerationLeadingRowDisposition::AlreadyEmitted
+                                    : DeviceGenerationLeadingRowDisposition::PendingResponse));
+                            control[kDeviceGenerationControlTransactionCommitBudget] = budget;
+                            accepted.fill(1);
+                            if (rejection >= 0) accepted[rejection] = 0;
+                            const int stop_token = stop < 0 ? -1
+                                : (stop == 0 ? first : tokens[stop - 1]);
+                            const int bonus = tokens[retained];
+                            std::array<int, capacity + 1> actual{}, expected{};
+                            MetaRow actual_meta{}, expected_meta{};
+                            summarize_speculative_verify_batch_device_generation_controls(
+                                first, tokens.data(), accepted.data(), nullptr, retained,
+                                &stop_token, 1, &bonus, 1, control.data(),
+                                actual.data(), actual.size(), actual_meta.data());
+                            summarize_speculative_verify_batch_at_commit_boundary(
+                                first, tokens.data(), accepted.data(), depth, &stop_token,
+                                1, tokens[depth], 1, budget, expected.data(),
+                                expected.size(), expected_meta.data(), nullptr, carry);
+                            EXPECT_EQ(actual, expected);
+                            EXPECT_EQ(actual_meta, expected_meta);
+                            EXPECT_LE(actual_meta[kSpecBatchMetaAcceptedSpeculativePrefix], depth);
+                            EXPECT_LE(actual_meta[kSpecBatchMetaConsumedVerifierRows], depth);
+                            // A carried EOS-only row emits no new response and
+                            // is deliberately invalid for a fresh transaction.
+                            if (carry && stop == 0) continue;
+                            std::array<int32_t, 256> response{};
+                            ASSERT_TRUE(append_speculative_outcome_to_device_generation(
+                                actual.data(), actual.size(), actual_meta.data(),
+                                actual_meta.size(), response.data(), response.size(),
+                                control.data()));
+                            EXPECT_EQ(control[kDeviceGenerationControlOk], 1);
+                            EXPECT_EQ(control[kDeviceGenerationControlErrorCode], 0);
+                        }
 }
 
 TEST(Test__DeviceGenerationController, InvalidPolicyAndSelectorFailHard)
@@ -1744,6 +2092,56 @@ TEST(Test__DeviceGenerationController, InvalidTransitionsFailHardWithoutClipping
     }
 }
 
+/**
+ * @brief Inactive verifier capacity can never authorize controller publication.
+ *
+ * Fixed policies and budget-limited transactions skip depth learning, but must
+ * still reject impossible counts before changing response bytes or ledgers.
+ */
+TEST(Test__DeviceGenerationController, InvalidVerifierCountsFailBeforePublicationInEveryMode)
+{
+    using namespace llaminar2::sampling_math;
+    constexpr int slots = 16;
+    std::array<int32_t, slots> tokens{};
+    tokens.fill(42);
+    for (const auto mode : {DeviceGenerationPolicyMode::Fixed,
+                            DeviceGenerationPolicyMode::Observe,
+                            DeviceGenerationPolicyMode::Dynamic})
+    for (int depth = 1; depth <= 15; ++depth)
+    for (const int budget : {2, slots})
+    for (const int invalid_field : {kSpecBatchMetaAcceptedSpeculativePrefix,
+                                    kSpecBatchMetaConsumedVerifierRows,
+                                    kSpecBatchMetaTargetVerifierStateCommitCount})
+    {
+        SCOPED_TRACE(::testing::Message() << "mode=" << static_cast<int>(mode)
+                     << " depth=" << depth << " budget=" << budget
+                     << " field=" << invalid_field);
+        auto policy = fixedDepthPolicy(depth);
+        policy.mode = mode;
+        if (mode != DeviceGenerationPolicyMode::Fixed)
+        {
+            policy.minimum_depth = 1;
+            policy.maximum_depth = 15;
+        }
+        ControlRow control{};
+        ASSERT_TRUE(initialize_device_generation_control(slots, slots, policy, control.data()));
+        control[kDeviceGenerationControlTransactionCommitBudget] = budget;
+        auto meta = makeMeta(2, 0, 1, 0, 1, false);
+        meta[invalid_field] = invalid_field == kSpecBatchMetaAcceptedSpeculativePrefix
+            ? depth + 1 : depth + 2;
+        std::array<int32_t, slots> response{};
+        response.fill(-777);
+        const auto before = response;
+        EXPECT_FALSE(append_speculative_outcome_to_device_generation(
+            tokens.data(), slots, meta.data(), meta.size(), response.data(), slots, control.data()));
+        expectFatal(control, DeviceGenerationError::InvalidVerifierCounts);
+        EXPECT_EQ(response, before);
+        EXPECT_EQ(control[kDeviceGenerationControlResponseTokenCount], 0);
+        EXPECT_EQ(control[kDeviceGenerationControlRemainingTokenCount], slots);
+        EXPECT_EQ(control[kDeviceGenerationControlTransactionCount], 0);
+    }
+}
+
 TEST(Test__DeviceGenerationController, InvalidAdmissionAndMaintenanceFailHard)
 {
     using namespace llaminar2::sampling_math;
@@ -1778,4 +2176,237 @@ TEST(Test__DeviceGenerationController, InvalidAdmissionAndMaintenanceFailHard)
     EXPECT_EQ(
         control[kDeviceGenerationControlErrorCode],
         static_cast<int>(DeviceGenerationError::InvalidController));
+}
+
+namespace
+{
+/** @test Request-owned forward errors survive every response algorithm until explicit request reset. */
+TEST(Test__DeviceGenerationController, ForwardFailurePolicyPreservesPrefillErrorUntilRequestReset)
+{
+    using FailurePolicy=DeviceGenerationForwardFailurePolicy;
+    auto dynamic=DeviceGenerationPolicy::fixed(2);dynamic.mode=DeviceGenerationPolicyMode::Dynamic;
+    for(const auto policy:{DeviceGenerationPolicy::ordinary(),DeviceGenerationPolicy::forwardOnly(),
+        DeviceGenerationPolicy::fixed(1),DeviceGenerationPolicy::fixed(15),dynamic})
+    {
+        const DeviceGenerationInitialization initialization{
+            .forward_failure_policy=FailurePolicy::PreserveUntilRequestReset};
+        const int budget=policy.isForwardOnly()?0:32;
+        const auto leading=policy.isForwardOnly()?DeviceGenerationLeadingRowDisposition::AlreadyEmitted:
+            DeviceGenerationLeadingRowDisposition::PendingResponse;
+        ControlRow control{};
+        // This is the existing setup/reset state: no response is admitted, but
+        // the real prefill is allowed to publish into its native output.
+        ASSERT_EQ(control[kDeviceGenerationControlOk],0);
+        ASSERT_TRUE(initialize_device_generation_control(budget,32,policy,control.data(),leading,initialization));
+        EXPECT_EQ(control[kDeviceGenerationControlOk],1);
+        EXPECT_EQ(control[kDeviceGenerationControlErrorCode],0);
+        for(const auto error:{DeviceGenerationError::ImmutableStorageFailure,
+            DeviceGenerationError::InvalidController,DeviceGenerationError::InvalidInitialization})
+        {
+            control.fill(0);
+            ASSERT_FALSE(fail_device_generation_control(control.data(),error));
+            control[kDeviceGenerationControlTransactionCount]=71;
+            for(int admission=0;admission<3;++admission)
+            {
+                EXPECT_FALSE(initialize_device_generation_control(budget,32,policy,control.data(),leading,initialization));
+                EXPECT_EQ(control[kDeviceGenerationControlOk],0);
+                EXPECT_EQ(control[kDeviceGenerationControlRequestComplete],1);
+                EXPECT_EQ(control[kDeviceGenerationControlErrorCode],static_cast<int>(error));
+                EXPECT_EQ(control[kDeviceGenerationControlTransactionCount],71);
+            }
+            // Only the request-reset owner clears this existing allocation.
+            control.fill(0);
+            ASSERT_TRUE(initialize_device_generation_control(budget,32,policy,control.data(),leading,initialization));
+            EXPECT_EQ(control[kDeviceGenerationControlErrorCode],0);
+        }
+    }
+}
+/** @test Default response semantics remain unchanged and malformed policy is rejected. */
+TEST(Test__DeviceGenerationController, ForwardFailurePolicyKeepsLegacyAdmissionAndRejectsUnknownPolicy)
+{
+    ControlRow control{};
+    fail_device_generation_control(control.data(),DeviceGenerationError::ImmutableStorageFailure);
+    ASSERT_TRUE(initialize_device_generation_control(4,4,DeviceGenerationPolicy::ordinary(),control.data()));
+    EXPECT_EQ(control[kDeviceGenerationControlOk],1);
+    EXPECT_EQ(control[kDeviceGenerationControlErrorCode],0);
+    const DeviceGenerationInitialization unknown{
+        .forward_failure_policy=static_cast<DeviceGenerationForwardFailurePolicy>(17)};
+    EXPECT_FALSE(unknown.valid());
+    EXPECT_FALSE(initialize_device_generation_control(4,4,DeviceGenerationPolicy::ordinary(),control.data(),
+        DeviceGenerationLeadingRowDisposition::PendingResponse,unknown));
+    EXPECT_EQ(control[kDeviceGenerationControlOk],0);
+    EXPECT_EQ(control[kDeviceGenerationControlErrorCode],static_cast<int>(DeviceGenerationError::InvalidInitialization));
+}
+} // namespace
+
+namespace
+{
+    /** @brief Author the real admitted scope; no runtime/model process is initialized.
+     * @param mode Declared adaptive observation mode. @param measured Complete exact cost scope.
+     * @param depth Actual sole active selector. @return Canonical portable policy. */
+    DeviceGenerationPolicy priorWindowPolicy(DeviceGenerationPolicyMode mode,bool measured,int depth=5)
+    {
+        DeviceGenerationPolicy policy;
+        policy.mode=mode;policy.initial_depth=depth;policy.minimum_depth=1;policy.maximum_depth=15;
+        policy.window_size=16;policy.minimum_samples=4;policy.cooldown_steps=8;
+        if(measured)
+            policy.learned={.enabled=mode!=DeviceGenerationPolicyMode::Observe,
+                .backend=llaminar2::MTPDepthPolicyBackend::ROCm,
+                .model_class=llaminar2::MTPDepthPolicyModelClass::MoE,
+                .verify_mode=llaminar2::MTPVerifyMode::Greedy,
+                .scope={llaminar2::MTPVerifierPhysicalWidthPolicy::ExactLogicalRows,4,1,15,2560,48,512,10,90,6}};
+        return policy;
+    }
+
+    /** @brief Validate the fatal-only mutation boundary of the production observer.
+     * @param actual Failed control row. @param before Exact independently retained input. */
+    void expectPriorWindowFailureOnly(const ControlRow &actual,const ControlRow &before)
+    {
+        expectFatal(actual,DeviceGenerationError::InvalidDepthPolicy);
+        for(int word=0;word<kDeviceGenerationControlCount;++word)
+        {
+            if(word==kDeviceGenerationControlOk||word==kDeviceGenerationControlErrorCode||
+                word==kDeviceGenerationControlRequestComplete||word==kDeviceGenerationControlTransactionCommitBudget)continue;
+            EXPECT_EQ(actual[word],before[word])<<"word="<<word;
+        }
+    }
+}
+
+/** @test A poisoned negative A must not become a plausible unsigned V during a short window. */
+TEST(Test__DeviceGenerationController, PriorWindowNegativeAcceptedFailsBeforeMutation)
+{
+    const auto policy=priorWindowPolicy(DeviceGenerationPolicyMode::Dynamic,true);
+    ASSERT_TRUE(policy.valid());ControlRow row{};
+    ASSERT_TRUE(initialize_device_generation_control(64,64,policy,row.data()));
+    const auto publication=authoredPublication(row,2,0,1);
+    row[kDeviceGenerationControlDepthWindowAcceptedTokens]=-2;
+    const auto before=row;
+    ASSERT_FALSE(record_device_generation_depth_observation(0,true,false,row.data(),publication));
+    expectPriorWindowFailureOnly(row,before);
+}
+
+/** @test Safe near-maximum corruption is rejected BEFORE the full counter increment.
+ * INT32_MAX-1 reproduces the missing validation without signed-overflow UB on
+ * the defective implementation. The next full observation would otherwise
+ * produce INT32_MAX in a bank whose actual prior R is0 and return success. */
+TEST(Test__DeviceGenerationController, PriorWindowNearMaxFullCounterFailsBeforeIncrement)
+{
+    const auto policy=priorWindowPolicy(DeviceGenerationPolicyMode::Dynamic,true);
+    ASSERT_TRUE(policy.valid());ControlRow row{};
+    ASSERT_TRUE(initialize_device_generation_control(64,64,policy,row.data()));
+    const auto publication=authoredPublication(row,6,0,6);
+    row[kDeviceGenerationControlDepthWindowFullAccepts]=INT32_MAX-1;
+    const auto before=row;
+    ASSERT_FALSE(record_device_generation_depth_observation(5,false,false,row.data(),publication));
+    expectPriorWindowFailureOnly(row,before);
+}
+
+/** @test Every prior count and its joint prefix geometry fails before mutation on all adaptive lanes. */
+TEST(Test__DeviceGenerationController, PriorWindowMalformedCountsAreFatalAcrossAdaptivePolicies)
+{
+    const std::array<int,8> fields{
+        kDeviceGenerationControlDepthWindowVerifierRuns,kDeviceGenerationControlDepthWindowAttemptedTokens,
+        kDeviceGenerationControlDepthWindowAcceptedTokens,kDeviceGenerationControlDepthWindowRejectedTokens,
+        kDeviceGenerationControlDepthWindowRollbacks,kDeviceGenerationControlDepthWindowFullAccepts,
+        kDeviceGenerationControlDepthWindowZeroAccepts,kDeviceGenerationControlDepthWindowAcceptedPrefixSum};
+    for(auto mode:{DeviceGenerationPolicyMode::Dynamic,DeviceGenerationPolicyMode::Observe})
+    for(bool measured:{false,true})
+    for(int field:fields)for(int poison:{-1,INT32_MAX-1})
+    {
+        SCOPED_TRACE(field);
+        SCOPED_TRACE(poison);
+        SCOPED_TRACE(static_cast<int>(mode));
+        SCOPED_TRACE(measured);
+        const auto policy=priorWindowPolicy(mode,measured);ASSERT_TRUE(policy.valid());ControlRow row{};
+        ASSERT_TRUE(initialize_device_generation_control(64,64,policy,row.data()));
+        const auto publication=authoredPublication(row,2,0,1);row[field]=poison;const auto before=row;
+        ASSERT_FALSE(record_device_generation_depth_observation(0,true,false,row.data(),publication));
+        expectPriorWindowFailureOnly(row,before);
+    }
+    for(int defect=0;defect<5;++defect)
+    {
+        const auto policy=priorWindowPolicy(DeviceGenerationPolicyMode::Dynamic,true);ControlRow row{};
+        ASSERT_TRUE(initialize_device_generation_control(64,64,policy,row.data()));
+        row[kDeviceGenerationControlDepthWindowVerifierRuns]=2;
+        row[kDeviceGenerationControlDepthWindowAttemptedTokens]=10;
+        row[kDeviceGenerationControlDepthWindowAcceptedTokens]=4;
+        row[kDeviceGenerationControlDepthWindowRejectedTokens]=6;
+        row[kDeviceGenerationControlDepthWindowAcceptedPrefixSum]=4;
+        row[kDeviceGenerationControlDepthUtilityWindowEmitted]=6;
+        if(defect==0)row[kDeviceGenerationControlDepthWindowAttemptedTokens]=9;
+        if(defect==1)row[kDeviceGenerationControlDepthWindowRejectedTokens]=5;
+        if(defect==2)row[kDeviceGenerationControlDepthWindowAcceptedPrefixSum]=3;
+        if(defect==3){row[kDeviceGenerationControlDepthWindowFullAccepts]=1;row[kDeviceGenerationControlDepthWindowZeroAccepts]=2;}
+        if(defect==4){row[kDeviceGenerationControlDepthWindowAcceptedTokens]=9;
+            row[kDeviceGenerationControlDepthWindowAcceptedPrefixSum]=9;row[kDeviceGenerationControlDepthWindowRejectedTokens]=1;}
+        const auto publication=authoredPublication(row,2,0,1);const auto before=row;
+        ASSERT_FALSE(record_device_generation_depth_observation(0,true,false,row.data(),publication));
+        expectPriorWindowFailureOnly(row,before);
+    }
+}
+
+/** @test Valid empty/partial banks retain generic/Observe/measured semantics at every supported depth. */
+TEST(Test__DeviceGenerationController, PriorWindowValidPartialCountsRemainSupported)
+{
+    for(auto mode:{DeviceGenerationPolicyMode::Dynamic,DeviceGenerationPolicyMode::Observe})
+    for(bool measured:{false,true})for(int depth=1;depth<=15;++depth)
+    {
+        const auto policy=priorWindowPolicy(mode,measured,depth);ASSERT_TRUE(policy.valid());ControlRow row{};
+        ASSERT_TRUE(initialize_device_generation_control(64,64,policy,row.data()));
+        const int prefix=depth/2;
+        for(int sample=1;sample<=2;++sample)
+        {
+            ASSERT_TRUE(record_device_generation_depth_observation(prefix,true,false,row.data(),
+                authoredPublication(row,prefix+2,1,prefix+1)));
+            EXPECT_EQ(row[kDeviceGenerationControlDepthWindowVerifierRuns],sample);
+            EXPECT_EQ(row[kDeviceGenerationControlDepthWindowAttemptedTokens],sample*depth);
+            EXPECT_EQ(row[kDeviceGenerationControlDepthWindowAcceptedTokens],sample*prefix);
+            EXPECT_EQ(row[kDeviceGenerationControlDepthWindowRejectedTokens],sample*(depth-prefix));
+            EXPECT_EQ(row[kDeviceGenerationControlDepthWindowAcceptedPrefixSum],sample*prefix);
+            EXPECT_EQ(row[kDeviceGenerationControlCurrentDraftDepth],depth);
+            EXPECT_EQ(row[kDeviceGenerationControlDepthEvaluatedWindows],0);
+        }
+    }
+}
+
+/** @test Fixed, clipped and stopped skips do not inspect or repair an inactive adaptive bank. */
+TEST(Test__DeviceGenerationController, PriorWindowExcludedAndFixedSkipsRemainUnchanged)
+{
+    for(int kind=0;kind<3;++kind)
+    {
+        const auto policy=kind==0?DeviceGenerationPolicy::fixed(5):
+            priorWindowPolicy(DeviceGenerationPolicyMode::Dynamic,true);
+        ControlRow row{};ASSERT_TRUE(initialize_device_generation_control(64,64,policy,row.data()));
+        llaminar2::MTPPublicationWitness publication;
+        ASSERT_TRUE(llaminar2::MTPPublicationWitness::fromCounts(2,0,1,kind==2,&publication));
+        row[kDeviceGenerationControlLastTransactionEmittedTokenCount]=2;
+        row[kDeviceGenerationControlDepthWindowAcceptedTokens]=-2;
+        row[kDeviceGenerationControlDepthWindowFullAccepts]=INT32_MAX;
+        const auto before=row;
+        ASSERT_TRUE(record_device_generation_depth_observation(0,true,kind==1,row.data(),publication));
+        EXPECT_EQ(row,before);
+    }
+}
+
+/** @test A valid-bank next increment must have representable R/attempted/step capacity. */
+TEST(Test__DeviceGenerationController, PriorWindowCounterExhaustionRejectsBeforeIncrement)
+{
+    for(int kind=0;kind<3;++kind)
+    {
+        const int depth=kind==0?1:5;
+        const auto policy=priorWindowPolicy(DeviceGenerationPolicyMode::Dynamic,false,depth);ControlRow row{};
+        ASSERT_TRUE(initialize_device_generation_control(64,64,policy,row.data()));
+        if(kind<2)
+        {
+            const int runs=kind==0?INT32_MAX:INT32_MAX/5;
+            row[kDeviceGenerationControlDepthWindowVerifierRuns]=runs;
+            row[kDeviceGenerationControlDepthWindowAttemptedTokens]=runs*depth;
+            row[kDeviceGenerationControlDepthWindowRejectedTokens]=runs*depth;
+            row[kDeviceGenerationControlDepthWindowZeroAccepts]=runs;
+        }
+        else row[kDeviceGenerationControlDepthStepsSinceChange]=INT32_MAX;
+        const auto publication=authoredPublication(row,2,0,1);const auto before=row;
+        ASSERT_FALSE(record_device_generation_depth_observation(0,true,false,row.data(),publication));
+        expectPriorWindowFailureOnly(row,before);
+    }
 }

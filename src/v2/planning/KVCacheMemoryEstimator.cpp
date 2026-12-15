@@ -190,11 +190,11 @@ namespace llaminar2
                 "linear horizon bytes");
 
             /*
-             * CUDA's current concrete cache owns K/V plus permanent K/V
-             * linearization horizons. ROCm binds linearization storage from
-             * graph workspace, and CPU needs only the two ring payloads.
+             * All concrete floating caches own only native K/V horizons.
+             * GPU contiguous reads and conversion bind graph workspace, which
+             * is priced by its own BOM rather than replicated per cache entry.
              */
-            const std::size_t horizons = device.is_cuda() ? 4 : 2;
+            constexpr std::size_t horizons = 2;
             const std::size_t payload = checkedMultiply(
                 checkedMultiply(entry_count, horizons, "linear horizon count"),
                 one_horizon,
@@ -327,6 +327,21 @@ namespace llaminar2
             return total;
         }
     } // namespace
+
+    TensorType KVCacheMemoryEstimator::attentionExecutionFormat(const std::string &kv_precision)
+    {
+        switch (parseFormat(kv_precision))
+        {
+        case KVStorageFormat::FP32: return TensorType::FP32;
+        case KVStorageFormat::BF16: return TensorType::BF16;
+        case KVStorageFormat::FP16: return TensorType::FP16;
+        case KVStorageFormat::Q8_1: return TensorType::Q8_1;
+        case KVStorageFormat::Q16_1: return TensorType::Q16_1;
+        case KVStorageFormat::TQ4:
+        case KVStorageFormat::TQ8: return TensorType::FP32;
+        }
+        throw std::invalid_argument("Invalid native attention cache format");
+    }
 
     float KVCacheMemoryEstimator::getBytesPerElement(
         const std::string &kv_precision)

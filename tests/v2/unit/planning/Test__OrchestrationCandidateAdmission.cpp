@@ -6,11 +6,16 @@
  * admission without allocating model tensors or touching accelerators. Sparse
  * fixture payloads are not numerical model or graph-execution certification.
  */
+#include "../../utils/PlanningHostServiceFixture.h"
+#include "../../utils/CPUExecutionTestGeometry.h"
 #include "planning/OrchestrationCandidateAdmission.h"
 #include "planning/RankMemoryPlanInputs.h"
+#include "execution/moe/MoEOverlayLocalCapacityPlanner.h"
+#include <set>
 #include "config/OrchestrationConfigDocument.h"
 #include "../../utils/PlanningGGUFFixture.h"
 #include <gtest/gtest.h>
+#include "fixtures/backends/NativeGraphObjectGeometryRecordedAccess.h"
 
 using namespace llaminar2;
 
@@ -72,7 +77,8 @@ namespace
     OrchestrationCandidateMemoryPolicy policy()
     {
         return {.prefill_bucket_rows = {32, 64}, .minimum_prefill_sequence_rows = 1,
-            .maximum_cached_prefill_buckets = 8};
+            .maximum_cached_prefill_buckets = 8, .retained_host_services = test::planningHostServiceBudgets(1),
+            .native_graph_objects = test::NativeGraphObjectGeometryRecordedAccess::uniform()};
     }
 }
 
@@ -152,6 +158,39 @@ TEST(OrchestrationCandidateAdmission, InvalidInputIsNotCapacityRejection)
     }
 }
 
+/** @brief Direct admission cannot bypass learned-weight validation or price phantom KV. */
+TEST(OrchestrationCandidateAdmission, MissingMTPWeightsAreNotCapacityExhaustion)
+{
+    for (const bool moe : {false, true})
+    {
+        test::PlanningGGUFFixture file(moe, false);
+        PlanningModelSource source(file.path());
+        for (const auto backend : {DeviceType::CPU, DeviceType::CUDA, DeviceType::ROCm})
+        {
+            auto proposal = candidate(source, backend);
+            proposal.config.mtp.enabled = true;
+            const auto original = serializeOrchestrationConfig(proposal.config);
+            try
+            {
+                (void)AdmittedOrchestrationCandidate::admit(proposal, source, policy());
+                FAIL() << "Missing learned weights were admitted";
+            }
+            catch (const PhysicalMemoryCapacityExhausted &)
+            {
+                FAIL() << "Missing learned weights are not a capacity-search rejection";
+            }
+            catch (const std::invalid_argument &error)
+            {
+                EXPECT_NE(std::string(error.what()).find("no MTP/nextn metadata or tensors"), std::string::npos);
+            }
+            EXPECT_EQ(serializeOrchestrationConfig(proposal.config), original);
+        }
+    }
+}
+
+// Requires a compiled CUDA/ROCm backend family: its subject prices or
+// constructs GPU-native objects that do not exist in a CPU-only build.
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
 TEST(OrchestrationCandidateAdmission, RemoteOverlayAdmitsEveryRankAndRetainsDepthFifteen)
 {
     for (const auto format : {GGUFTensorType::F32, GGUFTensorType::F16, GGUFTensorType::BF16})
@@ -186,11 +225,20 @@ TEST(OrchestrationCandidateAdmission, RemoteOverlayAdmitsEveryRankAndRetainsDept
             {
                 EXPECT_EQ(resolveMTPRetainedDraftCapacity(rank.runtime.mtp), 15);
                 EXPECT_GE(rank.runtime.resident_graph_rows, resolveMTPRetainedTargetQueryRows(rank.runtime.mtp));
-                EXPECT_NE(admitted.physicalAdmission().plan().find({rank.rank, DeviceId::cpu()}), nullptr);
+                // A remote CPU expert endpoint keeps its real NUMA ordinal;
+                // the root's ordinary loader can separately own CPU0 staging.
+                const auto &resources=admitted.physicalAdmission().plan().resources();
+                EXPECT_TRUE(std::any_of(resources.begin(),resources.end(),[&](const auto &bom) {
+                    return bom.resource().world_rank==rank.rank && bom.resource().device.is_cpu();
+                }));
+                for(const auto &device:admitted.devicePlans())
+                    if(device.world_rank==rank.rank && device.device.is_cpu())
+                        EXPECT_NE(admitted.physicalAdmission().plan().find({rank.rank,device.device}),nullptr);
             }
         }
     }
 }
+#endif // defined(HAVE_CUDA) || defined(HAVE_ROCM)
 
 /**
  * @brief Discovery-time capacity evidence must not become a fixed live quota.
@@ -251,4 +299,90 @@ TEST(OrchestrationCandidateAdmission, PipelineAdmissionIncludesTheNonRootPhysica
             EXPECT_THROW((void)AdmittedOrchestrationCandidate::admit(std::move(value), source, policy()), PhysicalMemoryCapacityExhausted);
         });
     EXPECT_EQ(seen, 2);
+}
+
+/** @test Diagnostic budget keys preserve the same CPU NUMA identity as canonical typed PMA keys. */
+TEST(OrchestrationCandidateAdmission, BoundPhysicalBudgetIdentityPreservesCpuNumaOrdinal)
+{
+    std::set<std::string> identities;
+    for(const auto device:{DeviceId::cpu(),DeviceId{DeviceType::CPU,1},DeviceId{DeviceType::CPU,3},
+        DeviceId::cuda(0),DeviceId::rocm(0)})
+    {
+        const auto identity=MoEOverlayLocalCapacityPlanner::physicalResourceId(0,device);
+        EXPECT_TRUE(identities.insert(identity).second)<<identity;
+        EXPECT_EQ(identity,MoEOverlayLocalCapacityPlanner::physicalResourceId(0,device));
+        EXPECT_NE(identity,MoEOverlayLocalCapacityPlanner::physicalResourceId(1,device));
+    }
+    EXPECT_THROW(MoEOverlayLocalCapacityPlanner::physicalResourceId(-1,DeviceId::cpu()),std::invalid_argument);
+    EXPECT_THROW(MoEOverlayLocalCapacityPlanner::physicalResourceId(0,DeviceId::invalid()),std::invalid_argument);
+}
+
+/** @test Counts-only MoE search quotes original multi-rank pipeline alternatives through one PMA. */
+TEST(OrchestrationCandidateAdmission, CountsOnlyAdmitsGlobalMoEPipelineAlongsideOverlay)
+{
+    test::PlanningGGUFFixture file(true, false, GGUFTensorType::Q4_0, 256, std::nullopt, 8,
+        test::PlanningGGUFFixture::Geometry::Directory, 4);
+    PlanningModelSource source(file.path());
+    auto observed = inventory(DeviceType::CUDA, 1);
+    auto &gpus = observed.ranks.front().gpus;
+    auto second = gpus.front();
+    second.local_device_id = 5;
+    second.uuid = "second-observed-card";
+    gpus.push_back(second);
+    observed.ranks.front().p2p_cuda_count = 2;
+    observed.ranks.front().p2p_cuda = {true, true, true, true};
+    observed.ranks.back().node_id = observed.ranks.front().node_id;
+    observed.ranks.back().hostname = observed.ranks.front().hostname;
+    observed.ranks.back().local_rank = 1;
+    observed.ranks.back().cpu.numa_node = 7;
+    for (auto &rank : observed.ranks)
+        rank.cpu_execution = test::kSyntheticCPUExecutionGeometry;
+    observed.buildNodeAggregations();
+
+    OrchestrationConfig request;
+    request.model_path = source.path();
+    request.max_seq_len = 128;
+    request.mtp.enabled = false;
+    request.moe_rebalance.mode = MoERebalanceRuntimeMode::Off;
+    request.automatic_planning.only_backends = {DeviceType::CUDA, DeviceType::CPU};
+    request.automatic_planning.device_counts = {{DeviceType::CUDA, 2}, {DeviceType::CPU, 2}};
+    auto memory = policy();
+    memory.retained_host_services = test::planningHostServiceBudgets(2);
+    std::optional<AutomaticOrchestrationCandidate> pipeline;
+    std::optional<AutomaticOrchestrationCandidate> overlay;
+    visitAutomaticOrchestrationCandidates(request, source.metadata(), observed, [&](auto value) {
+        if (value.membership.discoveryRanks().size() != 2u)
+            return;
+        if (!pipeline && value.strategy == OrchestrationStrategy::PipelineParallel)
+            pipeline = std::move(value);
+        else if (!overlay && value.strategy == OrchestrationStrategy::ExpertOverlay)
+            overlay = std::move(value);
+    });
+    ASSERT_TRUE(pipeline);
+    ASSERT_TRUE(overlay);
+
+    const auto admitted = AdmittedOrchestrationCandidate::admit(*pipeline, source, memory);
+    ASSERT_TRUE(admitted.pipelineMemory());
+    ASSERT_TRUE(admitted.pipelineMemory()->globalPipeline());
+    ASSERT_EQ(admitted.rankPlans().size(), 2u);
+    std::set<int> physical_ranks;
+    for (const auto &device : admitted.devicePlans())
+    {
+        physical_ranks.insert(device.world_rank);
+        EXPECT_GT(device.activation_seq_len, 0);
+        EXPECT_NE(admitted.physicalAdmission().plan().find({device.world_rank, device.device}), nullptr);
+    }
+    EXPECT_EQ(physical_ranks, (std::set{0, 1}));
+    EXPECT_EQ(admitted.rankPlans()[0].rank, 0);
+    EXPECT_EQ(admitted.rankPlans()[1].rank, 1);
+    for (int layer = 0; layer < source.metadata().mainLayerCount(); ++layer)
+        EXPECT_TRUE(admitted.expertLayer(layer));
+    EXPECT_TRUE(AdmittedOrchestrationCandidate::admit(*overlay, source, memory).overlayCapacity());
+
+    auto too_small = pipeline->membership.inventory();
+    too_small.ranks[1].cpu.free_memory_bytes = 1024;
+    too_small.buildNodeAggregations();
+    pipeline->membership = ExecutionRankMembership(too_small, pipeline->membership.discoveryRanks());
+    EXPECT_THROW((void)AdmittedOrchestrationCandidate::admit(*pipeline, source, memory),
+                 PhysicalMemoryCapacityExhausted);
 }

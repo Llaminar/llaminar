@@ -10,13 +10,19 @@
  * a model throughput prediction. No speed threshold belongs in preflight.
  * Coalesced binding witnesses compare every independently addressable expert
  * against its standalone captured execution, including migration-reserved pools.
+ * IQ3_S and IQ4_XS additionally prove both metadata words against original
+ * source bits, independently of the standalone preparation and format helpers.
  */
 #include "planning/PlanningExecutionMeasurement.h"
+#include "loaders/BoundedGPUExpertSource.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IWorkerGPUContext.h"
+#include "backends/GPUGraphMemoryContract.h"
+#include "planning/PlanningGPUClockBuffer.h"
+#include "kernels/KernelFactory.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "interfaces/IWorkspaceConsumer.h"
@@ -83,6 +89,90 @@ namespace
                   << " seconds=" << observation.elapsedSeconds() << '\n';
     }
 
+    /** @brief Prove real warmup/parent invocation counts using an exact in-place production residual.
+     * @param device Native endpoint selected by the existing single-device fixture.
+     * Each body adds one to persistent FP32 state. Preparation executes none;
+     * one parent contains one warmup and three timed bodies, producing four
+     * without a host gap, including after fresh-owner/reset replay.
+     */
+    void provePreparedClockInvocationReplay(DeviceId device)
+    {
+        auto &worker=GPUDeviceContextPool::instance().getContext(device);
+        worker.submitAndWait([&] {
+            constexpr size_t elements=256;
+            constexpr size_t tensor_bytes=2*elements*sizeof(float);
+            const auto graph_bytes=PlanningExecutionMeasurement::kPreparedGraphCount*
+                GPUGraphMemoryContract::reservationBytesPerExecutable(device);
+            const auto host_bytes=tensor_bytes+PlanningNativeGPUClockBuffer::hostAllocationBytes(2);
+            const auto gpu_bytes=tensor_bytes+PlanningNativeGPUClockBuffer::deviceAllocationBytes(2);
+            PhysicalMemoryPlanBuilder builder;
+            // Only this deliberately small fixture's storage is certified here;
+            // no discovered capacity or model-performance claim is synthesized.
+            const PhysicalMemoryResource host{0,DeviceId::cpu(),host_bytes,host_bytes};
+            const PhysicalMemoryResource gpu{0,device,gpu_bytes+graph_bytes,gpu_bytes+graph_bytes};
+            builder.add(host,PhysicalMemoryOwner::ExecutionWorkspace,tensor_bytes);
+            builder.add(gpu,PhysicalMemoryOwner::ExecutionWorkspace,tensor_bytes);
+            PlanningExecutionMeasurement::contributeGPUObservationMemory(host,gpu,builder);
+            auto memory=std::make_shared<PhysicalMemoryAuthority>(
+                std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(builder.build()),0);
+            const ExplicitGPUStream stream(worker.defaultStream());
+            for(int replay=0;replay<2;++replay) {
+                {
+                    auto graph_claim=memory->reserveNewAllocations(device,PhysicalMemoryOwner::NativeGraphExecutable,graph_bytes);
+                    auto host_claim=memory->claimNewAllocation(DeviceId::cpu(),PhysicalMemoryOwner::ExecutionWorkspace,tensor_bytes);
+                    auto gpu_claim=memory->claimNewAllocation(device,PhysicalMemoryOwner::ExecutionWorkspace,tensor_bytes);
+                    auto accumulator=TestTensorFactory::createFP32({1,elements});
+                    auto ones=TestTensorFactory::createFP32({1,elements});
+                    std::fill_n(accumulator->mutable_data(),elements,0.f);
+                    std::fill_n(ones->mutable_data(),elements,1.f);
+                    ASSERT_TRUE(accumulator->ensureOnDevice(device,stream.get()));
+                    ASSERT_TRUE(ones->ensureOnDevice(device,stream.get()));
+                    auto kernel=llaminar::v2::kernels::KernelFactory::createResidualAdd(
+                        accumulator.get(),device.type,device.ordinal);
+                    ASSERT_NE(kernel,nullptr);
+                    kernel->bindGPUStream(stream);
+                    auto graph=worker.createGraphCapture(stream.get());
+                    ASSERT_NE(graph,nullptr);
+                    {
+                        ScopedBackendGraphCapture capture(worker,*graph,"prepared clock exact invocation count");
+                        ASSERT_TRUE(capture.begin());
+                        ASSERT_TRUE(kernel->apply_tensor(accumulator.get(),ones.get(),accumulator.get(),
+                            elements,nullptr,device.toKernelDeviceIndex()));
+                        capture.finish();
+                    }
+                    const auto original_nodes=graph->nodeCount();
+                    ASSERT_GT(original_nodes,0u);
+                    const PlanningMeasurementWork work(PlanningWorkUnit::Bytes,3.0*elements*sizeof(float),
+                        "native prepared-clock residual invocation/reset proof");
+                    auto clock=std::make_unique<PlanningNativeGPUClockBuffer>(worker,device,stream,2,memory);
+                    auto observation=PlanningExecutionMeasurement::recordGPU(work,worker,std::move(clock),std::move(graph));
+                    observation.prepare(memory);
+                    EXPECT_EQ(observation.graphNodeCount(),original_nodes);
+                    // Preparation only seals/instantiates. This diagnostic
+                    // download proves it executed no body; the pending parent
+                    // owns warmup followed contiguously by three timed bodies.
+                    TransferEngine::publishDeviceWrite(accumulator.get(),device,stream.get());
+                    ASSERT_TRUE(accumulator->ensureOnHost(stream.get()));
+                    for(size_t i=0;i<elements;++i)EXPECT_EQ(accumulator->data()[i],0.f);
+                    const auto service=observation.observe();
+                    EXPECT_DOUBLE_EQ(service.completedWork(),3*work.perInvocation());
+                    EXPECT_GT(service.elapsedSeconds(),0);
+                    EXPECT_TRUE(std::isfinite(service.unitsPerSecond()));
+                    EXPECT_EQ(observation.graphNodeCount(),original_nodes);
+                    TransferEngine::publishDeviceWrite(accumulator.get(),device,stream.get());
+                    ASSERT_TRUE(accumulator->ensureOnHost(stream.get()));
+                    for(size_t i=0;i<elements;++i)EXPECT_EQ(accumulator->data()[i],4.f);
+                    EXPECT_THROW(observation.observe(),std::logic_error);
+                }
+                for(const auto allocator:{DeviceId::cpu(),device}) {
+                    EXPECT_EQ(memory->claimedBytes(allocator,PhysicalMemoryOwner::ExecutionWorkspace,
+                        PhysicalMemoryMaterializationKind::NewAllocation),0u);
+                    EXPECT_EQ(memory->reservedBytes(allocator,PhysicalMemoryOwner::NativeGraphExecutable),0u);
+                }
+            }
+        });
+    }
+
     /**
      * @brief Execute one independently bound matrix through a retained graph.
      * @param kernel Production engine retaining its prepared pool ownership.
@@ -125,6 +215,84 @@ namespace
     }
 
     /**
+     * @brief Check lossless source factors across coalesced groups and load chunks.
+     * @param weights Original independently encoded expert matrices, never repacked in place.
+     * @param slot Finalized persistent pool regions after all load work has drained.
+     * @param backend Exact backend owning the finalized regions.
+     * @param device Device on which the regions were prepared.
+     * @param stream Owning worker's explicit stream for diagnostic downloads.
+     *
+     * Source type selects this oracle directly. Neither the allocation helper
+     * nor the production coefficient encoder supplies expected words, so two
+     * preparation paths cannot agree while silently losing original factors.
+     */
+    void expectCoalescedSourceFactors(
+        const std::vector<std::unique_ptr<TensorBase>> &weights,
+        const WeightVRAMPool::WeightSlot &slot, IBackend &backend,
+        DeviceId device, void *stream)
+    {
+        ASSERT_FALSE(weights.empty());
+        const auto type = weights.front()->native_type();
+        if (type != TensorType::IQ3_S && type != TensorType::IQ4_XS) return;
+        // Superblock-coded slots hold codes + per-superblock words; their exact
+        // reconstruction is proven by V2_Integration_CUDASuperblockCodedMetadata
+        // and the byte-identical GEMM outputs below.
+        if (slot.metadata_layout != 0) return;
+        constexpr size_t rows = 256;
+        constexpr size_t blocks_per_row = 8;
+        const size_t words = weights.size() * rows * blocks_per_row;
+        ASSERT_NE(slot.d_native_quantised_scales, nullptr);
+        ASSERT_NE(slot.d_native_quantised_mins, nullptr);
+        ASSERT_EQ(slot.scales_bytes, words * sizeof(uint16_t));
+        ASSERT_EQ(slot.mins_bytes, words * sizeof(uint16_t));
+        ASSERT_NE(stream, nullptr);
+        std::vector<uint16_t> bases(words), coefficients(words);
+        // load()/finalize() have already drained the producer streams. These
+        // diagnostic copies and their completion remain outside graph capture.
+        ASSERT_TRUE(backend.deviceToHostOnStream(bases.data(), slot.d_native_quantised_scales,
+            slot.scales_bytes, device.ordinal, stream));
+        ASSERT_TRUE(backend.deviceToHostOnStream(coefficients.data(), slot.d_native_quantised_mins,
+            slot.mins_bytes, device.ordinal, stream));
+        ASSERT_TRUE(backend.synchronizeStream(stream, device.ordinal));
+        for (size_t group = 0; group < weights.size(); ++group)
+        {
+            const auto &weight = *weights[group];
+            ASSERT_EQ(weight.rows(), rows);
+            ASSERT_EQ(weight.cols(), 256u);
+            const auto *raw = static_cast<const uint8_t *>(weight.raw_data());
+            for (size_t row = 0; row < rows; ++row)
+                for (size_t block = 0; block < blocks_per_row; ++block)
+                {
+                    SCOPED_TRACE(::testing::Message() << "group=" << group
+                        << " row=" << row << " block=" << block);
+                    uint16_t base = 0, coefficient = 0;
+                    // Each source row is one 256-value superblock. Copying
+                    // avoids assuming the byte-backed tensor's host alignment.
+                    if (type == TensorType::IQ4_XS)
+                    {
+                        IQ4_XSBlock source{};
+                        std::memcpy(&source, raw + row * sizeof(source), sizeof(source));
+                        base = source.d;
+                        coefficient = static_cast<uint16_t>(
+                            ((source.scales_l[block / 2] >> (4 * (block % 2))) & 15u) |
+                            (((source.scales_h >> (2 * block)) & 3u) << 4));
+                    }
+                    else
+                    {
+                        IQ3_SBlock source{};
+                        std::memcpy(&source, raw + row * sizeof(source), sizeof(source));
+                        base = source.d;
+                        coefficient = static_cast<uint16_t>(
+                            (source.scales[block / 2] >> (4 * (block % 2))) & 15u);
+                    }
+                    const size_t index = (group * blocks_per_row + block) * rows + row;
+                    EXPECT_EQ(bases[index], base);
+                    EXPECT_EQ(coefficients[index], coefficient);
+                }
+        }
+    }
+
+    /**
      * @brief Prove source-sampled expert matrices through actual backend preparation.
      *
      * The sparse fixture contains one nonzero final expert. Its source owner is
@@ -143,10 +311,11 @@ namespace
             const std::string name = "blk.0.ffn_gate_exps.weight";
             const size_t bytes = standalone->size_bytes();
             fixture.writePayload(name, 7 * bytes, {static_cast<const uint8_t *>(standalone->raw_data()), bytes});
+            const auto physical = CPUStoragePlacement::local().physicalBytes<uint8_t>(bytes);
             const PhysicalMemoryResource resource{.world_rank = 0, .device = DeviceId::cpu(),
-                .total_bytes = 2 * bytes, .admission_available_bytes = 2 * bytes};
+                .total_bytes = physical + bytes, .admission_available_bytes = physical + bytes};
             PhysicalMemoryPlanBuilder bom;
-            bom.add(resource, PhysicalMemoryOwner::ModelSourcePayload, bytes);
+            bom.add(resource, PhysicalMemoryOwner::ModelSourcePayload, physical);
             bom.add(resource, PhysicalMemoryOwner::WeightLoadStaging, bytes);
             auto memory = std::make_shared<PhysicalMemoryAuthority>(
                 std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(bom.build()), 0);
@@ -235,6 +404,45 @@ namespace
                 {
                     weights.push_back(format.create({256, 256}, 731 + group));
                     const auto &tensor = weights.back();
+                    // Construct varied original coefficient bits before either
+                    // preparation path sees the source. Odd strides span every
+                    // nibble/six-bit value, including both extrema, and give
+                    // rows, subblocks and groups distinct metadata patterns.
+                    auto *raw = static_cast<uint8_t *>(tensor->raw_mutable_data());
+                    for (size_t row = 0; row < 256; ++row)
+                    {
+                        if (format.tensor_type == TensorType::IQ3_S)
+                        {
+                            IQ3_SBlock source{};
+                            std::memcpy(&source, raw + row * sizeof(source), sizeof(source));
+                            std::memset(source.scales, 0, sizeof(source.scales));
+                            for (size_t sub = 0; sub < 8; ++sub)
+                            {
+                                const auto coefficient = static_cast<uint8_t>(
+                                    (static_cast<size_t>(group) * 3 + row * 5 + sub * 7) & 15u);
+                                source.scales[sub / 2] |= static_cast<uint8_t>(
+                                    coefficient << (4 * (sub % 2)));
+                            }
+                            std::memcpy(raw + row * sizeof(source), &source, sizeof(source));
+                        }
+                        else if (format.tensor_type == TensorType::IQ4_XS)
+                        {
+                            IQ4_XSBlock source{};
+                            std::memcpy(&source, raw + row * sizeof(source), sizeof(source));
+                            std::memset(source.scales_l, 0, sizeof(source.scales_l));
+                            source.scales_h = 0;
+                            for (size_t sub = 0; sub < 8; ++sub)
+                            {
+                                const auto coefficient = static_cast<uint16_t>(
+                                    (static_cast<size_t>(group) * 19 + row * 13 + sub * 9) & 63u);
+                                source.scales_l[sub / 2] |= static_cast<uint8_t>(
+                                    (coefficient & 15u) << (4 * (sub % 2)));
+                                source.scales_h |= static_cast<uint16_t>(
+                                    (coefficient >> 4) << (2 * sub));
+                            }
+                            std::memcpy(raw + row * sizeof(source), &source, sizeof(source));
+                        }
+                    }
                     const auto *begin = static_cast<const uint8_t *>(tensor->raw_data());
                     source_bytes.insert(source_bytes.end(), begin, begin + tensor->size_bytes());
                     auto prepared = floating
@@ -267,13 +475,18 @@ namespace
                         const auto &source = *dynamic_cast<const IINT8Unpackable &>(*weights.front()).vnniFormatInfo();
                         const auto allocation = layout == GPUPreparedWeightPoolLayout::MigrationReusable
                             ? reusableDeviceVnniAllocationFormat(source)
-                            : NativeVnniReusableDeviceAllocationFormat{static_cast<uint8_t>(source.payload_bytes),
-                                source.is_asymmetric, source.has_emins};
+                            : NativeQuantisedReusableDeviceAllocationFormat{static_cast<uint8_t>(source.payload_bytes),
+                                canonicalDeviceVnniFormat(source).is_asymmetric, source.has_emins};
                         job.format = codebookIdToRepackFormat(source.codebook_id, source.is_superblock).value();
-                        job.is_asymmetric = source.is_asymmetric;
+                        job.is_asymmetric = canonicalDeviceVnniFormat(source).is_asymmetric;
                         job.packed_payload_capacity_bytes_per_block = allocation.payload_bytes_per_block;
+                        // The run declares the same metadata representation
+                        // model loading would: coded for an immutable
+                        // source-native CUDA superblock run.
                         owner->planWeight(device.ordinal, job.name, job.N, job.K,
-                            allocation.payload_bytes_per_block, allocation.has_mins, allocation.has_emins, job.raw_bytes);
+                            allocation.payload_bytes_per_block, allocation.has_mins, allocation.has_emins,
+                            nativeQuantisedScalePlaneWidth(canonicalDeviceVnniCodebookId(source)), job.raw_bytes, {0},
+                            gpuPreparedWeightCodedDeclaration(*weights.front(), layout, device));
                     }
                     // Chunk boundaries deliberately cross expert boundaries;
                     // the loader must preserve each group's standalone layout.
@@ -281,6 +494,9 @@ namespace
                     owner->addWeightJob(device.ordinal, job);
                     owner->load();
                     owner->finalize();
+                    const auto slot = owner->getPool(device.ordinal)->getSlot(job.name);
+                    ASSERT_TRUE(slot.has_value());
+                    expectCoalescedSourceFactors(weights, *slot, *backend, device, context.defaultStream());
                     std::vector<std::unique_ptr<ITensorGemm>> kernels;
                     for (int group = 0; group != 3; ++group)
                         kernels.push_back(kf::KernelFactory::createGemmFromGPUWeightPool(
@@ -423,6 +639,12 @@ TEST(PlanningExecutionMeasurementIntegration, CPU_SourceSamples)
 }
 
 #ifdef HAVE_CUDA
+/** @test One contiguous CUDA parent preserves warmup plus three timed bodies after reset. */
+TEST(PlanningExecutionMeasurementIntegration, CUDA_PreparedClockInvocationReplay)
+{
+    ensureNvidiaFactoryRegistered();
+    provePreparedClockInvocationReplay(DeviceId::cuda(0));
+}
 /** @test Every weight format uses retained CUDA execution and native event time. */
 TEST(PlanningExecutionMeasurementIntegration, CUDA)
 {
@@ -446,6 +668,12 @@ TEST(PlanningExecutionMeasurementIntegration, CUDA_CoalescedPool)
 }
 #endif
 #ifdef HAVE_ROCM
+/** @test One contiguous HIP parent preserves warmup plus three timed bodies after reset. */
+TEST(PlanningExecutionMeasurementIntegration, ROCm_PreparedClockInvocationReplay)
+{
+    ensureAMDFactoryRegistered();
+    provePreparedClockInvocationReplay(DeviceId::rocm(0));
+}
 /** @test Every weight format uses retained HIP execution and native event time. */
 TEST(PlanningExecutionMeasurementIntegration, ROCm)
 {

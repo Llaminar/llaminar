@@ -2,9 +2,12 @@
  * @file IQ3_XXSTensor.cpp
  * @brief IQ3_XXS quantized tensor implementation (3-bit extra-extra-small IQ)
  * @author David Sanftenberg
+ * Aligned final storage keeps its original CPU allocator identity and lease;
+ * row views inherit that endpoint without copying native blocks.
  */
 
 #include "TensorClasses.h"
+#include "../utils/OpenMPUtils.h"
 #include "VnniPackContext.h"
 #include "../kernels/KernelFactory.h"
 #include "TensorKernels.h"
@@ -39,9 +42,11 @@ namespace llaminar2
 
     IQ3_XXSTensor::IQ3_XXSTensor(
         const std::vector<size_t> &shape,
-        AlignedVector<uint8_t> raw_data)
-        : shape_(shape), is_view_(false), raw_data_(std::move(raw_data)), raw_data_ptr_(nullptr), view_byte_offset_(0), parent_(nullptr), device_(DeviceId::cpu()), device_blocks_(nullptr)
+        AlignedVector<uint8_t> raw_data, DeviceId device)
+        : shape_(shape), is_view_(false), raw_data_(std::move(raw_data)), raw_data_ptr_(nullptr), view_byte_offset_(0), parent_(nullptr), device_(device), device_blocks_(nullptr)
     {
+        if (!device.is_valid() || !device.is_cpu())
+            throw std::invalid_argument("IQ3_XXSTensor owned native storage requires its exact CPU allocator");
         if (shape.empty())
         {
             throw std::invalid_argument("IQ3_XXSTensor: shape cannot be empty");
@@ -65,7 +70,7 @@ namespace llaminar2
     IQ3_XXSTensor::IQ3_XXSTensor(const std::vector<size_t> &shape, const uint8_t *raw_data_ptr,
                                  size_t byte_offset, std::shared_ptr<TensorBase> parent)
         : shape_(shape), is_view_(true), raw_data_(), raw_data_ptr_(raw_data_ptr),
-          view_byte_offset_(byte_offset), parent_(parent), device_(DeviceId::cpu()), device_blocks_(nullptr) {}
+          view_byte_offset_(byte_offset), parent_(parent), device_(parent ? parent->home_device() : DeviceId::cpu()), device_blocks_(nullptr) {}
     // Zero-copy constructor for mmap-backed data
     IQ3_XXSTensor::IQ3_XXSTensor(const std::vector<size_t> &shape,
                                  const uint8_t *mmap_data,
@@ -252,6 +257,7 @@ namespace llaminar2
             const uint8_t *data_ptr = is_view_ ? (raw_data_ptr_ + view_byte_offset_) : raw_data_.data();
             const IQ3_XXSBlock *blocks = reinterpret_cast<const IQ3_XXSBlock *>(data_ptr);
             size_t blocks_per_row = (shape_[1] + IQ3_XXSBlock::BLOCK_SIZE - 1) / IQ3_XXSBlock::BLOCK_SIZE;
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static) if (total_elements > 10000)
             for (size_t r = 0; r < shape_[0]; ++r)
             {
@@ -305,6 +311,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -319,6 +326,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -335,6 +343,7 @@ namespace llaminar2
 
         const size_t num_blocks = (total_elements + block_size - 1) / block_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx)
         {
@@ -474,7 +483,55 @@ namespace llaminar2
         const int nibble = static_cast<int>(aux32 >> 28);
 
         std::memcpy(vnniPayloadDst(ctx, linear), payload_buf, 12);
+        if (vnniCoded(ctx))
+        {
+            // The 4-bit code replaces the recomputable sign-parity bits.
+            native_quantised_superblock::embedCodeInPayload<12>(vnniPayloadDst(ctx, linear),
+                                                                 static_cast<uint32_t>(nibble));
+            vnniStoreCoded(ctx, linear, destination_n, b, static_cast<uint32_t>(nibble), blk->d);
+            return;
+        }
         ctx.scales_array[linear] = fp32_to_fp16(d_val * (0.5f + static_cast<float>(nibble)) * 0.5f);
+    }
+
+
+    void IQ3_XXSTensor::decode_block_at(size_t row_idx, size_t k_block_offset, float *output) const
+    {
+        const size_t super_blocks_per_row = (shape_[1] + IQ3_XXSBlock::BLOCK_SIZE - 1) / IQ3_XXSBlock::BLOCK_SIZE;
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
+        const IQ3_XXSBlock *blocks = reinterpret_cast<const IQ3_XXSBlock *>(data_ptr);
+
+        const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
+        const size_t sub_block_idx = k_block_offset % 8;
+
+        simd::decode_iq3xxs_subblock_to_fp32(blocks[super_block_idx], sub_block_idx, output);
+    }
+
+    void IQ3_XXSTensor::unpack_block_to_int8(size_t row_idx, size_t k_block_offset, int8_t *output) const
+    {
+        const size_t super_blocks_per_row = (shape_[1] + IQ3_XXSBlock::BLOCK_SIZE - 1) / IQ3_XXSBlock::BLOCK_SIZE;
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
+        const IQ3_XXSBlock *blocks = reinterpret_cast<const IQ3_XXSBlock *>(data_ptr);
+
+        const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
+        const size_t sub_block_idx = k_block_offset % 8;
+
+        simd::unpack_iq3_xxs_to_int8(blocks[super_block_idx], sub_block_idx, output);
+    }
+
+    float IQ3_XXSTensor::get_block_scale(size_t row_idx, size_t k_block_offset) const
+    {
+        const size_t super_blocks_per_row = (shape_[1] + IQ3_XXSBlock::BLOCK_SIZE - 1) / IQ3_XXSBlock::BLOCK_SIZE;
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Native tensor raw source was retired");
+        const IQ3_XXSBlock *blocks = reinterpret_cast<const IQ3_XXSBlock *>(data_ptr);
+
+        const size_t super_block_idx = (row_idx * super_blocks_per_row) + (k_block_offset / 8);
+        const size_t sub_block_idx = k_block_offset % 8;
+
+        return simd::get_iq3_xxs_scale(blocks[super_block_idx], sub_block_idx);
     }
 
 } // namespace llaminar2

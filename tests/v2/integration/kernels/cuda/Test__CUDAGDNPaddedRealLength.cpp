@@ -12,6 +12,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "../../../utils/GDNAdditiveEpsilonFixture.h"
 
 #include "backends/ComputeBackend.h"
 #include "execution/local_execution/device/DeviceContext.h"
@@ -31,6 +32,7 @@
 #include "../../../utils/VerifierRowTestInventory.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -199,7 +201,8 @@ namespace
             Kernel &kernel,
             int primary_state_floats,
             int secondary_state_floats = 0,
-            int request_capacity = 2)
+            int request_capacity = 2,
+            GDNRecurrenceStateLayout recurrence_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous)
             : primary_(
                   secondary_state_floats > 0 &&
                           secondary_state_floats != primary_state_floats
@@ -232,6 +235,7 @@ namespace
                 .request_state_bank = requests_->ptr,
                 .request_state_bank_floats = requests_->count,
                 .request_capacity = request_capacity,
+                .recurrence_layout = recurrence_layout,
             };
             if (!kernel.bindDeviceState(binding))
                 throw std::runtime_error(
@@ -271,13 +275,31 @@ namespace
             checkCuda(cudaMemcpy(ptr, &value, sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy host-to-device(int)");
         }
 
-        explicit CudaIntBuffer(std::initializer_list<int> values)
+        /**
+         * @brief Publish an explicitly sized request-count array during fixture setup.
+         * @param values Authored count words; storage remains owned until captured work retires.
+         */
+        explicit CudaIntBuffer(const std::vector<int>& values)
         {
-            std::vector<int> host(values);
-            checkCuda(cudaMalloc(reinterpret_cast<void **>(&ptr), host.size() * sizeof(int)), "cudaMalloc(int[])");
-            checkCuda(cudaMemcpy(ptr, host.data(), host.size() * sizeof(int), cudaMemcpyHostToDevice),
-                      "cudaMemcpy host-to-device(int[])");
+            if (values.empty())
+                throw std::invalid_argument("CUDA request-count fixture requires a nonempty array");
+            checkCuda(cudaMalloc(reinterpret_cast<void **>(&ptr), values.size() * sizeof(int)), "cudaMalloc(int[])");
+            try
+            {
+                checkCuda(cudaMemcpy(ptr, values.data(), values.size() * sizeof(int), cudaMemcpyHostToDevice),
+                          "cudaMemcpy host-to-device(int[])");
+            }
+            catch (...)
+            {
+                (void)cudaFree(ptr);
+                ptr = nullptr;
+                throw;
+            }
         }
+
+        /** @brief Preserve explicitly authored initializer-list count arrays. */
+        explicit CudaIntBuffer(std::initializer_list<int> values)
+            : CudaIntBuffer(std::vector<int>(values)) {}
 
         ~CudaIntBuffer()
         {
@@ -2163,7 +2185,7 @@ TEST_F(
                 d_q_ptr,
                 d_k_ptr,
                 d_v_ptr,
-                bucket_len,
+                DeviceRequestRowRanges::fullyActive(bucket_len),
                 n_heads,
                 n_heads,
                 d_k,
@@ -3037,6 +3059,131 @@ TEST_F(
     }
 }
 
+/**
+ * @brief Prove retained prefill input tiles preserve exact causal state.
+ *
+ * Both key widths, TP-local head counts, odd value widths, uneven independent
+ * requests, aliased/separate state and partial snapshots exercise the public
+ * long-prefill launch. Every replay resets data without rebuilding the graph.
+ * CUDA preprocessing mutates Q/K and gate scratch, so the serial oracle owns
+ * pristine copies and the captured scratch is restored before each replay.
+ * All output/state/snapshot bytes, including inactive guards, must agree.
+ */
+TEST_F(Test__CUDAGDNPaddedRealLength, CapturedInputTilesRequestsAndSnapshotsByteExact)
+{
+    SKIP_IF_NO_CUDA();
+    checkCuda(cudaSetDevice(cuda_ordinal_), "cudaSetDevice");
+    constexpr int requests = 2;
+    constexpr int capacity = 33;
+    constexpr int rows = requests * capacity;
+    constexpr int snapshot_rows = rows - 1;
+    constexpr int guard_floats = 13;
+    constexpr float sentinel = -99.0f;
+    constexpr std::array<std::array<int, requests>, 9> lengths{{
+        {33, 9}, {8, 16}, {1, 0}, {0, 33}, {17, 32}, {33, 33},
+        {4, 5}, {5, 4}, {-1, 34}}};
+    /** @brief Independent model/key and TP-local head/column geometry. */
+    struct Geometry
+    {
+        int keys;
+        int values;
+        int heads;
+    };
+    for (const auto geometry : {Geometry{128, 128, 32}, Geometry{128, 128, 16},
+                               Geometry{128, 128, 8}, Geometry{64, 17, 3},
+                               Geometry{128, 7, 1}, Geometry{64, 64, 4}})
+        for (bool normalize : {false, true})
+            for (bool in_place : {false, true})
+            {
+                const auto [d_k, d_v, heads] = geometry;
+                SCOPED_TRACE("keys=" + std::to_string(d_k) +
+                             " values=" + std::to_string(d_v) +
+                             " heads=" + std::to_string(heads) +
+                             " norm=" + std::to_string(normalize) +
+                             " alias=" + std::to_string(in_place));
+                const int qk_stride = heads * d_k;
+                const int v_stride = heads * d_v;
+                const int state_floats = heads * d_k * d_v;
+                const int snapshot_stride = state_floats + guard_floats;
+                const size_t output_floats = static_cast<size_t>(rows) * v_stride;
+                const size_t snapshot_floats =
+                    static_cast<size_t>(snapshot_rows) * snapshot_stride + guard_floats;
+                const auto host_q = makeSequenceRows(rows, qk_stride, rows, rows, 0.0037f, 0.0f, 0.0f);
+                const auto host_k = makeSequenceRows(rows, qk_stride, rows, rows, -0.0029f, 0.0f, 0.0f);
+                const auto host_alpha = makeSequenceRows(rows, heads, rows, rows, 0.037f, 0.0f, 0.0f);
+                const auto host_beta = makeSequenceRows(rows, heads, rows, rows, -0.031f, 0.0f, 0.0f);
+                const auto initial = makeInitialState(requests * state_floats, 0.0017f);
+                CudaStreamHandle stream;
+                CudaFloatBuffer q(host_q), k(host_k), alpha(host_alpha), beta(host_beta);
+                CudaFloatBuffer serial_q(host_q), serial_k(host_k);
+                CudaFloatBuffer serial_alpha(host_alpha), serial_beta(host_beta);
+                CudaFloatBuffer v(makeSequenceRows(rows, v_stride, rows, rows, 0.0043f, 0.0f, 0.0f));
+                CudaFloatBuffer a_log(heads, -0.5f), dt_bias(heads, 0.1f);
+                CudaFloatBuffer state(initial), separate_state(initial), serial_state(initial);
+                CudaFloatBuffer output(output_floats, sentinel), serial_output(output_floats, 0.0f);
+                CudaFloatBuffer snapshots(snapshot_floats, sentinel);
+                CudaFloatBuffer serial_snapshots(snapshot_floats, sentinel);
+                CudaIntBuffer effective_lengths({capacity, capacity});
+                float *terminal = in_place ? state.ptr : separate_state.ptr;
+                CudaCapturedGraph graph(stream.stream, [&]() {
+                    return cudaGDN_chunk_forward_batched_effective(
+                        q.ptr, k.ptr, v.ptr, alpha.ptr, beta.ptr, a_log.ptr, dt_bias.ptr,
+                        output.ptr, state.ptr, terminal, rows, requests, capacity,
+                        heads, d_k, d_v, normalize, effective_lengths.ptr,
+                        snapshots.ptr, snapshot_stride, snapshot_rows,
+                        cuda_ordinal_, stream.stream);
+                });
+                for (const auto &live : lengths)
+                {
+                    SCOPED_TRACE("live=" + std::to_string(live[0]) + "," + std::to_string(live[1]));
+                    q.copyFrom(host_q);
+                    k.copyFrom(host_k);
+                    alpha.copyFrom(host_alpha);
+                    beta.copyFrom(host_beta);
+                    state.copyFrom(initial);
+                    serial_state.copyFrom(initial);
+                    output.fill(sentinel);
+                    serial_output.fill(0.0f);
+                    snapshots.fill(sentinel);
+                    serial_snapshots.fill(sentinel);
+                    checkCuda(cudaMemcpyAsync(effective_lengths.ptr, live.data(), sizeof(live),
+                        cudaMemcpyHostToDevice, stream.stream), "publish input-tile request lengths");
+                    graph.launch(stream.stream);
+                    // Only the diagnostic oracle replays serial rows. The
+                    // candidate always submits its retained production graph.
+                    for (int request = 0; request < requests; ++request)
+                        for (int local_row = 0; local_row < std::clamp(live[request], 0, capacity); ++local_row)
+                        {
+                            const int row = request * capacity + local_row;
+                            float *reference_state = serial_state.ptr + request * state_floats;
+                            ASSERT_TRUE(cudaGDN_recurrent_step(
+                                serial_q.ptr + static_cast<size_t>(row) * qk_stride,
+                                serial_k.ptr + static_cast<size_t>(row) * qk_stride,
+                                v.ptr + static_cast<size_t>(row) * v_stride,
+                                serial_alpha.ptr + static_cast<size_t>(row) * heads,
+                                serial_beta.ptr + static_cast<size_t>(row) * heads,
+                                a_log.ptr, dt_bias.ptr,
+                                serial_output.ptr + static_cast<size_t>(row) * v_stride,
+                                reference_state, reference_state, heads, d_k, d_v,
+                                normalize, cuda_ordinal_, stream.stream));
+                            if (row < snapshot_rows)
+                                checkCuda(cudaMemcpyAsync(
+                                    serial_snapshots.ptr + static_cast<size_t>(row) * snapshot_stride,
+                                    reference_state, static_cast<size_t>(state_floats) * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, stream.stream), "retain input-tile snapshot oracle");
+                        }
+                    checkCuda(cudaStreamSynchronize(stream.stream), "join input-tile byte proof");
+                    expectByteExactEquivalent("input-tile outputs", output.toHost(),
+                        serial_output.toHost(), 0, output_floats);
+                    expectByteExactEquivalent("input-tile request state",
+                        in_place ? state.toHost() : separate_state.toHost(),
+                        serial_state.toHost(), 0, initial.size());
+                    expectByteExactEquivalent("input-tile snapshots and guards",
+                        snapshots.toHost(), serial_snapshots.toHost(), 0, snapshot_floats);
+                }
+            }
+}
+
 TEST_F(Test__CUDAGDNPaddedRealLength, MergedQKVM4FinalStateMatchesStepwiseReplay)
 {
     SKIP_IF_NO_CUDA();
@@ -3106,7 +3253,7 @@ TEST_F(Test__CUDAGDNPaddedRealLength, MergedQKVM4FinalStateMatchesStepwiseReplay
         m4_q,
         m4_k,
         m4_v,
-        verifier_len,
+        DeviceRequestRowRanges::fullyActive(verifier_len),
         n_k_heads,
         n_v_heads,
         d_k,
@@ -3136,7 +3283,7 @@ TEST_F(Test__CUDAGDNPaddedRealLength, MergedQKVM4FinalStateMatchesStepwiseReplay
             step_q,
             step_k,
             step_v,
-            1,
+            DeviceRequestRowRanges::fullyActive(1),
             n_k_heads,
             n_v_heads,
             d_k,
@@ -3250,7 +3397,7 @@ TEST_F(Test__CUDAGDNPaddedRealLength, MergedQKVM3Qwen36DenseShapeVerifierCapture
         grouped_q,
         grouped_k,
         grouped_v,
-        verifier_len,
+        DeviceRequestRowRanges::fullyActive(verifier_len),
         n_k_heads,
         n_v_heads,
         d_k,
@@ -3284,7 +3431,7 @@ TEST_F(Test__CUDAGDNPaddedRealLength, MergedQKVM3Qwen36DenseShapeVerifierCapture
             step_q,
             step_k,
             step_v,
-            1,
+            DeviceRequestRowRanges::fullyActive(1),
             n_k_heads,
             n_v_heads,
             d_k,
@@ -4061,8 +4208,6 @@ TEST_F(Test__CUDAGDNPaddedRealLength, ShortConvQwen36M2InPlaceStateMatchesStepwi
 
     CUDAShortConvolution m2_kernel(cuda_ordinal_);
     CudaGDNStateOwner m2_kernel_state_owner(m2_kernel, state_floats);
-    m2_kernel_state_owner.bindScratch(
-        m2_kernel, static_cast<int>(output_elems));
     m2_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m2_kernel.importState(initial_state.data(), nullptr, stream.stream));
     ASSERT_TRUE(m2_kernel.forward(
@@ -4147,8 +4292,6 @@ TEST_F(Test__CUDAGDNPaddedRealLength, ShortConvQwen36M3InPlaceStateMatchesStepwi
 
     CUDAShortConvolution m3_kernel(cuda_ordinal_);
     CudaGDNStateOwner m3_kernel_state_owner(m3_kernel, state_floats);
-    m3_kernel_state_owner.bindScratch(
-        m3_kernel, static_cast<int>(output_elems));
     m3_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m3_kernel.importState(initial_state.data(), nullptr, stream.stream));
     ASSERT_TRUE(m3_kernel.forward(
@@ -4207,8 +4350,8 @@ TEST_F(Test__CUDAGDNPaddedRealLength, ShortConvQwen36M4InPlaceStateMatchesStepwi
     /*
      * Qwen3.6 dense uses a fused QKV short-conv width of 10240.  The MTP
      * verifier runs up to four compact rows, and the graph uses the QKV buffer
-     * in-place, so the kernel must use scratch for the convolved output while
-     * preserving raw projection rows in its live history state.
+     * in-place. The kernel must preserve the raw history while publishing
+     * the final values into that same buffer.
      */
     constexpr int channels = 10240;
     constexpr int kernel_size = 4;
@@ -4233,18 +4376,23 @@ TEST_F(Test__CUDAGDNPaddedRealLength, ShortConvQwen36M4InPlaceStateMatchesStepwi
 
     CUDAShortConvolution m4_kernel(cuda_ordinal_);
     CudaGDNStateOwner m4_kernel_state_owner(m4_kernel, state_floats);
-    m4_kernel_state_owner.bindScratch(
-        m4_kernel, static_cast<int>(output_elems));
     m4_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m4_kernel.importState(initial_state.data(), nullptr, stream.stream));
-    ASSERT_TRUE(m4_kernel.forward(
-        d_m4_inout.ptr,
-        d_weight.ptr,
-        d_bias.ptr,
-        d_m4_inout.ptr,
-        nullptr,
-        verifier_len, channels, kernel_size,
-        /*apply_silu=*/true));
+    CudaIntBuffer d_live(verifier_len);
+    CudaCapturedGraph captured(stream.stream, [&] {
+        return m4_kernel.forwardWithEffectiveSeqLen(
+            d_m4_inout.ptr, d_weight.ptr, d_bias.ptr, d_m4_inout.ptr, nullptr,
+            verifier_len, channels, kernel_size, d_live.ptr, /*apply_silu=*/true);
+    });
+    std::size_t nodes = 0u;
+    checkCuda(cudaGraphGetNodes(captured.graph, nullptr, &nodes), "inspect short convolution capture");
+    ASSERT_EQ(nodes, 1u);
+    cudaGraphNode_t node{};
+    checkCuda(cudaGraphGetNodes(captured.graph, &node, &nodes), "inspect short convolution node");
+    cudaGraphNodeType kind{};
+    checkCuda(cudaGraphNodeGetType(node, &kind), "inspect short convolution node type");
+    EXPECT_EQ(kind, cudaGraphNodeTypeKernel);
+    captured.launch(stream.stream);
     checkCuda(cudaStreamSynchronize(stream.stream), "cudaStreamSynchronize(Qwen36 M4 in-place short-conv)");
     std::vector<float> m4_state(static_cast<size_t>(state_floats));
     ASSERT_TRUE(m4_kernel.exportState(m4_state.data(), nullptr, stream.stream));
@@ -4283,6 +4431,34 @@ TEST_F(Test__CUDAGDNPaddedRealLength, ShortConvQwen36M4InPlaceStateMatchesStepwi
         step_state,
         0,
         m4_state.size());
+
+    for (const int live : {2, 1, verifier_len})
+    {
+        SCOPED_TRACE(live);
+        d_m4_inout.copyFrom(input);
+        ASSERT_TRUE(m4_kernel.importState(initial_state.data(), nullptr, stream.stream));
+        checkCuda(cudaMemcpyAsync(d_live.ptr, &live, sizeof(live),
+            cudaMemcpyHostToDevice, stream.stream), "publish short convolution live rows");
+        captured.launch(stream.stream);
+        checkCuda(cudaStreamSynchronize(stream.stream), "retire short convolution replay");
+        const auto output = d_m4_inout.toHost();
+        auto expected = step_out;
+        std::fill(expected.begin() + static_cast<std::size_t>(live) * channels, expected.end(), 0.0f);
+        expectByteExactEquivalent("counted in-place short convolution", output, expected, 0, output_elems);
+
+        ASSERT_TRUE(m4_kernel.exportState(m4_state.data(), nullptr, stream.stream));
+        for (int channel = 0; channel < channels; ++channel)
+            for (int offset = 0; offset < kernel_size - 1; ++offset)
+            {
+                const int source_row = live - (kernel_size - 1) + offset;
+                const auto index = static_cast<std::size_t>(channel) * (kernel_size - 1) + offset;
+                const float original = source_row >= 0
+                    ? input[static_cast<std::size_t>(source_row) * channels + channel]
+                    : initial_state[static_cast<std::size_t>(channel) * (kernel_size - 1) +
+                                    static_cast<std::size_t>(source_row + kernel_size - 1)];
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(m4_state[index]), std::bit_cast<std::uint32_t>(original));
+            }
+    }
 }
 
 TEST_F(Test__CUDAGDNPaddedRealLength, ShortConvTwoRowVerifierRowZeroRestoreMatchesOneRowReplay)
@@ -4723,9 +4899,8 @@ TEST_F(Test__CUDAGDNPaddedRealLength, CapturedVerifierAndDecodeRecurrencePublica
 /**
  * @brief Prove captured in-place short-conv decode survives accepted-row publication.
  *
- * Qwen3.6 feeds its 10,240-wide merged QKV projection through short-conv in
- * place.  The captured graph therefore includes both the convolution kernel
- * and its scratch-to-output copy. This sweep publishes every possible row for
+ * The captured scalar continuation owns its aliased output and raw history
+ * in one native kernel. This sweep publishes every possible verifier row for
  * M=2..16 and M=31 through a device scalar, compares every grouped output row
  * with scalar decode, then requires the original executable and resulting live
  * history bytes to match serial M=1 continuation exactly.
@@ -4755,6 +4930,7 @@ TEST_F(Test__CUDAGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicat
     CudaFloatBuffer d_oracle_verifier(verifier_input);
     CudaFloatBuffer d_replay_continuation(continuation_input);
     CudaFloatBuffer d_oracle_continuation(continuation_input);
+    CudaFloatBuffer d_oracle_continuation_output(channels, -77.0f);
     CudaFloatBuffer d_weight(weight);
     CudaFloatBuffer d_bias(bias);
     CudaFloatBuffer d_snapshots(
@@ -4764,8 +4940,6 @@ TEST_F(Test__CUDAGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicat
 
     CUDAShortConvolution live_kernel(cuda_ordinal_);
     CudaGDNStateOwner live_kernel_state_owner(live_kernel, state_floats);
-    live_kernel_state_owner.bindScratch(
-        live_kernel, max_verifier_rows * channels);
     live_kernel.setGPUStream(stream.stream);
     live_kernel.bindVerifierStateCaptureWorkspace(nullptr, 0, state_floats);
     live_kernel.bindSpeculativeStateWorkspace(nullptr, state_floats);
@@ -4785,6 +4959,18 @@ TEST_F(Test__CUDAGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicat
                 kernel_size,
                 /*apply_silu=*/true);
         });
+
+    const auto expectOneKernel = [](const CudaCapturedGraph &captured) {
+        std::size_t count = 0;
+        checkCuda(cudaGraphGetNodes(captured.graph, nullptr, &count), "inspect direct convolution");
+        ASSERT_EQ(count, 1u);
+        cudaGraphNode_t node{};
+        checkCuda(cudaGraphGetNodes(captured.graph, &node, &count), "inspect convolution entry");
+        cudaGraphNodeType kind{};
+        checkCuda(cudaGraphNodeGetType(node, &kind), "inspect convolution node kind");
+        ASSERT_EQ(kind, cudaGraphNodeTypeKernel);
+    };
+    ASSERT_NO_FATAL_FAILURE(expectOneKernel(captured_decode));
 
     CUDAShortConvolution oracle_kernel(cuda_ordinal_);
     CudaGDNStateOwner oracle_kernel_state_owner(oracle_kernel, state_floats);
@@ -4813,6 +4999,8 @@ TEST_F(Test__CUDAGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicat
                     kernel_size,
                     /*apply_silu=*/true);
             });
+
+        ASSERT_NO_FATAL_FAILURE(expectOneKernel(captured_verifier));
 
         for (int accepted_row = 0; accepted_row < verifier_rows; ++accepted_row)
         {
@@ -4877,7 +5065,7 @@ TEST_F(Test__CUDAGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicat
                 d_oracle_continuation.ptr,
                 d_weight.ptr,
                 d_bias.ptr,
-                d_oracle_continuation.ptr,
+                d_oracle_continuation_output.ptr,
                 nullptr,
                 1,
                 channels,
@@ -4908,7 +5096,7 @@ TEST_F(Test__CUDAGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicat
                 grouped_row.size());
 
             const auto replay_output = d_replay_continuation.toHost();
-            const auto oracle_output = d_oracle_continuation.toHost();
+            const auto oracle_output = d_oracle_continuation_output.toHost();
             expectByteExactEquivalent(
                 "CUDA captured short-conv continuation output",
                 replay_output,
@@ -4925,4 +5113,454 @@ TEST_F(Test__CUDAGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicat
     }
 }
 
+
+/** @test Captured native Q/K normalization obeys the independent additive-epsilon equation. */
+TEST_F(Test__CUDAGDNPaddedRealLength, RecurrenceAdditiveEpsilonNearZeroCaptured)
+{
+    SKIP_IF_NO_CUDA();
+    checkCuda(cudaSetDevice(cuda_ordinal_), "set device");
+    for (int dk : {64, 128})
+    {
+        for (int rows : {1, 2, 9, 425, 512})
+        {
+            SCOPED_TRACE("dk=" + std::to_string(dk) + " rows=" + std::to_string(rows));
+            llaminar2::test::GDNAdditiveEpsilonFixture f(rows, dk);
+            CudaFloatBuffer q(f.q), k(f.k), v(f.v), alpha(f.alpha), beta(f.beta),
+                a_log(f.a_log), dt_bias(f.dt_bias), output(rows * f.heads * f.dv, 123.f);
+            CudaStreamHandle stream;
+            CUDAGatedDeltaNet chunk(cuda_ordinal_);
+            CudaGDNStateOwner state_owner(chunk, f.zero_state.size());
+            chunk.setGPUStream(stream.stream);
+            ASSERT_TRUE(chunk.importState(f.zero_state.data(), nullptr, stream.stream));
+            // Materialize retained workspace before capture. Preprocessing may write
+            // raw operands, so every replay restores the original bytes and state.
+            ASSERT_TRUE(chunk.chunk_forward(q.ptr, k.ptr, v.ptr, alpha.ptr, beta.ptr,
+                a_log.ptr, dt_bias.ptr, output.ptr, nullptr, rows, f.heads, dk, f.dv, 64, true));
+            checkCuda(cudaStreamSynchronize(stream.stream), "warmup completion");
+            CudaCapturedGraph graph(stream.stream, [&]() {
+                return chunk.chunk_forward(q.ptr, k.ptr, v.ptr, alpha.ptr, beta.ptr,
+                    a_log.ptr, dt_bias.ptr, output.ptr, nullptr, rows, f.heads, dk, f.dv, 64, true);
+            });
+            for (int replay = 0; replay < 2; ++replay)
+            {
+                q.copyFrom(f.q);
+                k.copyFrom(f.k);
+                v.copyFrom(f.v);
+                alpha.copyFrom(f.alpha);
+                beta.copyFrom(f.beta);
+                output.fill(123.f);
+                ASSERT_TRUE(chunk.importState(f.zero_state.data(), nullptr, stream.stream));
+                graph.launch(stream.stream);
+                checkCuda(cudaStreamSynchronize(stream.stream), "diagnostic completion");
+                std::vector<float> terminal(f.zero_state.size());
+                ASSERT_TRUE(chunk.exportState(terminal.data(), nullptr, stream.stream));
+                f.expect(output.toHost(), terminal);
+            }
+        }
+    }
+}
+
+#endif
+
+#include "CUDAGDNMergedDecodeRegression.h"
+
+#include "CUDAGDNMergedDecodeTiming.h"
+
+#ifdef HAVE_CUDA
+/**
+ * @brief Prove CUDA ValueMajor endpoints preserve scalar/grouped/long arithmetic.
+ *
+ * The native candidate uses the typed production planar API and one retained
+ * graph per geometry. Only cold host fixture setup maps physical state; neither
+ * captured program contains a transpose or preparation node. KeyMajor controls
+ * and diagnostic serial rows keep CUDA's original eight-part arithmetic. Full,
+ * partial and absent snapshots, odd strides, empty/partial/overlarge counts,
+ * tails, aligned/float-only bases and dirty reuse cover all publication paths.
+ */
+TEST_F(Test__CUDAGDNPaddedRealLength, CapturedValueMajorStateAllRowsByteExact)
+{
+    SKIP_IF_NO_CUDA();
+    checkCuda(cudaSetDevice(cuda_ordinal_), "cudaSetDevice(value-major)");
+    using Layout = GDNRecurrenceStateLayout;
+    constexpr float poison = -97.25f;
+    constexpr int guards = 17;
+    for (int capacity : {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,33,129,512})
+        for (int dk : {64,128})
+            for (bool normalize : {false,true})
+                for (bool in_place : {false,true})
+                {
+                    const int requests = capacity == 512 ? 1 : 3;
+                    const int heads = capacity % 4 == 0 ? 3 : 1;
+                    const int dv = std::array{1,17,65,128,129}[capacity % 5];
+                    const int rows = requests * capacity, state_size = heads * dk * dv;
+                    const int qk_stride = heads * dk, value_stride = heads * dv;
+                    const int state_count = requests * state_size;
+                    const int shift = capacity % 2; // Native FP32 pointers need not be float4 aligned.
+                    const int snapshot_rows = capacity % 3 == 0 ? rows : capacity % 3 == 1 ? rows - 1 : 0;
+                    const int snapshot_stride = state_size + 13; // Deliberately unaligned later rows.
+                    const size_t snapshot_count = static_cast<size_t>(std::max(1,snapshot_rows)) * snapshot_stride + guards;
+                    const size_t output_count = static_cast<size_t>(rows) * value_stride;
+                    SCOPED_TRACE(::testing::Message()<<"M="<<capacity<<" R="<<requests<<" DK="<<dk
+                        <<" DV="<<dv<<" H="<<heads<<" norm="<<normalize<<" alias="<<in_place
+                        <<" snapshots="<<snapshot_rows<<" shift="<<shift);
+                    // This is a fixture-only physical packing oracle. It does not
+                    // call production indexing helpers or run in either graph.
+                    const auto physical = [&](const std::vector<float>& source, int matrices, int stride, int prefix) {
+                        auto result = source;
+                        for (int matrix=0;matrix<matrices;++matrix)
+                            for (int head=0;head<heads;++head)
+                                for (int key=0;key<dk;++key)
+                                    for (int value=0;value<dv;++value)
+                                    {
+                                        const size_t base=prefix+static_cast<size_t>(matrix)*stride+head*dk*dv;
+                                        result[base+value*dk+key]=source[base+key*dv+value];
+                                    }
+                        return result;
+                    };
+                    const auto initial_core = makeInitialState(state_count,0.0017f);
+                    std::vector<float> initial(state_count+shift+guards,poison);
+                    std::copy(initial_core.begin(),initial_core.end(),initial.begin()+shift);
+                    const auto value_initial=physical(initial,requests,state_size,shift);
+                    const auto host_q=makeSequenceRows(rows,qk_stride,rows,rows,0.0037f,0.0f,0.0f);
+                    const auto host_k=makeSequenceRows(rows,qk_stride,rows,rows,-0.0029f,0.0f,0.0f);
+                    const auto host_alpha=makeSequenceRows(rows,heads,rows,rows,0.037f,0.0f,0.0f);
+                    const auto host_beta=makeSequenceRows(rows,heads,rows,rows,-0.031f,0.0f,0.0f);
+                    CudaStreamHandle stream;
+                    CudaFloatBuffer q(host_q),k(host_k),alpha(host_alpha),beta(host_beta);
+                    CudaFloatBuffer cq(host_q),ck(host_k),ca(host_alpha),cb(host_beta);
+                    CudaFloatBuffer sq(host_q),sk(host_k),sa(host_alpha),sb(host_beta);
+                    CudaFloatBuffer v(makeSequenceRows(rows,value_stride,rows,rows,0.0043f,0.0f,0.0f));
+                    CudaFloatBuffer a_log(heads,-0.5f),bias(heads,0.1f);
+                    CudaFloatBuffer control_state(initial),value_state(value_initial),serial_state(initial_core);
+                    CudaFloatBuffer control_terminal(initial.size(),poison),value_terminal(initial.size(),poison);
+                    CudaFloatBuffer control_output(output_count+guards,poison),value_output(output_count+guards,poison);
+                    CudaFloatBuffer serial_output(output_count,0.0f);
+                    CudaFloatBuffer control_snapshots(snapshot_count,poison),value_snapshots(snapshot_count,poison);
+                    CudaFloatBuffer serial_snapshots(snapshot_count,poison);
+                    std::vector<int> lengths(requests,capacity);
+                    CudaIntBuffer counts(lengths);
+                    float* control_final=in_place?control_state.ptr+shift:control_terminal.ptr+shift;
+                    float* value_final=in_place?value_state.ptr+shift:value_terminal.ptr+shift;
+                    gdn::PlanarRecurrenceInput control{
+                        .rows=DeviceRequestRowRanges::deviceCounted(requests,capacity,counts.ptr),
+                        .heads=heads,.key_width=dk,.value_width=dv,.normalize_qk=normalize,
+                        .query=cq.ptr,.key=ck.ptr,.value=v.ptr,.alpha=ca.ptr,.beta_raw=cb.ptr,
+                        .A_log=a_log.ptr,.dt_bias=bias.ptr,.output=control_output.ptr,
+                        .initial_state=control_state.ptr+shift,.updated_state=control_final,
+                        .snapshots=snapshot_rows?control_snapshots.ptr:nullptr,
+                        .snapshot_stride_floats=snapshot_stride,.max_snapshot_rows=snapshot_rows,
+                        .recurrence_layout=Layout::KeyMajorValueContiguous};
+                    auto candidate=control;
+                    candidate.query=q.ptr;candidate.key=k.ptr;candidate.alpha=alpha.ptr;candidate.beta_raw=beta.ptr;
+                    candidate.output=value_output.ptr;candidate.initial_state=value_state.ptr+shift;
+                    candidate.updated_state=value_final;candidate.snapshots=snapshot_rows?value_snapshots.ptr:nullptr;
+                    candidate.recurrence_layout=Layout::ValueMajorKeyContiguous;
+                    auto invalid=candidate;invalid.recurrence_layout=static_cast<Layout>(255);
+                    ASSERT_FALSE(gdn::launchCUDAPlanarRecurrence(invalid,stream.stream));
+                    ASSERT_FALSE(gdn::launchCUDAPlanarRecurrence(candidate,nullptr));
+                    if (capacity>8 && snapshot_rows<rows)
+                    {
+                        auto alias=candidate;alias.key=alias.query;
+                        ASSERT_FALSE(gdn::launchCUDAPlanarRecurrence(alias,stream.stream));
+                        alias=candidate;alias.A_log=alias.alpha;
+                        ASSERT_FALSE(gdn::launchCUDAPlanarRecurrence(alias,stream.stream));
+                    }
+                    CudaCapturedGraph control_graph(stream.stream,[&]{return gdn::launchCUDAPlanarRecurrence(control,stream.stream);});
+                    CudaCapturedGraph value_graph(stream.stream,[&]{return gdn::launchCUDAPlanarRecurrence(candidate,stream.stream);});
+                    const bool long_path=capacity>8 && snapshot_rows<rows;
+                    void* functions[2]{};
+                    for (int which=0;which<2;++which)
+                    {
+                        const auto& graph=which?value_graph:control_graph;
+                        size_t count=0;checkCuda(cudaGraphGetNodes(graph.graph,nullptr,&count),"value-major graph count");
+                        ASSERT_EQ(count,long_path?2u:1u);
+                        std::vector<cudaGraphNode_t> nodes(count);
+                        checkCuda(cudaGraphGetNodes(graph.graph,nodes.data(),&count),"value-major graph nodes");
+                        for (auto node:nodes)
+                        {
+                            cudaGraphNodeType type;checkCuda(cudaGraphNodeGetType(node,&type),"value-major node type");
+                            ASSERT_EQ(type,cudaGraphNodeTypeKernel);
+                            cudaKernelNodeParams p{};checkCuda(cudaGraphKernelNodeGetParams(node,&p),"value-major native ABI");
+                            if (p.blockDim.x==64) {ASSERT_TRUE(long_path);continue;}
+                            ASSERT_EQ(p.blockDim.x,long_path?128u:256u);
+                            ASSERT_EQ(p.gridDim.x,static_cast<unsigned>(long_path?heads:requests*heads));
+                            ASSERT_EQ(p.gridDim.y,static_cast<unsigned>((dv+(long_path?16:32)-1)/(long_path?16:32)));
+                            ASSERT_EQ(p.gridDim.z,static_cast<unsigned>(long_path?requests:1));
+                            ASSERT_EQ(p.sharedMemBytes,static_cast<unsigned>(long_path?2*8*(2*dk+16+2)*sizeof(float):(2*dk+2*256)*sizeof(float)));
+                            ASSERT_NE(p.kernelParams,nullptr);functions[which]=p.func;
+                            const int first=long_path?6:8;
+                            ASSERT_EQ(*static_cast<const float*const*>(p.kernelParams[first]),which?candidate.initial_state:control.initial_state);
+                            ASSERT_EQ(*static_cast<float*const*>(p.kernelParams[first+1]),which?candidate.updated_state:control.updated_state);
+                            cudaFuncAttributes attributes{};checkCuda(cudaFuncGetAttributes(&attributes,p.func),"value-major native resources");
+                            ASSERT_EQ(attributes.localSizeBytes,0u);
+                        }
+                        ASSERT_NE(functions[which],nullptr);
+                    }
+                    ASSERT_NE(functions[0],functions[1]);
+                    // One large/partial/empty/large sequence reuses both captures.
+                    for (int replay=0;replay<4;++replay)
+                    {
+                        for(int request=0;request<requests;++request)
+                            lengths[request]=replay==0||replay==3?capacity:replay==1?std::max(0,capacity-request-1):request==0?-1:request==1?0:capacity+1;
+                        q.copyFrom(host_q);k.copyFrom(host_k);alpha.copyFrom(host_alpha);beta.copyFrom(host_beta);
+                        cq.copyFrom(host_q);ck.copyFrom(host_k);ca.copyFrom(host_alpha);cb.copyFrom(host_beta);
+                        value_state.copyFrom(value_initial);control_state.copyFrom(initial);serial_state.copyFrom(initial_core);
+                        value_terminal.fill(poison);control_terminal.fill(poison);
+                        value_output.fill(poison);control_output.fill(poison);serial_output.fill(0.0f);
+                        value_snapshots.fill(poison);control_snapshots.fill(poison);serial_snapshots.fill(poison);
+                        checkCuda(cudaMemcpyAsync(counts.ptr,lengths.data(),requests*sizeof(int),cudaMemcpyHostToDevice,stream.stream),"publish value-major live rows");
+                        control_graph.launch(stream.stream);value_graph.launch(stream.stream);
+                        for(int request=0;request<requests;++request)
+                            for(int local=0;local<std::clamp(lengths[request],0,capacity);++local)
+                            {
+                                const int row=request*capacity+local;
+                                float* state=serial_state.ptr+request*state_size;
+                                ASSERT_TRUE(cudaGDN_recurrent_step(
+                                    sq.ptr+static_cast<size_t>(row)*qk_stride,sk.ptr+static_cast<size_t>(row)*qk_stride,
+                                    v.ptr+static_cast<size_t>(row)*value_stride,sa.ptr+row*heads,sb.ptr+row*heads,
+                                    a_log.ptr,bias.ptr,serial_output.ptr+static_cast<size_t>(row)*value_stride,
+                                    state,state,heads,dk,dv,normalize,cuda_ordinal_,stream.stream));
+                                if(row<snapshot_rows)checkCuda(cudaMemcpyAsync(serial_snapshots.ptr+static_cast<size_t>(row)*snapshot_stride,
+                                    state,state_size*sizeof(float),cudaMemcpyDeviceToDevice,stream.stream),"retain value-major serial snapshot");
+                            }
+                        checkCuda(cudaStreamSynchronize(stream.stream),"join value-major replay bytes");
+                        const auto expected_output=control_output.toHost();const auto actual_output=value_output.toHost();
+                        expectByteExactEquivalent("value-major outputs and guards",actual_output,expected_output,0,actual_output.size());
+                        expectByteExactEquivalent("CUDA serial output",expected_output,serial_output.toHost(),0,output_count);
+                        const auto control_bank=in_place?control_state.toHost():control_terminal.toHost();
+                        const auto value_bank=in_place?value_state.toHost():value_terminal.toHost();
+                        expectByteExactEquivalent("value-major terminal and guards",value_bank,
+                            physical(control_bank,requests,state_size,shift),0,value_bank.size());
+                        if (!in_place)
+                        {
+                            expectByteExactEquivalent("value-major original state read-only",value_state.toHost(),value_initial,0,value_initial.size());
+                            expectByteExactEquivalent("KeyMajor original state read-only",control_state.toHost(),initial,0,initial.size());
+                        }
+                        const auto control_shots=control_snapshots.toHost();const auto value_shots=value_snapshots.toHost();
+                        expectByteExactEquivalent("value-major snapshots and odd guards",value_shots,
+                            physical(control_shots,snapshot_rows,snapshot_stride,0),0,value_shots.size());
+                        expectByteExactEquivalent("CUDA serial snapshots",control_shots,serial_snapshots.toHost(),0,snapshot_count);
+                        if(snapshot_rows<rows)
+                        {
+                            const auto serial_bank=serial_state.toHost();
+                            expectByteExactEquivalent("CUDA serial terminal",
+                                std::vector<float>(control_bank.begin()+shift,control_bank.begin()+shift+state_count),
+                                serial_bank,0,state_count);
+                        }
+                    }
+                }
+}
+
+/**
+ * @brief Prove merged native ValueMajor capture, typed snapshots and continuation.
+ *
+ * A layout is adopted by the production CUDA owner exactly once. Wrong-format
+ * workspace bindings must reject before changing a binding. Original merged
+ * coordinates, including signed source offsets, are compared to an independently
+ * authored planar scalar oracle. Snapshot restore then feeds a retained ordinary
+ * decode graph; only host fixture setup/download maps matrix coordinates.
+ */
+TEST_F(Test__CUDAGDNPaddedRealLength, CapturedValueMajorMergedRestoreAndBindingsByteExact)
+{
+    SKIP_IF_NO_CUDA();
+    checkCuda(cudaSetDevice(cuda_ordinal_),"cudaSetDevice(value-major merged)");
+    using Layout=GDNRecurrenceStateLayout;
+    constexpr int heads=3,key_heads=4,dv=17;
+    constexpr float poison=-93.25f;
+    for(int dk:{64,128})for(int offset:{0,5,-5})for(bool normalize:{false,true})
+    {
+        SCOPED_TRACE(::testing::Message()<<"DK="<<dk<<" offset="<<offset<<" norm="<<normalize);
+        const int state_size=heads*dk*dv,merged_stride=2*key_heads*dk+heads*dv;
+        const auto merged=makeSequenceRows(1,merged_stride,1,1,0.0037f,0.0f,0.0f);
+        std::vector<float> q(heads*dk),k(heads*dk),v(heads*dv);
+        for(int head=0;head<heads;++head)
+        {
+            int source=(head+offset)%key_heads;if(source<0)source+=key_heads;
+            std::copy_n(merged.data()+source*dk,dk,q.data()+head*dk);
+            std::copy_n(merged.data()+key_heads*dk+source*dk,dk,k.data()+head*dk);
+        }
+        std::copy_n(merged.data()+2*key_heads*dk,heads*dv,v.data());
+        const auto initial=makeInitialState(state_size,0.0017f);
+        const auto physical=[&](const std::vector<float>& logical){
+            auto result=logical;
+            for(int head=0;head<heads;++head)for(int key=0;key<dk;++key)for(int value=0;value<dv;++value)
+                result[head*dk*dv+value*dk+key]=logical[head*dk*dv+key*dv+value];
+            return result;
+        };
+        const auto value_initial=physical(initial);
+        CudaStreamHandle stream;
+        CudaFloatBuffer d_merged(merged),d_q(q),d_k(k),d_v(v);
+        CudaFloatBuffer alpha(heads,0.037f),beta(heads,-0.031f),a_log(heads,-0.5f),bias(heads,0.1f);
+        CudaFloatBuffer source(value_initial),serial(initial),output(heads*dv,poison),oracle(heads*dv,poison);
+        CudaFloatBuffer snapshots(state_size+13,poison),work(state_size,poison),observed_state(state_size,poison);
+        CUDAGatedDeltaNet api(cuda_ordinal_);
+        CudaGDNStateOwner owner(api,state_size,0,2,Layout::ValueMajorKeyContiguous);
+        ASSERT_EQ(api.recurrenceStateLayout(),Layout::ValueMajorKeyContiguous);
+        api.setGPUStream(stream.stream);
+        EXPECT_THROW(api.bindRecurrenceStateCaptureWorkspace(snapshots.ptr,1,state_size,Layout::KeyMajorValueContiguous),std::invalid_argument);
+        EXPECT_THROW(api.bindRecurrenceSpeculativeWorkspace(work.ptr,state_size,Layout::KeyMajorValueContiguous),std::invalid_argument);
+        EXPECT_THROW(api.bindRecurrenceStateCaptureWorkspace(snapshots.ptr,1,state_size,static_cast<Layout>(255)),std::invalid_argument);
+        api.bindRecurrenceStateCaptureWorkspace(snapshots.ptr,1,state_size,Layout::ValueMajorKeyContiguous);
+        api.bindRecurrenceSpeculativeWorkspace(work.ptr,state_size,Layout::ValueMajorKeyContiguous);
+        CudaCapturedGraph verifier(stream.stream,[&]{
+            return api.chunkForwardMergedQKV(d_merged.ptr,merged_stride,alpha.ptr,beta.ptr,a_log.ptr,bias.ptr,
+                output.ptr,nullptr,1,key_heads,heads,dk,dv,offset,64,normalize);
+        });
+        api.bindRecurrenceStateCaptureWorkspace(nullptr,0,state_size,Layout::ValueMajorKeyContiguous);
+        api.bindRecurrenceSpeculativeWorkspace(nullptr,0,Layout::ValueMajorKeyContiguous);
+        CudaCapturedGraph ordinary(stream.stream,[&]{
+            return api.chunkForwardMergedQKV(d_merged.ptr,merged_stride,alpha.ptr,beta.ptr,a_log.ptr,bias.ptr,
+                output.ptr,nullptr,1,key_heads,heads,dk,dv,offset,64,normalize);
+        });
+        api.bindRecurrenceStateCaptureWorkspace(snapshots.ptr,1,state_size,Layout::ValueMajorKeyContiguous);
+        api.bindRecurrenceSpeculativeWorkspace(work.ptr,state_size,Layout::ValueMajorKeyContiguous);
+        for(const auto* graph:{&verifier,&ordinary})
+        {
+            size_t count=0;checkCuda(cudaGraphGetNodes(graph->graph,nullptr,&count),"merged ValueMajor node count");ASSERT_EQ(count,1u);
+            cudaGraphNode_t node;checkCuda(cudaGraphGetNodes(graph->graph,&node,&count),"merged ValueMajor node");
+            cudaGraphNodeType type;checkCuda(cudaGraphNodeGetType(node,&type),"merged ValueMajor node type");ASSERT_EQ(type,cudaGraphNodeTypeKernel);
+            cudaKernelNodeParams p{};checkCuda(cudaGraphKernelNodeGetParams(node,&p),"merged ValueMajor native arguments");
+            ASSERT_EQ(p.blockDim.x,256u);ASSERT_EQ(p.gridDim.x,static_cast<unsigned>(heads));ASSERT_EQ(p.gridDim.y,1u);
+            ASSERT_NE(p.kernelParams,nullptr);ASSERT_EQ(*static_cast<const float*const*>(p.kernelParams[0]),d_merged.ptr);
+            ASSERT_EQ(*static_cast<const float*const*>(p.kernelParams[1]),nullptr);ASSERT_EQ(*static_cast<const float*const*>(p.kernelParams[2]),nullptr);
+            ASSERT_EQ(*static_cast<const int*>(p.kernelParams[20]),key_heads);ASSERT_EQ(*static_cast<const int*>(p.kernelParams[21]),offset);
+            cudaFuncAttributes attributes{};checkCuda(cudaFuncGetAttributes(&attributes,p.func),"merged ValueMajor resources");ASSERT_EQ(attributes.localSizeBytes,0u);
+        }
+        for(int replay=0;replay<3;++replay)
+        {
+            ASSERT_TRUE(api.importState(nullptr,source.ptr,stream.stream));
+            serial.copyFrom(initial);snapshots.fill(poison);work.fill(poison);output.fill(poison);
+            verifier.launch(stream.stream);
+            ASSERT_TRUE(cudaGDN_recurrent_step(d_q.ptr,d_k.ptr,d_v.ptr,alpha.ptr,beta.ptr,a_log.ptr,bias.ptr,
+                oracle.ptr,serial.ptr,serial.ptr,heads,dk,dv,normalize,cuda_ordinal_,stream.stream));
+            ASSERT_TRUE(api.exportState(nullptr,observed_state.ptr,stream.stream));
+            checkCuda(cudaStreamSynchronize(stream.stream),"join merged ValueMajor verifier");
+            expectByteExactEquivalent("merged ValueMajor output",output.toHost(),oracle.toHost(),0,heads*dv);
+            expectByteExactEquivalent("merged ValueMajor live preserved",observed_state.toHost(),value_initial,0,state_size);
+            const auto first=serial.toHost();auto expected=physical(first);expected.resize(state_size+13,poison);
+            expectByteExactEquivalent("merged ValueMajor snapshot guard",snapshots.toHost(),expected,0,expected.size());
+            expectByteExactEquivalent("complete snapshot leaves terminal work",work.toHost(),std::vector<float>(state_size,poison),0,state_size);
+            ASSERT_TRUE(api.restoreVerifierStateCaptureRow(nullptr,0,stream.stream));
+            ordinary.launch(stream.stream);
+            ASSERT_TRUE(cudaGDN_recurrent_step(d_q.ptr,d_k.ptr,d_v.ptr,alpha.ptr,beta.ptr,a_log.ptr,bias.ptr,
+                oracle.ptr,serial.ptr,serial.ptr,heads,dk,dv,normalize,cuda_ordinal_,stream.stream));
+            ASSERT_TRUE(api.exportState(nullptr,observed_state.ptr,stream.stream));
+            checkCuda(cudaStreamSynchronize(stream.stream),"join merged ValueMajor restored decode");
+            expectByteExactEquivalent("merged ValueMajor continuation",output.toHost(),oracle.toHost(),0,heads*dv);
+            expectByteExactEquivalent("merged ValueMajor restored terminal",observed_state.toHost(),physical(serial.toHost()),0,state_size);
+        }
+    }
+}
+
+#endif
+
+
+
+#include "CUDADenseCompactSnapshotsRegression.h"
+
+#ifdef HAVE_CUDA
+namespace
+{
+/**
+ * @brief Replay terminal-count and flattened-index publication with request holes.
+ * @tparam Kernel Production recurrence or short-convolution state owner.
+ * @param ordinal Native backend device ordinal.
+ * @details Empty requests retain their own prior bytes. Distinct request-zero
+ * and scalar owners prove publication coherence as well as aliasing. Changing
+ * only device metadata exercises full, partial and empty replays without
+ * rebuilding either captured graph; the host oracle never executes a kernel.
+ */
+template <class Kernel>
+void verifyCUDACaptureRequestHoles(int ordinal)
+{
+    constexpr int requests = 3, width = 4, metadata_stride = 3;
+    for (const int state_size : {1, 257, 1025})
+    for (const bool alias_zero : {false, true})
+    {
+        SCOPED_TRACE("state_size=" + std::to_string(state_size) +
+                     " alias_zero=" + std::to_string(alias_zero));
+        std::vector<float> snapshots(requests * width * state_size);
+        // Distinct scalar storage is legal only with two LocalTP geometries.
+        // The unused second geometry and request-bank tail remain guards.
+        std::vector<float> expected(requests * (state_size + (alias_zero ? 0 : 1)));
+        for (size_t i = 0; i < snapshots.size(); ++i)
+            snapshots[i] = 1024.0f + static_cast<float>(i) * 0.25f;
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = -1024.0f - static_cast<float>(i) * 0.25f;
+        CudaFloatBuffer capture(snapshots), states(expected);
+        CudaFloatBuffer scalar(std::vector<float>(expected.begin(), expected.begin() + state_size));
+        CudaFloatBuffer secondary(state_size + 1, -8192.0f);
+        CudaIntBuffer lengths(std::vector<int>(requests, 0));
+        CudaIntBuffer indices(std::vector<int>(requests * metadata_stride, -99));
+        CudaStreamHandle stream;
+        Kernel kernel(ordinal);
+        ASSERT_TRUE(kernel.bindDeviceState(GDNDeviceStateBinding{
+            .primary_state = alias_zero ? states.ptr : scalar.ptr,
+            .primary_state_floats = state_size,
+            .secondary_state = alias_zero ? nullptr : secondary.ptr,
+            .secondary_state_floats = alias_zero ? 0 : state_size + 1,
+            .request_state_bank = states.ptr,
+            .request_state_bank_floats = states.count,
+            .request_capacity = requests,
+        }));
+        kernel.setGPUStream(stream.stream);
+        kernel.bindVerifierStateCaptureWorkspace(capture.ptr, requests * width, state_size);
+        CudaCapturedGraph terminal(stream.stream, [&] {
+            return kernel.restoreVerifierStateCaptureRequestTerminalRows(
+                nullptr, lengths.ptr, requests, width, stream.stream);
+        });
+        CudaCapturedGraph indexed(stream.stream, [&] {
+            return kernel.restoreVerifierStateCaptureRowsFromDeviceIndices(
+                nullptr, state_size, indices.ptr, requests, metadata_stride, stream.stream);
+        });
+        const std::array<std::array<int, requests>, 6> patterns{{
+            {{4, 4, 4}}, {{3, 0, 1}}, {{0, 2, 0}},
+            {{0, 0, 0}}, {{1, 0, 4}}, {{4, 4, 4}},
+        }};
+        for (const auto &counts : patterns)
+        for (const bool use_indices : {false, true})
+        {
+            SCOPED_TRACE("counts=" + std::to_string(counts[0]) + "," +
+                         std::to_string(counts[1]) + "," + std::to_string(counts[2]) +
+                         " indexed=" + std::to_string(use_indices));
+            std::array<int, requests * metadata_stride> selectors{};
+            selectors.fill(-99); // Unused stride words must never be consumed.
+            for (int request = 0; request < requests; ++request)
+            {
+                const int count = counts[request];
+                selectors[request * metadata_stride] =
+                    count == 0 ? -1 : request * width + count - 1;
+                if (count != 0)
+                    std::copy_n(snapshots.begin() +
+                                    (request * width + count - 1) * state_size,
+                                state_size, expected.begin() + request * state_size);
+            }
+            // Staging remains alive through the exact test-stream completion.
+            checkCuda(cudaMemcpyAsync(lengths.ptr, counts.data(), sizeof(counts),
+                cudaMemcpyHostToDevice, stream.stream), "publish terminal lengths");
+            checkCuda(cudaMemcpyAsync(indices.ptr, selectors.data(), sizeof(selectors),
+                cudaMemcpyHostToDevice, stream.stream), "publish strided indices");
+            if (use_indices) indexed.launch(stream.stream);
+            else terminal.launch(stream.stream);
+            checkCuda(cudaStreamSynchronize(stream.stream), "join request-hole publication");
+            expectByteExactEquivalent("request-local publication", states.toHost(), expected, 0, expected.size());
+            if (!alias_zero)
+                expectByteExactEquivalent("scalar request-zero owner", scalar.toHost(),
+                    expected, 0, state_size);
+            expectByteExactEquivalent("immutable capture rows", capture.toHost(),
+                snapshots, 0, snapshots.size());
+            expectByteExactEquivalent("unused LocalTP geometry", secondary.toHost(),
+                std::vector<float>(state_size + 1, -8192.0f), 0, state_size + 1);
+        }
+    }
+}
+} // namespace
+
+TEST_F(Test__CUDAGDNPaddedRealLength, EmptyRequestTerminalPublication)
+{
+    SKIP_IF_NO_CUDA();
+    checkCuda(cudaSetDevice(cuda_ordinal_), "cudaSetDevice");
+    verifyCUDACaptureRequestHoles<CUDAGatedDeltaNet>(cuda_ordinal_);
+    verifyCUDACaptureRequestHoles<CUDAShortConvolution>(cuda_ordinal_);
+}
 #endif

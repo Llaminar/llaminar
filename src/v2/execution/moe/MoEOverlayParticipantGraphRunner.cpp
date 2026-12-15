@@ -1,747 +1,75 @@
 /**
  * @file MoEOverlayParticipantGraphRunner.cpp
- * @brief Real-weight expert-only graph execution for remote overlay ranks.
- *
- * The dense continuation rank and every auxiliary ExpertOverlay rank enter
- * one ordered sparse-collective protocol.  This file owns the auxiliary side:
- * it prepares only that rank's real GGUF expert weights, constructs one
- * fixed-capacity participant-local dispatch/compute/return graph, and retains the
- * stable resources those graphs reference.  In particular, compact routed-row
- * tensors are allocated once per logical participant at planner-admitted
- * capacity.  They are shared only by graph cache entries that this
- * single-threaded @ref IInferenceRunner contract proves are serial; two
- * participants, even two CPU/NUMA endpoints with the same backend name, never
- * alias their compact packets.
- *
- * The surrounding orchestration layer is responsible for segmenting a request
- * before it exceeds @c max_graph_activation_rows.  This runner refuses to
- * resize a captured/manual-boundary graph's storage at execution time, keeping
- * graph identity and memory admission authoritative.
+ * @brief Participant graph runner setup, graph variant construction, and runtime lifecycle.
  */
-
-#include "MoEOverlayParticipantGraphRunner.h"
-#include "MoEOverlayParticipantResidency.h"
-
-#include "backends/GPUDeviceContextPool.h"
-#include "backends/BackendManager.h"
-#include "collective/CollectiveTimeoutPolicy.h"
-#include "execution/compute_stages/ComputeStageFactory.h"
-#include "execution/compute_stages/stages/MoEExpertComputeStage.h"
-#include "execution/compute_stages/stages/MoELocalExpertStage.h"
-#include "execution/compute_stages/stages/MoEOverlayActivationPacketStages.h"
-#include "execution/compute_stages/stages/MoEOverlayEpochBoundaryStage.h"
-#include "execution/compute_stages/stages/MoERankBatchSparseStages.h"
-#include "execution/compute_stages/stages/MoESparseDispatchStage.h"
-#include "execution/compute_stages/stages/MoESparseReturnReduceStage.h"
-#include "execution/local_execution/device/WorkspaceAllocator.h"
-#include "execution/local_execution/engine/PrefillBucketUtils.h"
-#include "execution/local_execution/graph/ComputeGraph.h"
-#include "execution/local_execution/graph/DeviceExecutionTimeline.h"
-#include "execution/moe/DeviceMoEExpertDescriptorBuilder.h"
-#include "execution/moe/DeviceMoEOverlayEpochArena.h"
-#include "execution/moe/MoEOverlayNodeLocalDeviceControllerFabric.h"
-#include "execution/moe/MoEOverlayNodeLocalRankBatchTransport.h"
-#include "execution/moe/MoEOverlayInferenceInterferenceProbe.h"
-#include "execution/moe/MoEOverlayActivationRendezvousDeadline.h"
-#include "execution/moe/MoEOverlayRankBatchTransport.h"
-#include "execution/moe/MoEOverlaySparseCollective.h"
-#include "execution/moe/MoEOverlayResidencyAuthority.h"
-#include "execution/moe/MoERuntimeTable.h"
-#include "loaders/ModelContext.h"
-#include "loaders/PreparedWeightStore.h"
-#include "loaders/WeightManager.h"
-#include "memory/BufferArena.h"
-#include "planning/PhysicalMemoryAuthority.h"
-#include "tensors/Tensors.h"
-#include "transfer/MappedTransferProgressEpoch.h"
-#include "transfer/TransferEngine.h"
-#include "utils/Logger.h"
-#include "utils/PerfStatsCollector.h"
-#include "utils/WeightLoadingProfiler.h"
-
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <cstdint>
-#include <limits>
-#include <optional>
-#include <sstream>
-#include <stdexcept>
-#include <thread>
-#include <unordered_map>
-#include <utility>
-#include <vector>
-#include <omp.h>
+#include "MoEOverlayParticipantGraphRunnerInternal.h"
 
 namespace llaminar2
 {
-    namespace
+    void requireMoEOverlayParticipantGPUOwnership(
+        const MoERoutedExpertPlacementPlan &plan,
+        const MoEExpertOwnerMap &original_owners,
+        int world_rank,
+        MoEOverlayParticipantGraphOwnership ownership,
+        std::span<const int> fabric_local_ids,
+        std::span<const int> follower_gpu_ids)
     {
-        /**
-         * @brief Describe one routed-expert parent tensor and its semantic role.
-         */
-        struct ExpertParentDescriptor
+        if (world_rank < 0 || plan.continuation_domain.empty() ||
+            (ownership != MoEOverlayParticipantGraphOwnership::ExpertOnlyRank &&
+             ownership != MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary))
         {
-            const char *suffix = nullptr;
-            WeightRole role = WeightRole::Other;
-        };
-
-        constexpr std::array<ExpertParentDescriptor, 3>
-            kExpertParents{{
-                {"ffn_gate_exps.weight", WeightRole::MoEExpertGate},
-                {"ffn_up_exps.weight", WeightRole::MoEExpertUp},
-                {"ffn_down_exps.weight", WeightRole::MoEExpertDown},
-            }};
-
-        /** @brief Build the canonical GGUF tensor name for one expert parent. */
-        std::string parentName(int layer, const char *suffix)
-        {
-            return "blk." + std::to_string(layer) + "." + suffix;
+            throw std::invalid_argument(
+                "Mapped follower GPU ownership has an invalid original rank or role");
         }
 
-        /**
-         * @brief Declare CPU arrival scratch from this layer's GGUF directory.
-         * @param model Metadata already loaded by the executing rank.
-         * @param layer Layer whose complete experts this participant executes.
-         * @param d_model Unsharded expert input/output width.
-         * @param intermediate Unsharded gate/up output width.
-         * @param experts Logical count used to validate all three parent shapes.
-         * @return Source identities and this executing rank's CPU policy facts.
-         * @throws std::invalid_argument For missing or inconsistent parent metadata.
-         *
-         * No weight is loaded or prepared here. Empty tiers declare the same
-         * eventual scratch as populated tiers, before any captured peer starts.
-         */
-        MoELocalExpertStage::CPUExpertWorkspaceSource cpuExpertWorkspaceSource(
-            const GGUFModel &model, int layer, int d_model, int intermediate, int experts)
+        // Both expectations come from the same original catalog. The fabric
+        // spans the rank; continuation GPU execution remains solely DGO-owned.
+        std::vector<int> expected_fabric;
+        std::vector<int> expected_followers;
+        for (const auto &participant : original_owners.participants())
         {
-            std::array<TensorType, 3> formats;
-            for (size_t projection = 0; projection < kExpertParents.size(); ++projection)
-            {
-                const auto name = parentName(layer, kExpertParents[projection].suffix);
-                const auto *tensor = model.findTensor(name);
-                const bool down = kExpertParents[projection].role == WeightRole::MoEExpertDown;
-                const std::vector<uint64_t> expected{
-                    static_cast<uint64_t>(down ? intermediate : d_model),
-                    static_cast<uint64_t>(down ? d_model : intermediate),
-                    static_cast<uint64_t>(experts)};
-                if (!tensor || tensor->dimensions != expected)
-                    throw std::invalid_argument("CPU expert workspace requires exact source geometry for " + name);
-                formats[projection] = ggufToTensorType(tensor->type);
-            }
-            return {.gate = formats[0], .up = formats[1], .down = formats[2],
-                    .workers = omp_in_parallel() ? omp_get_num_threads() : omp_get_max_threads(),
-                    .execution = CPUExecutionGeometry::local()};
-        }
-
-        /** @brief Return true when at least one expert bit is owned. */
-        bool hasActiveMask(const std::vector<bool> &mask)
-        {
-            return std::any_of(
-                mask.begin(), mask.end(), [](bool active) { return active; });
-        }
-
-        /**
-         * @brief Multiply two arena geometry terms while rejecting overflow.
-         *
-         * Persistent graph buffers are part of capacity admission and capture
-         * identity, so wrapping their geometry would bind a smaller allocation
-         * than the captured kernels address.  Reject that configuration before
-         * allocating or materializing any participant graph.
-         *
-         * @param lhs Left-hand geometry term.
-         * @param rhs Right-hand geometry term.
-         * @param what Human-readable allocation component for the diagnostic.
-         * @return The exact product.
-         * @throws std::overflow_error When the product cannot fit in `size_t`.
-         */
-        size_t checkedGeometryProduct(
-            size_t lhs,
-            size_t rhs,
-            const char *what)
-        {
-            if (lhs != 0u && rhs > std::numeric_limits<size_t>::max() / lhs)
-            {
-                throw std::overflow_error(
-                    std::string("MoE overlay participant geometry overflows: ") +
-                    what);
-            }
-            return lhs * rhs;
-        }
-
-        /**
-         * @brief Resolve the worker stream used by the normal graph executor.
-         *
-         * Preparing persistent sparse buffers on this same stream creates an
-         * explicit producer edge and prevents preparation from guessing a
-         * backend default stream.
-         */
-        IWorkerGPUContext *participantWorkerContext(DeviceId device)
-        {
-            if (!device.is_gpu())
-                return nullptr;
-            auto &worker =
-                GPUDeviceContextPool::instance().getContext(device);
-            if (!worker.defaultStream())
-            {
-                throw std::runtime_error(
-                    "MoE overlay participant GPU worker has no exact stream for " +
-                    device.to_string());
-            }
-            return &worker;
-        }
-
-        /** @brief Return the non-default producer stream owned by the worker context. */
-        void *participantWorkerStream(DeviceId device)
-        {
-            IWorkerGPUContext *const worker =
-                participantWorkerContext(device);
-            return worker ? worker->defaultStream() : nullptr;
-        }
-
-        /** @brief Convert a local rank role to the weight residency audit role. */
-        WeightResidencyCategory participantResidencyCategory(
-            const OverlayRankPlan &rank,
-            DeviceId device)
-        {
-            if (device.is_gpu())
-                return WeightResidencyCategory::AcceleratorRoutedExpert;
-            if (rank.loads_worker_fallback_experts)
-                return WeightResidencyCategory::WorkerFallbackExpert;
-            return WeightResidencyCategory::CpuFallbackExpert;
-        }
-
-        /** @brief Render a compact comma-separated participant id list. */
-        std::string participantIdList(
-            const std::vector<const MoEExpertOwnerParticipant *> &participants)
-        {
-            std::string result;
-            for (const auto *participant : participants)
-            {
-                if (!participant)
-                    continue;
-                if (!result.empty())
-                    result += ",";
-                result += std::to_string(participant->participant_id);
-            }
-            return result.empty() ? "<relay>" : result;
-        }
-
-        /** @brief Return unique rank-local devices in participant order. */
-        std::vector<DeviceId> participantDevices(
-            const std::vector<const MoEExpertOwnerParticipant *> &participants)
-        {
-            std::vector<DeviceId> devices;
-            for (const auto *participant : participants)
-            {
-                if (!participant ||
-                    std::find(
-                        devices.begin(), devices.end(),
-                        participant->device) != devices.end())
-                {
-                    continue;
-                }
-                devices.push_back(participant->device);
-            }
-            return devices;
-        }
-
-        /** @brief Render all rank-local device ids for diagnostics. */
-        std::string participantDeviceList(
-            const std::vector<const MoEExpertOwnerParticipant *> &participants)
-        {
-            std::string result;
-            for (const DeviceId device : participantDevices(participants))
-            {
-                if (!result.empty())
-                    result += ",";
-                result += device.to_string();
-            }
-            return result.empty() ? "CPU" : result;
-        }
-    } // namespace
-
-    struct MoEOverlayParticipantGraphRunner::CachedParticipantGraph
-    {
-        /**
-         * @brief Scheduler authority shared by every physical-row specialization.
-         *
-         * One mapped control belongs to `(participant, graph family)`, not to
-         * a captured row geometry. Keeping the monotonic generation here makes
-         * switching between decode, verifier, and prefill executables safe.
-         */
-        struct MappedLaneAuthority
-        {
-            std::shared_ptr<IMoEOverlayRankBatchTransport> transport_lifetime;
-            std::unique_ptr<MoEOverlayActivationEpochProtocol> protocol;
-            int participant_id = -1;
-            int tier_index = -1;
-            int tier_priority = 0;
-            int routed_domain_ordinal = -1;
-            DeviceId device = DeviceId::invalid();
-            size_t graph_family_ordinal = 0u;
-            uint64_t next_epoch_generation = 1u;
-        };
-
-        /** @brief One complete retained follower parent on one physical GPU. */
-        struct MappedGPUFollowerEndpoint
-        {
-            int participant_id = -1;
-            DeviceId device = DeviceId::invalid();
-            int physical_rows = 0;
-            std::unique_ptr<ComputeGraph> graph;
-            std::unique_ptr<BufferArena> arena;
-            /**
-             * @brief Device-family workspace shared by mutually exclusive shapes.
-             *
-             * Every physical-row graph for one device is submitted on the
-             * same participant stream, so their scratch lifetimes never
-             * overlap. Keeping this owner shared makes the runtime allocation
-             * match the serial-family BOM instead of reserving one complete
-             * MoE workspace for every prefill bucket.
-             */
-            std::shared_ptr<WorkspaceAllocator> workspace_allocator;
-            std::unique_ptr<DeviceGraphExecutor> executor;
-            std::shared_ptr<MappedLaneAuthority> lane_authority;
-            /** Exact capture-stable lane, retained for terminal diagnostics. */
-            MoEOverlayMappedActivationDeviceLane lane;
-            std::shared_ptr<INT32Tensor> active_rows;
-            std::vector<std::shared_ptr<TensorBase>> tensor_lifetimes;
-            DeviceGraphExecutor::GraphSegmentCache cache;
-        };
-
-        /**
-         * @brief One CPU layer endpoint bound directly to mapped packet pages.
-         *
-         * CPU is an intentional heterogeneous boundary and therefore cannot be
-         * embedded in a native CUDA/HIP parent. The layer nevertheless shares
-         * the same authenticated epoch and packet storage as its GPU siblings;
-         * it never stages, schedules, or otherwise mediates their traffic.
-         */
-        struct MappedCPUFollowerLayer
-        {
-            int model_layer_index = -1;
-            std::uint32_t stage_ordinal = 0u;
-            std::unique_ptr<MoELocalExpertStage> local_expert;
-        };
-
-        /** @brief One serial host follower for a planner-declared CPU endpoint. */
-        struct MappedCPUFollowerEndpoint
-        {
-            int participant_id = -1;
-            DeviceId device = DeviceId::invalid();
-            int tier_index = -1;
-            int routed_domain_ordinal = -1;
-            std::shared_ptr<MappedLaneAuthority> lane_authority;
-            /** Exact CPU alias set used to bind geometry-selected payload views. */
-            MoEOverlayMappedActivationDeviceLane lane;
-            std::shared_ptr<MoEOverlaySparseRows> input_rows;
-            std::shared_ptr<MoEOverlayReturnRows> output_rows;
-            std::vector<MappedCPUFollowerLayer> layers;
-        };
-
-        /** @brief Concurrent endpoint set for one exact ticket row geometry. */
-        struct MappedGPUFollowerShape
-        {
-            int physical_rows = 0;
-            std::vector<std::unique_ptr<MappedGPUFollowerEndpoint>> endpoints;
-        };
-
-        std::unique_ptr<ComputeGraph> graph;
-        DeviceGraphExecutor::RetainedMultiDeviceExecutionPlan
-            execution_plan; ///< Setup-resolved immutable heterogeneous host schedule.
-        /**
-         * Runner-owned workspace shared by all mutually exclusive graph
-         * families.  Keeping a shared lifetime here ensures cached stages lose
-         * their embedded pointers before the final runner owner releases the
-         * physical block.
-         */
-        std::shared_ptr<WorkspaceAllocator> workspace_allocator;
-        std::vector<std::shared_ptr<TensorBase>> tensor_lifetimes;
-        ParticipantGraphFamilyRole role = ParticipantGraphFamilyRole::Main;
-        int mtp_graph_depth = -1;
-        int row_capacity = 0;
-        std::vector<int> source_layers;
-        std::vector<std::shared_ptr<MappedLaneAuthority>> mapped_lane_authorities;
-        std::vector<MappedGPUFollowerShape> mapped_gpu_shapes;
-        std::vector<std::unique_ptr<MappedCPUFollowerEndpoint>>
-            mapped_cpu_endpoints;
-
-        /** @return Whether this family uses authenticated mapped activation epochs. */
-        [[nodiscard]] bool usesMappedActivationEpochs() const noexcept
-        {
-            return !mapped_lane_authorities.empty();
-        }
-
-        /** @return Exact captured row specialization, or null if not planned. */
-        [[nodiscard]] MappedGPUFollowerShape *mappedShapeForRows(
-            int physical_rows) noexcept
-        {
-            const auto found = std::find_if(
-                mapped_gpu_shapes.begin(),
-                mapped_gpu_shapes.end(),
-                [physical_rows](const auto &shape)
-                {
-                    return shape.physical_rows == physical_rows;
-                });
-            return found == mapped_gpu_shapes.end() ? nullptr : &*found;
-        }
-    };
-
-    /**
-     * @brief Durable execution state and inference boundary for one follower GPU.
-     *
-     * Every retained row shape and graph family for one participant shares the
-     * same runtime table, epoch ticket, route scratch, and exact worker stream.
-     * The placement-policy authority is orthogonal: a heterogeneous host
-     * controller publishes this device state through its retained publisher,
-     * while an all-GPU controller additionally supplies a mapped fabric
-     * binding. A mapped follower has already observed its exact terminal event
-     * before its MPI command can complete, so it publishes an immutable
-     * generation receipt instead of recording a late event on a mutable shared
-     * inference stream.
-     */
-    struct MoEOverlayParticipantGraphRunner::ParticipantGpuRuntime final
-        : public IMoEOverlayDeviceInferenceBoundary,
-          public IMoEOverlayDeviceInitialRuntimePublisher
-    {
-        int participant_id = -1;
-        DeviceId device = DeviceId::invalid();
-        std::uint32_t domain_participant_id = 0u;
-        std::uint32_t domain_participant_count = 0u;
-        /** Frozen policy-authority locus; execution state is always on device. */
-        MoEOverlayAuthorityExecutionKind authority_execution =
-            MoEOverlayAuthorityExecutionKind::Unresolved;
-        /** Device-policy receipt lane; absent for host-resident authority. */
-        std::optional<MoEOverlayDeviceControllerParticipantBinding>
-            controller_binding;
-        IWorkerGPUContext *worker = nullptr;
-        std::shared_ptr<DeviceMoESerialRouteScratchArena> route_scratch;
-        std::shared_ptr<DeviceMoEOverlayEpochArena> epoch_arena;
-        std::unique_ptr<DeviceMoERuntimeTable> runtime_table;
-        std::vector<std::uint8_t> initialized_layers;
-        /** Exact stream on which graph construction published initial banks. */
-        void *runtime_publication_stream = nullptr;
-        /** Preallocated join from graph-build publication to controller work. */
-        std::shared_ptr<void> initial_runtime_source_ready_event;
-        /** Durable completion edge for an idempotent replacement controller. */
-        std::shared_ptr<void> initial_runtime_published_event;
-        void *initial_runtime_finalization_stream = nullptr;
-        bool initial_runtime_published = false;
-        /** Shared finite relay graph launched ahead of follower inference. */
-        std::shared_ptr<MappedTransferProgressEpoch>
-            transfer_progress_epoch;
-
-        /** Exact serial submission/completion receipt for this follower. */
-        MoEOverlayInferenceBoundaryReceipt inference_boundary_receipt;
-
-        /** @copydoc IMoEOverlayDeviceInitialRuntimePublisher::publishMoEOverlayDeviceInitialRuntime */
-        [[nodiscard]] bool publishMoEOverlayDeviceInitialRuntime(
-            void *controller_stream) override
-        {
-            if (!device.is_gpu() || !worker || !runtime_table ||
-                !runtime_publication_stream || !controller_stream ||
-                !initial_runtime_source_ready_event ||
-                !initial_runtime_published_event ||
-                initialized_layers.size() !=
-                    static_cast<std::size_t>(runtime_table->layerCount()) ||
-                std::any_of(
-                    initialized_layers.begin(),
-                    initialized_layers.end(),
-                    [](std::uint8_t initialized)
-                    {
-                        return initialized == 0u;
-                    }))
-            {
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Follower initial "
-                    "runtime publication is incomplete for participant "
-                    << participant_id);
-                return false;
-            }
-
-            IBackend *const backend = getBackendFor(device);
-            if (!backend)
-                return false;
-            const auto edge = DeviceEventEdge::at(
-                                  DeviceTimelinePoint::
-                                      MoEOverlayInitialRuntimeReady)
-                                  .from(
-                                      DeviceTimelineRole::
-                                          MoEOverlayRuntimePublication);
-            if (initial_runtime_published)
-            {
-                return initial_runtime_finalization_stream &&
-                    edge.to(DeviceTimelineRole::MoERebalanceMaintenance)
-                        .enqueueWait(
-                            *backend,
-                            device,
-                            initial_runtime_published_event.get(),
-                            initial_runtime_finalization_stream,
-                            controller_stream);
-            }
-
-            if (!edge.publish(
-                    *backend,
-                    device,
-                    initial_runtime_source_ready_event.get(),
-                    runtime_publication_stream) ||
-                !edge.to(DeviceTimelineRole::MoEOverlayRuntimePublication)
-                     .enqueueWait(
-                         *backend,
-                         device,
-                         initial_runtime_source_ready_event.get(),
-                         runtime_publication_stream,
-                         controller_stream) ||
-                !edge.publish(
-                    *backend,
-                    device,
-                    initial_runtime_published_event.get(),
-                    controller_stream))
-            {
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Follower could not "
-                    "order its complete initial runtime onto the controller stream for participant "
-                    << participant_id);
-                return false;
-            }
-
-            initial_runtime_finalization_stream = controller_stream;
-            initial_runtime_published = true;
-            PerfStatsCollector::addCounter(
-                "moe_overlay_controller",
-                "initial_runtime_publications",
-                1.0,
-                "model_setup",
-                device.toString(),
-                {{"participant", std::to_string(participant_id)},
-                 {"source", "mapped_follower_graph_family"},
-                 {"ordering", "event_wait"},
-                 {"blocking", "false"}});
-            return true;
-        }
-
-        /** @copydoc IMoEOverlayDeviceInferenceBoundary::enqueueMoEOverlayDeviceInferenceBoundary */
-        MoEOverlayInferenceBoundaryStatus
-        enqueueMoEOverlayDeviceInferenceBoundary(
-            void *maintenance_stream,
-            MoEOverlayInferenceBoundaryRequest request) override
-        {
-            if (!device.is_gpu() || !worker || !maintenance_stream)
-            {
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Follower controller "
-                    "boundary has no exact GPU worker or maintenance stream for participant "
-                    << participant_id);
-                return MoEOverlayInferenceBoundaryStatus::Failed;
-            }
-
-            const auto receipt =
-                inference_boundary_receipt.consumeLatestCompleted();
-            if (receipt.newerSubmissionInFlight())
-            {
-                /*
-                 * The participant-local RCU bank can overlap physical
-                 * preparation with a reader, but the topology-wide decision
-                 * graph cannot begin from a completed generation on one GPU
-                 * while another GPU is still executing a newer sparse
-                 * transaction. The leader's mapped fan-in waits can otherwise
-                 * enter a cycle with that transaction's dispatch/return waits.
-                 * Defer only maintenance; the inference producer remains
-                 * completely untouched and publishes the exact receipt when
-                 * its retained terminal is observed.
-                 */
-                PerfStatsCollector::addCounter(
-                    "moe_overlay_controller",
-                    "follower_inference_boundary_deferrals",
-                    1.0,
-                    "maintenance",
-                    device.toString(),
-                    {{"participant", std::to_string(participant_id)},
-                     {"boundary", request.name()},
-                     {"submitted_generation",
-                      std::to_string(receipt.submitted_generation)},
-                     {"completed_generation",
-                      std::to_string(receipt.completed_generation)},
-                     {"reason", "latest_sparse_transaction_in_flight"},
-                     {"blocking_inference", "false"}});
-                return MoEOverlayInferenceBoundaryStatus::Deferred;
-            }
-            if (!receipt.hasCompletedBoundary())
-            {
-                /* No request has acquired this participant's reader yet. */
-                PerfStatsCollector::addCounter(
-                    "moe_overlay_controller",
-                    "follower_inference_boundaries_without_prior_reader",
-                    1.0,
-                    "maintenance",
-                    device.toString(),
-                    {{"participant", std::to_string(participant_id)},
-                     {"blocking", "false"}});
-                return MoEOverlayInferenceBoundaryStatus::Submitted;
-            }
-
-            /*
-             * The completed receipt is stronger than another stream event: the
-             * fixed transaction terminal was already queried successfully and
-             * its captured release kernel has finished.  The generation check
-             * above also proves that no newer follower transaction is live.
-             * Never append a fresh event to the shared follower stream here,
-             * because that event could retarget the completed boundary to work
-             * submitted after this maintenance epoch was admitted.
-             */
-
-            PerfStatsCollector::addCounter(
-                "moe_overlay_controller",
-                "follower_inference_boundary_receipts_consumed",
-                1.0,
-                "maintenance",
-                device.toString(),
-                {{"participant", std::to_string(participant_id)},
-                 {"boundary", request.name()},
-                 {"completed_generation",
-                  std::to_string(receipt.completed_generation)},
-                 {"fresh_completion",
-                  receipt.fresh_completion ? "true" : "false"},
-                 {"newer_submission_in_flight",
-                  "false"},
-                 {"stream_edge", "completed_transaction_receipt"},
-                 {"blocking", "false"},
-                 {"host_epoch_mirror", "false"}});
-            return MoEOverlayInferenceBoundaryStatus::Submitted;
-        }
-
-        /** @copydoc IMoEOverlayDeviceInferenceBoundary::installMoEOverlayTransferProgressEpoch */
-        bool installMoEOverlayTransferProgressEpoch(
-            std::shared_ptr<MappedTransferProgressEpoch> epoch) override
-        {
-            if (!epoch || !device.is_gpu() || epoch->device() != device)
-            {
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Rejected a retained transfer epoch with mismatched follower ownership for participant "
-                    << participant_id);
-                return false;
-            }
-            if (transfer_progress_epoch && transfer_progress_epoch != epoch)
-            {
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Rejected replacement of an installed retained transfer epoch for participant "
-                    << participant_id);
-                return false;
-            }
-            transfer_progress_epoch = std::move(epoch);
-            return true;
-        }
-    };
-
-    WeightPlan buildMoEOverlayParticipantWeightPlan(
-        const ModelContext &model_context,
-        const MoEExpertOverlayExecutionPlan &execution_plan,
-        const MoEExpertOwnerMap &owner_map,
-        const MoEExpertOwnerParticipant &participant)
-    {
-        InferenceStrategy strategy;
-        strategy.mode = WeightInferenceMode::SingleDevice;
-        strategy.model_id = ModelContextId{
-            reinterpret_cast<uint64_t>(&model_context)};
-        strategy.devices = {participant.device};
-
-        WeightPlan plan(
-            strategy,
-            PhysicalMemoryOwner::RoutedExpertWeights);
-        const auto &loader = model_context.concreteLoader();
-        const auto &rank = execution_plan.currentRankPlan();
-        const auto residency =
-            participantResidencyCategory(rank, participant.device);
-
-        for (int layer = 0; layer < model_context.totalBlockCount(); ++layer)
-        {
-            std::vector<int> experts = owner_map.expertsForParticipant(
-                layer, participant.participant_id);
-            std::sort(experts.begin(), experts.end());
-            experts.erase(
-                std::unique(experts.begin(), experts.end()), experts.end());
-            if (experts.empty())
+            if (!participant.device.is_gpu())
                 continue;
-
-            for (const auto &parent : kExpertParents)
-            {
-                const std::string name = parentName(layer, parent.suffix);
-                const auto shape = loader.getTensorShape(name);
-                if (!shape || shape->size() != 3u)
-                {
-                    throw std::runtime_error(
-                        "MoE overlay participant weight plan requires a 3-D "
-                        "expert parent: " +
-                        name);
-                }
-                if (std::any_of(
-                        experts.begin(), experts.end(),
-                        [expert_count = (*shape)[2]](int expert)
-                        {
-                            return expert < 0 ||
-                                   static_cast<size_t>(expert) >= expert_count;
-                        }))
-                {
-                    throw std::runtime_error(
-                        "MoE overlay participant owner map names an expert "
-                        "outside tensor geometry for " +
-                        name);
-                }
-
-                WeightRequirement requirement;
-                requirement.canonical_name = name;
-                requirement.required = true;
-                requirement.role = parent.role;
-                requirement.derivation = WeightDerivationKind::ExpertSlice;
-                requirement.layer = layer;
-                requirement.target_device = participant.device;
-                requirement.lookup_device = DeviceId::cpu();
-                requirement.bypass_tensor_parallel = true;
-                requirement.residency_category = residency;
-                requirement.overlay_domain = participant.domain_name;
-                requirement.overlay_participant_index =
-                    participant.domain_participant_index;
-                requirement.overlay_participant_world_rank =
-                    participant.world_rank_known
-                        ? participant.world_rank
-                        : -1;
-                requirement.host_policy = participant.device.is_gpu()
-                                              ? WeightHostPolicy::
-                                                    RequiredUntilPreparedOrTransferred
-                                              : WeightHostPolicy::
-                                                    RequiredForCPUExecution;
-                requirement.expected_prepared_kind =
-                    PreparedWeightKind::MoeExpertSlab;
-                requirement.slice.source_rows = (*shape)[0];
-                requirement.slice.source_cols = (*shape)[1];
-                requirement.slice.row_count = (*shape)[0];
-                requirement.slice.col_count = (*shape)[1];
-                requirement.slice.expert_start =
-                    static_cast<size_t>(experts.front());
-                requirement.slice.expert_count = experts.size();
-                requirement.slice.expert_ids = experts;
-                requirement.slice.inner_is_presliced = true;
-                plan.add(std::move(requirement));
-            }
+            if (!participant.world_rank_known || participant.world_rank < 0)
+                throw std::invalid_argument(
+                    "Mapped follower GPU ownership requires original GPU rank identity");
+            if (participant.world_rank != world_rank)
+                continue;
+            expected_fabric.push_back(participant.participant_id);
+            if (participant.domain_name != plan.continuation_domain)
+                expected_followers.push_back(participant.participant_id);
+            else if (ownership == MoEOverlayParticipantGraphOwnership::ExpertOnlyRank)
+                throw std::invalid_argument(
+                    "Expert-only follower rank cannot own a continuation GPU endpoint");
         }
 
-        /*
-         * Current residency is data, not graph topology. An automatically
-         * filled higher-priority tier may leave this declared endpoint empty
-         * at epoch one, while a later economical promotion/demotion can still
-         * publish experts into its preallocated shadow bank. Return a valid
-         * empty plan so the caller can retain the endpoint graph without
-         * materializing nonexistent initial payloads.
-         */
-        return plan;
+        // Equality after duplicate rejection permits arbitrary catalog order,
+        // but never treats an arbitrary subset as a valid ownership projection.
+        const auto sorted_unique = [](std::span<const int> ids)
+        {
+            std::vector<int> result(ids.begin(), ids.end());
+            std::sort(result.begin(), result.end());
+            if ((!result.empty() && result.front() < 0) ||
+                std::adjacent_find(result.begin(), result.end()) != result.end())
+                throw std::invalid_argument(
+                    "Mapped follower GPU ownership has a negative or duplicate participant ID");
+            return result;
+        };
+        if (sorted_unique(fabric_local_ids) != sorted_unique(expected_fabric))
+            throw std::invalid_argument(
+                "Mapped controller-fabric membership differs from original local GPU owners");
+        if (sorted_unique(follower_gpu_ids) != sorted_unique(expected_followers))
+            throw std::invalid_argument(
+                "Mapped follower GPU membership differs from original non-continuation GPU owners");
     }
 
     MoEOverlayParticipantGraphRunner::MoEOverlayParticipantGraphRunner(
         MoEOverlayParticipantGraphRunnerConfig config)
         : config_(std::move(config))
     {
+        if (config_.ownership != MoEOverlayParticipantGraphOwnership::ExpertOnlyRank &&
+            config_.ownership != MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary)
+            throw std::invalid_argument("Participant graph has an invalid original ownership scope");
         if (!config_.model_context || !config_.mpi_context ||
             !config_.placement_plan)
         {
@@ -825,6 +153,29 @@ namespace llaminar2
                 "overlay.graph.resolve_families");
             resolveGraphFamilies();
         }
+        if (config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary)
+        {
+            // The exact roster must exist before any graph/event creator. The
+            // later publisher borrows this SAME state, never another protocol.
+            rank_local_publication_state_ = std::make_unique<RankLocalPublicationState>(
+                inferenceTransactionProtocolConfig());
+            if (!config_.rank_batch_transport_registry)
+                throw std::logic_error("Original rank-local protocol has no cold mapped transport registry");
+            original_native_slot_geometry_ = config_.rank_batch_transport_registry->originalNativeSlotGeometryFor(
+                transaction_topology_identity_.source_world_rank,
+                transaction_topology_identity_.target_world_rank,
+                admitted_rank_local_endpoint_ids_);
+            if (original_native_slot_geometry_)
+            {
+                const auto domain = rank_local_publication_state_->originalSlotDomain();
+                if (*original_native_slot_geometry_ != domain->geometry())
+                    throw std::logic_error("Original native channel geometry differs from its sole protocol roster");
+                config_.rank_batch_transport_registry->bindOriginalNativeSlotsFor(domain,
+                    transaction_topology_identity_.source_world_rank,
+                    transaction_topology_identity_.target_world_rank,
+                    admitted_rank_local_endpoint_ids_);
+            }
+        }
         {
             /*
              * Every native follower graph on one GPU draws from the same
@@ -848,6 +199,16 @@ namespace llaminar2
                  participantDevices(local_participants_))
             {
                 if (!device.is_gpu())
+                    continue;
+                if (config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary &&
+                    std::none_of(local_participants_.begin(), local_participants_.end(),
+                        [&](const auto *participant)
+                        {
+                            return participant->device == device &&
+                                std::binary_search(admitted_rank_local_endpoint_ids_.begin(),
+                                                   admitted_rank_local_endpoint_ids_.end(),
+                                                   participant->participant_id);
+                        }))
                     continue;
                 const std::size_t admitted_graph_bytes =
                     memory_authority->plannedBytes(
@@ -880,6 +241,14 @@ namespace llaminar2
                 "overlay.graph.prepare_participant_weights");
             prepareParticipantWeights();
         }
+        // Participant weights are complete before any expert graph is declared.
+        // Establish original context/source identity here, not from a lazy builder.
+        {
+            std::string error;
+            if (!config_.participant_residency->admitInitialJointGraphSources(
+                    config_.model_context, &error))
+                throw std::runtime_error("Participant CPU joint cold graph admission failed: " + error);
+        }
         {
             ScopedWeightLoadDetailTimer timer(
                 "overlay.graph.create_device_contexts");
@@ -903,8 +272,8 @@ namespace llaminar2
         main_spec.row_capacity = config_.max_graph_activation_rows;
         main_spec.source_layers.reserve(
             static_cast<size_t>(main_layer_count_));
-        for (int layer = 0; layer < main_layer_count_; ++layer)
-            main_spec.source_layers.push_back(layer);
+        for (int row = 0; row < main_layer_count_; ++row)
+            main_spec.source_layers.push_back(transaction_graph_family_.first_model_layer + row);
         {
             ScopedWeightLoadDetailTimer timer(
                 "overlay.graph.build_main_family");
@@ -957,11 +326,46 @@ namespace llaminar2
                     std::to_string(participant_id));
             }
         }
+        {
+            // Continuation construction may defer its graph declarations until
+            // this auxiliary owner is available. Prepared weights are already
+            // complete on every local participant, including retained dormant
+            // MTP layers. Publish those exact registry-owned banks before the
+            // whole-cohort readiness check; building a graph is not a required
+            // side effect of physical residency admission.
+            const auto manager = config_.model_context->concreteWeightManager();
+            std::string error;
+            if (!manager ||
+                !config_.participant_residency->bindOriginalPreparedContext(
+                    config_.model_context,
+                    config_.participant_residency->projectionPreparation(),
+                    &error) ||
+                !config_.participant_residency->finalizeInitialBanksFromPreparedRegistry(
+                    manager->expertGemmRegistry(), &error))
+            {
+                throw std::runtime_error(
+                    "Participant retained graph family initial prepared residency finalization failed: " +
+                    (error.empty() ? std::string("missing original prepared engine registry") : error));
+            }
+        }
         if (!config_.participant_residency->allInitialBanksReady())
         {
+            std::string deficits;
+            for (const auto &bank :
+                 config_.participant_residency->incompleteInitialBanks())
+            {
+                deficits += " participant=" + std::to_string(bank.participant_id) +
+                    " device=" + bank.device.toString() + " missing_layers=";
+                for (const int layer : bank.missing_layers)
+                    deficits += std::to_string(layer) + ",";
+                if (bank.publication_pending)
+                    deficits += "publication_pending";
+            }
             throw std::runtime_error(
-                "Participant retained graph families completed construction before every local initial prepared residency bank became ready");
+                "Participant retained graph families completed construction before every local initial prepared residency bank became ready:" +
+                deficits);
         }
+        if(config_.model_context)config_.model_context->sealPreparedFollowerCaptureTerminals();
         releasePreparedSourceBytes();
 
         PerfStatsCollector::addCounter(
@@ -989,7 +393,9 @@ namespace llaminar2
     MoEOverlayParticipantGraphRunner::servingGraphPreparationKind()
         const noexcept
     {
-        if (local_participants_.empty())
+        if (local_participants_.empty() ||
+            (config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary &&
+             admitted_rank_local_endpoint_ids_.empty()))
             return ServingGraphPreparationKind::Unresolved;
 
         bool owns_gpu_endpoint = false;
@@ -1016,8 +422,8 @@ namespace llaminar2
             std::shared_ptr<MappedTransferProgressEpoch> epoch)
     {
         if (!epoch || !epoch->device().is_gpu() ||
-            serving_graph_family_lifecycle_ ==
-                ServingGraphFamilyLifecycle::Sealed)
+            serving_graph_family_lifecycle_ !=
+                ServingGraphFamilyLifecycle::Built)
         {
             LOG_ERROR(
                 "[MoEOverlayParticipantGraphRunner] Transfer-progress epoch installation requires one local GPU before follower graph sealing");
@@ -1067,6 +473,97 @@ namespace llaminar2
             }
         }
         return true;
+    }
+
+    void MoEOverlayParticipantGraphRunner::bindOriginalPooledSourceFamily(
+        std::shared_ptr<qwen4exp::PooledImmutableRetainedParticipants> original,
+        std::vector<RetainedForwardSourceDefinition> definitions)
+    {
+        if (!original || definitions.empty() || config_.ownership != MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary)
+            throw std::invalid_argument("Expert storage family requires its actual original Rank source");
+        original->requireCurrent();
+        for (const auto& definition : definitions) definition.requireCurrent();
+        if (original_pooled_participants_) {
+            if (original_pooled_participants_ != original ||
+                original_pooled_participants_.owner_before(original) || original.owner_before(original_pooled_participants_))
+                throw std::invalid_argument("Expert storage family changed its original source owner");
+            const bool same = original_pooled_source_family_.size() == definitions.size() &&
+                std::all_of(original_pooled_source_family_.begin(),original_pooled_source_family_.end(),[&](const auto& prior) {
+                    return std::any_of(definitions.begin(),definitions.end(),[&](const auto& current) {
+                        return prior.graph_identity == current.graph_identity && prior.source == current.source &&
+                            !prior.source.owner_before(current.source) && !current.source.owner_before(prior.source) &&
+                            prior.signature == current.signature && prior.role == current.role && prior.physical_rows == current.physical_rows &&
+                            prior.topology_generation == current.topology_generation && prior.capture_variant_signature == current.capture_variant_signature;
+                    });
+                });
+            if (same) return;
+            requireColdSourceAliasRefresh(serving_graph_family_lifecycle_);
+            if (serving_graph_family_lifecycle_ == ServingGraphFamilyLifecycle::Sealed) {
+                std::vector<qwen4exp::PooledImmutableRetainedParticipants::OriginalExpertSourceBinding> bindings;
+                const auto stage = [&](const CachedParticipantGraph* family) {
+                    if (!family) return;
+                    for (const auto& shape : family->mapped_gpu_shapes) for (const auto& endpoint : shape.endpoints) {
+                        if (!endpoint || !original->hasOriginalExpertOwner(endpoint->device)) continue;
+                        bindings.push_back({endpoint->device,endpoint->graph.get(),retainedExpertSourceVariants(definitions,
+                            family->role == ParticipantGraphFamilyRole::MTPDraft,shape.physical_rows)});
+                    }
+                };
+                stage(main_graph_.get());
+                for (const auto& sidecar : mtp_sidecar_graphs_) stage(sidecar.get());
+                original->refreshOriginalExpertSourceVariants(bindings);
+            }
+        }
+        original_pooled_source_family_ = std::move(definitions);
+        original_pooled_participants_ = std::move(original);
+    }
+
+    void MoEOverlayParticipantGraphRunner::cancelOriginalPooledSource(const std::function<void()>& cancellation,
+        std::mutex& failure_mutex,std::exception_ptr& failure) noexcept
+    {
+        if (!cancellation) return;
+        try { cancellation(); }
+        catch (...) {
+            // Invoke outside this metadata lock: the original service/channel
+            // authority owns its own short mapped-publication locks and never
+            // waits for an expert worker or native terminal here.
+            std::lock_guard lock(failure_mutex);
+            if (!failure) failure = std::current_exception();
+        }
+    }
+
+    void MoEOverlayParticipantGraphRunner::bindOriginalPooledSourceCancellation(std::function<void()> cancellation)
+    {
+        if (!original_pooled_participants_) return;
+        if (!cancellation)
+            throw std::invalid_argument("Expert storage execution requires its original Rank source cancellation");
+        // Rank replaces this only when its prior source invocation has crossed
+        // the existing complete native/channel retirement frontier. Enqueued
+        // original worker jobs never observe a concurrent request rebind.
+        original_pooled_source_cancellation_ = std::make_shared<const std::function<void()>>(std::move(cancellation));
+    }
+
+    void MoEOverlayParticipantGraphRunner::retireOriginalPooledStorageAttachments()
+    {
+        if (!original_pooled_participants_) return;
+        const auto retire = [&](CachedParticipantGraph* family) {
+            if (!family) return;
+            for (auto& shape : family->mapped_gpu_shapes) for (auto& endpoint : shape.endpoints) {
+                if (!endpoint || !original_pooled_participants_->hasOriginalExpertOwner(endpoint->device)) continue;
+                auto* worker = participantWorkerContext(endpoint->device);
+                if (!worker || worker->ownsCurrentThread())
+                    throw std::logic_error("Expert storage retirement requires its original off-worker owner");
+                worker->submitAndWait([&] {
+                    endpoint->cache.reset(DeviceGraphExecutor::GraphSegmentCache::StreamResetPolicy::Preserve);
+                });
+            }
+        };
+        retire(main_graph_.get());
+        for (auto& sidecar : mtp_sidecar_graphs_) retire(sidecar.get());
+        original_pooled_source_family_.clear();
+        // Every original worker FIFO and native parent has drained above. The
+        // callback owns no runner/model back-reference and dies only now.
+        original_pooled_source_cancellation_ = {};
+        original_pooled_participants_.reset();
     }
 
     bool MoEOverlayParticipantGraphRunner::
@@ -1124,8 +621,14 @@ namespace llaminar2
             return false;
         }
 
-        if (serving_graph_family_lifecycle_ ==
-            ServingGraphFamilyLifecycle::Sealed)
+        const auto require_original_source_associations = [&] {
+            if (!original_pooled_participants_) return;
+            for (const auto& definition : original_pooled_source_family_)
+                if (definition.source) original_pooled_participants_->requireInvocation(*definition.source);
+        };
+
+        if (serving_graph_family_lifecycle_ !=
+            ServingGraphFamilyLifecycle::Built)
         {
             for (const CachedParticipantGraph *family : families)
             {
@@ -1145,6 +648,7 @@ namespace llaminar2
                     }
                 }
             }
+            require_original_source_associations();
             return true;
         }
 
@@ -1194,8 +698,27 @@ namespace llaminar2
                                 "Mapped follower could not resolve its final native capture owner");
                         }
 
-                        const auto branch_factory =
-                            branch_factory_for(endpoint->device);
+                        auto branch_factory = branch_factory_for(endpoint->device);
+                        if (original_pooled_participants_ && original_pooled_participants_->hasOriginalExpertOwner(endpoint->device)) {
+                            const auto original = original_pooled_participants_->originalParticipant(endpoint->device);
+                            const auto actual = GPUDeviceContextPool::instance().retainExistingPreparedContext(endpoint->device,original.memory());
+                            original.requireWorker(actual.worker());
+                            if (actual.worker().get() != worker || actual.generation() != original.generation())
+                                throw std::invalid_argument("Expert storage parent changed its original worker/PMA generation");
+                            auto sources = retainedExpertSourceVariants(original_pooled_source_family_,
+                                family->role == ParticipantGraphFamilyRole::MTPDraft,shape.physical_rows);
+                            if (!sources.empty()) {
+                                original_pooled_participants_->bindOriginalExpertSourceVariants(endpoint->device,*endpoint->graph,sources);
+                                const auto source = sources.front();
+                                branch_factory.source_definition_boundary = [source](const std::string&,void*,LocalTPCaptureSourceDefinition& handoff) {
+                                    source->requireCurrentDefinition();
+                                    if (handoff.publication || handoff.domain != source->definition().domain)
+                                        throw std::invalid_argument("Expert storage capture changed its original source-family definition");
+                                    handoff.result = source;
+                                    return true;
+                                };
+                            }
+                        }
                         bool materialized = false;
                         worker->submitAndWait(
                             [&]()
@@ -1331,6 +854,7 @@ namespace llaminar2
             return false;
         }
 
+        require_original_source_associations();
         serving_graph_family_lifecycle_ =
             ServingGraphFamilyLifecycle::Sealed;
         PerfStatsCollector::addCounter(
@@ -1371,12 +895,16 @@ namespace llaminar2
             std::make_shared<MoEExpertOverlayExecutionPlan>(
                 buildMoEExpertOverlayExecutionPlan(
                     *runtime_plan_, config_.mpi_context->world_size()));
-        if (!execution_plan_->currentRankPlan()
-                 .usesExpertTransactionFollower())
+        const auto &rank_plan = execution_plan_->currentRankPlan();
+        const bool owns_original_protocol =
+            config_.ownership == MoEOverlayParticipantGraphOwnership::ExpertOnlyRank
+                ? rank_plan.usesExpertTransactionFollower()
+                : rank_plan.ownsTransactionAuthority();
+        if (!owns_original_protocol)
         {
             throw std::invalid_argument(
-                "Only an expert-only transaction follower may use the "
-                "retained participant graph runner; resolved execution kind=" +
+                "Retained expert ownership disagrees with its original "
+                "rank transaction role; resolved execution kind=" +
                 std::string(toString(
                     execution_plan_->currentRankPlan().execution_kind)));
         }
@@ -1387,13 +915,17 @@ namespace llaminar2
             throw std::invalid_argument(
                 "MoE overlay participant runner received an invalid residency snapshot");
         }
-        const MoEExpertOwnerMap configured_owner_map =
-            MoEExpertOwnerMap::build(*config_.placement_plan);
+        const auto configured_participant_projection = MoEExpertOwnerMap::declaredParticipants(
+            *config_.placement_plan,{.reject_tensor_sharded_domains=false});
         const auto &published_participants =
-            snapshot->owner_map.participants();
+            snapshot->originalOwnerMap().participants();
         const auto &configured_participants =
-            configured_owner_map.participants();
+            configured_participant_projection;
         const bool same_topology =
+            snapshot->placement_plan->first_model_layer ==
+                config_.placement_plan->first_model_layer &&
+            snapshot->placement_plan->placementLayerCapacity() ==
+                config_.placement_plan->placementLayerCapacity() &&
             published_participants.size() == configured_participants.size() &&
             std::equal(
                 published_participants.begin(),
@@ -1418,11 +950,30 @@ namespace llaminar2
             throw std::invalid_argument(
                 "MoE overlay participant runner authority topology differs from its graph plan");
         }
-        owner_map_ = std::make_unique<MoEExpertOwnerMap>(snapshot->owner_map);
+        owner_map_ = snapshot->jointOwnerMap();
+        if(!owner_map_)owner_map_=std::make_shared<const MoEExpertOwnerMap>(snapshot->originalOwnerMap());
+        if (config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary)
+        {
+            const auto admitted = MoEOverlayHostServiceContract::resolveAdmitted(
+                *config_.placement_plan, *owner_map_, *config_.mpi_context);
+            for (const int id : admitted.externalParticipants())
+            {
+                const auto *participant = owner_map_->participantForId(id);
+                if (participant && participant->world_rank_known &&
+                    participant->world_rank == config_.mpi_context->rank() &&
+                    participant->device.is_gpu())
+                    admitted_rank_local_endpoint_ids_.push_back(id);
+            }
+            std::sort(admitted_rank_local_endpoint_ids_.begin(),
+                      admitted_rank_local_endpoint_ids_.end());
+        }
         for (const auto &participant : owner_map_->participants())
         {
             if (participant.world_rank_known &&
-                participant.world_rank == config_.mpi_context->rank())
+                participant.world_rank == config_.mpi_context->rank() &&
+                (config_.ownership == MoEOverlayParticipantGraphOwnership::ExpertOnlyRank ||
+                 (participant.domain_name != config_.placement_plan->continuation_domain &&
+                  participant.device.is_gpu())))
             {
                 local_participants_.push_back(&participant);
             }
@@ -1450,18 +1001,19 @@ namespace llaminar2
                 std::to_string((*duplicate)->participant_id));
         }
 
-        std::vector<int> resolved_local_ids;
-        resolved_local_ids.reserve(local_participants_.size());
-        for (const auto *participant : local_participants_)
-            resolved_local_ids.push_back(participant->participant_id);
-        if (config_.participant_residency->initialEpoch() != snapshot->epoch ||
-            config_.participant_residency->localParticipantIds() !=
-                resolved_local_ids)
+        if (config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary)
         {
-            throw std::invalid_argument(
-                "MoE overlay participant runner prepared-bank registry differs "
-                "from the published rank topology or initial epoch");
+            std::vector<DeviceId> devices;
+            for (const auto *participant : local_participants_)
+            {
+                if (std::find(devices.begin(), devices.end(), participant->device) != devices.end())
+                    throw std::invalid_argument(
+                        "Rank-local expert endpoints require one original participant parent per physical GPU");
+                devices.push_back(participant->device);
+            }
         }
+        requireOriginalRankRegistry(*owner_map_, *config_.participant_residency,
+                                    config_.mpi_context->rank(), snapshot->epoch);
 
         /*
          * A RelayOnly rank intentionally owns no endpoint but must enter every
@@ -1503,7 +1055,9 @@ namespace llaminar2
                 config_.max_graph_activation_rows,
                 config_.max_decode_activation_rows,
                 config_.max_request_count,
-                config_.max_mtp_draft_depth);
+                config_.max_mtp_draft_depth).forRoutedLayerInterval(
+                    config_.placement_plan->first_model_layer,
+                    config_.placement_plan->placementLayerCapacity());
         main_layer_count_ = transaction_graph_family_.main_layer_count;
         mtp_source_layers_ = transaction_graph_family_.mtp_source_layers;
         routed_layer_capacity_ =
@@ -1533,22 +1087,31 @@ namespace llaminar2
             throw std::runtime_error(
                 "MoE participant graph has no routed-expert geometry");
         }
-        for (const int source_layer : mtp_source_layers_)
-        {
-            for (int expert = 0; expert < num_experts; ++expert)
-            {
-                if (owner_map_->ownerCountForExpert(
-                        source_layer, expert) != 1u)
-                {
-                    throw std::runtime_error(
-                        "MTP participant source layer " +
-                        std::to_string(source_layer) +
-                        " lacks an exact placement owner for expert " +
-                        std::to_string(expert));
-                }
-            }
-        }
+        // Source recipes precede preparation. A jointly owned expert has one
+        // logical placement and every original member's source rectangle;
+        // requiring a scalar whole owner would erase that distinction.
+        requireMoEOverlayMTPSourceCoverage(*owner_map_,
+            config_.participant_residency?config_.participant_residency->projectionPreparation().get():nullptr,
+            mtp_source_layers_,num_experts,config_.mpi_context->rank());
 
+        if (config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary)
+        {
+            std::vector<int> targets;
+            for (const auto &participant : owner_map_->participants())
+            {
+                if (participant.world_rank_known &&
+                    participant.world_rank == config_.mpi_context->rank() &&
+                    participant.device.is_gpu() &&
+                    participant.domain_name != config_.placement_plan->continuation_domain)
+                    targets.push_back(participant.participant_id);
+            }
+            std::sort(targets.begin(), targets.end());
+            transaction_topology_identity_ = makeMoEOverlayRankLocalInferenceTopologyIdentity(
+                *owner_map_, transaction_graph_family_,
+                config_.placement_plan->continuation_domain_spec.logical_root_participant,
+                targets);
+        }
+        else
         transaction_topology_identity_ =
             makeMoEOverlayInferenceTopologyIdentity(
                 *owner_map_,
@@ -1634,14 +1197,31 @@ namespace llaminar2
             arena_config.routing_top_k = routing_top_k;
             if (participant->device.is_cpu())
             {
+                const auto manager=config_.model_context->concreteWeightManager();
+                const auto memory=manager?manager->physicalMemoryAuthority():nullptr;
+                if(!memory) throw std::logic_error("CPU follower serial roots require the existing model PMA");
+                const auto &admission=requireCPUSerialExpertStorageAdmission(config_.cpu_serial_expert_storage,
+                    {memory->worldRank(),participant->device},participant->participant_id,participant->device);
+                arena_config.cpu_storage_layout=admission.envelope->project(config_.prefill_graph_row_capacity,
+                    config_.max_decode_activation_rows,config_.prefill_graph_row_shapes);
+                arena_config.row_capacity=arena_config.cpu_storage_layout->maximumRows();
+                arena_config.row_capacity_buckets.clear();
+                for(const auto &family:arena_config.cpu_storage_layout->families())
+                    arena_config.row_capacity_buckets.push_back(family.rows);
+                arena_config.physical_memory_authority=memory;
                 arena_config.cpu_canonical_route_storage =
                     MoELocalExpertSerialBufferArena::
                         CPUCanonicalRouteStoragePolicy::RetainSerialMaximum;
+                if(arena_config.cpu_storage_layout->jointRoutes())
+                    arena_config.cpu_canonical_route_storage=arena_config.cpu_storage_layout->jointRoutes()->isRoot()
+                        ?MoELocalExpertSerialBufferArena::CPUCanonicalRouteStoragePolicy::RetainSerialMaximum:
+                         MoELocalExpertSerialBufferArena::CPUCanonicalRouteStoragePolicy::Disabled;
                 arena_config.cpu_grouped_scratch_storage =
                     MoELocalExpertSerialBufferArena::
                         CPUGroupedScratchStoragePolicy::RetainSerialMaximum;
                 arena_config.num_experts = num_experts;
-                arena_config.expert_intermediate = expert_intermediate;
+                arena_config.expert_intermediate = arena_config.cpu_storage_layout->jointRoutes()
+                    ?arena_config.cpu_storage_layout->jointRoutes()->intermediate():expert_intermediate;
             }
             arena_config.logical_participant_id = participant->participant_id;
             arena_config.debug_name =
@@ -1715,26 +1295,24 @@ namespace llaminar2
         strategy.devices = participantDevices(local_participants_);
         WeightPlan plan(std::move(strategy));
         if (config_.prepared_weight_admission ==
-            PreparedWeightAdmission::AllocateCompleteSet)
+                PreparedWeightAdmission::AllocateCompleteSet &&
+            !local_participants_.empty())
         {
             ScopedWeightLoadDetailTimer timer(
                 "overlay.weights.build_plan");
-            for (const auto *participant : local_participants_)
-            {
-                if (!participant)
-                    continue;
-                const WeightPlan participant_plan =
-                    buildMoEOverlayParticipantWeightPlan(
-                        *config_.model_context,
-                        *execution_plan_,
-                        *owner_map_,
-                        *participant);
-                for (const auto &requirement :
-                     participant_plan.requirements())
-                {
-                    plan.add(requirement);
-                }
-            }
+            const auto original_preparation=config_.participant_residency->projectionPreparation();
+            if(!original_preparation && residency_authority_->snapshot()->jointOwnerMap())
+                throw std::runtime_error("CPU joint participant weights lost original admitted source preparation");
+            const auto preparation = (original_preparation?*original_preparation:
+                MoEExpertOverlayPreparationPlan::build(*runtime_plan_,config_.model_context->concreteLoader()))
+                .filteredForRank(execution_plan_->currentRankPlan())
+                .filteredForDevices(participantDevices(local_participants_));
+            if(preparation.jointOwnerMap() && preparation.jointOwnerMap().get()!=owner_map_.get())
+                throw std::runtime_error("CPU joint participant preparation replaced original source owner map");
+            const auto sources = preparation.sourceWeightPlan(
+                config_.model_context->concreteLoader(), plan.strategy().model_id);
+            for (const auto &requirement : sources.requirements())
+                plan.add(requirement);
         }
         const ModelContextId model_id = plan.strategy().model_id;
 
@@ -1784,7 +1362,8 @@ namespace llaminar2
                     device,
                     frozen_weights_.get(),
                     execution_plan_.get(),
-                    config_.prepared_weight_admission))
+                    config_.prepared_weight_admission,
+                    config_.participant_residency?config_.participant_residency->projectionPreparation():nullptr))
             {
                 throw std::runtime_error(
                     "Failed to prepare exact MoE overlay participant weights on " +
@@ -1882,14 +1461,12 @@ namespace llaminar2
             if (participant && participant->device.is_gpu())
                 expected_gpu_participants.push_back(participant->participant_id);
         }
-        std::sort(
-            expected_gpu_participants.begin(),
-            expected_gpu_participants.end());
         if (config_.device_controller_fabric)
         {
             const auto &layout = config_.device_controller_fabric->layout();
             const auto &header = layout.header;
             if (!layout.valid() ||
+                header.first_model_layer != transaction_graph_family_.first_model_layer ||
                 header.num_layers !=
                     static_cast<std::uint32_t>(runtime_layer_count) ||
                 header.num_experts !=
@@ -1898,15 +1475,15 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "Mapped follower GPU runtime geometry disagrees with the topology-wide controller fabric");
             }
-            auto fabric_participants =
-                config_.device_controller_fabric->localParticipantIds();
-            std::sort(
-                fabric_participants.begin(), fabric_participants.end());
-            if (expected_gpu_participants != fabric_participants)
-            {
+            const auto snapshot = residency_authority_->snapshot();
+            if (!snapshot || !snapshot->valid())
                 throw std::invalid_argument(
-                    "Mapped follower GPU participants differ from the local controller-fabric membership");
-            }
+                    "Mapped follower GPU ownership has no original residency snapshot");
+            requireMoEOverlayParticipantGPUOwnership(
+                *snapshot->placement_plan, snapshot->originalOwnerMap(),
+                config_.mpi_context->rank(), config_.ownership,
+                config_.device_controller_fabric->localParticipantIds(),
+                expected_gpu_participants);
         }
 
         for (const auto *participant : local_participants_)
@@ -2051,6 +1628,7 @@ namespace llaminar2
                         epoch_config.external_admission_lifetime =
                             controller_binding->lifetime;
                     }
+                    epoch_config.memory_authority = config_.model_context->concreteWeightManager()->physicalMemoryAuthority();
                     runtime->epoch_arena = std::make_shared<
                         DeviceMoEOverlayEpochArena>(
                         std::move(epoch_config));
@@ -2078,6 +1656,7 @@ namespace llaminar2
                                 runtime->route_scratch,
                             .overlay_epoch_arena = runtime->epoch_arena,
                             .overlay_epoch_ticket_slot = 0u,
+                            .first_model_layer = transaction_graph_family_.first_model_layer,
                         });
                 });
             if (!runtime->route_scratch || !runtime->epoch_arena ||
@@ -2150,29 +1729,11 @@ namespace llaminar2
         if (!frozen_weights_)
             return;
 
-        size_t released_bytes = 0;
-        for (const auto &binding : frozen_weights_->bindings())
-        {
-            auto tensor = binding.tensor_owner;
-            if (!tensor || tensor->is_view() ||
-                tensor->is_raw_data_released())
-            {
-                continue;
-            }
-            const size_t bytes = tensor->size_bytes();
-            try
-            {
-                tensor->release_host_weight_data();
-                released_bytes += bytes;
-            }
-            catch (const std::exception &error)
-            {
-                LOG_WARN(
-                    "[MoEOverlayParticipantGraphRunner] Could not release "
-                    << binding.identity.canonical_name << ": "
-                    << error.what());
-            }
-        }
+        const auto manager = config_.model_context->concreteWeightManager();
+        const auto *metadata = manager->weightMetadataRegistry();
+        if (!metadata)
+            throw std::logic_error("Participant source retirement requires its original weight metadata");
+        const auto released_bytes = retireMaterializedParticipantSources(*frozen_weights_, *metadata);
 
         PerfStatsCollector::addCounter(
             "moe_overlay_participant_graph",
@@ -2295,7 +1856,8 @@ namespace llaminar2
         const int local_world_rank = config_.mpi_context->rank();
         const int source_world_rank =
             execution_plan_->continuation_root_rank;
-        if (local_world_rank == source_world_rank)
+        if (local_world_rank == source_world_rank &&
+            config_.ownership != MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary)
         {
             throw std::logic_error(
                 "Remote ExpertOverlay participant graph cannot run on the continuation authority rank");
@@ -2433,23 +1995,23 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "Participant rank batch cannot bind an empty group");
             }
-            const std::string key =
-                makeMoEOverlayRankBatchChannelIdentity(
-                    tier_index,
-                    routed_domain_ordinal,
-                    source_world_rank,
-                    local_world_rank,
-                    participants);
+            const bool rank_local_endpoints = config_.ownership ==
+                MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary;
+            const std::string key = rank_local_endpoints
+                ? makeMoEOverlayRankLocalGPUChannelIdentity(
+                    tier_index, routed_domain_ordinal, source_world_rank, participants)
+                : makeMoEOverlayRankBatchChannelIdentity(
+                    tier_index, routed_domain_ordinal,
+                    source_world_rank, local_world_rank, participants);
             const auto existing =
                 rank_batch_transports_.find(key);
             if (existing != rank_batch_transports_.end())
                 return existing->second;
 
-            if (resolveMoEOverlayRankBatchTransportKind(
-                    *config_.mpi_context,
-                    source_world_rank,
-                    local_world_rank) ==
-                MoEOverlayRankBatchTransportKind::NodeLocalSharedRows)
+            if (rank_local_endpoints ||
+                resolveMoEOverlayRankBatchTransportKind(
+                    *config_.mpi_context, source_world_rank, local_world_rank) ==
+                    MoEOverlayRankBatchTransportKind::NodeLocalSharedRows)
             {
                 if (!config_.rank_batch_transport_registry)
                 {
@@ -2507,9 +2069,32 @@ namespace llaminar2
                     .device = participant->device,
                 });
             }
+            const auto *const continuation_participant =
+                owner_map_->participantForId(continuation_endpoint.participant_id);
+            const bool gpu_to_gpu_prefill_fp16 =
+                continuation_participant && continuation_participant->device.is_gpu() &&
+                !local_lanes.empty() &&
+                std::all_of(
+                    local_lanes.begin(),
+                    local_lanes.end(),
+                    [](const auto &lane) { return lane.device.is_gpu(); });
+            const bool all_overlay_participants_gpu =
+                owner_map_ && !owner_map_->participants().empty() &&
+                std::all_of(
+                    owner_map_->participants().begin(),
+                    owner_map_->participants().end(),
+                    [](const auto &p) { return p.device.is_gpu(); });
+            const bool gpu_decode_fixed_point_return =
+                gpu_to_gpu_prefill_fp16 &&
+                all_overlay_participants_gpu &&
+                config_.placement_plan &&
+                config_.placement_plan->observed_route_transport.has_value() &&
+                config_.placement_plan->observed_route_transport->decode ==
+                    MoEOverlayNodeLocalRouteTransport::MappedSparse;
             auto transport = createMoEOverlayRankBatchTransport(
                     MoEOverlayRankBatchTransportConfig{
                         .mpi_ctx = config_.mpi_context,
+                        .physical_memory_authority = config_.model_context->concreteWeightManager()->physicalMemoryAuthority(),
                         .source_world_rank = source_world_rank,
                         .target_world_rank = local_world_rank,
                         .workspace = std::move(wire_workspace),
@@ -2533,6 +2118,8 @@ namespace llaminar2
                         .activation_graph_families =
                             activation_graph_families,
                         .local_lanes = std::move(local_lanes),
+                        .enable_gpu_prefill_fp16_wire = gpu_to_gpu_prefill_fp16,
+                        .enable_gpu_decode_fixed_point_return = gpu_decode_fixed_point_return,
                     });
             rank_batch_transports_.emplace(key, transport);
             return transport;
@@ -2548,6 +2135,7 @@ namespace llaminar2
          * streams overlap instead of degenerating into submit/wait pairs.
          */
         const bool node_local_activation_epoch =
+            config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary ||
             resolveMoEOverlayRankBatchTransportKind(
                 *config_.mpi_context,
                 source_world_rank,
@@ -2589,7 +2177,11 @@ namespace llaminar2
                         participant->tier_idx !=
                             static_cast<int>(tier_index) ||
                         participant->domain_name != tier.domain ||
-                        participant->world_rank != local_world_rank)
+                        participant->world_rank != local_world_rank ||
+                        (config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary &&
+                         !std::binary_search(admitted_rank_local_endpoint_ids_.begin(),
+                                             admitted_rank_local_endpoint_ids_.end(),
+                                             participant->participant_id)))
                     {
                         continue;
                     }
@@ -2649,6 +2241,16 @@ namespace llaminar2
                     });
                 }
             }
+            if (bindings.empty() &&
+                config_.ownership == MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary &&
+                admitted_rank_local_endpoint_ids_.empty())
+            {
+                // The physical controller/storage roster remains owned. There
+                // is no expert-serving program or ticket endpoint to publish.
+                result->admitted_empty = true;
+                result->graph.reset();
+                return result;
+            }
             if (bindings.empty())
             {
                 throw std::runtime_error(
@@ -2658,30 +2260,20 @@ namespace llaminar2
             const auto first_arena =
                 serialCompactBufferArenaForParticipant(
                     *bindings.front().participant);
-            std::vector<int> row_shapes;
-            for (const auto &family : first_arena->families())
-            {
-                if (family.row_capacity == 0u ||
-                    family.row_capacity >
-                        static_cast<size_t>(row_capacity))
-                {
-                    continue;
-                }
-                if (family.row_capacity >
-                    static_cast<size_t>(
-                        std::numeric_limits<int>::max()))
-                {
-                    throw std::overflow_error(
-                        "Mapped ExpertOverlay follower row geometry exceeds int");
-                }
-                row_shapes.push_back(
-                    static_cast<int>(family.row_capacity));
-            }
-            if (row_shapes.empty() || row_shapes.back() != row_capacity)
-            {
-                throw std::logic_error(
-                    "Mapped ExpertOverlay follower arena does not contain the admitted exact row geometry");
-            }
+            // Storage capacities remain the original admitted families. Exact
+            // live execution identities are independently retained through the
+            // declared decode bound, including dynamic widths such as M3.
+            std::vector<std::size_t> storage_rows;
+            for(const auto& family:first_arena->families())storage_rows.push_back(family.row_capacity);
+            // Learned drafts execute one token per request. Verifier widths
+            // and shifted KV-only prefills belong to the continuation family;
+            // neither declares a routed expert invocation for this parent.
+            const bool draft_family=spec.role==ParticipantGraphFamilyRole::MTPDraft;
+            const auto row_geometry=draft_family
+                ?MoEOverlayFollowerRowGeometry::declareDraft(config_.max_request_count,storage_rows)
+                :MoEOverlayFollowerRowGeometry::declare(row_capacity,config_.max_decode_activation_rows,
+                    config_.prefill_graph_row_shapes,storage_rows);
+            const auto& row_shapes=row_geometry.shapes();
 
             /*
              * CPU endpoints consume the same shared-page lanes as GPU parents,
@@ -2717,10 +2309,10 @@ namespace llaminar2
                             endpoint->participant_id));
                 endpoint->layers.reserve(spec.source_layers.size());
 
-                const auto participant_residency =
-                    config_.participant_residency->endpoint(
-                        endpoint->participant_id);
-                if (!participant_residency)
+                const bool joint=config_.participant_residency->isJointParticipant(endpoint->participant_id);
+                const auto participant_residency = joint?std::shared_ptr<MoEOverlayParticipantResidency>{}:
+                    config_.participant_residency->endpoint(endpoint->participant_id);
+                if (!joint && !participant_residency)
                 {
                     throw std::runtime_error(
                         "Mapped ExpertOverlay CPU endpoint is missing its prepared residency authority");
@@ -2736,24 +2328,35 @@ namespace llaminar2
                             layer,
                             endpoint->participant_id,
                             num_experts);
-                    std::vector<MoEOverlayPreparedExpertTriplet>
-                        prepared_triplets;
+                    std::vector<MoEOverlayPreparedExpertPayload>
+                        prepared_payloads;
                     std::string residency_error;
-                    if (!resolveMoEOverlayPreparedExpertTriplets(
+                    std::shared_ptr<const MoEOverlayParticipantResidencyRegistry::JointLayer> joint_layer;
+                    if(joint) {
+                        if(!config_.cpu_joint_context || !prepared_store_)
+                            throw std::runtime_error("CPU joint follower has no original prepared source/domain");
+                        joint_layer=adoptMoEOverlayJointGraphDeclaration(*config_.participant_residency,registry,
+                            prepared_store_->modelId(),endpoint->participant_id,layer,num_experts,d_model,expert_intermediate);
+                        if(!joint_layer || !joint_layer->sourceSelection() ||
+                           !compact_arena->cpuJointLayout() || !compact_arena->cpuJointPackedRecords())
+                            throw std::runtime_error("CPU joint follower lost original fragment publication or serial roots");
+
+                    }
+                    if (!joint && (!resolveMoEOverlayPreparedExpertPayloads(
                             registry,
                             *binding.participant,
                             layer,
                             num_experts,
                             expert_mask,
-                            prepared_triplets,
+                            prepared_payloads,
                             &residency_error) ||
                         !config_.participant_residency
                              ->registerInitialLayer(
                                  endpoint->participant_id,
                                  layer,
                                  expert_mask,
-                                 prepared_triplets,
-                                 &residency_error))
+                                 prepared_payloads,
+                                 &residency_error)))
                     {
                         throw std::runtime_error(
                             "Mapped ExpertOverlay CPU follower could not publish its initial residency bank for layer " +
@@ -2766,7 +2369,7 @@ namespace llaminar2
                     local_params.device_id = endpoint->device;
                     local_params.input_rows_lifetime = endpoint->input_rows;
                     local_params.output_rows_lifetime = endpoint->output_rows;
-                    local_params.cpu_canonical_route_return =
+                    if(!joint)local_params.cpu_canonical_route_return =
                         MoELocalExpertStage::CPUCanonicalRouteReturnBinding{
                             .original_route_slots =
                                 endpoint->lane.dispatch.original_route_slots,
@@ -2778,6 +2381,14 @@ namespace llaminar2
                             .route_slot_capacity =
                                 endpoint->lane.returned.route_slot_capacity,
                         };
+                    if(joint) {
+                        local_params.cpu_joint_layer=joint_layer;
+                        local_params.cpu_joint_route_producer=MoELocalExpertStage::CPUJointRouteProducerBinding{
+                            .packed_rows=compact_arena->cpuJointPackedRecords(),
+                            .original_route_slots=endpoint->lane.dispatch.original_route_slots,
+                            .compact_route_slots=endpoint->lane.dispatch.compact_route_slots,
+                            .route_slot_capacity=endpoint->lane.returned.route_slot_capacity};
+                    }
                     local_params.serial_compact_buffer_arena = compact_arena;
                     local_params.graph_row_capacity =
                         static_cast<size_t>(row_capacity);
@@ -2786,14 +2397,17 @@ namespace llaminar2
                     local_params.num_experts = num_experts;
                     local_params.top_k = top_k;
                     local_params.d_model = d_model;
-                    local_params.expert_intermediate = expert_intermediate;
+                    local_params.expert_intermediate = joint?joint_layer->sourceSelection()->ownership()
+                        .projection(WeightRole::MoEExpertUp).rows:expert_intermediate;
                     local_params.layer_idx = layer;
                     local_params.cpu_workspace_source = cpuExpertWorkspaceSource(
-                        config_.model_context->model(), layer, d_model, expert_intermediate, num_experts);
+                        config_.model_context->concreteLoader(), layer, d_model, expert_intermediate, num_experts);
                     local_params.expert_mask = expert_mask;
                     local_params.overlay_participant_residency =
                         participant_residency;
                     local_params.prepared_store = prepared_store_.get();
+                    local_params.physical_memory_authority = prepared_store_
+                        ? prepared_store_->physicalMemoryAuthority() : nullptr;
                     local_params.expert_registry = &registry;
                     local_params.runtime_participant_index =
                         endpoint->participant_id;
@@ -2801,7 +2415,13 @@ namespace llaminar2
                         MoELocalExpertStage::
                             ExpertWeightResolutionPolicy::RegistryOnly;
 
-                    (void)registry.populateExpertEnginesForParticipant(
+                    if(joint) {
+                        local_params.prepared_gate_gemm.assign(num_experts,nullptr);
+                        local_params.prepared_up_gemm.assign(num_experts,nullptr);
+                        local_params.prepared_down_gemm.assign(num_experts,nullptr);
+                        local_params.expert_mask.assign(num_experts,false);
+                    }
+                    if(!joint)(void)registry.populateExpertEnginesForParticipant(
                         binding.tier->domain,
                         endpoint->device,
                         binding.participant->world_rank,
@@ -2816,7 +2436,7 @@ namespace llaminar2
                      * The epoch-indexed residency bank can install arrivals later,
                      * and the stage resolves that exact bank on every invocation.
                      */
-                    if (hasActiveMask(expert_mask) &&
+                    if (!joint && hasActiveMask(expert_mask) &&
                         !MoELocalExpertStage::prepareExpertGemmEngines(
                             local_params))
                     {
@@ -2826,6 +2446,24 @@ namespace llaminar2
                             std::to_string(endpoint->participant_id));
                     }
 
+                    std::unique_ptr<MoECPUExpertShardRouteStage> joint_collective;
+                    if(joint) {
+                        const auto &geometry=*compact_arena->cpuJointLayout();
+                        joint_collective=std::make_unique<MoECPUExpertShardRouteStage>(MoECPUExpertShardRouteStage::Params{
+                            .original_source=joint_layer->sourceSelection(),
+                            .tp=config_.cpu_joint_context.get(),.packed_records=compact_arena->cpuJointPackedRecords().get(),
+                            .combined_routes=geometry.isRoot()?compact_arena->cpuCanonicalRoutes().get():nullptr,
+                            .source_ranges=compact_arena->cpuJointSourceRanges(),
+                            .participant_route_maps=compact_arena->cpuJointRouteMaps(),
+                            .required_route_weights=compact_arena->cpuJointRequiredRoutes(),
+                            .rows=row_capacity,.top_k=top_k,.columns=d_model,.root_participant=static_cast<int>(geometry.rootMember()),
+                            .stage_name="cpu_joint_original_routes.layer"+std::to_string(layer),
+                            .original_return_rows=endpoint->output_rows.get(),
+                            .original_preweighted_routes=geometry.isRoot()?endpoint->lane.returned.canonical_route_contributions_fp32:nullptr,
+                            .original_return_route_capacity=endpoint->lane.returned.route_slot_capacity,
+                            .original_sparse_routes=endpoint->input_rows.get(),.original_prepared_layer=joint_layer,
+                            .original_tp_owner=config_.cpu_joint_context});
+                    }
                     endpoint->layers.push_back(
                         CachedParticipantGraph::MappedCPUFollowerLayer{
                             .model_layer_index = layer,
@@ -2835,6 +2473,7 @@ namespace llaminar2
                             .local_expert =
                                 std::make_unique<MoELocalExpertStage>(
                                     std::move(local_params)),
+                            .joint_route_collective=std::move(joint_collective),
                         });
                 }
                 result->mapped_cpu_endpoints.push_back(std::move(endpoint));
@@ -2873,14 +2512,126 @@ namespace llaminar2
              * after its first graph captured addresses, which is intentionally
              * forbidden.
              */
+#ifdef HAVE_ROCM
+            using ROCmP2PChannelMap =
+                std::unordered_map<const void *, MoEOverlayROCmFollowerP2PExchangeState>;
+            std::shared_ptr<ROCmP2PChannelMap> rocm_p2p_channels;
+            if ((d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK &&
+                config_.max_graph_activation_rows >= 2)
+            {
+                if (!rocm_follower_p2p_exchange_)
+                    rocm_follower_p2p_exchange_ = std::make_shared<ROCmP2PChannelMap>();
+                rocm_p2p_channels = std::static_pointer_cast<ROCmP2PChannelMap>(
+                    rocm_follower_p2p_exchange_);
+                std::unordered_map<const void *, std::vector<std::pair<int, DeviceId>>>
+                    rocm_by_channel;
+                for (const auto &b : bindings)
+                {
+                    if (b.participant && b.participant->device.is_rocm() && b.mapped)
+                    {
+                        rocm_by_channel[b.mapped].emplace_back(
+                            b.participant->participant_id, b.participant->device);
+                    }
+                }
+                for (const auto &[channel_key, members] : rocm_by_channel)
+                {
+                    (*rocm_p2p_channels)[channel_key].ensureInitialized(
+                        members, config_.max_graph_activation_rows, d_model);
+                }
+            }
+#endif
+
             for (auto shape_it = row_shapes.rbegin();
                  shape_it != row_shapes.rend();
                  ++shape_it)
             {
-                const int physical_rows = *shape_it;
+                const int physical_rows = shape_it->physical_rows;
                 CachedParticipantGraph::MappedGPUFollowerShape shape;
                 shape.physical_rows = physical_rows;
                 shape.endpoints.reserve(bindings.size());
+
+#ifdef HAVE_ROCM
+                // Pre-collect exact per-(channel, layer) ROCm participants guaranteed to emit the
+                // matching fused megakernel on this shape, so in-switch P2P barriers are symmetric
+                // and deadlock-free even if a layer has empty expert ownership on some peer.
+                std::unordered_map<const void *, std::unordered_map<int, std::vector<int>>>
+                    fused_rocm_p2p_participants;
+                if (rocm_p2p_channels &&
+                    physical_rows >= 2 &&
+                    physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
+                    (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                    top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK)
+                {
+                    for (const auto &b : bindings)
+                    {
+                        if (!b.participant || !b.participant->device.is_rocm() || !b.mapped)
+                            continue;
+                        const auto ch_it = rocm_p2p_channels->find(b.mapped);
+                        if (ch_it == rocm_p2p_channels->end() || ch_it->second.cliques.empty())
+                            continue;
+                        const auto b_lane = b.mapped->activationDeviceLane(
+                            b.participant->participant_id,
+                            graph_family_ordinal,
+                            b.participant->device);
+                        if (!b_lane.valid())
+                            continue;
+                        const auto b_payload = b_lane.dispatchPayload(physical_rows);
+                        if (!b_payload.valid() ||
+                            b_payload.selection.physical_rows != physical_rows)
+                            continue;
+                        for (const int layer : spec.source_layers)
+                        {
+                            const auto b_mask = owner_map_->expertMaskForParticipant(
+                                layer, b.participant->participant_id, num_experts);
+                            if (!hasActiveMask(b_mask))
+                                continue;
+                            std::vector<ITensorGemm *> p_gate, p_up, p_down;
+                            (void)registry.populateExpertEnginesForParticipant(
+                                b.tier->domain,
+                                b.participant->device,
+                                b.participant->world_rank,
+                                b.participant->domain_participant_index,
+                                layer,
+                                num_experts,
+                                p_gate,
+                                p_up,
+                                p_down);
+                            bool all_native = true;
+                            std::uint32_t g_mask = 0u, d_mask = 0u;
+                            for (int e = 0; e < num_experts && all_native; ++e)
+                            {
+                                if (!b_mask[static_cast<std::size_t>(e)])
+                                    continue;
+                                DeviceMoEExpertDescriptor desc{};
+                                if (!exportDeviceMoEExpertWeightDescriptors(
+                                        p_gate[static_cast<std::size_t>(e)],
+                                        p_up[static_cast<std::size_t>(e)],
+                                        p_down[static_cast<std::size_t>(e)],
+                                        d_model, expert_intermediate, desc) ||
+                                    desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                                {
+                                    all_native = false;
+                                    break;
+                                }
+                                g_mask |= (std::uint32_t{1u} << desc.gate.codebook_id) |
+                                          (std::uint32_t{1u} << desc.up.codebook_id);
+                                d_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
+                            }
+                            const bool has_kernel =
+                                physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows
+                                    ? (rocm::fastMappedFollowerMoEGroupedKernelFunction(g_mask, d_mask) != nullptr)
+                                    : (num_experts <= rocm::kMaxMappedFollowerPrefillExperts &&
+                                       rocm::fastMappedFollowerMoEPrefillKernelFunction(g_mask, d_mask) != nullptr);
+                            if (all_native && has_kernel)
+                            {
+                                fused_rocm_p2p_participants[b.mapped][layer].push_back(
+                                    b.participant->participant_id);
+                            }
+                        }
+                    }
+                }
+#endif
 
                 for (const auto &binding : bindings)
                 {
@@ -2888,7 +2639,7 @@ namespace llaminar2
                         continue;
                     const DeviceId target_device =
                         binding.participant->device;
-                    auto endpoint = std::make_unique<
+                    auto endpoint = std::make_shared<
                         CachedParticipantGraph::MappedGPUFollowerEndpoint>();
                     endpoint->participant_id =
                         binding.participant->participant_id;
@@ -2911,15 +2662,15 @@ namespace llaminar2
                         compact_arena->smallestFamilySupporting(
                             static_cast<size_t>(physical_rows));
                     if (!tensor_family ||
-                        tensor_family->row_capacity !=
-                            static_cast<size_t>(physical_rows) ||
+                        tensor_family->row_capacity != shape_it->backing_rows ||
+                        tensor_family->row_capacity < static_cast<size_t>(physical_rows) ||
                         !tensor_family->hidden ||
                         !tensor_family->routing_indices ||
                         !tensor_family->routing_weights ||
                         !tensor_family->output)
                     {
                         throw std::logic_error(
-                            "Mapped ExpertOverlay follower could not bind an exact compact tensor family");
+                            "Mapped ExpertOverlay follower exact rows do not fit their original admitted compact backing");
                     }
                     auto canonical_it =
                         participant_canonical_route_buffers_.find(
@@ -3066,6 +2817,122 @@ namespace llaminar2
                         std::make_unique<MoEOverlayEpochBoundaryStage>(
                             std::move(acquire_params)),
                         target_device);
+                    std::shared_ptr<TensorBase> rocm_follower_scratch;
+#ifdef HAVE_ROCM
+                    if (physical_rows >= 1 &&
+                        physical_rows <= rocm::kMaxMappedFollowerGroupedRows &&
+                        target_device.is_rocm() &&
+                        (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                        top_k > 0 && top_k <= rocm::kMaxMappedFollowerGroupedTopK)
+                    {
+                        const int max_grouped_rows = std::max(
+                            physical_rows,
+                            std::min(rocm::kMaxMappedFollowerGroupedRows,
+                                     config_.max_graph_activation_rows));
+                        const std::size_t scratch_bytes = std::max(
+                            rocm::MappedFollowerScratchLayout::totalBytes(
+                                d_model, top_k, expert_intermediate),
+                            rocm::MappedFollowerGroupedScratchLayout::totalBytes(
+                                max_grouped_rows, d_model, top_k, expert_intermediate));
+                        const std::size_t scratch_words =
+                            (scratch_bytes + sizeof(std::int32_t) - 1u) /
+                            sizeof(std::int32_t);
+                        auto scratch_it =
+                            participant_mapped_follower_scratch_buffers_.find(
+                                endpoint->participant_id);
+                        if (scratch_it ==
+                            participant_mapped_follower_scratch_buffers_.end())
+                        {
+                            auto buf = std::make_shared<INT32Tensor>(
+                                std::vector<size_t>{scratch_words});
+                            TransferEngine::allocateDeviceStorage(
+                                buf.get(), target_device);
+                            if (!buf->gpu_data_ptr())
+                            {
+                                throw std::runtime_error(
+                                    "ROCm mapped follower scratch buffer has no device storage");
+                            }
+                            IBackend *const backend = getBackendFor(target_device);
+                            void *const init_stream =
+                                participantWorkerStream(target_device);
+                            if (!backend || !init_stream)
+                            {
+                                throw std::runtime_error(
+                                    "ROCm mapped follower scratch init lacks backend or stream");
+                            }
+                            gpu_runtime->worker->submitAndWait(
+                                [&]
+                                {
+                                    if (!backend->memset(
+                                            buf->gpu_data_ptr(),
+                                            0,
+                                            64u,
+                                            target_device.gpu_ordinal(),
+                                            init_stream))
+                                    {
+                                        throw std::runtime_error(
+                                            "ROCm mapped follower could not zero resident barrier words");
+                                    }
+                                });
+                            scratch_it =
+                                participant_mapped_follower_scratch_buffers_
+                                    .emplace(
+                                        endpoint->participant_id,
+                                        std::move(buf))
+                                    .first;
+                        }
+                        rocm_follower_scratch = scratch_it->second;
+                        endpoint->tensor_lifetimes.push_back(rocm_follower_scratch);
+                    }
+#endif
+                    std::shared_ptr<TensorBase> cuda_follower_scratch;
+#ifdef HAVE_CUDA
+                    if (physical_rows >= 1 && physical_rows <= 512 && target_device.is_cuda() &&
+                        (d_model % 32) == 0 && (expert_intermediate % 32) == 0 &&
+                        top_k > 0 && top_k <= cuda::mapped_follower_moe::kMaxTopK)
+                    {
+                        const int scratch_max_rows = std::max(
+                            physical_rows,
+                            std::min(config_.max_graph_activation_rows, 512));
+                        const std::size_t required_bytes =
+                            cuda::mapped_follower_moe::MappedFollowerScratchLayout::totalBytes(
+                                physical_rows, d_model, top_k, expert_intermediate);
+                        const std::size_t scratch_bytes =
+                            cuda::mapped_follower_moe::MappedFollowerScratchLayout::totalBytes(
+                                scratch_max_rows, d_model, top_k, expert_intermediate);
+                        const std::size_t scratch_words =
+                            (scratch_bytes + sizeof(std::int32_t) - 1u) /
+                            sizeof(std::int32_t);
+                        auto scratch_it =
+                            participant_mapped_follower_scratch_buffers_.find(
+                                endpoint->participant_id);
+                        if (scratch_it ==
+                            participant_mapped_follower_scratch_buffers_.end())
+                        {
+                            auto buf = std::make_shared<INT32Tensor>(
+                                std::vector<size_t>{scratch_words});
+                            TransferEngine::allocateDeviceStorage(
+                                buf.get(), target_device);
+                            if (!buf->gpu_data_ptr())
+                            {
+                                throw std::runtime_error(
+                                    "CUDA mapped follower scratch buffer has no device storage");
+                            }
+                            scratch_it =
+                                participant_mapped_follower_scratch_buffers_
+                                    .emplace(
+                                        endpoint->participant_id,
+                                        std::move(buf))
+                                    .first;
+                        }
+                        if (scratch_it->second &&
+                            scratch_it->second->size_bytes() >= required_bytes)
+                        {
+                            cuda_follower_scratch = scratch_it->second;
+                            endpoint->tensor_lifetimes.push_back(cuda_follower_scratch);
+                        }
+                    }
+#endif
                     std::string previous_layer_return;
                     for (const int layer : spec.source_layers)
                     {
@@ -3076,66 +2943,29 @@ namespace llaminar2
                             "mapped_follower_p" +
                             std::to_string(endpoint->participant_id) +
                             "_layer" + std::to_string(layer);
-                        const std::string consume_name =
-                            stem + "_dispatch_consume";
-
-                        MoEOverlayActivationDispatchConsumeStage::Params
-                            consume_params;
-                        consume_params.device_id = target_device;
-                        consume_params.lane = lane;
-                        consume_params.placement =
-                            gpu_runtime->runtime_table
-                                ->overlayRoutePlacementBinding(layer);
-                        consume_params.hidden = tensor_family->hidden.get();
-                        consume_params.routing_indices =
-                            tensor_family->routing_indices.get();
-                        consume_params.routing_weights =
-                            tensor_family->routing_weights.get();
-                        consume_params.active_row_count_device =
-                            static_cast<std::int32_t *>(
-                                endpoint->active_rows->gpu_data_ptr());
-                        consume_params.physical_rows = physical_rows;
-                        consume_params.stage_ordinal = stage_ordinal;
-                        consume_params.model_layer_index = layer;
-                        endpoint->graph->addNode(
-                            consume_name,
-                            ComputeStageFactory::
-                                createMoEOverlayActivationDispatchConsume(
-                                    consume_params),
-                            target_device);
-                        if (!previous_layer_return.empty())
-                        {
-                            endpoint->graph->addDependency(
-                                consume_name, previous_layer_return);
-                        }
-                        else if (!epoch_acquire_name.empty())
-                        {
-                            endpoint->graph->addDependency(
-                                consume_name, epoch_acquire_name);
-                        }
 
                         const auto expert_mask =
                             owner_map_->expertMaskForParticipant(
                                 layer,
                                 endpoint->participant_id,
                                 num_experts);
-                        std::vector<MoEOverlayPreparedExpertTriplet>
-                            prepared_triplets;
+                        std::vector<MoEOverlayPreparedExpertPayload>
+                            prepared_payloads;
                         std::string residency_error;
-                        if (!resolveMoEOverlayPreparedExpertTriplets(
+                        if (!resolveMoEOverlayPreparedExpertPayloads(
                                 registry,
                                 *binding.participant,
                                 layer,
                                 num_experts,
                                 expert_mask,
-                                prepared_triplets,
+                                prepared_payloads,
                                 &residency_error) ||
                             !config_.participant_residency
                                  ->registerInitialLayer(
                                      endpoint->participant_id,
                                      layer,
                                      expert_mask,
-                                     prepared_triplets,
+                                     prepared_payloads,
                                      &residency_error))
                         {
                             throw std::runtime_error(
@@ -3144,7 +2974,6 @@ namespace llaminar2
                                 std::to_string(endpoint->participant_id) +
                                 ": " + residency_error);
                         }
-                        std::string compute_dependency = consume_name;
                         std::vector<ITensorGemm *> prepared_gate;
                         std::vector<ITensorGemm *> prepared_up;
                         std::vector<ITensorGemm *> prepared_down;
@@ -3188,16 +3017,9 @@ namespace llaminar2
                             }
                         }
 
-                        if (layer < 0 ||
-                            static_cast<std::size_t>(layer) >=
-                                gpu_runtime->initialized_layers.size())
-                        {
-                            throw std::out_of_range(
-                                "Mapped follower source layer is outside its topology-wide runtime table");
-                        }
                         auto &initialized =
-                            gpu_runtime->initialized_layers[
-                                static_cast<std::size_t>(layer)];
+                            gpu_runtime->initialized_layers.at(
+                                gpu_runtime->runtime_table->storageIndexForModelLayer(layer));
                         if (initialized == 0u)
                         {
                                     MoEPlacementUpdate update;
@@ -3234,6 +3056,20 @@ namespace llaminar2
                                          expert < num_experts;
                                          ++expert)
                                     {
+                                        const auto *placement=owner_map_->placementFor(layer,expert);
+                                        if(placement && placement->shard_cohort) {
+                                            if(placement->domain_name==binding.participant->domain_name)
+                                                throw std::logic_error("GPU scalar runtime cannot represent its own joint CPU domain");
+                                            auto &external=update.experts[static_cast<size_t>(expert)];
+                                            external.logical_expert_id=expert;external.owner_participant=-1;
+                                            update.overlay_route_participant[static_cast<size_t>(
+                                                expert)] =
+                                                MoEOverlayRouteTarget::cohort(
+                                                    placement->tier_idx)
+                                                    .word();
+                                            continue; // Fixed CPU cohort remains external to GPU
+                                                      // compute.
+                                        }
                                         const auto *const owner =
                                             owner_map_->ownerFor(
                                                 layer, expert);
@@ -3350,6 +3186,243 @@ namespace llaminar2
                                         });
                             initialized = 1u;
                         }
+
+#ifdef HAVE_ROCM
+                        if (rocm_follower_scratch && hasActiveMask(expert_mask))
+                        {
+                            const auto mapped_payload = lane.dispatchPayload(physical_rows);
+                            if (mapped_payload.valid() &&
+                                mapped_payload.selection.physical_rows == physical_rows &&
+                                (physical_rows == 1
+                                     ? (mapped_payload.selection.usesCompactRows() ||
+                                        mapped_payload.selection.usesSharedPhysicalRows())
+                                     : (physical_rows >= 2 &&
+                                        physical_rows <= rocm::kMaxMappedFollowerGroupedRows)))
+                            {
+                                bool all_native = true;
+                                std::uint32_t gate_mask = 0u;
+                                std::uint32_t down_mask = 0u;
+                                for (int e = 0; e < num_experts && all_native; ++e)
+                                {
+                                    if (!expert_mask[static_cast<std::size_t>(e)])
+                                        continue;
+                                    DeviceMoEExpertDescriptor desc{};
+                                    if (!exportDeviceMoEExpertWeightDescriptors(
+                                            prepared_gate[static_cast<std::size_t>(e)],
+                                            prepared_up[static_cast<std::size_t>(e)],
+                                            prepared_down[static_cast<std::size_t>(e)],
+                                            d_model, expert_intermediate, desc) ||
+                                        desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                                    {
+                                        all_native = false;
+                                        break;
+                                    }
+                                    gate_mask |= (std::uint32_t{1u} << desc.gate.codebook_id) |
+                                                 (std::uint32_t{1u} << desc.up.codebook_id);
+                                    down_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
+                                }
+                                const bool has_fused_kernel = physical_rows == 1
+                                    ? (rocm::fastMappedFollowerMoEKernelFunction(gate_mask, down_mask) != nullptr)
+                                    : (physical_rows <= rocm::kMaxMappedFollowerSmallGroupedRows
+                                           ? (rocm::fastMappedFollowerMoEGroupedKernelFunction(gate_mask, down_mask) != nullptr)
+                                           : (num_experts <= rocm::kMaxMappedFollowerPrefillExperts &&
+                                              rocm::fastMappedFollowerMoEPrefillKernelFunction(gate_mask, down_mask) != nullptr));
+                                if (all_native && has_fused_kernel)
+                                {
+                                    const std::string fused_name =
+                                        stem + "_fused_mapped_follower";
+                                    MoEOverlayROCmMappedFollowerStage::Params fused_params;
+                                    fused_params.device_id = target_device;
+                                    fused_params.lane = lane;
+                                    fused_params.placement =
+                                        gpu_runtime->runtime_table->overlayRoutePlacementBinding(layer);
+                                    fused_params.runtime_layer =
+                                        gpu_runtime->runtime_table->deviceLayerState(layer);
+                                    fused_params.service_telemetry =
+                                        gpu_runtime->runtime_table->deviceOverlayServiceTelemetryBinding(layer);
+                                    fused_params.service_graph_role =
+                                        &lane.grant_device->graph_role;
+                                    fused_params.active_row_count_device =
+                                        static_cast<std::int32_t *>(endpoint->active_rows->gpu_data_ptr());
+                                    fused_params.scratch_buffer = rocm_follower_scratch.get();
+                                    fused_params.hidden = tensor_family->hidden.get();
+                                    fused_params.routing_indices = tensor_family->routing_indices.get();
+                                    fused_params.routing_weights = tensor_family->routing_weights.get();
+                                    fused_params.local_canonical_route_contributions = canonical_routes.get();
+                                    fused_params.physical_rows = physical_rows;
+                                    fused_params.d_model = d_model;
+                                    fused_params.expert_intermediate = expert_intermediate;
+                                    fused_params.num_experts = num_experts;
+                                    fused_params.top_k = top_k;
+                                    fused_params.model_layer_index = layer;
+                                    fused_params.stage_ordinal = stage_ordinal;
+                                    fused_params.gate_execution_mask = gate_mask;
+                                    fused_params.down_execution_mask = down_mask;
+                                    fused_params.observe_histogram = true;
+                                    if (rocm_p2p_channels && physical_rows >= 2)
+                                    {
+                                        const auto ch_it = rocm_p2p_channels->find(binding.mapped);
+                                        const auto part_ch_it = fused_rocm_p2p_participants.find(binding.mapped);
+                                        if (ch_it != rocm_p2p_channels->end() &&
+                                            part_ch_it != fused_rocm_p2p_participants.end())
+                                        {
+                                            const auto layer_it = part_ch_it->second.find(layer);
+                                            if (layer_it != part_ch_it->second.end())
+                                            {
+                                                fused_params.p2p = ch_it->second.bindingFor(
+                                                    endpoint->participant_id,
+                                                    physical_rows,
+                                                    d_model,
+                                                    layer_it->second);
+                                            }
+                                        }
+                                    }
+                                    fused_params.stage_name = fused_name;
+                                    endpoint->graph->addNode(
+                                        fused_name,
+                                        std::make_unique<MoEOverlayROCmMappedFollowerStage>(
+                                            std::move(fused_params)),
+                                        target_device);
+                                    if (!previous_layer_return.empty())
+                                    {
+                                        endpoint->graph->addDependency(
+                                            fused_name, previous_layer_return);
+                                    }
+                                    else if (!epoch_acquire_name.empty())
+                                    {
+                                        endpoint->graph->addDependency(
+                                            fused_name, epoch_acquire_name);
+                                    }
+                                    previous_layer_return = fused_name;
+                                    continue;
+                                }
+                            }
+                        }
+#endif
+
+#ifdef HAVE_CUDA
+                        if (cuda_follower_scratch && hasActiveMask(expert_mask))
+                        {
+                            const auto cuda_payload = lane.dispatchPayload(physical_rows);
+                            if (cuda_payload.valid() &&
+                                cuda_payload.selection.physical_rows == physical_rows)
+                            {
+                                bool all_native = true;
+                                std::uint32_t gate_mask = 0u;
+                                std::uint32_t down_mask = 0u;
+                                for (int e = 0; e < num_experts && all_native; ++e)
+                                {
+                                    if (!expert_mask[static_cast<std::size_t>(e)])
+                                        continue;
+                                    DeviceMoEExpertDescriptor desc{};
+                                    if (!exportDeviceMoEExpertWeightDescriptors(
+                                            prepared_gate[static_cast<std::size_t>(e)],
+                                            prepared_up[static_cast<std::size_t>(e)],
+                                            prepared_down[static_cast<std::size_t>(e)],
+                                            d_model, expert_intermediate, desc) ||
+                                        desc.weight_format != DeviceMoEWeightFormat::NativeQuantised)
+                                    {
+                                        all_native = false;
+                                        break;
+                                    }
+                                    gate_mask |= (std::uint32_t{1u} << desc.gate.codebook_id) |
+                                                 (std::uint32_t{1u} << desc.up.codebook_id);
+                                    down_mask |= (std::uint32_t{1u} << desc.down.codebook_id);
+                                }
+                                if (all_native &&
+                                    cuda::mapped_follower_moe::cudaMappedFollowerMoEKernelFunction(
+                                        gate_mask, down_mask) != nullptr)
+                                {
+                                    const std::string fused_name =
+                                        stem + "_fused_mapped_follower";
+                                    MoEOverlayCUDAMappedFollowerStage::Params fused_params;
+                                    fused_params.device_id = target_device;
+                                    fused_params.lane = lane;
+                                    fused_params.placement =
+                                        gpu_runtime->runtime_table->overlayRoutePlacementBinding(layer);
+                                    fused_params.runtime_layer =
+                                        gpu_runtime->runtime_table->deviceLayerState(layer);
+                                    fused_params.service_telemetry =
+                                        gpu_runtime->runtime_table->deviceOverlayServiceTelemetryBinding(layer);
+                                    fused_params.service_graph_role =
+                                        &lane.grant_device->graph_role;
+                                    fused_params.active_row_count_device =
+                                        static_cast<std::int32_t *>(endpoint->active_rows->gpu_data_ptr());
+                                    fused_params.scratch_buffer = cuda_follower_scratch.get();
+                                    fused_params.hidden = tensor_family->hidden.get();
+                                    fused_params.routing_indices = tensor_family->routing_indices.get();
+                                    fused_params.routing_weights = tensor_family->routing_weights.get();
+                                    fused_params.local_canonical_route_contributions = canonical_routes.get();
+                                    fused_params.physical_rows = physical_rows;
+                                    fused_params.d_model = d_model;
+                                    fused_params.expert_intermediate = expert_intermediate;
+                                    fused_params.num_experts = num_experts;
+                                    fused_params.top_k = top_k;
+                                    fused_params.model_layer_index = layer;
+                                    fused_params.stage_ordinal = stage_ordinal;
+                                    fused_params.gate_execution_mask = gate_mask;
+                                    fused_params.down_execution_mask = down_mask;
+                                    fused_params.observe_histogram = true;
+                                    fused_params.stage_name = fused_name;
+                                    endpoint->graph->addNode(
+                                        fused_name,
+                                        std::make_unique<MoEOverlayCUDAMappedFollowerStage>(
+                                            std::move(fused_params)),
+                                        target_device);
+                                    if (!previous_layer_return.empty())
+                                    {
+                                        endpoint->graph->addDependency(
+                                            fused_name, previous_layer_return);
+                                    }
+                                    else if (!epoch_acquire_name.empty())
+                                    {
+                                        endpoint->graph->addDependency(
+                                            fused_name, epoch_acquire_name);
+                                    }
+                                    previous_layer_return = fused_name;
+                                    continue;
+                                }
+                            }
+                        }
+#endif
+
+                        const std::string consume_name =
+                            stem + "_dispatch_consume";
+                        MoEOverlayActivationDispatchConsumeStage::Params
+                            consume_params;
+                        consume_params.device_id = target_device;
+                        consume_params.lane = lane;
+                        consume_params.placement =
+                            gpu_runtime->runtime_table
+                                ->overlayRoutePlacementBinding(layer);
+                        consume_params.hidden = tensor_family->hidden.get();
+                        consume_params.routing_indices =
+                            tensor_family->routing_indices.get();
+                        consume_params.routing_weights =
+                            tensor_family->routing_weights.get();
+                        consume_params.active_row_count_device =
+                            static_cast<std::int32_t *>(
+                                endpoint->active_rows->gpu_data_ptr());
+                        consume_params.physical_rows = physical_rows;
+                        consume_params.stage_ordinal = stage_ordinal;
+                        consume_params.model_layer_index = layer;
+                        endpoint->graph->addNode(
+                            consume_name,
+                            ComputeStageFactory::
+                                createMoEOverlayActivationDispatchConsume(
+                                    consume_params),
+                            target_device);
+                        if (!previous_layer_return.empty())
+                        {
+                            endpoint->graph->addDependency(
+                                consume_name, previous_layer_return);
+                        }
+                        else if (!epoch_acquire_name.empty())
+                        {
+                            endpoint->graph->addDependency(
+                                consume_name, epoch_acquire_name);
+                        }
+                        std::string compute_dependency = consume_name;
 
                         if (hasActiveMask(expert_mask))
                         {
@@ -3554,12 +3627,31 @@ namespace llaminar2
                     worker->submitAndWait(
                         [&]
                         {
+                            if (original_native_slot_geometry_)
+                            {
+                                const auto manager = config_.model_context
+                                    ? config_.model_context->concreteWeightManager() : nullptr;
+                                const auto memory = manager ? manager->physicalMemoryAuthority() : nullptr;
+                                if (!memory || !config_.model_context)
+                                    throw std::logic_error("Original follower terminal lost its admitted source/PMA");
+                                const auto domain = rank_local_publication_state_->originalSlotDomain();
+                                auto population=config_.model_context->borrowPreparedFollowerCaptureTerminals(
+                                    {endpoint->participant_id,graph_family_ordinal,physical_rows,target_device},
+                                    endpoint->cache.capture_stream,*original_native_slot_geometry_,memory);
+                                endpoint->cache.bindPreparedFollowerCaptureTerminals(domain,std::move(population),memory);
+                            }
                             if (!endpoint->cache.ensureCaptureOutputEvent(worker))
                             {
                                 throw std::runtime_error(
                                     "Mapped ExpertOverlay follower could not allocate its setup-owned terminal fence event");
                             }
                         });
+                    if(!gpu_runtime->finite_boundary_endpoint) {
+                        // This is the original declared family owner, not a
+                        // synthetic executor or a lookup of live placement.
+                        gpu_runtime->finite_boundary_endpoint=endpoint;
+                        gpu_runtime->finite_boundary_context=execution_contexts_.at(target_device);
+                    }
                     shape.endpoints.push_back(std::move(endpoint));
                 }
                 result->mapped_gpu_shapes.push_back(std::move(shape));
@@ -3821,6 +3913,8 @@ namespace llaminar2
                             layer, target, num_experts);
                     local_params.prepared_store =
                         prepared_store_.get();
+                    local_params.physical_memory_authority = prepared_store_
+                        ? prepared_store_->physicalMemoryAuthority() : nullptr;
                     local_params.expert_registry = &registry;
                     local_params.runtime_participant_index =
                         target;
@@ -3869,23 +3963,23 @@ namespace llaminar2
                             "Participant rank batch is missing prepared-bank endpoint p" +
                             std::to_string(target));
                     }
-                    std::vector<MoEOverlayPreparedExpertTriplet>
-                        prepared_triplets;
+                    std::vector<MoEOverlayPreparedExpertPayload>
+                        prepared_payloads;
                     std::string residency_error;
-                    if (!resolveMoEOverlayPreparedExpertTriplets(
+                    if (!resolveMoEOverlayPreparedExpertPayloads(
                             registry,
                             *target_descriptor,
                             layer,
                             num_experts,
                             local_params.expert_mask,
-                            prepared_triplets,
+                            prepared_payloads,
                             &residency_error) ||
                         !config_.participant_residency
                              ->registerInitialLayer(
                                  target,
                                  layer,
                                  local_params.expert_mask,
-                                 prepared_triplets,
+                                 prepared_payloads,
                                  &residency_error))
                     {
                         throw std::runtime_error(
@@ -4109,2511 +4203,6 @@ namespace llaminar2
                  std::to_string(spec.source_layers.size())},
             });
         return result;
-    }
-
-    /**
-     * @brief Execute one exact live-row sparse protocol transaction.
-     *
-     * Tokens are intentionally not read: the continuation rank alone owns
-     * token embedding and publishes the routed hidden rows through the first
-     * sparse dispatch boundary.  The supplied count is still authoritative for
-     * graph-cache identity and for advancing this participant's request cursor.
-     */
-    bool MoEOverlayParticipantGraphRunner::forward(
-        const int *tokens,
-        int seq_len)
-    {
-        /*
-         * The unsegmented public runner API has no phase parameter. Preserve
-         * its established serial-row attribution here; the explicit chunked
-         * prefill API below passes Prefill for every member of a request,
-         * including its one-row tail.
-         */
-        return executeAtLogicalStep(
-            tokens,
-            seq_len,
-            position_,
-            seq_len == 1
-                ? SparseTransactionPhase::Decode
-                : SparseTransactionPhase::Prefill);
-    }
-
-    bool MoEOverlayParticipantGraphRunner::forwardPrefill(
-        const int *tokens,
-        int seq_len)
-    {
-        return executeAtLogicalStep(
-            tokens,
-            seq_len,
-            position_,
-            SparseTransactionPhase::Prefill);
-    }
-
-    /**
-     * @brief Execute one expert-only graph using an explicit protocol cursor.
-     *
-     * The caller supplies the continuation runner's logical start row.  We
-     * require it to match the local cursor before executing, which catches a
-     * missing prefix/reset publication before it can become a sparse MPI
-     * mismatch. The already-built fixed-capacity graph remains independent of
-     * the continuation graph's capture history because its manual boundaries
-     * receive the shared identity directly.
-     */
-    bool MoEOverlayParticipantGraphRunner::executeAtLogicalStep(
-        const int *tokens,
-        int seq_len,
-        int logical_step,
-        SparseTransactionPhase phase,
-        int physical_rows)
-    {
-        (void)tokens;
-        if (physical_rows < 0)
-            physical_rows = seq_len;
-        const ExpertHistogramSource histogram_source =
-            phase == SparseTransactionPhase::Decode
-                ? ExpertHistogramSource::DecodeToken
-                : (phase == SparseTransactionPhase::Prefill
-                       ? ExpertHistogramSource::PrefillChunk
-                       : ExpertHistogramSource::SyntheticTest);
-        MoEOverlayInferenceInterferenceScope interference_scope(
-            interference_probe_.get(),
-            makeMoEOverlayInferenceWorkloadIdentity(
-                histogram_source,
-                seq_len,
-                physical_rows,
-                /*transaction_count=*/1,
-                /*speculative_depth=*/0));
-        try
-        {
-            if (seq_len <= 0 || physical_rows < seq_len || logical_step < 0 ||
-                logical_step != position_)
-            {
-                interference_scope.discard();
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Invalid sparse "
-                    "collective request cursor logical_step="
-                    << logical_step << " local_position=" << position_
-                    << " rows=" << seq_len);
-                return false;
-            }
-            if (overlay_collective_request_generation_ == 0)
-            {
-                interference_scope.discard();
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Refusing sparse "
-                    "graph execution before the orchestration layer published "
-                    "a request generation");
-                return false;
-            }
-            auto &cached = graphForRows(seq_len);
-            if (!stampMoEOverlayCollectiveRuntime(
-                    cached,
-                    overlay_collective_request_generation_,
-                    static_cast<uint64_t>(logical_step),
-                    phase))
-            {
-                interference_scope.discard();
-                return false;
-            }
-            std::string execution_error;
-            const bool ok = executor_.executeRetainedMultiDevice(
-                cached.execution_plan, &execution_error);
-            if (!ok && !execution_error.empty())
-            {
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Retained participant schedule failed: "
-                    << execution_error);
-            }
-            if (!ok)
-                interference_scope.discard();
-            if (ok)
-            {
-                position_ += seq_len;
-                PerfStatsCollector::addCounter(
-                    "moe_overlay_participant_graph",
-                    "fixed_capacity_graph_reuses",
-                    1.0,
-                    phase == SparseTransactionPhase::Decode
-                        ? "decode"
-                        : "prefill",
-                    participantDeviceList(local_participants_),
-                    {{"participants", participantIdList(local_participants_)},
-                     {"logical_rows", std::to_string(seq_len)},
-                     {"row_capacity", std::to_string(
-                          config_.max_graph_activation_rows)},
-                     {"parallel_gpu_waves",
-                      std::to_string(
-                          cached.execution_plan.concurrent_gpu_wave_count)},
-                     {"max_wave_width",
-                      std::to_string(
-                          cached.execution_plan.max_wave_width)},
-                     {"allocation_policy", "setup_only"}});
-                const char *const evidence_phase =
-                    phase == SparseTransactionPhase::Decode
-                        ? "decode"
-                        : "prefill";
-                /*
-                 * Fold identity into a bounded sequence witness; never retain
-                 * request generations or logical steps as aggregation keys.
-                 */
-                PerfStatsCollector::recordOrderedSequenceStep(
-                    "forward_graph",
-                    "moe_overlay_collective_transaction_sequence",
-                    {overlay_collective_request_generation_,
-                     static_cast<uint64_t>(logical_step),
-                     static_cast<uint64_t>(seq_len),
-                     static_cast<uint64_t>(seq_len)},
-                    evidence_phase,
-                    participantDeviceList(local_participants_),
-                    {{"role", "expert_participant_graph"},
-                     {"identity_source", "orchestration_request_and_chunk"},
-                     {"logical_step_semantics", "monotonic_transaction"}});
-                PerfStatsCollector::addCounter(
-                    "forward_graph",
-                    "moe_overlay_collective_transaction",
-                    1.0,
-                    evidence_phase,
-                    participantDeviceList(local_participants_),
-                    {{"role", "expert_participant_graph"},
-                     {"identity_source", "orchestration_request_and_chunk"},
-                     {"logical_step_semantics", "monotonic_transaction"},
-                     {"logical_rows", std::to_string(seq_len)}});
-            }
-            PerfStatsCollector::addCounter(
-                "moe_overlay_participant_graph",
-                ok ? "successful_steps" : "failed_steps",
-                1.0,
-                seq_len == 1 ? "decode" : "prefill",
-                participantDeviceList(local_participants_),
-                    {
-                        {"participants", participantIdList(local_participants_)},
-                        {"logical_rows", std::to_string(seq_len)},
-                    });
-            return ok;
-        }
-        catch (const std::exception &error)
-        {
-            interference_scope.discard();
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Forward failed on rank "
-                << config_.mpi_context->rank() << ": " << error.what());
-            return false;
-        }
-    }
-
-    /**
-     * @brief Stamp all sparse manual boundaries with this rank's shared operation identity.
-     *
-     * The root and remote runners derive @p logical_step from the same
-     * request cursor and frozen chunk schedule. The stage objects themselves
-     * may have unrelated capture/replay histories, so this loop is the one
-     * place that connects their wire packets to the root-authoritative
-     * request generation.
-     */
-    bool MoEOverlayParticipantGraphRunner::stampMoEOverlayCollectiveRuntime(
-        CachedParticipantGraph &cached,
-        uint64_t generation_id,
-        uint64_t logical_step,
-        SparseTransactionPhase phase,
-        int mtp_graph_depth,
-        uint64_t placement_epoch)
-    {
-        if (!cached.graph || generation_id == 0)
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Invalid sparse "
-                "collective runtime stamp");
-            return false;
-        }
-
-        using Semantics = IComputeStage::MoEOverlayCollectiveRuntimeParams::
-            ExecutionSemantics;
-        Semantics execution_semantics = Semantics::Unspecified;
-        switch (phase)
-        {
-        case SparseTransactionPhase::Prefill:
-            execution_semantics = Semantics::Prefill;
-            break;
-        case SparseTransactionPhase::Decode:
-            execution_semantics = Semantics::Decode;
-            break;
-        case SparseTransactionPhase::MTPDraft:
-            execution_semantics = Semantics::MTPDraft;
-            break;
-        case SparseTransactionPhase::GroupedVerifier:
-            execution_semantics = Semantics::GroupedVerifier;
-            break;
-        }
-        const bool main_semantics =
-            phase == SparseTransactionPhase::Prefill ||
-            phase == SparseTransactionPhase::Decode;
-        if ((main_semantics && mtp_graph_depth != -1) ||
-            (!main_semantics && mtp_graph_depth < 0) ||
-            (phase == SparseTransactionPhase::MTPDraft &&
-             (cached.role != ParticipantGraphFamilyRole::MTPDraft ||
-              cached.mtp_graph_depth != mtp_graph_depth)) ||
-            (phase != SparseTransactionPhase::MTPDraft &&
-             cached.role != ParticipantGraphFamilyRole::Main))
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Sparse graph role and MTP namespace depth disagree");
-            return false;
-        }
-
-        const IComputeStage::MoEOverlayCollectiveRuntimeParams params{
-            .generation_id = generation_id,
-            .step_id = logical_step,
-            .execution_semantics = execution_semantics,
-            .mtp_depth = mtp_graph_depth,
-            .placement_epoch = placement_epoch,
-        };
-        size_t stamped_stages = 0;
-        for (const auto &node_name : cached.graph->getExecutionOrder())
-        {
-            auto *node = cached.graph->getNode(node_name);
-            if (!node || !node->stage ||
-                !node->stage->hasMoEOverlayCollectiveRuntimeParams())
-            {
-                continue;
-            }
-            node->stage->updateMoEOverlayCollectiveRuntimeParams(params);
-            ++stamped_stages;
-        }
-        if (stamped_stages == 0)
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Graph-native overlay "
-                "participant graph has no sparse stages to stamp");
-            return false;
-        }
-        return true;
-    }
-
-    /**
-     * @brief Accept a root-published request generation for future sparse operations.
-     */
-    bool MoEOverlayParticipantGraphRunner::setMoEOverlayCollectiveRequestGeneration(
-        uint64_t generation_id)
-    {
-        if (generation_id == 0)
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Sparse collective "
-                "request generation must be non-zero");
-            return false;
-        }
-        overlay_collective_request_generation_ = generation_id;
-        return true;
-    }
-
-    bool MoEOverlayParticipantGraphRunner::
-        setMoEOverlayInferenceInterferenceProbe(
-            std::shared_ptr<MoEOverlayInferenceInterferenceProbe> probe)
-    {
-        if (!probe || (interference_probe_ && interference_probe_ != probe))
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Requires one stable "
-                "non-null ExpertOverlay interference probe");
-            return false;
-        }
-        interference_probe_ = std::move(probe);
-        return true;
-    }
-
-    /**
-     * @brief Submit all mapped follower parents and retire their shared lease.
-     *
-     * Ticket reception is the only host-visible scheduler boundary. Every GPU
-     * lane is device-owned after admission. A configured CPU lane is then
-     * serviced directly from its shared pages at the explicit heterogeneous
-     * boundary, while the already-submitted GPU parents continue concurrently.
-     * The CPU loop never observes or forwards a GPU sibling's packet.
-     */
-    bool MoEOverlayParticipantGraphRunner::
-        executeMappedFollowerTransaction(
-            CachedParticipantGraph &cached,
-            const MoEOverlayInferenceTransactionTicket &ticket,
-            std::string *error)
-    {
-        using Clock = std::chrono::steady_clock;
-        const bool collect_timeline =
-            PerfStatsCollector::isDomainEnabled(
-                "moe_overlay_participant_graph");
-        std::uint64_t cpu_dispatch_wait_ns = 0u;
-        std::uint64_t cpu_packet_prepare_ns = 0u;
-        std::uint64_t cpu_expert_compute_ns = 0u;
-        std::uint64_t cpu_return_publication_ns = 0u;
-        std::uint64_t endpoint_completion_wait_ns = 0u;
-        /**
-         * @brief One deferred CPU-layer timing observation.
-         *
-         * Samples are accumulated in the ticket-service hot path and published
-         * only after the complete heterogeneous transaction has retired. This
-         * keeps PerfStats locking/string work out of the GPU/CPU rendezvous
-         * whose latency the diagnostic is intended to measure.
-         */
-        struct CPULayerTimelineSample
-        {
-            int participant_id = -1;
-            int model_layer_index = -1;
-            std::uint32_t stage_ordinal = 0u;
-            std::size_t live_rows = 0u;
-            std::size_t live_entries = 0u;
-            std::uint64_t dispatch_wait_ns = 0u;
-            std::uint64_t packet_prepare_ns = 0u;
-            std::uint64_t expert_compute_ns = 0u;
-            std::uint64_t return_publication_ns = 0u;
-        };
-        std::vector<CPULayerTimelineSample> cpu_layer_timeline;
-        const auto elapsed_nanoseconds = [](
-                                             Clock::time_point begin,
-                                             Clock::time_point end)
-            -> std::uint64_t
-        {
-            const auto elapsed =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    end - begin)
-                    .count();
-            return elapsed > 0
-                       ? static_cast<std::uint64_t>(elapsed)
-                       : 0u;
-        };
-        const auto accumulate_elapsed = [&elapsed_nanoseconds](
-                                            std::uint64_t &total,
-                                            Clock::time_point begin,
-                                            Clock::time_point end)
-            -> std::uint64_t
-        {
-            const std::uint64_t elapsed = elapsed_nanoseconds(begin, end);
-            if (elapsed != 0u &&
-                total <= std::numeric_limits<std::uint64_t>::max() -
-                             elapsed)
-            {
-                total += elapsed;
-            }
-            return elapsed;
-        };
-        if (error)
-            error->clear();
-        const auto reject = [error](std::string message)
-        {
-            if (error)
-                *error = std::move(message);
-            return false;
-        };
-        if (serving_graph_family_lifecycle_ !=
-            ServingGraphFamilyLifecycle::Sealed)
-        {
-            return reject(
-                "Mapped ExpertOverlay follower received a ticket before its physical-fabric graph branches were sealed");
-        }
-        const uint64_t physical_rows_u64 =
-            static_cast<uint64_t>(ticket.request_count) *
-            static_cast<uint64_t>(ticket.physical_rows_per_request);
-        if (physical_rows_u64 == 0u ||
-            physical_rows_u64 >
-                static_cast<uint64_t>(std::numeric_limits<int>::max()))
-        {
-            return reject(
-                "Mapped ExpertOverlay follower ticket has an invalid physical row geometry");
-        }
-        auto *const shape = cached.mappedShapeForRows(
-            static_cast<int>(physical_rows_u64));
-        if (!shape ||
-            shape->endpoints.size() + cached.mapped_cpu_endpoints.size() !=
-                cached.mapped_lane_authorities.size())
-        {
-            return reject(
-                "Mapped ExpertOverlay follower has no setup-owned executable for the ticket row geometry");
-        }
-        if (collect_timeline)
-        {
-            std::size_t layer_capacity = 0u;
-            for (const auto &endpoint : cached.mapped_cpu_endpoints)
-            {
-                if (endpoint)
-                    layer_capacity += endpoint->layers.size();
-            }
-            cpu_layer_timeline.reserve(layer_capacity);
-        }
-
-        LOG_DEBUG(
-            "[MoEOverlayParticipantGraphRunner] Admitted mapped follower "
-            "transaction role="
-            << static_cast<std::uint32_t>(ticket.graph_role)
-            << " command=" << ticket.command_id
-            << " ordinal=" << ticket.transaction_ordinal
-            << " logical_step=" << ticket.logical_step_id
-            << " physical_rows=" << physical_rows_u64
-            << " gpu_endpoints=" << shape->endpoints.size()
-            << " cpu_endpoints=" << cached.mapped_cpu_endpoints.size());
-
-        struct ArmedLane
-        {
-            std::shared_ptr<CachedParticipantGraph::MappedLaneAuthority>
-                authority;
-            MoEOverlayActivationEpochIdentity identity;
-        };
-        std::vector<ArmedLane> armed;
-        armed.reserve(cached.mapped_lane_authorities.size());
-
-        const auto timeout_eligibility =
-            MoEOverlayActivationRendezvousDeadline::begin(
-                MoEOverlayActivationRendezvousKind::EndpointCompletion,
-                std::chrono::milliseconds(
-                    collective_timeout_policy::
-                        kDefaultCollectiveTimeoutMs));
-        const auto timeout_not_before_ns =
-            timeout_eligibility.deadlineNanoseconds();
-        if (!timeout_not_before_ns)
-        {
-            return reject(
-                "Mapped ExpertOverlay follower could not derive a watchdog timeout lower bound");
-        }
-
-        const auto abort_armed = [&]() noexcept
-        {
-            for (auto &lane : armed)
-            {
-                if (!lane.authority || !lane.authority->protocol)
-                    continue;
-                std::string ignored;
-                (void)lane.authority->protocol->abort(
-                    MoEOverlayActivationEndpoint::Follower,
-                    lane.identity,
-                    MoEOverlayActivationStatusCode::ExplicitAbort,
-                    &ignored);
-            }
-        };
-
-        for (const auto &authority : cached.mapped_lane_authorities)
-        {
-            if (!authority || !authority->protocol ||
-                authority->next_epoch_generation == 0u ||
-                authority->next_epoch_generation >
-                    kMoEOverlayActivationMaxGeneration)
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay follower exhausted or lost a lane generation authority");
-            }
-            std::string arm_error;
-            const uint64_t generation =
-                authority->next_epoch_generation;
-            auto identity = authority->protocol->arm(
-                ticket,
-                generation,
-                *timeout_not_before_ns,
-                &arm_error);
-            if (!identity)
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay follower could not arm participant " +
-                        std::to_string(authority->participant_id) + ": " +
-                        arm_error);
-            }
-            ++authority->next_epoch_generation;
-            armed.push_back(ArmedLane{
-                .authority = authority,
-                .identity = *identity,
-            });
-        }
-
-        const auto armed_lane_for = [&](const auto &authority)
-            -> const ArmedLane *
-        {
-            const auto found = std::find_if(
-                armed.begin(),
-                armed.end(),
-                [&](const ArmedLane &lane)
-                {
-                    return lane.authority == authority;
-                });
-            return found == armed.end() ? nullptr : &*found;
-        };
-
-        std::size_t captured_gpu_transactions = 0u;
-        std::size_t replayed_gpu_transactions = 0u;
-        struct SubmittedInferenceBoundary
-        {
-            ParticipantGpuRuntime *runtime = nullptr;
-            std::uint64_t generation = 0u;
-            bool graph_submitted = false;
-        };
-        struct PreparedGpuSubmission
-        {
-            CachedParticipantGraph::MappedGPUFollowerEndpoint *endpoint =
-                nullptr;
-            IDeviceContext *context = nullptr;
-            IWorkerGPUContext *worker = nullptr;
-            bool had_native_transaction = false;
-        };
-        struct SubmittedGpuTerminal
-        {
-            CachedParticipantGraph::MappedGPUFollowerEndpoint *endpoint =
-                nullptr;
-            DeviceGraphExecutor::GraphSegmentCache::
-                CaptureStreamTerminalTicket ticket;
-        };
-        std::vector<SubmittedInferenceBoundary> submitted_boundaries;
-        submitted_boundaries.reserve(shape->endpoints.size());
-        std::vector<PreparedGpuSubmission> prepared_gpu_submissions;
-        prepared_gpu_submissions.reserve(shape->endpoints.size());
-        std::vector<SubmittedGpuTerminal> submitted_gpu_terminals;
-        submitted_gpu_terminals.reserve(shape->endpoints.size());
-        std::uint64_t mapped_dispatch_bytes = 0u;
-        std::uint64_t mapped_return_bytes = 0u;
-        std::uint64_t mapped_dispatch_rows = 0u;
-        std::uint64_t mapped_return_rows = 0u;
-        std::uint64_t mapped_dispatch_entries = 0u;
-        const char *const transaction_phase =
-            ticket.graph_role ==
-                    MoEOverlayInferenceGraphRole::MainPrefill
-                ? "prefill"
-                : "decode";
-
-        /*
-         * Resolve every immutable launch dependency before publishing any
-         * inference admission.  This keeps setup errors exactly reversible:
-         * after the second pass begins, every receipt already protects a real
-         * executable that is ready to enter its backend worker queue.
-         */
-        for (const auto &endpoint : shape->endpoints)
-        {
-            if (!endpoint || !endpoint->graph || !endpoint->executor ||
-                !endpoint->lane_authority ||
-                !endpoint->cache.capture_stream)
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay follower endpoint lost its retained graph identity");
-            }
-            const auto context_it = execution_contexts_.find(endpoint->device);
-            IWorkerGPUContext *const worker =
-                participantWorkerContext(endpoint->device);
-            if (context_it == execution_contexts_.end() ||
-                !context_it->second || !worker ||
-                endpoint->graph->nativeCaptureEnvelope() !=
-                    GraphNativeCaptureEnvelope::
-                        DeviceOwnedTimelineTransaction)
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay follower endpoint is missing its device context or native timeline envelope");
-            }
-
-            prepared_gpu_submissions.push_back({
-                .endpoint = endpoint.get(),
-                .context = context_it->second,
-                .worker = worker,
-                .had_native_transaction =
-                    endpoint->cache.retained_full_graph_replay.valid(),
-            });
-        }
-
-        const auto cancel_unsubmitted_boundaries = [&]() noexcept
-        {
-            bool cancelled_every_boundary = true;
-            for (auto boundary = submitted_boundaries.rbegin();
-                 boundary != submitted_boundaries.rend();
-                 ++boundary)
-            {
-                if (boundary->graph_submitted)
-                    continue;
-                cancelled_every_boundary =
-                    boundary->runtime &&
-                    boundary->runtime->inference_boundary_receipt
-                        .cancelUnsubmitted(boundary->generation) &&
-                    cancelled_every_boundary;
-            }
-            return cancelled_every_boundary;
-        };
-
-        /*
-         * Publish every local follower admission before launching the first
-         * graph.  The controller's topology preflight can therefore observe
-         * either the wholly quiescent prior transaction or an in-flight member
-         * of this transaction; it can never certify a graph that has already
-         * entered a backend queue but is still absent from its receipt.
-         */
-        if (!prepared_gpu_submissions.empty())
-        {
-            for (const auto &prepared : prepared_gpu_submissions)
-            {
-                auto &runtime = participantGpuRuntimeForParticipant(
-                    prepared.endpoint->participant_id);
-                if (runtime.device != prepared.endpoint->device)
-                {
-                    (void)cancel_unsubmitted_boundaries();
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay follower prepared a cache on the wrong controller-runtime device");
-                }
-                const std::uint64_t boundary_generation =
-                    runtime.inference_boundary_receipt.beginSubmission();
-                if (boundary_generation == 0u)
-                {
-                    (void)cancel_unsubmitted_boundaries();
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay follower exhausted its inference-boundary generation namespace for participant " +
-                        std::to_string(prepared.endpoint->participant_id));
-                }
-                submitted_boundaries.push_back({
-                    .runtime = &runtime,
-                    .generation = boundary_generation,
-                    .graph_submitted = false,
-                });
-            }
-        }
-
-        /* Queue every complete native GPU transaction before CPU work begins. */
-        for (std::size_t submission_index = 0u;
-             submission_index < prepared_gpu_submissions.size();
-             ++submission_index)
-        {
-            const auto &prepared = prepared_gpu_submissions[submission_index];
-            auto *const endpoint = prepared.endpoint;
-            // Use the same immutable service identity as cold materialization.
-            // This branch joins bounded worker retirement, never an unfinished
-            // physical command, and owns no model execution decisions.
-            const auto epoch = transfer_progress_epochs_.find(endpoint->device);
-            const auto branch_factory = epoch == transfer_progress_epochs_.end()
-                ? GraphCaptureAuxiliaryBranchFactory{} : epoch->second->graphBranchFactory();
-            bool submitted = false;
-            DeviceGraphExecutor::GraphSegmentCache::
-                CaptureStreamTerminalTicket terminal_ticket;
-            try
-            {
-                /* The worker queue is the sole submission authority for this
-                 * device. Recording the dedicated terminal in the same closure
-                 * makes it impossible for controller maintenance or another
-                 * graph to interleave stream work between launch and receipt. */
-                prepared.worker->submitAndWait(
-                    [&]()
-                    {
-                        submitted = endpoint->executor
-                                        ->executeWithCachedGraphReplay(
-                                            *endpoint->graph,
-                                            prepared.context,
-                                            endpoint->cache,
-                                            endpoint->cache.capture_stream,
-                                            prepared.worker,
-                                            /*collective_nodes=*/nullptr,
-                                            /*collectives_graph_capturable=*/false,
-                                            /*force_recapture=*/false,
-                                            /*defer_final_sync=*/true,
-                                            {},
-                                            DeviceGraphExecutor::
-                                                GraphReplayPlanPolicy::
-                                                    RequireFullGraph,
-                                            {},
-                                            {},
-                                            {},
-                                            DeviceGraphExecutor::
-                                                GraphInitialSubmissionPolicy::
-                                                    CaptureInstantiateAndLaunch,
-                                            branch_factory);
-                        if (submitted)
-                        {
-                            terminal_ticket = endpoint->cache
-                                                  .publishCaptureStreamTerminal();
-                        }
-                    });
-            }
-            catch (const std::exception &exception)
-            {
-                if (!submitted && !cancel_unsubmitted_boundaries())
-                {
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay follower could not roll back an unsubmitted inference boundary after graph submission threw");
-                }
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay follower graph submission threw for participant " +
-                    std::to_string(endpoint->participant_id) + ": " +
-                    exception.what());
-            }
-            if (!submitted || !terminal_ticket.valid())
-            {
-                if (!submitted && !cancel_unsubmitted_boundaries())
-                {
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay follower could not roll back an unsubmitted inference boundary after native timeline rejection");
-                }
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay follower native timeline submission failed for participant " +
-                        std::to_string(endpoint->participant_id));
-            }
-            if (!endpoint->cache.retained_full_graph_replay.valid())
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay follower submission returned without a sealed native timeline replay identity for participant " +
-                        std::to_string(endpoint->participant_id));
-            }
-            submitted_gpu_terminals.push_back({
-                .endpoint = endpoint,
-                .ticket = terminal_ticket,
-            });
-            submitted_boundaries[submission_index].graph_submitted = true;
-            if (prepared.had_native_transaction)
-                ++replayed_gpu_transactions;
-            else
-                ++captured_gpu_transactions;
-        }
-
-        LOG_DEBUG(
-            "[MoEOverlayParticipantGraphRunner] Submitted every mapped "
-            "follower GPU parent command="
-            << ticket.command_id
-            << " ordinal=" << ticket.transaction_ordinal
-            << " captured=" << captured_gpu_transactions
-            << " replayed=" << replayed_gpu_transactions);
-
-        std::size_t cpu_layer_dispatches = 0u;
-        for (const auto &endpoint : cached.mapped_cpu_endpoints)
-        {
-            const ArmedLane *const lane = endpoint
-                                               ? armed_lane_for(
-                                                     endpoint->lane_authority)
-                                               : nullptr;
-            const auto context_it = endpoint
-                                        ? execution_contexts_.find(
-                                              endpoint->device)
-                                        : execution_contexts_.end();
-                if (!endpoint || !endpoint->device.is_cpu() || !lane ||
-                !endpoint->lane_authority ||
-                !endpoint->lane_authority->protocol ||
-                !endpoint->lane.valid() ||
-                !endpoint->input_rows || !endpoint->output_rows ||
-                context_it == execution_contexts_.end() ||
-                !context_it->second)
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay CPU endpoint lost its exact protocol, packet, or execution-context authority");
-            }
-
-            auto &protocol = *endpoint->lane_authority->protocol;
-            std::string protocol_error;
-            if (!protocol.activate(
-                    MoEOverlayActivationEndpoint::Follower,
-                    lane->identity,
-                    &protocol_error))
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay CPU follower could not activate participant " +
-                    std::to_string(endpoint->participant_id) + ": " +
-                    protocol_error);
-            }
-
-            /*
-             * Bind the exact hidden matrix before the first descriptor is
-             * acquired. The object address retained by every CPU local-expert
-             * stage stays fixed; only this typed, ticket-derived view changes.
-             * Metadata aliases are identical across shapes, while the hidden
-             * pointer/layout pair is indivisible and may not be overridden by
-             * a layer or inferred from live descriptor counts.
-             */
-            const auto admitted_payload =
-                endpoint->lane.hostDispatchPayload(
-                    static_cast<std::int32_t>(physical_rows_u64));
-            if (!admitted_payload.hidden_rows_fp32 ||
-                admitted_payload.hidden_row_capacity !=
-                    static_cast<size_t>(physical_rows_u64) ||
-                !isValidMoEOverlayActivationHiddenPayloadLayout(
-                    admitted_payload.hidden_payload_layout))
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay CPU follower could not bind the exact ticket-selected activation payload view");
-            }
-            *endpoint->input_rows = admitted_payload;
-
-            for (const auto &layer : endpoint->layers)
-            {
-                if (!layer.local_expert || layer.model_layer_index < 0)
-                {
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay CPU follower lost a prepared layer endpoint");
-                }
-                CPULayerTimelineSample layer_timing{
-                    .participant_id = endpoint->participant_id,
-                    .model_layer_index = layer.model_layer_index,
-                    .stage_ordinal = layer.stage_ordinal,
-                };
-                const std::uint32_t bank =
-                    moeOverlayActivationBufferIndex(layer.stage_ordinal);
-                const std::uint64_t expected_timeline =
-                    moeOverlayActivationLeasedTimelineValue(
-                        moeOverlayActivationBufferVisit(
-                            layer.stage_ordinal));
-                /*
-                 * Each routed layer is one collective rendezvous. Starting a
-                 * fresh deadline here prevents a healthy 48-layer transaction
-                 * from inheriting a wall-clock budget created before layer 0.
-                 */
-                const auto dispatch_rendezvous =
-                    MoEOverlayActivationRendezvousDeadline::begin(
-                        MoEOverlayActivationRendezvousKind::
-                            DispatchPublication,
-                        std::chrono::milliseconds(
-                            collective_timeout_policy::
-                                kDefaultCollectiveTimeoutMs));
-                const auto dispatch_wait_begin = collect_timeline
-                                                     ? Clock::now()
-                                                     : Clock::time_point{};
-                while (dispatch_rendezvous.waitingAllowed() &&
-                       protocol.dispatchTimeline(bank) < expected_timeline)
-                {
-                    if (protocol.endpointState(
-                            MoEOverlayActivationEndpoint::Continuation) ==
-                        MoEOverlayActivationEndpointState::Aborted)
-                    {
-                        break;
-                    }
-                    std::this_thread::yield();
-                }
-
-                auto descriptor = protocol.consumeDispatch(
-                    lane->identity,
-                    layer.stage_ordinal,
-                    &protocol_error);
-                if (collect_timeline)
-                {
-                    layer_timing.dispatch_wait_ns = accumulate_elapsed(
-                        cpu_dispatch_wait_ns,
-                        dispatch_wait_begin,
-                        Clock::now());
-                }
-                if (!descriptor)
-                {
-                    /*
-                     * This is a terminal-only snapshot of the shared protocol.
-                     * It adds no steady-path polling, but distinguishes an
-                     * expired watchdog from an illegal timeline regression or
-                     * a continuation graph that never opened its generation.
-                     */
-                    const auto now = std::chrono::steady_clock::now();
-                    const auto remaining_us =
-                        dispatch_rendezvous.remainingMicroseconds(now);
-                    const auto active_identity = protocol.activeIdentity();
-                    const auto continuation = protocol.endpointStatus(
-                        MoEOverlayActivationEndpoint::Continuation);
-                    const auto follower = protocol.endpointStatus(
-                        MoEOverlayActivationEndpoint::Follower);
-                    std::ostringstream diagnostic;
-                    diagnostic
-                        << "Mapped ExpertOverlay CPU follower could not consume layer "
-                        << layer.model_layer_index
-                        << " for participant " << endpoint->participant_id
-                        << ": " << protocol_error
-                        << "; terminal_snapshot={timeline="
-                        << protocol.dispatchTimeline(bank)
-                        << ",expected=" << expected_timeline
-                        << ",deadline_remaining_us=" << remaining_us
-                        << ",admission="
-                        << static_cast<std::uint32_t>(
-                               protocol.admissionState())
-                        << ",active_generation="
-                        << active_identity.epoch_generation
-                        << ",active_placement_floor="
-                        << active_identity.placement_epoch_floor
-                        << ",continuation_state=" << continuation.state
-                        << ",continuation_code=" << continuation.code
-                        << ",continuation_operation="
-                        << continuation.operation
-                        << ",continuation_observed="
-                        << continuation.observed_timeline
-                        << ",continuation_diagnostic="
-                        << continuation.failure_diagnostic
-                        << ",continuation_auxiliary="
-                        << continuation.failure_auxiliary
-                        << ",continuation_generation="
-                        << continuation.generation
-                        << ",continuation_published="
-                        << continuation.last_published_stage
-                        << ",follower_state=" << follower.state
-                        << ",follower_code=" << follower.code
-                        << ",follower_operation=" << follower.operation
-                        << ",follower_generation=" << follower.generation
-                        << ",follower_consumed="
-                        << follower.last_consumed_stage << "}";
-                    if (config_.device_controller_fabric)
-                    {
-                        /*
-                         * A missing dispatch can be downstream of the
-                         * continuation group's captured epoch-acquire barrier.
-                         * The barrier lives in mapped host pages, so this
-                         * terminal-only diagnostic can expose every participant
-                         * sequence without submitting GPU work or perturbing
-                         * the inference stream whose failure we are reporting.
-                         */
-                        diagnostic
-                            << ' '
-                            << config_.device_controller_fabric
-                                   ->describeInferenceEpochBarrier();
-                    }
-                    abort_armed();
-                    return reject(diagnostic.str());
-                }
-
-                auto &input = *endpoint->input_rows;
-                auto &output = *endpoint->output_rows;
-                const auto packet_prepare_begin = collect_timeline
-                                                      ? Clock::now()
-                                                      : Clock::time_point{};
-                if (descriptor->live_rows > physical_rows_u64 ||
-                    descriptor->live_rows > input.row_capacity ||
-                    descriptor->live_entries > input.entry_capacity ||
-                    descriptor->live_entries >
-                        descriptor->live_rows *
-                            static_cast<std::uint64_t>(input.top_k))
-                {
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay CPU dispatch descriptor exceeds its exact ticket or shared-page capacity");
-                }
-
-                switch (ticket.graph_role)
-                {
-                case MoEOverlayInferenceGraphRole::MainPrefill:
-                case MoEOverlayInferenceGraphRole::MainDecode:
-                    input.key = makeMoEOverlayCollectiveKey(
-                        ticket.request_generation,
-                        ticket.logical_step_id,
-                        layer.model_layer_index,
-                        endpoint->tier_index,
-                        endpoint->routed_domain_ordinal,
-                        endpoint->participant_id,
-                        MoEOverlayCollectiveDirection::Dispatch);
-                    input.key.histogram_source =
-                        ticket.graph_role ==
-                                MoEOverlayInferenceGraphRole::MainPrefill
-                            ? ExpertHistogramSource::PrefillChunk
-                            : ExpertHistogramSource::DecodeToken;
-                    break;
-                case MoEOverlayInferenceGraphRole::MTPDraft:
-                case MoEOverlayInferenceGraphRole::MTPGroupedVerifier:
-                    input.key = makeMTPMoEOverlayCollectiveKey(
-                        ticket.request_generation,
-                        ticket.logical_step_id,
-                        ticket.graph_role ==
-                                MoEOverlayInferenceGraphRole::MTPDraft
-                            ? cached.mtp_graph_depth
-                            : ticket.draft_depth,
-                        layer.model_layer_index,
-                        endpoint->tier_index,
-                        endpoint->routed_domain_ordinal,
-                        endpoint->participant_id,
-                        MoEOverlayCollectiveDirection::Dispatch);
-                    input.key.histogram_source =
-                        ExpertHistogramSource::GroupedVerifier;
-                    break;
-                case MoEOverlayInferenceGraphRole::None:
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay CPU follower received a terminal graph role");
-                }
-                input.residency_epoch = descriptor->placement_epoch;
-                input.source_participant =
-                    lane->identity.source_participant_id;
-                input.target_participant = endpoint->participant_id;
-                input.live_row_count =
-                    static_cast<size_t>(descriptor->live_rows);
-                input.live_entry_count =
-                    static_cast<size_t>(descriptor->live_entries);
-                layer_timing.live_rows = input.live_row_count;
-                layer_timing.live_entries = input.live_entry_count;
-
-                /*
-                 * Match the device consume kernel's structural validation before
-                 * CPU GEMM sees any shared bytes. Release publication of the
-                 * descriptor is the acquire edge for every payload read below.
-                 */
-                const size_t expected_payload_bytes =
-                    compactMoEOverlayDispatchBytes(input);
-                bool valid_packet =
-                    descriptor->payload_bytes == expected_payload_bytes &&
-                    input.entry_offsets_host[0] == 0;
-                std::int32_t previous_row = -1;
-                std::int32_t previous_offset = 0;
-                for (size_t row = 0;
-                     valid_packet && row < input.live_row_count;
-                     ++row)
-                {
-                    const std::int32_t row_id = input.row_ids_host[row];
-                    const std::int32_t begin =
-                        input.entry_offsets_host[row];
-                    const std::int32_t end =
-                        input.entry_offsets_host[row + 1u];
-                    valid_packet =
-                        row_id > previous_row && row_id >= 0 &&
-                        static_cast<std::uint64_t>(row_id) <
-                            physical_rows_u64 &&
-                        begin == previous_offset && end > begin &&
-                        end - begin <= input.top_k &&
-                        end <= static_cast<std::int32_t>(
-                                   input.live_entry_count);
-                    previous_row = row_id;
-                    previous_offset = end;
-                }
-                valid_packet = valid_packet &&
-                               previous_offset ==
-                                   static_cast<std::int32_t>(
-                                       input.live_entry_count);
-                if (!valid_packet)
-                {
-                    std::ostringstream diagnostic;
-                    diagnostic
-                        << "Mapped ExpertOverlay CPU follower rejected "
-                           "malformed shared dispatch rows"
-                        << " layer=" << layer.model_layer_index
-                        << " participant=" << endpoint->participant_id
-                        << " live_rows=" << input.live_row_count
-                        << " live_entries=" << input.live_entry_count
-                        << " payload_bytes=" << descriptor->payload_bytes
-                        << " expected_payload_bytes="
-                        << expected_payload_bytes
-                        << " initial_offset="
-                        << input.entry_offsets_host[0]
-                        << " final_offset=" << previous_offset;
-                    if (input.live_row_count > 0u)
-                    {
-                        diagnostic
-                            << " first_row_id=" << input.row_ids_host[0]
-                            << " first_row_end="
-                            << input.entry_offsets_host[1u];
-                    }
-                    abort_armed();
-                    return reject(diagnostic.str());
-                }
-                if (collect_timeline)
-                {
-                    layer_timing.packet_prepare_ns = accumulate_elapsed(
-                        cpu_packet_prepare_ns,
-                        packet_prepare_begin,
-                        Clock::now());
-                }
-
-                output.live_row_count = 0u;
-                const auto expert_compute_begin = collect_timeline
-                                                      ? Clock::now()
-                                                      : Clock::time_point{};
-                const bool expert_compute_ok =
-                    layer.local_expert->execute(context_it->second);
-                if (collect_timeline)
-                {
-                    layer_timing.expert_compute_ns = accumulate_elapsed(
-                        cpu_expert_compute_ns,
-                        expert_compute_begin,
-                        Clock::now());
-                }
-                if (!expert_compute_ok ||
-                    output.live_row_count != input.live_row_count ||
-                    output.residency_epoch != input.residency_epoch ||
-                    output.source_participant != endpoint->participant_id ||
-                    output.target_participant != input.source_participant)
-                {
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay CPU local expert failed or returned an incomplete packet for layer " +
-                        std::to_string(layer.model_layer_index) +
-                        " participant " +
-                        std::to_string(endpoint->participant_id));
-                }
-                for (size_t row = 0;
-                     row < output.live_row_count;
-                     ++row)
-                {
-                    if (output.row_ids_host[row] !=
-                        input.row_ids_host[row])
-                    {
-                        abort_armed();
-                        return reject(
-                            "Mapped ExpertOverlay CPU return row identity diverged from dispatch order");
-                    }
-                }
-
-                const auto return_publication_begin = collect_timeline
-                                                          ? Clock::now()
-                                                          : Clock::time_point{};
-                const std::uint64_t return_bytes =
-                    moeOverlayReturnPayloadBytes(
-                        input.live_entry_count,
-                        static_cast<std::uint32_t>(input.d_model));
-                if (!protocol.publishReturn(
-                        lane->identity,
-                        layer.stage_ordinal,
-                        return_bytes,
-                        &protocol_error))
-                {
-                    abort_armed();
-                    return reject(
-                        "Mapped ExpertOverlay CPU follower could not publish layer " +
-                        std::to_string(layer.model_layer_index) + ": " +
-                        protocol_error);
-                }
-                if (collect_timeline)
-                {
-                    layer_timing.return_publication_ns = accumulate_elapsed(
-                        cpu_return_publication_ns,
-                        return_publication_begin,
-                        Clock::now());
-                    cpu_layer_timeline.push_back(layer_timing);
-                }
-                ++cpu_layer_dispatches;
-            }
-
-            if (!protocol.complete(
-                    MoEOverlayActivationEndpoint::Follower,
-                    lane->identity,
-                    &protocol_error))
-            {
-                abort_armed();
-                return reject(
-                    "Mapped ExpertOverlay CPU follower could not publish terminal completion: " +
-                    protocol_error);
-            }
-        }
-
-        /*
-         * A source parent fans one sparse stage out to every follower before it
-         * can advance.  Waiting endpoint events one at a time means the first
-         * incomplete event is not necessarily the lane withholding a return:
-         * it may be parked behind another participant at the source fan-in.
-         * Capture one topology-wide snapshot for every timeout so the fatal
-         * report identifies the actual protocol frontier without adding any
-         * steady-path polling, transfer, or synchronization.
-         */
-        const auto topology_timeout_diagnostic =
-            [this, shape, &ticket](
-                const CachedParticipantGraph::MappedGPUFollowerEndpoint *
-                    observed_endpoint)
-        {
-            /*
-             * A timed-out resident wait can occupy the backend scheduler in a
-             * way that also prevents a newly submitted diagnostic D2H copy from
-             * making progress. Reading device protocol structs here therefore
-             * risks hanging the fatal path after its bounded terminal timeout.
-             * The activation epoch and controller fabrics are host-mapped by
-             * design, so report their acquire-loaded state directly without
-             * submitting GPU work or introducing a second synchronization
-             * protocol solely for diagnostics.
-             */
-            std::ostringstream out;
-            out << "ticket={" << ticket.toString() << "}"
-                << " physical_rows=" << shape->physical_rows
-                << " gpu_endpoint_count=" << shape->endpoints.size();
-            if (config_.device_controller_fabric)
-            {
-                /*
-                 * Continuation participants freeze one exact placement epoch
-                 * through a node-local mapped barrier before they can arm the
-                 * remote sparse lanes.  A follower terminal timeout is often
-                 * the first host-visible symptom of a missing continuation
-                 * arrival, so include the acquire-loaded barrier lanes once
-                 * per topology snapshot.  This reads only the fabric's mapped
-                 * diagnostic alias; it neither submits GPU work nor changes
-                 * the inference/maintenance ordering under investigation.
-                 */
-                out << ' '
-                    << config_.device_controller_fabric
-                           ->describeInferenceEpochBarrier();
-            }
-            for (const auto &owned_endpoint : shape->endpoints)
-            {
-                const auto *const endpoint = owned_endpoint.get();
-                out << " endpoint={";
-                if (!endpoint)
-                {
-                    out << "null}";
-                    continue;
-                }
-                out << "observed="
-                    << (endpoint == observed_endpoint ? 1 : 0)
-                    << ",participant=" << endpoint->participant_id
-                    << ",device=" << endpoint->device.toString()
-                    << ",cache_initialized="
-                    << (endpoint->cache.initialized ? 1 : 0)
-                    << ",submission_state="
-                    << static_cast<std::uint32_t>(
-                           endpoint->cache.executable_submission_state)
-                    << ",replay_ready="
-                    << (endpoint->cache.retained_full_graph_replay.valid()
-                            ? 1
-                            : 0);
-                if (!endpoint->lane_authority ||
-                    !endpoint->lane_authority->protocol)
-                {
-                    out << ",protocol=missing}";
-                    continue;
-                }
-
-                const auto &authority = *endpoint->lane_authority;
-                const auto &protocol = *authority.protocol;
-                const auto identity = protocol.activeIdentity();
-                const auto continuation = protocol.endpointStatus(
-                    MoEOverlayActivationEndpoint::Continuation);
-                const auto follower = protocol.endpointStatus(
-                    MoEOverlayActivationEndpoint::Follower);
-                out << ",next_generation="
-                    << authority.next_epoch_generation
-                    << ",active_generation=" << identity.epoch_generation
-                    << ",active_step=" << identity.logical_step_id
-                    << ",active_role=" << identity.graph_role
-                    << ",active_rows="
-                    << identity.physical_rows_per_request
-                    << ",admission="
-                    << static_cast<std::uint32_t>(
-                           protocol.admissionState())
-                    << ",continuation={state=" << continuation.state
-                    << ",code=" << continuation.code
-                    << ",operation=" << continuation.operation
-                    << ",evidence=" << continuation.observed_timeline
-                    << ",diagnostic="
-                    << continuation.failure_diagnostic
-                    << ",auxiliary="
-                    << continuation.failure_auxiliary
-                    << ",consumed="
-                    << continuation.last_consumed_stage
-                    << ",published="
-                    << continuation.last_published_stage << "}"
-                    << ",follower={state=" << follower.state
-                    << ",code=" << follower.code
-                    << ",operation=" << follower.operation
-                    << ",evidence=" << follower.observed_timeline
-                    << ",diagnostic=" << follower.failure_diagnostic
-                    << ",auxiliary=" << follower.failure_auxiliary
-                    << ",consumed=" << follower.last_consumed_stage
-                    << ",published=" << follower.last_published_stage
-                    << "}";
-                for (std::uint32_t bank = 0u;
-                     bank < kMoEOverlayActivationBufferCount;
-                     ++bank)
-                {
-                    out << ",bank" << bank << "={dispatch="
-                        << protocol.dispatchTimeline(bank)
-                        << ",return="
-                        << protocol.returnTimeline(bank) << "}";
-                }
-
-                const auto runtime_it =
-                    participant_gpu_runtimes_.find(
-                        endpoint->participant_id);
-                if (runtime_it != participant_gpu_runtimes_.end() &&
-                    runtime_it->second)
-                {
-                    const auto &receipt =
-                        runtime_it->second->inference_boundary_receipt;
-                    out << ",boundary_receipt={submitted="
-                        << receipt.submittedGeneration()
-                        << ",completed="
-                        << receipt.completedGeneration()
-                        << ",consumed="
-                        << receipt.consumedGeneration() << "}";
-                }
-                const auto progress_it =
-                    transfer_progress_epochs_.find(endpoint->device);
-                if (progress_it != transfer_progress_epochs_.end() &&
-                    progress_it->second)
-                {
-                    const auto progress = progress_it->second->stats();
-                    out << ",transfer_progress={slots="
-                        << progress.slots_reserved
-                        << ",published=" << progress.commands_published
-                        << ",completed=" << progress.commands_completed
-                        << ",bytes=" << progress.bytes_completed
-                        << ",copy_submissions="
-                        << progress.copy_submissions
-                        << ",idle_skips="
-                        << progress.idle_submission_skips
-                        << ",in_flight_observations="
-                        << progress.in_flight_observations
-                        << ",failures=" << progress.command_failures
-                        << "}";
-                }
-                if (config_.device_controller_fabric)
-                {
-                    try
-                    {
-                        // Failure diagnostics use the fabric's explicit host
-                        // view. Participant bindings contain GPU-only aliases;
-                        // dereferencing them can crash while reporting the
-                        // original failure when host and device VAs differ.
-                        out << ',' << config_.device_controller_fabric
-                            ->describeInferenceEpochBarrier();
-                    }
-                    catch (const std::exception &diagnostic_error)
-                    {
-                        out << ",controller=<unavailable:"
-                            << diagnostic_error.what() << ">";
-                    }
-                }
-                out << "}";
-            }
-            return out.str();
-        };
-
-        try
-        {
-            for (const auto &terminal : submitted_gpu_terminals)
-            {
-                if (!terminal.endpoint || !terminal.ticket.valid())
-                {
-                    throw std::logic_error(
-                        "Mapped follower lost an exact GPU terminal ticket");
-                }
-                terminal.endpoint->cache
-                    .waitForPublishedCaptureStreamTerminal(
-                    terminal.ticket,
-                    DeviceGraphExecutor::GraphSegmentCache::
-                        HostFenceWaitPolicy::ActiveProgress,
-                    [&, observed_endpoint = terminal.endpoint]()
-                    {
-                        return topology_timeout_diagnostic(
-                            observed_endpoint);
-                    });
-            }
-        }
-        catch (const std::exception &exception)
-        {
-            abort_armed();
-            return reject(
-                std::string(
-                    "Mapped ExpertOverlay follower terminal event failed: ") +
-                    exception.what());
-        }
-
-        /* Endpoint completion is a final independent rendezvous after all
-         * exact local work and GPU terminal events have retired. */
-        const auto completion_rendezvous =
-            MoEOverlayActivationRendezvousDeadline::begin(
-                MoEOverlayActivationRendezvousKind::EndpointCompletion,
-                std::chrono::milliseconds(
-                    collective_timeout_policy::
-                        kDefaultCollectiveTimeoutMs));
-        const auto endpoint_completion_begin = collect_timeline
-                                                   ? Clock::now()
-                                                   : Clock::time_point{};
-        while (completion_rendezvous.waitingAllowed())
-        {
-            bool complete = true;
-            for (const auto &lane : armed)
-            {
-                const auto follower_state =
-                    lane.authority->protocol->endpointState(
-                        MoEOverlayActivationEndpoint::Follower);
-                const auto continuation_state =
-                    lane.authority->protocol->endpointState(
-                        MoEOverlayActivationEndpoint::Continuation);
-                if (follower_state ==
-                        MoEOverlayActivationEndpointState::Aborted ||
-                    continuation_state ==
-                        MoEOverlayActivationEndpointState::Aborted)
-                {
-                    const auto follower_status =
-                        lane.authority->protocol->endpointStatus(
-                            MoEOverlayActivationEndpoint::Follower);
-                    const auto continuation_status =
-                        lane.authority->protocol->endpointStatus(
-                            MoEOverlayActivationEndpoint::Continuation);
-                    std::ostringstream diagnostic;
-                    diagnostic
-                        << "Mapped ExpertOverlay follower observed an aborted "
-                           "device endpoint for participant "
-                        << lane.authority->participant_id
-                        << "; continuation={state="
-                        << continuation_status.state << ",code="
-                        << continuation_status.code << ",operation="
-                        << continuation_status.operation << ",timeline="
-                        << continuation_status.observed_timeline
-                        << ",published_stage="
-                        << continuation_status.last_published_stage
-                        << ",consumed_stage="
-                        << continuation_status.last_consumed_stage
-                        << ",model_layer="
-                        << continuation_status.last_model_layer
-                        << "}; follower={state=" << follower_status.state
-                        << ",code=" << follower_status.code
-                        << ",operation=" << follower_status.operation
-                        << ",timeline=" << follower_status.observed_timeline
-                        << ",published_stage="
-                        << follower_status.last_published_stage
-                        << ",consumed_stage="
-                        << follower_status.last_consumed_stage
-                        << ",model_layer="
-                        << follower_status.last_model_layer << "}";
-                    try
-                    {
-                        auto *const mapped = dynamic_cast<
-                            IMoEOverlayMappedActivationTransport *>(
-                            lane.authority->transport_lifetime.get());
-                        if (mapped && lane.authority->transport_lifetime &&
-                            lane.authority->transport_lifetime
-                                ->hasSharedRowStorage())
-                        {
-                            const auto &control =
-                                mapped->activationEpochControl(
-                                    lane.authority->participant_id,
-                                    lane.authority->graph_family_ordinal);
-                            const auto rows =
-                                lane.authority->transport_lifetime
-                                    ->sharedDispatchRows(
-                                        lane.authority->participant_id);
-                            const auto &buffer = control.buffers[0];
-                            diagnostic
-                                << "; shared_stage0={admission="
-                                << control.admission.ready_signal << "/"
-                                << control.admission.state
-                                << ",dispatch_signal="
-                                << buffer.dispatch_signal.value
-                                << ",return_signal="
-                                << buffer.return_signal.value
-                                << ",descriptor_timeline="
-                                << buffer.dispatch_descriptor.timeline
-                                << ",descriptor_rows="
-                                << buffer.dispatch_descriptor.live_rows
-                                << ",descriptor_entries="
-                                << buffer.dispatch_descriptor.live_entries
-                                << ",descriptor_bytes="
-                                << buffer.dispatch_descriptor.payload_bytes
-                                << ",descriptor_stage="
-                                << buffer.dispatch_descriptor.stage_ordinal
-                                << ",descriptor_layer="
-                                << buffer.dispatch_descriptor.model_layer_index;
-                            if (rows.row_ids_host &&
-                                rows.entry_offsets_host)
-                            {
-                                diagnostic
-                                    << ",row0=" << rows.row_ids_host[0]
-                                    << ",offset0="
-                                    << rows.entry_offsets_host[0]
-                                    << ",offset1="
-                                    << rows.entry_offsets_host[1];
-                            }
-                            diagnostic << "}";
-                        }
-                    }
-                    catch (const std::exception &exception)
-                    {
-                        diagnostic << "; shared_stage0=<unavailable:"
-                                   << exception.what() << ">";
-                    }
-                    abort_armed();
-                    return reject(diagnostic.str());
-                }
-                complete = complete &&
-                           follower_state ==
-                               MoEOverlayActivationEndpointState::Complete &&
-                           continuation_state ==
-                               MoEOverlayActivationEndpointState::Complete;
-            }
-            if (complete)
-                break;
-            std::this_thread::yield();
-        }
-        if (collect_timeline)
-        {
-            accumulate_elapsed(
-                endpoint_completion_wait_ns,
-                endpoint_completion_begin,
-                Clock::now());
-        }
-
-        for (const auto &lane : armed)
-        {
-            if (lane.authority->protocol->endpointState(
-                    MoEOverlayActivationEndpoint::Follower) !=
-                    MoEOverlayActivationEndpointState::Complete ||
-                lane.authority->protocol->endpointState(
-                    MoEOverlayActivationEndpoint::Continuation) !=
-                    MoEOverlayActivationEndpointState::Complete)
-            {
-                std::string timeout_error;
-                const auto timeout_observation =
-                    completion_rendezvous.timeoutObservationNanoseconds();
-                if (!timeout_observation)
-                {
-                    return reject(
-                        "Mapped ExpertOverlay follower reached an incomplete endpoint outside a valid timeout observation");
-                }
-                (void)lane.authority->protocol->markTimedOut(
-                    lane.identity.epoch_generation,
-                    *timeout_observation,
-                    &timeout_error);
-                return reject(
-                    "Mapped ExpertOverlay follower timed out waiting for both endpoint-complete publications: " +
-                        timeout_error);
-            }
-        }
-
-        /*
-         * Both endpoint Complete stores are now acquired, making their
-         * graph-owned traffic totals immutable.  Materialize PerfStats before
-         * reset clears the lease; this is the only host observation and it
-         * occurs once per heterogeneous transaction, never once per layer.
-         */
-        const auto add_checked = [&](std::uint64_t &total,
-                                     std::uint64_t value,
-                                     const char *label) -> bool
-        {
-            if (total > std::numeric_limits<std::uint64_t>::max() - value)
-            {
-                if (error)
-                    *error = std::string("Mapped ExpertOverlay ") + label +
-                             " evidence overflowed uint64_t";
-                return false;
-            }
-            total += value;
-            return true;
-        };
-        const char *const service_source = [&ticket]() noexcept
-        {
-            switch (ticket.graph_role)
-            {
-            case MoEOverlayInferenceGraphRole::MainPrefill:
-                return "prefill";
-            case MoEOverlayInferenceGraphRole::MainDecode:
-                return "decode";
-            case MoEOverlayInferenceGraphRole::MTPDraft:
-            case MoEOverlayInferenceGraphRole::MTPGroupedVerifier:
-                return "grouped_verifier";
-            case MoEOverlayInferenceGraphRole::None:
-                return "invalid";
-            }
-            return "invalid";
-        }();
-        for (const auto &lane : armed)
-        {
-            std::string traffic_error;
-            const auto traffic = lane.authority->protocol->completedTraffic(
-                lane.identity, &traffic_error);
-            if (!traffic)
-            {
-                return reject(
-                    "Mapped ExpertOverlay follower could not acquire completed traffic for participant " +
-                    std::to_string(lane.authority->participant_id) + ": " +
-                    traffic_error);
-            }
-            if (!add_checked(
-                    mapped_dispatch_bytes,
-                    traffic->dispatch_payload_bytes,
-                    "dispatch-byte") ||
-                !add_checked(
-                    mapped_return_bytes,
-                    traffic->return_payload_bytes,
-                    "return-byte") ||
-                !add_checked(
-                    mapped_dispatch_rows,
-                    traffic->dispatch_live_rows,
-                    "dispatch-row") ||
-                !add_checked(
-                    mapped_return_rows,
-                    traffic->return_live_rows,
-                    "return-row") ||
-                !add_checked(
-                    mapped_dispatch_entries,
-                    traffic->dispatch_live_entries,
-                    "dispatch-entry"))
-            {
-                return false;
-            }
-
-            const auto &authority = *lane.authority;
-            const char *const device_kind =
-                authority.device.is_cpu()
-                    ? "CPU"
-                    : (authority.device.is_cuda() ? "CUDA" : "ROCm");
-            const PerfStatsCollector::Tags traffic_tags{
-                {"completion", "device_owned_epoch_complete"},
-                {"device_kind", device_kind},
-                {"identity_source", "device_owned_activation_epoch"},
-                {"participant",
-                 std::to_string(authority.participant_id)},
-                {"stage_count",
-                 std::to_string(traffic->dispatch_stage_count)},
-                {"tier", std::to_string(authority.tier_index)},
-                {"tier_priority",
-                 std::to_string(authority.tier_priority)},
-                {"transport", "compact"},
-            };
-            if (traffic->dispatch_payload_bytes > 0u)
-            {
-                PerfStatsCollector::addCounter(
-                    "moe_overlay",
-                    "compact_dispatch_bytes",
-                    static_cast<double>(traffic->dispatch_payload_bytes),
-                    "gn_sparse_dispatch",
-                    authority.device.to_string(),
-                    traffic_tags);
-            }
-            if (traffic->return_payload_bytes > 0u)
-            {
-                PerfStatsCollector::addCounter(
-                    "moe_overlay",
-                    "compact_return_bytes",
-                    static_cast<double>(traffic->return_payload_bytes),
-                    "gn_return_reduce",
-                    authority.device.to_string(),
-                    traffic_tags);
-            }
-            if (traffic->return_live_rows > 0u)
-            {
-                PerfStatsCollector::addCounter(
-                    "moe_overlay",
-                    authority.device.is_cpu()
-                        ? "device_epoch_cpu_rows"
-                        : "device_epoch_gpu_rows",
-                    static_cast<double>(traffic->return_live_rows),
-                    "gn_local_expert",
-                    authority.device.to_string(),
-                    {{"completion", "device_owned_epoch_complete"},
-                     {"domain_kind",
-                      authority.device.is_cpu() ? "CPU" : "GPU"},
-                     {"participant",
-                      std::to_string(authority.participant_id)},
-                     {"tier", std::to_string(authority.tier_index)},
-                     {"transport", "local"}});
-            }
-            if (traffic->dispatch_live_entries > 0u)
-            {
-                PerfStatsCollector::addCounter(
-                    "forward_graph",
-                    "moe_overlay_local_expert_active_routes",
-                    static_cast<double>(traffic->dispatch_live_entries),
-                    "moe_overlay",
-                    authority.device.to_string(),
-                    {{"completion", "device_owned_epoch_complete"},
-                     {"device_kind", device_kind},
-                     {"identity_source",
-                      "device_owned_activation_epoch"},
-                     {"input_rows",
-                      std::to_string(traffic->dispatch_live_rows)},
-                     {"output_rows",
-                      std::to_string(traffic->return_live_rows)},
-                     {"participant",
-                      std::to_string(authority.participant_id)},
-                     {"service_source", service_source},
-                     {"tier", std::to_string(authority.tier_index)}});
-            }
-        }
-
-        if (captured_gpu_transactions > 0u)
-        {
-            PerfStatsCollector::addCounter(
-                "forward_graph",
-                "device_timeline_transaction_captures",
-                static_cast<double>(captured_gpu_transactions),
-                transaction_phase,
-                participantDeviceList(local_participants_),
-                {{"gpu_host_layer_dispatches", "0"},
-                 {"physical_rows", std::to_string(physical_rows_u64)},
-                 {"role", "expert_transaction_follower"}});
-        }
-        if (replayed_gpu_transactions > 0u)
-        {
-            PerfStatsCollector::addCounter(
-                "forward_graph",
-                "device_timeline_transaction_replays",
-                static_cast<double>(replayed_gpu_transactions),
-                transaction_phase,
-                participantDeviceList(local_participants_),
-                {{"gpu_host_layer_dispatches", "0"},
-                 {"physical_rows", std::to_string(physical_rows_u64)},
-                 {"role", "expert_transaction_follower"}});
-        }
-
-        for (const auto &lane : armed)
-        {
-            std::string reset_error;
-            if (!lane.authority->protocol->reset(
-                    lane.identity, &reset_error))
-            {
-                return reject(
-                    "Mapped ExpertOverlay follower could not retire participant " +
-                        std::to_string(
-                            lane.authority->participant_id) + ": " +
-                        reset_error);
-            }
-        }
-
-        /*
-         * Protocol reset is possible only after every exact GPU terminal event
-         * and both endpoint Complete publications were observed.  Publish each
-         * participant receipt last so a maintenance notification can never
-         * mistake a merely submitted graph for a committed inference boundary.
-         */
-        for (const auto &boundary : submitted_boundaries)
-        {
-            if (!boundary.runtime ||
-                !boundary.runtime->inference_boundary_receipt
-                     .completeSubmission(boundary.generation))
-            {
-                return reject(
-                    "Mapped ExpertOverlay follower could not publish its serial inference-boundary receipt");
-            }
-        }
-
-        PerfStatsCollector::addCounter(
-            "moe_overlay_participant_graph",
-            "mapped_device_owned_epochs",
-            1.0,
-            transaction_phase,
-            participantDeviceList(local_participants_),
-            {{"captured_gpu_transactions",
-              std::to_string(captured_gpu_transactions)},
-             {"dispatch_bytes", std::to_string(mapped_dispatch_bytes)},
-             {"dispatch_entries",
-              std::to_string(mapped_dispatch_entries)},
-             {"dispatch_rows", std::to_string(mapped_dispatch_rows)},
-             {"gpu_endpoints", std::to_string(shape->endpoints.size())},
-             {"cpu_endpoints",
-              std::to_string(cached.mapped_cpu_endpoints.size())},
-             {"physical_rows", std::to_string(shape->physical_rows)},
-             {"gpu_host_layer_dispatches", "0"},
-             {"cpu_host_layer_dispatches",
-              std::to_string(cpu_layer_dispatches)},
-             {"replayed_gpu_transactions",
-              std::to_string(replayed_gpu_transactions)},
-             {"return_bytes", std::to_string(mapped_return_bytes)},
-             {"return_rows", std::to_string(mapped_return_rows)},
-             {"terminal_event_fences",
-              std::to_string(shape->endpoints.size())}});
-        if (collect_timeline && !cached.mapped_cpu_endpoints.empty())
-        {
-            const PerfStatsCollector::Tags timeline_tags{
-                {"cpu_endpoints",
-                 std::to_string(cached.mapped_cpu_endpoints.size())},
-                {"cpu_layer_dispatches",
-                 std::to_string(cpu_layer_dispatches)},
-                {"graph_role",
-                 std::to_string(
-                     static_cast<std::uint32_t>(ticket.graph_role))},
-                {"physical_rows", std::to_string(physical_rows_u64)},
-                {"timing_semantics", "aggregate_nonoverlapping_cpu_phases"},
-            };
-            const auto record_timeline = [&](const char *name,
-                                             std::uint64_t ns)
-            {
-                PerfStatsCollector::recordTimingNs(
-                    "moe_overlay_participant_graph",
-                    name,
-                    std::max<std::uint64_t>(1u, ns),
-                    transaction_phase,
-                    participantDeviceList(local_participants_),
-                    timeline_tags);
-            };
-            record_timeline(
-                "mapped_cpu_dispatch_wait", cpu_dispatch_wait_ns);
-            record_timeline(
-                "mapped_cpu_packet_prepare", cpu_packet_prepare_ns);
-            record_timeline(
-                "mapped_cpu_expert_compute", cpu_expert_compute_ns);
-            record_timeline(
-                "mapped_cpu_return_publication",
-                cpu_return_publication_ns);
-            record_timeline(
-                "mapped_endpoint_completion_wait",
-                endpoint_completion_wait_ns);
-
-            /* Emit fine-grained observations after every live endpoint and
-             * terminal event has completed. The recorded values therefore
-             * describe the unperturbed rendezvous rather than PerfStats work
-             * interleaved with the inference transaction. */
-            for (const auto &sample : cpu_layer_timeline)
-            {
-                const PerfStatsCollector::Tags layer_tags{
-                    {"graph_role",
-                     std::to_string(
-                         static_cast<std::uint32_t>(ticket.graph_role))},
-                    {"live_entries", std::to_string(sample.live_entries)},
-                    {"live_rows", std::to_string(sample.live_rows)},
-                    {"model_layer",
-                     std::to_string(sample.model_layer_index)},
-                    {"participant",
-                     std::to_string(sample.participant_id)},
-                    {"physical_rows", std::to_string(physical_rows_u64)},
-                    {"stage_ordinal",
-                     std::to_string(sample.stage_ordinal)},
-                    {"timing_semantics",
-                     "deferred_per_layer_nonoverlapping"},
-                };
-                const auto record_layer_timeline =
-                    [&](const char *name, std::uint64_t ns)
-                {
-                    PerfStatsCollector::recordTimingNs(
-                        "moe_overlay_participant_graph",
-                        name,
-                        std::max<std::uint64_t>(1u, ns),
-                        transaction_phase,
-                        "CPU",
-                        layer_tags);
-                };
-                record_layer_timeline(
-                    "mapped_cpu_layer_dispatch_wait",
-                    sample.dispatch_wait_ns);
-                record_layer_timeline(
-                    "mapped_cpu_layer_packet_prepare",
-                    sample.packet_prepare_ns);
-                record_layer_timeline(
-                    "mapped_cpu_layer_expert_compute",
-                    sample.expert_compute_ns);
-                record_layer_timeline(
-                    "mapped_cpu_layer_return_publication",
-                    sample.return_publication_ns);
-            }
-        }
-        return true;
-    }
-
-    /**
-     * @brief Select and execute one retained graph from an authenticated ticket.
-     *
-     * Qwen's one learned NextN block is recurrent across speculative positions:
-     * ticket `sidecar_depth` names that position, not another set of weights.
-     * The retained graph therefore stays at manifest graph depth zero while
-     * the transaction sequence carries positions 0..draft_depth-1. A future
-     * model with several learned sidecar blocks must extend the ticket ABI with
-     * a distinct graph-depth field instead of guessing from that ordinal.
-     */
-    bool MoEOverlayParticipantGraphRunner::
-        executeMoEOverlayInferenceTransaction(
-            const MoEOverlayInferenceTransactionTicket &ticket,
-            std::string *error)
-    {
-        using Clock = std::chrono::steady_clock;
-        const bool timing_enabled =
-            PerfStatsCollector::isDomainEnabled(
-                "moe_overlay_participant_graph");
-        const auto selection_begin =
-            timing_enabled ? Clock::now() : Clock::time_point{};
-        if (error)
-            error->clear();
-        std::optional<MoEOverlayInferenceInterferenceScope>
-            interference_scope;
-        const auto fail = [&](std::string diagnostic)
-        {
-            if (interference_scope)
-                interference_scope->discard();
-            if (error)
-                *error = diagnostic;
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Transaction execution rejected: "
-                << diagnostic << " (" << ticket.toString() << ")");
-            return false;
-        };
-
-        if (!ticket.valid() ||
-            ticket.action != MoEOverlayInferenceTransactionAction::Execute)
-        {
-            return fail(
-                "executor requires one valid retained-graph execution ticket");
-        }
-        if (ticket.target_world_rank != config_.mpi_context->rank() ||
-            ticket.source_world_rank !=
-                execution_plan_->continuation_root_rank)
-        {
-            return fail(
-                "ticket source/target ranks do not match this participant graph");
-        }
-
-        const uint64_t request_count =
-            static_cast<uint64_t>(ticket.request_count);
-        const uint64_t logical_rows =
-            request_count *
-            static_cast<uint64_t>(ticket.logical_rows_per_request);
-        const uint64_t physical_rows =
-            request_count *
-            static_cast<uint64_t>(ticket.physical_rows_per_request);
-        if (logical_rows == 0 || logical_rows > physical_rows ||
-            physical_rows > static_cast<uint64_t>(
-                                config_.max_graph_activation_rows))
-        {
-            return fail(
-                "ticket row geometry exceeds the setup-owned participant family");
-        }
-
-        CachedParticipantGraph *cached = nullptr;
-        SparseTransactionPhase phase = SparseTransactionPhase::Decode;
-        int mtp_graph_depth = -1;
-        const char *role_name = "invalid";
-        switch (ticket.graph_role)
-        {
-        case MoEOverlayInferenceGraphRole::MainPrefill:
-            cached = main_graph_.get();
-            phase = SparseTransactionPhase::Prefill;
-            role_name = "main_prefill";
-            break;
-        case MoEOverlayInferenceGraphRole::MainDecode:
-            cached = main_graph_.get();
-            phase = SparseTransactionPhase::Decode;
-            role_name = "main_decode";
-            break;
-        case MoEOverlayInferenceGraphRole::MTPGroupedVerifier:
-            cached = main_graph_.get();
-            phase = SparseTransactionPhase::GroupedVerifier;
-            mtp_graph_depth = ticket.draft_depth;
-            role_name = "mtp_grouped_verifier";
-            break;
-        case MoEOverlayInferenceGraphRole::MTPDraft:
-            if (mtp_sidecar_graphs_.size() != 1u)
-            {
-                return fail(
-                    "recurrent MTP tickets require exactly one learned retained sidecar graph");
-            }
-            cached = mtp_sidecar_graphs_.front().get();
-            phase = SparseTransactionPhase::MTPDraft;
-            mtp_graph_depth = cached ? cached->mtp_graph_depth : -1;
-            role_name = "mtp_draft";
-            break;
-        case MoEOverlayInferenceGraphRole::None:
-            return fail("terminal graph role reached the execution authority");
-        }
-
-        ExpertHistogramSource calibration_source =
-            ExpertHistogramSource::SyntheticTest;
-        int calibration_depth = 0;
-        if (ticket.graph_role == MoEOverlayInferenceGraphRole::MainPrefill)
-            calibration_source = ExpertHistogramSource::PrefillChunk;
-        else if (ticket.graph_role == MoEOverlayInferenceGraphRole::MainDecode)
-            calibration_source = ExpertHistogramSource::DecodeToken;
-        else if (ticket.graph_role ==
-                 MoEOverlayInferenceGraphRole::MTPGroupedVerifier)
-        {
-            calibration_source = ExpertHistogramSource::GroupedVerifier;
-            calibration_depth = ticket.draft_depth;
-        }
-        if (calibration_source != ExpertHistogramSource::SyntheticTest)
-        {
-            interference_scope.emplace(
-                interference_probe_.get(),
-                makeMoEOverlayInferenceWorkloadIdentity(
-                    calibration_source,
-                    static_cast<int>(logical_rows),
-                    static_cast<int>(physical_rows),
-                    /*transaction_count=*/1,
-                    calibration_depth));
-            if (interference_scope->active())
-            {
-                LOG_DEBUG(
-                    "[ExpertOverlay][Calibration] Follower rank "
-                    << config_.mpi_context->rank()
-                    << " claimed baseline/concurrent sample logical_step="
-                    << ticket.logical_step_id << " rows=" << logical_rows
-                    << '/' << physical_rows);
-            }
-        }
-
-        if (!cached || cached->row_capacity <= 0 ||
-            (!cached->graph && !cached->usesMappedActivationEpochs()) ||
-            physical_rows > static_cast<uint64_t>(cached->row_capacity))
-        {
-            return fail(
-                "selected retained graph is absent or smaller than ticket geometry");
-        }
-        const auto selection_end =
-            timing_enabled ? Clock::now() : Clock::time_point{};
-        const bool mapped_followers = cached->usesMappedActivationEpochs();
-        if (!mapped_followers &&
-            !stampMoEOverlayCollectiveRuntime(
-                *cached,
-                ticket.request_generation,
-                ticket.logical_step_id,
-                phase,
-                mtp_graph_depth,
-                ticket.placement_epoch))
-        {
-            return fail(
-                "selected retained graph rejected its runtime wire namespace");
-        }
-        const auto stamp_end =
-            timing_enabled ? Clock::now() : Clock::time_point{};
-        std::string execution_error;
-        const bool executed = mapped_followers
-                                  ? executeMappedFollowerTransaction(
-                                        *cached,
-                                        ticket,
-                                        &execution_error)
-                                  : executor_.executeRetainedMultiDevice(
-                                        cached->execution_plan,
-                                        &execution_error);
-        if (!executed)
-        {
-            std::string diagnostic =
-                "selected retained participant graph execution failed: " +
-                execution_error;
-            if (config_.device_controller_fabric)
-            {
-                /*
-                 * The continuation rank owns the mapped LocalTP epoch barrier.
-                 * If its retained parent stalls before publishing layer zero,
-                 * expose each device arrival lane at this terminal boundary;
-                 * the remote follower cannot inspect this rank-local fabric.
-                 */
-                diagnostic += ' ';
-                diagnostic += config_.device_controller_fabric
-                                  ->describeInferenceEpochBarrier();
-            }
-            return fail(std::move(diagnostic));
-        }
-        if (interference_scope && interference_scope->active())
-        {
-            LOG_DEBUG(
-                "[ExpertOverlay][Calibration] Follower rank "
-                << config_.mpi_context->rank()
-                << " reached exact retained-graph terminal logical_step="
-                << ticket.logical_step_id << " rows=" << logical_rows
-                << '/' << physical_rows);
-        }
-        const auto execution_end =
-            timing_enabled ? Clock::now() : Clock::time_point{};
-
-        if (timing_enabled)
-        {
-            const PerfStatsCollector::Tags tags{
-                {"logical_rows", std::to_string(logical_rows)},
-                {"physical_rows", std::to_string(physical_rows)},
-                {"draft_depth", std::to_string(ticket.draft_depth)},
-                {"sidecar_ordinal", std::to_string(ticket.sidecar_depth)},
-                {"parallel_gpu_waves",
-                 mapped_followers
-                     ? "device_owned_epoch"
-                     : std::to_string(
-                           cached->execution_plan.concurrent_gpu_wave_count)},
-                {"max_wave_width",
-                 mapped_followers
-                     ? std::to_string(
-                           cached->mappedShapeForRows(
-                               static_cast<int>(physical_rows))
-                               ->endpoints.size())
-                     : std::to_string(
-                           cached->execution_plan.max_wave_width)},
-                {"mapped_gpu_endpoints",
-                 mapped_followers
-                     ? std::to_string(
-                           cached->mappedShapeForRows(
-                               static_cast<int>(physical_rows))
-                               ->endpoints.size())
-                     : "0"},
-                {"mapped_cpu_endpoints",
-                 mapped_followers
-                     ? std::to_string(
-                           cached->mapped_cpu_endpoints.size())
-                     : "0"},
-                {"gpu_host_layer_dispatches", "0"},
-            };
-            const auto record = [&](const char* name, auto begin, auto end)
-            {
-                const auto elapsed =
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        end - begin)
-                        .count();
-                PerfStatsCollector::recordTimingNs(
-                    "moe_overlay_participant_graph",
-                    name,
-                    static_cast<std::uint64_t>(
-                        std::max<std::int64_t>(1, elapsed)),
-                    role_name,
-                    participantDeviceList(local_participants_),
-                    tags);
-            };
-            record(
-                "ticket_selection_and_validation",
-                selection_begin,
-                selection_end);
-            record(
-                mapped_followers
-                    ? "mapped_epoch_selection"
-                    : "runtime_sparse_stage_stamping",
-                selection_end,
-                stamp_end);
-            record(
-                mapped_followers
-                    ? "mapped_device_owned_epoch_execution"
-                    : "multi_device_graph_execution",
-                stamp_end,
-                execution_end);
-        }
-
-        const char *const evidence_phase =
-            phase == SparseTransactionPhase::Prefill
-                ? "prefill"
-                : (phase == SparseTransactionPhase::Decode
-                       ? "decode"
-                       : role_name);
-        PerfStatsCollector::recordOrderedSequenceStep(
-            "forward_graph",
-            "moe_overlay_collective_transaction_sequence",
-            {ticket.request_generation,
-             ticket.logical_step_id,
-             logical_rows,
-             physical_rows},
-            evidence_phase,
-            participantDeviceList(local_participants_),
-            {{"role", "expert_participant_graph"},
-             {"identity_source", "orchestration_request_and_chunk"},
-             {"logical_step_semantics", "monotonic_transaction"}});
-        PerfStatsCollector::addCounter(
-            "moe_overlay_participant_graph",
-            "ticket_selected_graphs",
-            1.0,
-            role_name,
-            participantDeviceList(local_participants_),
-            {{"logical_step_semantics", "monotonic_transaction"},
-             {"logical_rows", std::to_string(logical_rows)},
-             {"physical_rows", std::to_string(physical_rows)},
-             {"draft_depth", std::to_string(ticket.draft_depth)},
-             {"sidecar_ordinal", std::to_string(ticket.sidecar_depth)},
-             {"mtp_graph_depth", std::to_string(mtp_graph_depth)},
-             {"parallel_gpu_waves",
-              mapped_followers
-                  ? "device_owned_epoch"
-                  : std::to_string(
-                        cached->execution_plan.concurrent_gpu_wave_count)},
-             {"max_wave_width",
-              mapped_followers
-                  ? std::to_string(
-                        cached->mappedShapeForRows(
-                            static_cast<int>(physical_rows))
-                            ->endpoints.size())
-                  : std::to_string(
-                        cached->execution_plan.max_wave_width)},
-             {"transport_path",
-              mapped_followers
-                  ? (cached->mapped_cpu_endpoints.empty()
-                         ? "node_local_mapped_device_epoch"
-                         : "node_local_mapped_gpu_epoch_cpu_boundary")
-                  : "host_scheduled_rank_batch"},
-             {"mapped_gpu_endpoints",
-              mapped_followers
-                  ? std::to_string(
-                        cached->mappedShapeForRows(
-                            static_cast<int>(physical_rows))
-                            ->endpoints.size())
-                  : "0"},
-             {"mapped_cpu_endpoints",
-              mapped_followers
-                  ? std::to_string(cached->mapped_cpu_endpoints.size())
-                  : "0"},
-             {"gpu_host_layer_dispatches", "0"},
-             {"position_mutated", "false"}});
-        return true;
-    }
-
-    /**
-     * @brief Validate that a bounded shared schedule can fit this remote graph.
-     *
-     * The root passes the exact schedule into @ref forwardPrefillChunkSchedule.
-     * This capability check rejects requests outside the full request context
-     * or an unplanned compact-buffer family before an MPI collective can begin.
-     */
-    bool MoEOverlayParticipantGraphRunner::supportsPrefillChunkSchedule(
-        int seq_len) const
-    {
-        return seq_len > 1 && config_.max_seq_len > 0 &&
-               seq_len <= config_.max_seq_len &&
-               config_.max_graph_activation_rows > 0;
-    }
-
-    /**
-     * @brief Execute the continuation root's schedule with live sparse shapes.
-     *
-     * Padded continuation buckets are a GPU capture concern.  Sparse dispatch
-     * packets carry only real rows, so this endpoint must build/replay its
-     * graph at @c chunk.real_count rather than padding expert traffic or
-     * changing the collective record order.  The root-published contract has
-     * already limited bucket capacity to every endpoint's planner admission;
-     * checks here keep a corrupted or stale caller from violating that promise.
-     */
-    bool MoEOverlayParticipantGraphRunner::forwardPrefillChunkSchedule(
-        const int *tokens,
-        int seq_len,
-        const PrefillChunkSchedulerPolicy &policy,
-        int pad_token_id,
-        bool allow_padded_execution)
-    {
-        (void)pad_token_id;
-        (void)allow_padded_execution;
-        if (!tokens || !supportsPrefillChunkSchedule(seq_len) ||
-            policy.real_token_count != seq_len)
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Invalid shared prefill "
-                "chunk schedule input");
-            return false;
-        }
-
-        const PrefillChunkSchedule schedule = planPrefillChunkSchedule(policy);
-        if (!schedule || schedule.chunks.empty())
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Could not plan shared "
-                "prefill chunks: " << schedule.error);
-            return false;
-        }
-        if (position_ != policy.real_token_start)
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Shared prefill starts "
-                "at a cursor not owned by this participant runner "
-                "schedule_start=" << policy.real_token_start
-                << " local_position=" << position_);
-            return false;
-        }
-
-        uint64_t executed_real_rows = 0;
-        for (const PrefillChunkPlan &chunk : schedule.chunks)
-        {
-            const int relative_offset =
-                chunk.token_offset - policy.real_token_start;
-            if (chunk.real_count <= 0 || relative_offset < 0 ||
-                relative_offset > seq_len ||
-                chunk.real_count > seq_len - relative_offset ||
-                chunk.bucket_seq_len <= 0 ||
-                chunk.bucket_seq_len > config_.max_graph_activation_rows ||
-                chunk.real_count > config_.max_graph_activation_rows)
-            {
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Shared prefill chunk "
-                    "exceeds this participant's immutable graph capacity"
-                    << " chunk=" << chunk.chunk_index
-                    << " real_rows=" << chunk.real_count
-                    << " bucket_rows=" << chunk.bucket_seq_len
-                    << " capacity=" << config_.max_graph_activation_rows);
-                return false;
-            }
-
-            if (!executeAtLogicalStep(
-                    tokens + relative_offset,
-                    chunk.real_count,
-                    chunk.token_offset,
-                    SparseTransactionPhase::Prefill,
-                    chunk.bucket_seq_len))
-            {
-                LOG_ERROR(
-                    "[MoEOverlayParticipantGraphRunner] Shared prefill chunk "
-                    << chunk.chunk_index << " failed");
-                return false;
-            }
-            executed_real_rows += static_cast<uint64_t>(chunk.real_count);
-        }
-
-        if (executed_real_rows != static_cast<uint64_t>(seq_len))
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Shared prefill chunks did "
-                "not cover the requested real-token range");
-            return false;
-        }
-
-        PerfStatsCollector::addCounter(
-            "forward_graph",
-            "moe_overlay_participant_prefill_chunk_schedules",
-            static_cast<double>(schedule.chunks.size()),
-            "prefill",
-            participantDeviceList(local_participants_),
-            {
-                {"participants", participantIdList(local_participants_)},
-                {"logical_rows", std::to_string(seq_len)},
-                {"bucket_rows", std::to_string(schedule.chunks.front().bucket_seq_len)},
-                {"capacity", std::to_string(config_.max_graph_activation_rows)},
-                {"live_rows_only", "true"},
-            });
-        return true;
-    }
-
-    const float *MoEOverlayParticipantGraphRunner::logits() const
-    {
-        return nullptr;
-    }
-
-    int MoEOverlayParticipantGraphRunner::vocab_size() const
-    {
-        return 0;
-    }
-
-    void MoEOverlayParticipantGraphRunner::clear_cache()
-    {
-        position_ = 0;
-    }
-
-    bool MoEOverlayParticipantGraphRunner::purgePrefixCache()
-    {
-        return true;
-    }
-
-    int MoEOverlayParticipantGraphRunner::get_position() const
-    {
-        return position_;
-    }
-
-    ExecutionPath MoEOverlayParticipantGraphRunner::executionPath() const
-    {
-        return ExecutionPath::GRAPH;
-    }
-
-    const char *MoEOverlayParticipantGraphRunner::architecture() const
-    {
-        return architecture_.c_str();
-    }
-
-    std::vector<int>
-    MoEOverlayParticipantGraphRunner::participantIds() const
-    {
-        std::vector<int> ids;
-        ids.reserve(local_participants_.size());
-        for (const auto *participant : local_participants_)
-        {
-            if (participant)
-                ids.push_back(participant->participant_id);
-        }
-        return ids;
-    }
-
-    std::vector<DeviceId>
-    MoEOverlayParticipantGraphRunner::localDevices() const
-    {
-        return participantDevices(local_participants_);
-    }
-
-    size_t MoEOverlayParticipantGraphRunner::cachedGraphCount() const noexcept
-    {
-        return (main_graph_ ? 1u : 0u) + mtp_sidecar_graphs_.size();
-    }
-
-    std::vector<MoEOverlayDeviceControllerRuntimeBinding>
-    MoEOverlayParticipantGraphRunner::
-        moeOverlayDeviceControllerRuntimeBindings() const
-    {
-        std::vector<int> participant_ids;
-        participant_ids.reserve(participant_gpu_runtimes_.size());
-        for (const auto &[participant_id, runtime] :
-             participant_gpu_runtimes_)
-        {
-            if (!runtime)
-            {
-                throw std::logic_error(
-                    "Mapped follower retained a null device-controller runtime");
-            }
-            participant_ids.push_back(participant_id);
-        }
-        std::sort(participant_ids.begin(), participant_ids.end());
-
-        std::vector<MoEOverlayDeviceControllerRuntimeBinding> bindings;
-        bindings.reserve(participant_ids.size());
-        for (const int participant_id : participant_ids)
-        {
-            const auto &runtime =
-                participantGpuRuntimeForParticipant(participant_id);
-            if (!runtime.runtime_table || !runtime.epoch_arena ||
-                runtime.runtime_table->layerCount() <= 0 ||
-                runtime.initialized_layers.size() !=
-                    static_cast<std::size_t>(
-                        runtime.runtime_table->layerCount()) ||
-                std::any_of(
-                    runtime.initialized_layers.begin(),
-                    runtime.initialized_layers.end(),
-                    [](std::uint8_t initialized)
-                    {
-                        return initialized == 0u;
-                    }))
-            {
-                throw std::logic_error(
-                    "Mapped follower controller binding was requested before every runtime layer became durable");
-            }
-
-            MoEOverlayDeviceControllerRuntimeBinding binding{
-                .device = runtime.device,
-                .runtime_layers_device =
-                    runtime.runtime_table->deviceLayerState(0),
-                .runtime_table_host = runtime.runtime_table.get(),
-                .service_telemetry_device =
-                    runtime.runtime_table
-                        ->deviceOverlayServiceTelemetry(),
-                .service_samples_device =
-                    runtime.runtime_table
-                        ->deviceOverlayServiceTelemetrySample(0),
-                .overlay_participant_id = runtime.participant_id,
-                .domain_participant_id =
-                    runtime.domain_participant_id,
-                .domain_participant_count =
-                    runtime.domain_participant_count,
-                .layer_count = static_cast<std::uint32_t>(
-                    runtime.runtime_table->layerCount()),
-                .expert_count = static_cast<std::uint32_t>(
-                    runtime.runtime_table->expertCount()),
-                .top_k = static_cast<std::uint32_t>(
-                    runtime.runtime_table->topK()),
-                .epoch_control =
-                    runtime.epoch_arena->deviceControlAddress(),
-                .maintenance_epoch =
-                    runtime.epoch_arena
-                        ->deviceMaintenanceEpochAddress(),
-                .maintenance_status =
-                    runtime.epoch_arena
-                        ->deviceMaintenanceStatusAddress(),
-                .inference_boundary = const_cast<
-                    ParticipantGpuRuntime *>(&runtime),
-                .initial_runtime_publisher = const_cast<
-                    ParticipantGpuRuntime *>(&runtime),
-            };
-            if (!binding.backgroundPublicationValid() ||
-                !binding.initialRuntimePublicationValid())
-            {
-                throw std::logic_error(
-                    "Mapped follower produced an incomplete background-publication binding");
-            }
-            bindings.push_back(binding);
-        }
-        return bindings;
-    }
-
-    MoEOverlayInferenceTransactionProtocol::Config
-    MoEOverlayParticipantGraphRunner::
-        inferenceTransactionProtocolConfig() const
-    {
-        if (!transaction_topology_identity_.valid())
-        {
-            throw std::logic_error(
-                "Participant retained graph family has no transaction topology identity");
-        }
-        return {
-            .topology = transaction_topology_identity_,
-            .slot_count = moeOverlayInferenceTransactionSlotCount(
-                config_.max_mtp_draft_depth),
-            .max_request_count = config_.max_request_count,
-            .max_rows_per_request =
-                config_.max_graph_activation_rows,
-            .max_mtp_draft_depth =
-                config_.max_mtp_draft_depth,
-        };
-    }
-
-    std::unique_ptr<IInferenceRunner>
-    createMoEOverlayParticipantGraphRunner(
-        MoEOverlayParticipantGraphRunnerConfig config)
-    {
-        try
-        {
-            return std::make_unique<MoEOverlayParticipantGraphRunner>(
-                std::move(config));
-        }
-        catch (const std::exception &error)
-        {
-            LOG_ERROR(
-                "[MoEOverlayParticipantGraphRunner] Construction failed: "
-                << error.what());
-            return nullptr;
-        }
     }
 
 } // namespace llaminar2

@@ -2,7 +2,8 @@
  * @file NCCLDynamicLoader.h
  * @brief Dynamic loader for NCCL library using dlopen/dlsym
  *
- * This module loads NCCL at runtime using dlopen with RTLD_LOCAL to isolate
+ * This module loads the exact CMake-selected dependency, or an explicit path,
+ * at runtime using dlopen with RTLD_LOCAL to isolate
  * NCCL symbols from RCCL. Both libraries export identical symbol names
  * (ncclAllReduce, ncclCommInitRank, etc.), and using RTLD_LOCAL prevents
  * symbol conflicts in the global namespace.
@@ -16,7 +17,11 @@
 
 #pragma once
 
+#include "collective/NativeCollectiveBytes.h"
+
 #include <cstddef>
+#include "../NativeCollectiveRows.h"
+#include "NCCLNetworkPolicy.h"
 #include <string>
 
 namespace llaminar2
@@ -24,20 +29,25 @@ namespace llaminar2
     namespace nccl_dynamic
     {
         /**
-         * @brief Load NCCL library dynamically with isolated symbols
-         * @param library_path Exact explicit library, or nullptr for the
-         *        installed libllaminar_nccl.so.2 capture-reentry implementation.
-         *        A failed load never selects a different library.
-         * @return true if loaded successfully
-         *
-         * The library is loaded with RTLD_NOW | RTLD_LOCAL to:
-         * - RTLD_NOW: Resolve all symbols immediately (fail fast on missing symbols)
-         * - RTLD_LOCAL: Keep symbols in local namespace (avoid conflicts with RCCL)
+         * @brief Load the exact configured NCCL dependency with isolated symbols.
+         * @param library_path Explicit absolute library path, or nullptr for the
+         *        LLAMINAR_NCCL_LIBRARY/NCCL_LIBRARY path selected by CMake.
+         * @return True if the same path is already loaded or all mandatory
+         *         entrypoints resolve; false for invalid/different selection or failure.
+         * Empty explicit input always rejects. A failed selection never searches
+         * another path or bare SONAME. RTLD_NOW resolves symbols immediately;
+         * RTLD_LOCAL keeps the addresses separate from RCCL. Repeated valid calls
+         * with the identical path retain the dependency; a different path rejects
+         * until unload() retires both its selection identity and entrypoints.
          */
         bool load(const char *library_path = nullptr);
 
         /**
-         * @brief Unload NCCL library
+         * @brief Retire the selected library and withdraw all borrowed entrypoints.
+         * Resolved callbacks are cleared before dlclose, including after partial
+         * load failure. Later wrappers return unavailable instead of calling an
+         * address whose library lifetime has ended. The existing mutex protects
+         * selection/retirement; native operations must retire before this call.
          */
         void unload();
 
@@ -102,6 +112,8 @@ namespace llaminar2
         };
 
         // Reduction operations (values must match NCCL ABI)
+        // Native reduction ordinals, independently compiler-checked against the configured vendor header.
+        // Internal backend wrapper op codes are translated separately and are not these ABI values.
         enum ncclRedOp_t
         {
             ncclSum = 0,
@@ -117,32 +129,34 @@ namespace llaminar2
         // =========================================================================
 
         // Unique ID management
+        /** @return True only from the compiler/header-checked native reduction ABI TU. */
+        bool configuredReductionABIContract() noexcept;
+
         ncclResult_t ncclGetUniqueId(ncclUniqueId *uniqueId);
 
         // Communicator management
         ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank);
 
         /**
-         * @brief Initialize one rank with an optional per-communicator network module.
+         * @brief Initialize one rank with a frozen topology/economy policy.
          *
-         * A null or empty module name uses ncclCommInitRank and preserves NCCL's
-         * automatic network selection. A non-empty name uses
-         * ncclCommInitRankConfig and writes only ncclConfig_t::netName, leaving
-         * every other configuration field at NCCL's documented default.
+         * Network and CTA limits belong to this communicator, without mutation
+         * of process-wide NCCL variables. The measured profile binds the exact
+         * canonical dependency ABI; native algorithms still adapt to message size.
          *
          * @param comm Receives the initialized communicator.
          * @param nranks Number of ranks in the communicator.
          * @param comm_id Unique communicator identifier shared by every rank.
          * @param rank Rank represented by the calling thread and CUDA device.
-         * @param network_module Exact NCCL network module name, or null for auto.
+         * @param policy Typed network module and measured channel profile.
          * @return NCCL status from communicator construction.
          */
-        ncclResult_t ncclCommInitRankWithNetwork(
+        ncclResult_t ncclCommInitRankWithPolicy(
             ncclComm_t *comm,
             int nranks,
             ncclUniqueId comm_id,
             int rank,
-            const char *network_module);
+            NCCLCommunicatorPolicy policy);
 
         ncclResult_t ncclCommDestroy(ncclComm_t comm);
         ncclResult_t ncclCommAbort(ncclComm_t comm);
@@ -172,6 +186,75 @@ namespace llaminar2
         ncclResult_t ncclReduceScatter(const void *sendbuff, void *recvbuff, size_t recvcount,
                                        ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
                                        void *stream);
+
+        /** @brief Publish only original native abort words; no destruction or reset.
+         * @param comm Original retained communicator.
+         * @return Native status; missing completed-family signal is a hard rejection.
+         */
+        ncclResult_t signalNativeCompletionAbort(ncclComm_t comm);
+
+        /** @brief Borrow immutable pointers from the exact original native communicator.
+         * @param comm Original retained communicator, not a device ordinal.
+         * @param original Host output for immutable device pointer identity; no value is read.
+         * @return Explicit native status; missing completed ABI never falls back.
+         */
+        ncclResult_t nativeCompletionAuthority(ncclComm_t comm, ncclLlaminarCompletionAuthority* original);
+
+        /** @brief Query immutable observation storage from the already admitted native library.
+         * @param shape Host geometry output; contains no live device state.
+         * @return Native status; missing original diagnostic symbol fails closed.
+         */
+        ncclResult_t nativeP2pProgressGeometry(ncclLlaminarP2pProgressShape* shape);
+
+        /** @brief Observe existing original connector progress on its ordered explicit stream.
+         * @param original Immutable identity borrowed from the strongly retained actual cohort.
+         * @param peer Actual distinct original coordinate.
+         * @param snapshot Persistent PMA-admitted output, retained until terminal completion.
+         * @param bytes Exact native geometry from nativeP2pProgressGeometry.
+         * @param stream Exact original stream ordered after observed work.
+         * @return Native launch status. The terminal test readout never controls inference.
+         */
+        ncclResult_t nativeP2pProgressSnapshot(ncclLlaminarCompletionAuthority original,
+            int peer,ncclLlaminarP2pProgress* snapshot,std::size_t bytes,void* stream);
+
+        /** @brief Submit only the named original communicator edge with device-owned live bytes.
+         * @param payload Exact local bank. @param bytes Original count/slice descriptor.
+         * @param edge Original endpoints. @param participant Actual local coordinate.
+         * @param comm Same admitted original communicator. @param stream Exact non-null stream.
+         * @return Original native status; no route search or count read occurs. */
+        ncclResult_t nativeTransferBytes(void* payload,const NativeCollectiveBytes& bytes,
+            NativeByteEdge edge,int participant,ncclComm_t comm,void* stream);
+
+        /**
+         * @brief Enqueue one typed original fixed/prefix/slice native Broadcast.
+         * @param send Original source bank; only root contributes payload.
+         * @param receive Original local destination bank.
+         * @param bytes Checked borrowed communication metadata and bounds.
+         * @param root Original native communicator root.
+         * @param comm Original retained native communicator.
+         * @param stream Exact original CUDA/HIP stream.
+         * @return Native status; an absent selected counted ABI fails explicitly.
+         */
+        ncclResult_t nativeBroadcastBytes(const void* send, void* receive,
+            const NativeCollectiveBytes& bytes, int root, ncclComm_t comm, void* stream);
+
+        /**
+         * @brief Record exact live rows through the canonical native dependency ABI.
+         * @param operation Native collective, never an emulated transport.
+         * @param send Input bank; only allreduce may alias the output.
+         * @param receive Output bank with immutable capacity-sized rank strides.
+         * @param rows Borrowed ordered device count or an exact fully-live range.
+         * @param datatype Native scalar/wire representation.
+         * @param op Native reduction operation (ignored for gather).
+         * @param payload_bytes Optional persistent passive device payload counter.
+         * @param comm Existing initialized node-local communicator.
+         * @param stream Exact non-null CUDA/HIP stream.
+         * @return Native enqueue result; a missing live-extent ABI fails closed.
+         */
+        ncclResult_t nativeRows(
+            NativeRowCollective operation, const void *send, void *receive,
+            const NativeCollectiveRows &rows, ncclDataType_t datatype, ncclRedOp_t op,
+            unsigned long long *payload_bytes, ncclComm_t comm, void *stream);
 
         // Point-to-point operations
         ncclResult_t ncclSend(const void *sendbuff, size_t count, ncclDataType_t datatype,

@@ -15,9 +15,17 @@
  *
  * @author David Sanftenberg
  * @date January 2026
+ *
+ * A source-derived TP declaration accompanies the exact retained assignment.
+ * It names original consumer identity, never a second assignment or byte ledger.
+ * CPU serial storage declarations survive admission and runtime projection.
  */
 
 #pragma once
+#include "../execution/mtp/MTPDraftDietConfig.h"
+#include "../execution/mtp/MTPShiftedCacheOrigin.h"
+#include "../execution/mtp/MTPSidecarCaptureLayout.h"
+#include "../execution/local_execution/graph/ForwardGraphSubmissionIntent.h"
 
 #include "../execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "../execution/config/ExecutionPolicy.h"
@@ -25,14 +33,18 @@
 #include "../execution/mtp/MTPRequestTerminalPublicationGraph.h"
 #include "../execution/mtp/MTPVerifierOutcomeGraph.h"
 #include "../execution/moe/MoEOverlayAuthorityExecution.h"
+#include "../execution/moe/MoEActivationBindings.h"
 #include "../execution/moe/MoEOverlayNodeLocalRouteTransport.h"
 #include "../backends/DeviceId.h"
 #include "../memory/BufferId.h"
 #include "../config/TensorParallelConfig.h"
+#include "../config/TensorParallelAssignmentDeclaration.h"
 #include "../config/TPDomain.h"
+#include "../collective/ITPContext.h"
 #include "../loaders/WeightPlan.h"
 #include "../utils/DebugEnv.h"
 #include "../utils/ToolCallTypes.h"
+#include "qwen4exp/Qwen4ExpWeights.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -49,11 +61,17 @@
 
 namespace llaminar2
 {
+    class RetainedHostServiceDeclarations;
+
 
     // Forward declarations
     class TensorBase;
+    class ReadAheadNativeResourceFamily;
+    class Qwen4ExpConfig;
+    class ResolvedImmutableRowTablePlacement;
     class IKVCache;
     class IMPIContext;
+    class IGlobalTPContext;
     class ITPContext;
     class ILocalTPContext;
     class ILocalPPContext;
@@ -67,6 +85,7 @@ namespace llaminar2
     class MoEExpertOverlayRuntimePlan;
     class MoEOverlayNodeLocalRouteExchange;
     class MoEOverlayRankBatchTransportRegistry;
+    class MoEOverlayActivationBatchInventory;
     class MoEOverlayNodeLocalDeviceControllerFabric;
     struct PipelineConfig;
 
@@ -97,6 +116,8 @@ namespace llaminar2
      */
     struct GraphConfig
     {
+        /// Exact frozen CPU endpoint/worker root declarations retained with admission.
+        std::vector<std::shared_ptr<const CPUSerialExpertStorageAdmission>> cpu_serial_expert_storage;
         // Model architecture
         int n_layers = 0;       ///< Number of transformer layers (local count for PP stages)
         int total_n_layers = 0; ///< Total model layers (for absolute-index validation in PP)
@@ -106,6 +127,76 @@ namespace llaminar2
         int head_dim = 0;       ///< Dimension per head
         int d_ff = 0;           ///< FFN intermediate dimension
         int vocab_size = 0;     ///< Vocabulary size
+
+        /// Exact Flash Next metadata contract. Null denotes the ordinary single residual stream.
+        std::shared_ptr<const Qwen4ExpConfig> flash_next;
+
+        /// Exact admitted attention program; graph construction must not re-read DebugEnv.
+        qwen4exp::QwenSparseAttentionArithmetic attention_arithmetic =
+            qwen4exp::QwenSparseAttentionArithmetic::FixedFP32; ///< Same admitted arithmetic
+                                                                ///< consumed by execution.
+        qwen4exp::QwenSparseAttentionPhaseSchedule attention_phase_schedule = qwen4exp::QwenSparseAttentionPhaseSchedule::Uniform;
+        /**
+         * @brief Copy this actual device's already-admitted QSA pair, without resolving defaults.
+         * @param participants Immutable projection derived from the successful device_inputs.
+         * @throws std::invalid_argument For a foreign model, missing or conflicting participant.
+         * @details Both assignments occur only after lookup validates the complete source policy.
+         */
+        void bindAdmittedQwenSparseAttentionProgram(
+            const std::shared_ptr<
+                const std::vector<qwen4exp::QwenSparseAttentionParticipantProgram>> &participants)
+        {
+            if (!flash_next)
+                throw std::invalid_argument(
+                    "QSA admission binding requires registered Flash Next metadata");
+            if (pp_layer_offset < 0 || n_layers <= 0 ||
+                static_cast<size_t>(pp_layer_offset) > layer_types.size() ||
+                static_cast<size_t>(n_layers) >
+                    layer_types.size() - static_cast<size_t>(pp_layer_offset))
+                throw std::invalid_argument("QSA factory has an invalid declared layer interval");
+            const auto first = layer_types.begin() + pp_layer_offset;
+            if (std::none_of(first,
+                             first + n_layers,
+                             [](const auto &kind) { return kind == "full_attention"; }))
+                return; // No QSA consumer exists in this stage; no policy lookup or native work
+                        // occurs.
+            const auto program = qwen4exp::admittedQwenSparseAttentionPolicy(
+                participants, default_device, pp_layer_offset, pp_layer_offset + n_layers - 1);
+            if (program.arithmetic != qwen4exp::QwenSparseAttentionArithmetic::FixedFP32 &&
+                (resolveKVCacheStoragePrecision(kv_cache_precision, default_device.is_cpu()) !=
+                     ActivationPrecision::FP16 ||
+                 head_dim != 256 || partial_rotary_factor != 0.25f))
+                throw std::invalid_argument(
+                    "QSA graph geometry disagrees with its admitted FP16 program");
+            if (program.schedule == qwen4exp::QwenSparseAttentionPhaseSchedule::Prefill8Decode33 &&
+                max_request_count != 1)
+                throw std::invalid_argument(
+                    "QSA graph requests disagree with its admitted split program");
+            attention_arithmetic = program.arithmetic;
+            attention_phase_schedule = program.schedule;
+        }
+
+        /// Frozen HC-up activation arithmetic; ordinary models never consume it.
+        QuantizedActivationOperandPrecision qfn_hc_up_activation = kDefaultQwen4ExpHCUpActivation;
+        bool qfn_resident_ffn_candidate=false; ///< Frozen opt-in exact participant-local resident FFN transaction.
+        bool qfn_hidden_q8_reuse_candidate=false; ///< Explicit original fully-active M1 router/routed/shared Q8 publication.
+        bool qfn_hc_down_publish_candidate=false; ///< Original down-reducer HC publication, no new numerical program.
+        bool qfn_hc_down_lookahead_candidate=false; ///< Diagnostic original HC publication producer load schedule, defaultoff.
+        bool qfn_hc_norm_q8_candidate=false; ///< Frozen ordinary M1 original branch-norm/SingleQ8 publication candidate.
+        bool qfn_hc_short_k_read_candidate=false; ///< Frozen opt-in exact producer-grid HC up/read on ordinary GPU M1.
+        bool qfn_gate_up_completion_candidate=false; ///< Explicit original ROCm ordinary-main M1 producer/fold completion.
+        bool qfn_down_completion_candidate=false; ///< Explicit original ROCm ordinary-main M1 down/weighted-route/slot completion.
+        /// Frozen QFN GDN-output activation arithmetic; independent of HC and alpha/beta.
+        QuantizedActivationOperandPrecision qfn_gdn_output_activation = QuantizedActivationOperandPrecision::SingleQ8;
+        /// Frozen main-only QFN FA-output correction; predictor, HC and GDN remain independent.
+        QuantizedActivationOperandPrecision qfn_fa_output_activation = QuantizedActivationOperandPrecision::SingleQ8;
+        /// Frozen original-main GDN QKV correction; independent of Z, alpha/beta and output projection.
+        QuantizedActivationOperandPrecision qfn_gdn_qkv_activation = QuantizedActivationOperandPrecision::SingleQ8;
+
+        /** @return Residual/PP transport width, independently of block compute width. */
+        [[nodiscard]] int residualWidth() const;
+        /** @return Vocabulary projection input width after the terminal model mixer. */
+        [[nodiscard]] int terminalHeadWidth() const;
 
         /// Pipeline Parallelism layer offset for KV cache indexing.
         /// When building graphs for PP stage [first_layer, last_layer), this offset
@@ -193,9 +284,30 @@ namespace llaminar2
 
         /// Prefix-state cache feature gates and storage limits.
         PrefixCacheRuntimeConfig prefix_cache;
+        /** @brief Internal unpromoted graph policy; no runtime auto-selection or CLI advertisement. */
+        using NgramLookupSchedule=ImmutableLookupSchedule;
+        /** ResidentDecode is explicit phase policy: ordinary resident prefill
+         * remains consumer-scheduled; only complete ordinary decode parents use
+         * the admitted side lane. Unsupported decode roles fail before mutation.
+         */
+        NgramLookupSchedule ngram_lookup_schedule=NgramLookupSchedule::ConsumerScheduled;
+        /** Original certified exclusive lane, shared only by serialized variants on one parent stream.
+         * Candidate construction requires this source-minted owner; no automatic stream allocation occurs.
+         */
+        std::shared_ptr<ReadAheadNativeResourceFamily> ngram_read_ahead_resources;
+        ImmutableRowTablePolicy ngram_table_policy; ///< Rank-owned native PLE storage policy.
+        /** Concrete PMA-selected table placement. Owning PLE graphs reject an unresolved policy. */
+        std::shared_ptr<const ResolvedImmutableRowTablePlacement> ngram_table_placement;
+        /** Rank-local immutable pre-quota declarations only; never a live owner or wire pointer. */
+        std::shared_ptr<const RetainedHostServiceDeclarations> retained_host_services;
+        std::shared_ptr<const class Qwen4ExpReplicatedPLECohort> ngram_replicated_ple_cohort; ///< Actual Rank-owned fixed-head producer composition; no live state.
+        /** Track 70 PMA-admitted M=1 greedy LMHead shadow screen policy. */
+        LMHeadShadowScreenPolicy lm_head_shadow_screen_policy = LMHeadShadowScreenPolicy::Standard1Pass;
 
         /// Multi-token prediction feature gates and verification mode.
         MTPRuntimeConfig mtp;
+        /// Optional Track 77 Diet MTP Drafting policy (decoupled from RuntimeConfig.h).
+        std::optional<MTPDraftDietConfig> mtp_draft_diet;
 
         /**
          * @brief Resolve the participant-local MTP terminal-logits ownership.
@@ -226,6 +338,30 @@ namespace llaminar2
         }
 
         /**
+         * @brief Classify an explicit native local vocabulary publication edge.
+         * @return True for one admitted native local GPU TP domain, independent of MTP capacity.
+         *
+         * Projection ownership remains sharded. This predicate describes the
+         * complete graph-boundary publication after its explicit collective,
+         * allowing ordinary and MTP samplers to consume the admitted full output
+         * bank. A fixed ordinary row uses the same explicit publication stage
+         * without a predictor, verifier count or retained MTP workspace.
+         */
+        [[nodiscard]] bool hasNativeLocalVocabularyGather() const noexcept
+        {
+            return default_device.is_gpu() && tp_ctx && tp_ctx->isLocal() && tp_ctx->degree() > 1 &&
+                (tp_ctx->backend() == CollectiveBackendType::NCCL || tp_ctx->backend() == CollectiveBackendType::RCCL);
+        }
+
+        /** @brief Resolve the physical sidecar's explicit native full-logit publication.
+         * @return True only when a vocabulary-sharded predictor completes a local GPU gather.
+         * @throws std::logic_error For unresolved terminal-head intent. */
+        [[nodiscard]] bool mtpPublishesNativeGatheredVocabulary() const
+        {
+            return mtpParticipantLogitsAreVocabularySharded() && hasNativeLocalVocabularyGather();
+        }
+
+        /**
          * @brief Return whether MTP replaces a sharded primary head with a mirror.
          * @return True when this participant must bind the replicated terminal
          *         norm and full-vocabulary LM-head weight set.
@@ -241,6 +377,10 @@ namespace llaminar2
             return lm_head_column_parallel && mirrored;
         }
 
+        /** @return Mandatory origin from exact model identity; callers cannot select another QFN convention. */
+        [[nodiscard]] MTPShiftedCacheOrigin mtpShiftedCacheOrigin() const noexcept
+        { return flash_next ? MTPShiftedCacheOrigin::VisibleZeroHiddenTokenZero : MTPShiftedCacheOrigin::SuccessorPairsOnly; }
+
         /**
          * @brief Return whether TP participants bind a complete MTP predictor block.
          * @return True only when a retained MTP graph family explicitly owns
@@ -252,7 +392,7 @@ namespace llaminar2
          * sparse execution remain authoritative in the ExpertOverlay plan even
          * when the compact predictor block is replicated.
          */
-        [[nodiscard]] bool mtpUsesReplicatedDenseSidecarBinding() const noexcept
+        [[nodiscard]] bool mtpUsesReplicatedDenseSidecarBinding() const
         {
             const int participant_count =
                 tp_config ? tp_config->worldSize() : 1;
@@ -306,6 +446,9 @@ namespace llaminar2
         /// Runtime-only decode verifier mode: compute LM-head logits for every
         /// input row instead of the selected final row.
         bool compute_all_position_logits = false;
+
+        /** Immutable setup demand; runtime output selection cannot enlarge this envelope. */
+        OrdinaryTerminalProjectionCapacity ordinary_terminal_projection;
 
         /**
          * @brief Runtime-only grouped MTP verifier graph policy.
@@ -504,6 +647,8 @@ namespace llaminar2
         /// When set, overrides equal-split head/KV/FFN computation.
         /// Use for heterogeneous GPU setups (e.g., NVIDIA 73% + AMD 27%).
         std::shared_ptr<TensorParallelConfig> tp_config = nullptr;
+        /** Original source/retained-family intent; QueryInterval must match the actual bound assignment. */
+        std::optional<TensorParallelAssignmentDeclaration> tp_source_declaration;
 
         /// Local rank index (used with tp_config to look up assignment)
         int local_rank = 0;
@@ -574,36 +719,26 @@ namespace llaminar2
         }
 
         // =================================================================
-        // Per-Layer TP Allreduce Precision
+        // Global TP Allreduce Precision
         // =================================================================
 
-        /// Per-layer allreduce precision map: layer_idx -> precision string.
-        /// Populated from the GraphSchema precision policy (first N layers FP32,
-        /// rest use schema default). Layers not in the map fall back to the
-        /// global DebugEnv::allreduce_precision ("fp32" by default).
-        std::unordered_map<int, std::string> tp_allreduce_precision;
-
-        /// Optional explicit transport precision for all TP allreduces.
-        /// Empty/auto/schema/default preserves the per-layer schema policy.
+        /// Optional native GPU TP sum precision. Empty/auto/schema/default uses
+        /// the global FP16 policy; no model layer can install a hidden override.
         std::string tp_allreduce_precision_override;
 
         /**
-         * @brief Get allreduce precision for a specific layer
+         * @brief Resolve native GPU TP sum precision for every dense or MoE layer.
+         * @return Explicit diagnostic environment selection, then CLI selection,
+         *         or the sole global FP16 default.
          *
-         * Resolution order:
-         * 1. LLAMINAR_ALLREDUCE_PRECISION, when explicitly set for perf/diagnostics
-         * 2. GraphConfig::tp_allreduce_precision_override, when explicitly set
-         * 3. Per-layer override from tp_allreduce_precision map
-         * 4. Empty string, which lets execution defer to DebugEnv's default
-         *
-         * @param layer_idx Transformer layer index (0-based)
-         * @return Precision string ("fp32", "fp16", "bf16")
+         * Layer number, attention kind and expert ownership do not select
+         * arithmetic. Graph-declared lossless operations carry their own typed
+         * arithmetic contract separately from this native-sum default.
          */
-        std::string getAllreducePrecisionForLayer(int layer_idx) const
+        [[nodiscard]] std::string getAllreducePrecision() const
         {
             const auto &env = debugEnv();
-            if (env.presence.has("LLAMINAR_ALLREDUCE_PRECISION") &&
-                !env.allreduce_precision.empty())
+            if (env.presence.has("LLAMINAR_ALLREDUCE_PRECISION"))
             {
                 auto normalized = normalizeAllreducePrecisionOverride(env.allreduce_precision);
                 if (!normalized.empty())
@@ -613,13 +748,14 @@ namespace llaminar2
                 normalizeAllreducePrecisionOverride(tp_allreduce_precision_override);
             if (!override_precision.empty())
                 return override_precision;
-
-            auto it = tp_allreduce_precision.find(layer_idx);
-            if (it != tp_allreduce_precision.end())
-                return it->second;
-            return ""; // Empty = defer to global DebugEnv default
+            return kDefaultAllreducePrecision;
         }
 
+        /**
+         * @brief Normalize public precision names and global-default aliases.
+         * @param value CLI, plan or diagnostic precision selection.
+         * @return Canonical precision or an empty string for the global default.
+         */
         static std::string normalizeAllreducePrecisionOverride(std::string value)
         {
             std::transform(value.begin(), value.end(), value.begin(),
@@ -634,55 +770,6 @@ namespace llaminar2
             if (value == "f16")
                 return "fp16";
             return value;
-        }
-
-        /**
-         * @brief Populate the precision map from a GraphSchema precision policy
-         *
-         * Applies the schema's fp32_layer_count + default_precision to build
-         * the per-layer map for this model's n_layers.
-         *
-         * @param schema_default Default precision for layers beyond fp32 count
-         * @param fp32_count Number of initial layers forced to FP32
-         */
-        void populateAllreducePrecision(const std::string &schema_default, int fp32_count)
-        {
-            tp_allreduce_precision.clear();
-            for (int i = 0; i < n_layers; ++i)
-            {
-                tp_allreduce_precision[i] = (i < fp32_count) ? "fp32" : schema_default;
-            }
-        }
-
-        /**
-         * @brief Populate the precision map with layer-type awareness
-         *
-         * For hybrid architectures (e.g., Qwen3.5 GDN+FA), certain layer types
-         * may require FP32 allreduce regardless of their position. This overload
-         * forces FP32 for layers in fp32_forced_layers, and applies the standard
-         * count-based policy to all other layers.
-         *
-         * @param schema_default Default precision for non-forced layers beyond fp32 count
-         * @param fp32_count Number of initial non-forced layers that get FP32
-         * @param fp32_forced_layers Layer indices always forced to FP32 (e.g., FA layers)
-         */
-        void populateAllreducePrecision(const std::string &schema_default, int fp32_count,
-                                        const std::set<int> &fp32_forced_layers)
-        {
-            tp_allreduce_precision.clear();
-            int non_forced_idx = 0; // Count of non-forced layers seen so far
-            for (int i = 0; i < n_layers; ++i)
-            {
-                if (fp32_forced_layers.count(i))
-                {
-                    tp_allreduce_precision[i] = "fp32";
-                }
-                else
-                {
-                    tp_allreduce_precision[i] = (non_forced_idx < fp32_count) ? "fp32" : schema_default;
-                    ++non_forced_idx;
-                }
-            }
         }
 
         /// Returns true when activation precision is HybridQ16.
@@ -820,6 +907,11 @@ namespace llaminar2
             std::shared_ptr<MoEOverlayParticipantResidencyRegistry>
                 expert_overlay_participant_residency = nullptr;
 
+            /** Original CPU expert-domain context, retained through every local
+             * fragment collective and retired explicitly after graph owners.
+             * GPU-only ranks outside that domain carry no context. */
+            std::shared_ptr<IGlobalTPContext> expert_overlay_cpu_joint_context;
+
             /// Optional MPI context dedicated to overlay domain-worker commands.
             /// It is intentionally separate from the graph-builder MPI context so
             /// continuation-root graphs can avoid unrelated world collectives.
@@ -832,6 +924,8 @@ namespace llaminar2
              */
             std::shared_ptr<MoEOverlayRankBatchTransportRegistry>
                 rank_batch_transport_registry = nullptr;
+            /** Same original source/row declaration retained by the admitted channel registry. */
+            std::shared_ptr<const MoEOverlayActivationBatchInventory> activation_batch_inventory;
 
             /**
              * Node-local mapped control pages for a heterogeneous or
@@ -992,6 +1086,7 @@ namespace llaminar2
      */
     struct LayerWeights
     {
+        Qwen4ExpLayerWeights<TensorBase *> flash_next; ///< Typed branch, indexer and PLE views.
         // Attention weights (Full Attention layers)
         TensorBase *wq = nullptr;        ///< Query projection
         TensorBase *wk = nullptr;        ///< Key projection
@@ -1057,6 +1152,7 @@ namespace llaminar2
      */
     struct LayerWeightBindings
     {
+        Qwen4ExpLayerWeights<const WeightBinding *> flash_next; ///< Frozen extension identities.
         // Attention weights (Full Attention layers)
         const WeightBinding *wq = nullptr;
         const WeightBinding *wk = nullptr;
@@ -1110,6 +1206,7 @@ namespace llaminar2
      */
     struct MTPDepthWeights
     {
+        HyperConnectionWeights<TensorBase *> hyper_connection_head; ///< Predictor's terminal branch mixer.
         int depth_index = 0;
         int source_layer_index = -1;
         bool nextn_block_layout = false;
@@ -1133,6 +1230,8 @@ namespace llaminar2
 
     struct MTPForwardInput
     {
+        /** Original Full/Chained cache role selected by the retained sidecar owner. */
+        MTPSidecarCaptureRole capture_role = MTPSidecarCaptureRole::Full;
         const int *draft_token_ids = nullptr;
         /**
          * @brief Optional device-resident draft token IDs.
@@ -1181,6 +1280,16 @@ namespace llaminar2
         DeviceId device = DeviceId::cpu();
         BufferId terminal_hidden_buffer_id = BufferId::PREFIX_TERMINAL_HIDDEN;
         bool kv_cache_only = false;
+        /** When true on ROCm native local-TP sidecars, reduce local shard to 8B (val, id) pair before AllGather. */
+        bool compact_shard_argmax = false;
+        float *argmax_partial_values_device = nullptr;
+        int32_t *argmax_partial_indices_device = nullptr;
+        int argmax_partial_capacity = 0;
+        /** Track 77 Lever B: guaranteed offline special-token rows on this shard outside prefix_cols. */
+        int draft_shortlist_min_extra = 0;
+        /** Original construction purpose; declarations never acquire execution authority. */
+        ForwardGraphSubmissionIntent graph_submission_intent =
+            ForwardGraphSubmissionIntent::Execute;
     };
 
     struct MTPForwardOutput
@@ -1226,17 +1335,13 @@ namespace llaminar2
         TensorBase *up = nullptr;
         TensorBase *ffn_output = nullptr;
 
-        TensorBase *moe_expert_indices = nullptr;
-        TensorBase *moe_expert_weights = nullptr;
-        TensorBase *moe_combined_output = nullptr;
-        TensorBase *moe_canonical_route_contributions = nullptr;
-        TensorBase *moe_shared_expert_output = nullptr;
-        TensorBase *moe_gate_scratch = nullptr;
-        TensorBase *moe_up_scratch = nullptr;
+        /// Complete policy-selected MoE borrows; absent for dense or KV-only sidecars.
+        std::optional<MoEActivationBindings> moe;
     };
 
     struct MTPDepthWeightBindings
     {
+        HyperConnectionWeights<const WeightBinding *> hyper_connection_head;
         int depth_index = 0;
         int source_layer_index = -1;
         bool nextn_block_layout = false;
@@ -1265,6 +1370,7 @@ namespace llaminar2
     inline LayerWeights toLegacyLayerWeights(const LayerWeightBindings &bindings)
     {
         LayerWeights weights;
+        weights.flash_next = mapQwen4ExpLayerWeights(bindings.flash_next, legacyTensor);
         weights.wq = legacyTensor(bindings.wq);
         weights.wk = legacyTensor(bindings.wk);
         weights.wv = legacyTensor(bindings.wv);
@@ -1309,6 +1415,7 @@ namespace llaminar2
     inline MTPDepthWeights toLegacyMTPDepthWeights(const MTPDepthWeightBindings &bindings)
     {
         MTPDepthWeights weights;
+        weights.hyper_connection_head = mapHyperConnectionWeights(bindings.hyper_connection_head, legacyTensor);
         weights.depth_index = bindings.depth_index;
         weights.source_layer_index = bindings.source_layer_index;
         weights.nextn_block_layout = bindings.nextn_block_layout;
@@ -1337,12 +1444,17 @@ namespace llaminar2
      */
     struct ModelWeightBindings
     {
+        HyperConnectionWeights<const WeightBinding *> hyper_connection_head;
         const WeightBinding *embedding_table = nullptr;
         const WeightBinding *final_norm = nullptr;
         const WeightBinding *lm_head = nullptr;
         MTPWeightBindings mtp;
 
         std::function<LayerWeightBindings(int layer_idx)> get_layer_weights;
+
+        /** @brief Exact persistent allocation owner carried from the frozen source plan. */
+        PhysicalMemoryOwner physical_memory_owner = PhysicalMemoryOwner::Count;
+        const FrozenModelWeightSet *original_frozen_source = nullptr; ///< Same borrowed source retained by get_layer_weights; immutable metadata only.
     };
 
     /**
@@ -1352,6 +1464,7 @@ namespace llaminar2
      */
     struct ModelWeights
     {
+        HyperConnectionWeights<TensorBase *> hyper_connection_head;
         TensorBase *embedding_table = nullptr; ///< [vocab_size, d_model]
         TensorBase *final_norm = nullptr;      ///< [d_model]
         TensorBase *lm_head = nullptr;         ///< [vocab_size, d_model]
@@ -1364,6 +1477,7 @@ namespace llaminar2
     inline ModelWeights toLegacyModelWeights(const ModelWeightBindings &bindings)
     {
         ModelWeights weights;
+        weights.hyper_connection_head = mapHyperConnectionWeights(bindings.hyper_connection_head, legacyTensor);
         weights.embedding_table = legacyTensor(bindings.embedding_table);
         weights.final_norm = legacyTensor(bindings.final_norm);
         weights.lm_head = legacyTensor(bindings.lm_head);
@@ -1428,6 +1542,8 @@ namespace llaminar2
         depth.pre_fc_norm_hidden = get("nextn.hnorm.weight");
         depth.pre_fc_norm_embedding = get("nextn.enorm.weight");
         depth.final_norm = get("nextn.shared_head_norm.weight");
+        depth.hyper_connection_head = loadHyperConnectionWeights(get, "nextn.hc_head_");
+        depth.fa_block.flash_next = loadQwen4ExpLayerWeights(get);
 
         depth.fa_block.wq = get("attn_q.weight");
         depth.fa_block.wk = get("attn_k.weight");
@@ -1512,9 +1628,14 @@ namespace llaminar2
         std::optional<DeviceId> preferred_device = std::nullopt)
     {
         ModelWeightBindings bindings;
+        bindings.original_frozen_source = &weight_set;
+        bindings.physical_memory_owner = weight_set.physicalMemoryOwner();
         bindings.embedding_table = optionalGlobalBinding(weight_set, "token_embd.weight");
         bindings.final_norm = optionalGlobalBinding(weight_set, "output_norm.weight");
         bindings.lm_head = optionalGlobalBinding(weight_set, "output.weight");
+        bindings.hyper_connection_head = loadHyperConnectionWeights(
+            [&weight_set](const std::string &name) { return optionalGlobalBinding(weight_set, name); },
+            "output_hc_");
         bindings.mtp = makeMTPWeightBindings(weight_set);
         bindings.get_layer_weights = [&weight_set, preferred_device](int layer_idx)
         {
@@ -1563,6 +1684,7 @@ namespace llaminar2
             layer.shared_expert_up = get("ffn_up_shexp.weight");
             layer.shared_expert_down = get("ffn_down_shexp.weight");
             layer.shared_expert_gate_inp = get("ffn_gate_inp_shexp.weight");
+            layer.flash_next = loadQwen4ExpLayerWeights(get);
             return layer;
         };
         return bindings;

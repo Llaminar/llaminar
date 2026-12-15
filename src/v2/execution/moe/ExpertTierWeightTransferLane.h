@@ -23,6 +23,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace llaminar2
@@ -136,7 +138,9 @@ namespace llaminar2
             const ExpertTierGpuConstProjectionView &source,
             std::span<std::uint8_t> final_cpu_bytes,
             const ExpertTierSourceReadiness &source_readiness,
-            std::string *error = nullptr) noexcept;
+            std::string *error = nullptr,
+            ExpertTierDeviceTimingCapture timing_capture =
+                ExpertTierDeviceTimingCapture::LaneDefault) noexcept;
 
         /**
          * @brief Start asynchronous H2D streaming followed by GPU-side repack.
@@ -144,13 +148,16 @@ namespace llaminar2
          * @param cpu_bytes Immutable final CPU execution storage.
          * @param destination Preallocated inactive separated GPU arrays.
          * @param error Optional exact start failure.
+         * @param timing_capture Per-transfer device timing-event capture policy.
          * @return Whether the first chunk and completion event were enqueued.
          */
         bool startCpuToGpu(
             const ExpertTierWeightDeviceLayout &layout,
             std::span<const std::uint8_t> cpu_bytes,
             const ExpertTierGpuMutableProjectionView &destination,
-            std::string *error = nullptr) noexcept;
+            std::string *error = nullptr,
+            ExpertTierDeviceTimingCapture timing_capture =
+                ExpertTierDeviceTimingCapture::LaneDefault) noexcept;
 
         /**
          * @brief Stream one contiguous floating matrix from GPU to final CPU storage.
@@ -158,25 +165,67 @@ namespace llaminar2
          * @param final_cpu_bytes Inactive CPU slot with exactly @p source bytes.
          * @param source_readiness Exact producer event or installed-bank proof.
          * @param error Optional exact start failure.
+         * @param timing_capture Per-transfer device timing-event capture policy.
          * @return Whether the first D2H chunk and completion event were enqueued.
          */
         bool startGpuToCpuContiguous(
             const ContiguousFloatingPointWeightDescriptor &source,
             std::span<std::uint8_t> final_cpu_bytes,
             const ExpertTierSourceReadiness &source_readiness,
-            std::string *error = nullptr) noexcept;
+            std::string *error = nullptr,
+            ExpertTierDeviceTimingCapture timing_capture =
+                ExpertTierDeviceTimingCapture::LaneDefault) noexcept;
 
         /**
          * @brief Stream final CPU floating bytes into an inactive GPU matrix.
          * @param cpu_bytes Immutable CPU FP16/BF16/FP32 matrix bytes.
          * @param destination Exact inactive GPU floating matrix descriptor.
          * @param error Optional exact start failure.
+         * @param timing_capture Per-transfer device timing-event capture policy.
          * @return Whether the first H2D chunk and completion event were enqueued.
          */
         bool startCpuToGpuContiguous(
             std::span<const std::uint8_t> cpu_bytes,
             const ContiguousFloatingPointWeightDescriptor &destination,
-            std::string *error = nullptr) noexcept;
+            std::string *error = nullptr,
+            ExpertTierDeviceTimingCapture timing_capture =
+                ExpertTierDeviceTimingCapture::LaneDefault) noexcept;
+
+        /**
+         * @brief Move a floating original-coordinate rectangle through this same event-polled lane.
+         * @param source Genuine source GPU allocation, retaining its complete local stride.
+         * @param final_cpu_bytes Complete inactive CPU allocation, retaining its own local stride.
+         * @param source_readiness Original producer event or installed-bank authority.
+         * @param intersection Checked original source/destination overlap; arbitrary floating K cuts are legal.
+         * @param error Exact cold validation or submission diagnostic.
+         * @param timing_capture Per-transfer device timing-event capture policy.
+         * @return Whether the first live row segment was submitted without conversion.
+         */
+        bool startGpuToCpuContiguous(const ContiguousFloatingPointWeightDescriptor& source,
+            std::span<std::uint8_t> final_cpu_bytes,const ExpertTierSourceReadiness& source_readiness,
+            const ExpertTierWeightProjectionIntersection& intersection,std::string* error=nullptr,
+            ExpertTierDeviceTimingCapture timing_capture=ExpertTierDeviceTimingCapture::LaneDefault) noexcept;
+        /**
+         * @brief Promote the exact floating rectangle without CPU assembly or a precision change.
+         * @param cpu_bytes Complete immutable original CPU local allocation.
+         * @param destination Actual inactive GPU local allocation.
+         * @param intersection Checked original source/destination overlap.
+         * @param error Exact cold validation or submission diagnostic.
+         * @param timing_capture Per-transfer device timing-event capture policy.
+         * @return Whether the first live row segment was submitted.
+         */
+        bool startCpuToGpuContiguous(std::span<const std::uint8_t> cpu_bytes,
+            const ContiguousFloatingPointWeightDescriptor& destination,
+            const ExpertTierWeightProjectionIntersection& intersection,std::string* error=nullptr,
+            ExpertTierDeviceTimingCapture timing_capture=ExpertTierDeviceTimingCapture::LaneDefault) noexcept;
+
+        /**
+         * @brief Bind the actual final-role encoded-word writer before starting a reserved lane.
+         * @param owner SAME destination-role authority shared with other local/remote pieces; null denotes an exclusive writer.
+         * @throws std::logic_error If a prior transfer can still touch final storage.
+         * @note This controls host encoded-bit writes only, never execution readiness or source authority.
+         */
+        void bindCPUEncodedWriteOwnership(std::shared_ptr<std::mutex> owner);
 
         /**
          * @brief Advance the state machine using a non-blocking event query.
@@ -212,6 +261,10 @@ namespace llaminar2
         {
             return !work_may_be_in_flight_;
         }
+
+        /** @return Exact payload quote retained by the bound production protocol, independent of observed counters. */
+        [[nodiscard]] std::size_t quotedPayloadBytes() const noexcept
+        { return isContiguousDirection() ? contiguous_total_bytes_ : layout_.chunkBytes(layout_.unit_count); }
 
         /** @brief Return cumulative proof counters for integration assertions. */
         [[nodiscard]] ExpertTierWeightTransferLaneStats stats() const noexcept
@@ -309,9 +362,22 @@ namespace llaminar2
         ExpertTierGpuConstProjectionView gpu_source_;
         ExpertTierGpuMutableProjectionView gpu_destination_;
         std::span<std::uint8_t> cpu_destination_;
+        std::shared_ptr<std::mutex> cpu_encoded_write_mutex_;
         std::span<const std::uint8_t> cpu_source_;
         const std::uint8_t *gpu_contiguous_source_ = nullptr;
         std::uint8_t *gpu_contiguous_destination_ = nullptr;
+        /**
+         * @brief Map the current wire prefix to one actual endpoint allocation.
+         * @param gpu Select the original GPU local allocation rather than CPU local storage.
+         * @return Exact byte offset for the next contiguous live row segment.
+         */
+        std::size_t floatingOffset(bool gpu) const noexcept {
+            const auto row=contiguous_completed_bytes_/contiguous_wire_row_bytes_;
+            const auto column=contiguous_completed_bytes_%contiguous_wire_row_bytes_;
+            return (gpu?contiguous_gpu_origin_:contiguous_cpu_origin_)+row*(gpu?contiguous_gpu_row_bytes_:contiguous_cpu_row_bytes_)+column;
+        }
+        std::size_t contiguous_wire_row_bytes_=0,contiguous_cpu_row_bytes_=0,contiguous_gpu_row_bytes_=0;
+        std::size_t contiguous_cpu_origin_=0,contiguous_gpu_origin_=0,contiguous_gpu_storage_bytes_=0;
         std::size_t contiguous_total_bytes_ = 0;
         std::size_t contiguous_completed_bytes_ = 0;
         std::uint32_t completed_units_ = 0;
@@ -319,6 +385,7 @@ namespace llaminar2
         std::size_t in_flight_bytes_ = 0;
         bool work_may_be_in_flight_ = false;
         bool fail_after_in_flight_event_ = false;
+        bool active_timing_enabled_ = false;
         bool in_flight_timing_valid_ = false;
         std::chrono::steady_clock::time_point transfer_started_at_{};
         std::uint64_t transfer_device_nanoseconds_ = 0;

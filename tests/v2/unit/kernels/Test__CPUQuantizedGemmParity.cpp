@@ -21,7 +21,7 @@
  * @note Run with:  ctest -R V2_Unit_CPUQuantizedGemmParity
  */
 
-#include "../../utils/NativeVNNITestPartialStorage.h"
+#include "../../utils/NativeQuantisedTestPartialStorage.h"
 #include <gtest/gtest.h>
 #include <omp.h>
 #include <algorithm>
@@ -37,7 +37,7 @@
 #include "../../utils/TestTensorFactory.h"
 #include "../../utils/CPUProjectionTestWorkspace.h"
 #include "v2/kernels/cpu/gemm/FloatingPointGemmKernel.h"
-#include "v2/kernels/cpu/gemm/CPUNativeVNNIGemmKernel.h"
+#include "v2/kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 
 using namespace llaminar2;
 using namespace llaminar2::test;
@@ -62,6 +62,8 @@ namespace
         {"Q8_1", 0.01f, 0.999f},
         {"Q4_0", 0.01f, 0.999f},
         {"IQ4_NL", 0.01f, 0.999f},
+        {"MXFP4", 0.01f, 0.999f},
+        {"Q2_0", 0.05f, 0.990f},
         {"Q4_1", 0.01f, 0.999f},
         {"Q5_0", 0.01f, 0.999f},
         {"Q5_1", 0.01f, 0.999f},
@@ -118,7 +120,10 @@ namespace
     // =========================================================================
 
     static constexpr int MIN_THREADS = 1;
-    static constexpr int MAX_THREADS = 56;
+    // CMake also reserves this many physical cores for the full fixture. Keep
+    // the intentional thread-totality sweep and scheduler demand inseparable.
+    static constexpr int MAX_THREADS = LLAMINAR_TEST_CPU_GEMM_MAX_THREADS;
+    static_assert(MAX_THREADS >= MIN_THREADS);
 
     // =========================================================================
     // Weight factory: creates quantized weights by format name
@@ -166,6 +171,10 @@ namespace
             return TestTensorFactory::createIQ1_SRandom({N, K});
         if (fmt == "IQ1_M")
             return TestTensorFactory::createIQ1_MRandom({N, K});
+        if (fmt == "MXFP4")
+            return TestTensorFactory::createMXFP4Random({N, K});
+        if (fmt == "Q2_0")
+            return TestTensorFactory::createQ2_0Random({N, K});
         return nullptr;
     }
 
@@ -173,7 +182,7 @@ namespace
      * @brief Execute one quantized parity cell through production dispatch.
      *
      * Positive OpenMP thread-count totality is part of the installed
-     * NativeVNNI policy contract.  The `M=1` cells therefore use `Auto`
+     * NativeQuantised policy contract.  The `M=1` cells therefore use `Auto`
      * dispatch while this unit test sweeps every width from one through 56.
      * Forcing the frozen serial oracle here would conceal a missing generated
      * rule or an invalid learned task-ownership schedule.  Ordinary `M>1`
@@ -203,10 +212,10 @@ namespace
                 true, 1.f, 0.f, nullptr, nullptr, -1, workspace.get());
         }
 
-        using namespace llaminar2::cpu::native_vnni;
-        auto *native_vnni =
-            dynamic_cast<CPUNativeVNNIGemmKernel *>(kernel);
-        if (native_vnni == nullptr)
+        using namespace llaminar2::cpu::native_quantised;
+        auto *native_quantised =
+            dynamic_cast<CPUNativeQuantisedGemmKernel *>(kernel);
+        if (native_quantised == nullptr)
             return false;
 
         const int k_blocks = (K + 31) / 32;
@@ -218,10 +227,10 @@ namespace
             /*M=*/1,
             K,
             k_blocks);
-        gemv_native_vnni_preq(
-            native_vnni->packedWeights(),
+        gemv_native_quantised_preq(
+            native_quantised->packedWeights(),
             quantized_input.data(),
-            output->mutable_data(), llaminar2::test::NativeVNNITestPartialStorage(native_vnni->packedWeights(), 1).span(),
+            output->mutable_data(), llaminar2::test::NativeQuantisedTestPartialStorage(native_quantised->packedWeights(), 1).span(),
             ISAPath::AUTO,
             DecodeSchedulePolicy::Auto);
         return true;
@@ -684,6 +693,8 @@ namespace
         omp_set_num_threads(saved_threads);
     }
 
+#if !defined(__aarch64__)
+    // x86 cache-tiled prefill geometry; ARM native shared-row tiles have no tile config.
     /**
      * @brief Prove ordinary prefill geometry is total for positive team sizes.
      *
@@ -694,7 +705,7 @@ namespace
      */
     TEST(CPUQuantizedGemmParityRegression, PrefillTileGeometryHasPositiveThreadTotality)
     {
-        using namespace llaminar2::cpu::native_vnni;
+        using namespace llaminar2::cpu::native_quantised;
         constexpr int thread_counts[] = {
             1,
             2,
@@ -715,18 +726,8 @@ namespace
             {5120, 17408},
             {248320, 7168},
         };
-        struct PreparedFormatCase
-        {
-            uint8_t codebook;
-            bool asymmetric;
-        };
-        constexpr PreparedFormatCase prepared_formats[] = {
-            {0, false},  // Nibble symmetric: 1280 bytes.
-            {5, true},   // Nibble asymmetric: 1408 bytes.
-            {6, false},  // Expanded INT8 symmetric: 2304 bytes.
-            {7, true},   // Expanded INT8 asymmetric: 2432 bytes.
-            {8, false},  // Native Q6 dual-scale: 1792 bytes.
-        };
+        using namespace native_quantised_formats;
+        const std::array prepared_formats{&Q4_0, &Q4_1, &Q8_0, &Q5_0, &Q5_1, &Q6_K};
 
         for (const int threads : thread_counts)
         {
@@ -734,18 +735,17 @@ namespace
             {
                 for (const auto &shape : shapes)
                 {
-                    for (const PreparedFormatCase format : prepared_formats)
+                    for (const auto *format : prepared_formats)
                     {
-                        const NativeVNNIPreparedFootprint footprint =
-                            preparedFootprintForFormat(
-                                format.codebook, format.asymmetric);
+                        const NativeQuantisedPreparedFootprint footprint =
+                            preparedFootprintForFormat(*format);
                         SCOPED_TRACE(
                             ::testing::Message()
                             << "threads=" << threads << " M=" << M
                             << " N=" << shape[0] << " K=" << shape[1]
                             << " prepared_stride="
                             << footprint.weight_bytes_per_n_chunk_k_block);
-                        const NativeVNNITileConfig config =
+                        const NativeQuantisedTileConfig config =
                             computeTileConfig(
                                 shape[0], shape[1], M, footprint, threads);
                         EXPECT_GT(config.n_block_chunks, 0);
@@ -758,8 +758,8 @@ namespace
             }
         }
 
-        const NativeVNNIPreparedFootprint footprint =
-            preparedFootprintForFormat(/*Q4_0=*/0, false);
+        const NativeQuantisedPreparedFootprint footprint =
+            preparedFootprintForFormat(native_quantised_formats::Q4_0);
         EXPECT_THROW(
             (void)computeTileConfig(896, 896, 32, footprint, 0),
             std::invalid_argument);
@@ -772,13 +772,13 @@ namespace
      * @brief Prove cache tiling uses prepared bytes, encoding, depth, and topology.
      *
      * A fixed injected 1 MiB, 16-way L2 makes every expected block count
-     * deterministic. The cases cover all five physical prepared footprints,
-     * the shallow/deep native-Q6 transition, and odd winning tile lengths that
+     * deterministic. The cases cover symmetric/asymmetric nibble and INT8,
+     * file-density Q5, the shallow/deep native-Q6 transition, and odd tile lengths that
      * must not be rounded to an invented cross-block alignment.
      */
     TEST(CPUQuantizedGemmParityRegression, PrefillTileGeometryUsesExactPreparedFootprint)
     {
-        using namespace llaminar2::cpu::native_vnni;
+        using namespace llaminar2::cpu::native_quantised;
 
         constexpr CPUCacheGeometry cache{
             .private_l2_bytes = 1024u * 1024u,
@@ -791,94 +791,89 @@ namespace
         constexpr int M = 32;
         constexpr int threads = 28;
 
-        const NativeVNNIPreparedFootprint nibble_symmetric_footprint =
-            preparedFootprintForFormat(/*Q4_0=*/0, false);
-        const NativeVNNIPreparedFootprint nibble_asymmetric_footprint =
-            preparedFootprintForFormat(/*Q4_1=*/5, true);
-        const NativeVNNIPreparedFootprint expanded_symmetric_footprint =
-            preparedFootprintForFormat(/*Q5_0=*/6, false);
-        const NativeVNNIPreparedFootprint expanded_asymmetric_footprint =
-            preparedFootprintForFormat(/*Q5_1=*/7, true);
-        const NativeVNNIPreparedFootprint q6_footprint =
-            preparedFootprintForFormat(/*Q6_K=*/8, false);
+        const NativeQuantisedPreparedFootprint nibble_symmetric_footprint =
+            preparedFootprintForFormat(native_quantised_formats::Q4_0);
+        const NativeQuantisedPreparedFootprint nibble_asymmetric_footprint =
+            preparedFootprintForFormat(native_quantised_formats::Q4_1);
+        const NativeQuantisedPreparedFootprint signed_q8_footprint =
+            preparedFootprintForFormat(native_quantised_formats::Q8_0);
+        const auto q5_symmetric_footprint = preparedFootprintForFormat(native_quantised_formats::Q5_0);
+        const auto q5_asymmetric_footprint = preparedFootprintForFormat(native_quantised_formats::Q5_1);
+        const NativeQuantisedPreparedFootprint q6_footprint =
+            preparedFootprintForFormat(native_quantised_formats::Q6_K);
 
         EXPECT_EQ(
             nibble_symmetric_footprint.encoding,
-            CPUNativeVNNIEncoding::NibbleLUT);
+            CPUNativeQuantisedEncoding::NibbleLUT);
         EXPECT_FALSE(nibble_symmetric_footprint.is_asymmetric);
         EXPECT_EQ(
             nibble_asymmetric_footprint.encoding,
-            CPUNativeVNNIEncoding::NibbleLUT);
+            CPUNativeQuantisedEncoding::NibbleLUT);
         EXPECT_TRUE(nibble_asymmetric_footprint.is_asymmetric);
         EXPECT_EQ(
-            expanded_symmetric_footprint.encoding,
-            CPUNativeVNNIEncoding::ExpandedInt8);
-        EXPECT_FALSE(expanded_symmetric_footprint.is_asymmetric);
-        EXPECT_EQ(
-            expanded_asymmetric_footprint.encoding,
-            CPUNativeVNNIEncoding::ExpandedInt8);
-        EXPECT_TRUE(expanded_asymmetric_footprint.is_asymmetric);
+            signed_q8_footprint.encoding,
+            CPUNativeQuantisedEncoding::SignedInt8SingleScale);
+        EXPECT_FALSE(signed_q8_footprint.is_asymmetric);
         EXPECT_EQ(
             q6_footprint.encoding,
-            CPUNativeVNNIEncoding::Q6KNativeDualScale);
-
-        const NativeVNNIPreparedFootprint rotated_nibble =
-            preparedFootprintForFormat(
-                /*Q4_0=*/0, false, /*rotation_enabled=*/true);
-        EXPECT_EQ(
-            rotated_nibble.encoding,
-            CPUNativeVNNIEncoding::ExpandedInt8);
-        EXPECT_FALSE(rotated_nibble.is_asymmetric);
+            CPUNativeQuantisedEncoding::Q6KNativeDualScale);
 
         EXPECT_EQ(
             prefillL2ResidencyFraction(nibble_symmetric_footprint, M),
-            (NativeVNNIL2ResidencyFraction{1, 4}));
+            (NativeQuantisedL2ResidencyFraction{1, 4}));
         EXPECT_EQ(
             prefillL2ResidencyFraction(q6_footprint, 4),
-            (NativeVNNIL2ResidencyFraction{1, 8}));
+            (NativeQuantisedL2ResidencyFraction{1, 8}));
         EXPECT_EQ(
             prefillL2ResidencyFraction(q6_footprint, 8),
-            (NativeVNNIL2ResidencyFraction{3, 4}));
+            (NativeQuantisedL2ResidencyFraction{3, 4}));
 
-        const NativeVNNITileConfig nibble_symmetric = computeTileConfig(
+        const NativeQuantisedTileConfig nibble_symmetric = computeTileConfig(
             N,
             K,
             M,
             nibble_symmetric_footprint,
             threads,
             cache);
-        const NativeVNNITileConfig nibble_asymmetric = computeTileConfig(
+        const NativeQuantisedTileConfig nibble_asymmetric = computeTileConfig(
             N,
             K,
             M,
             nibble_asymmetric_footprint,
             threads,
             cache);
-        const NativeVNNITileConfig expanded_symmetric = computeTileConfig(
+        const NativeQuantisedTileConfig signed_q8 = computeTileConfig(
             N,
             K,
             M,
-            expanded_symmetric_footprint,
+            signed_q8_footprint,
             threads,
             cache);
-        const NativeVNNITileConfig expanded_asymmetric = computeTileConfig(
-            N,
-            K,
-            M,
-            expanded_asymmetric_footprint,
-            threads,
-            cache);
-        const NativeVNNITileConfig q6_shallow = computeTileConfig(
+        const NativeQuantisedTileConfig q6_shallow = computeTileConfig(
             N, K, 4, q6_footprint, threads, cache);
-        const NativeVNNITileConfig q6_deep = computeTileConfig(
+        const NativeQuantisedTileConfig q6_deep = computeTileConfig(
             N, K, M, q6_footprint, threads, cache);
 
-        EXPECT_EQ(nibble_symmetric.k_tile_blocks, 181);
-        EXPECT_EQ(nibble_asymmetric.k_tile_blocks, 165);
-        EXPECT_EQ(expanded_symmetric.k_tile_blocks, 103);
-        EXPECT_EQ(expanded_asymmetric.k_tile_blocks, 97);
-        EXPECT_EQ(q6_shallow.k_tile_blocks, 65);
-        EXPECT_EQ(q6_deep.k_tile_blocks, 395);
+        // Compute the expected capacity independently from the two live rows:
+        // one reserved L2 way, two outputs, and two activation blocks per K unit.
+        const auto blocksIn = [&](const NativeQuantisedPreparedFootprint &footprint, std::uint64_t budget) {
+            return (budget - 2u * footprint.output_bytes_per_row_n_chunk) /
+                   (footprint.weight_bytes_per_n_chunk_k_block + 2u * footprint.activation_bytes_per_row_k_block);
+        };
+        constexpr auto usable_l2 = cache.private_l2_bytes * 15u / 16u;
+        constexpr auto default_budget = usable_l2 / 4u;
+        EXPECT_EQ(nibble_symmetric.k_tile_blocks, blocksIn(nibble_symmetric_footprint, default_budget));
+        EXPECT_EQ(nibble_asymmetric.k_tile_blocks, blocksIn(nibble_asymmetric_footprint, default_budget));
+        EXPECT_EQ(signed_q8.k_tile_blocks, blocksIn(signed_q8_footprint, default_budget));
+        EXPECT_EQ(q6_shallow.k_tile_blocks, blocksIn(q6_footprint, usable_l2 / 8u));
+        EXPECT_EQ(q6_deep.k_tile_blocks, blocksIn(q6_footprint, usable_l2 * 3u / 4u));
+        for (const auto &footprint : {q5_symmetric_footprint, q5_asymmetric_footprint})
+        {
+            EXPECT_EQ(footprint.encoding, CPUNativeQuantisedEncoding::Q5NativeSingleScale);
+            const auto compact = computeTileConfig(N, K, M, footprint, threads, cache);
+            EXPECT_EQ(compact.k_tile_blocks, blocksIn(footprint, default_budget));
+            EXPECT_GT(compact.k_tile_blocks, signed_q8.k_tile_blocks);
+        }
 
         // Small full-K panels remain represented by zero (no tiling).
         EXPECT_EQ(
@@ -892,16 +887,16 @@ namespace
                 .k_tile_blocks,
             0);
 
-        NativeVNNIPreparedFootprint invalid_footprint{};
+        NativeQuantisedPreparedFootprint invalid_footprint{};
         EXPECT_THROW(
             (void)computeTileConfig(
                 N, K, M, invalid_footprint, threads, cache),
             std::invalid_argument);
 
-        NativeVNNIPreparedFootprint invalid_encoding =
-            expanded_symmetric_footprint;
+        NativeQuantisedPreparedFootprint invalid_encoding =
+            signed_q8_footprint;
         invalid_encoding.encoding =
-            static_cast<CPUNativeVNNIEncoding>(255);
+            static_cast<CPUNativeQuantisedEncoding>(255);
         EXPECT_THROW(
             (void)computeTileConfig(
                 N, K, M, invalid_encoding, threads, cache),
@@ -914,14 +909,15 @@ namespace
                 N,
                 K,
                 M,
-                preparedFootprintForFormat(/*Q4_0=*/0, false),
+                preparedFootprintForFormat(native_quantised_formats::Q4_0),
                 threads,
                 invalid_cache),
             std::invalid_argument);
     }
+#endif
 
     // =========================================================================
-    // Instantiate for all 20 quantized formats
+    // Instantiate for all 21 quantized formats
     // =========================================================================
 
     INSTANTIATE_TEST_SUITE_P(
@@ -931,8 +927,14 @@ namespace
             "Q8_0", "Q8_1", "Q4_0", "IQ4_NL", "Q4_1", "Q5_0", "Q5_1",
             "Q6_K", "Q5_K", "Q4_K", "Q3_K", "Q2_K",
             "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS",
-            "IQ1_S", "IQ1_M"),
+            "IQ1_S", "IQ1_M", "MXFP4", "Q2_0"),
         [](const ::testing::TestParamInfo<std::string> &info)
-        { return info.param; });
+        {
+            // CTest shards the slow PatternedInputs cases without maintaining a
+            // second format inventory. Every parameter belongs to one group.
+            constexpr int groups = LLAMINAR_TEST_CPU_GEMM_PATTERN_GROUPS;
+            static_assert(groups > 0);
+            return "Group" + std::to_string(info.index % groups) + "_" + info.param;
+        });
 
 } // anonymous namespace

@@ -56,8 +56,9 @@ from llep_verifier_perf_policy import (  # noqa: E402
     validate_llep_verifier_policy,
 )
 from mtp_device_generation_perf_policy import (  # noqa: E402
+    _terminal_vocabulary_family_error,
     validate_cuda_dynamic_mtp_device_generation_policy,
-    validate_rocm_host_scheduled_mtp_device_generation_policy,
+    validate_host_scheduled_mtp_device_generation_policy,
 )
 from request_input_lifetime_perf_policy import (  # noqa: E402
     validate_request_input_lifetime_policy,
@@ -87,6 +88,16 @@ def counter(
     return record
 
 
+def native_movement_record(device: str = "ROCm:0") -> dict:
+    """One bounded witness of coherent copied/applied/completed physical work."""
+    return counter("device_rebalance_completed_movement_observations", domain="moe_rebalance",
+                   device=device, tags={"source": "maintenance_status"}) | {
+        "kind": "counter", "rank": 0, "phase": "decode", "count": 1,
+        "sequence_word_count": 4, "sequence_minimum_words": [2, 1, 1, 3277312],
+        "sequence_maximum_words": [2, 1, 1, 3277312],
+        "sequence_digest_lo": 123, "sequence_digest_hi": 456}
+
+
 def host_movement_records() -> list[dict]:
     """One published wave with bounded, independently authored ordering proof."""
     scope = {"rank": 0, "device": "priority0/priority1", "phase": "maintenance"}
@@ -98,14 +109,6 @@ def host_movement_records() -> list[dict]:
                     value=4096, tags=tags) | scope,
             *[counter(name, domain="moe_overlay_residency", tags=tags) | scope | sequence
               for name in ("placement_transport_publications", "placement_owner_publications")]]
-
-
-def device_overlay_movement_records() -> list[dict]:
-    """One completed all-GPU wave; unrelated rank/transaction rows cannot join."""
-    scope = {"rank": 0, "device": "priority0/priority1", "phase": "maintenance"}
-    tags = {"transaction": "3", "candidate_epoch": "4", "policy_owner": "device"}
-    return [counter(name, domain="moe_overlay_controller", tags=tags) | scope
-            for name in ("dynamic_movement_transactions", "dynamic_migration_edges", "dynamic_physical_bytes")]
 
 
 def device_generation_ticket_tags() -> dict[str, str]:
@@ -214,9 +217,7 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                   counter("depth_policy_windows", domain="mtp")]
         host = [counter("draft_steps", domain="mtp"), *host_movement_records()]
         native = [counter("device_generation_terminal_attempted_draft_tokens", domain="mtp"),
-                  counter("device_rebalance_request_copied_payload_lower_bound", domain="moe_rebalance"),
-                  counter("device_rebalance_request_applied_payload_lower_bound", domain="moe_rebalance"),
-                  counter("device_rebalance_request_useful_payload_bytes_lower_bound", domain="moe_rebalance")]
+                  native_movement_record()]
         for backend, completed in (("cpu", host), ("cuda", native), ("rocm", native)):
             with self.subTest(backend=backend):
                 records = [record | {"device": backend + ":0"} for record in common + completed]
@@ -274,72 +275,90 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
         self.assertIsNotNone(validate_runtime_feature_policy(records + [records[-1]], RuntimeFeaturePolicy(), MovementEvidence.REQUIRED))
 
     def test_runtime_features_native_movement_survives_empty_final_wave(self) -> None:
-        """Terminal scratch reuse must not erase a qualified physical commit."""
+        """One coherent proof survives reuse; unrelated partial totals never join."""
         names = ("device_rebalance_request_copied_payload_lower_bound",
                  "device_rebalance_request_applied_payload_lower_bound",
                  "device_rebalance_request_useful_payload_bytes_lower_bound")
         for backend in ("CUDA", "ROCm"):
-            records = [counter(name, domain="moe_rebalance", device=f"{backend}:0",
-                               value=value, tags={"launch_count": "384"}) |
-                       {"rank": 0, "phase": "decode"}
-                       for name, value in zip(names, (2, 1, 3277312))]
+            record = native_movement_record(f"{backend}:0")
             scratch = counter("device_rebalance_transfer_useful_payload_bytes",
                               domain="moe_rebalance", value=0)
             with self.subTest(backend=backend):
-                self.assertIsNone(validate_runtime_feature_policy(records + [scratch], RuntimeFeaturePolicy(),
+                self.assertIsNone(validate_runtime_feature_policy([record, scratch], RuntimeFeaturePolicy(),
                                   MovementEvidence.REQUIRED))
-                self.assertIn("static", validate_runtime_feature_policy(records, RuntimeFeaturePolicy(),
+                self.assertIn("static", validate_runtime_feature_policy([record], RuntimeFeaturePolicy(),
                               MovementEvidence.FORBIDDEN) or "")
-                for omitted in range(3):
-                    partial = records[:omitted] + records[omitted + 1:]
-                    self.assertIn("committed physical", validate_runtime_feature_policy(
-                        partial, RuntimeFeaturePolicy(), MovementEvidence.REQUIRED) or "")
-                # Pairing a copy from one participant/request with another's
-                # apply can fabricate a transaction that never completed.
-                for field, value in (("device", f"{backend}:1"), ("rank", 1),
-                                     ("phase", "prefill"),
-                                     ("tags", {"launch_count": "768"})):
-                    mismatched = [records[0] | {field: value}, *records[1:]]
-                    self.assertIn("committed physical", validate_runtime_feature_policy(
-                        mismatched, RuntimeFeaturePolicy(), MovementEvidence.REQUIRED) or "")
-                for invalid in (0, -1, float("nan"), float("inf"), "invalid"):
-                    incomplete = [records[0] | {"value": invalid}, *records[1:]]
-                    self.assertIn("committed physical", validate_runtime_feature_policy(
-                        incomplete, RuntimeFeaturePolicy(), MovementEvidence.REQUIRED) or "")
+                # Independent partial publications can have positive aggregate
+                # totals, but only their owner may attest a joint completion.
+                partial = [counter(name, domain="moe_rebalance", value=1,
+                                   device=f"{backend}:{index % 2}") for index, name in enumerate(names)]
+                self.assertIn("committed physical", validate_runtime_feature_policy(
+                    partial, RuntimeFeaturePolicy(), MovementEvidence.REQUIRED) or "")
+                for mutation in ({"sequence_minimum_words": [0, 1, 1, 3277312]},
+                                 {"sequence_minimum_words": [1, 0, 1, 3277312]},
+                                 {"sequence_minimum_words": [2, 1, 0, 3277312]},
+                                 {"sequence_minimum_words": [2, 1, 1, 0]},
+                                 {"sequence_maximum_words": [2, 1, 2, 3277312]},
+                                 {"sequence_word_count": 3}, {"sequence_word_count": True},
+                                 {"count": 2}, {"value": True}, {"value": float("nan")},
+                                 {"sequence_digest_lo": None}, {"sequence_digest_hi": -1},
+                                 {"sequence_minimum_words": [2, True, 1, 3277312]},
+                                 {"sequence_maximum_words": [2, 1, 1, 1 << 64]},
+                                 {"sequence_minimum_words": []}):
+                    with self.subTest(mutation=mutation):
+                        self.assertIsNotNone(validate_runtime_feature_policy(
+                            partial + [record | mutation], RuntimeFeaturePolicy(), MovementEvidence.REQUIRED))
+                # A valid neighbor cannot hide a corrupt publication.
+                self.assertIsNotNone(validate_runtime_feature_policy(
+                    [record, record | {"device": f"{backend}:1", "sequence_word_count": 3}],
+                    RuntimeFeaturePolicy(), MovementEvidence.REQUIRED))
 
     def test_runtime_features_certify_device_overlay_commits_symmetrically(self) -> None:
-        """The sole overlay authority emits a completed transaction/edge/byte trio."""
-        for backend in ("cuda", "rocm"):
-            records = [record | {"device": backend + ":0"} for record in device_overlay_movement_records()]
+        """The sole overlay authority retains exact bounded completion receipts."""
+        from test_generation_movement_ledger import controller_transport, ledger
+        for backend in ("CUDA", "ROCm"):
+            journal = ledger()
+            for edge in journal["edges"]:
+                # Schema4 retains the exact typed endpoint. Native device
+                # authorities have whole endpoints; no cohort is projected
+                # onto a representative participant when changing vendors.
+                for side in ("source", "destination"):
+                    self.assertEqual(edge[side]["kind"], "whole")
+                    edge[side]["device"] = f'{backend}:{edge[side]["participant"]}'
+            records, terminal = controller_transport(journal)
             with self.subTest(backend=backend):
                 self.assertIsNone(validate_runtime_feature_policy(records, RuntimeFeaturePolicy(),
-                    MovementEvidence.REQUIRED))
+                    MovementEvidence.REQUIRED, terminal_movement=terminal))
                 self.assertIn("static", validate_runtime_feature_policy(records, RuntimeFeaturePolicy(),
-                    MovementEvidence.FORBIDDEN) or "")
+                    MovementEvidence.FORBIDDEN, terminal_movement=terminal) or "")
                 for omitted in range(len(records)):
                     partial = records[:omitted] + records[omitted + 1:]
-                    self.assertIn("committed physical", validate_runtime_feature_policy(
-                        partial, RuntimeFeaturePolicy(), MovementEvidence.REQUIRED) or "")
+                    self.assertIn("completed transport", validate_runtime_feature_policy(
+                        partial, RuntimeFeaturePolicy(), MovementEvidence.REQUIRED, terminal_movement=terminal) or "")
 
     def test_device_overlay_completion_cannot_join_unrelated_transactions_or_ranks(self) -> None:
         """Global positive totals cannot fabricate one completed transaction."""
-        records = device_overlay_movement_records()
+        from test_generation_movement_ledger import controller_transport, ledger
+        records, terminal = controller_transport(ledger())
+        self.assertIsNone(validate_runtime_feature_policy(records, RuntimeFeaturePolicy(),
+            MovementEvidence.REQUIRED, terminal_movement=terminal))
         for field, value in (("rank", 1), ("device", "another-domain"), ("phase", "prefill")):
             with self.subTest(field=field):
                 self.assertIsNotNone(validate_runtime_feature_policy(
-                    [records[0] | {field: value}, *records[1:]], RuntimeFeaturePolicy(), MovementEvidence.REQUIRED))
+                    [records[0] | {field: value}, *records[1:]], RuntimeFeaturePolicy(), MovementEvidence.REQUIRED,
+                    terminal_movement=terminal))
         for field, value in (("transaction", "4"), ("candidate_epoch", "5"), ("policy_owner", "host")):
             with self.subTest(field=field):
                 self.assertIsNotNone(validate_runtime_feature_policy(
                     [records[0] | {"tags": records[0]["tags"] | {field: value}}, *records[1:]],
-                    RuntimeFeaturePolicy(), MovementEvidence.REQUIRED))
+                    RuntimeFeaturePolicy(), MovementEvidence.REQUIRED, terminal_movement=terminal))
 
     def test_runtime_features_reject_device_overlay_proposals(self) -> None:
         """Submitted commands and prepared arrivals cannot certify a commit."""
         records = [counter(name, domain="moe_overlay_controller") for name in
                    ("dynamic_movement_commands", "prepared_arrival_descriptor_publications",
                     "physical_wave_parallel_operations_started")]
-        self.assertIn("committed physical", validate_runtime_feature_policy(records, RuntimeFeaturePolicy(),
+        self.assertIn("completed transport", validate_runtime_feature_policy(records, RuntimeFeaturePolicy(),
             MovementEvidence.REQUIRED) or "")
 
     def test_runtime_features_reject_proposals_and_unapplied_payloads(self) -> None:
@@ -988,6 +1007,42 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                 self.assertIsNotNone(validate_gpu_host_transfer_policy([sample, proof], device_kinds=kinds).error)
         self.assertIsNotNone(validate_gpu_host_transfer_policy([ticket], device_kinds=mixed).error)
 
+    def test_cuda_hosted_transfer_audit_authenticates_live_window_without_setup(self) -> None:
+        """Current-window ordinary hosted tickets require actual same-owner replay and exact ABI."""
+        import copy
+        graph = self.local_ticket_boundary_records("CUDA:0", 0)
+        def row(name, value, tags):
+            return counter(name, value=value, domain="mtp", device="CUDA:0", tags=tags) | {"rank":0}
+        launch = row("device_generation_loop_graph_launches",1,
+            {"execution":"hosted_ticket_selected_captured_transactions","backend":"CUDA","requests":"1",
+             "draft_depth":"0","minimum_draft_depth":"0","maximum_draft_depth":"0",
+             "fragments":"1","conditional_fragments":"0","selector_gated_fragments":"0"})
+        ticket = row("device_generation_dispatch_ticket_d2h_submissions",4,device_generation_ticket_tags())
+        observation = row("device_generation_dispatch_tickets_observed",3,{"entry_source":"committed_transaction_ticket","complete":"false"})
+        final_observation = row("device_generation_dispatch_tickets_observed",1,{"entry_source":"committed_transaction_ticket","complete":"true"})
+        fragment = row("hosted_device_generation_fragment_submissions",3,{"fragment_index":"0"})
+        branch = row("hosted_device_generation_transaction_submissions",3,
+            {"entry_source":"committed_transaction_ticket","dynamic_depth_source":"device_controller_ticket","fragments":"1"})
+        terminal = row("hosted_device_generation_terminal_submissions",1,{})
+        rows = [*graph,launch,ticket,observation,final_observation,branch,fragment,terminal]
+        mixed = frozenset({"cuda","cpu","rocm"})
+        self.assertIsNone(validate_gpu_host_transfer_policy(rows,device_kinds=mixed).error)
+        for name,changed in (
+            ("missing_graph",[launch,ticket,observation,final_observation,branch,fragment,terminal]),
+            ("foreign_rank",[*graph,launch|{"rank":1},ticket,observation,final_observation,branch,fragment,terminal]),
+            ("foreign_device",[*graph,launch|{"device":"CUDA:1"},ticket,observation,final_observation,branch,fragment,terminal]),
+            ("unobserved_ticket",[*graph,launch,ticket,observation|{"value":2},final_observation,branch,fragment,terminal]),
+            ("missing_branch",[*graph,launch,ticket,observation,final_observation,fragment,terminal]),
+            ("wrong_bytes",[*graph,launch,ticket|{"tags":device_generation_ticket_tags()|{"bytes":"64"}},observation,final_observation,branch,fragment,terminal]),
+        ):
+            with self.subTest(case=name):
+                self.assertIsNotNone(validate_gpu_host_transfer_policy(changed,device_kinds=mixed).error)
+        for key,value in (("execution","native_conditional_parent"),("requests","2"),("conditional_fragments","1"),("maximum_draft_depth","-1")):
+            changed=copy.deepcopy(rows);changed[len(graph)]["tags"][key]=value
+            with self.subTest(geometry=key):
+                self.assertIsNotNone(validate_gpu_host_transfer_policy(changed,device_kinds=mixed).error)
+        self.assertIsNotNone(validate_gpu_host_transfer_policy(rows,device_kinds=frozenset({"cuda"})).error)
+
     def test_llep_verifier_policy_accepts_grouped_static_owner_execution(
         self,
     ) -> None:
@@ -1012,6 +1067,33 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.policy, "static_owner_grouped")
 
+    def test_native_vocabulary_evidence_requires_each_participant_family(self) -> None:
+        """Sharded heads require serial and device-counted verifier capture proof."""
+
+        tags = {"terminal_head_policy": "vocabulary-sharded", "native_local_vocabulary": "true"}
+        for device in ("CUDA:0", "ROCm:0"):
+            captures = [counter("native_vocabulary_allgather_graph_nodes", device=device,
+                domain="collective", tags={"rows_capacity": str(rows), "live_rows": live})
+                for rows, live in ((1, "fixed"), (16, "device"))]
+            self.assertIsNone(_terminal_vocabulary_family_error(captures, device, tags, 16))
+            for kept, missing in ((captures[:1], 16), (captures[1:], 1)):
+                self.assertIn(f"{missing}-row capture",
+                    _terminal_vocabulary_family_error(kept, device, tags, 16) or "")
+            for mutation in ({"device": device + "other"}, {"value": 0, "count": 0}):
+                bad = [captures[0], captures[1] | mutation]
+                self.assertIn("16-row capture",
+                    _terminal_vocabulary_family_error(bad, device, tags, 16) or "")
+            wrong_count_owner = [captures[0], captures[1] | {
+                "tags": {"rows_capacity": "16", "live_rows": "fixed"}}]
+            self.assertIn("16-row capture",
+                _terminal_vocabulary_family_error(wrong_count_owner, device, tags, 16) or "")
+            self.assertIn("disagrees", _terminal_vocabulary_family_error(captures, device,
+                tags | {"terminal_head_policy": "mirrored-full-vocabulary"}, 16) or "")
+            self.assertIn("missing or invalid", _terminal_vocabulary_family_error(captures,
+                device, tags | {"native_local_vocabulary": "unknown"}, 16) or "")
+            self.assertIsNone(_terminal_vocabulary_family_error([], device,
+                {"terminal_head_policy": "mirrored-full-vocabulary", "native_local_vocabulary": "false"}, 16))
+
     def test_cuda_dynamic_mtp_policy_accepts_exact_switch_terminal_ledger(
         self,
     ) -> None:
@@ -1032,6 +1114,8 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                     "draft_depth": "15",
                     "verifier_rows": "16",
                     "sampling_mode": "stochastic",
+                    "terminal_head_policy": "mirrored-full-vocabulary",
+                    "native_local_vocabulary": "false",
                 },
             ),
             counter(
@@ -1189,19 +1273,16 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
         )
         self.assertIn("terminal depth ledger", result.error or "")
 
-    def test_rocm_dynamic_mtp_policy_accepts_authenticated_host_dispatch(
-        self,
-    ) -> None:
-        """HIP host scheduling exposes decisions while state stays on device."""
-
-        device = "ROCm:0"
-        records = [
+    @staticmethod
+    def hosted_mtp_records(device: str = "ROCm:0") -> list[dict]:
+        """One complete stochastic ticket/controller ledger for either GPU ABI."""
+        return [
             counter(
                 "device_generation_loop_graph_materializations",
                 domain="mtp",
                 device=device,
                 tags={
-                    "backend": "HIP",
+                    "backend": "CUDA" if device.startswith("CUDA:") else "HIP",
                     "depth_policy": "dynamic",
                     "execution":
                         "hosted_captured_transactions_with_ticket_only_dispatch",
@@ -1213,6 +1294,8 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                     "verifier_rows": "4",
                     "physical_verifier_rows": "4",
                     "sampling_mode": "stochastic",
+                    "terminal_head_policy": "mirrored-full-vocabulary",
+                    "native_local_vocabulary": "false",
                 },
             ),
             counter(
@@ -1230,7 +1313,7 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                 domain="mtp",
                 device=device,
                 tags={
-                    "backend": "HIP",
+                    "backend": "CUDA" if device.startswith("CUDA:") else "HIP",
                     "execution": "hosted_ticket_selected_captured_transactions",
                     "conditional_fragments": "0",
                     "fragments": "12",
@@ -1260,12 +1343,13 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                 domain="mtp",
                 device=device,
                 tags={
-                    "transaction": "1",
                     "next_depth": "3",
                     "complete": "false",
                     "maintenance_due": "false",
                 },
-            ),
+            ) | {"kind": "counter", "count": 3, "sequence_word_count": 3,
+                 "sequence_minimum_words": [1], "sequence_maximum_words": [3],
+                 "sequence_digest_lo": 123, "sequence_digest_hi": 456},
             counter(
                 "hosted_device_generation_transaction_submissions",
                 value=2,
@@ -1341,23 +1425,352 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
             ),
         ]
 
-        result = validate_rocm_host_scheduled_mtp_device_generation_policy(
-            records,
+
+    def test_rocm_dynamic_mtp_policy_accepts_authenticated_host_dispatch(
+        self,
+    ) -> None:
+        """HIP host scheduling exposes decisions while state stays on device."""
+
+        device = "ROCm:0"
+        records = self.hosted_mtp_records(device)
+
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            records, device_kinds=frozenset({"rocm"}),
             expected_minimum_depth=3,
             expected_maximum_depth=3,
         )
         self.assertIsNone(result.error)
         self.assertEqual(result.devices, (device,))
 
+        # TP coordinates the loop above the individual participant launch API.
+        # Each participant's authenticated terminal frontier must nevertheless
+        # publish its own launch evidence; a rank-only aggregate cannot certify it.
+        participants = records + [record | {"device": "ROCm:1"}
+                                  for record in records if record.get("device") == device]
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            participants, device_kinds=frozenset({"rocm"}), expected_minimum_depth=3, expected_maximum_depth=3)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.devices, (device, "ROCm:1"))
+        missing = [record for record in participants
+                   if not (record.get("device") == "ROCm:1"
+                           and record.get("name") == "device_generation_loop_graph_launches")]
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            missing, device_kinds=frozenset({"rocm"}), expected_minimum_depth=3, expected_maximum_depth=3)
+        self.assertIn("never launched", result.error or "")
+        self.assertIn("ROCm:1", result.error or "")
+
+        missing_selection = [record for record in participants
+                             if not (record.get("device") == "ROCm:1"
+                                     and record.get("name") == "device_generation_execution_policy_selections")]
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            missing_selection, device_kinds=frozenset({"rocm"}), expected_minimum_depth=3, expected_maximum_depth=3)
+        self.assertIn("before the first draft", result.error or "")
+        self.assertIn("ROCm:1", result.error or "")
+
         records[4] = records[4] | {
             "tags": (records[4].get("tags") or {}) | {"bytes": "64"}
         }
-        result = validate_rocm_host_scheduled_mtp_device_generation_policy(
-            records,
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            records, device_kinds=frozenset({"rocm"}),
             expected_minimum_depth=3,
             expected_maximum_depth=3,
         )
         self.assertIn("scheduler ticket boundary", result.error or "")
+
+    def test_hosted_mtp_transaction_ranges_reject_incomplete_evidence(self) -> None:
+        """Bounded ticket evidence must prove every positive 64-bit observation."""
+        valid = {"sequence_minimum_words": [(1 << 31) - 3],
+                 "sequence_maximum_words": [(1 << 31) - 1]}
+        mutations = [
+            {"sequence_minimum_words": [0]},
+            {"sequence_minimum_words": [-1]},
+            {"sequence_minimum_words": [True]},
+            {"sequence_maximum_words": [1 << 64]},
+            {"sequence_maximum_words": [(1 << 64) - 1]},
+            {"sequence_maximum_words": [1 << 31]},
+            {"sequence_maximum_words": [2]},
+            {"sequence_minimum_words": []},
+            {"sequence_minimum_words": [1, 2]},
+            {"sequence_maximum_words": None},
+            {"sequence_word_count": 2},
+            {"sequence_word_count": True},
+            {"sequence_word_count": 3.0},
+            {"count": 3.0},
+            {"count": 0},
+            {"value": True},
+            {"value": 4},
+            {"sequence_digest_hi": None},
+            {"sequence_digest_lo": -1},
+            {"kind": "ordered_sequence"},
+        ]
+        for device in ("ROCm:0", "CUDA:0"):
+            for mutation in [None, *mutations, "legacy_key", "missing_ranges"]:
+                with self.subTest(device=device, mutation=mutation):
+                    records = (self.hosted_mtp_records(device) if device.startswith("ROCm")
+                               else self.hybrid_hosted_mtp_records())
+                    ticket = next(row for row in records if row.get("device") == device
+                                  and row["name"] == "device_generation_dispatch_tickets_observed")
+                    ticket.update(valid)
+                    if mutation == "legacy_key":
+                        ticket["tags"]["transaction"] = "1"
+                    elif mutation == "missing_ranges":
+                        del ticket["sequence_minimum_words"]
+                    elif mutation is not None:
+                        ticket.update(mutation)
+                    result = validate_host_scheduled_mtp_device_generation_policy(
+                        records, device_kinds=frozenset({"cuda", "rocm"}),
+                        expected_minimum_depth=3, expected_maximum_depth=3)
+                    if mutation is None:
+                        self.assertIsNone(result.error)
+                    else:
+                        self.assertIn("unauthenticated scheduler", result.error or "")
+
+    @classmethod
+    def continuation_mtp_records(cls, *, cuda: bool = False, rank: int | None = None) -> list[dict]:
+        """Append one complete native-admission witness triplet to each controller."""
+        records = cls.hybrid_hosted_mtp_records(rank=rank) if cuda else cls.hosted_mtp_records()
+        if not cuda and rank is not None:
+            for row in records:
+                row["rank"] = rank
+        devices = {row.get("device") for row in records if row["name"] == "device_generation_loop_graph_materializations"}
+        for device in devices:
+            existing = next(row for row in records if row.get("device") == device and
+                            row["name"] == "device_generation_dispatch_ticket_d2h_submissions")
+            existing["value"] += 1
+            scope = {"kind": "counter", "count": 1, "phase": "decode", "sequence_word_count": 3,
+                     "sequence_minimum_words": [0, 17, 41], "sequence_maximum_words": [0, 17, 41],
+                     "sequence_digest_lo": 1234, "sequence_digest_hi": 5678}
+            if rank is not None:
+                scope["rank"] = rank
+            common = {"family": "exact_rows", "physical_rows": "4",
+                      "entry_source": "native_continue_response_admission"}
+            for name, tags in (
+                ("device_generation_continuation_admission_tickets", {**common, "depth": "3"}),
+                ("device_generation_dispatch_tickets_observed", {**common, "next_depth": "3", "complete": "false", "maintenance_due": "false"}),
+                ("hosted_device_generation_transaction_submissions", {**common, "depth": "3", "fragments": "12", "dynamic_depth_source": "device_controller_ticket"}),
+            ):
+                records.append(counter(name, domain="mtp", device=device, tags=tags) | copy.deepcopy(scope))
+            admission = counter("device_generation_admissions", domain="mtp", device=device, tags={
+                "admission_boundary": "continue_response", "response_owner": "persistent_device_ledger",
+                "request_count": "1", "minimum_draft_depth": "3", "maximum_draft_depth": "3"}) | {"phase": "decode"}
+            if rank is not None:
+                admission["rank"] = rank
+            records.append(admission)
+        return records
+
+    def test_hosted_mtp_continuation_joins_bounded_native_identity_streams(self) -> None:
+        """Genuine ticket zero adds exactly one witnessed dispatch per continuation."""
+        for cuda in (False, True):
+            for multi_rank in (False, True):
+                with self.subTest(cuda=cuda, multi_rank=multi_rank):
+                    records = (self.continuation_mtp_records(cuda=cuda, rank=0) +
+                               self.continuation_mtp_records(cuda=cuda, rank=1)) if multi_rank else self.continuation_mtp_records(cuda=cuda)
+                    result = validate_host_scheduled_mtp_device_generation_policy(records,
+                        device_kinds=frozenset({"cuda", "rocm"}), expected_minimum_depth=3, expected_maximum_depth=3)
+                    self.assertIsNone(result.error)
+        # Ordinary first transaction one keeps its original strict schema/law.
+        self.assertIsNone(validate_host_scheduled_mtp_device_generation_policy(self.hosted_mtp_records(),
+            device_kinds=frozenset({"rocm"}), expected_minimum_depth=3, expected_maximum_depth=3).error)
+
+    def test_hosted_mtp_continuation_rejects_missing_malformed_and_foreign_witnesses(self) -> None:
+        """No rank/device/depth or plausible total repairs an absent native identity."""
+        faults = ("missing_admission", "missing_observation", "missing_branch", "missing_all", "duplicate",
+                  "session", "workspace", "zero_session", "zero_workspace", "digest", "digest_missing", "count",
+                  "words", "ordinal", "family", "depth", "physical", "source", "committed_source", "phase",
+                  "domain", "device", "rank", "session_tag", "complete", "maintenance", "native_admissions",
+                  "word_bool", "word_fraction", "word_string", "count_bool", "count_fraction", "count_string",
+                  "word_count_bool", "word_count_fraction", "word_count_string", "epoch_overflow", "range_reverse", "digest_bool")
+        for cuda in (False, True):
+            for fault in faults:
+                with self.subTest(cuda=cuda, fault=fault):
+                    records = self.continuation_mtp_records(cuda=cuda, rank=0) + self.continuation_mtp_records(cuda=cuda, rank=1)
+                    target = next(row for row in records if row.get("rank") == 0 and
+                                  row["name"] == "device_generation_continuation_admission_tickets")
+                    device = target["device"]
+                    zero = next(row for row in records if row.get("rank") == 0 and row.get("device") == device and
+                                row["name"] == "device_generation_dispatch_tickets_observed" and
+                                row.get("tags", {}).get("entry_source") == "native_continue_response_admission")
+                    branch = next(row for row in records if row.get("rank") == 0 and row.get("device") == device and
+                                  row["name"] == "hosted_device_generation_transaction_submissions" and
+                                  row.get("tags", {}).get("entry_source") == "native_continue_response_admission")
+                    if fault.startswith("missing_"):
+                        for row in {"missing_admission": [target], "missing_observation": [zero],
+                                    "missing_branch": [branch], "missing_all": [target, zero, branch]}[fault]:
+                            records.remove(row)
+                    elif fault == "duplicate": records.append(copy.deepcopy(target))
+                    elif fault in {"session", "workspace", "zero_session", "zero_workspace"}:
+                        word = 1 if "session" in fault else 2
+                        for key in ("sequence_minimum_words", "sequence_maximum_words"):
+                            zero[key][word] = 0 if fault.startswith("zero_") else zero[key][word] + 1
+                    elif fault == "digest": zero["sequence_digest_hi"] += 1
+                    elif fault == "digest_missing": del zero["sequence_digest_lo"]
+                    elif fault == "count": zero["count"] = zero["value"] = 2
+                    elif fault == "words": zero["sequence_word_count"] = 1
+                    elif fault == "ordinal": zero["sequence_maximum_words"][0] = 1
+                    elif fault == "family": zero["tags"]["family"] = "bounded_buckets"
+                    elif fault == "depth": zero["tags"]["next_depth"] = "4"
+                    elif fault == "physical": zero["tags"]["physical_rows"] = "16"
+                    elif fault == "source": zero["tags"]["entry_source"] = "committed_transaction_ticket"
+                    elif fault == "committed_source": branch["tags"]["entry_source"] = "committed_transaction_ticket"
+                    elif fault == "phase": zero["phase"] = "setup"
+                    elif fault == "domain": zero["domain"] = "forward_graph"
+                    elif fault == "device": zero["device"] = "ROCm:99"
+                    elif fault == "rank": zero["rank"] = 2
+                    elif fault == "session_tag": zero["tags"]["session_epoch"] = "17"
+                    elif fault == "complete": zero["tags"]["complete"] = "true"
+                    elif fault == "maintenance": zero["tags"]["maintenance_due"] = "true"
+                    elif fault in {"word_bool", "word_fraction", "word_string"}:
+                        zero["sequence_minimum_words"][1] = {"word_bool": True, "word_fraction": 17.5, "word_string": "17"}[fault]
+                    elif fault in {"count_bool", "count_fraction", "count_string"}:
+                        zero["count"] = {"count_bool": True, "count_fraction": 1.5, "count_string": "1"}[fault]
+                    elif fault in {"word_count_bool", "word_count_fraction", "word_count_string"}:
+                        zero["sequence_word_count"] = {"word_count_bool": True, "word_count_fraction": 3.0, "word_count_string": "3"}[fault]
+                    elif fault == "epoch_overflow": zero["sequence_maximum_words"][1] = 1 << 64
+                    elif fault == "range_reverse": zero["sequence_minimum_words"][2] = 42
+                    elif fault == "digest_bool": zero["sequence_digest_lo"] = True
+                    elif fault == "native_admissions":
+                        row = next(row for row in records if row.get("rank") == 0 and row.get("device") == device and
+                                   row["name"] == "device_generation_admissions")
+                        row["value"] = 2
+                    result = validate_host_scheduled_mtp_device_generation_policy(records,
+                        device_kinds=frozenset({"cuda", "rocm"}), expected_minimum_depth=3, expected_maximum_depth=3)
+                    self.assertIsNotNone(result.error)
+
+    def test_hybrid_cuda_terminal_mtp_accepts_authenticated_boundary(self) -> None:
+        """A CUDA PP tail needs captured ticket dispatch across the ROCm boundary."""
+        records = self.hybrid_hosted_mtp_records()
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            records, device_kinds=frozenset({"cuda", "rocm"}),
+            expected_minimum_depth=3, expected_maximum_depth=3)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.devices, ("CUDA:0", "CUDA:1"))
+
+    @classmethod
+    def hybrid_hosted_mtp_records(cls, tail: str = "CUDA", rank: int | None = None) -> list[dict]:
+        """Two native TP domains; only the two terminal members own MTP ledgers."""
+        first = "ROCm" if tail == "CUDA" else "CUDA"
+        records = cls.pipeline_boundary_records(tail.lower() + ":0")[:4]
+        for row in records[:2]:
+            row["tags"] = row["tags"] | {"native_segments": "2", "host_segments": "0"}
+        records[1]["value"] = 2
+        for kind in (first, tail):
+            for index in range(2):
+                device = f"{kind}:{index}"
+                records += cls.pipeline_boundary_records(device.lower())[4:]
+                if kind == tail:
+                    records += cls.hosted_mtp_records(device)
+        for row in records:
+            row.pop("rank", None)
+            if rank is not None:
+                row["rank"] = rank
+        return records
+
+    def test_hybrid_hosted_mtp_preserves_backend_depth_and_rank_contracts(self) -> None:
+        """Both vendor orders and pinned/adaptive ranges retain exact ledgers."""
+        for tail in ("CUDA", "ROCm"):
+            for minimum in (1, 3):
+                with self.subTest(tail=tail, minimum=minimum):
+                    records = self.hybrid_hosted_mtp_records(tail)
+                    for row in records:
+                        if "minimum_draft_depth" in row.get("tags", {}):
+                            row["tags"]["minimum_draft_depth"] = str(minimum)
+                    result = validate_host_scheduled_mtp_device_generation_policy(
+                        records, device_kinds=frozenset({"cuda", "rocm"}),
+                        expected_minimum_depth=minimum, expected_maximum_depth=3)
+                    self.assertIsNone(result.error)
+                    self.assertEqual(result.devices, (tail + ":0", tail + ":1"))
+        records = self.hybrid_hosted_mtp_records(rank=0) + self.hybrid_hosted_mtp_records(rank=1)
+        # Warmup is service-owned; rank 1 must not manufacture its own copy.
+        records = [row for row in records if not (row.get("rank") == 1
+            and row["name"] == "dynamic_device_generation_capacity_capture_transactions")]
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            records, device_kinds=frozenset({"cuda", "rocm"}),
+            expected_minimum_depth=3, expected_maximum_depth=3)
+        self.assertIsNone(result.error)
+        self.assertEqual(len(result.devices), 4)
+
+    def test_hosted_mtp_scopes_cross_domain_sidecar_parent_join_to_original_owner(self) -> None:
+        """A neighbor's MTP sidecar must not survive removal of its forward-graph proof."""
+        records = self.hybrid_hosted_mtp_records(rank=0)
+        for index in range(2):
+            device = f"CUDA:{index}"
+            context = "mtp_decode_sidecar"
+            parents = self.retained_parent_records(device, rank=0)
+            for row in parents:
+                row["tags"]["context"] = context
+                if row["name"].startswith("retained_parent_"):
+                    row["tags"]["boundary_authority"] = "captured_device_units"
+            records += parents
+            records.append(dict(counter("sidecar_graph_capture_path", value=4, device=device,
+                tags={"context": "mtp_decode_sidecar_device_target_token_live_position",
+                      "graph_context": context, "seq_len": "1", "path": "retained_parent"}),
+                domain="mtp", rank=0))
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            records, device_kinds=frozenset({"cuda", "rocm"}),
+            expected_minimum_depth=3, expected_maximum_depth=3)
+        self.assertIsNone(result.error)
+        for mutation in ("missing_replay", "foreign_device_replay", "foreign_rank_replay"):
+            with self.subTest(mutation=mutation):
+                broken = copy.deepcopy(records)
+                selected = next(row for row in broken if row["name"] == "retained_parent_replays"
+                                and row["device"] == "CUDA:0")
+                if mutation == "missing_replay":
+                    broken.remove(selected)
+                elif mutation == "foreign_device_replay":
+                    selected["device"] = "CUDA:2"
+                else:
+                    selected["rank"] = 1
+                result = validate_host_scheduled_mtp_device_generation_policy(
+                    broken, device_kinds=frozenset({"cuda", "rocm"}),
+                    expected_minimum_depth=3, expected_maximum_depth=3)
+                self.assertIsNotNone(result.error)
+
+    def test_hybrid_hosted_mtp_rejects_borrowed_or_incomplete_evidence(self) -> None:
+        """A neighboring graph, rank, vendor or controller cannot fill a hole."""
+        mutations = {
+            "missing_boundary": lambda rows: rows.__setitem__(slice(None), [
+                row for row in rows if row.get("device") != "pipeline_coordinator"]),
+            "wrong_rank_boundary": lambda rows: [row.update(rank=1) for row in rows
+                if row.get("device") == "pipeline_coordinator"],
+            "missing_boundary_replay": lambda rows: rows.pop(3),
+            "wrong_owner_graph": lambda rows: [row.update(device="cuda:2") for row in rows
+                if row.get("domain") == "forward_graph" and row.get("device") == "cuda:1"],
+            "missing_participant_launch": lambda rows: rows.__setitem__(slice(None), [
+                row for row in rows if not (row.get("device") == "CUDA:1"
+                    and row["name"] == "device_generation_loop_graph_launches")]),
+            "wrong_rank_launch": lambda rows: [row.update(rank=1) for row in rows
+                if row.get("device") == "CUDA:1"
+                    and row["name"] == "device_generation_loop_graph_launches"],
+            "wrong_backend": lambda rows: [row["tags"].update(backend="HIP") for row in rows
+                if row.get("device") == "CUDA:1" and "backend" in row.get("tags", {})],
+            "wrong_ticket_abi": lambda rows: [row["tags"].update(bytes="64") for row in rows
+                if row["name"] == "device_generation_dispatch_ticket_d2h_submissions"],
+            "stale_ticket_ledger": lambda rows: [row.update(value=2) for row in rows
+                if row.get("device") == "CUDA:1"
+                    and row["name"] == "device_generation_dispatch_tickets_observed"],
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                records = self.hybrid_hosted_mtp_records(rank=0)
+                mutate(records)
+                result = validate_host_scheduled_mtp_device_generation_policy(
+                    records, device_kinds=frozenset({"cuda", "rocm"}),
+                    expected_minimum_depth=3, expected_maximum_depth=3)
+                self.assertIsNotNone(result.error)
+        records = self.hybrid_hosted_mtp_records()
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            records, device_kinds=frozenset({"cuda"}),
+            expected_minimum_depth=3, expected_maximum_depth=3)
+        self.assertIn("heterogeneous execution boundary", result.error or "")
+        # Having complete valid ledgers on another rank cannot repair a hole.
+        records = self.hybrid_hosted_mtp_records(rank=0) + self.hybrid_hosted_mtp_records(rank=1)
+        records = [row for row in records if not (row.get("rank") == 0
+            and row["name"] == "device_generation_loop_graph_launches")]
+        result = validate_host_scheduled_mtp_device_generation_policy(
+            records, device_kinds=frozenset({"cuda", "rocm"}),
+            expected_minimum_depth=3, expected_maximum_depth=3)
+        self.assertIn("rank=0", result.error or "")
+        self.assertIn("never launched", result.error or "")
 
     def test_llep_verifier_policy_rejects_prefill_assignment_bleed(self) -> None:
         """Least-loaded current-batch assignment is never a verifier policy."""
@@ -1728,7 +2141,7 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
             '"FAIL: stochastic GPU MTP entered the retired request-batched "',
             'get("sampling_mode") == "stochastic"',
             '"hosted_captured_transactions_with_ticket_only_dispatch"',
-            'validate_rocm_host_scheduled_mtp_device_generation_policy',
+            'validate_host_scheduled_mtp_device_generation_policy',
             '"device_generation_terminal_compact_outcome_reductions"',
             '"captured_stochastic_compact_outcome"',
             '"stochastic_serial_equivalent_host_verifier_rows"',
@@ -1737,13 +2150,13 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
             self.assertIn(marker, harness)
 
         runner = (
-            REPO_ROOT / "src/v2/execution/runner/OrchestrationRunner.cpp"
+            REPO_ROOT / "src/v2/execution/runner/OrchestrationRunnerMTPHelpers.cpp"
         ).read_text(encoding="utf-8")
         terminal_ledger_start = runner.index(
             "GenerationResult OrchestrationRunner::completeDeviceResidentGeneration"
         )
         terminal_ledger_end = runner.index(
-            "GenerationResult OrchestrationRunner::decodeStepMTP",
+            "std::optional<std::string> OrchestrationRunner::verifyCommittedPrefixReplay",
             terminal_ledger_start,
         )
         terminal_ledger = runner[terminal_ledger_start:terminal_ledger_end]
@@ -2013,6 +2426,39 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
         self.assertIsNone(validate_graph_capture_policy(records, frozenset({'rocm'})).error)
         records[2]["tags"]["context"] = "main_decode"
         self.assertIn("main_verifier", validate_graph_capture_policy(records, frozenset({'rocm'})).error)
+
+    def test_materialized_decode_family_satisfies_strict_replay_without_executed_capture(self) -> None:
+        """q547 setup captures no arithmetic; exact family launch proves its reuse."""
+        for device in ("cuda:1", "rocm:1"):
+            rows = [counter("full_graph_plan_graphs", device=device, tags={"type": "capturable"}),
+                    counter("full_graph_capture_executable_nodes", value=3463, device=device, tags={
+                        "context": "main_verifier", "source": "full_graph_capture",
+                        "type": "materialized_unlaunched_executable", "executable_family": "251"}),
+                    counter("full_graph_replay_calls", device=device, tags={
+                        "context": "main_verifier", "type": "capturable", "decode": "true",
+                        "executable_family": "251"}),
+                    counter("decode_graph_phase", device=device, tags={
+                        "context": "main_verifier", "phase": "replay"})]
+            rows = [dict(row, rank=0) for row in rows]
+            kinds = frozenset({device.split(":")[0]})
+            def validate(candidate):
+                return validate_graph_capture_policy(candidate, kinds,
+                    decode_requirement=DecodeGraphRequirement.REPLAY).error
+            with self.subTest(device=device):
+                self.assertIsNone(validate(rows))
+                for missing in (1, 2, 3):
+                    with self.subTest(missing=missing):
+                        self.assertIsNotNone(validate(rows[:missing] + rows[missing+1:]))
+                for target, field, value in ((1, "value", 0), (2, "value", 0),
+                                              (1, "rank", 1), (2, "device", "rocm:99")):
+                    changed = copy.deepcopy(rows); changed[target][field] = value
+                    self.assertIsNotNone(validate(changed))
+                for target, field, value in ((1, "context", "main_decode"),
+                        (1, "executable_family", "250"), (2, "executable_family", "252"),
+                        (1, "executable_family", ""), (1, "executable_family", "0"),
+                        (1, "source", "unbound"), (1, "type", "graph_only_child")):
+                    changed = copy.deepcopy(rows); changed[target]["tags"][field] = value
+                    self.assertIsNotNone(validate(changed))
 
     def test_helper_executable_cannot_mask_legacy_verifier_warmup(self) -> None:
         """Context attribution must expose a verifier using retired eager warmup."""
@@ -2388,9 +2834,9 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                                  generation_phase: str = "decode") -> list[dict]:
         """Reduce a real sparse-overlay server artifact without fabricating TP.
 
-        The coordinator emits one frozen rank plan and one retirement per
-        sequence; many sequences may share one command. GPU parents separately
-        prove physical capture and launches.
+        The coordinator emits one frozen rank plan, bounded retirement families
+        and one complete owner sequence. GPU parents separately prove physical
+        capture and launches.
         Exercise CPU/GPU and mixed-vendor GPU boundaries using the same schema.
         """
         total = native + host
@@ -2407,10 +2853,16 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
             groups = 3 if phase == "mtp" else 1
             rows.append(dict(counter("segmented_replay_segments", value=total * groups,
                 device="continuation_rank", tags=identity | {
-                    "command": str(command), "sequence": str(command),
                     "draft_depth": "2" if phase == "mtp" else "0",
                     "graph_groups": str(groups), "plan_segments": str(total),
-                    "terminal": "sparse_return_retired"}), rank=rank, phase=phase))
+                    "terminal": "sparse_return_retired"}), count=1, rank=rank, phase=phase,
+                    sequence_word_count=2, sequence_digest_lo=11, sequence_digest_hi=29,
+                    sequence_minimum_words=[command, command], sequence_maximum_words=[command, command]))
+        rows.append(dict(counter("segmented_retirement_sequence", value=2,
+            device="continuation_rank", tags=identity | {"terminal": "sparse_return_retired"}),
+            count=2, rank=rank, phase="inference", sequence_word_count=4,
+            sequence_digest_lo=31, sequence_digest_hi=47,
+            sequence_minimum_words=[1, 1], sequence_maximum_words=[2, 2]))
         for offset in range(native):
             participant = device if offset == 0 else ("rocm:0" if device == "cuda:0" else "cuda:0")
             child = cls.retained_parent_records(participant, rank + offset)
@@ -2452,11 +2904,21 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
             lambda r: r[3]["tags"].update(command="0"),
             lambda r: r[3]["tags"].update(sequence="1"),
             lambda r: r[3]["tags"].update(sequence="0"),
-            lambda r: r[3]["tags"].pop("sequence"),
+            lambda r: r[3].pop("sequence_minimum_words"),
             lambda r: r[3].update(count=2, value=4),
             lambda r: r[3]["tags"].update(graph_groups="0"),
             lambda r: r[3]["tags"].update(draft_depth="2"),
             lambda r: r[3]["tags"].update(scope="unrelated"),
+            lambda r: r.pop(4), lambda r: r.append(copy.deepcopy(r[4])),
+            lambda r: r[4].update(value=1), lambda r: r[4].update(phase="decode"),
+            lambda r: r[4].update(sequence_word_count=2),
+            lambda r: r[4].update(sequence_maximum_words=[2, 3]),
+            lambda r: r[3].update(sequence_minimum_words=[2, 0]),
+            lambda r: r[3].update(sequence_minimum_words=[True, 2]),
+            lambda r: r[3].update(sequence_maximum_words=[2, 1 << 64]),
+            lambda r: r[3].update(sequence_digest_lo="11"),
+            lambda r: r[3].pop("sequence_digest_hi"),
+            lambda r: r[3].update(sequence_minimum_words=[1, 1], sequence_maximum_words=[1, 1]),
         )
         for index, mutate in enumerate(mutations):
             with self.subTest(index=index):
@@ -2470,9 +2932,9 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
     def test_overlay_boundary_distinguishes_many_sequences_in_one_command(self) -> None:
         """Four-row prefill and ticketed MTP retire sequences, not commands.
 
-        The failing server artifact coalesced 54 prefill returns because its
-        counter omitted the already authoritative sequence ID. Require that ID
-        for every return; accepting a multiplied count would hide duplicates.
+        Fifty-four returns aggregate into one bounded family while the complete
+        owner span retains every retired sequence. Duplicating an aggregate or
+        multiplying a count without its identity witness still fails.
         """
         for device in ("cuda:0", "rocm:0"):
             for phase in ("prefill", "decode", "mtp"):
@@ -2480,17 +2942,30 @@ class TestServerGraphCapturePerfPolicy(unittest.TestCase):
                     rows = self.overlay_boundary_records(
                         device, generation_phase="mtp" if phase == "mtp" else "decode")
                     original = rows[2 if phase == "prefill" else 3]
-                    for sequence in range(3, 56):
-                        additional = copy.deepcopy(original)
-                        additional["tags"]["sequence"] = str(sequence)
-                        rows.append(additional)
+                    original.update(count=54, value=original["value"] * 54,
+                                    sequence_word_count=108)
+                    original["sequence_maximum_words"][1] = 55
+                    rows[4].update(count=55, value=55, sequence_word_count=110,
+                                   sequence_maximum_words=[2, 55])
                     self.assertIsNone(validate_graph_capture_policy(rows, frozenset({device.split(":")[0], "cpu"})).error)
-                    # Distinct commands cannot recycle a sequence either.
-                    duplicate = copy.deepcopy(rows[-1])
+                    # The collector emits only one aggregate per stable family.
+                    duplicate = copy.deepcopy(original)
                     duplicate["tags"]["command"] = "99"
                     rows.append(duplicate)
                     self.assertIn("Incomplete ExpertOverlay", validate_graph_capture_policy(
                         rows, frozenset({device.split(":")[0], "cpu"})).error or "")
+
+    def test_overlay_retirement_preserves_exact_large_ids_across_measurement_reset(self) -> None:
+        """A reset may start mid-lifetime; uint64 IDs never pass through floats."""
+        rows = self.overlay_boundary_records()
+        offset = (1 << 54) + 3
+        for row in rows[2:5]:
+            for key in ("sequence_minimum_words", "sequence_maximum_words"):
+                row[key] = [word + offset for word in row[key]]
+        self.assertIsNone(validate_graph_capture_policy(rows, frozenset({'cuda', 'cpu'})).error)
+        rows[4]["sequence_maximum_words"][1] += 1
+        self.assertIn("Incomplete ExpertOverlay", validate_graph_capture_policy(
+            rows, frozenset({'cuda', 'cpu'})).error or "")
 
     def test_overlay_boundary_keeps_native_executable_and_topology_obligations(self) -> None:
         """A retired command cannot certify missing GPU execution or eager work."""
@@ -3015,6 +3490,139 @@ class TestRankedPerfArtifacts(unittest.TestCase):
         self.write_rank(0, size=1, authority=0)
         self.assertEqual(collect_ranked_perf_stats(self.output)["world_size"], 1)
 
+    def test_terminal_movement_sidecars_keep_exact_ranked_metadata(self) -> None:
+        """Physical receipts are separate from counters and never parsed as rank names."""
+        expected = []
+        for rank in range(2):
+            path = self.write_rank(rank)
+            value = {"schema": 1, "scope": "terminal_model_lifetime", "rank": rank,
+                     "movement": {"edges": [{"transaction": 2**54 + rank}]},
+                     "device_publications": [{"physical_payload_bytes": 2**54 + rank + 1}]}
+            path.with_name(path.name + ".movement.json").write_text(json.dumps(value))
+            expected.append(value)
+        data = collect_and_publish_ranked_perf_stats(self.output)
+        self.assertEqual(data["terminal_movement"], expected)
+        self.assertEqual(len(data["records"]), 2)
+        self.assertEqual(json.loads(self.output.read_text())["terminal_movement"], expected)
+
+    def test_terminal_movement_requires_complete_and_matching_rank_ownership(self) -> None:
+        """Partial, forged and foreign sidecars cannot borrow a valid communicator."""
+        paths = [self.write_rank(rank) for rank in range(2)]
+        valid = {"schema": 1, "scope": "terminal_model_lifetime", "rank": 0,
+                 "movement": {}, "device_publications": []}
+        sidecar = paths[0].with_name(paths[0].name + ".movement.json")
+        sidecar.write_text(json.dumps(valid))
+        with self.assertRaisesRegex(ValueError, "missing or foreign rank"):
+            collect_ranked_perf_stats(self.output)
+        second = paths[1].with_name(paths[1].name + ".movement.json")
+        second.write_text(json.dumps(dict(valid, rank=1)))
+        for field, bad in (("rank", 1), ("rank", True), ("schema", True), ("schema", 2),
+                           ("scope", "request"), ("movement", []), ("device_publications", {})):
+            with self.subTest(field=field, bad=bad):
+                sidecar.write_text(json.dumps(dict(valid, **{field: bad})))
+                with self.assertRaisesRegex(ValueError, "invalid terminal movement"):
+                    collect_ranked_perf_stats(self.output)
+        sidecar.write_text(json.dumps(valid))
+        self.assertEqual(len(collect_ranked_perf_stats(self.output)["terminal_movement"]), 2)
+        foreign = sidecar.with_name("cell.perfstats.rank-9.json.movement.json")
+        foreign.write_text(json.dumps(dict(valid, rank=9)))
+        with self.assertRaisesRegex(ValueError, "missing or foreign rank"):
+            collect_ranked_perf_stats(self.output)
+
+    @staticmethod
+    def pipeline_terminal(rank: int, width: int, backends: tuple[str, str]) -> dict:
+        """Mirror the production stage envelope without inventing movement proofs.
+
+        These intentionally small journals test collection and exact metadata
+        preservation. The movement observer separately validates physical cycles
+        and joins their transport witnesses after rank provenance is attached.
+        """
+        return {"schema": 2, "scope": "terminal_model_lifetime", "rank": rank,
+                "stages": [{
+                    "identity": {"stage_index": stage, "first_layer": stage * 20,
+                                 "main_last_layer": (stage + 1) * 20,
+                                 "routed_last_layer": (stage + 1) * 20 + stage,
+                                 "terminal": stage == 1,
+                                 "participants": [f"localhost:{rank}:{backend}:{device}"
+                                                  for device in range(width)]},
+                    "transport": {"schema": 1, "scope": "terminal_model_lifetime",
+                                  "movement": {"edges": [{"transaction": 2**54 + stage}]},
+                                  "device_publications": [{"physical_payload_bytes": 2**54 + stage + 1}]}}
+                    for stage, backend in enumerate(backends)]}
+
+    def test_pipeline_terminal_movement_preserves_every_rank_and_stage(self) -> None:
+        """Four/eight-device mixed pipelines retain independent large identities."""
+        for width in (2, 4):
+            for backends in (("rocm", "cuda"), ("cuda", "rocm")):
+                with self.subTest(width=width, backends=backends):
+                    expected, originals = [], []
+                    for rank in range(2):
+                        path = self.write_rank(rank)
+                        sidecar = path.with_name(path.name + ".movement.json")
+                        value = self.pipeline_terminal(rank, width, backends)
+                        sidecar.write_text(json.dumps(value))
+                        expected.append(value)
+                        originals.append((sidecar, sidecar.read_bytes()))
+                    data = collect_and_publish_ranked_perf_stats(self.output)
+                    self.assertEqual(data["terminal_movement"], expected)
+                    self.assertEqual(json.loads(self.output.read_text())["terminal_movement"], expected)
+                    self.assertEqual(len(data["records"]), 2)
+                    for sidecar, raw in originals:
+                        self.assertEqual(sidecar.read_bytes(), raw)
+
+    def test_pipeline_terminal_movement_rejects_incomplete_or_foreign_scopes(self) -> None:
+        """Malformed stage metadata cannot publish over an existing aggregate."""
+        path = self.write_rank(0, size=1, authority=0)
+        sidecar = path.with_name(path.name + ".movement.json")
+        valid = self.pipeline_terminal(0, 2, ("rocm", "cuda"))
+        corruptions = [
+            (("rank",), 1), (("rank",), True), (("schema",), True),
+            (("schema",), 1), (("scope",), "request"), (("stages",), []),
+            (("movement",), {}), (("device_publications",), []),
+            (("stages", 0, "identity", "stage_index"), 1),
+            (("stages", 1, "identity", "first_layer"), 19),
+            (("stages", 0, "identity", "routed_last_layer"), 21),
+            (("stages", 0, "identity", "terminal"), True),
+            (("stages", 1, "identity", "terminal"), False),
+            (("stages", 1, "identity", "participants"), []),
+            (("stages", 1, "identity", "participants"), ["foreign"]),
+            (("stages", 1, "identity", "participants"), ["host:cuda:0", "host:cuda:0"]),
+            (("stages", 1, "transport", "rank"), 0),
+            (("stages", 1, "transport", "schema"), 2),
+            (("stages", 1, "transport", "scope"), "request"),
+            (("stages", 1, "transport", "stages"), []),
+            (("stages", 1, "transport", "movement"), []),
+            (("stages", 1, "transport", "device_publications"), {}),
+        ]
+        previous = '{"previous":"complete evidence"}\n'
+        self.output.write_text(previous)
+        for coordinate, bad in corruptions:
+            with self.subTest(coordinate=coordinate, bad=bad):
+                value = copy.deepcopy(valid)
+                parent = value
+                for key in coordinate[:-1]:
+                    parent = parent[key]
+                parent[coordinate[-1]] = bad
+                sidecar.write_text(json.dumps(value))
+                with self.assertRaisesRegex(ValueError, "invalid terminal movement"):
+                    collect_and_publish_ranked_perf_stats(self.output)
+                self.assertEqual(self.output.read_text(), previous)
+
+    def test_pipeline_terminal_movement_requires_complete_rank_membership(self) -> None:
+        """A valid pipeline sidecar cannot stand in for a missing peer rank."""
+        paths = [self.write_rank(rank) for rank in range(2)]
+        sidecar = paths[0].with_name(paths[0].name + ".movement.json")
+        sidecar.write_text(json.dumps(self.pipeline_terminal(0, 2, ("rocm", "cuda"))))
+        with self.assertRaisesRegex(ValueError, "missing or foreign rank"):
+            collect_ranked_perf_stats(self.output)
+        paths[1].with_name(paths[1].name + ".movement.json").write_text(
+            json.dumps(self.pipeline_terminal(1, 2, ("rocm", "cuda"))))
+        self.assertEqual(len(collect_ranked_perf_stats(self.output)["terminal_movement"]), 2)
+        sidecar.with_name("cell.perfstats.rank-9.json.movement.json").write_text(
+            json.dumps(self.pipeline_terminal(9, 2, ("rocm", "cuda"))))
+        with self.assertRaisesRegex(ValueError, "missing or foreign rank"):
+            collect_ranked_perf_stats(self.output)
+
     def test_publication_and_validation_share_one_parse_per_rank(self) -> None:
         """Preserve all rows and raw bytes while returning the published owner."""
         files = [self.write_rank(rank, rows=[counter("ordered", value=rank + 7)])
@@ -3219,6 +3827,46 @@ class TestNativeRetainedParentEvidence(unittest.TestCase):
                     self.assertFalse(result.has_segmented_execution)
                     self.assertTrue(result.has_nonempty_full_graph_executable)
 
+    def test_setup_only_decode_parent_keeps_capture_and_replay_distinct(self) -> None:
+        """Retained decode setup need not invent an executed capture counter.
+
+        The CUDA/CPU smoke executes its verifier once. Native and CPU-service
+        parents must both prove their own nodes, setup and original launch;
+        the app additionally needs a repeat submission of that same context.
+        This class is explicitly registered in production preflight.
+        """
+        for device in ("cuda:0", "rocm:0"):
+            for host_service in (False, True):
+                with self.subTest(device=device, host_service=host_service):
+                    kinds = frozenset({device.split(":")[0]} | ({"cpu"} if host_service else set()))
+                    rows = (TestServerGraphCapturePerfPolicy.local_ticket_boundary_records(device, 1)
+                            if host_service else self.records(device))
+                    rows = [row for row in rows if row["name"] != "decode_graph_phase"]
+                    if not any(row["name"] == "retained_parent_materialized_without_launch" for row in rows):
+                        setup = copy.deepcopy(next(row for row in rows if row["name"] == "retained_parent_executable_nodes"))
+                        setup.update(name="retained_parent_materialized_without_launch", value=1)
+                        rows.append(setup)
+
+                    def validate(candidate, requirement=DecodeGraphRequirement.REPLAY):
+                        return validate_graph_capture_policy(candidate, kinds, decode_requirement=requirement).error
+
+                    self.assertIsNone(validate(rows))
+                    first = copy.deepcopy([row for row in rows if row["name"] != "retained_parent_replays"])
+                    next(row for row in first if row["name"] == "decode_capture_policy")["value"] = 1
+                    self.assertIsNone(validate(first, DecodeGraphRequirement.CAPTURE))
+                    self.assertIsNotNone(validate(first))
+                    for name in ("retained_parent_executable_nodes", "retained_parent_materialized_without_launch",
+                                 "retained_parent_transaction_zero_launches", "retained_parent_replays"):
+                        with self.subTest(missing=name):
+                            self.assertIsNotNone(validate([row for row in rows if row["name"] != name]))
+                        for field, value in (("rank", 2), ("device", "cuda:7"), ("context", "mtp_decode_sidecar"),
+                                             ("value", 0)):
+                            with self.subTest(record=name, field=field):
+                                changed = copy.deepcopy(rows)
+                                target = next(row for row in changed if row["name"] == name)
+                                (target["tags"] if field == "context" else target)[field] = value
+                                self.assertIsNotNone(validate(changed))
+
     def test_native_parent_rejects_missing_or_foreign_lifecycle(self) -> None:
         """All lifecycle evidence belongs to the same rank/device/context."""
         for device in ("cuda:0", "rocm:0"):
@@ -3277,6 +3925,148 @@ class TestNativeRetainedParentEvidence(unittest.TestCase):
                 admission["value"] = 1
                 rows.append(admission)
                 self.assertIsNotNone(validate_graph_capture_policy(rows, kinds).error)
+
+
+class StochasticRequestGraphMatrixTests(unittest.TestCase):
+    """Exercise the executable HTTP matrix, including failures hidden inside SSE."""
+
+    @staticmethod
+    def response(body: dict, text: str = "PASS.") -> str:
+        """Return equivalent OpenAI JSON/SSE payloads from a fake server."""
+        if body.get("dry_multiplier", 0) != 0:
+            from io import BytesIO
+            from urllib.error import HTTPError
+            error = {"error": {"type": "invalid_request_error",
+                "code": "unsupported_mtp_sampling_policy", "param": "dry_multiplier"}}
+            raise HTTPError("http://fixture", 400, "unsupported policy", None,
+                            BytesIO(json.dumps(error).encode()))
+        if body["stream"]:
+            return "data: " + json.dumps({"choices": [{
+                "delta": {"content": text}, "finish_reason": "stop"}]}) + "\n\ndata: [DONE]\n\n"
+        return json.dumps({"choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                           "runtime_summary": {"mtp": {"enabled": True, "bypassed": False,
+                               "verifier_runs": 1, "stochastic_verify": body["temperature"] > 0}}})
+
+    def test_matrix_covers_unseeded_first_and_policy_return(self) -> None:
+        import stochastic_mtp_scenarios as matrix
+        requests = []
+
+        def send(url, body, timeout):
+            requests.append(body)
+            return self.response(body)
+
+        records = matrix.run("http://fixture", "fixture", 1, send=send)
+        self.assertTrue(all(row["status"] == "passed" for row in records))
+        self.assertNotIn("seed", requests[0])
+        self.assertEqual(requests[1]["seed"], 0)
+        self.assertEqual({row["top_k"] for row in requests}, {1, 2, 20, 40, 256})
+        self.assertEqual({row["stream"] for row in requests}, {False, True})
+        self.assertGreater(len({row["temperature"] for row in requests}), 3)
+        self.assertTrue(any(row.get("presence_penalty", 0) != 0 for row in requests))
+        self.assertTrue(any(row.get("frequency_penalty", 0) != 0 for row in requests))
+        self.assertTrue(any(row.get("dry_multiplier", 0) != 0 for row in requests))
+        self.assertTrue(any(row["max_tokens"] == 1 for row in requests))
+        self.assertEqual(records[2]["status"], records[7]["status"])
+
+    def test_disabled_mtp_cannot_pass_a_successful_http_response(self) -> None:
+        import stochastic_mtp_scenarios as matrix
+
+        def send(url, body, timeout):
+            response = json.loads(self.response(body))
+            response["runtime_summary"]["mtp"]["bypassed"] = True
+            return json.dumps(response)
+
+        records = matrix.run("http://fixture", "fixture", 1,
+                             scenarios=(matrix.SCENARIOS[0],), send=send)
+        self.assertEqual(records[0]["status"], "failed")
+        self.assertIn("did not execute", records[0]["error"])
+
+    def test_sse_error_is_failure_and_remaining_cases_run(self) -> None:
+        import stochastic_mtp_scenarios as matrix
+        calls = []
+
+        def send(url, body, timeout):
+            calls.append(body)
+            if len(calls) == 2:
+                return 'data: {"error":{"message":"graph construction failed"}}\n\n'
+            return self.response(body)
+
+        records = matrix.run("http://fixture", "fixture", 1, send=send)
+        self.assertEqual(len(calls), len(matrix.SCENARIOS))
+        self.assertEqual([i for i, row in enumerate(records) if row["status"] == "failed"], [1])
+
+    def test_sampler_change_cannot_corrupt_seeded_restore(self) -> None:
+        import stochastic_mtp_scenarios as matrix
+        calls = []
+
+        def send(url, body, timeout):
+            calls.append(body)
+            return self.response(body, "STALE" if len(calls) == 8 else "PASS.")
+
+        records = matrix.run("http://fixture", "fixture", 1, send=send)
+        self.assertEqual(records[7]["status"], "failed")
+        self.assertIn("seeded output changed", records[7]["error"])
+
+    def test_role_only_or_unfinished_stream_is_not_success(self) -> None:
+        from stochastic_mtp_scenarios import decode_response
+        for packet in ({"choices": [{"delta": {"role": "assistant"}, "finish_reason": "stop"}]},
+                       {"choices": [{"delta": {"content": "partial"}, "finish_reason": None}]}):
+            with self.subTest(packet=packet), self.assertRaises(ValueError):
+                decode_response("data: " + json.dumps(packet), streaming=True)
+
+    def test_dry_rejection_is_explicit_and_not_generation(self) -> None:
+        import stochastic_mtp_scenarios as matrix
+        dry = next(case for case in matrix.SCENARIOS if case.name == "dry_penalty")
+        records = matrix.run("http://fixture", "fixture", 1, scenarios=(dry,),
+                             send=lambda url, body, timeout: self.response(body))
+        self.assertEqual(records[0]["status"], "passed")
+        self.assertEqual(records[0]["outcome"], "unsupported_policy_rejected")
+
+    def test_dry_supported_by_cpu_must_still_prove_generation(self) -> None:
+        import stochastic_mtp_scenarios as matrix
+        dry = next(case for case in matrix.SCENARIOS if case.name == "dry_penalty")
+        records = matrix.run("http://fixture", "fixture", 1, scenarios=(dry,),
+            send=lambda url, body, timeout: self.response({**body, "dry_multiplier": 0}))
+        self.assertEqual(records[0]["status"], "passed")
+        self.assertEqual(records[0]["outcome"], "generation")
+
+    def test_generic_http_failures_cannot_masquerade_as_admission_rejection(self) -> None:
+        import stochastic_mtp_scenarios as matrix
+        from io import BytesIO
+        from urllib.error import HTTPError
+        dry = next(case for case in matrix.SCENARIOS if case.name == "dry_penalty")
+        for status, code, parameter in ((500, "unsupported_mtp_sampling_policy", "dry_multiplier"),
+                                       (400, "server_error", "dry_multiplier"),
+                                       (400, "unsupported_mtp_sampling_policy", "temperature")):
+            with self.subTest(status=status, code=code, parameter=parameter):
+                def send(url, body, timeout):
+                    detail = {"error": {"type": "invalid_request_error", "code": code,
+                                       "param": parameter}}
+                    raise HTTPError(url, status, "bad request", None,
+                                    BytesIO(json.dumps(detail).encode()))
+                records = matrix.run("http://fixture", "fixture", 1, scenarios=(dry,), send=send)
+                self.assertEqual(records[0]["status"], "failed")
+
+    def test_malformed_http_error_body_does_not_hide_later_scenarios(self) -> None:
+        import stochastic_mtp_scenarios as matrix
+        from io import BytesIO
+        from urllib.error import HTTPError
+        for malformed in (b"\xff", b"not JSON", b"{\"error\":null}"):
+            with self.subTest(body=malformed):
+                calls = []
+
+                def send(url, body, timeout):
+                    calls.append(body)
+                    if len(calls) == 1:
+                        raise HTTPError(url, 400, "bad body", None, BytesIO(malformed))
+                    return self.response(body)
+
+                records = matrix.run("http://fixture", "fixture", 1,
+                                     scenarios=matrix.SCENARIOS[:2], send=send)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(records[0]["status"], "failed")
+                self.assertEqual(records[0]["http_status"], 400)
+                self.assertEqual(records[1]["status"], "passed")
 
 
 if __name__ == "__main__":

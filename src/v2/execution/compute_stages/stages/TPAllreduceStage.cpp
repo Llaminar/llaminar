@@ -1,10 +1,21 @@
 /**
  * @file TPAllreduceStage.cpp
  * @brief Implementation of all-reduce stage for tensor parallelism
+ *
+ * Native fork submission retains this stage's precision and telemetry authority;
+ * the explicit paired graph join, never an auxiliary-stream host shadow, owns
+ * publication. Canonical folds consume the same live row authority as native
+ * transport, preserving inactive in-place output bytes. Single-request declarations
+ * lower to that same live-prefix authority before stage publication, preserving
+ * rank-order arithmetic without entering the native-sum request-bank path. Native sums and
+ * canonical rank folds share their ordinary
+ * arithmetic implementation even when forked; control sidebands retain their
+ * existing ordered execution contracts.
  * @author David Sanftenberg
  * @date February 2026
  */
 
+#include "collective/RankOrderedNativeResources.h"
 #include "TPAllreduceStage.h"
 #include "../../../collective/AllreducePrecisionPolicy.h"
 #include "../../../execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -25,6 +36,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #ifdef HAVE_ROCM
@@ -77,9 +89,49 @@ namespace llaminar2
 
     namespace
     {
-        constexpr const char *kDefaultAllreducePrecision = "fp32";
         constexpr const char *kCanonicalRankBankWorkspace =
             "tp_allreduce_canonical_rank_banks";
+
+        /**
+         * @brief Validate and normalize one complete row binding before publication.
+         * @param params Private candidate row-bank and participant declaration.
+         * @return Validated immutable parameters using the canonical live-bank representation.
+         * @throws std::invalid_argument If device, stride or membership is incomplete.
+         *
+         * Tensor binding may still occur later, but it cannot change the row
+         * geometry already selected for a captured native call. Construction
+         * and rebinding use this same admission check.
+         */
+        TPAllreduceParams validateAndNormalizeAllreduceRows(TPAllreduceParams params)
+        {
+            if (params.live_rows && (params.count == 0 ||
+                params.live_rows->bankElements() != params.count ||
+                !params.device_id.is_gpu() || params.sideband_device_index < 0))
+                throw std::invalid_argument("TP allreduce live prefix requires exact GPU bank and participant bindings");
+            if (params.request_rows &&
+                params.arithmetic_policy == TPAllreduceArithmeticPolicy::CanonicalRankOrder &&
+                params.request_rows->requests() != 1)
+                throw std::invalid_argument("Canonical rank-order request rows require exactly one request bank");
+            if (params.request_rows && (params.live_rows || params.count == 0 ||
+                params.request_rows->storageElements() != params.count ||
+                !params.device_id.is_gpu() || params.sideband_device_index < 0 ||
+                (params.tensor && params.count > params.tensor->numel()) ||
+                (params.arithmetic_policy != TPAllreduceArithmeticPolicy::NativeCollective &&
+                 !(params.arithmetic_policy == TPAllreduceArithmeticPolicy::CanonicalRankOrder &&
+                   params.request_rows->requests() == 1)) ||
+                !params.sidebands.empty() || !params.sideband_workspace_bindings.empty()))
+                throw std::invalid_argument("TP request-row allreduce requires independent native GPU banks without sidebands");
+            if (params.request_rows &&
+                params.arithmetic_policy == TPAllreduceArithmeticPolicy::CanonicalRankOrder)
+            {
+                // Normalize the private candidate before either constructor or
+                // rebind can publish it. The original count and receipt remain
+                // the same authority for canonical live gather/fold execution.
+                params.live_rows = params.request_rows->requestRows(0);
+                params.request_rows.reset();
+            }
+            return params;
+        }
 
         const char *allreduceRoleForStage(const std::string &stage_name)
         {
@@ -112,7 +164,7 @@ namespace llaminar2
 
         std::string requestedTransportPrecision(const TPAllreduceParams &params)
         {
-            return params.precision.empty() ? std::string(kDefaultAllreducePrecision) : params.precision;
+            return params.precision.empty() ? debugEnv().allreduce_precision : params.precision;
         }
 
         std::string effectiveTransportPrecision(
@@ -120,14 +172,37 @@ namespace llaminar2
             size_t effective_count)
         {
             const std::string requested_precision = requestedTransportPrecision(params);
+            // Host TP has a native FP32 tensor contract and does not consume
+            // the GPU transport selector. Its BOM must report the actual type.
+            if (!params.device_id.is_gpu())
+                return "fp32";
             const size_t logical_row_elements =
                 params.tensor ? params.tensor->cols() : 0;
+            if (params.tensor)
+            {
+                switch (params.tensor->native_type())
+                {
+                case TensorType::FP32:
+                    // Mirror LocalTPContext's exact conversion gate: only FP16
+                    // narrows an FP32 sum on GPU; explicit "bf16" submits FP32.
+                    return std::string(resolvedFP32SumTransportPrecision(
+                        true,
+                        requested_precision,
+                        effective_count,
+                        logical_row_elements,
+                        debugEnv().allreduce_fp16_min_elements));
+                case TensorType::FP16:
+                    return "fp16";
+                case TensorType::BF16:
+                    return "bf16";
+                default:
+                    break;
+                }
+            }
             const size_t decision_elements =
                 batchInvariantAllreduceDecisionElements(
                     effective_count, logical_row_elements);
             if (requested_precision == "fp16" &&
-                params.tensor &&
-                params.tensor->native_type() == TensorType::FP32 &&
                 decision_elements < debugEnv().allreduce_fp16_min_elements)
             {
                 return "fp32";
@@ -143,11 +218,6 @@ namespace llaminar2
             const std::string transport_precision =
                 effectiveTransportPrecision(params, effective_count);
             if (transport_precision == "fp16" && params.tensor &&
-                params.tensor->native_type() == TensorType::FP32)
-            {
-                return sizeof(uint16_t);
-            }
-            if (transport_precision == "bf16" && params.tensor &&
                 params.tensor->native_type() == TensorType::FP32)
             {
                 return sizeof(uint16_t);
@@ -343,6 +413,10 @@ namespace llaminar2
                 {"accounting", "graph_template_or_eager_launch"},
                 {"device_loop_multiplier", "mtp.device_generation_terminal_transactions"}};
             common_tags.emplace("elements", std::to_string(effective_count));
+            common_tags.emplace("extent", params.request_rows ? "device_request_row_prefixes" :
+                (params.live_rows ? "device_row_prefix" : "fixed_elements"));
+            if (params.request_rows)
+                common_tags.emplace("request_banks", std::to_string(params.request_rows->requests()));
             const size_t logical_row_elements = params.tensor->cols();
             common_tags.emplace(
                 "logical_row_elements", std::to_string(logical_row_elements));
@@ -362,7 +436,7 @@ namespace llaminar2
 
             PerfStatsCollector::addCounter(
                 "tp_allreduce_bom",
-                "bytes",
+                (params.live_rows || params.request_rows) ? "capacity_bytes" : "bytes",
                 static_cast<double>(reduced_bytes),
                 {},
                 params.device_id.toString(),
@@ -383,9 +457,9 @@ namespace llaminar2
     // =========================================================================
 
     TPAllreduceStage::TPAllreduceStage(Params params)
-        : IComputeStage(params.device_id), params_(std::move(params))
+        : IComputeStage(params.device_id),
+          params_(validateAndNormalizeAllreduceRows(std::move(params)))
     {
-        // Validation is done at execute time to allow late binding
     }
 
     // =========================================================================
@@ -394,6 +468,17 @@ namespace llaminar2
 
     bool TPAllreduceStage::execute(IDeviceContext *ctx)
     {
+        // Zero-allocation fast path for small CPU ShmemSpin allreduces inside a retained decode team.
+        if (cached_cpu_allreduce_data_ != nullptr &&
+            !debugEnv().skip_allreduce &&
+            !debugEnv().tp_collective_contract_trace &&
+            !PerfStatsCollector::isDomainEnabled("tp_allreduce_bom") &&
+            !KernelProfiler::isEnabled())
+        {
+            if (params_.tp_ctx->allreduceFloats(cached_cpu_allreduce_data_, cached_cpu_allreduce_count_))
+                return true;
+        }
+
         KERNEL_PROFILE_SCOPE(KernelType::ALLREDUCE);
 
         (void)ctx; // Device context not directly used - TP context handles devices
@@ -470,6 +555,15 @@ namespace llaminar2
             effectiveTransportPrecision(params_, effective_count);
         const bool gpu_stage =
             params_.device_id.is_gpu() || (ctx && ctx->isGPU());
+
+        if (params_.request_rows)
+        {
+            auto *local_tp = dynamic_cast<ILocalTPContext *>(params_.tp_ctx);
+            if (!local_tp || effective_count > params_.tensor->numel())
+                throw std::invalid_argument("Request-row allreduce requires a LocalTP owner and complete tensor banks");
+            return local_tp->allreduceRequestRowsOnStream(params_.tensor, params_.stage_name,
+                *params_.request_rows, stage_stream, transport_precision);
+        }
 
         std::vector<LocalTPCollectiveSidebandBuffer> sidebands = params_.sidebands;
         if (!params_.sideband_workspace_bindings.empty())
@@ -553,7 +647,7 @@ namespace llaminar2
         // Use stage_name overload with count parameter.
         // CRITICAL: Pass actual count for decode (seq_len * hidden_dim, not buffer size).
         bool success;
-        if (!sidebands.empty())
+        if (!sidebands.empty() || params_.live_rows)
         {
             if (!stage_stream)
             {
@@ -583,7 +677,8 @@ namespace llaminar2
                 stage_stream,
                 transport_precision,
                 sidebands,
-                params_.sideband_device_index);
+                params_.sideband_device_index,
+                params_.live_rows ? &*params_.live_rows : nullptr);
             if (!success)
             {
                 LOG_ERROR("TPAllreduceStage: LocalTP grouped allreduce sideband bundle failed"
@@ -639,6 +734,34 @@ namespace llaminar2
         return true;
     }
 
+    bool TPAllreduceStage::enqueueAcquiredInput(const AcquiredDeviceTransferInput &input) const
+    {
+        auto *local = dynamic_cast<ILocalTPContext *>(params_.tp_ctx);
+        if (!local || !input.valid() || input.sourceOwner() != params_.tensor ||
+            input.device() != params_.device_id ||
+            !params_.sidebands.empty() || !params_.sideband_workspace_bindings.empty() || params_.request_rows)
+            throw std::invalid_argument("TP allreduce fork requires its exact tensor without control sidebands");
+        const auto count = params_.count ? params_.count : params_.tensor->numel();
+        if (count == 0 || count > params_.tensor->numel())
+            throw std::invalid_argument("TP allreduce fork exceeds its exact tensor extent");
+        recordAllreduceBillOfMaterials(params_, count, debugEnv().skip_allreduce);
+        if (debugEnv().skip_allreduce) return true;
+        // The fork changes only scheduling. Decode with more than two ranks
+        // must still gather and fold in the same ascending rank order as the
+        // ordinary stage; a native sum here would break grouped-row equivalence.
+        if (params_.arithmetic_policy == TPAllreduceArithmeticPolicy::CanonicalRankOrder)
+        {
+            if (effectiveTransportPrecision(params_, count) != "fp32")
+                throw std::invalid_argument("Canonical TP allreduce fork requires FP32 transport");
+            return executeCanonicalRankOrder(local, count, input.consumerStream(), {});
+        }
+        if (params_.arithmetic_policy != TPAllreduceArithmeticPolicy::NativeCollective)
+            throw std::invalid_argument("TP allreduce fork has an unknown arithmetic policy");
+        return local->allreduceAcquiredInput(input, params_.stage_name, count,
+                                             effectiveTransportPrecision(params_, count),
+                                             params_.live_rows ? &*params_.live_rows : nullptr);
+    }
+
     WorkspaceRequirements TPAllreduceStage::getWorkspaceRequirements(
         int m, int n, int k) const
     {
@@ -656,6 +779,13 @@ namespace llaminar2
         const size_t effective_count =
             params_.count > 0 ? params_.count : params_.tensor->numel();
         const size_t degree = static_cast<size_t>(params_.tp_ctx->degree());
+        return canonicalRankWorkspaceRequirements(effective_count,degree);
+    }
+
+    WorkspaceRequirements TPAllreduceStage::canonicalRankWorkspaceRequirements(
+        size_t effective_count,size_t degree)
+    {
+        WorkspaceRequirements requirements;
         if (effective_count == 0 || degree < 2 ||
             effective_count >
                 std::numeric_limits<size_t>::max() / degree / sizeof(float))
@@ -667,7 +797,10 @@ namespace llaminar2
              effective_count * degree * sizeof(float),
              256u,
              true,
-             WorkspaceExecutionRegime::CompactDecodeOnly});
+             // Canonical arithmetic can also be required by a predictor inside
+             // prefill. Its exact declared count, not the enclosing phase,
+             // determines this bank; every executing participant must retain it.
+             WorkspaceExecutionRegime::Any});
         return requirements;
     }
 
@@ -743,7 +876,11 @@ namespace llaminar2
 
     void TPAllreduceStage::setParams(const Params &params)
     {
-        params_ = params;
+        // All validation/copying happens before the no-throw ownership commit.
+        // Failed rebinding therefore preserves every prior pointer and policy.
+        auto next = validateAndNormalizeAllreduceRows(params);
+        static_assert(std::is_nothrow_move_assignable_v<Params>);
+        params_ = std::move(next);
         // Update base class device
         // Note: IComputeStage doesn't expose setDevice() publicly, so device
         // is fixed at construction. For reuse, create a new stage.
@@ -753,7 +890,7 @@ namespace llaminar2
         ILocalTPContext *local_tp,
         size_t effective_count,
         void *stage_stream,
-        const std::vector<LocalTPCollectiveSidebandBuffer> &sidebands)
+        const std::vector<LocalTPCollectiveSidebandBuffer> &sidebands) const
     {
         if (!local_tp || !stage_stream || !params_.tensor ||
             params_.sideband_device_index < 0 || !bound_workspace_)
@@ -814,16 +951,35 @@ namespace llaminar2
 
         const std::string collective_name =
             params_.stage_name + "_canonical_rank_banks";
-        if (!local_tp->allgatherRawOnStream(
+        const std::size_t columns = params_.live_rows ? params_.live_rows->elementsPerRow() : params_.tensor->cols();
+        if (!columns || effective_count % columns)
+            throw std::logic_error("Canonical TP reduction requires complete logical rows");
+        const std::size_t rows = effective_count / columns;
+        const std::size_t max_native_elements =
+            params_.device_id.is_cuda() ? (rankOrderedPushMaxElements / 2u) : rankOrderedPushMaxElements;
+        const bool native_push = params_.device_id.is_gpu() &&
+            useNativeRankOrderedPush(local_tp->hasRankOrderedPeerPush(), rows, columns) &&
+            rows <= max_native_elements / columns;
+        const bool gathered = native_push
+            ? local_tp->rankOrderedFP32OnStream(tensor_data, rank_banks, tensor_data,
+                params_.live_rows ? *params_.live_rows :
+                    NativeCollectiveRows(DeviceRowRange::fullyActive(rows), columns),
+                params_.sideband_device_index, stage_stream, collective_name)
+            : params_.live_rows
+            ? local_tp->nativeRowsOnStream(NativeRowCollective::AllGather, tensor_data,
+                rank_banks, *params_.live_rows, CollectiveDataType::FLOAT32,
+                CollectiveOp::ALLGATHER, params_.sideband_device_index, stage_stream, collective_name)
+            : local_tp->allgatherRawOnStream(
                 tensor_data,
                 rank_banks,
                 effective_count,
                 CollectiveDataType::FLOAT32,
                 params_.sideband_device_index,
                 stage_stream,
-                collective_name))
+                collective_name);
+        if (!gathered)
         {
-            LOG_ERROR("TPAllreduceStage: canonical rank-bank allgather failed"
+            LOG_ERROR("TPAllreduceStage: canonical rank-order transport failed, peer_push=" << native_push
                       << " stage_name=" << (params_.stage_name.empty() ? "(none)" : params_.stage_name));
             return false;
         }
@@ -843,29 +999,25 @@ namespace llaminar2
             }
         }
 
-        bool folded = false;
-        if (params_.device_id.is_cuda())
+        bool folded = native_push;
+        if (!native_push && params_.device_id.is_cuda())
         {
 #ifdef HAVE_CUDA
-            folded = launchCUDATPRankOrderedSumFP32(
-                rank_banks,
-                tensor_data,
-                effective_count,
-                degree,
-                params_.device_id.toKernelDeviceIndex(),
-                stage_stream);
+            folded = params_.live_rows
+                ? launchCUDATPRankOrderedSumFP32(rank_banks, tensor_data, *params_.live_rows,
+                    degree, params_.device_id.toKernelDeviceIndex(), stage_stream)
+                : launchCUDATPRankOrderedSumFP32(rank_banks, tensor_data, effective_count,
+                    degree, params_.device_id.toKernelDeviceIndex(), stage_stream);
 #endif
         }
-        else if (params_.device_id.is_rocm())
+        else if (!native_push && params_.device_id.is_rocm())
         {
 #ifdef HAVE_ROCM
-            folded = launchROCmTPRankOrderedSumFP32(
-                rank_banks,
-                tensor_data,
-                effective_count,
-                degree,
-                params_.device_id.toKernelDeviceIndex(),
-                stage_stream);
+            folded = params_.live_rows
+                ? launchROCmTPRankOrderedSumFP32(rank_banks, tensor_data, *params_.live_rows,
+                    degree, params_.device_id.toKernelDeviceIndex(), stage_stream)
+                : launchROCmTPRankOrderedSumFP32(rank_banks, tensor_data, effective_count,
+                    degree, params_.device_id.toKernelDeviceIndex(), stage_stream);
 #endif
         }
         if (!folded)
@@ -885,7 +1037,7 @@ namespace llaminar2
             {{"stage", params_.stage_name.empty() ? "unnamed" : params_.stage_name},
              {"degree", std::to_string(degree)},
              {"elements", std::to_string(effective_count)},
-             {"transport", "native_allgather"},
+             {"transport", native_push ? "native_peer_push" : "native_allgather"},
              {"arithmetic", "device_rank_order"},
              {"capture_mode", isGraphCaptureActive() ? "graph_capture" : "direct"}});
         return true;
@@ -946,6 +1098,28 @@ namespace llaminar2
 
     TPLocalRootedCollectiveStage::~TPLocalRootedCollectiveStage() = default;
 
+    bool TPLocalRootedCollectiveStage::broadcastUsesFP16Transport() const noexcept
+    {
+        if (params_.mapped_dense_publication_exchange ||
+            params_.operation != TPLocalRootedCollectiveOperation::Broadcast ||
+            !params_.device_id.is_gpu() ||
+            params_.dtype != CollectiveDataType::FLOAT32 ||
+            !params_.tensor ||
+            params_.tensor->native_type() != TensorType::FP32)
+        {
+            return false;
+        }
+        const std::string requested_precision =
+            params_.precision.empty()
+                ? debugEnv().allreduce_precision
+                : params_.precision;
+        return fp32SumUsesFP16Transport(
+            requested_precision,
+            params_.count,
+            params_.tensor->cols(),
+            debugEnv().allreduce_fp16_min_elements);
+    }
+
     TPLocalRootedCollectiveTensorRole
     TPLocalRootedCollectiveStage::tensorRole() const noexcept
     {
@@ -978,6 +1152,16 @@ namespace llaminar2
                       << " tp_ctx=" << (params_.tp_ctx != nullptr)
                       << " tensor=" << (params_.tensor != nullptr)
                       << " count=" << params_.count
+                      << " participant=" << params_.participant_device_index
+                      << " root=" << params_.root_device_index);
+            return false;
+        }
+        if (params_.direct_p2p_overlapped_exchange)
+        {
+            LOG_ERROR("TPLocalRootedCollectiveStage: direct_p2p_overlapped_exchange broadcast was not lowered"
+                      << " stage=" << (params_.stage_name.empty()
+                                             ? "(none)"
+                                             : params_.stage_name)
                       << " participant=" << params_.participant_device_index
                       << " root=" << params_.root_device_index);
             return false;
@@ -1108,6 +1292,7 @@ namespace llaminar2
         }
 
         bool success = false;
+        bool broadcast_modified_root = false;
         switch (params_.operation)
         {
         case TPLocalRootedCollectiveOperation::ReduceSum:
@@ -1123,16 +1308,37 @@ namespace llaminar2
                 params_.stage_name);
             break;
         case TPLocalRootedCollectiveOperation::Broadcast:
-            success = params_.tp_ctx->broadcastRawOnStream(
-                buffer,
-                buffer,
-                params_.count,
-                params_.dtype,
-                params_.root_device_index,
-                params_.participant_device_index,
-                stream,
-                params_.stage_name);
+        {
+            if (broadcastUsesFP16Transport())
+            {
+                success = params_.tp_ctx->broadcastFP32ViaFP16OnStream(
+                    buffer,
+                    buffer,
+                    params_.count,
+                    params_.root_device_index,
+                    params_.participant_device_index,
+                    stream,
+                    params_.stage_name);
+                if (success &&
+                    params_.participant_device_index == params_.root_device_index)
+                {
+                    broadcast_modified_root = true;
+                }
+            }
+            else
+            {
+                success = params_.tp_ctx->broadcastRawOnStream(
+                    buffer,
+                    buffer,
+                    params_.count,
+                    params_.dtype,
+                    params_.root_device_index,
+                    params_.participant_device_index,
+                    stream,
+                    params_.stage_name);
+            }
             break;
+        }
         }
 
         if (!success)
@@ -1188,7 +1394,8 @@ namespace llaminar2
         const auto role = tensorRole();
         if (role == TPLocalRootedCollectiveTensorRole::ReduceRootInOut ||
             role ==
-                TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput)
+                TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput ||
+            broadcast_modified_root)
         {
             execution.publish(params_.tensor);
         }
@@ -1216,6 +1423,8 @@ namespace llaminar2
 
     bool TPLocalRootedCollectiveStage::isGraphCapturable() const
     {
+        if (params_.direct_p2p_overlapped_exchange)
+            return false;
         const bool mapped_contract_complete =
             !params_.mapped_dense_publication_exchange ||
             (params_.operation ==
@@ -1253,8 +1462,17 @@ namespace llaminar2
                 requirements.addInout("tensor", shape, type);
                 break;
             case TPLocalRootedCollectiveTensorRole::ReduceContributorInput:
-            case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
                 requirements.addInput("tensor", shape, type);
+                break;
+            case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
+                if (broadcastUsesFP16Transport())
+                {
+                    requirements.addInout("tensor", shape, type);
+                }
+                else
+                {
+                    requirements.addInput("tensor", shape, type);
+                }
                 break;
             case TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput:
                 requirements.addOutput("tensor", shape, type);
@@ -1276,8 +1494,17 @@ namespace llaminar2
             contract.addPreallocatedInOut(*params_.tensor_buffer_id);
             break;
         case TPLocalRootedCollectiveTensorRole::ReduceContributorInput:
-        case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
             contract.addInput(*params_.tensor_buffer_id);
+            break;
+        case TPLocalRootedCollectiveTensorRole::BroadcastRootInput:
+            if (broadcastUsesFP16Transport())
+            {
+                contract.addPreallocatedInOut(*params_.tensor_buffer_id);
+            }
+            else
+            {
+                contract.addInput(*params_.tensor_buffer_id);
+            }
             break;
         case TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput:
             contract.addOutput(*params_.tensor_buffer_id);
@@ -1304,7 +1531,10 @@ namespace llaminar2
             if (role ==
                     TPLocalRootedCollectiveTensorRole::ReduceRootInOut ||
                 role ==
-                    TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput)
+                    TPLocalRootedCollectiveTensorRole::BroadcastReceiverOutput ||
+                (role ==
+                     TPLocalRootedCollectiveTensorRole::BroadcastRootInput &&
+                 broadcastUsesFP16Transport()))
             {
                 info.addOutput(
                     "tensor",
@@ -1409,8 +1639,9 @@ namespace llaminar2
                 "tp_rooted_collective_bom"))
             return;
 
-        const size_t element_bytes =
-            collectiveDataTypeBytesForStats(params_.dtype);
+        const size_t element_bytes = broadcastUsesFP16Transport()
+            ? sizeof(uint16_t)
+            : collectiveDataTypeBytesForStats(params_.dtype);
         const PerfStatsCollector::Tags tags{
             {"stage", params_.stage_name.empty()
                           ? "unnamed"

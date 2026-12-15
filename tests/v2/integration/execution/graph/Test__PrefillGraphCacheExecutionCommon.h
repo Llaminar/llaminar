@@ -10,6 +10,13 @@
  * graph capture/replay. Deferred decode additionally proves that a private
  * sampler-stream handoff never suppresses public tensor event publication to
  * a pipeline transfer consumer.
+ * The shared retained-family probe covers the 448-row checkpoint boundary,
+ * exact small tails and repeated request reset on both native graph backends.
+ * Lifecycle evidence authenticates exact chunk coordinates in bounded sequence
+ * words, rather than retaining a telemetry identity for every request position.
+ * Retained-child fixtures explicitly publish each live PP ingress into canonical
+ * HIDDEN_STATE through TransferEngine; setup-only capture never supplies data.
+ * Their terminal observations copy only the live row, not bucket capacity.
  * Backend-specific wrapper files provide the registration/support/device hooks.
  */
 
@@ -17,6 +24,8 @@
 
 #include <gtest/gtest.h>
 #include "transfer/TransferEngine.h"
+#include "execution/local_execution/graph/HostPipelineActivationRows.h"
+#include "utils/KernelProfiler.h"
 
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/BackendManager.h"
@@ -32,6 +41,7 @@
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/engine/ForwardExecutionEngine.h"
+#include "execution/local_execution/engine/ForwardGraphEntryOrdering.h"
 #include "execution/local_execution/graph/DeviceGraphExecutor.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/KernelFactory.h"
@@ -69,9 +79,17 @@ namespace
     constexpr int kKVProbeDim = kKVProbeHeads * kKVProbeHeadDim;
     constexpr int kPadTokenId = 0;
 
+    /**
+     * @brief Find one bounded lifecycle record and prove its exact chunk coordinates.
+     * @param records Production graph observations from this isolated replay.
+     * @param tags Stable graph geometry and capture-phase identity.
+     * @param coordinates Expected chunk index, first real token, and exclusive end.
+     * @return The exact counter value, or zero if the graph observation is absent.
+     */
     double findPrefillGraphLifecycleCounter(
         const std::vector<PerfStatRecord> &records,
-        const PerfStatsCollector::Tags &tags)
+        const PerfStatsCollector::Tags &tags,
+        const std::array<uint64_t, 3> &coordinates)
     {
         for (const auto &record : records)
         {
@@ -81,6 +99,11 @@ namespace
                 record.phase == "prefill" &&
                 record.tags == tags)
             {
+                EXPECT_EQ(record.count, 1u);
+                EXPECT_EQ(record.sequence_word_count, coordinates.size());
+                EXPECT_EQ(record.sequence_minimum_words,
+                          std::vector<uint64_t>(coordinates.begin(), coordinates.end()));
+                EXPECT_EQ(record.sequence_maximum_words, record.sequence_minimum_words);
                 return record.value;
             }
         }
@@ -729,6 +752,13 @@ namespace
             ++committed_forward_output_calls;
             last_committed_logits = output.logits;
             last_committed_execution = output.execution;
+            if (previous_forward_event_)
+            {
+                if (!getBackendFor(device_)->recordEvent(previous_forward_event_.get(),
+                        device_.toKernelDeviceIndex(), output.execution.stream))
+                    throw std::runtime_error("Fixture could not publish its preceding forward completion");
+                previous_forward_published_ = true;
+            }
         }
 
         bool prepareLiveStateForForwardGraphExecution(
@@ -736,6 +766,33 @@ namespace
             void *execution_stream,
             DeviceId execution_device) override
         {
+            // RequestStateResetReady: the reset's KV count is live state every
+            // forward reads. The event stays valid for the whole request; a wait
+            // on an already completed event costs nothing.
+            if (request_reset_ready_stream_ && execution_stream != request_reset_ready_stream_ &&
+                !getBackendFor(device_)->streamWaitEvent(execution_stream,
+                    request_reset_ready_event_.get(), device_.toKernelDeviceIndex()))
+                return false;
+            if (previous_forward_published_ && forwardGraphEntryDependency(input, device_,
+                    ForwardParticipantOutputRole::TerminalOwner) ==
+                    ForwardGraphEntryDependency::PreviousForwardCompletion)
+            {
+                if (!getBackendFor(device_)->streamWaitEvent(execution_stream,
+                        previous_forward_event_.get(), device_.toKernelDeviceIndex()))
+                    return false;
+                ++previous_forward_waits;
+            }
+            // The new request upload and poisoned reusable chunk banks are
+            // later writes than the preceding forward's completion. Each
+            // independently retained bucket stream must acquire both edges.
+            if (request_state_event_) {
+                if (!execution_stream || execution_device != device_ ||
+                    input.device_state_publication_stream != request_state_stream_ ||
+                    !getBackendFor(device_)->streamWaitEvent(execution_stream,
+                        request_state_event_.get(), device_.toKernelDeviceIndex()))
+                    return false;
+                ++request_state_waits;
+            }
             if (!resident_length_pending_)
                 return true;
             if (!resident_length_backend_ ||
@@ -900,6 +957,39 @@ namespace
         /// @brief Enable the real GPU KV append replay-param consumer.
         void setUseKVAppendProbe(bool enabled) { use_kv_append_probe_ = enabled; }
 
+        /** @brief Reserve the real output-publication event before any capture. */
+        void enablePreviousForwardOrderingForTesting()
+        {
+            auto *backend = getBackendFor(device_);
+            void *const event = backend->createEvent(device_.toKernelDeviceIndex());
+            if (!event) throw std::runtime_error("Fixture previous-forward event admission failed");
+            previous_forward_event_ = std::shared_ptr<void>(event,
+                [backend, device = device_](void *value)
+                { backend->destroyEvent(value, device.toKernelDeviceIndex()); });
+        }
+
+        /**
+         * @brief Publish this fixture's fresh request and chunk-bank writes.
+         * @param stream Exact stream that uploaded request arrays and poisoned reusable outputs.
+         * @details The first call precedes all capture; later requests reuse the
+         * same event only after the test's original terminal observation joins.
+         */
+        void publishRequestStateForTesting(void *stream)
+        {
+            if (!stream) throw std::invalid_argument("Fixture request publication requires its exact stream");
+            auto *backend = getBackendFor(device_);
+            if (!request_state_event_) {
+                void *const event = backend->createEvent(device_.toKernelDeviceIndex());
+                if (!event) throw std::runtime_error("Fixture request publication event admission failed");
+                request_state_event_ = std::shared_ptr<void>(event,
+                    [backend, device = device_](void *value)
+                    { backend->destroyEvent(value, device.toKernelDeviceIndex()); });
+            }
+            if (!backend->recordEvent(request_state_event_.get(), device_.toKernelDeviceIndex(), stream))
+                throw std::runtime_error("Fixture request publication failed");
+            request_state_stream_ = stream;
+        }
+
         /**
          * @brief Materialize the persistent KV probe before graph construction.
          *
@@ -944,11 +1034,53 @@ namespace
                        : nullptr;
         }
 
-        /** @brief Reset real cache data on its exact fixture stream, preserving captured addresses. */
+        /**
+         * @brief Reset real cache data on its exact fixture stream, preserving captured addresses.
+         *
+         * The reset is enqueued on @p stream, but forward graphs execute on the
+         * engine's own prefill/decode streams. Like the orchestrator's
+         * RequestStateResetReady edge, the fixture records one completion event
+         * after the reset; prepareLiveStateForForwardGraphExecution() makes every
+         * later forward wait for it. Without that edge a retained replay can
+         * observe the previous request's KV count and append past the capacity.
+         *
+         * @param stream Explicit reset producer stream.
+         * @return False if the reset or its readiness publication fails.
+         */
         bool resetKVCacheProbeForTesting(void *stream)
         {
-            return kv_cache_ && stream && kv_cache_->resetRequestState(
-                IKVCache::StateResetContext::testReinitialization(stream, "resident-generation-reset"));
+            if (!kv_cache_ || !stream || !kv_cache_->resetRequestState(
+                    IKVCache::StateResetContext::testReinitialization(stream, "resident-generation-reset")))
+                return false;
+            if (!device_.is_gpu())
+                return true;
+            auto *backend = getBackendFor(device_);
+            if (!backend)
+                return false;
+            if (!request_reset_ready_event_)
+            {
+                void *const event = backend->createEvent(device_.toKernelDeviceIndex());
+                if (!event)
+                    return false;
+                request_reset_ready_event_ = std::shared_ptr<void>(event,
+                    [backend, device = device_](void *value)
+                    { backend->destroyEvent(value, device.toKernelDeviceIndex()); });
+            }
+            if (!backend->recordEvent(request_reset_ready_event_.get(), device_.toKernelDeviceIndex(), stream))
+                return false;
+            request_reset_ready_stream_ = stream;
+            return true;
+        }
+
+        /**
+         * @brief Retain the real cache prefix on the same original device cursor.
+         * @param rows Prefix rows already appended by an actual prefill graph.
+         * @param stream Exact fixture stream ordered after the previous forward.
+         * @return Whether native cache state retained the requested prefix.
+         */
+        bool retainKVPrefixForTesting(int rows, void *stream)
+        {
+            return kv_cache_ && rows > 0 && stream && kv_cache_->truncateSequence(0, rows, stream);
         }
 
         /**
@@ -1116,6 +1248,8 @@ namespace
         bool deferred_decode_ = false; ///< Test-only selection of the production deferred policy.
         void *deferred_decode_stream = nullptr; ///< Exact private sampler handoff, not public tensor readiness.
         int committed_forward_output_calls = 0;
+        int request_state_waits = 0; ///< Actual exact-stream request publication acquisitions.
+        int previous_forward_waits = 0; ///< Actual native entry waits, not a selected-policy counter.
         TensorBase *last_committed_logits = nullptr;
         ForwardExecutionProvenance last_committed_execution{};
         int last_workspace_seq_len = -1;
@@ -1131,6 +1265,12 @@ namespace
         PrefillChunkMaintenanceDecision last_maintenance_decision{};
 
     private:
+        std::shared_ptr<void> request_state_event_; ///< Original request setup publication, retained across replay.
+        void *request_state_stream_ = nullptr; ///< Exact immutable producer stream for the latest publication.
+        std::shared_ptr<void> previous_forward_event_; ///< Persistent exact producer publication.
+        bool previous_forward_published_ = false; ///< Fixture event's publication lifecycle.
+        std::shared_ptr<void> request_reset_ready_event_; ///< Completion of the latest KV probe reset.
+        void *request_reset_ready_stream_ = nullptr; ///< Producer stream of that reset; null before any reset.
         /**
          * @brief Create one stable arena address set shared by every cached bucket.
          *
@@ -1738,7 +1878,30 @@ namespace
     {
         ScopedDebugEnv env({{"LLAMINAR_GPU_GRAPHS", "1"},
                             {"LLAMINAR_GPU_STAGE_TIMING", "0"},
-                            {"LLAMINAR_GPU_STAGE_TIMING_DETAIL", "0"}});
+                            {"LLAMINAR_GPU_STAGE_TIMING_DETAIL", "0"},
+                            {"LLAMINAR_PERF_STATS_SUMMARY", "1"},
+                            {"LLAMINAR_PERF_STATS_FILTER", "transfer"}});
+        PerfStatsCollector::reset();
+        ASSERT_TRUE(PerfStatsCollector::isDomainEnabled("transfer"));
+        ASSERT_TRUE(TransferProfiler::isEnabled());
+        const auto submitted = [](const char *name) {
+            double bytes = 0;
+            for (const auto &record : PerfStatsCollector::snapshot({"transfer"}))
+                if (record.name == name)
+                    bytes += record.value;
+            return bytes;
+        };
+        const std::array<const char *, 5> ingress_counters{
+            "activation_copy_host_bytes", "activation_copy_d2d_bytes",
+            "activation_copy_peer_bytes", "activation_copy_h2d_bytes",
+            "activation_copy_d2h_bytes"};
+        const auto ingressSnapshot = [&] {
+            std::array<double, 5> values{};
+            for (size_t i = 0; i < values.size(); ++i)
+                values[i] = submitted(ingress_counters[i]);
+            return values;
+        };
+        constexpr size_t live_bytes = kHiddenDim * sizeof(float);
         host_->enableDeferredDecodeProbe();
         ForwardExecutionEngine::Config config;
         config.cache_config.enabled = true;
@@ -1747,6 +1910,9 @@ namespace
             .has_embedding = false, .has_lm_head = true};
         engine_ = std::make_unique<ForwardExecutionEngine>(config, *executor_);
         FP32Tensor upstream(std::vector<size_t>{1, kHiddenDim});
+        FP32Tensor terminal(std::vector<size_t>{1, kHiddenDim});
+        auto *const hidden = dynamic_cast<FP32Tensor *>(graph_arena_.tensor(BufferId::HIDDEN_STATE));
+        ASSERT_NE(hidden, nullptr);
         auto *tokens = graph_arena_.createPersistentTensor<INT32Tensor>(
             BufferId::REQUEST_TOKEN_IDS, std::vector<size_t>{1}, std::vector<int32_t>{17});
         auto *positions = graph_arena_.createPersistentTensor<INT32Tensor>(
@@ -1757,6 +1923,7 @@ namespace
             void *const stream = worker->defaultStream();
             ASSERT_NE(stream, nullptr);
             ASSERT_TRUE(host_->admitProbeResidual(stream));
+            TransferEngine::prepareDeviceOutput(&terminal, device_, stream);
             ASSERT_TRUE(upstream.ensureOnDevice(device_, stream));
             TransferEngine::publishDeviceWrite(&upstream, device_, stream);
             ASSERT_TRUE(tokens->ensureOnDevice(device_, stream));
@@ -1775,7 +1942,10 @@ namespace
             input.external_hidden_state = &upstream;
             input.graph_submission_intent = ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch;
             ForwardOutput output;
+            const auto setup_ingress = ingressSnapshot();
             ASSERT_TRUE(engine_->execute(input, output, *host_));
+            EXPECT_EQ(ingressSnapshot(), setup_ingress)
+                << "Setup-only graph materialization must submit no live ingress copy.";
             const auto observations = engine_->replayCacheObservations(1);
             ASSERT_EQ(observations.size(), 1u);
             std::string error;
@@ -1790,30 +1960,67 @@ namespace
                 .name = "unlaunched production forward", .capture = child->capture}};
             ASSERT_TRUE(parent && parent->buildOrderedTimelineTransaction(steps));
             ASSERT_TRUE(parent->instantiate());
+            ASSERT_NE(host_->stage(), nullptr);
+            const int captured_stage_submissions = host_->stage()->executeCount();
             for (int request = 0; request < 20; ++request) {
                 SCOPED_TRACE(request);
-                // Address-only setup never uploads live activation bytes. An
-                // upstream producer admits each request before the retained
-                // child consumes it, without changing any captured address.
+                // Host admission refreshes the independently owned upstream row.
+                // Both its producer upload and later readback are one live row;
+                // neither operation may observe the arena's bucket capacity.
+                const double admission_h2d = submitted("h2d_bytes");
+                const double admission_d2h = submitted("d2h_bytes");
                 auto *payload = upstream.mutable_data();
                 for (int i = 0; i < kHiddenDim; ++i)
                     payload[i] = static_cast<float>(request * 4) +
                                  static_cast<float>(i % 17) * 0.125f;
                 ASSERT_TRUE(upstream.ensureOnDevice(device_, stream));
                 TransferEngine::publishDeviceWrite(&upstream, device_, stream);
+                EXPECT_EQ(submitted("h2d_bytes") - admission_h2d, live_bytes);
+                EXPECT_EQ(submitted("d2h_bytes") - admission_d2h, live_bytes);
+
+                // Materialization never consumes the distinct source. The real
+                // host-owned request boundary publishes exactly its admitted row
+                // into canonical HIDDEN_STATE, then its exact completion event
+                // orders the native parent's stream before any child reads it.
+                const auto binding = HostPipelineActivationRows::admitted(
+                    &upstream, device_, 1, 1);
+                const size_t rows = binding.rowsFor(&upstream, device_, 1, 1);
+                ASSERT_EQ(rows, 1u);
+                const double copied = submitted("activation_copy_d2d_bytes");
+                const auto ingress = TransferEngine::instance().copyActivation(
+                    &upstream, hidden, device_, rows * live_bytes);
+                ASSERT_TRUE(ingress.success) << ingress.error;
+                EXPECT_EQ(submitted("activation_copy_d2d_bytes") - copied, live_bytes);
+                TransferEngine::requireDeviceInput(hidden, device_, stream);
+                const auto before_setup = ingressSnapshot();
+                const double before_setup_h2d = submitted("h2d_bytes");
+                const double before_setup_d2h = submitted("d2h_bytes");
                 // The setup call reuses immutable topology; it must neither
                 // execute nor replace the child borrowed by the retained parent.
                 ASSERT_TRUE(engine_->execute(input, output, *host_));
+                EXPECT_EQ(ingressSnapshot(), before_setup);
+                EXPECT_EQ(submitted("h2d_bytes"), before_setup_h2d);
+                EXPECT_EQ(submitted("d2h_bytes"), before_setup_d2h);
                 const auto retained = engine_->deviceLoopGraphTemplate(observations.front().signature, &error);
                 ASSERT_TRUE(retained.has_value()) << error;
                 EXPECT_EQ(retained->capture, child->capture);
                 ASSERT_TRUE(parent->launch());
                 TransferEngine::publishDeviceWrite(output.logits, device_, stream);
-                const auto *actual = static_cast<FP32Tensor *>(output.logits)->data();
+                // Observe one live output row through a precreated small tensor;
+                // data() on the bucket-sized logits owner would download padding.
+                const double terminal_copy = submitted("activation_copy_d2d_bytes");
+                const double terminal_d2h = submitted("d2h_bytes");
+                const auto observation = TransferEngine::instance().copyActivation(
+                    output.logits, &terminal, device_, live_bytes);
+                ASSERT_TRUE(observation.success) << observation.error;
+                EXPECT_EQ(submitted("activation_copy_d2d_bytes") - terminal_copy, live_bytes);
+                const auto *actual = terminal.data();
+                EXPECT_EQ(submitted("d2h_bytes") - terminal_d2h, live_bytes);
                 for (int i = 0; i < kHiddenDim; ++i)
                     ASSERT_FLOAT_EQ(actual[i], payload[i] + 0.25f +
                                                   static_cast<float>(i % 13) * 0.0625f);
                 EXPECT_EQ(host_->build_calls, 1);
+                EXPECT_EQ(host_->stage()->executeCount(), captured_stage_submissions);
                 EXPECT_EQ(host_->committed_forward_output_calls, 0);
                 engine_->resetSessionReplayState(/*preserve_replay_safe_graphs=*/true);
             }
@@ -1832,7 +2039,19 @@ namespace
     {
         ScopedDebugEnv env({{"LLAMINAR_GPU_GRAPHS", "1"},
                             {"LLAMINAR_GPU_STAGE_TIMING", "0"},
-                            {"LLAMINAR_GPU_STAGE_TIMING_DETAIL", "0"}});
+                            {"LLAMINAR_GPU_STAGE_TIMING_DETAIL", "0"},
+                            {"LLAMINAR_PERF_STATS_SUMMARY", "1"},
+                            {"LLAMINAR_PERF_STATS_FILTER", "transfer"}});
+        PerfStatsCollector::reset();
+        ASSERT_TRUE(PerfStatsCollector::isDomainEnabled("transfer"));
+        const auto ingressBytes = [] {
+            double bytes = 0;
+            for (const auto &record : PerfStatsCollector::snapshot({"transfer"}))
+                if (record.name == "activation_copy_d2d_bytes")
+                    bytes += record.value;
+            return bytes;
+        };
+        constexpr size_t live_bytes = kHiddenDim * sizeof(float);
         host_->enableDeferredDecodeProbe();
         host_->setUseRoPEProbe(true);
         ForwardExecutionEngine::Config config;
@@ -1842,6 +2061,9 @@ namespace
             .has_embedding = false, .has_lm_head = true};
         engine_ = std::make_unique<ForwardExecutionEngine>(config, *executor_);
         FP32Tensor upstream(std::vector<size_t>{1, kHiddenDim});
+        FP32Tensor terminal(std::vector<size_t>{1, kHiddenDim});
+        auto *const hidden = dynamic_cast<FP32Tensor *>(graph_arena_.tensor(BufferId::HIDDEN_STATE));
+        ASSERT_NE(hidden, nullptr);
         auto *tokens = graph_arena_.createPersistentTensor<INT32Tensor>(
             BufferId::REQUEST_TOKEN_IDS, std::vector<size_t>{1}, std::vector<int32_t>{17});
         std::array<INT32Tensor *, 2> positions{
@@ -1856,6 +2078,7 @@ namespace
             auto *backend = getBackendFor(device_);
             ASSERT_NE(backend, nullptr);
             ASSERT_TRUE(host_->admitProbeResidual(stream));
+            TransferEngine::prepareDeviceOutput(&terminal, device_, stream);
             std::fill_n(upstream.mutable_data(), kHiddenDim, 0.5f);
             ASSERT_TRUE(upstream.ensureOnDevice(device_, stream));
             ASSERT_TRUE(tokens->ensureOnDevice(device_, stream));
@@ -1881,7 +2104,19 @@ namespace
             std::string error;
             for (int owner = 0; owner < 2; ++owner) {
                 input.position_ids_device = positions[owner]->gpu_data_ptr();
+                const double before_setup = ingressBytes();
                 ASSERT_TRUE(engine_->execute(input, output, *host_));
+                EXPECT_EQ(ingressBytes(), before_setup);
+                // This constant upstream row belongs to the request producer,
+                // not graph materialization. Publish its exact receiving event.
+                const auto binding = HostPipelineActivationRows::admitted(&upstream, device_, 1, 1);
+                const size_t rows = binding.rowsFor(&upstream, device_, 1, 1);
+                const double before_ingress = ingressBytes();
+                const auto ingress = TransferEngine::instance().copyActivation(
+                    &upstream, hidden, device_, rows * live_bytes);
+                ASSERT_TRUE(ingress.success) << ingress.error;
+                EXPECT_EQ(ingressBytes() - before_ingress, live_bytes);
+                TransferEngine::requireDeviceInput(hidden, device_, stream);
                 const auto observations = engine_->replayCacheObservations(1);
                 ASSERT_EQ(observations.size(), static_cast<size_t>(owner + 1));
                 for (const auto &observation : observations)
@@ -1895,7 +2130,20 @@ namespace
                 ASSERT_TRUE(parents[owner] && parents[owner]->buildOrderedTimelineTransaction(steps));
                 ASSERT_TRUE(parents[owner]->instantiate() && parents[owner]->launch());
                 TransferEngine::publishDeviceWrite(output.logits, device_, stream);
-                expected[owner] = captureProbeOutputPrefix(*host_, kHiddenDim);
+                const auto observed = TransferEngine::instance().copyActivation(
+                    output.logits, &terminal, device_, live_bytes);
+                ASSERT_TRUE(observed.success) << observed.error;
+                const float *values = terminal.data();
+                expected[owner].assign(values, values + kHiddenDim);
+                // RoPE preserves the norm of the independently known input;
+                // a self-oracle alone would miss a never-admitted activation.
+                double expected_norm = 0, actual_norm = 0;
+                for (int col = 0; col < kHiddenDim; ++col) {
+                    const double value = 0.5 + 0.25 + static_cast<double>(col % 13) * 0.0625;
+                    expected_norm += value * value;
+                    actual_norm += static_cast<double>(values[col]) * values[col];
+                }
+                EXPECT_NEAR(actual_norm, expected_norm, 1.0e-4);
             }
             ASSERT_GT(maxAbsDiff(expected[0], expected[1]), 1.0e-3);
             EXPECT_NE(children[0], children[1]);
@@ -1909,13 +2157,19 @@ namespace
                 ASSERT_TRUE(backend->hostToDevice(positions[1 - owner]->gpu_data_ptr(), &poison,
                     sizeof(poison), device_.gpu_ordinal(), stream));
                 input.position_ids_device = positions[owner]->gpu_data_ptr();
+                const double before_setup = ingressBytes();
                 ASSERT_TRUE(engine_->execute(input, output, *host_));
+                EXPECT_EQ(ingressBytes(), before_setup);
                 const auto child = engine_->deviceLoopGraphTemplate(signatures[owner], &error);
                 ASSERT_TRUE(child.has_value()) << error;
                 EXPECT_EQ(child->capture, children[owner]);
                 ASSERT_TRUE(parents[owner]->launch());
                 TransferEngine::publishDeviceWrite(output.logits, device_, stream);
-                EXPECT_EQ(captureProbeOutputPrefix(*host_, kHiddenDim), expected[owner]);
+                const auto observed = TransferEngine::instance().copyActivation(
+                    output.logits, &terminal, device_, live_bytes);
+                ASSERT_TRUE(observed.success) << observed.error;
+                const float *values = terminal.data();
+                EXPECT_EQ(std::vector<float>(values, values + kHiddenDim), expected[owner]);
                 EXPECT_EQ(host_->build_calls, 2);
                 EXPECT_EQ(host_->committed_forward_output_calls, 0);
                 engine_->resetSessionReplayState(/*preserve_replay_safe_graphs=*/true);
@@ -2037,7 +2291,19 @@ namespace
     {
         ScopedDebugEnv env({{"LLAMINAR_GPU_GRAPHS", "1"},
                             {"LLAMINAR_GPU_STAGE_TIMING", "0"},
-                            {"LLAMINAR_GPU_STAGE_TIMING_DETAIL", "0"}});
+                            {"LLAMINAR_GPU_STAGE_TIMING_DETAIL", "0"},
+                            {"LLAMINAR_PERF_STATS_SUMMARY", "1"},
+                            {"LLAMINAR_PERF_STATS_FILTER", "transfer"}});
+        PerfStatsCollector::reset();
+        ASSERT_TRUE(PerfStatsCollector::isDomainEnabled("transfer"));
+        const auto ingressBytes = [] {
+            double bytes = 0;
+            for (const auto &record : PerfStatsCollector::snapshot({"transfer"}))
+                if (record.name == "activation_copy_d2d_bytes")
+                    bytes += record.value;
+            return bytes;
+        };
+        constexpr size_t live_bytes = kHiddenDim * sizeof(float);
         host_->enableDeferredDecodeProbe();
         host_->setUseKVAppendProbe(true);
         ForwardExecutionEngine::Config config;
@@ -2047,6 +2313,9 @@ namespace
             .has_embedding = false, .has_lm_head = true};
         engine_ = std::make_unique<ForwardExecutionEngine>(config, *executor_);
         FP32Tensor upstream(std::vector<size_t>{1, kHiddenDim});
+        FP32Tensor terminal(std::vector<size_t>{1, kHiddenDim});
+        auto *const hidden = dynamic_cast<FP32Tensor *>(graph_arena_.tensor(BufferId::HIDDEN_STATE));
+        ASSERT_NE(hidden, nullptr);
         auto *tokens = graph_arena_.createPersistentTensor<INT32Tensor>(
             BufferId::REQUEST_TOKEN_IDS, std::vector<size_t>{1}, std::vector<int32_t>{17});
         auto *positions = graph_arena_.createPersistentTensor<INT32Tensor>(
@@ -2059,7 +2328,9 @@ namespace
             ASSERT_NE(backend, nullptr);
             ASSERT_TRUE(host_->initializeKVCacheProbeForTesting());
             ASSERT_TRUE(host_->admitProbeResidual(stream));
+            TransferEngine::prepareDeviceOutput(&terminal, device_, stream);
             ASSERT_TRUE(host_->admitProbeKVInputs(stream));
+            std::fill_n(upstream.mutable_data(), kHiddenDim, 0.5f);
             ASSERT_TRUE(upstream.ensureOnDevice(device_, stream));
             TransferEngine::publishDeviceWrite(&upstream, device_, stream);
             ASSERT_TRUE(tokens->ensureOnDevice(device_, stream));
@@ -2079,7 +2350,19 @@ namespace
                 static_cast<int32_t *>(positions->gpu_data_ptr())};
             input.graph_submission_intent = ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch;
             ForwardOutput output;
+            const double before_setup = ingressBytes();
             ASSERT_TRUE(engine_->execute(input, output, *host_));
+            EXPECT_EQ(ingressBytes(), before_setup);
+            // This constant upstream row belongs to the request producer,
+            // not graph materialization. Publish its exact receiving event.
+            const auto binding = HostPipelineActivationRows::admitted(&upstream, device_, 1, 1);
+            const size_t rows = binding.rowsFor(&upstream, device_, 1, 1);
+            const double before_ingress = ingressBytes();
+            const auto ingress = TransferEngine::instance().copyActivation(
+                &upstream, hidden, device_, rows * live_bytes);
+            ASSERT_TRUE(ingress.success) << ingress.error;
+            EXPECT_EQ(ingressBytes() - before_ingress, live_bytes);
+            TransferEngine::requireDeviceInput(hidden, device_, stream);
             const auto observations = engine_->replayCacheObservations(1);
             ASSERT_EQ(observations.size(), 1u);
             EXPECT_EQ(observations.front().signature.device_decode_position, input.device_decode_position);
@@ -2099,6 +2382,13 @@ namespace
             {
                 SCOPED_TRACE(replay);
                 ASSERT_TRUE(parent->launch());
+                TransferEngine::publishDeviceWrite(output.logits, device_, stream);
+                const auto observed_output = TransferEngine::instance().copyActivation(
+                    output.logits, &terminal, device_, live_bytes);
+                ASSERT_TRUE(observed_output.success) << observed_output.error;
+                const float *values = terminal.data();
+                for (int col = 0; col < kHiddenDim; ++col)
+                    EXPECT_FLOAT_EQ(values[col], 0.5f + 0.25f + static_cast<float>(col % 13) * 0.0625f);
                 ASSERT_TRUE(backend->deviceToHost(&observed, positions->gpu_data_ptr(), sizeof(observed),
                     device_.gpu_ordinal(), stream));
                 ASSERT_EQ(observed, replay) << "Snapshot must precede this replay's actual KV append.";
@@ -2566,6 +2856,343 @@ namespace
         EXPECT_EQ(snapshot->recapture_reason, "none");
     }
 
+    /** @brief Exercise shared retained-bucket selection at several admitted capacities. */
+    class RetainedPrefillBucketFamilyTest
+        : public PrefillGraphCacheExecutionTest,
+          public ::testing::WithParamInterface<int>
+    {
+    };
+
+    /** @test Request reset reuses the large capture and exact 64-row tail on either backend. */
+    TEST_P(RetainedPrefillBucketFamilyTest, ReplaysSmallRemainder)
+    {
+        ScopedDebugEnv env({
+            {"LLAMINAR_GPU_GRAPHS", "1"},
+            {"LLAMINAR_PREFILL_GRAPH_BUCKETS", "1"},
+            {"LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES", ""},
+            {"LLAMINAR_PREFILL_GRAPH_MIN_SEQ", "1"},
+            {"LLAMINAR_PREFILL_GRAPH_TRACE", "1"},
+            {"LLAMINAR_VALIDATE_BUFFERS", "0"},
+            {"LLAMINAR_VALIDATE_INPUTS", "0"},
+            {"LLAMINAR_FAIL_ON_ZERO", "0"},
+        });
+        const int main_bucket = GetParam();
+        const int request_rows = main_bucket + 64;
+        const auto admitted_buckets = rawPrefillGraphBucketsForResidentCapacity(
+            debugEnv().execution.prefill_graph_bucket_sizes,
+            main_bucket, kDefaultPrefillGraphMinBucketSize);
+        ASSERT_EQ(admitted_buckets.back(), main_bucket);
+        host_->enablePreviousForwardOrderingForTesting();
+        host_->setUseKVAppendProbe(true);
+        ASSERT_TRUE(host_->setKVCacheCapacityForTesting(request_rows));
+        ASSERT_TRUE(host_->initializeKVCacheProbeForTesting());
+        auto *backend = getBackendFor(device_);
+        ASSERT_NE(backend, nullptr);
+        void *const admission_stream = device_.is_cuda()
+            ? GPUDeviceContextPool::instance().getNvidiaContext(device_.toKernelDeviceIndex()).defaultStream()
+            : GPUDeviceContextPool::instance().getAMDContext(device_.toKernelDeviceIndex()).defaultStream();
+        ASSERT_NE(admission_stream, nullptr);
+        std::vector<int32_t> tokens(request_rows), positions(request_rows);
+        for (int row = 0; row < request_rows; ++row)
+        {
+            tokens[row] = 9000 + row;
+            positions[row] = row;
+        }
+        // These are the production semantic arena slots. Both retained widths
+        // must consume this one request bank and advance this one KV counter.
+        auto *request_tokens = graph_arena_.createPersistentTensor<INT32Tensor>(
+            BufferId::REQUEST_TOKEN_IDS, std::vector<size_t>{static_cast<size_t>(request_rows)}, tokens);
+        auto *request_positions = graph_arena_.createPersistentTensor<INT32Tensor>(
+            BufferId::REQUEST_POSITION_IDS, std::vector<size_t>{static_cast<size_t>(request_rows)}, positions);
+        auto *request_count = graph_arena_.createPersistentTensor<INT32Tensor>(
+            BufferId::REQUEST_BATCH_GEOMETRY, std::vector<size_t>{1}, std::vector<int32_t>{request_rows});
+        auto *chunk_tokens = graph_arena_.createPersistentTensor<INT32Tensor>(
+            BufferId::PREFILL_CHUNK_TOKEN_IDS, std::vector<size_t>{static_cast<size_t>(main_bucket)});
+        auto *chunk_positions = graph_arena_.createPersistentTensor<INT32Tensor>(
+            BufferId::PREFILL_CHUNK_POSITION_IDS, std::vector<size_t>{static_cast<size_t>(main_bucket)});
+        auto *chunk_geometry = graph_arena_.createPersistentTensor<INT32Tensor>(
+            BufferId::PREFILL_CHUNK_GEOMETRY, std::vector<size_t>{2});
+        for (auto *tensor : {request_tokens, request_positions, request_count})
+            ASSERT_TRUE(tensor->ensureOnDevice(device_, admission_stream));
+        for (auto *tensor : {chunk_tokens, chunk_positions, chunk_geometry})
+            ASSERT_TRUE(tensor->allocateOnDevice(device_, admission_stream));
+        ASSERT_TRUE(backend->synchronizeStream(admission_stream, device_.toKernelDeviceIndex()));
+        const auto binding_for = [&](int bucket)
+        {
+            return DevicePrefillChunkGraphBinding{
+                .backend = backend,
+                .request_token_ids_device = static_cast<const int32_t *>(request_tokens->gpu_data_ptr()),
+                .request_position_ids_device = static_cast<const int32_t *>(request_positions->gpu_data_ptr()),
+                .request_total_rows_device = static_cast<const int32_t *>(request_count->gpu_data_ptr()),
+                .cached_tokens_device = host_->kvSequenceCachedTokensDeviceForTesting(),
+                .chunk_token_ids_device = static_cast<int32_t *>(chunk_tokens->gpu_data_ptr()),
+                .chunk_position_ids_device = static_cast<int32_t *>(chunk_positions->gpu_data_ptr()),
+                .chunk_real_rows_device = static_cast<int32_t *>(chunk_geometry->gpu_data_ptr()),
+                .chunk_row_stride_device = static_cast<int32_t *>(chunk_geometry->gpu_data_ptr()) + 1,
+                .request_row_capacity = request_rows,
+                .bucket_seq_len = bucket,
+                .pad_token_id = kPadTokenId,
+                .capture_identity = UINT64_C(0x44800000) + static_cast<uint64_t>(bucket),
+            };
+        };
+        const std::array bindings{binding_for(main_bucket), binding_for(64)};
+        ForwardInput input;
+        input.token_ids_device = chunk_tokens->gpu_data_ptr();
+        input.position_ids_device = chunk_positions->gpu_data_ptr();
+        input.position_policy = ForwardPositionPolicy::ExplicitRows;
+        input.sequence_lengths_device = bindings.front().chunk_real_rows_device;
+        input.device_state_publication_stream = admission_stream;
+        input.device_prefill_chunk = bindings.front();
+        input.batch_size = 1;
+        input.seq_len = request_rows;
+        input.real_seq_len = request_rows;
+        input.device = device_;
+        const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+            admitted_buckets, 0, input.real_seq_len);
+        const auto schedule = ForwardExecutionEngine::preparePrefillChunkRuntimeSchedule(
+            input, policy, kPadTokenId, /*allow_padded_execution=*/false);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 2u);
+        EXPECT_EQ(schedule.chunks[0].chunk.bucket_seq_len, main_bucket);
+        EXPECT_EQ(schedule.chunks[1].chunk.bucket_seq_len, 64);
+
+        ForwardOutput output;
+        std::array<ForwardInput, 2> chunk_inputs{input, input};
+        for (size_t index = 0; index < bindings.size(); ++index)
+            chunk_inputs[index].device_prefill_chunk = bindings[index];
+        // Missing/mismatched identities must reject the whole admission, not
+        // execute the first chunk and discover the bad tail after KV mutation.
+        EXPECT_FALSE(engine_->runPrefillChunkSchedule(input, schedule, output, *host_));
+        EXPECT_FALSE(engine_->runPrefillChunkSchedule(input, schedule, output, *host_,
+                                                     std::span(chunk_inputs).first(1)));
+        auto foreign_inputs = chunk_inputs;
+        foreign_inputs.back().device_prefill_chunk->request_token_ids_device = bindings.front().request_position_ids_device;
+        EXPECT_FALSE(engine_->runPrefillChunkSchedule(input, schedule, output, *host_, foreign_inputs));
+        EXPECT_EQ(host_->build_calls, 0);
+        EXPECT_EQ(host_->committed_forward_output_calls, 0);
+
+        // Reset data, not graph topology. Repeated requests must retain both
+        // captured shapes while the smaller materializer resumes at the large chunk's KV frontier.
+        for (int round = 0; round < 3; ++round)
+        {
+            ASSERT_TRUE(host_->resetKVCacheProbeForTesting(admission_stream));
+            host_->publishRequestStateForTesting(admission_stream);
+            ASSERT_TRUE(engine_->runPrefillChunkSchedule(input, schedule, output, *host_, chunk_inputs));
+            void *const completion = backend->createEvent(device_.toKernelDeviceIndex());
+            ASSERT_NE(completion, nullptr);
+            ASSERT_TRUE(backend->recordEvent(completion, device_.toKernelDeviceIndex(), output.execution.stream));
+            ASSERT_TRUE(backend->streamWaitEvent(admission_stream, completion, device_.toKernelDeviceIndex()));
+            EXPECT_EQ(host_->kvDeviceCachedTokensForTesting(admission_stream), request_rows);
+            std::array<int32_t, 2> geometry{};
+            int32_t first_tail_token = 0;
+            ASSERT_TRUE(backend->deviceToHostOnStream(geometry.data(), chunk_geometry->gpu_data_ptr(),
+                sizeof(geometry), device_.toKernelDeviceIndex(), admission_stream));
+            ASSERT_TRUE(backend->deviceToHostOnStream(&first_tail_token, chunk_tokens->gpu_data_ptr(),
+                sizeof(first_tail_token), device_.toKernelDeviceIndex(), admission_stream));
+            ASSERT_TRUE(backend->synchronizeStream(admission_stream, device_.toKernelDeviceIndex()));
+            backend->destroyEvent(completion, device_.toKernelDeviceIndex());
+            EXPECT_EQ(geometry[0], 64);
+            EXPECT_EQ(geometry[1], 64);
+            EXPECT_EQ(first_tail_token, tokens[main_bucket]);
+        }
+        EXPECT_GT(host_->request_state_waits, 0);
+        EXPECT_EQ(host_->build_calls, 2);
+        EXPECT_EQ(host_->committed_forward_output_calls, 6);
+        EXPECT_GE(host_->previous_forward_waits, 5);
+        for (const int bucket : {64, main_bucket})
+        {
+            auto signature = bucketedPrefillSignature(device_, bucket, host_->placement_epoch,
+                                                     input.sequence_lengths_device);
+            signature.device_token_ids = input.token_ids_device;
+            signature.device_position_ids = input.position_ids_device;
+            signature.position_policy = ForwardPositionPolicy::ExplicitRows;
+            signature.device_prefill_chunk_capture_identity = binding_for(bucket).capture_identity;
+            const auto key = prefillGraphKey(device_, bucket, host_->domain_id,
+                host_->participant_id, host_->placement_epoch, host_->topology_signature);
+            const auto snapshot = engine_->prefillGraphCacheSnapshot(signature, key);
+            ASSERT_TRUE(snapshot.has_value());
+            EXPECT_EQ(snapshot->phase, PrefillGraphPhase::Ready);
+            EXPECT_EQ(snapshot->capture_count, 1u);
+            EXPECT_GE(snapshot->replay_count, 1u);
+        }
+    }
+
+    INSTANTIATE_TEST_SUITE_P(
+        SharedBackendPolicy, RetainedPrefillBucketFamilyTest,
+        ::testing::Values(128, 448, 512));
+
+    /** @test Exact materializers replay full and shrinking widths after a real native KV prefix. */
+    TEST_F(PrefillGraphCacheExecutionTest, ExactRetainedMaterializerReplaysRestoredCursor)
+    {
+        ScopedDebugEnv env({
+            {"LLAMINAR_GPU_GRAPHS", "1"},
+            {"LLAMINAR_PREFILL_GRAPH_BUCKETS", "1"},
+            {"LLAMINAR_PREFILL_GRAPH_MIN_SEQ", "1"},
+            {"LLAMINAR_PREFILL_GRAPH_MAX_BUCKETS", "16"},
+            {"LLAMINAR_VALIDATE_BUFFERS", "0"},
+            {"LLAMINAR_VALIDATE_INPUTS", "0"},
+            {"LLAMINAR_FAIL_ON_ZERO", "0"},
+        });
+        constexpr int bucket = 384, prefix = 17, suffix = bucket + 32 + 2 + 1;
+        constexpr std::size_t guarded_rows = bucket + 8;
+        constexpr std::size_t guarded_bytes = guarded_rows * sizeof(int32_t);
+        constexpr int32_t poison = -1515870811; // Byte value 0xa5.
+        const auto family = exactPrefillGraphWidths(bucket);
+        host_->enablePreviousForwardOrderingForTesting();
+        host_->setUseKVAppendProbe(true);
+        ASSERT_TRUE(host_->setKVCacheCapacityForTesting(prefix + suffix));
+        ASSERT_TRUE(host_->initializeKVCacheProbeForTesting());
+        auto *backend = getBackendFor(device_);
+        ASSERT_NE(backend, nullptr);
+        const int ordinal = device_.toKernelDeviceIndex();
+        void *const stream = device_.is_cuda()
+            ? GPUDeviceContextPool::instance().getNvidiaContext(ordinal).defaultStream()
+            : GPUDeviceContextPool::instance().getAMDContext(ordinal).defaultStream();
+        ASSERT_GT(reinterpret_cast<std::uintptr_t>(stream), 2u);
+        const auto tensor = [&](BufferId role, std::size_t rows) {
+            return graph_arena_.createPersistentTensor<INT32Tensor>(role, std::vector<std::size_t>{rows});
+        };
+        auto *request_tokens = tensor(BufferId::REQUEST_TOKEN_IDS, suffix);
+        auto *request_positions = tensor(BufferId::REQUEST_POSITION_IDS, suffix);
+        auto *request_count = tensor(BufferId::REQUEST_BATCH_GEOMETRY, 1);
+        auto *chunk_tokens = tensor(BufferId::PREFILL_CHUNK_TOKEN_IDS, guarded_rows);
+        auto *chunk_positions = tensor(BufferId::PREFILL_CHUNK_POSITION_IDS, guarded_rows);
+        auto *chunk_geometry = tensor(BufferId::PREFILL_CHUNK_GEOMETRY, 2);
+        for (auto *owner : {request_tokens, request_positions, request_count,
+                            chunk_tokens, chunk_positions, chunk_geometry})
+            ASSERT_TRUE(owner->allocateOnDevice(device_, stream));
+        const auto binding_for = [&](int width) {
+            return DevicePrefillChunkGraphBinding{
+                .backend = backend,
+                .request_token_ids_device = static_cast<const int32_t *>(request_tokens->gpu_data_ptr()),
+                .request_position_ids_device = static_cast<const int32_t *>(request_positions->gpu_data_ptr()),
+                .request_total_rows_device = static_cast<const int32_t *>(request_count->gpu_data_ptr()),
+                .cached_tokens_device = host_->kvSequenceCachedTokensDeviceForTesting(),
+                .chunk_token_ids_device = static_cast<int32_t *>(chunk_tokens->gpu_data_ptr()),
+                .chunk_position_ids_device = static_cast<int32_t *>(chunk_positions->gpu_data_ptr()),
+                .chunk_real_rows_device = static_cast<int32_t *>(chunk_geometry->gpu_data_ptr()),
+                .chunk_row_stride_device = static_cast<int32_t *>(chunk_geometry->gpu_data_ptr()) + 1,
+                .request_row_capacity = suffix, .bucket_seq_len = width, .pad_token_id = kPadTokenId,
+                .require_exact_rows = true,
+                .capture_identity = UINT64_C(0x51464e4558430000) + static_cast<uint64_t>(width),
+            };
+        };
+        const auto replay = [&](int start, int salt, std::span<const int> expected_widths) {
+            int count = 0;
+            for (int width : expected_widths) count += width;
+            std::vector<int32_t> tokens(count), positions(count);
+            for (int row = 0; row < count; ++row) {
+                tokens[row] = salt + row;
+                positions[row] = start + row;
+            }
+            ASSERT_TRUE(backend->hostToDeviceOnStream(request_tokens->gpu_data_ptr(), tokens.data(),
+                tokens.size() * sizeof(int32_t), ordinal, stream));
+            ASSERT_TRUE(backend->hostToDeviceOnStream(request_positions->gpu_data_ptr(), positions.data(),
+                positions.size() * sizeof(int32_t), ordinal, stream));
+            ASSERT_TRUE(backend->hostToDeviceOnStream(request_count->gpu_data_ptr(), &count, sizeof(count), ordinal, stream));
+            for (auto *owner : {request_tokens, request_positions, request_count})
+                TransferEngine::publishDeviceWrite(owner, device_, stream);
+            ASSERT_TRUE(backend->memset(chunk_tokens->gpu_data_ptr(), 0xa5, guarded_bytes, ordinal, stream));
+            ASSERT_TRUE(backend->memset(chunk_positions->gpu_data_ptr(), 0xa5, guarded_bytes, ordinal, stream));
+            host_->publishRequestStateForTesting(stream);
+            ForwardInput input;
+            input.token_ids_device = chunk_tokens->gpu_data_ptr();
+            input.position_ids_device = chunk_positions->gpu_data_ptr();
+            input.position_policy = ForwardPositionPolicy::ExplicitRows;
+            input.device_prefill_chunk = binding_for(expected_widths.front());
+            input.sequence_lengths_device = input.device_prefill_chunk->chunk_real_rows_device;
+            input.device_state_publication_stream = stream;
+            input.batch_size = 1;
+            input.seq_len = count;
+            input.real_seq_len = count;
+            input.token_offset = start;
+            input.device = device_;
+            const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(family, start, count,
+                PrefillChunkWidthPolicy::ExactRetained);
+            const auto schedule = ForwardExecutionEngine::preparePrefillChunkRuntimeSchedule(
+                input, policy, kPadTokenId, /*allow_padded_execution=*/false);
+            ASSERT_TRUE(schedule) << schedule.error;
+            ASSERT_EQ(schedule.chunks.size(), expected_widths.size());
+            std::vector<ForwardInput> chunk_inputs;
+            std::vector<int32_t> expected_tokens(guarded_rows, poison), expected_positions(guarded_rows, poison);
+            int offset = 0;
+            for (std::size_t index = 0; index < expected_widths.size(); ++index) {
+                const auto &chunk = schedule.chunks[index];
+                const int width = expected_widths[index];
+                EXPECT_EQ(chunk.chunk.token_offset, start + offset);
+                EXPECT_EQ(chunk.chunk.real_count, width);
+                EXPECT_EQ(chunk.chunk.bucket_seq_len, width);
+                EXPECT_FALSE(chunk.padding_required);
+                EXPECT_TRUE(chunk.chunk.token_ids.empty());
+                EXPECT_TRUE(chunk.chunk.position_ids.empty());
+                chunk_inputs.push_back(input);
+                chunk_inputs.back().device_prefill_chunk = binding_for(width);
+                std::copy_n(tokens.begin() + offset, width, expected_tokens.begin());
+                std::copy_n(positions.begin() + offset, width, expected_positions.begin());
+                offset += width;
+            }
+            ForwardOutput output;
+            if (expected_widths.size() > 1) {
+                auto foreign = chunk_inputs;
+                foreign.back().device_prefill_chunk->require_exact_rows = false;
+                const auto before = host_->committed_forward_output_calls;
+                EXPECT_FALSE(engine_->runPrefillChunkSchedule(input, schedule, output, *host_, foreign));
+                EXPECT_EQ(host_->committed_forward_output_calls, before);
+            }
+            ASSERT_TRUE(engine_->runPrefillChunkSchedule(input, schedule, output, *host_, chunk_inputs));
+            ASSERT_TRUE(output.execution.valid);
+            void *const event = backend->createEvent(ordinal);
+            ASSERT_NE(event, nullptr);
+            const std::shared_ptr<void> completion(event, [backend, ordinal](void *handle) {
+                backend->destroyEvent(handle, ordinal);
+            });
+            ASSERT_TRUE(backend->recordEvent(event, ordinal, output.execution.stream));
+            ASSERT_TRUE(backend->streamWaitEvent(stream, event, ordinal));
+            std::vector<int32_t> observed_tokens(guarded_rows), observed_positions(guarded_rows);
+            std::array<int32_t, 2> geometry{};
+            ASSERT_TRUE(backend->deviceToHostOnStream(observed_tokens.data(), chunk_tokens->gpu_data_ptr(),
+                guarded_bytes, ordinal, stream));
+            ASSERT_TRUE(backend->deviceToHostOnStream(observed_positions.data(), chunk_positions->gpu_data_ptr(),
+                guarded_bytes, ordinal, stream));
+            ASSERT_TRUE(backend->deviceToHostOnStream(geometry.data(), chunk_geometry->gpu_data_ptr(),
+                sizeof(geometry), ordinal, stream));
+            ASSERT_TRUE(backend->synchronizeStream(stream, ordinal));
+            EXPECT_EQ(host_->kvDeviceCachedTokensForTesting(stream), start + count);
+            EXPECT_EQ(geometry, (std::array<int32_t, 2>{expected_widths.back(), expected_widths.back()}));
+            EXPECT_EQ(std::memcmp(observed_tokens.data(), expected_tokens.data(), guarded_bytes), 0);
+            EXPECT_EQ(std::memcmp(observed_positions.data(), expected_positions.data(), guarded_bytes), 0);
+        };
+
+        // A real full prefill establishes the prefix bytes. The native truncate
+        // preserves the prefix and its canonical cached-token address before the
+        // next accepted suffix uses exactly the same captured width family.
+        for (int round = 0; round < 4; ++round) {
+            SCOPED_TRACE(round);
+            ASSERT_TRUE(host_->resetKVCacheProbeForTesting(stream));
+            ASSERT_NO_FATAL_FAILURE(replay(0, 12000 + round * 2000, std::array{bucket}));
+            ASSERT_TRUE(host_->retainKVPrefixForTesting(prefix, stream));
+            ASSERT_NO_FATAL_FAILURE(replay(prefix, 13000 + round * 2000, std::array{bucket, 32, 2, 1}));
+        }
+        EXPECT_GT(host_->request_state_waits, 0);
+        EXPECT_EQ(host_->build_calls, 4);
+        EXPECT_EQ(host_->committed_forward_output_calls, 20);
+        for (int width : {bucket, 32, 2, 1}) {
+            const auto binding = binding_for(width);
+            auto signature = bucketedPrefillSignature(device_, width, host_->placement_epoch, binding.chunk_real_rows_device);
+            signature.device_token_ids = binding.chunk_token_ids_device;
+            signature.device_position_ids = binding.chunk_position_ids_device;
+            signature.position_policy = ForwardPositionPolicy::ExplicitRows;
+            signature.device_prefill_chunk_capture_identity = binding.capture_identity;
+            const auto key = prefillGraphKey(device_, width, host_->domain_id, host_->participant_id,
+                host_->placement_epoch, host_->topology_signature);
+            const auto snapshot = engine_->prefillGraphCacheSnapshot(signature, key);
+            ASSERT_TRUE(snapshot);
+            EXPECT_EQ(snapshot->phase, PrefillGraphPhase::Ready);
+            EXPECT_EQ(snapshot->capture_count, 1u);
+            EXPECT_GE(snapshot->replay_count, 2u);
+        }
+    }
+
     /**
      * @brief Prove 256K-context chunk totality through one captured GPU graph.
      *
@@ -2849,17 +3476,15 @@ namespace
             {"bucket_seq_len", std::to_string(kLargeBucketSeqLen)},
             {"cache_phase", "ready"},
             {"capture_phase", "replay"},
-            {"chunk_index", "64"},
             {"domain_id", "single"},
             {"participant_id", "0"},
             {"placement_epoch", "0"},
             {"real_token_count", "1"},
-            {"real_token_end", std::to_string(kLongContextSeqLen)},
-            {"real_token_start", std::to_string(256 * 1024)},
             {"recapture_reason", "none"},
             {"topology_signature", "0"}};
         EXPECT_DOUBLE_EQ(
-            findPrefillGraphLifecycleCounter(records, terminal_replay_tags),
+            findPrefillGraphLifecycleCounter(records, terminal_replay_tags,
+                {64, 256 * 1024, kLongContextSeqLen}),
             1.0);
 
         std::array<int32_t, 4> terminal_tokens{};
@@ -3167,16 +3792,14 @@ namespace
             {"bucket_seq_len", std::to_string(kExactBucketSeqLen)},
             {"cache_phase", "ready"},
             {"capture_phase", "replay"},
-            {"chunk_index", "0"},
             {"domain_id", "overlay_routed_rocm_hot"},
             {"participant_id", "2"},
             {"placement_epoch", "17"},
             {"real_token_count", std::to_string(kExactBucketSeqLen - 1)},
-            {"real_token_end", std::to_string(512 + kExactBucketSeqLen - 1)},
-            {"real_token_start", "512"},
             {"recapture_reason", "none"},
             {"topology_signature", std::to_string(0x321u)}};
-        EXPECT_DOUBLE_EQ(findPrefillGraphLifecycleCounter(records, replay_tags), 1.0);
+        EXPECT_DOUBLE_EQ(findPrefillGraphLifecycleCounter(records, replay_tags,
+            {0, 512, 512 + kExactBucketSeqLen - 1}), 1.0);
         PerfStatsCollector::reset();
     }
 

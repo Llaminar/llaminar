@@ -9,6 +9,8 @@
  */
 
 #include "planning/PhysicalMemoryAuthority.h"
+#include "utils/FinalPhysicalMemoryCostEvidence.h"
+#include <sstream>
 
 #include <gtest/gtest.h>
 
@@ -25,6 +27,13 @@ using namespace llaminar2;
 
 namespace
 {
+    /** @brief Check the actual borrowing expression, including a deleted rvalue overload. */
+    template<class Plan>
+    concept CanBorrowPlanResources = requires(Plan&& plan)
+    {
+        std::forward<Plan>(plan).resources();
+    };
+
     /** @brief Build one resource observation with small readable byte counts. */
     PhysicalMemoryResource resource(
         int rank,
@@ -39,6 +48,17 @@ namespace
             .admission_available_bytes = available,
         };
     }
+}
+
+/** @test The actual API accepts retained lvalues and rejects both mutable and const temporary plan borrows. */
+TEST(PhysicalMemoryAuthority, ResourceViewsRequireRetainedPlanLvalues)
+{
+    static_assert(CanBorrowPlanResources<PhysicalMemoryPlan&>);
+    static_assert(CanBorrowPlanResources<const PhysicalMemoryPlan&>);
+    static_assert(!CanBorrowPlanResources<PhysicalMemoryPlan>);
+    static_assert(!CanBorrowPlanResources<const PhysicalMemoryPlan>);
+    const auto retained=PhysicalMemoryPlanBuilder().build();
+    EXPECT_TRUE(retained.resources().empty());
 }
 
 TEST(PhysicalMemoryAuthority, CoalescesCpuAndGpuOwnersExactlyOnce)
@@ -77,6 +97,90 @@ TEST(PhysicalMemoryAuthority, CoalescesCpuAndGpuOwnersExactlyOnce)
     EXPECT_EQ(plan.totalBytes(), 862u);
     EXPECT_EQ(plan.incrementalBytes(), 812u);
     EXPECT_TRUE(plan.fits());
+}
+
+/** @test A claimed lazy pool still protects every unmaterialized backing byte. */
+TEST(PhysicalMemoryAuthority, RuntimeContextAdmissionProtectsUnmaterializedPools)
+{
+    for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        PhysicalMemoryPlanBuilder builder;
+        const auto observed = resource(0, device, 1000u, 800u);
+        builder.add(observed, PhysicalMemoryOwner::ExecutionWorkspace, 100u)
+            .add(observed, PhysicalMemoryOwner::NativeGraphExecutable, 100u);
+        PhysicalMemoryAuthority memory(
+            std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+        auto payload = memory.claimNewAllocation(device, PhysicalMemoryOwner::ExecutionWorkspace, 100u);
+        auto graphs = memory.reserveNewAllocations(device, PhysicalMemoryOwner::NativeGraphExecutable, 100u);
+        const auto fresh = resource(0, device, 1000u, 700u);
+        EXPECT_THROW(memory.claimMeasuredRuntimeContextStorage(fresh, 601u), PhysicalMemoryCapacityExhausted);
+        auto context = memory.claimMeasuredRuntimeContextStorage(fresh, 600u);
+        EXPECT_EQ(context.owner(), PhysicalMemoryOwner::NativeExecutionContext);
+        EXPECT_EQ(context.bytes(), 600u);
+        EXPECT_EQ(memory.plannedBytes(device, PhysicalMemoryOwner::NativeGraphExecutable), 100u);
+        EXPECT_EQ(graphs.materializedBytes(), 0u);
+        EXPECT_EQ(memory.claimedBytes(device, PhysicalMemoryOwner::NativeExecutionContext,
+            PhysicalMemoryMaterializationKind::NewAllocation), 0u)
+            << "Context lifetime must not become a graph-family allocation";
+    }
+}
+
+/** @test Pending demand uses materialized pool children, not the whole reservation. */
+TEST(PhysicalMemoryAuthority, RuntimeContextAdmissionCountsOnlyUnmaterializedChildren)
+{
+    const auto gpu = DeviceId::cuda(0);
+    PhysicalMemoryPlanBuilder builder;
+    builder.add(resource(0, gpu, 1000u, 800u), PhysicalMemoryOwner::ExecutionWorkspace, 120u)
+        .add(resource(0, gpu, 1000u, 800u), PhysicalMemoryOwner::NativeGraphExecutable, 100u);
+    PhysicalMemoryAuthority memory(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+    auto direct = memory.claimNewAllocation(gpu, PhysicalMemoryOwner::ExecutionWorkspace, 20u);
+    auto workspace = memory.reserveNewAllocations(gpu, PhysicalMemoryOwner::ExecutionWorkspace, 100u);
+    auto child = workspace.claimAllocation(40u);
+    auto graphs = memory.reserveNewAllocations(gpu, PhysicalMemoryOwner::NativeGraphExecutable, 100u);
+    EXPECT_THROW(memory.claimMeasuredRuntimeContextStorage(resource(0, gpu, 1000u, 740u), 581u),
+        PhysicalMemoryCapacityExhausted);
+    auto context = memory.claimMeasuredRuntimeContextStorage(resource(0, gpu, 1000u, 740u), 580u);
+    EXPECT_EQ(context.bytes(), 580u);
+}
+
+/** @test Native-context residency outlives the setup plan without preserving its obsolete graph owner. */
+TEST(PhysicalMemoryAuthority, RuntimeContextLeaseSurvivesSourceAuthority)
+{
+    PhysicalMemoryAllocationLease context;
+    std::weak_ptr<PhysicalMemoryAuthority> setup_lifetime;
+    {
+        PhysicalMemoryPlanBuilder builder;
+        const auto gpu = DeviceId::cuda(0);
+        builder.add(resource(0, gpu, 1000u, 800u), PhysicalMemoryOwner::NativeGraphExecutable, 100u);
+        auto setup = std::make_shared<PhysicalMemoryAuthority>(
+            std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+        setup_lifetime = setup;
+        context = setup->claimMeasuredRuntimeContextStorage(resource(0, gpu, 1000u, 800u), 48u);
+    }
+    EXPECT_TRUE(setup_lifetime.expired());
+    EXPECT_TRUE(context.valid());
+    EXPECT_EQ(context.bytes(), 48u);
+    EXPECT_EQ(context.owner(), PhysicalMemoryOwner::NativeExecutionContext);
+    context = {};
+    EXPECT_FALSE(context.valid());
+}
+
+/** @test Actual allocator identity and a positive observed footprint are mandatory. */
+TEST(PhysicalMemoryAuthority, RuntimeContextAdmissionRejectsResourceSubstitution)
+{
+    const auto gpu = DeviceId::cuda(0);
+    PhysicalMemoryPlanBuilder builder;
+    builder.add(resource(0, gpu, 1000u, 800u), PhysicalMemoryOwner::NativeGraphExecutable, 100u);
+    PhysicalMemoryAuthority memory(
+        std::make_shared<PhysicalMemoryPlanAdmissionCertificate>(builder.build()), 0);
+    for (const auto invalid : {resource(1, gpu, 1000u, 800u),
+            resource(0, gpu, 999u, 800u),
+            resource(0, DeviceId::cpu(), 1000u, 800u)})
+        EXPECT_THROW(memory.claimMeasuredRuntimeContextStorage(invalid, 48u), std::invalid_argument);
+    EXPECT_THROW(memory.claimMeasuredRuntimeContextStorage(
+        resource(0, DeviceId::cuda(1), 1000u, 800u), 48u), std::out_of_range);
+    EXPECT_THROW(memory.claimMeasuredRuntimeContextStorage(resource(0, gpu, 1000u, 800u), 0u), std::invalid_argument);
 }
 
 TEST(PhysicalMemoryAuthority, ExclusiveSetupPlansShareOwnerMaximaAndKeepConcurrentCharges)
@@ -824,4 +928,86 @@ TEST(PhysicalMemoryAuthority,
     EXPECT_EQ(found->committed_new_bytes, kEnvelopeBytes);
     EXPECT_EQ(found->materialized_new_bytes, kEnvelopeBytes);
     EXPECT_TRUE(found->complete());
+}
+
+#include "CPUWeightSourceTransactionContract.inc"
+
+/** @test Each original rank emits each allocator once; retained and live bytes never become extra admitted bytes. */
+TEST(PhysicalMemoryAuthority, FinalCostEvidenceSeparatesAllocatorOwnerAndRetainedBytes)
+{
+    PhysicalMemoryPlanBuilder builder;
+    builder.add(resource(0,DeviceId::cpu(),20000,18000),PhysicalMemoryOwner::ImmutableTableStorage,800,200)
+        .add(resource(0,DeviceId::cpu(),20000,18000),PhysicalMemoryOwner::ImmutableLookupStaging,64)
+        .add(resource(0,DeviceId::rocm(0),20000,18000),PhysicalMemoryOwner::ImmutableTableStorage,1000,100)
+        .add(resource(1,DeviceId::cpu(),30000,27000),PhysicalMemoryOwner::ImmutableTableStorage,9000);
+    auto certificate=std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(builder.build());
+    PhysicalMemoryAuthority rank0(certificate,0),rank1(certificate,1);
+    auto ready=rank0.claimNewAllocation(DeviceId::cpu(),PhysicalMemoryOwner::ImmutableLookupStaging,32);
+    auto retained=rank0.adoptResidentAllocation(DeviceId::cpu(),PhysicalMemoryOwner::ImmutableTableStorage,200);
+    const auto before=rank0.rankAttestationSummary(true);
+    std::ostringstream resources0,owners0,resources1,owners1;
+    test::writeFinalPhysicalMemoryCostCSV(resources0,owners0,rank0,{"cell","original-source","shared-profile"});
+    test::writeFinalPhysicalMemoryCostCSV(resources1,owners1,rank1,{"cell","original-source","shared-profile"});
+    EXPECT_EQ(rank0.rankAttestationSummary(true),before);
+    const auto lines=[](const std::string& value){return std::count(value.begin(),value.end(),'\n');};
+    EXPECT_EQ(lines(resources0.str()),3);
+    EXPECT_EQ(lines(resources1.str()),2);
+    EXPECT_EQ(lines(owners0.str()),1+2*PhysicalMemoryBOM::ownerCount());
+    EXPECT_EQ(lines(owners1.str()),1+PhysicalMemoryBOM::ownerCount());
+    EXPECT_NE(resources0.str().find("\"CPU\",20000,18000,864,664,200\n"),std::string::npos);
+    EXPECT_NE(resources0.str().find("\"ROCm:0\",20000,18000,1000,900,100\n"),std::string::npos);
+    EXPECT_EQ(resources0.str().find(",30000,"),std::string::npos);
+    EXPECT_NE(resources1.str().find("\"CPU\",30000,27000,9000,9000,0\n"),std::string::npos);
+    EXPECT_EQ(resources1.str().find("ROCm"),std::string::npos);
+    EXPECT_NE(owners0.str().find("immutable_table_storage,800,600,200,0,200,0,"),std::string::npos);
+    EXPECT_NE(owners0.str().find("immutable_lookup_staging,64,64,0,32,0,32,"),std::string::npos);
+    EXPECT_EQ(certificate->plan().totalBytes(),864u+1000u+9000u);
+}
+
+/** @test CSV source/profile labels preserve commas, quotes and newlines without a second source identity. */
+TEST(PhysicalMemoryAuthority, FinalCostEvidenceQuotesLabelsAndRejectsMissingIdentityOrOutput)
+{
+    PhysicalMemoryPlanBuilder builder;
+    builder.add(resource(0,DeviceId::cpu(),1000,1000),PhysicalMemoryOwner::ImmutableTableStorage,100);
+    PhysicalMemoryAuthority memory(std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(builder.build()),0);
+    std::ostringstream resources,owners;
+    test::writeFinalPhysicalMemoryCostCSV(resources,owners,memory,{"cell,quoted","source\"path\nnext","profile"});
+    const std::string labels="\"cell,quoted\",\"source\"\"path\nnext\",\"profile\",0,";
+    EXPECT_NE(resources.str().find(labels),std::string::npos);
+    EXPECT_NE(owners.str().find(labels),std::string::npos);
+    EXPECT_THROW(test::writeFinalPhysicalMemoryCostCSV(resources,owners,memory,{"","source","profile"}),std::invalid_argument);
+    std::ostringstream failed;failed.setstate(std::ios::badbit);
+    EXPECT_THROW(test::writeFinalPhysicalMemoryCostCSV(failed,owners,memory,{"cell","source","profile"}),std::runtime_error);
+}
+
+/** @test Disjoint source/ready and terminal leases fill one exact final owner; partial/reserved backing cannot certify it. */
+TEST(PhysicalMemoryAuthority, SourceSubsetAndTerminalRequireCompleteFinalOwner)
+{
+    const auto cpu=DeviceId::cpu();
+    const auto category=PhysicalMemoryOwner::ImmutableLookupStaging;
+    PhysicalMemoryPlanBuilder builder;
+    builder.add(resource(0,cpu,10000,10000),category,2000,400);
+    auto certificate=std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(builder.build());
+    PhysicalMemoryAuthority memory(certificate,0);
+    EXPECT_THROW(test::requireCompleteFinalPhysicalMemoryOwner(memory,{0,cpu},category),std::logic_error);
+    auto retained=memory.adoptResidentAllocation(cpu,category,400);
+    auto source=memory.claimNewAllocation(cpu,category,500);
+    auto ready=memory.claimNewAllocation(cpu,category,300);
+    auto terminal=memory.reserveNewAllocations(cpu,category,800);
+    EXPECT_THROW(test::requireCompleteFinalPhysicalMemoryOwner(memory,{0,cpu},category),std::logic_error);
+    auto first=terminal.claimAllocation(400);
+    EXPECT_THROW(test::requireCompleteFinalPhysicalMemoryOwner(memory,{0,cpu},category),std::logic_error);
+    auto second=terminal.claimAllocation(400);
+    EXPECT_NO_THROW(test::requireCompleteFinalPhysicalMemoryOwner(memory,{0,cpu},category));
+    // The original subset==category predicate is false even for complete,
+    // correctly owned source+ready+terminal backing.
+    const auto rows=memory.rankAttestation();
+    const auto line=std::find_if(rows.begin(),rows.end(),[&](const auto& row){return row.owner==category;});
+    ASSERT_NE(line,rows.end());
+    EXPECT_EQ(line->materialized_new_bytes+line->adopted_resident_bytes,2000u);
+    EXPECT_NE(line->materialized_new_bytes+line->adopted_resident_bytes,source.bytes()+ready.bytes()+retained.bytes());
+    EXPECT_THROW(test::requireCompleteFinalPhysicalMemoryOwner(memory,{1,cpu},category),std::logic_error);
+    EXPECT_THROW(test::requireCompleteFinalPhysicalMemoryOwner(memory,{0,DeviceId::rocm(0)},category),std::logic_error);
+    first={};
+    EXPECT_THROW(test::requireCompleteFinalPhysicalMemoryOwner(memory,{0,cpu},category),std::logic_error);
 }

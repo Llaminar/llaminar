@@ -5,12 +5,11 @@
  * @date February 2026
  *
  * Owns all ncclComm_t communicators, CUDA streams for collectives, and
- * completion events. All NCCL operations (including ncclGroupStart/End)
- * execute on this single thread, ensuring proper threading semantics.
- *
- * This solves the threading mismatch where comms were created on worker
- * threads but used from the caller thread - NCCL requires all operations
- * on a communicator to happen from the same thread.
+ * completion events. Construction and host work queues use a coordinator
+ * thread. Captured participant-local operations record directly on their exact
+ * caller streams with consistent communicator order; they introduce no host
+ * queue or synchronization into retained generation graphs. An immutable
+ * topology profile owns communicator construction and channel admission.
  *
  * Usage:
  * @code
@@ -30,12 +29,18 @@
 
 #pragma once
 
+#include "collective/NativeCollectiveBytes.h"
+#include "collective/RankOrderedPeerPushOptIn.h"
+#include "planning/PhysicalMemoryAuthority.h"
+
 #include "ICollectiveCoordinator.h"
 #include "../ICollectiveBackend.h" // For CollectiveDataType, CollectiveOp
+#include "../backends/NCCLNetworkPolicy.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -44,6 +49,7 @@
 
 namespace llaminar2
 {
+    class CUDAPeerPushResources;
 
     /**
      * @brief Dedicated coordinator thread for NCCL collective operations
@@ -59,6 +65,8 @@ namespace llaminar2
     {
     public:
         NCCLCoordinator();
+        /** @brief Bind the original model's admitted CUDA P2P peer-push selection before communicator creation. */
+        explicit NCCLCoordinator(RankOrderedPeerPushRequest request);
         ~NCCLCoordinator() override;
 
         // Non-copyable, non-movable (owns thread state)
@@ -102,6 +110,9 @@ namespace llaminar2
          * collectives should be attempted.
          *
          * Thread-safe: can be called from any thread.
+         * Outer host callers create abort helpers within their admitted OpenMP
+         * partition; active OpenMP callers preserve their assigned mask.
+         * Construction restores the caller before joins and handle cleanup.
          */
         void abortCommunicators();
 
@@ -198,7 +209,8 @@ namespace llaminar2
             CollectiveDataType dtype,
             CollectiveOp op,
             const std::vector<CollectiveSidebandMultiOnStreamsOp> &sidebands,
-            const std::vector<void *> &streams);
+            const std::vector<void *> &streams,
+            const std::vector<NativeCollectiveRows> &live_rows = {});
 
         /**
          * @brief Enqueue an anchor-free sideband bundle as one NCCL group.
@@ -242,6 +254,82 @@ namespace llaminar2
                                            CollectiveDataType dtype, CollectiveOp op,
                                            int device_idx, void *stream);
 
+        /**
+         * @brief Record native sum/reduce-scatter without a coordinator-thread handoff.
+         * @param send_buf Read-only rank-major input, nranks*receive_count elements.
+         * @param recv_buf Disjoint local output of receive_count elements.
+         * @param receive_count Result elements per participant, not input capacity.
+         * @param dtype Exact native arithmetic type.
+         * @param device_idx Communicator coordinate of the calling participant.
+         * @param stream Exact non-null device stream, including during capture.
+         * @return Whether enqueue and its immediate runtime error checks succeeded.
+         *
+         * Every participant supplies the same collective sequence. This method
+         * switches to the actual physical device, attributes producer/enqueue
+         * errors locally, and performs no allocation or blocking synchronization.
+         */
+        bool reduceScatterSingleDeviceOnStream(
+            const void *send_buf, void *recv_buf, size_t receive_count,
+            CollectiveDataType dtype, int device_idx, void *stream);
+
+        /** @copydoc ICollectiveBackend::signalNativeCompletionAbort */
+        bool signalNativeCompletionAbort();
+
+        /** @copydoc ICollectiveBackend::nativeCompletionAuthority */
+        NativeCompletionAuthority nativeCompletionAuthority(int participant);
+
+        /** @copydoc ICollectiveBackend::nativeTransferBytesOnStream */
+        NativeCollectiveEnqueueResult nativeTransferBytesOnStream(void* payload,const NativeCollectiveBytes& bytes,
+            NativeByteEdge edge,int participant,void* stream);
+
+        /**
+         * @brief Record original fixed/prefix/slice bytes on a native rooted stream.
+         * @param send Original root source bank (unused contribution on receivers).
+         * @param receive Original participant-local destination bank.
+         * @param bytes Borrowed original communication metadata and admitted bounds.
+         * @param root Original communicator coordinate, never a device ordinal.
+         * @param participant Calling original communicator coordinate.
+         * @param stream Exact original producer/consumer stream.
+         * @return Successful native enqueue, with no host count read or fallback.
+         */
+        /** @copydoc ICollectiveBackend::nativeBroadcastBytesOnStream */
+        NativeCollectiveEnqueueResult nativeBroadcastBytesOnStream(const void* send, void* receive,
+            const NativeCollectiveBytes& bytes, int root, int participant, void* stream);
+
+        /** @copydoc ICollectiveBackend::rankOrderedResources */
+        std::vector<RankOrderedNativeResources> rankOrderedResources() const;
+        /** @return Whether this original communicator quoted the prepared CUDA direct peer-push transport. */
+        bool hasRankOrderedPeerPush() const noexcept { return !rank_ordered_resources_.empty(); }
+        /** @return Whether fused FP32-via-FP16 direct peer push is prepared and ready. */
+        bool supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept;
+        /** @copydoc ICollectiveBackend::allreduceFP32ViaFP16MultiOnStreams */
+        bool allreduceFP32ViaFP16MultiOnStreams(
+            const std::vector<void *> &buffers,
+            size_t count,
+            const std::vector<void *> &streams,
+            const std::vector<NativeCollectiveRows> &live_rows = {});
+        /** @copydoc ICollectiveBackend::allreduceFP32ViaFP16SingleDeviceOnStream */
+        bool allreduceFP32ViaFP16SingleDeviceOnStream(
+            void *buffer,
+            size_t count,
+            const NativeCollectiveRows *live_rows,
+            int device_idx,
+            void *stream);
+        /** @copydoc ICollectiveBackend::prepareRankOrderedResources */
+        bool prepareRankOrderedResources(const std::shared_ptr<PhysicalMemoryAuthority> &memory);
+        /** @brief Retire the original model's CUDA peer attachment after its graph owner releases all readers. */
+        void retireRankOrderedAttachmentAfterGraphRelease() noexcept;
+        /** @copydoc ICollectiveBackend::rankOrderedFP32OnStream */
+        bool rankOrderedFP32OnStream(const void *send, void *banks, void *output,
+            const NativeCollectiveRows &rows, int participant, void *stream);
+
+        /** @copydoc ICollectiveBackend::nativeRowsOnStream */
+        bool nativeRowsOnStream(
+            NativeRowCollective operation, const void *send, void *receive,
+            const NativeCollectiveRows &rows, CollectiveDataType dtype,
+            CollectiveOp reduction, int participant, void *stream,
+            unsigned long long *payload_bytes = nullptr);
+
         bool allgatherSingleDeviceOnStream(const void *send_buf,
                                            void *recv_buf,
                                            size_t send_count,
@@ -256,6 +344,35 @@ namespace llaminar2
                                            int root,
                                            int device_idx,
                                            void *stream);
+
+        bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept;
+        bool broadcastFP32ViaFP16SingleDeviceOnStream(const void *send_buf,
+                                                      void *recv_buf,
+                                                      size_t count,
+                                                      int root,
+                                                      int device_idx,
+                                                      void *stream);
+        bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept;
+        bool exportPeerPushBinding(int device_idx, struct PeerPushBinding &out_binding) const noexcept;
+        bool peerPushReduceScatterRowsSingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr);
+        bool peerPushAllGatherRowsFP32SingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr);
+        bool peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr);
 
         /**
          * @brief Reduce one participant's device buffer to a fixed root on the
@@ -301,6 +418,12 @@ namespace llaminar2
                                      CollectiveDataType dtype,
                                      int root,
                                      const std::vector<void *> &streams);
+
+        bool supportsPackedBroadcastSingleDeviceOnStream() const noexcept;
+        bool broadcastPackedSingleDeviceOnStream(const PeerPushPackedBroadcastPacket &packet,
+                                                 int root,
+                                                 int device_idx,
+                                                 void *stream);
 
         /**
          * @brief Allgather across all local GPUs
@@ -433,6 +556,9 @@ namespace llaminar2
          */
         int numDevices() const { return num_devices_; }
 
+        /** @return Frozen construction profile; observations never alter an existing communicator. */
+        NCCLCommunicatorPolicy communicatorPolicy() const noexcept { return communicator_policy_; }
+
         /**
          * @brief Get device ordinal for a local device index
          * @param device_idx Local device index (0 to num_devices-1)
@@ -495,11 +621,19 @@ namespace llaminar2
         // State
         std::vector<int> device_ordinals_;
         int num_devices_ = 0;
+        NCCLCommunicatorPolicy communicator_policy_; ///< Owns immutable communicator tuning identity.
         std::atomic<bool> initialized_{false};
         std::string last_error_;
 
         // NCCL state (owned by coordinator thread)
         // Stored as void* to avoid including nccl.h in public header
+        RankOrderedPeerPushRequest rank_ordered_request_ = RankOrderedPeerPushRequest::Disabled;
+        bool rank_ordered_push_selected_ = false;
+        std::vector<RankOrderedNativeResources> rank_ordered_resources_;
+        struct RankOrderedAttachment;
+        std::unique_ptr<RankOrderedAttachment> rank_ordered_attachment_;
+        enum class RankOrderedPreparationState { Unselected, Quoted, Preparing, Ready, Failed, Retired };
+        RankOrderedPreparationState rank_ordered_state_ = RankOrderedPreparationState::Unselected;
         std::vector<void *> comms_;             // ncclComm_t[]
         std::vector<void *> streams_;           // cudaStream_t[] - one per device
         std::vector<void *> completion_events_; // cudaEvent_t[] - signaled after each collective

@@ -1,455 +1,19 @@
 /**
  * @file MoEExpertComputeStage.cpp
- * @brief Implements routed MoE, shared-expert, and shared-gate compute stages.
- *
- * The stages in this file preserve the model's routing arithmetic while
- * selecting the backend-native execution contract.  In particular, CPU
- * NativeVNNI expert projections consume the canonical Q8_1 representation of
- * the hidden rows.  Ordinary CPU graphs receive that representation from the
- * router stage, whereas graph-native heterogeneous ExpertOverlay participants
- * receive FP32 rows through a sparse transport boundary and must explicitly
- * publish the identical Q8_1 rows before either serial or grouped expert
- * execution begins.
+ * @brief MoEExpertComputeStage core lifecycle, trace authority, and primary execution paths.
  */
-
-#include "MoEExpertComputeStage.h"
-#include "MoEDeviceRebalanceStage.h"
-#include "../ComputeStageUtils.h"
-#include "../../../backends/GPUDeviceContextPool.h"
-#include "../../../backends/IWorkerGPUContext.h"
-#include "../../../collective/ILocalTPContext.h"
-#include "../../../collective/IGlobalTPContext.h"
-#include "../../../execution/moe/CanonicalMoERouteRecord.h"
-#include "../../../execution/moe/DecodeExpertHistogram.h"
-#include "../../../execution/moe/DeviceMoEExpertDescriptorBuilder.h"
-#include "../../../execution/moe/ExpertWeightTransfer.h"
-#include "../../../execution/moe/ExpertWeightPayloadProvider.h"
-#include "../../../execution/moe/MoEExpertWeightService.h"
-#include "../../../execution/moe/MoEOverlayNodeLocalRouteExchange.h"
-#include "../../../execution/moe/MoEOverlayNodeLocalRankBatchTransport.h"
-#include "../../../execution/moe/MoEWorkspaceRequirements.h"
-#include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
-#include "../../../execution/local_execution/device/DeviceWorkspaceManager.h"
-#include "../../../execution/local_execution/device/WorkspaceDescriptor.h"
-#include "../../../interfaces/IWorkspaceConsumer.h"
-#include "../../../tensors/Tensors.h"
-#include "../../../tensors/BlockStructures.h"
-#include "../../../transfer/TransferEngine.h"
-#include "../../../kernels/KernelFactory.h"
-#include "../../../kernels/IMoEKernel.h"
-#include "../../../kernels/cpu/moe/CPUMoEKernel.h"
-#include "../../../kernels/cpu/moe/CPUCanonicalRouteReducer.h"
-#include "../../../kernels/cpu/gemm/CPUNativeVNNIGemmKernel.h"
-#include "../../../kernels/cpu/primitives/VectorPrimitives.h"
-#include "../../../kernels/cpu/primitives/SwiGLUPrimitives.h"
-#include "../../../loaders/PreparedWeightStore.h"
-#include "../../../backends/BackendManager.h"
-#include "../../../utils/Assertions.h"
-#include "../../../utils/DebugEnv.h"
-#include "../../../utils/Logger.h"
-#include "../../../utils/OpenMPUtils.h"
-#include "../../../utils/PerfStatsCollector.h"
-#include <mpi.h>
-
-#ifdef HAVE_CUDA
-#include "../../../kernels/cuda/ops/CUDARowSelectKernels.h"
-#endif
-
-#ifdef HAVE_ROCM
-#include "../../../kernels/rocm/ops/ROCmRowSelectKernels.h"
-#endif
-
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <cstdlib>
-#include <cstring>
-#include <cmath>
-#include <iomanip>
-#include <initializer_list>
-#include <iterator>
-#include <limits>
-#include <numeric>
-#include <sstream>
-#include <typeindex>
-#include <type_traits>
-#include <unordered_set>
-#include <utility>
-#include <vector>
+#include "MoEExpertComputeStageInternal.h"
 
 namespace llaminar2
 {
-    // Alias for fully-qualified KernelFactory access
-    using KernelFactory = llaminar::v2::kernels::KernelFactory;
-    using cpu::native_vnni::CPUNativeVNNIGemmKernel;
-
-    namespace
+    namespace mec_detail
     {
-        /**
-         * @brief Create host-owned scratch for CPU-only execution.
-         *
-         * GPU scratch must come from BufferArena or DeviceWorkspaceManager so
-         * its address and lifetime are fixed before graph capture. Throwing
-         * here turns any legacy per-stage GPU scratch construction into an
-         * immediate architecture violation instead of a hidden device allocation.
-         */
-        std::shared_ptr<FP32Tensor> makeScratchFP32(
-            size_t rows, size_t cols, DeviceId device)
-        {
-            if (device.is_gpu())
-            {
-                throw std::logic_error(
-                    "GPU MoE scratch must be graph/workspace owned before execution");
-            }
-            return std::make_shared<FP32Tensor>(
-                std::vector<size_t>{rows, cols});
-        }
-
-        const char *perfBool(bool value)
-        {
-            return value ? "true" : "false";
-        }
-
-        std::string prefillLLEPWorkspaceBufferName(
-            const char *base_name,
-            const std::string &workspace_name)
-        {
-            return MoEDeviceRebalanceStage::workspaceBufferName(
-                base_name,
-                workspace_name.empty()
-                    ? std::string("moe_prefill_llep_transfer")
-                    : workspace_name);
-        }
-
-        /**
-         * @brief Build a layer-owned publication-buffer name for prefill LLEP.
-         *
-         * The large plan and payload arenas deliberately use two rolling lanes
-         * because allocating an expert-payload arena per model layer would
-         * consume several GiB. Their reuse is ordered by explicit per-layer
-         * compute-ready and transfer-done events. Status records are different:
-         * they are tiny publication objects consumed by the route-assignment
-         * gate immediately after apply. Giving those records layer identity
-         * makes it structurally impossible for a later layer using the same
-         * bulk lane to replace an earlier layer's completion verdict.
-         *
-         * @param base_name      Stable workspace-buffer family name.
-         * @param workspace_name Bulk transfer-lane identity.
-         * @param layer_idx      Model layer that owns the publication record.
-         * @return A deterministic workspace name unique to the layer.
-         * @throws std::invalid_argument when @p layer_idx is negative.
-         */
-        std::string prefillLLEPLayerPublicationBufferName(
-            const char *base_name,
-            const std::string &workspace_name,
-            int layer_idx)
-        {
-            if (layer_idx < 0)
-            {
-                throw std::invalid_argument(
-                    "Prefill LLEP publication buffers require a concrete layer index");
-            }
-            std::string layer_workspace =
-                workspace_name.empty()
-                    ? std::string("moe_prefill_llep_transfer")
-                    : workspace_name;
-            layer_workspace += ":publication_layer=";
-            layer_workspace += std::to_string(layer_idx);
-            return MoEDeviceRebalanceStage::workspaceBufferName(
-                base_name,
-                layer_workspace);
-        }
-
-        uint32_t boundedU32(size_t value)
-        {
-            return static_cast<uint32_t>(
-                std::min<size_t>(
-                    value,
-                    static_cast<size_t>(std::numeric_limits<uint32_t>::max())));
-        }
-
-        bool tracePrefillLLEPStatusEnabled()
-        {
-            return !DebugEnv::isFalseyEnv("LLAMINAR_MOE_LLEP_PREFILL_STATUS_TRACE");
-        }
-
-        /**
-         * @brief Check whether runtime prefill assignment tracing is enabled.
-         *
-         * The assignment trace is an explicit diagnostic hook for prefix-cache
-         * and LLEP parity work.  Normal inference must never pay for these host
-         * copies or synchronizations; when the environment flag is enabled, the
-         * trace becomes part of the requested diagnostic contract and failures
-         * are reported as hard errors.
-         */
-        bool tracePrefillAssignmentEnabled()
-        {
-            return !DebugEnv::isFalseyEnv("LLAMINAR_MOE_PREFILL_ASSIGNMENT_TRACE");
-        }
-
-        /**
-         * @brief Check the optional layer filter for assignment tracing.
-         *
-         * Set LLAMINAR_MOE_PREFILL_ASSIGNMENT_TRACE_LAYER=<layer> to keep the
-         * diagnostic focused on the first divergent layer.  When the variable is
-         * absent or empty, every layer is traced.
-         */
-        bool tracePrefillAssignmentLayerMatches(int layer_idx)
-        {
-            const char *value = DebugEnv::envValue("LLAMINAR_MOE_PREFILL_ASSIGNMENT_TRACE_LAYER");
-            if (!value || value[0] == '\0')
-                return true;
-            char *end = nullptr;
-            const long requested = std::strtol(value, &end, 10);
-            return end && *end == '\0' && requested == static_cast<long>(layer_idx);
-        }
-
-        /**
-         * @brief Check the optional semantic-checkpoint filter for assignment tracing.
-         *
-         * The full assignment trace intentionally synchronizes the observed GPU
-         * stream so copied diagnostics are complete before the host hashes them.
-         * That synchronization can hide an ordering race when every checkpoint is
-         * enabled at once. Set
-         * `LLAMINAR_MOE_PREFILL_ASSIGNMENT_TRACE_CHECKPOINT=<tag>` to observe one
-         * exact checkpoint while leaving all preceding producer/consumer edges
-         * asynchronous. Supported tags are the stage tags passed to
-         * tracePrefillAssignmentRuntime(), plus `before_group` and
-         * `after_pipeline`. An absent or empty value preserves the comprehensive
-         * trace used by ordinary diagnostics.
-         *
-         * @param tag Semantic checkpoint about to be observed.
-         * @return true when this checkpoint should execute its diagnostic work.
-         */
-        bool tracePrefillAssignmentCheckpointMatches(const char *tag)
-        {
-            const char *value =
-                DebugEnv::envValue("LLAMINAR_MOE_PREFILL_ASSIGNMENT_TRACE_CHECKPOINT");
-            if (!value || value[0] == '\0')
-                return true;
-            return tag && std::strcmp(value, tag) == 0;
-        }
-
-        /**
-         * @brief Add a byte range to a deterministic FNV-1a diagnostic hash.
-         */
-        uint64_t updateTraceHash(uint64_t hash, const void *data, size_t bytes)
-        {
-            constexpr uint64_t kFnvPrime = 1099511628211ULL;
-            const auto *raw = static_cast<const uint8_t *>(data);
-            for (size_t i = 0; i < bytes; ++i)
-            {
-                hash ^= static_cast<uint64_t>(raw[i]);
-                hash *= kFnvPrime;
-            }
-            return hash;
-        }
-
-        /**
-         * @brief Return a deterministic FNV-1a hash for a contiguous vector.
-         */
-        template <typename T>
-        uint64_t hashTraceVector(const std::vector<T> &values)
-        {
-            constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
-            if (values.empty())
-                return kFnvOffset;
-            return updateTraceHash(
-                kFnvOffset,
-                values.data(),
-                values.size() * sizeof(T));
-        }
-
-        /**
-         * @brief Hash a vector<bool> without relying on its packed proxy layout.
-         */
-        uint64_t hashTraceBoolVector(const std::vector<bool> &values)
-        {
-            constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
-            uint64_t hash = kFnvOffset;
-            for (bool value : values)
-            {
-                const uint8_t byte = value ? 1u : 0u;
-                hash = updateTraceHash(hash, &byte, sizeof(byte));
-            }
-            return hash;
-        }
-
-        /**
-         * @brief Allocate a monotonically increasing diagnostic sequence id.
-         *
-         * Prefix-restore parity runs build several independent graph instances
-         * in one process.  A per-process sequence number makes it possible to
-         * line up split, cached, and restored suffix prefill events without
-         * relying on pointer values or thread interleaving.
-         */
         uint64_t nextPrefillAssignmentTraceSequence()
         {
             static std::atomic<uint64_t> sequence{0};
             return sequence.fetch_add(1, std::memory_order_relaxed) + 1u;
         }
 
-        /**
-         * @brief Hash semantic placement fields without including raw pointers.
-         *
-         * The full/cached parity harness creates independent model instances, so
-         * descriptor addresses naturally differ.  This hash intentionally keeps
-         * only portable placement and matrix metadata: ownership, residency,
-         * local-compute state, quantized matrix shape, and codebook identity.
-         */
-        uint64_t hashPlacementBankSemantics(
-            const DeviceMoELayerRuntime &runtime,
-            uint32_t expert_limit)
-        {
-            constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
-            uint64_t hash = kFnvOffset;
-            if (runtime.active_bank > 1u)
-                return updateTraceHash(hash, &runtime.active_bank, sizeof(runtime.active_bank));
-
-            const auto &bank = runtime.banks[runtime.active_bank];
-            const uint32_t count =
-                std::min<uint32_t>(
-                    std::min<uint32_t>(expert_limit, runtime.expert_count),
-                    kDeviceMoEMaxExperts);
-            hash = updateTraceHash(hash, &runtime.active_bank, sizeof(runtime.active_bank));
-            hash = updateTraceHash(hash, &runtime.active_epoch, sizeof(runtime.active_epoch));
-            hash = updateTraceHash(hash, &runtime.participant_id, sizeof(runtime.participant_id));
-            hash = updateTraceHash(hash, &runtime.participant_count, sizeof(runtime.participant_count));
-            hash = updateTraceHash(hash, &count, sizeof(count));
-            for (uint32_t expert = 0; expert < count; ++expert)
-            {
-                const auto &desc = bank.experts[expert];
-                hash = updateTraceHash(hash, &desc.logical_expert_id, sizeof(desc.logical_expert_id));
-                hash = updateTraceHash(hash, &desc.owner_participant, sizeof(desc.owner_participant));
-                hash = updateTraceHash(hash, &desc.local_slot, sizeof(desc.local_slot));
-                hash = updateTraceHash(hash, &desc.flags, sizeof(desc.flags));
-                hash = updateTraceHash(hash, &bank.local_compute_mask[expert], sizeof(bank.local_compute_mask[expert]));
-                hash = updateTraceHash(hash, &bank.replica_role[expert], sizeof(bank.replica_role[expert]));
-                hash = updateTraceHash(hash, &bank.resident_participant_mask[expert], sizeof(bank.resident_participant_mask[expert]));
-
-                const std::array<DeviceNativeVNNIMatrixDesc, 3> matrices = {
-                    desc.gate, desc.up, desc.down};
-                for (const auto &matrix : matrices)
-                {
-                    const uint8_t payload_present = matrix.payload ? 1u : 0u;
-                    const uint8_t scales_present = matrix.scales ? 1u : 0u;
-                    const uint8_t mins_present = matrix.mins ? 1u : 0u;
-                    const uint8_t emins_present = matrix.emins ? 1u : 0u;
-                    hash = updateTraceHash(hash, &payload_present, sizeof(payload_present));
-                    hash = updateTraceHash(hash, &scales_present, sizeof(scales_present));
-                    hash = updateTraceHash(hash, &mins_present, sizeof(mins_present));
-                    hash = updateTraceHash(hash, &emins_present, sizeof(emins_present));
-                    hash = updateTraceHash(hash, &matrix.n, sizeof(matrix.n));
-                    hash = updateTraceHash(hash, &matrix.k, sizeof(matrix.k));
-                    hash = updateTraceHash(hash, &matrix.blocks_per_row, sizeof(matrix.blocks_per_row));
-                    hash = updateTraceHash(hash, &matrix.codebook_id, sizeof(matrix.codebook_id));
-                }
-            }
-            return hash;
-        }
-
-        /**
-         * @brief Hash the fixed-topology prepared expert descriptor surface.
-         *
-         * The fixed prefill path bypasses DeviceMoERuntimeTable grouping and
-         * exports descriptors directly from the stage-owned prepared GEMM
-         * engines.  Prefix restore bugs can therefore leave the runtime table
-         * and expert masks identical while the underlying prepared engines point
-         * at different active slots.  This diagnostic hash records both the
-         * portable matrix metadata and the device pointer identities so that the
-         * parity harness can separate placement drift from residency drift.
-         */
-        uint64_t hashPreparedExpertDescriptorSurface(
-            const std::vector<int> &expert_ids,
-            const std::vector<ITensorGemm *> &gate_gemm,
-            const std::vector<ITensorGemm *> &up_gemm,
-            const std::vector<ITensorGemm *> &down_gemm)
-        {
-            constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
-            uint64_t hash = kFnvOffset;
-            auto hash_one = [&](ITensorGemm *gemm)
-            {
-                const uint8_t present = gemm ? 1u : 0u;
-                hash = updateTraceHash(hash, &present, sizeof(present));
-                if (!gemm)
-                    return;
-
-                DeviceNativeVNNIMatrixDesc desc{};
-                const bool exported = gemm->exportNativeVNNIMatrixDesc(desc) && desc.valid();
-                const uint8_t exported_byte = exported ? 1u : 0u;
-                hash = updateTraceHash(hash, &exported_byte, sizeof(exported_byte));
-                if (!exported)
-                    return;
-
-                const uintptr_t payload = reinterpret_cast<uintptr_t>(desc.payload);
-                const uintptr_t scales = reinterpret_cast<uintptr_t>(desc.scales);
-                const uintptr_t mins = reinterpret_cast<uintptr_t>(desc.mins);
-                const uintptr_t emins = reinterpret_cast<uintptr_t>(desc.emins);
-                hash = updateTraceHash(hash, &payload, sizeof(payload));
-                hash = updateTraceHash(hash, &scales, sizeof(scales));
-                hash = updateTraceHash(hash, &mins, sizeof(mins));
-                hash = updateTraceHash(hash, &emins, sizeof(emins));
-                hash = updateTraceHash(hash, &desc.n, sizeof(desc.n));
-                hash = updateTraceHash(hash, &desc.k, sizeof(desc.k));
-                hash = updateTraceHash(hash, &desc.blocks_per_row, sizeof(desc.blocks_per_row));
-                hash = updateTraceHash(hash, &desc.codebook_id, sizeof(desc.codebook_id));
-            };
-
-            for (int expert_id : expert_ids)
-            {
-                hash = updateTraceHash(hash, &expert_id, sizeof(expert_id));
-                const size_t idx = static_cast<size_t>(std::max(0, expert_id));
-                hash_one(expert_id >= 0 && idx < gate_gemm.size() ? gate_gemm[idx] : nullptr);
-                hash_one(expert_id >= 0 && idx < up_gemm.size() ? up_gemm[idx] : nullptr);
-                hash_one(expert_id >= 0 && idx < down_gemm.size() ? down_gemm[idx] : nullptr);
-            }
-            return hash;
-        }
-
-        /**
-         * @brief Copy a GPU runtime buffer to host for an enabled diagnostic.
-         */
-        bool copyTraceBuffer(
-            IBackend *backend,
-            DeviceId device,
-            void *stream,
-            const void *device_ptr,
-            void *host_ptr,
-            size_t bytes,
-            const char *field_name)
-        {
-            if (bytes == 0)
-                return true;
-            if (!backend || !stream || !device_ptr || !host_ptr)
-            {
-                LOG_ERROR("[MoEExpertComputeStage] prefill assignment trace missing buffer"
-                          << " device=" << device.to_string()
-                          << " field=" << (field_name ? field_name : "<null>")
-                          << " backend=" << static_cast<void *>(backend)
-                          << " stream=" << stream
-                          << " device_ptr=" << device_ptr
-                          << " host_ptr=" << host_ptr);
-                return false;
-            }
-            return backend->deviceToHostOnStream(
-                host_ptr,
-                device_ptr,
-                bytes,
-                device.toKernelDeviceIndex(),
-                stream);
-        }
-
-        /**
-         * @brief Trace the semantic runtime state around grouped prefill assignment.
-         *
-         * This diagnostic is deliberately stage-level instead of CUDA-only: it
-         * observes the graph contract after each semantic step
-         * (group -> plan -> assign -> regroup -> execute) and works for CUDA and
-         * ROCm through the shared backend copy API.  It never runs unless
-         * LLAMINAR_MOE_PREFILL_ASSIGNMENT_TRACE is set; with the flag set, copy
-         * or contract failures return false so parity runs fail clearly.
-         */
         bool tracePrefillAssignmentRuntime(
             IBackend *backend,
             DeviceId device,
@@ -945,201 +509,8 @@ namespace llaminar2
                      << " changed_layers=" << host_apply_status.changed_layers);
             return true;
         }
+    } // namespace mec_detail
 
-        /**
-         * @brief Execute the mandatory fused SwiGLU plus down projection.
-         *
-         * Every production backend and weight format must implement this grouped
-         * operation. Returning false is a hard execution failure; changing the
-         * arithmetic to a separate activation and GEMM would violate both the
-         * decode-equivalence and economy contracts.
-        */
-        bool fusedSwigluDown(
-            const IComputeStage &producer_stage,
-            FP32Tensor *gate_tensor, FP32Tensor *up_tensor, TensorBase *output,
-            ITensorGemm *down_gemm,
-            int m, int n, int intermediate,
-            DeviceWorkspaceManager *workspace)
-        {
-            const bool ok = down_gemm->multiply_tensor_with_fused_swiglu(
-                    gate_tensor, up_tensor, output,
-                    m, n, intermediate,
-                    1.0f, 0.0f,
-                    workspace);
-            if (!ok)
-            {
-                LOG_ERROR(
-                    "[MoEExpertComputeStage] Mandatory fused SwiGLU/down "
-                    "implementation failed on "
-                    << producer_stage.device().to_string());
-                return false;
-            }
-            if (producer_stage.device().is_gpu())
-                producer_stage.gpuExecution().publish(output);
-            return true;
-        }
-
-        bool supportsGroupedPrefillExecutionBackend(DeviceId device)
-        {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-            (void)device;
-            return false;
-#else
-#if defined(HAVE_ROCM)
-            if (device.is_rocm())
-                return true;
-#endif
-#if defined(HAVE_CUDA)
-            if (device.is_cuda())
-                return true;
-#endif
-            return false;
-#endif
-        }
-
-        bool supportsGroupedPrefillGraphCaptureBackend(DeviceId device)
-        {
-            return supportsGroupedPrefillExecutionBackend(device);
-        }
-
-        bool supportsDeviceRoutedDecodeGraphCaptureBackend(DeviceId device)
-        {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-            (void)device;
-            return false;
-#else
-            const auto &rocm = debugEnv().rocm;
-            if (!rocm.moe_grouped_decode || !rocm.moe_device_routed_decode)
-                return false;
-#if defined(HAVE_ROCM)
-            if (device.is_rocm())
-                return true;
-#endif
-#if defined(HAVE_CUDA)
-            if (device.is_cuda())
-                return true;
-#endif
-            return false;
-#endif
-        }
-
-        using VerifierKernelModeScopePtr =
-            std::unique_ptr<ITensorGemm::VerifierKernelModeScope>;
-
-        void appendVerifierDecodeEquivalentScope(
-            ITensorGemm *kernel,
-            std::vector<VerifierKernelModeScopePtr> &scopes,
-            std::unordered_set<std::type_index> &scoped_backend_types)
-        {
-            if (!kernel)
-                return;
-            const std::type_index backend_type(typeid(*kernel));
-            if (scoped_backend_types.find(backend_type) != scoped_backend_types.end())
-                return;
-            if (auto scope = kernel->beginVerifierDecodeEquivalentScope())
-            {
-                scoped_backend_types.insert(backend_type);
-                scopes.emplace_back(std::move(scope));
-            }
-        }
-
-        /**
-         * @brief Enter backend verifier modes for every GEMM used by a stage.
-         *
-         * Verifier replay can publish rows into live MTP/KV/GDN state, so stage
-         * code must not know or guess backend-specific switches.  Instead it
-         * asks each GEMM engine for an optional verifier mode scope.  CUDA and
-         * ROCm use this to select generated small-M dispatch policies that are
-         * reproducible against serial decode; CPU currently returns no scope.
-         */
-        std::vector<VerifierKernelModeScopePtr> beginVerifierDecodeEquivalentScopes(
-            std::initializer_list<ITensorGemm *> kernels)
-        {
-            std::vector<VerifierKernelModeScopePtr> scopes;
-            std::unordered_set<std::type_index> scoped_backend_types;
-            scopes.reserve(kernels.size());
-            for (ITensorGemm *kernel : kernels)
-                appendVerifierDecodeEquivalentScope(kernel, scopes, scoped_backend_types);
-            return scopes;
-        }
-
-        /**
-         * @brief True when GPU kernels can consume explicit routing tensors.
-         *
-         * Snapshot-enabled parity drains tensor outputs after captured replay.
-         * The underlying CUDA/ROCm grouped `FromRouting` kernels are the
-         * correct execution path whenever an M=1 decode lane binds a
-         * device-owned routing tensor that has no reliable host mirror.
-         */
-        bool supportsDeviceRoutingTensorDecodeExecutionBackend(DeviceId device)
-        {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-            (void)device;
-            return false;
-#else
-            const auto &rocm = debugEnv().rocm;
-            if (!rocm.moe_grouped_decode || !rocm.moe_device_routed_decode)
-                return false;
-#if defined(HAVE_ROCM)
-            if (device.is_rocm())
-                return true;
-#endif
-#if defined(HAVE_CUDA)
-            if (device.is_cuda())
-                return true;
-#endif
-            return false;
-#endif
-        }
-
-        bool shouldUseSharedExpertGroupedDecode(DeviceId device)
-        {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-            (void)device;
-            return false;
-#else
-#if defined(HAVE_CUDA)
-            if (device.is_cuda())
-            {
-                /*
-                 * CUDA keeps the shared-expert decode shortcut enabled once
-                 * its pointer-array metadata is workspace-backed.  The warmup
-                 * run uploads stable per-stage pointer arrays into graph-owned
-                 * slots; capture then replays kernels that reference those
-                 * immutable slots instead of kernel-scoped device allocation pools.
-                 */
-                return true;
-            }
-#endif
-#if defined(HAVE_ROCM)
-            if (device.is_rocm())
-            {
-                /*
-                 * ROCm shared-expert decode must use the same grouped table
-                 * descriptor family as M=2..4 verifier table-prefill.  Keeping
-                 * the old opt-in dense decode path creates two valid-looking
-                 * production contracts whose FP32 reductions differ by a few
-                 * ulps; those ulps are enough to flip later MoE routing.  The
-                 * grouped table route is therefore a hard production
-                 * requirement, not a debug-advertised capability.
-                 */
-                return true;
-            }
-#endif
-            return false;
-#endif
-        }
-
-        bool supportsSharedExpertGroupedDecodeGraphCaptureBackend(DeviceId device)
-        {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-            (void)device;
-            return false;
-#else
-            return shouldUseSharedExpertGroupedDecode(device);
-#endif
-        }
-    } // anonymous namespace
 
     CPUGroupedMoESerialWorkspace::InvocationLease::~InvocationLease()
     {
@@ -1172,180 +543,58 @@ namespace llaminar2
         owner_ = nullptr;
     }
 
+    CPUGroupedMoESerialWorkspace::StorageLayout
+    CPUGroupedMoESerialWorkspace::storageLayout(const Config &config)
+    {
+        // The admitted enclosing declaration owns physical placement and
+        // initialization. Rebuild every execution extent independently while
+        // retaining that exact policy; a default heap declaration would differ
+        // from the original NUMA fragment even when all logical widths match.
+        const auto placement = config.declared_storage
+            ? config.declared_storage->batch.placement() : CPUStoragePlacement::local();
+        const auto initialization = config.declared_storage
+            ? config.declared_storage->batch.initialization() : CPUStorageInitialization::Zero;
+        return StorageLayout::declare(config.row_capacity, config.d_model,
+            config.expert_intermediate, config.num_experts, config.routing_top_k, config.device_id,
+            placement, initialization);
+    }
+
     size_t CPUGroupedMoESerialWorkspace::plannedAllocationBytes(const Config &config)
     {
-        if (config.row_capacity == 0 || config.d_model <= 0 ||
-            config.expert_intermediate <= 0 || config.num_experts <= 0 ||
-            config.routing_top_k <= 0 || config.routing_top_k > config.num_experts)
-            throw std::invalid_argument("CPU grouped-MoE workspace requires positive geometry");
-        const auto multiply = [](size_t a, size_t b)
-        {
-            if (a && b > std::numeric_limits<size_t>::max() / a)
-                throw std::overflow_error("CPU grouped-MoE workspace byte product overflow");
-            return a * b;
-        };
-        const auto add = [](size_t a, size_t b)
-        {
-            if (b > std::numeric_limits<size_t>::max() - a)
-                throw std::overflow_error("CPU grouped-MoE workspace byte sum overflow");
-            return a + b;
-        };
-        const size_t rows = config.row_capacity;
-        const size_t routes = multiply(rows, static_cast<size_t>(config.routing_top_k));
-        if (routes > static_cast<size_t>(std::numeric_limits<int>::max()))
-            throw std::overflow_error("CPU grouped-MoE workspace route capacity exceeds int");
-        const size_t hidden = static_cast<size_t>(config.d_model);
-        const size_t intermediate = static_cast<size_t>(config.expert_intermediate);
-        const size_t hidden_blocks = (hidden + Q8_1Block::BLOCK_SIZE - 1u) / Q8_1Block::BLOCK_SIZE;
-        const size_t intermediate_blocks = (intermediate + Q8_1Block::BLOCK_SIZE - 1u) / Q8_1Block::BLOCK_SIZE;
-        // Batch input plus gate/up/out and the independent floating route output.
-        const size_t fp32_elements = add(multiply(rows, hidden),
-            multiply(routes, add(multiply(2u, hidden), multiply(2u, intermediate))));
-        // Transported router/SwiGLU rows and the kernel's own router publication.
-        const size_t q8_blocks = add(multiply(routes, add(hidden_blocks, intermediate_blocks)),
-                                    multiply(rows, hidden_blocks));
-        return add(multiply(fp32_elements, sizeof(float)), multiply(q8_blocks, sizeof(Q8_1Block)));
+        const auto authored = storageLayout(config);
+        if (config.declared_storage && *config.declared_storage != authored)
+            throw std::logic_error("CPU grouped-MoE declared storage differs from execution geometry");
+        return config.declared_storage ? config.declared_storage->physicalBytes() : authored.physicalBytes();
     }
 
     CPUGroupedMoESerialWorkspace::CPUGroupedMoESerialWorkspace(Config config)
-        : row_capacity_(config.row_capacity),
-          d_model_(config.d_model),
-          expert_intermediate_(config.expert_intermediate),
-          num_experts_(config.num_experts),
+        : row_capacity_(config.row_capacity), d_model_(config.d_model),
+          expert_intermediate_(config.expert_intermediate), num_experts_(config.num_experts),
           routing_top_k_(config.routing_top_k),
-          debug_name_(config.debug_name.empty()
-                          ? "cpu_grouped_moe_serial_workspace"
-                          : std::move(config.debug_name))
+          debug_name_(config.debug_name.empty() ? "cpu_grouped_moe_serial_workspace" : config.debug_name)
     {
-        // The allocation owner and preflight consume this same payload contract.
-        const size_t planned_bytes = plannedAllocationBytes(config);
-        if (row_capacity_ == 0 || d_model_ <= 0 ||
-            expert_intermediate_ <= 0 || num_experts_ <= 0 ||
-            routing_top_k_ <= 0 || routing_top_k_ > num_experts_)
-        {
-            throw std::invalid_argument(
-                "CPU grouped-MoE serial workspace requires complete positive geometry");
-        }
-        const auto checked_multiply = [](size_t left,
-                                         size_t right,
-                                         const char *what)
-        {
-            if (left != 0u &&
-                right > std::numeric_limits<size_t>::max() / left)
-            {
-                throw std::overflow_error(
-                    std::string("CPU grouped-MoE serial workspace overflow sizing ") +
-                    what);
-            }
-            return left * right;
-        };
-        const auto checked_add = [](size_t left,
-                                    size_t right,
-                                    const char *what)
-        {
-            if (right > std::numeric_limits<size_t>::max() - left)
-            {
-                throw std::overflow_error(
-                    std::string("CPU grouped-MoE serial workspace overflow summing ") +
-                    what);
-            }
-            return left + right;
-        };
-
-        route_capacity_ = checked_multiply(
-            row_capacity_,
-            static_cast<size_t>(routing_top_k_),
-            "route capacity");
-        if (route_capacity_ >
-            static_cast<size_t>(std::numeric_limits<int>::max()))
-        {
-            throw std::overflow_error(
-                "CPU grouped-MoE serial workspace route capacity exceeds int range");
-        }
-
-        scratch_batch_ = makeScratchFP32(
-            row_capacity_, static_cast<size_t>(d_model_), DeviceId::cpu());
-        scratch_gate_ = makeScratchFP32(
-            route_capacity_,
-            static_cast<size_t>(expert_intermediate_),
-            DeviceId::cpu());
-        scratch_up_ = makeScratchFP32(
-            route_capacity_,
-            static_cast<size_t>(expert_intermediate_),
-            DeviceId::cpu());
-        scratch_out_ = makeScratchFP32(
-            route_capacity_, static_cast<size_t>(d_model_), DeviceId::cpu());
-
-        const size_t router_blocks_per_row =
-            (static_cast<size_t>(d_model_) + Q8_1Block::BLOCK_SIZE - 1u) /
-            Q8_1Block::BLOCK_SIZE;
-        const size_t swiglu_blocks_per_row =
-            (static_cast<size_t>(expert_intermediate_) +
-             Q8_1Block::BLOCK_SIZE - 1u) /
-            Q8_1Block::BLOCK_SIZE;
-        router_q8_.resize(checked_multiply(
-            route_capacity_, router_blocks_per_row, "router Q8 blocks"));
-        swiglu_q8_.resize(checked_multiply(
-            route_capacity_, swiglu_blocks_per_row, "SwiGLU Q8 blocks"));
-        route_outputs_.resize(checked_multiply(
-            route_capacity_, static_cast<size_t>(d_model_),
-            "floating route outputs"));
-        const size_t kernel_router_publication_bytes = checked_multiply(
-            checked_multiply(
-                row_capacity_,
-                router_blocks_per_row,
-                "kernel router publication blocks"),
-            sizeof(Q8_1Block),
-            "kernel router publication bytes");
-
-        moe_kernel_ = KernelFactory::createMoEKernel(DeviceId::cpu());
-        auto *const cpu_kernel =
-            dynamic_cast<CPUMoEKernel *>(moe_kernel_.get());
-        if (!cpu_kernel ||
-            !cpu_kernel->reserveRouterQ8HiddenCapacity(
-                static_cast<int>(row_capacity_), d_model_))
-        {
-            throw std::runtime_error(
-                "CPU grouped-MoE serial workspace could not prepare its canonical router publication");
-        }
-
-        allocation_bytes_ = checked_add(
-            scratch_batch_->size_bytes(),
-            scratch_gate_->size_bytes(),
-            "FP32 scratch");
-        allocation_bytes_ = checked_add(
-            allocation_bytes_, scratch_up_->size_bytes(), "FP32 scratch");
-        allocation_bytes_ = checked_add(
-            allocation_bytes_, scratch_out_->size_bytes(), "FP32 scratch");
-        allocation_bytes_ = checked_add(
-            allocation_bytes_,
-            checked_multiply(
-                router_q8_.size(), sizeof(Q8_1Block), "router Q8 bytes"),
-            "router Q8 bytes");
-        allocation_bytes_ = checked_add(
-            allocation_bytes_,
-            checked_multiply(
-                swiglu_q8_.size(), sizeof(Q8_1Block), "SwiGLU Q8 bytes"),
-            "SwiGLU Q8 bytes");
-        allocation_bytes_ = checked_add(
-            allocation_bytes_,
-            checked_multiply(
-                route_outputs_.size(), sizeof(float), "route output bytes"),
-            "route output bytes");
-        allocation_bytes_ = checked_add(
-            allocation_bytes_,
-            kernel_router_publication_bytes,
-            "kernel router publication bytes");
-
-        if (allocation_bytes_ != planned_bytes)
-            throw std::logic_error("CPU grouped-MoE workspace allocation disagrees with its BOM");
+        const auto authored = storageLayout(config);
+        if (config.declared_storage && *config.declared_storage != authored)
+            throw std::logic_error("CPU grouped-MoE declared storage differs from execution geometry");
+        const auto &layout = config.declared_storage ? *config.declared_storage : authored;
+        if (!config.physical_memory_authority)
+            throw std::logic_error("CPU grouped-MoE workspace requires physical-memory admission");
+        route_capacity_ = layout.route_capacity;
+        const auto &memory = config.physical_memory_authority;
+        backing_ = std::make_shared<CPUGroupedMoEStorageBacking>(layout, memory);
+        moe_kernel_ = KernelFactory::createMoEKernel(config.device_id);
+        auto *const cpu_kernel = dynamic_cast<CPUMoEKernel *>(moe_kernel_.get());
+        if (!cpu_kernel)
+            throw std::runtime_error("CPU grouped-MoE workspace requires the CPU router kernel");
+        cpu_kernel->bindRouterQ8HiddenStorage(backing_->kernel_router_q8);
+        allocation_bytes_ = layout.physicalBytes();
 
         PerfStatsCollector::addCounter(
             "memory",
             "cpu_grouped_moe_serial_workspace_bytes",
             static_cast<double>(allocation_bytes_),
             "model_setup",
-            "CPU",
+            config.device_id.toString(),
             {{"debug_name", debug_name_},
              {"row_capacity", std::to_string(row_capacity_)},
              {"route_capacity", std::to_string(route_capacity_)},
@@ -1415,7 +664,77 @@ namespace llaminar2
          * this scalar, but sharing the proof makes the binding API total for
          * both ownership regimes.
          */
+        if (params_.cpu_joint_layer) {
+            if(params_.prepared_engine_binding_lifecycle==MoEPreparedEngineBindingLifecycle::SparseOverlayInvocationPublished) {
+            const auto &publication=*params_.cpu_joint_layer;
+            if (publication.bankLease() || !publication.sourceSelection() || !publication.family() || publication.layer()!=params_.layer_idx ||
+                publication.family()->cohort()!=publication.sourceSelection()->cohort() ||
+                publication.family()->participantIndex()!=publication.sourceSelection()->participantIndex())
+                throw std::invalid_argument("CPU joint invocation has no original published source family");
+            if (!params_.device_id.is_cpu() ||
+                params_.expert_weight_resolution_policy!=MoEExpertWeightResolutionPolicy::PreparedRegistryOnly ||
+                params_.prepared_engine_binding_lifecycle!=MoEPreparedEngineBindingLifecycle::SparseOverlayInvocationPublished ||
+                params_.canonical_route_arithmetic!=MoECanonicalRouteArithmeticPolicy::UnweightedExpertRowThenOrderedFMA ||
+                !params_.canonical_route_contributions)
+                throw std::invalid_argument("CPU joint expert invocation requires its source-bound packet-published canonical producer");
+            const auto &source=*publication.sourceSelection();const auto &geometry=source.ownership().geometry();
+            const auto empty=[](const auto& engines){return std::all_of(engines.begin(),engines.end(),[](auto* engine){return engine==nullptr;});};
+            if(source.layer()!=params_.layer_idx || geometry.experts!=params_.num_experts || geometry.model_columns!=params_.d_model ||
+               source.ownership().projection(WeightRole::MoEExpertUp).rows!=params_.expert_intermediate ||
+               params_.expert_mask.size()!=static_cast<size_t>(params_.num_experts) ||
+               std::any_of(params_.expert_mask.begin(),params_.expert_mask.end(),[](bool active){return active;}) ||
+               !empty(params_.prepared_gate_gemm) || !empty(params_.prepared_up_gemm) || !empty(params_.prepared_down_gemm))
+                throw std::invalid_argument("CPU joint expert setup changed original source geometry or supplied epoch engine pointers");
+            } else if(params_.prepared_engine_binding_lifecycle==MoEPreparedEngineBindingLifecycle::CompleteAtConstruction) {
+                // The generic complete-bank graph remains a distinct explicit
+                // cold contract. It cannot adopt a retired bootstrap bank.
+            const auto &publication=*params_.cpu_joint_layer;
+            const auto construction=publication.acquireInitialConstruction();
+            if (!publication.sourceSelection() || !construction || publication.layer()!=params_.layer_idx)
+                throw std::invalid_argument("CPU joint invocation has no original published layer");
+            const auto &lease=construction->layerForModelLayer(params_.layer_idx);
+            if (!params_.device_id.is_cpu() ||
+                params_.expert_weight_resolution_policy!=MoEExpertWeightResolutionPolicy::PreparedRegistryOnly ||
+                params_.canonical_route_arithmetic!=MoECanonicalRouteArithmeticPolicy::UnweightedExpertRowThenOrderedFMA ||
+                !params_.canonical_route_contributions)
+                throw std::invalid_argument("CPU joint expert invocation requires its source-bound unweighted canonical producer");
+            const auto &source=*publication.sourceSelection();
+            const auto &geometry=source.ownership().geometry();
+            if (source.layer()!=params_.layer_idx || geometry.experts!=params_.num_experts ||
+                geometry.model_columns!=params_.d_model ||
+                source.ownership().projection(WeightRole::MoEExpertUp).rows!=params_.expert_intermediate ||
+                params_.expert_mask.size()!=static_cast<size_t>(params_.num_experts) ||
+                lease.fragments.size()!=static_cast<size_t>(params_.num_experts) ||
+                params_.prepared_gate_gemm.size()!=lease.fragments.size() ||
+                params_.prepared_up_gemm.size()!=lease.fragments.size() || params_.prepared_down_gemm.size()!=lease.fragments.size())
+                throw std::invalid_argument("CPU joint expert invocation changed original source/member geometry");
+            for (int expert=0;expert<params_.num_experts;++expert) {
+                const auto index=static_cast<size_t>(expert);
+                const auto &engines=lease.fragments[index];
+                if ((params_.expert_mask[index] && !source.contains(expert)) ||
+                    params_.prepared_gate_gemm[index]!=engines.gate().get() ||
+                    params_.prepared_up_gemm[index]!=engines.up().get() ||
+                    params_.prepared_down_gemm[index]!=engines.down().get() ||
+                    (source.contains(expert) && !engines.valid()))
+                    throw std::invalid_argument("CPU joint expert invocation replaced an original selected native engine");
+            }
+            } else {
+                throw std::invalid_argument("Unknown CPU joint prepared-engine binding lifecycle");
+            }
+        }
         sparse_overlay_route_width_capacity_ = params_.top_k;
+        cpu_workspace_row_capacity_ = params_.seq_len;
+        switch (params_.canonical_route_diagnostic_publication)
+        {
+        case MoECanonicalRouteDiagnosticPublication::CompleteBank:
+            break;
+        case MoECanonicalRouteDiagnosticPublication::ContinuationLocalBank:
+            if (!params_.canonical_route_contributions)
+                throw std::invalid_argument("Local canonical route diagnostics require their authored bank");
+            break;
+        default:
+            throw std::invalid_argument("Unknown canonical route diagnostic publication identity");
+        }
         if (params_.expert_weight_resolution_policy ==
                 MoEExpertWeightResolutionPolicy::PreparedRegistryOnly &&
             (params_.gate_exps || params_.up_exps || params_.down_exps))
@@ -1491,6 +810,10 @@ namespace llaminar2
         params_.prepared_gate_gemm.resize(expert_count, nullptr);
         params_.prepared_up_gemm.resize(expert_count, nullptr);
         params_.prepared_down_gemm.resize(expert_count, nullptr);
+        // This existing CPU schedule also lends completed expert IDs to metrics.
+        // Reserve its same bounded capacity during construction, not per packet.
+        if (params_.device_id.is_cpu())
+            cpu_grouped_active_experts_.reserve(expert_count);
         const bool invocation_published_registry_bank =
             params_.prepared_engine_binding_lifecycle ==
             MoEPreparedEngineBindingLifecycle::
@@ -1614,64 +937,12 @@ namespace llaminar2
                       overlay_service_sample_ - params_.layer_idx))}});
         }
 
-        /*
-         * A grouped CPU verifier graph has one immutable runtime-M bucket, so
-         * its maximum routed-row count is known at construction as M * top-k.
-         * Materialize that bounded scratch now, before request execution. The
-         * old first-use allocation lived inside every routed-expert layer and
-         * made the first verifier transaction pay dozens of allocator and
-         * first-touch events. It also made an otherwise steady-state CPU graph
-         * mutate its memory topology after admission.
-         *
-         * Ordinary prefill is deliberately excluded. Its much larger buckets
-         * need graph-level lifetime sharing rather than eagerly reserving one
-         * worst-case arena per model layer. M=1 uses the dedicated decode
-         * implementation and therefore does not need grouped-row scratch.
-         */
-        if (params_.device_id.is_cpu() &&
-            !params_.cpu_grouped_serial_workspace &&
-            params_.force_decode_equivalent_verifier_prefill &&
-            params_.seq_len > 1 &&
-            params_.top_k > 0 && params_.top_k <= 16 &&
-            params_.d_model > 0 && params_.expert_intermediate > 0)
-        {
-            const size_t verifier_route_capacity =
-                static_cast<size_t>(params_.seq_len) *
-                static_cast<size_t>(params_.top_k);
-            if (verifier_route_capacity >
-                static_cast<size_t>(std::numeric_limits<int>::max()))
-            {
-                throw std::overflow_error(
-                    "CPU MoE verifier routed-row capacity exceeds int range");
-            }
+        // Ordinary payloads materialize in the finalized workspace domain.
+        // Explicit serial endpoints already own the same eight-root backing.
 
-            scratch_gate_ = makeScratchFP32(
-                verifier_route_capacity,
-                static_cast<size_t>(params_.expert_intermediate),
-                params_.device_id);
-            scratch_up_ = makeScratchFP32(
-                verifier_route_capacity,
-                static_cast<size_t>(params_.expert_intermediate),
-                params_.device_id);
-            scratch_out_ = makeScratchFP32(
-                verifier_route_capacity,
-                static_cast<size_t>(params_.d_model),
-                params_.device_id);
-            scratch_capacity_ = static_cast<int>(verifier_route_capacity);
+        if (params_.cpu_grouped_serial_workspace)
+            bindCPUGroupedStorage(params_.cpu_grouped_serial_workspace->backing_);
 
-            const size_t router_blocks_per_row =
-                (static_cast<size_t>(params_.d_model) +
-                 Q8_1Block::BLOCK_SIZE - 1u) /
-                Q8_1Block::BLOCK_SIZE;
-            const size_t swiglu_blocks_per_row =
-                (static_cast<size_t>(params_.expert_intermediate) +
-                 Q8_1Block::BLOCK_SIZE - 1u) /
-                Q8_1Block::BLOCK_SIZE;
-            cpu_grouped_router_q8_.resize(
-                verifier_route_capacity * router_blocks_per_row);
-            cpu_grouped_swiglu_q8_.resize(
-                verifier_route_capacity * swiglu_blocks_per_row);
-        }
     }
 
     bool MoEExpertComputeStage::usesGraphStableRuntimeDecodePlacement() const
@@ -2192,6 +1463,7 @@ namespace llaminar2
 
     void MoEExpertComputeStage::applyExpertMask(const std::vector<bool> &new_mask)
     {
+        clearCompletedCPUActiveExpertView();
         params_.expert_mask = new_mask;
         if (params_.replica_set.num_replicated > 0 && !params_.expert_mask.empty())
             params_.replica_set.buildPrefillMask(params_.my_socket_id, params_.expert_mask, params_.layer_idx);
@@ -2246,10 +1518,12 @@ namespace llaminar2
             params_.down_slab_ref,
             true,
             &params_.gpu_direct_slot_pool,
-            cpu_placement};
+            cpu_placement,
+            params_.expert_weight_resolution_policy,
+            params_.persistent_weight_owner};
     }
 
-    IMoEKernel *MoEExpertComputeStage::ensureMoEKernel() const
+    IMoEKernel *MoEExpertComputeStage::acquireMoEKernelObject() const
     {
         if (!moe_kernel_)
         {
@@ -2280,6 +1554,14 @@ namespace llaminar2
                 moe_kernel_ = owned_moe_kernel_.get();
             }
         }
+
+        return moe_kernel_;
+    }
+
+    IMoEKernel *MoEExpertComputeStage::ensureMoEKernel() const
+    {
+        if (!acquireMoEKernelObject())
+            return nullptr;
 
         if (params_.device_id.is_gpu() &&
             params_.routed_pipeline_kernel_owner)
@@ -2349,6 +1631,20 @@ namespace llaminar2
                 << " layer=" << params_.layer_idx
                 << " stream=" << producer_stream
                 << " expected=" << publication_stream);
+            return false;
+        }
+        // Accepted-state publication owns its table stream independently of
+        // the verifier's compute stream. Cold retained widths may never execute
+        // before this child is recorded. Acquire only object ownership here;
+        // native enqueue below receives its exact stream explicitly.
+        if (isGraphCaptureActive())
+        {
+            LOG_ERROR("[MoEExpertComputeStage] Histogram kernel preparation must precede native capture");
+            return false;
+        }
+        if (!acquireMoEKernelObject())
+        {
+            LOG_ERROR("[MoEExpertComputeStage] Histogram publication could not prepare its graph-owned kernel");
             return false;
         }
         try
@@ -2421,7 +1717,10 @@ namespace llaminar2
                 "publication was requested from a non-verifier GPU stage");
             return false;
         }
-        if (!producer_stream ||
+        // The accepted-state graph borrows the table-owned publication stream,
+        // even when no asynchronous histogram drain is currently installed.
+        void *const publication_stream = groupedVerifierHistogramPublicationStream();
+        if (!producer_stream || !publication_stream || producer_stream != publication_stream ||
             !accepted_state_counts_device ||
             !publication_ok_flags_device ||
             request_count <= 0 ||
@@ -2446,6 +1745,19 @@ namespace llaminar2
                 << " layer=" << params_.layer_idx);
             return false;
         }
+        // Preparation established this immutable object before capture. Do not
+        // bind the verifier's compute stream or construct a kernel here: the
+        // accepted-state transaction supplies its table-owned launch stream.
+        IMoEKernel *const kernel = moe_kernel_;
+        if (!kernel)
+        {
+            LOG_ERROR(
+                "[MoEExpertComputeStage] Committed grouped-verifier histogram "
+                "publication requires its graph-owned kernel prepared before capture"
+                << " layer=" << params_.layer_idx);
+            return false;
+        }
+
         try
         {
             /* Capture-safe identity validation only. Persistent events and the
@@ -2461,16 +1773,6 @@ namespace llaminar2
                 "was not prepared before enqueue"
                 << " layer=" << params_.layer_idx
                 << " reason=" << error.what());
-            return false;
-        }
-
-        IMoEKernel *kernel = ensureMoEKernel();
-        if (!kernel)
-        {
-            LOG_ERROR(
-                "[MoEExpertComputeStage] Committed grouped-verifier histogram "
-                "publication could not resolve its graph-owned kernel"
-                << " layer=" << params_.layer_idx);
             return false;
         }
 
@@ -2496,6 +1798,28 @@ namespace llaminar2
         }
 
         return true;
+    }
+
+    std::optional<MoEGroupedVerifierHistogramBatchBinding>
+    MoEExpertComputeStage::groupedVerifierHistogramBatchBinding() const noexcept
+    {
+        if (groupedVerifierHistogramRole() !=
+                MoEGroupedVerifierHistogramRole::DeferredAcceptedRows ||
+            !moe_kernel_ ||
+            !params_.moe_runtime_table ||
+            !moe_runtime_layer_)
+        {
+            return std::nullopt;
+        }
+        return MoEGroupedVerifierHistogramBatchBinding{
+            .kernel = moe_kernel_,
+            .runtime_table = params_.moe_runtime_table,
+            .runtime_layer = moe_runtime_layer_,
+            .workspace = bound_workspace_,
+            .seq_len = params_.seq_len,
+            .num_experts = params_.num_experts,
+            .top_k = params_.top_k,
+        };
     }
 
     bool MoEExpertComputeStage::waitForPendingGpuDirectTransfers()
@@ -2777,10 +2101,56 @@ namespace llaminar2
                    : MoEOverlayServicePhaseHint::Prefill;
     }
 
+    void MoEExpertComputeStage::releaseCPUJointInvocation() noexcept
+    {
+        if(!params_.cpu_joint_layer)return;
+        if(params_.prepared_engine_binding_lifecycle!=MoEPreparedEngineBindingLifecycle::SparseOverlayInvocationPublished) {
+            cpu_joint_invocation_layer_ = nullptr;
+            cpu_joint_invocation_layer_has_local_ = false;
+            cpu_joint_invocation_bank_.reset();
+            return;
+        }
+        // CPU prepared engines take scratch as an invocation argument and
+        // retain no stage workspace (CPUInvocationWorkspaceConsumer). When
+        // direct RCU layer borrowing is active, the vector tables stayed empty
+        // so revoking the layer view and lease is O(1) with zero stale pointers.
+        if (cpu_joint_tables_dirty_)
+        {
+            std::fill(params_.prepared_gate_gemm.begin(),params_.prepared_gate_gemm.end(),nullptr);
+            std::fill(params_.prepared_up_gemm.begin(),params_.prepared_up_gemm.end(),nullptr);
+            std::fill(params_.prepared_down_gemm.begin(),params_.prepared_down_gemm.end(),nullptr);
+            std::fill(cached_gate_gemm_.begin(),cached_gate_gemm_.end(),nullptr);
+            std::fill(cached_up_gemm_.begin(),cached_up_gemm_.end(),nullptr);
+            std::fill(cached_down_gemm_.begin(),cached_down_gemm_.end(),nullptr);
+            std::fill(params_.expert_mask.begin(),params_.expert_mask.end(),false);
+            cpu_joint_tables_dirty_ = false;
+        }
+        grouped_gateup_desc_table_dirty_=true;grouped_down_desc_table_dirty_=true;
+        runtime_grouped_decode_launch_state_prepared_=false;
+        cpu_joint_invocation_layer_ = nullptr;
+        cpu_joint_invocation_layer_has_local_ = false;
+        cpu_joint_invocation_bank_.reset();
+    }
+
     bool MoEExpertComputeStage::execute(IDeviceContext *ctx)
     {
+        clearCompletedCPUActiveExpertView();
+        if(params_.cpu_joint_layer && !cpu_joint_invocation_bank_) {
+            LOG_ERROR("CPU fragment execution requires its exact bound packet-epoch RCU lease");return false;
+        }
+        struct InvocationBankScope {
+            MoEExpertComputeStage &stage;
+            ~InvocationBankScope(){stage.releaseCPUJointInvocation();}
+        } release_after_gemm{*this};
         if (!overlay_service_telemetry_layer_)
-            return executeWithoutServiceTelemetry(ctx);
+        {
+            // Construction admits device service telemetry only for a complete
+            // GPU binding. Every CPU invocation necessarily completes here.
+            const bool completed = executeWithoutServiceTelemetry(ctx);
+            cpu_active_expert_view_published_ = completed && params_.device_id.is_cpu();
+            if (!completed) cpu_grouped_active_experts_.clear();
+            return completed;
+        }
         if (!ctx || !overlay_service_sample_ ||
             !overlay_service_runtime_layer_)
         {
@@ -3036,7 +2406,7 @@ namespace llaminar2
         if (params_.seq_len == 1 &&
             !params_.force_grouped_verifier_prefill_for_decode)
         {
-            return executeSingleToken(ctx);
+            return executeSingleToken(ctx, serviceTelemetryPhaseHint());
         }
 
         if (!params_.routing_indices || !params_.routing_weights)
@@ -3046,6 +2416,7 @@ namespace llaminar2
         }
 
         const bool has_prepared_expert_state =
+            (cpu_joint_invocation_layer_ != nullptr) ||
             (!params_.prepared_gate_gemm.empty() &&
              params_.prepared_gate_gemm.size() == static_cast<size_t>(num_experts)) ||
             (params_.prepared_store &&
@@ -3240,7 +2611,7 @@ namespace llaminar2
         gpuExecution().publish(publicationTarget());
     }
 
-    bool MoEExpertComputeStage::executeSingleToken(IDeviceContext *ctx)
+    bool MoEExpertComputeStage::executeSingleToken(IDeviceContext *ctx, MoEOverlayServicePhaseHint phase)
     {
         const int d_model = params_.d_model;
         const int num_experts = params_.num_experts;
@@ -3249,6 +2620,7 @@ namespace llaminar2
         const bool is_gpu = params_.device_id.is_gpu();
 
         const bool has_prepared_expert_state =
+            (cpu_joint_invocation_layer_ != nullptr) ||
             (!params_.prepared_gate_gemm.empty() &&
              params_.prepared_gate_gemm.size() == static_cast<size_t>(num_experts)) ||
             (params_.prepared_store &&
@@ -3271,12 +2643,20 @@ namespace llaminar2
          * into the final row below, so only that host-owned path needs an
          * explicit zero before projection work begins.
          */
+        float *cpu_canonical_rows = nullptr;
+        float *cpu_packed_records = nullptr;
         if (!is_gpu)
         {
             TensorBase *const publication =
                 params_.canonical_route_contributions
                     ? params_.canonical_route_contributions
                     : params_.output;
+            if (params_.canonical_route_contributions)
+            {
+                cpu_canonical_rows = publication->mutable_data();
+                if (!cpu_canonical_rows)
+                    throw std::logic_error("CPU decode lacks its canonical route publication");
+            }
             const bool packed_canonical_records =
                 params_.canonical_route_contributions &&
                 params_.canonical_route_layout ==
@@ -3291,12 +2671,12 @@ namespace llaminar2
                     SparseOverlayBindingKind::HostPacketPublication;
             if (packed_canonical_records)
             {
-                float *const records = publication->mutable_data();
+                float *const records = cpu_canonical_rows;
                 const size_t capacity =
                     canonical_moe_route_record::recordCapacity(
                         publication->numel(),
                         d_model);
-                if (!records || capacity < static_cast<size_t>(top_k) ||
+                if (capacity < static_cast<size_t>(top_k) ||
                     !canonical_moe_route_record::writeRecordCount(
                         records,
                         publication->numel(),
@@ -3310,17 +2690,16 @@ namespace llaminar2
                               << " required_records=" << top_k);
                     return false;
                 }
+                cpu_packed_records = records;
             }
-            else if (!host_packet_dense_canonical)
+            else
             {
-                const size_t publication_rows =
-                    params_.canonical_route_contributions
-                        ? static_cast<size_t>(top_k)
-                        : size_t{1};
-                kernel->zeroBuffer(
-                    publication,
-                    publication_rows * static_cast<size_t>(d_model) *
-                        sizeof(float));
+                const size_t publication_rows = cpu_canonical_rows ? static_cast<size_t>(top_k) : 1u;
+                const size_t publication_elements = publication_rows * static_cast<size_t>(d_model);
+                if (cpu_canonical_rows && publication->numel() < publication_elements)
+                    throw std::logic_error("CPU decode dense canonical publication is undersized");
+                if (!host_packet_dense_canonical)
+                    kernel->zeroBuffer(publication, publication_elements * sizeof(float));
             }
         }
 
@@ -3506,7 +2885,8 @@ namespace llaminar2
         std::vector<uint8_t> device_routing_expert_mask;
         const uint8_t *device_routing_expert_mask_ptr = nullptr;
         std::vector<int> device_routing_required_expert_ids;
-        if (!params_.expert_mask.empty() &&
+        if (is_gpu &&
+            !params_.expert_mask.empty() &&
             params_.expert_mask.size() == static_cast<size_t>(num_experts) &&
             !expertMaskAllEnabled())
         {
@@ -3654,20 +3034,29 @@ namespace llaminar2
          * through one of the fused workspace-native contracts above and can
          * never reach these allocations.
          */
-        if (static_cast<int>(scratch_gate_batch_.size()) < top_k)
+        if (params_.device_id.is_cpu())
         {
-            scratch_gate_batch_.resize(top_k);
-            scratch_up_batch_.resize(top_k);
-            for (int i = 0; i < top_k; ++i)
-            {
-                scratch_gate_batch_[i] =
-                    makeScratchFP32(1, intermediate, params_.device_id);
-                scratch_up_batch_[i] =
-                    makeScratchFP32(1, intermediate, params_.device_id);
-            }
+            if (!cpu_grouped_backing_ ||
+                static_cast<int>(scratch_gate_batch_.size()) < top_k || !scratch_out_)
+                throw std::logic_error("CPU MoE decode requires setup-bound declared storage");
         }
-        if (!scratch_out_)
-            scratch_out_ = makeScratchFP32(1, d_model, params_.device_id);
+        else
+        {
+            if (static_cast<int>(scratch_gate_batch_.size()) < top_k)
+            {
+                scratch_gate_batch_.resize(top_k);
+                scratch_up_batch_.resize(top_k);
+                for (int i = 0; i < top_k; ++i)
+                {
+                    scratch_gate_batch_[i] =
+                        makeScratchFP32(1, intermediate, params_.device_id);
+                    scratch_up_batch_[i] =
+                        makeScratchFP32(1, intermediate, params_.device_id);
+                }
+            }
+            if (!scratch_out_)
+                scratch_out_ = makeScratchFP32(1, d_model, params_.device_id);
+        }
 
         if (!params_.routing_indices || !params_.routing_weights)
         {
@@ -3680,7 +3069,7 @@ namespace llaminar2
 
         // ---------------------------------------------------------------
         // Phase 1: Batch all experts' gate+up into ONE fused GEMV call.
-        // CPU NativeVNNI consumes the Q8_1 row already published by routing;
+        // CPU NativeQuantised consumes the Q8_1 row already published by routing;
         // GPU and floating CPU bundles retain their backend-native activation
         // preparation.  Every route still uses one parallel projection region.
         // ---------------------------------------------------------------
@@ -3741,7 +3130,7 @@ namespace llaminar2
                 routing_wt_data,
                 top_k,
                 params_.my_socket_id,
-                params_.expert_mask,
+                cpu_joint_invocation_layer_ ? cpu_joint_invocation_layer_->resident_mask : params_.expert_mask,
                 compute_here,
                 params_.layer_idx);
         }
@@ -3755,11 +3144,7 @@ namespace llaminar2
                     compute_here[k] = false;
                     continue;
                 }
-                const int expert_id = routing_int_indices[k];
-                if (!params_.expert_mask.empty())
-                    compute_here[k] = params_.expert_mask[expert_id];
-                else
-                    compute_here[k] = (expert_id >= local_start && expert_id < local_end);
+                compute_here[k] = activeExpertResident(routing_int_indices[k]);
             }
         }
 
@@ -3776,7 +3161,7 @@ namespace llaminar2
                 return false;
             }
         }
-        else
+        else if (!cpu_joint_invocation_layer_)
         {
             ensureGemmEnginesCached();
         }
@@ -3788,16 +3173,16 @@ namespace llaminar2
 
             const int expert_id = routing_int_indices[k];
 
-            ITensorGemm *gate_gemm = cached_gate_gemm_[expert_id];
-            ITensorGemm *up_gemm = cached_up_gemm_[expert_id];
+            ITensorGemm *gate_gemm = activeGateGemm(expert_id);
+            ITensorGemm *up_gemm = activeUpGemm(expert_id);
 
             if (!gate_gemm || !up_gemm)
             {
                 LOG_ERROR("[MoEExpertComputeStage] FATAL: Null gate/up GEMM engine for expert "
                           << expert_id << " (layer " << params_.layer_idx
-                          << ", mask=" << (params_.expert_mask.empty() ? -1 : (int)params_.expert_mask[expert_id])
+                          << ", mask=" << (int)activeExpertResident(expert_id)
                           << ", replicated=" << params_.replica_set.isReplicatedForLayer(params_.layer_idx, expert_id)
-                          << ", prepared_gate=" << (bool)params_.prepared_gate_gemm[expert_id] << ")");
+                          << ", prepared_gate=" << (bool)gate_gemm << ")");
                 MPI_Abort(MPI_COMM_WORLD, 1);
             }
 
@@ -3814,8 +3199,36 @@ namespace llaminar2
             num_active++;
         }
 
-        // Single fused call: router-Q8 reuse on CPU NativeVNNI, then one
+        // Bind the original slot metadata before any Down producer writes its
+        // disjoint record. The count remains zero until the CPU transaction retires.
+        if (cpu_packed_records)
+        {
+            for (int route = 0; route < num_active; ++route)
+            {
+                const auto &info = active_experts[route];
+                if (info.batch_idx != route || info.route_slot < 0 || info.route_slot >= top_k)
+                    throw std::logic_error("CPU decode lost its original packed route order");
+                float *const record = canonical_moe_route_record::record(cpu_packed_records, route, d_model);
+                if (!canonical_moe_route_record::writeFlatRouteSlot(record, d_model,
+                        static_cast<size_t>(info.route_slot)))
+                    throw std::logic_error("CPU decode lost its original packed route slot");
+            }
+        }
+
+        // The final canonical row is bound before the Down workshare. A
+        // complete local owner instead retains an unweighted row for its
+        // separately ordered top-k accumulation.
+        const auto canonical_destination = [&](const ActiveExpert &route) -> float * {
+            if (cpu_packed_records)
+                return canonical_moe_route_record::record(cpu_packed_records, route.batch_idx, d_model);
+            return cpu_canonical_rows
+                ? cpu_canonical_rows + static_cast<size_t>(route.route_slot) * d_model
+                : nullptr;
+        };
+
+        // Single fused call: router-Q8 reuse on CPU NativeQuantised, then one
         // projection region for every active expert's gate/up pair.
+        bool cpu_prepared_decode_completed = false;
         if (num_active > 0)
         {
             bool projected = false;
@@ -3826,14 +3239,14 @@ namespace llaminar2
                 for (const auto &projection : batch_projections_)
                 {
                     const bool native =
-                        dynamic_cast<CPUNativeVNNIGemmKernel *>(projection.kernel) != nullptr;
+                        dynamic_cast<CPUNativeQuantisedGemmKernel *>(projection.kernel) != nullptr;
                     any_native = any_native || native;
                     all_native = all_native && native;
                 }
                 if (any_native != all_native)
                 {
                     LOG_ERROR("[MoEExpertComputeStage] CPU decode cannot mix "
-                              "NativeVNNI and floating gate/up projection contracts in layer "
+                              "NativeQuantised and floating gate/up projection contracts in layer "
                               << params_.layer_idx);
                     return false;
                 }
@@ -3841,13 +3254,13 @@ namespace llaminar2
                 if (all_native)
                 {
                     auto *cpu_moe_kernel = dynamic_cast<CPUMoEKernel *>(kernel);
-                    auto *native_gate = dynamic_cast<CPUNativeVNNIGemmKernel *>(
+                    auto *native_gate = dynamic_cast<CPUNativeQuantisedGemmKernel *>(
                         batch_projections_[0].kernel);
                     const float *input_rows = input_tensor->data();
                     /*
                      * A graph-native ExpertOverlay participant receives this
                      * one compact row from sparse transport instead of from a
-                     * local router.  The NativeVNNI projection contract is
+                     * local router.  The NativeQuantised projection contract is
                      * still exactly the router's Q8_1 quantization, so publish
                      * it at the declared transport boundary before looking it
                      * up.  This mirrors the grouped-row path below; omitting
@@ -3869,16 +3282,19 @@ namespace llaminar2
                                 << params_.layer_idx << " d_model=" << d_model);
                             return false;
                         }
-                        PerfStatsCollector::addCounter(
-                            "moe_overlay",
-                            "cpu_transport_router_q8_publications",
-                            1.0,
-                            "decode",
-                            params_.device_id.toString(),
-                            {{"layer", std::to_string(params_.layer_idx)},
-                             {"rows", "1"},
-                             {"d_model", std::to_string(d_model)},
-                             {"source", "compact_transport_serial_row"}});
+                        if (PerfStatsCollector::isDomainEnabled("moe_overlay"))
+                        {
+                            PerfStatsCollector::addCounter(
+                                "moe_overlay",
+                                "cpu_transport_router_q8_publications",
+                                1.0,
+                                "decode",
+                                params_.device_id.toString(),
+                                {{"layer", std::to_string(params_.layer_idx)},
+                                 {"rows", "1"},
+                                 {"d_model", std::to_string(d_model)},
+                                 {"source", "compact_transport_serial_row"}});
+                        }
                     }
                     const Q8_1Block *published_router_q8 =
                         cpu_moe_kernel && input_rows
@@ -3889,19 +3305,64 @@ namespace llaminar2
                             : nullptr;
                     if (!native_gate || !published_router_q8)
                     {
-                        LOG_ERROR("[MoEExpertComputeStage] CPU NativeVNNI decode is "
+                        LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised decode is "
                                   "missing its router Q8_1 publication for layer "
                                   << params_.layer_idx);
                         return false;
                     }
-                    projected = native_gate->
-                        multiply_fused_router_q8_hidden_grouped_decode_equivalent(
-                            published_router_q8,
-                            batch_projections_,
-                            /*m=*/1,
-                            d_model, CPUInvocationWorkspace::available<float>(
-                                bound_workspace_, kCPUProjectionPartials));
-                    if (projected)
+                    const size_t routes = static_cast<size_t>(num_active);
+                    if (phase == MoEOverlayServicePhaseHint::Decode &&
+                        CPUNativeQuantisedGemmKernel::standaloneMoEOneRowWorkers(d_model, intermediate, routes))
+                    {
+                        // Keep the prepared schedule's operand staging and
+                        // stack frame independent of the existing grouped code.
+                        const auto complete_prepared = [&]() __attribute__((noinline)) {
+                            using Projection = CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
+                            constexpr size_t capacity = std::extent_v<decltype(active_experts)>;
+                            if (!bound_workspace_) return false;
+                            const size_t blocks = static_cast<size_t>(intermediate) / Q8_1Block::BLOCK_SIZE;
+                            std::array<Projection, capacity> down;
+                            for (size_t route = 0; route < routes; ++route)
+                            {
+                                down[route].kernel = dynamic_cast<CPUNativeQuantisedGemmKernel *>(
+                                    activeDownGemm(active_experts[route].expert_id));
+                                if (!down[route].kernel) return false;
+                            }
+                            if (!cpu_canonical_rows && scratch_down_batch_.size() < routes)
+                                throw std::logic_error("CPU decode exceeds its declared route output capacity");
+                            auto activation = CPUInvocationWorkspace::available<Q8_1Block>(bound_workspace_, kCPUProjectionQ8);
+                            if (activation.size() < routes * blocks)
+                                throw std::logic_error("CPU one-row decode lacks its admitted Down activation workspace");
+                            std::array<Projection, 2 * capacity> gate_up;
+                            for (size_t route = 0; route < routes; ++route)
+                            {
+                                float *const destination = cpu_canonical_rows
+                                    ? canonical_destination(active_experts[route])
+                                    : scratch_down_batch_[route]->mutable_data();
+                                down[route] = {.kernel = down[route].kernel, .input_q8 = activation.data() + route * blocks,
+                                    .output = destination, .rows = 1, .n = d_model, .ldc = d_model};
+                            }
+                            for (size_t index = 0; index < 2 * routes; ++index)
+                            {
+                                const auto &source = batch_projections_[index];
+                                gate_up[index] = {.kernel = static_cast<CPUNativeQuantisedGemmKernel *>(source.kernel),
+                                    .input_q8 = published_router_q8, .output = source.output->mutable_data(),
+                                    .rows = 1, .n = intermediate, .ldc = intermediate};
+                            }
+                            const auto candidate = CPUNativeQuantisedGemmKernel::tryExecuteStandaloneMoEOneRow(
+                                std::span(gate_up).first(2 * routes), std::span(down).first(routes), activation,
+                                d_model, intermediate);
+                            if (candidate.has_value() && !*candidate)
+                                throw std::runtime_error("Prepared standalone CPU MoE did not complete its fixed worker team");
+                            return candidate.value_or(false);
+                        };
+                        cpu_prepared_decode_completed = complete_prepared();
+                    }
+                    projected = cpu_prepared_decode_completed || native_gate->
+                        multiply_fused_router_q8_hidden_grouped_decode_equivalent(published_router_q8,
+                            batch_projections_, /*m=*/1, d_model,
+                            CPUInvocationWorkspace::available<float>(bound_workspace_, kCPUProjectionPartials));
+                    if (projected && PerfStatsCollector::isDomainEnabled("kernel"))
                     {
                         PerfStatsCollector::addCounter(
                             "kernel",
@@ -3966,7 +3427,7 @@ namespace llaminar2
                 ITensor *up_tensors[16] = {};
                 int grouped_expert_ids[16] = {};
                 float grouped_weights[16] = {};
-                DeviceNativeVNNIMatrixDesc down_descs[16] = {};
+                DeviceNativeQuantisedMatrixDesc down_descs[16] = {};
                 bool grouped_supported = true;
 
                 for (int i = 0; i < num_active; ++i)
@@ -3980,8 +3441,8 @@ namespace llaminar2
                         MPI_Abort(MPI_COMM_WORLD, 1);
                     }
 
-                    DeviceNativeVNNIMatrixDesc desc;
-                    if (!down_gemm->exportNativeVNNIMatrixDesc(desc) ||
+                    DeviceNativeQuantisedMatrixDesc desc;
+                    if (!down_gemm->exportNativeQuantisedMatrixDesc(desc) ||
                         desc.n != d_model || desc.k != intermediate)
                     {
                         grouped_supported = false;
@@ -4065,96 +3526,16 @@ namespace llaminar2
             // either the serial ordered fold or raw canonical-slot publication.
 
             float *output = params_.output->mutable_data();
-            float *canonical_routes =
-                params_.canonical_route_contributions
-                    ? params_.canonical_route_contributions->mutable_data()
-                    : nullptr;
-            if (!output ||
-                (params_.canonical_route_contributions && !canonical_routes))
+            if (!output)
             {
-                LOG_ERROR("[MoEExpertComputeStage] CPU decode could not access "
-                          "its publication tensor for layer "
-                          << params_.layer_idx);
+                LOG_ERROR("[MoEExpertComputeStage] CPU decode could not access its local output");
                 return false;
             }
-            const bool packed_canonical_records =
-                canonical_routes &&
-                params_.canonical_route_layout ==
-                    MoECanonicalRoutePublicationLayout::
-                        PackedIndexedRouteRows;
-
-            if (packed_canonical_records)
-            {
-                /*
-                 * Route identity is control metadata, not projection output.
-                 * Publish it once from the immutable active-route schedule before
-                 * any row arithmetic begins. This keeps the payload loop branch
-                 * light and makes a malformed slot/index fail before partially
-                 * publishing a transaction.
-                 */
-                for (int active_index = 0; active_index < num_active; ++active_index)
-                {
-                    const auto &info = active_experts[active_index];
-                    if (info.batch_idx < 0 || info.batch_idx >= num_active ||
-                        info.route_slot < 0 || info.route_slot >= top_k)
-                    {
-                        LOG_ERROR("[MoEExpertComputeStage] CPU decode packed route "
-                                  "schedule contains an invalid record or route slot"
-                                  << " layer=" << params_.layer_idx
-                                  << " active_index=" << active_index
-                                  << " record=" << info.batch_idx
-                                  << " route_slot=" << info.route_slot
-                                  << " active_records=" << num_active
-                                  << " top_k=" << top_k);
-                        return false;
-                    }
-                    float *const route_record =
-                        canonical_moe_route_record::record(
-                            canonical_routes,
-                            static_cast<size_t>(info.batch_idx),
-                            d_model);
-                    if (!canonical_moe_route_record::writeFlatRouteSlot(
-                            route_record,
-                            d_model,
-                            static_cast<size_t>(info.route_slot)))
-                    {
-                        LOG_ERROR("[MoEExpertComputeStage] CPU decode route slot "
-                                  "cannot be represented by packed publication"
-                                  << " layer=" << params_.layer_idx
-                                  << " route_slot=" << info.route_slot);
-                        return false;
-                    }
-                }
-            }
-
             auto publish_route = [&](const ActiveExpert &info,
                                      const float *route_output)
             {
-                if (canonical_routes)
-                {
-                    /*
-                     * Keep the expert row unweighted. The post-collective CPU
-                     * reducer applies this route's original weight with
-                     * vec_axpy in increasing slot order, exactly reproducing
-                     * serial decode's FMA tree after ownership movement.
-                     */
-                    float *destination = nullptr;
-                    if (packed_canonical_records)
-                    {
-                        destination = canonical_moe_route_record::record(
-                            canonical_routes,
-                            static_cast<size_t>(info.batch_idx),
-                            d_model);
-                    }
-                    else
-                    {
-                        destination =
-                            canonical_routes +
-                            static_cast<size_t>(info.route_slot) *
-                                static_cast<size_t>(d_model);
-                    }
+                if (float *destination = canonical_destination(info))
                     std::copy_n(route_output, d_model, destination);
-                }
                 else
                 {
                     primitives::vec_axpy(
@@ -4165,26 +3546,22 @@ namespace llaminar2
                 }
             };
 
-            // Ensure per-expert output buffers for the standalone CPU decode
-            // implementation.
+            bool down_published_directly = cpu_prepared_decode_completed && cpu_canonical_rows;
+            if (cpu_prepared_decode_completed)
             {
-                if (static_cast<int>(scratch_down_batch_.size()) < num_active)
-                {
-                    scratch_down_batch_.resize(num_active);
+                if (!cpu_canonical_rows)
                     for (int i = 0; i < num_active; ++i)
-                    {
-                        if (!scratch_down_batch_[i])
-                        {
-                            scratch_down_batch_[i] = makeScratchFP32(
-                                1, d_model, params_.device_id);
-                        }
-                    }
-                }
+                        publish_route(active_experts[i], scratch_down_batch_[i]->data());
+            }
+            else
+            {
+                if (!cpu_canonical_rows && static_cast<int>(scratch_down_batch_.size()) < num_active)
+                    throw std::logic_error("CPU MoE decode exceeds its declared route capacity");
 
                 // Validate down GEMM engines
                 for (int i = 0; i < num_active; ++i)
                 {
-                    if (!cached_down_gemm_[active_experts[i].expert_id])
+                    if (!activeDownGemm(active_experts[i].expert_id))
                     {
                         LOG_ERROR("[MoEExpertComputeStage] FATAL: Null down GEMM engine for expert "
                                   << active_experts[i].expert_id << " (layer " << params_.layer_idx << ")");
@@ -4200,15 +3577,9 @@ namespace llaminar2
                         scratch_gate_batch_[info.batch_idx]->data();
                     const float *up_fp32 =
                         scratch_up_batch_[info.batch_idx]->data();
-                    swiglu_scratch_batch_.resize(
-                        std::max(
-                            swiglu_scratch_batch_.size(),
-                            static_cast<size_t>(num_active)));
-                    if (static_cast<int>(swiglu_scratch_batch_[i].size()) <
-                        intermediate)
-                    {
-                        swiglu_scratch_batch_[i].resize(intermediate);
-                    }
+                    if (static_cast<int>(swiglu_scratch_batch_.size()) <= i ||
+                        swiglu_scratch_batch_[i].size() < static_cast<size_t>(intermediate))
+                        throw std::logic_error("CPU MoE decode exceeds declared FP32 SwiGLU storage");
 
                     /*
                      * Every CPU expert uses the GPU-aligned SwiGLU program.
@@ -4236,15 +3607,16 @@ namespace llaminar2
                     {
                         const auto &info = active_experts[i];
                         down_descs[i].kernel =
-                            cached_down_gemm_[info.expert_id];
+                            activeDownGemm(info.expert_id);
                         down_descs[i].input =
                             swiglu_scratch_batch_[i].data();
-                        down_descs[i].output =
-                            scratch_down_batch_[i]->mutable_data();
+                        down_descs[i].output = cpu_canonical_rows
+                            ? canonical_destination(info)
+                            : scratch_down_batch_[i]->mutable_data();
                         down_descs[i].n = d_model;
                     }
                     fused_ok =
-                        cached_down_gemm_[active_experts[0].expert_id]
+                        activeDownGemm(active_experts[0].expert_id)
                             ->multiply_fused_expert_down(
                                 down_descs,
                                 num_active,
@@ -4255,15 +3627,10 @@ namespace llaminar2
 
                 if (fused_ok)
                 {
-                    // Phase 2c: Publish every completed route through the
-                    // selected graph arithmetic contract.
-                    for (int i = 0; i < num_active; ++i)
-                    {
-                        const auto &info = active_experts[i];
-                        publish_route(
-                            info,
-                            scratch_down_batch_[i]->data());
-                    }
+                    down_published_directly = cpu_canonical_rows != nullptr;
+                    if (!down_published_directly)
+                        for (int i = 0; i < num_active; ++i)
+                            publish_route(active_experts[i], scratch_down_batch_[i]->data());
                 }
                 else
                 {
@@ -4274,7 +3641,7 @@ namespace llaminar2
                     {
                         const auto &info = active_experts[i];
                         ITensorGemm *down_gemm =
-                            cached_down_gemm_[info.expert_id];
+                            activeDownGemm(info.expert_id);
 
                         if (!fusedSwigluDown(
                                 *this,
@@ -4297,9 +3664,16 @@ namespace llaminar2
                 }
             }
 
-            if (packed_canonical_records &&
+            if (down_published_directly &&
+                PerfStatsCollector::isRecordFamilyEnabled("kernel", "cpu_moe_single_row_down_direct_publication"))
+            {
+                PerfStatsCollector::addCounter("kernel", "cpu_moe_single_row_down_direct_publication",
+                    static_cast<double>(num_active), "gemm", "cpu",
+                    {{"layout", cpu_packed_records ? "packed" : "dense"}});
+            }
+            if (cpu_packed_records &&
                 !canonical_moe_route_record::writeRecordCount(
-                    canonical_routes,
+                    cpu_packed_records,
                     params_.canonical_route_contributions->numel(),
                     static_cast<size_t>(num_active)))
             {
@@ -4312,6 +3686,20 @@ namespace llaminar2
 
         } // end CPU Phase 2 else block
 
+        if (!is_gpu)
+        {
+            // M=1 has its own real ActiveExpert entries, not the grouped CSR
+            // schedule. Publish those completed selections into the same
+            // retained view, deduplicating at most top_k<=16 without a node set.
+            for (int active = 0; active < num_active; ++active)
+            {
+                const int expert = active_experts[active].expert_id;
+                auto position = std::lower_bound(cpu_grouped_active_experts_.begin(),
+                    cpu_grouped_active_experts_.end(), expert);
+                if (position == cpu_grouped_active_experts_.end() || *position != expert)
+                    cpu_grouped_active_experts_.insert(position, expert);
+            }
+        }
         LOG_TRACE("[MoEExpertComputeStage] Single-token decode (batched gate+up): " << num_active << " experts");
         if (is_gpu && !params_.output_registered_in_arena)
             gpuExecution().publish(params_.output);
@@ -4392,34 +3780,15 @@ namespace llaminar2
                 params_.layer_idx);
         }
 
-        auto &grouped_scratch_batch =
-            serial_workspace
-                ? serial_workspace->scratch_batch_
-                : scratch_batch_;
-        auto &grouped_scratch_gate =
-            serial_workspace
-                ? serial_workspace->scratch_gate_
-                : scratch_gate_;
-        auto &grouped_scratch_up =
-            serial_workspace
-                ? serial_workspace->scratch_up_
-                : scratch_up_;
-        auto &grouped_scratch_out =
-            serial_workspace
-                ? serial_workspace->scratch_out_
-                : scratch_out_;
-        auto &grouped_router_q8 =
-            serial_workspace
-                ? serial_workspace->router_q8_
-                : cpu_grouped_router_q8_;
-        auto &grouped_swiglu_q8 =
-            serial_workspace
-                ? serial_workspace->swiglu_q8_
-                : cpu_grouped_swiglu_q8_;
-        auto &grouped_route_outputs =
-            serial_workspace
-                ? serial_workspace->route_outputs_
-                : cpu_grouped_route_outputs_;
+        if (!cpu_grouped_backing_)
+            throw std::logic_error("CPU MoE grouped execution requires setup-bound declared storage");
+        auto &grouped_scratch_batch = cpu_grouped_backing_->batch;
+        auto &grouped_scratch_gate = cpu_grouped_backing_->gate;
+        auto &grouped_scratch_up = cpu_grouped_backing_->up;
+        auto &grouped_scratch_out = cpu_grouped_backing_->output;
+        auto &grouped_router_q8 = cpu_grouped_backing_->router_q8;
+        auto &grouped_swiglu_q8 = cpu_grouped_backing_->swiglu_q8;
+        auto &grouped_route_outputs = cpu_grouped_backing_->route_outputs;
 
         IMoEKernel *kernel = ensureMoEKernel();
         if (!kernel)
@@ -4433,6 +3802,8 @@ namespace llaminar2
 
         const size_t route_slot_capacity =
             static_cast<size_t>(seq_len) * static_cast<size_t>(top_k);
+        if (route_slot_capacity > static_cast<size_t>(std::numeric_limits<int>::max()))
+            throw std::logic_error("CPU grouped route schedule exceeds its signed row index representation");
         cpu_grouped_route_slots_.clear();
         cpu_grouped_route_slots_.reserve(route_slot_capacity);
         cpu_grouped_original_to_local_.assign(route_slot_capacity, -1);
@@ -4575,9 +3946,7 @@ namespace llaminar2
                         continue;
                     }
                     const int expert_id = routing_int_indices[route];
-                    compute_here[route] =
-                        params_.expert_mask.empty() ||
-                        params_.expert_mask[static_cast<size_t>(expert_id)];
+                    compute_here[route] = activeExpertResident(expert_id);
                 }
             }
             else if (verifier_rows && has_replicas)
@@ -4587,12 +3956,16 @@ namespace llaminar2
                     row_weights,
                     top_k,
                     params_.my_socket_id,
-                    params_.expert_mask,
+                    cpu_joint_invocation_layer_ ? cpu_joint_invocation_layer_->resident_mask : params_.expert_mask,
                     compute_here,
                     params_.layer_idx);
             }
             else
             {
+                const auto &active_mask =
+                    cpu_joint_invocation_layer_
+                        ? cpu_joint_invocation_layer_->resident_mask
+                        : params_.expert_mask;
                 for (int route = 0; route < top_k; ++route)
                 {
                     if (row_weights[route] == 0.0f)
@@ -4607,10 +3980,10 @@ namespace llaminar2
                             params_.replica_set.prefill_mask[
                                 static_cast<size_t>(expert_id)];
                     }
-                    else if (!params_.expert_mask.empty())
+                    else if (!active_mask.empty())
                     {
                         bool computes_locally =
-                            params_.expert_mask[static_cast<size_t>(expert_id)];
+                            active_mask[static_cast<size_t>(expert_id)];
                         if (!verifier_rows && computes_locally && has_replicas &&
                             params_.replica_set.isReplicatedForLayer(
                                 params_.layer_idx, expert_id) &&
@@ -4732,6 +4105,12 @@ namespace llaminar2
             cpu_grouped_token_indices_.resize(
                 cpu_grouped_route_slots_.size());
         }
+        if (cpu_grouped_router_row_indices_.size() <
+            cpu_grouped_route_slots_.size())
+        {
+            cpu_grouped_router_row_indices_.resize(
+                cpu_grouped_route_slots_.size());
+        }
         for (size_t expert_position = 0;
              expert_position < cpu_grouped_route_slots_.size();
              ++expert_position)
@@ -4741,6 +4120,7 @@ namespace llaminar2
             const int compact_row =
                 cpu_grouped_route_slots_[
                     static_cast<size_t>(local_slot)].row;
+            cpu_grouped_router_row_indices_[expert_position] = compact_row;
             cpu_grouped_token_indices_[expert_position] =
                 borrowed_transport_hidden
                     ? sparse_overlay_cpu_compact_to_source_row_[
@@ -4768,22 +4148,27 @@ namespace llaminar2
             params_.canonical_route_contributions
                 ? output_bytes * static_cast<size_t>(top_k)
                 : output_bytes;
+        float *const canonical_routes = params_.canonical_route_contributions
+            ? publication->mutable_data()
+            : nullptr;
+        if (params_.canonical_route_contributions && !canonical_routes)
+            return false;
+        if (canonical_routes && !packed_canonical_records &&
+            publication_bytes / sizeof(float) > publication->numel())
+            throw std::logic_error("CPU grouped route destinations exceed their declared publication");
         const auto publication_prepare_start =
             record_cpu_moe_phase_timings
                 ? PerfStatsCollector::Clock::now()
                 : PerfStatsCollector::Clock::time_point{};
         if (packed_canonical_records)
         {
-            float *const packed_records = publication->mutable_data();
             const size_t packed_capacity =
                 canonical_moe_route_record::recordCapacity(
                     publication->numel(),
                     d_model);
-            if (!packed_records || packed_capacity < route_slot_capacity ||
+            if (packed_capacity < route_slot_capacity ||
                 !canonical_moe_route_record::writeRecordCount(
-                    packed_records,
-                    publication->numel(),
-                    cpu_grouped_route_slots_.size()))
+                    canonical_routes, publication->numel(), 0))
             {
                 LOG_ERROR("[MoEExpertComputeStage] CPU grouped packed route "
                           "publication buffer is undersized"
@@ -4798,7 +4183,7 @@ namespace llaminar2
 
             /*
              * The route schedule is complete and immutable at this point. Encode
-             * every original slot before entering the OpenMP payload-copy loop so
+             * every original slot before entering the OpenMP projection so
              * worker threads cannot throw through an OpenMP region or expose a
              * half-described packed transaction.
              */
@@ -4826,7 +4211,7 @@ namespace llaminar2
                     static_cast<size_t>(slot.route);
                 float *const route_record =
                     canonical_moe_route_record::record(
-                        packed_records,
+                        canonical_routes,
                         local_slot,
                         d_model);
                 if (flat_slot >= route_slot_capacity ||
@@ -4845,8 +4230,8 @@ namespace llaminar2
                 }
             }
         }
-        else if (!(params_.canonical_route_contributions &&
-                   params_.canonical_route_layout ==
+        else if (params_.canonical_route_contributions &&
+                 !(params_.canonical_route_layout ==
                        MoECanonicalRoutePublicationLayout::
                            DenseOriginalRouteSlots &&
                    sparse_overlay_binding_kind_ ==
@@ -4860,25 +4245,32 @@ namespace llaminar2
                 : PerfStatsCollector::Clock::time_point{};
         if (cpu_grouped_route_slots_.empty())
         {
-            PerfStatsCollector::addCounter(
-                verifier_rows ? "mtp" : (decode_rows ? "decode" : "prefill"),
-                verifier_rows
-                    ? "moe_routed_grouped_decode_equivalent_verifier_prefill_rows"
-                    : (decode_rows
-                           ? "moe_routed_grouped_decode_rows"
-                           : "moe_routed_grouped_decode_equivalent_prefill_rows"),
-                static_cast<double>(seq_len),
-                grouped_phase,
-                params_.device_id.toString(),
-                {{"stage", "routed_expert"},
-                 {"route", "cpu_expert_slot_grouped"},
-                 {"local_route_slots", "0"},
-                 {"active_experts", "0"}});
+            if (!params_.canonical_route_contributions)
+                kernel->zeroBuffer(publication, publication_bytes);
+            // Consult the original immutable domain policy BEFORE constructing
+            // counter strings/tags; the collector cannot undo argument work.
+            if (PerfStatsCollector::isDomainEnabled(verifier_rows ? "mtp" : (decode_rows ? "decode" : "prefill")))
+            {
+                PerfStatsCollector::addCounter(
+                    verifier_rows ? "mtp" : (decode_rows ? "decode" : "prefill"),
+                    verifier_rows
+                        ? "moe_routed_grouped_decode_equivalent_verifier_prefill_rows"
+                        : (decode_rows
+                               ? "moe_routed_grouped_decode_rows"
+                               : "moe_routed_grouped_decode_equivalent_prefill_rows"),
+                    static_cast<double>(seq_len),
+                    grouped_phase,
+                    params_.device_id.toString(),
+                    {{"stage", "routed_expert"},
+                     {"route", "cpu_expert_slot_grouped"},
+                     {"local_route_slots", "0"},
+                     {"active_experts", "0"}});
+            }
             return true;
         }
 
         /*
-         * NativeVNNI gate/up/down projections share one activation contract.
+         * NativeQuantised gate/up/down projections share one activation contract.
          * Require the immediately preceding CPU router publication once for
          * the complete runtime batch, then gather canonical blocks for each
          * expert. Floating-point bundles retain their own grouped exact
@@ -4888,17 +4280,29 @@ namespace llaminar2
          */
         bool any_native_bundle = false;
         bool all_native_bundles = true;
-        for (int expert_id : cpu_grouped_active_experts_)
+        // Cache resolved NativeQuantised pointers once per active expert to
+        // avoid 6 redundant RTTI dynamic_casts per active expert on hot prefill layers.
+        struct ResolvedNativeExpertTriple
         {
-            const bool native_gate =
-                dynamic_cast<CPUNativeVNNIGemmKernel *>(
-                    cached_gate_gemm_[static_cast<size_t>(expert_id)]) != nullptr;
-            const bool native_up =
-                dynamic_cast<CPUNativeVNNIGemmKernel *>(
-                    cached_up_gemm_[static_cast<size_t>(expert_id)]) != nullptr;
-            const bool native_down =
-                dynamic_cast<CPUNativeVNNIGemmKernel *>(
-                    cached_down_gemm_[static_cast<size_t>(expert_id)]) != nullptr;
+            CPUNativeQuantisedGemmKernel *gate = nullptr;
+            CPUNativeQuantisedGemmKernel *up = nullptr;
+            CPUNativeQuantisedGemmKernel *down = nullptr;
+        };
+        thread_local std::vector<ResolvedNativeExpertTriple> resolved_native_experts;
+        resolved_native_experts.resize(cpu_grouped_active_experts_.size());
+        for (size_t idx = 0; idx < cpu_grouped_active_experts_.size(); ++idx)
+        {
+            const int expert_id = cpu_grouped_active_experts_[idx];
+            auto *native_gate =
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(
+                    activeGateGemm(expert_id));
+            auto *native_up =
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(
+                    activeUpGemm(expert_id));
+            auto *native_down =
+                dynamic_cast<CPUNativeQuantisedGemmKernel *>(
+                    activeDownGemm(expert_id));
+            resolved_native_experts[idx] = {native_gate, native_up, native_down};
             const bool any_native = native_gate || native_up || native_down;
             const bool all_native = native_gate && native_up && native_down;
             if (any_native != all_native)
@@ -4914,7 +4318,7 @@ namespace llaminar2
         if (any_native_bundle != all_native_bundles)
         {
             LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row execution cannot mix "
-                      "NativeVNNI and floating expert bundles in layer "
+                      "NativeQuantised and floating expert bundles in layer "
                       << params_.layer_idx);
             return false;
         }
@@ -4938,7 +4342,7 @@ namespace llaminar2
                              : params_.input->data();
             if (!cpu_moe_kernel || !input_rows)
             {
-                LOG_ERROR("[MoEExpertComputeStage] CPU NativeVNNI grouped-row execution "
+                LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised grouped-row execution "
                           "requires the production CPUMoEKernel router");
                 return false;
             }
@@ -4951,7 +4355,7 @@ namespace llaminar2
                         d_model);
                 if (!published_router_q8)
                 {
-                    LOG_ERROR("[MoEExpertComputeStage] CPU NativeVNNI grouped-row execution "
+                    LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised grouped-row execution "
                               "is missing the matching router Q8_1 publication for layer "
                               << params_.layer_idx << " seq_len=" << seq_len
                               << " d_model=" << d_model);
@@ -5018,7 +4422,7 @@ namespace llaminar2
                                                  : PerfStatsCollector::Clock::time_point{};
         const int scratch_rows =
             all_native_bundles ? local_route_rows : max_batch;
-        if (!all_native_bundles)
+        if (!all_native_bundles && !canonical_routes)
         {
             const size_t required_route_output_elements =
                 static_cast<size_t>(local_route_rows) *
@@ -5026,8 +4430,7 @@ namespace llaminar2
             if (grouped_route_outputs.size() <
                 required_route_output_elements)
             {
-                grouped_route_outputs.resize(
-                    required_route_output_elements);
+                throw std::logic_error("CPU MoE route outputs exceed declared storage");
             }
         }
 
@@ -5046,25 +4449,20 @@ namespace llaminar2
         if (!all_native_bundles &&
             !scratch_has_shape(grouped_scratch_batch, max_batch, d_model))
         {
-            grouped_scratch_batch = makeScratchFP32(
-                max_batch, d_model, params_.device_id);
+            throw std::logic_error("CPU MoE batch rows exceed declared storage");
         }
         if (!scratch_has_shape(grouped_scratch_gate, scratch_rows, intermediate))
         {
-            grouped_scratch_gate = makeScratchFP32(
-                scratch_rows, intermediate, params_.device_id);
+            throw std::logic_error("CPU MoE gate rows exceed declared storage");
         }
         if (!scratch_has_shape(grouped_scratch_up, scratch_rows, intermediate))
         {
-            grouped_scratch_up = makeScratchFP32(
-                scratch_rows, intermediate, params_.device_id);
+            throw std::logic_error("CPU MoE up rows exceed declared storage");
         }
         if (!scratch_has_shape(grouped_scratch_out, scratch_rows, d_model))
         {
-            grouped_scratch_out = makeScratchFP32(
-                scratch_rows, d_model, params_.device_id);
+            throw std::logic_error("CPU MoE out rows exceed declared storage");
         }
-        scratch_capacity_ = std::max(scratch_capacity_, scratch_rows);
         if ((!all_native_bundles && !grouped_scratch_batch) ||
             !grouped_scratch_gate || !grouped_scratch_up ||
             !grouped_scratch_out)
@@ -5079,7 +4477,7 @@ namespace llaminar2
                 static_cast<size_t>(local_route_rows) *
                 static_cast<size_t>(router_q8_blocks_per_row);
             if (grouped_router_q8.size() < required_router_q8_blocks)
-                grouped_router_q8.resize(required_router_q8_blocks);
+                throw std::logic_error("CPU MoE router rows exceed declared storage");
             const int swiglu_q8_blocks_per_row =
                 (intermediate + Q8_1Block::BLOCK_SIZE - 1) /
                 Q8_1Block::BLOCK_SIZE;
@@ -5087,7 +4485,7 @@ namespace llaminar2
                 static_cast<size_t>(local_route_rows) *
                 static_cast<size_t>(swiglu_q8_blocks_per_row);
             if (grouped_swiglu_q8.size() < required_swiglu_q8_blocks)
-                grouped_swiglu_q8.resize(required_swiglu_q8_blocks);
+                throw std::logic_error("CPU MoE SwiGLU rows exceed declared storage");
         }
         else
         {
@@ -5107,147 +4505,147 @@ namespace llaminar2
         if (all_native_bundles)
         {
             /*
-             * A transported CPU endpoint publishes directly into expert-major
-             * storage because its route schedule is already authoritative.
-             * An ordinary CPU graph instead consumes the row-major Q8_1 bytes
-             * published by its router and performs the required permutation.
-             * Both branches use the same source-row schedule and therefore
-             * produce byte-identical NativeVNNI inputs.
+             * Quantize only the <= seq_len unique live rows once on transported
+             * endpoints (or borrow published_router_q8 directly on ordinary CPU
+             * endpoints) instead of materializing an expert-major Q8 copy. The
+             * single-OMP fused MoE FFN megakernel indexes those unique rows
+             * directly via cpu_grouped_router_row_indices_ and fuses Gate+Up ->
+             * SwiGLU -> Q8_1 -> Down with zero gate/up DRAM round-trip.
              */
             const auto router_q8_prepare_start =
                 record_cpu_moe_phase_timings
                     ? PerfStatsCollector::Clock::now()
                     : PerfStatsCollector::Clock::time_point{};
+            const Q8_1Block *unique_router_q8 = published_router_q8;
             if (direct_transport_publication)
             {
-                const size_t required_router_q8_blocks =
-                    static_cast<size_t>(local_route_rows) *
-                    static_cast<size_t>(router_q8_blocks_per_row);
-                if (!cpu_moe_kernel->
-                        publishTransportedRouterQ8HiddenExpertMajor(
-                            input_rows,
-                            borrowed_transport_hidden
-                                ? sparse_overlay_cpu_hidden_source_row_capacity_
-                                : seq_len,
-                            d_model,
-                            std::span<const int>(
-                                cpu_grouped_token_indices_.data(),
-                                static_cast<size_t>(local_route_rows)),
-                            std::span<Q8_1Block>(
-                                grouped_router_q8.data(),
-                                required_router_q8_blocks)))
+                const int source_rows = borrowed_transport_hidden
+                    ? sparse_overlay_cpu_hidden_source_row_capacity_
+                    : seq_len;
+                const int *source_indices = borrowed_transport_hidden
+                    ? sparse_overlay_cpu_compact_to_source_row_.data()
+                    : nullptr;
+                if (!cpu_moe_kernel->quantizeRouterQ8Rows(
+                        input_rows,
+                        source_rows,
+                        d_model,
+                        source_indices,
+                        seq_len,
+                        grouped_router_q8.data(),
+                        grouped_router_q8.size()))
                 {
                     LOG_ERROR(
                         "[MoEExpertComputeStage] CPU ExpertOverlay transport "
-                        "failed to publish expert-major canonical Q8_1 rows for layer "
+                        "failed to quantize unique canonical Q8_1 rows for layer "
                         << params_.layer_idx << " seq_len=" << seq_len
-                        << " local_route_rows=" << local_route_rows
                         << " d_model=" << d_model);
                     return false;
                 }
-                PerfStatsCollector::addCounter(
-                    "moe_overlay",
-                    "cpu_transport_router_q8_publications",
-                    1.0,
-                    grouped_phase,
-                    params_.device_id.toString(),
-                    {{"layer", std::to_string(params_.layer_idx)},
-                     {"source_rows",
-                      std::to_string(
-                          sparse_overlay_cpu_hidden_source_row_capacity_)},
-                     {"route_rows", std::to_string(local_route_rows)},
-                     {"d_model", std::to_string(d_model)},
-                     {"layout", "expert_major"},
-                     {"source", "fixed_capacity_ticket"}});
-                record_cpu_moe_phase(
-                    "transported_router_q8_expert_major_publication",
-                    router_q8_prepare_start);
-            }
-            else
-            {
-                auto gather_router_rows = [&]()
+                unique_router_q8 = grouped_router_q8.data();
+                if (PerfStatsCollector::isDomainEnabled("moe_overlay"))
                 {
-#pragma omp for schedule(static)
-                    for (int expert_position = 0;
-                         expert_position < local_route_rows;
-                         ++expert_position)
-                    {
-                        const int token_row =
-                            cpu_grouped_token_indices_[
-                            static_cast<size_t>(expert_position)];
-                        const Q8_1Block *source_row =
-                            published_router_q8 +
-                            static_cast<size_t>(token_row) *
-                                static_cast<size_t>(router_q8_blocks_per_row);
-                        Q8_1Block *destination_row =
-                            grouped_router_q8.data() +
-                            static_cast<size_t>(expert_position) *
-                                static_cast<size_t>(router_q8_blocks_per_row);
-                        std::copy_n(
-                            source_row,
-                            router_q8_blocks_per_row,
-                            destination_row);
-                    }
-                };
-                OMP_WORKSHARE_REGION(gather_router_rows);
+                    PerfStatsCollector::addCounter(
+                        "moe_overlay",
+                        "cpu_transport_router_q8_publications",
+                        1.0,
+                        grouped_phase,
+                        params_.device_id.toString(),
+                        {{"layer", std::to_string(params_.layer_idx)},
+                         {"source_rows", std::to_string(source_rows)},
+                         {"route_rows", std::to_string(local_route_rows)},
+                         {"unique_rows", std::to_string(seq_len)},
+                         {"d_model", std::to_string(d_model)},
+                         {"layout", "unique_row_major"},
+                         {"source", "fixed_capacity_ticket"}});
+                }
                 record_cpu_moe_phase(
-                    "router_q8_expert_major_gather",
+                    "transported_router_q8_unique_publication",
                     router_q8_prepare_start);
             }
 
             using BatchedProjection =
-                CPUNativeVNNIGemmKernel::BatchedPrequantizedProjectionDesc;
+                CPUNativeQuantisedGemmKernel::BatchedPrequantizedProjectionDesc;
             std::array<
                 BatchedProjection,
-                CPUNativeVNNIGemmKernel::kMaxBatchedPrequantizedProjections>
+                CPUNativeQuantisedGemmKernel::kMaxBatchedPrequantizedProjections>
                 gate_up_projection_descriptors = {};
             std::array<
                 BatchedProjection,
-                CPUNativeVNNIGemmKernel::kMaxBatchedPrequantizedProjections>
+                CPUNativeQuantisedGemmKernel::kMaxBatchedPrequantizedProjections>
                 down_projection_descriptors = {};
             int gate_up_projection_count = 0;
             int down_projection_count = 0;
             // Routing may make a prompt batch as small as one row or an MTP
             // verifier batch unusually large. Carry the graph's typed purpose
             // rather than guessing scheduling intent from the expert's M.
-            const auto projection_purpose = purpose == CPUGroupedRowsPurpose::OrdinaryPrefill
-                ? cpu::native_vnni::ProjectionRowsPurpose::Prefill
-                : cpu::native_vnni::ProjectionRowsPurpose::Decode;
+            const auto projection_purpose = [&]()
+            {
+                using ProjectionPurpose = cpu::native_quantised::ProjectionRowsPurpose;
+                switch (purpose)
+                {
+                case CPUGroupedRowsPurpose::Decode: return ProjectionPurpose::Decode;
+                case CPUGroupedRowsPurpose::OrdinaryPrefill: return ProjectionPurpose::Prefill;
+                case CPUGroupedRowsPurpose::MTPVerifier: return ProjectionPurpose::MTPVerifier;
+                }
+                throw std::logic_error("CPU grouped expert execution has an unknown typed purpose");
+            }();
             float *gate_rows = grouped_scratch_gate->mutable_data();
             float *up_rows = grouped_scratch_up->mutable_data();
-            float *down_rows = grouped_scratch_out->mutable_data();
+            float *down_rows = canonical_routes ? canonical_routes : grouped_scratch_out->mutable_data();
             if (!gate_rows || !up_rows || !down_rows)
                 return false;
+
+            const int down_stride = d_model + static_cast<int>(packed_canonical_records);
+            std::span<float> route_bank;
+            std::optional<CPUNativeQuantisedGemmKernel::GroupedDownRouteOrder> down_route_order;
+            if (canonical_routes)
+            {
+                const size_t bank_elements = packed_canonical_records
+                    ? publication->numel() - canonical_moe_route_record::kTrailerElements
+                    : publication_bytes / sizeof(float);
+                route_bank = {canonical_routes, bank_elements};
+                // The activation gather has completed. Reuse its index span
+                // to bind one final destination per expert-major Down row.
+                for (int local_slot = 0; local_slot < local_route_rows; ++local_slot)
+                {
+                    const auto &slot = cpu_grouped_route_slots_[local_slot];
+                    const int expert_position = cpu_grouped_local_to_expert_position_[local_slot];
+                    cpu_grouped_token_indices_[expert_position] =
+                        packed_canonical_records ? local_slot : slot.row * top_k + slot.route;
+                }
+                const auto live_routes = static_cast<size_t>(local_route_rows);
+                down_route_order = CPUNativeQuantisedGemmKernel::GroupedDownRouteOrder{
+                    .expert_major_destinations = {cpu_grouped_token_indices_.data(), live_routes},
+                    .local_to_expert = {cpu_grouped_local_to_expert_position_.data(), live_routes},
+                    .destination_to_local = packed_canonical_records ? std::span<const int>{}
+                        : std::span<const int>{cpu_grouped_original_to_local_.data(), route_slot_capacity},
+                };
+            }
 
             const int swiglu_q8_blocks_per_row =
                 (intermediate + Q8_1Block::BLOCK_SIZE - 1) /
                 Q8_1Block::BLOCK_SIZE;
-            for (int expert_id : cpu_grouped_active_experts_)
+            for (size_t idx = 0; idx < cpu_grouped_active_experts_.size(); ++idx)
             {
+                const int expert_id = cpu_grouped_active_experts_[idx];
                 const int expert_begin =
                     cpu_grouped_expert_offsets_[static_cast<size_t>(expert_id)];
                 const int expert_end =
                     cpu_grouped_expert_offsets_[
                         static_cast<size_t>(expert_id) + 1u];
                 const int expert_rows = expert_end - expert_begin;
-                auto *native_gate =
-                    dynamic_cast<CPUNativeVNNIGemmKernel *>(
-                        cached_gate_gemm_[static_cast<size_t>(expert_id)]);
-                auto *native_up =
-                    dynamic_cast<CPUNativeVNNIGemmKernel *>(
-                        cached_up_gemm_[static_cast<size_t>(expert_id)]);
-                auto *native_down =
-                    dynamic_cast<CPUNativeVNNIGemmKernel *>(
-                        cached_down_gemm_[static_cast<size_t>(expert_id)]);
+                auto *native_gate = resolved_native_experts[idx].gate;
+                auto *native_up = resolved_native_experts[idx].up;
+                auto *native_down = resolved_native_experts[idx].down;
                 if (!native_gate || !native_up || !native_down ||
                     gate_up_projection_count + 2 >
-                        CPUNativeVNNIGemmKernel::
+                        CPUNativeQuantisedGemmKernel::
                             kMaxBatchedPrequantizedProjections ||
                     down_projection_count >=
-                        CPUNativeVNNIGemmKernel::
+                        CPUNativeQuantisedGemmKernel::
                             kMaxBatchedPrequantizedProjections)
                 {
-                    LOG_ERROR("[MoEExpertComputeStage] CPU NativeVNNI batched "
+                    LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised batched "
                               "FFN descriptor capacity exceeded in layer "
                               << params_.layer_idx);
                     return false;
@@ -5289,55 +4687,63 @@ namespace llaminar2
                     .input_q8 = grouped_swiglu_q8.data() +
                         static_cast<size_t>(expert_begin) *
                             static_cast<size_t>(swiglu_q8_blocks_per_row),
-                    .output = down_rows +
-                        static_cast<size_t>(expert_begin) *
-                            static_cast<size_t>(d_model),
+                    .output = canonical_routes
+                        ? down_rows
+                        : down_rows + static_cast<size_t>(expert_begin) * d_model,
                     .bias = nullptr,
                     .rows = expert_rows,
                     .n = d_model,
-                    .ldc = d_model,
+                    .ldc = down_stride,
                     .purpose = projection_purpose,
+                    .output_rows = canonical_routes
+                        ? cpu::native_quantised::CPUProjectionOutputRows::indexed(
+                              route_bank, down_stride, d_model,
+                              {cpu_grouped_token_indices_.data() + expert_begin,
+                               static_cast<size_t>(expert_rows)})
+                        : cpu::native_quantised::CPUProjectionOutputRows{},
                 };
             }
 
             const auto grouped_ffn_start = record_cpu_moe_phase_timings
                                                ? PerfStatsCollector::Clock::now()
                                                : PerfStatsCollector::Clock::time_point{};
-            if (!CPUNativeVNNIGemmKernel::
-                    execute_moe_grouped_ffn_transaction_preq_decode_equivalent(
-                        gate_up_projection_descriptors.data(),
-                        gate_up_projection_count,
-                        d_model,
-                        gate_rows,
-                        up_rows,
-                        grouped_swiglu_q8.data(),
-                        local_route_rows,
-                        intermediate,
-                        swiglu_q8_blocks_per_row,
-                        down_projection_descriptors.data(),
-                        down_projection_count, CPUInvocationWorkspace::available<float>(
-                            bound_workspace_, kCPUProjectionPartials)))
+            if (!CPUNativeQuantisedGemmKernel::execute_moe_grouped_fused_ffn(
+                    {gate_up_projection_descriptors.data(), static_cast<size_t>(gate_up_projection_count)},
+                    unique_router_q8,
+                    seq_len,
+                    router_q8_blocks_per_row,
+                    {cpu_grouped_router_row_indices_.data(), static_cast<size_t>(local_route_rows)},
+                    d_model,
+                    grouped_swiglu_q8.data(),
+                    local_route_rows,
+                    intermediate,
+                    swiglu_q8_blocks_per_row,
+                    {down_projection_descriptors.data(), static_cast<size_t>(down_projection_count)},
+                    down_route_order))
             {
-                LOG_ERROR("[MoEExpertComputeStage] CPU NativeVNNI layer-batched "
-                          "grouped FFN transaction failed in layer "
+                LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised single-OMP "
+                          "fused grouped FFN transaction failed in layer "
                           << params_.layer_idx);
                 return false;
             }
             record_cpu_moe_phase(
-                "native_vnni_grouped_ffn_transaction",
+                "native_quantised_grouped_ffn_transaction",
                 grouped_ffn_start);
 
-            PerfStatsCollector::addCounter(
-                "kernel",
-                "cpu_moe_native_vnni_layer_batched_expert_calls",
-                1.0,
-                grouped_phase,
-                "cpu",
-                {{"layer", std::to_string(params_.layer_idx)},
-                 {"active_experts",
-                  std::to_string(cpu_grouped_active_experts_.size())},
-                 {"local_route_rows", std::to_string(local_route_rows)},
-                 {"team_lifetime", "complete_moe_ffn"}});
+            if (PerfStatsCollector::isDomainEnabled("kernel"))
+            {
+                PerfStatsCollector::addCounter(
+                    "kernel",
+                    "cpu_moe_native_quantised_layer_batched_expert_calls",
+                    1.0,
+                    grouped_phase,
+                    "cpu",
+                    {{"layer", std::to_string(params_.layer_idx)},
+                     {"active_experts",
+                      std::to_string(cpu_grouped_active_experts_.size())},
+                     {"local_route_rows", std::to_string(local_route_rows)},
+                     {"team_lifetime", "complete_moe_ffn"}});
+            }
         }
         else
         {
@@ -5349,12 +4755,9 @@ namespace llaminar2
                     cpu_grouped_expert_offsets_[
                         static_cast<size_t>(expert_id) + 1u];
                 const int expert_rows = expert_end - expert_begin;
-                ITensorGemm *gate_gemm =
-                    cached_gate_gemm_[static_cast<size_t>(expert_id)];
-                ITensorGemm *up_gemm =
-                    cached_up_gemm_[static_cast<size_t>(expert_id)];
-                ITensorGemm *down_gemm =
-                    cached_down_gemm_[static_cast<size_t>(expert_id)];
+                ITensorGemm *gate_gemm = activeGateGemm(expert_id);
+                ITensorGemm *up_gemm = activeUpGemm(expert_id);
+                ITensorGemm *down_gemm = activeDownGemm(expert_id);
                 if (!gate_gemm || !up_gemm || !down_gemm)
                 {
                     LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row execution "
@@ -5465,29 +4868,40 @@ namespace llaminar2
                     const int local_slot =
                         cpu_grouped_expert_local_slots_[
                             static_cast<size_t>(expert_begin + expert_row)];
+                    float *destination = nullptr;
+                    if (packed_canonical_records)
+                    {
+                        destination = canonical_moe_route_record::record(
+                            canonical_routes, static_cast<size_t>(local_slot), d_model);
+                    }
+                    else if (canonical_routes)
+                    {
+                        const auto &slot = cpu_grouped_route_slots_[local_slot];
+                        const auto flat_slot = static_cast<size_t>(slot.row) * top_k + slot.route;
+                        destination = canonical_routes + flat_slot * d_model;
+                    }
+                    else
+                    {
+                        destination = grouped_route_outputs.data() + static_cast<size_t>(local_slot) * d_model;
+                    }
+                    // The floating projection owns an expert-major matrix.
+                    // Transfer each finished row straight to its consumer.
                     std::copy_n(
                         expert_down_rows +
                             static_cast<size_t>(expert_row) *
                                 static_cast<size_t>(d_model),
-                        d_model,
-                        grouped_route_outputs.data() +
-                            static_cast<size_t>(local_slot) *
-                                static_cast<size_t>(d_model));
+                        d_model, destination);
                 }
             }
         }
 
         float *output = params_.output->mutable_data();
-        float *canonical_routes =
-            params_.canonical_route_contributions
-                ? params_.canonical_route_contributions->mutable_data()
-                : nullptr;
-        if (!output ||
-            (params_.canonical_route_contributions && !canonical_routes))
+        if (!output)
             return false;
+        const bool down_published_directly = all_native_bundles && canonical_routes;
         const float *native_down_rows =
-            all_native_bundles ? grouped_scratch_out->data() : nullptr;
-        if (all_native_bundles && !native_down_rows)
+            all_native_bundles && !down_published_directly ? grouped_scratch_out->data() : nullptr;
+        if (all_native_bundles && !down_published_directly && !native_down_rows)
             return false;
 
         /*
@@ -5508,6 +4922,7 @@ namespace llaminar2
                 float *row_output =
                     output + static_cast<size_t>(row) *
                         static_cast<size_t>(d_model);
+                std::fill_n(row_output, d_model, 0.0f);
                 for (int route = 0; route < top_k; ++route)
                 {
                     const size_t flat_slot =
@@ -5532,78 +4947,66 @@ namespace llaminar2
                         : grouped_route_outputs.data() +
                               static_cast<size_t>(output_position) *
                                   static_cast<size_t>(d_model);
-                    if (canonical_routes)
-                    {
-                        float *destination = nullptr;
-                        if (packed_canonical_records)
-                        {
-                            destination = canonical_moe_route_record::record(
-                                canonical_routes,
-                                static_cast<size_t>(local_slot),
-                                d_model);
-                        }
-                        else
-                        {
-                            destination =
-                                canonical_routes +
-                                flat_slot * static_cast<size_t>(d_model);
-                        }
-                        std::copy_n(
-                            route_output,
-                            d_model,
-                            destination);
-                    }
-                    else
-                    {
-                        primitives::vec_axpy(
-                            row_output,
-                            route_output,
-                            slot.weight,
-                            d_model);
-                    }
+                    primitives::vec_axpy(row_output, route_output, slot.weight, d_model);
                 }
             }
         };
-        OMP_WORKSHARE_REGION(accumulate_rows);
+        if (!canonical_routes)
+            OMP_WORKSHARE_REGION(accumulate_rows);
+        if (packed_canonical_records &&
+            !canonical_moe_route_record::writeRecordCount(
+                canonical_routes, publication->numel(), static_cast<size_t>(local_route_rows)))
+            throw std::logic_error("CPU grouped Down could not commit its admitted packed route count");
+        if (down_published_directly && PerfStatsCollector::isDomainEnabled("kernel"))
+            PerfStatsCollector::addCounter(
+                "kernel", "cpu_moe_grouped_down_direct_publication_rows",
+                static_cast<double>(local_route_rows), grouped_phase, "cpu",
+                {{"layout", packed_canonical_records ? "packed" : "dense"}});
         record_cpu_moe_phase(
             canonical_routes
                 ? "canonical_route_slot_publication"
                 : "ordered_topk_accumulation",
             accumulate_start);
 
-        PerfStatsCollector::addCounter(
-            verifier_rows ? "mtp" : (decode_rows ? "decode" : "prefill"),
-            verifier_rows
-                ? "moe_routed_grouped_decode_equivalent_verifier_prefill_rows"
-                : (decode_rows
-                       ? "moe_routed_grouped_decode_rows"
-                       : "moe_routed_grouped_decode_equivalent_prefill_rows"),
-            static_cast<double>(seq_len),
-            grouped_phase,
-            params_.device_id.toString(),
-            {{"stage", "routed_expert"},
-             {"route", "cpu_expert_slot_grouped"},
-             {"local_route_slots", std::to_string(cpu_grouped_route_slots_.size())},
-             {"active_experts", std::to_string(cpu_grouped_active_experts_.size())},
-             {"seq_len", std::to_string(seq_len)},
-             {"top_k", std::to_string(top_k)}});
-        if (all_native_bundles)
+        if (PerfStatsCollector::isDomainEnabled(verifier_rows ? "mtp" : (decode_rows ? "decode" : "prefill")))
         {
             PerfStatsCollector::addCounter(
-                "kernel",
+                verifier_rows ? "mtp" : (decode_rows ? "decode" : "prefill"),
                 verifier_rows
-                    ? "cpu_moe_grouped_verifier_router_q8_reuse_calls"
+                    ? "moe_routed_grouped_decode_equivalent_verifier_prefill_rows"
                     : (decode_rows
-                           ? "cpu_moe_grouped_decode_router_q8_reuse_calls"
-                           : "cpu_moe_prefill_router_q8_reuse_calls"),
-                1.0,
-                "moe",
-                "cpu",
-                {{"seq_len", std::to_string(seq_len)},
-                 {"top_k", std::to_string(top_k)},
-                 {"active_experts", std::to_string(cpu_grouped_active_experts_.size())},
+                           ? "moe_routed_grouped_decode_rows"
+                           : "moe_routed_grouped_decode_equivalent_prefill_rows"),
+                static_cast<double>(seq_len),
+                grouped_phase,
+                params_.device_id.toString(),
+                {{"stage", "routed_expert"},
                  {"route", "cpu_expert_slot_grouped"},
-                 {"purpose", grouped_phase}});
+                 {"local_route_slots", std::to_string(cpu_grouped_route_slots_.size())},
+                 {"active_experts", std::to_string(cpu_grouped_active_experts_.size())},
+                 {"seq_len", std::to_string(seq_len)},
+                 {"top_k", std::to_string(top_k)}});
+        }
+        if (all_native_bundles)
+        {
+            if (PerfStatsCollector::isDomainEnabled("kernel"))
+            {
+                PerfStatsCollector::addCounter(
+                    "kernel",
+                    verifier_rows
+                        ? "cpu_moe_grouped_verifier_router_q8_reuse_calls"
+                        : (decode_rows
+                               ? "cpu_moe_grouped_decode_router_q8_reuse_calls"
+                               : "cpu_moe_prefill_router_q8_reuse_calls"),
+                    1.0,
+                    "moe",
+                    "cpu",
+                    {{"seq_len", std::to_string(seq_len)},
+                     {"top_k", std::to_string(top_k)},
+                     {"active_experts", std::to_string(cpu_grouped_active_experts_.size())},
+                     {"route", "cpu_expert_slot_grouped"},
+                     {"purpose", grouped_phase}});
+            }
         }
         return true;
     }
@@ -5627,6 +5030,7 @@ namespace llaminar2
         }
 
         const bool has_prepared_expert_state =
+            (cpu_joint_invocation_layer_ != nullptr) ||
             (!params_.prepared_gate_gemm.empty() &&
              params_.prepared_gate_gemm.size() == static_cast<size_t>(num_experts)) ||
             (params_.prepared_store &&
@@ -5638,21 +5042,24 @@ namespace llaminar2
             LOG_ERROR("[MoEExpertComputeStage] Decode-equivalent verifier prefill requires prepared expert engines");
             return false;
         }
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_decode_equivalent_verifier_prefill_runs",
-            1.0,
-            "verifier",
-            params_.device_id.toString(),
-            {{"stage", "routed_expert"},
-             {"route", seq_len == 1
-                           ? (is_gpu ? "grouped_prefill"
-                                     : "single_row_decode")
-                           : (is_gpu ? "grouped_prefill"
-                                     : "cpu_expert_slot_grouped")},
-             {"layer", std::to_string(params_.layer_idx)},
-             {"seq_len", std::to_string(params_.seq_len)},
-             {"top_k", std::to_string(params_.top_k)}});
+        if (PerfStatsCollector::isDomainEnabled("mtp"))
+        {
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "moe_decode_equivalent_verifier_prefill_runs",
+                1.0,
+                "verifier",
+                params_.device_id.toString(),
+                {{"stage", "routed_expert"},
+                 {"route", seq_len == 1
+                               ? (is_gpu ? "grouped_prefill"
+                                         : "single_row_decode")
+                               : (is_gpu ? "grouped_prefill"
+                                         : "cpu_expert_slot_grouped")},
+                 {"layer", std::to_string(params_.layer_idx)},
+                 {"seq_len", std::to_string(params_.seq_len)},
+                 {"top_k", std::to_string(params_.top_k)}});
+        }
         if (top_k > 16)
         {
             LOG_ERROR("[MoEExpertComputeStage] Decode-equivalent verifier prefill top_k="
@@ -5699,7 +5106,7 @@ namespace llaminar2
             params_.force_grouped_verifier_prefill_for_decode = false;
             params_.require_device_routing_tensor_decode = is_gpu;
 
-            return executeSingleToken(ctx);
+            return executeSingleToken(ctx, MoEOverlayServicePhaseHint::GroupedVerifier);
         }
 
         if (!is_gpu)
@@ -5808,7 +5215,8 @@ namespace llaminar2
 
         if (!params_.device_id.is_gpu())
         {
-            ensureGemmEnginesCached();
+            if (!cpu_joint_invocation_layer_)
+                ensureGemmEnginesCached();
             for (int expert_id : expert_ids)
             {
                 if (expert_id < 0 || expert_id >= num_experts)
@@ -5817,12 +5225,9 @@ namespace llaminar2
                                                                            << " for layer " << params_.layer_idx);
                     return false;
                 }
-                if (cached_gate_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                    cached_up_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                    cached_down_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                    !cached_gate_gemm_[expert_id] ||
-                    !cached_up_gemm_[expert_id] ||
-                    !cached_down_gemm_[expert_id])
+                if (!activeGateGemm(expert_id) ||
+                    !activeUpGemm(expert_id) ||
+                    !activeDownGemm(expert_id))
                 {
                     LOG_ERROR("[MoEExpertComputeStage] Missing prepared CPU GEMM engine for expert "
                               << expert_id << " layer " << params_.layer_idx
@@ -5935,7276 +5340,4 @@ namespace llaminar2
         }
         return true;
     }
-
-    bool MoEExpertComputeStage::ensureGroupedGateUpDescriptorTable(
-        IMoEKernel *kernel, int d_model, int intermediate)
-    {
-        if (!kernel || params_.num_experts <= 0 || d_model <= 0 || intermediate <= 0)
-            return false;
-
-        if (grouped_gateup_desc_table_id_ >= 0 &&
-            grouped_gateup_desc_table_num_experts_ == params_.num_experts &&
-            grouped_gateup_desc_table_d_model_ == d_model &&
-            grouped_gateup_desc_table_intermediate_ == intermediate &&
-            !grouped_gateup_desc_table_dirty_)
-        {
-            return true;
-        }
-
-        if (isGraphCaptureActive())
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Grouped gate/up descriptor table is dirty during graph capture"
-                      << " layer=" << params_.layer_idx);
-            return false;
-        }
-
-        std::vector<DeviceNativeVNNIMatrixDesc> gate_descs(
-            static_cast<size_t>(params_.num_experts));
-        std::vector<DeviceNativeVNNIMatrixDesc> up_descs(
-            static_cast<size_t>(params_.num_experts));
-        std::vector<DeviceMoEFloatingMatrixDesc> floating_gate_descs(
-            static_cast<size_t>(params_.num_experts));
-        std::vector<DeviceMoEFloatingMatrixDesc> floating_up_descs(
-            static_cast<size_t>(params_.num_experts));
-        std::optional<DeviceMoEWeightFormat> table_format;
-        int valid_descs = 0;
-        for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-        {
-            if (cached_gate_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                cached_up_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                cached_down_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                !cached_gate_gemm_[static_cast<size_t>(expert_id)] ||
-                !cached_up_gemm_[static_cast<size_t>(expert_id)] ||
-                !cached_down_gemm_[static_cast<size_t>(expert_id)])
-            {
-                continue;
-            }
-
-            DeviceMoEExpertDescriptor exported;
-            if (!exportDeviceMoEExpertWeightDescriptors(
-                    cached_gate_gemm_[static_cast<size_t>(expert_id)],
-                    cached_up_gemm_[static_cast<size_t>(expert_id)],
-                    cached_down_gemm_[static_cast<size_t>(expert_id)],
-                    d_model,
-                    intermediate,
-                    exported))
-            {
-                LOG_DEBUG("[MoEExpertComputeStage] Unable to export grouped gate/up descriptor for expert "
-                          << expert_id << " layer " << params_.layer_idx);
-                return false;
-            }
-            if (table_format && *table_format != exported.weight_format)
-            {
-                LOG_ERROR("[MoEExpertComputeStage] Mixed routed-expert weight formats in layer "
-                          << params_.layer_idx << " expert=" << expert_id);
-                return false;
-            }
-            table_format = exported.weight_format;
-
-            if (exported.weight_format == DeviceMoEWeightFormat::NativeVNNI)
-            {
-                gate_descs[static_cast<size_t>(expert_id)] = exported.gate;
-                up_descs[static_cast<size_t>(expert_id)] = exported.up;
-            }
-            else
-            {
-                floating_gate_descs[static_cast<size_t>(expert_id)] =
-                    exported.floating_gate;
-                floating_up_descs[static_cast<size_t>(expert_id)] =
-                    exported.floating_up;
-            }
-            ++valid_descs;
-        }
-
-        if (valid_descs == 0 || !table_format)
-            return false;
-
-        int table_id = grouped_gateup_desc_table_id_;
-        if (table_id >= 0 &&
-            grouped_gateup_desc_table_num_experts_ == params_.num_experts &&
-            grouped_gateup_desc_table_d_model_ == d_model &&
-            grouped_gateup_desc_table_intermediate_ == intermediate &&
-            grouped_gateup_desc_table_weight_format_ == *table_format)
-        {
-            const bool updated =
-                *table_format == DeviceMoEWeightFormat::NativeVNNI
-                    ? kernel->updateGroupedExpertGateUpDescriptorTables(
-                          table_id,
-                          gate_descs.data(),
-                          up_descs.data(),
-                          params_.num_experts,
-                          d_model,
-                          intermediate)
-                    : kernel->updateGroupedExpertFloatingGateUpDescriptorTables(
-                          table_id,
-                          floating_gate_descs.data(),
-                          floating_up_descs.data(),
-                          *table_format,
-                          params_.num_experts,
-                          d_model,
-                          intermediate);
-            if (!updated)
-            {
-                return false;
-            }
-            grouped_gateup_desc_table_dirty_ = false;
-            return true;
-        }
-
-        table_id = *table_format == DeviceMoEWeightFormat::NativeVNNI
-                       ? kernel->uploadGroupedExpertGateUpDescriptorTables(
-                             gate_descs.data(),
-                             up_descs.data(),
-                             params_.num_experts,
-                             d_model,
-                             intermediate,
-                             params_.weight_descriptor_source)
-                       : kernel->uploadGroupedExpertFloatingGateUpDescriptorTables(
-                             floating_gate_descs.data(),
-                             floating_up_descs.data(),
-                             *table_format,
-                             params_.num_experts,
-                             d_model,
-                             intermediate);
-        if (table_id < 0)
-            return false;
-
-        grouped_gateup_desc_table_id_ = table_id;
-        grouped_gateup_desc_table_num_experts_ = params_.num_experts;
-        grouped_gateup_desc_table_d_model_ = d_model;
-        grouped_gateup_desc_table_intermediate_ = intermediate;
-        grouped_gateup_desc_table_weight_format_ = *table_format;
-        grouped_gateup_desc_table_dirty_ = false;
-        runtime_grouped_decode_launch_state_prepared_ = false;
-        return true;
-    }
-
-    bool MoEExpertComputeStage::ensureGroupedDownDescriptorTable(
-        IMoEKernel *kernel, int d_model, int intermediate)
-    {
-        if (!kernel || params_.num_experts <= 0 || d_model <= 0 || intermediate <= 0)
-            return false;
-
-        if (grouped_down_desc_table_id_ >= 0 &&
-            grouped_down_desc_table_num_experts_ == params_.num_experts &&
-            grouped_down_desc_table_d_model_ == d_model &&
-            grouped_down_desc_table_intermediate_ == intermediate &&
-            !grouped_down_desc_table_dirty_)
-        {
-            return true;
-        }
-
-        if (isGraphCaptureActive())
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Grouped down descriptor table is dirty during graph capture"
-                      << " layer=" << params_.layer_idx);
-            return false;
-        }
-
-        std::vector<DeviceNativeVNNIMatrixDesc> down_descs(
-            static_cast<size_t>(params_.num_experts));
-        std::vector<DeviceMoEFloatingMatrixDesc> floating_down_descs(
-            static_cast<size_t>(params_.num_experts));
-        std::optional<DeviceMoEWeightFormat> table_format;
-        int valid_descs = 0;
-        for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-        {
-            if (cached_gate_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                cached_up_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                cached_down_gemm_.size() <= static_cast<size_t>(expert_id) ||
-                !cached_gate_gemm_[static_cast<size_t>(expert_id)] ||
-                !cached_up_gemm_[static_cast<size_t>(expert_id)] ||
-                !cached_down_gemm_[static_cast<size_t>(expert_id)])
-            {
-                continue;
-            }
-
-            DeviceMoEExpertDescriptor exported;
-            if (!exportDeviceMoEExpertWeightDescriptors(
-                    cached_gate_gemm_[static_cast<size_t>(expert_id)],
-                    cached_up_gemm_[static_cast<size_t>(expert_id)],
-                    cached_down_gemm_[static_cast<size_t>(expert_id)],
-                    d_model,
-                    intermediate,
-                    exported))
-            {
-                LOG_DEBUG("[MoEExpertComputeStage] Unable to export grouped down descriptor for expert "
-                          << expert_id << " layer " << params_.layer_idx);
-                return false;
-            }
-            if (table_format && *table_format != exported.weight_format)
-            {
-                LOG_ERROR("[MoEExpertComputeStage] Mixed routed-expert weight formats in layer "
-                          << params_.layer_idx << " expert=" << expert_id);
-                return false;
-            }
-            table_format = exported.weight_format;
-
-            if (exported.weight_format == DeviceMoEWeightFormat::NativeVNNI)
-            {
-                down_descs[static_cast<size_t>(expert_id)] = exported.down;
-            }
-            else
-            {
-                floating_down_descs[static_cast<size_t>(expert_id)] =
-                    exported.floating_down;
-            }
-            ++valid_descs;
-        }
-
-        if (valid_descs == 0 || !table_format)
-            return false;
-
-        int table_id = grouped_down_desc_table_id_;
-        if (table_id >= 0 &&
-            grouped_down_desc_table_num_experts_ == params_.num_experts &&
-            grouped_down_desc_table_d_model_ == d_model &&
-            grouped_down_desc_table_intermediate_ == intermediate &&
-            grouped_down_desc_table_weight_format_ == *table_format)
-        {
-            const bool updated =
-                *table_format == DeviceMoEWeightFormat::NativeVNNI
-                    ? kernel->updateGroupedExpertDownDescriptorTable(
-                          table_id,
-                          down_descs.data(),
-                          params_.num_experts,
-                          d_model,
-                          intermediate)
-                    : kernel->updateGroupedExpertFloatingDownDescriptorTable(
-                          table_id,
-                          floating_down_descs.data(),
-                          *table_format,
-                          params_.num_experts,
-                          d_model,
-                          intermediate);
-            if (!updated)
-            {
-                return false;
-            }
-            grouped_down_desc_table_dirty_ = false;
-            return true;
-        }
-
-        table_id = *table_format == DeviceMoEWeightFormat::NativeVNNI
-                       ? kernel->uploadGroupedExpertDownDescriptorTable(
-                             down_descs.data(),
-                             params_.num_experts,
-                             d_model,
-                             intermediate,
-                             params_.weight_descriptor_source)
-                       : kernel->uploadGroupedExpertFloatingDownDescriptorTable(
-                             floating_down_descs.data(),
-                             *table_format,
-                             params_.num_experts,
-                             d_model,
-                             intermediate);
-        if (table_id < 0)
-            return false;
-
-        grouped_down_desc_table_id_ = table_id;
-        grouped_down_desc_table_num_experts_ = params_.num_experts;
-        grouped_down_desc_table_d_model_ = d_model;
-        grouped_down_desc_table_intermediate_ = intermediate;
-        grouped_down_desc_table_weight_format_ = *table_format;
-        grouped_down_desc_table_dirty_ = false;
-        runtime_grouped_decode_launch_state_prepared_ = false;
-        return true;
-    }
-
-    bool MoEExpertComputeStage::ensureCombinedSharedVerifierResources(
-        IMoEKernel *kernel, int d_model, int intermediate)
-    {
-        if (!kernel || !params_.combine_shared_expert_in_verifier ||
-            !params_.prepared_store ||
-            !params_.prepared_shared_ref_gate ||
-            !params_.prepared_shared_ref_up ||
-            !params_.prepared_shared_ref_down)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Combined shared verifier path is missing required prepared state"
-                      << " layer=" << params_.layer_idx
-                      << " kernel=" << (kernel ? "yes" : "no")
-                      << " store=" << (params_.prepared_store ? "yes" : "no")
-                      << " gate_ref=" << (params_.prepared_shared_ref_gate ? "yes" : "no")
-                      << " up_ref=" << (params_.prepared_shared_ref_up ? "yes" : "no")
-                      << " down_ref=" << (params_.prepared_shared_ref_down ? "yes" : "no"));
-            return false;
-        }
-
-        if (combined_shared_gate_gemm_ &&
-            combined_shared_up_gemm_ &&
-            combined_shared_down_gemm_ &&
-            combined_shared_desc_table_d_model_ == d_model &&
-            combined_shared_desc_table_intermediate_ == intermediate &&
-            combined_shared_gateup_desc_table_id_ >= 0 &&
-            combined_shared_gateup_desc_table_d_model_ == d_model &&
-            combined_shared_gateup_desc_table_intermediate_ == intermediate &&
-            combined_shared_down_desc_table_id_ >= 0 &&
-            combined_shared_down_desc_table_d_model_ == d_model &&
-            combined_shared_down_desc_table_intermediate_ == intermediate)
-        {
-            return true;
-        }
-
-        ITensorGemm *shared_gate =
-            params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_gate);
-        ITensorGemm *shared_up =
-            params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_up);
-        ITensorGemm *shared_down =
-            params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_down);
-        if (!shared_gate || !shared_up || !shared_down)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Combined shared verifier path requires prepared shared expert GEMM engines"
-                      << " layer=" << params_.layer_idx
-                      << " gate=" << (shared_gate ? "yes" : "no")
-                      << " up=" << (shared_up ? "yes" : "no")
-                      << " down=" << (shared_down ? "yes" : "no"));
-            return false;
-        }
-
-        bindStageStream(shared_gate);
-        bindStageStream(shared_up);
-        bindStageStream(shared_down);
-        auto bind_if_needed = [&](ITensorGemm *gemm)
-        {
-            if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm))
-                consumer->bindWorkspace(bound_workspace_);
-        };
-        bind_if_needed(shared_gate);
-        bind_if_needed(shared_up);
-        bind_if_needed(shared_down);
-
-        DeviceNativeVNNIMatrixDesc gate_desc;
-        DeviceNativeVNNIMatrixDesc up_desc;
-        DeviceNativeVNNIMatrixDesc down_desc;
-        if (!shared_gate->exportNativeVNNIMatrixDesc(gate_desc) ||
-            !shared_up->exportNativeVNNIMatrixDesc(up_desc) ||
-            !shared_down->exportNativeVNNIMatrixDesc(down_desc) ||
-            gate_desc.n != intermediate || gate_desc.k != d_model ||
-            up_desc.n != intermediate || up_desc.k != d_model ||
-            down_desc.n != d_model || down_desc.k != intermediate)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Combined safe verifier requires shared expert "
-                      "GEMM engines with decode-equivalent native descriptors"
-                      << " layer=" << params_.layer_idx);
-            return false;
-        }
-
-        const int gateup_table_id = kernel->uploadGroupedExpertGateUpDescriptorTables(
-            &gate_desc, &up_desc, /*num_experts=*/1, d_model, intermediate);
-        if (gateup_table_id < 0)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Combined safe verifier failed to upload "
-                      "shared expert grouped gate/up descriptor table"
-                      << " layer=" << params_.layer_idx);
-            return false;
-        }
-
-        const int down_table_id = kernel->uploadGroupedExpertDownDescriptorTable(
-            &down_desc, /*num_experts=*/1, d_model, intermediate);
-        if (down_table_id < 0)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Combined safe verifier failed to upload "
-                      "shared expert grouped down descriptor table"
-                      << " layer=" << params_.layer_idx);
-            return false;
-        }
-
-        combined_shared_gate_gemm_ = shared_gate;
-        combined_shared_up_gemm_ = shared_up;
-        combined_shared_down_gemm_ = shared_down;
-        combined_shared_desc_table_d_model_ = d_model;
-        combined_shared_desc_table_intermediate_ = intermediate;
-        combined_shared_gateup_desc_table_id_ = gateup_table_id;
-        combined_shared_gateup_desc_table_d_model_ = d_model;
-        combined_shared_gateup_desc_table_intermediate_ = intermediate;
-        combined_shared_down_desc_table_id_ = down_table_id;
-        combined_shared_down_desc_table_d_model_ = d_model;
-        combined_shared_down_desc_table_intermediate_ = intermediate;
-        return true;
-    }
-
-    bool MoEExpertComputeStage::initializeMoERuntimeTableForGroupedDecode()
-    {
-        if (!params_.moe_runtime_table || params_.layer_idx < 0 ||
-            params_.num_experts <= 0 || params_.top_k <= 0 ||
-            !supportsDeviceRoutedDecodeGraphCaptureBackend(params_.device_id))
-        {
-            return false;
-        }
-
-        try
-        {
-            if (!moe_runtime_layer_)
-                moe_runtime_layer_ = params_.moe_runtime_table->deviceLayerState(params_.layer_idx);
-            if (runtimeTableHasActiveGroupedDecodeBank())
-                return true;
-
-            const bool publication_required =
-                params_.moe_runtime_table->decodeRuntimePublicationRequired(params_.layer_idx);
-            const auto &state = params_.moe_runtime_table->hostLayerState(params_.layer_idx);
-            if (!publication_required &&
-                state.active_epoch == std::numeric_limits<uint32_t>::max())
-            {
-                LOG_ERROR("[MoEExpertComputeStage] Cannot initialize MoE runtime decode bank for layer "
-                          << params_.layer_idx << ": epoch counter exhausted");
-                return false;
-            }
-
-            const bool has_replicas = params_.replica_set.num_replicated > 0;
-            if (usesRuntimePlacementWeightDescriptors() ||
-                params_.runtime_decode_has_explicit_owner_metadata)
-            {
-                LOG_ERROR("[MoEExpertComputeStage] Cannot synthesize MoE runtime decode bank for layer "
-                          << params_.layer_idx
-                          << ": explicit owner/resident metadata decode requires a "
-                          << "graph-initialized placement table");
-                return false;
-            }
-            if (has_replicas &&
-                (!params_.replica_set.hasLayerReplicaPlacement() ||
-                 params_.replica_set.base_ownership.expertCount() != params_.num_experts ||
-                 params_.layer_idx < 0 ||
-                 params_.layer_idx >= params_.replica_set.base_ownership.layerCount()))
-            {
-                LOG_ERROR("[MoEExpertComputeStage] Cannot initialize MoE runtime decode bank for layer "
-                          << params_.layer_idx << ": replica metadata does not match num_experts="
-                          << params_.num_experts);
-                return false;
-            }
-
-            const int participant_count = expectedGroupedDecodeParticipantCount();
-            if (params_.my_socket_id < 0 ||
-                params_.my_socket_id >= participant_count ||
-                participant_count > static_cast<int>(kDeviceMoEMaxParticipants))
-            {
-                LOG_ERROR("[MoEExpertComputeStage] Cannot initialize MoE runtime decode bank for layer "
-                          << params_.layer_idx << ": invalid participant metadata id="
-                          << params_.my_socket_id << " count=" << participant_count);
-                return false;
-            }
-            if (!has_replicas &&
-                !expertMaskAllEnabled() &&
-                participant_count > 1)
-            {
-                LOG_ERROR("[MoEExpertComputeStage] Cannot synthesize masked multi-participant "
-                          << "MoE runtime decode bank for layer " << params_.layer_idx
-                          << ": explicit owner metadata is required");
-                return false;
-            }
-
-            all_expert_ids_.clear();
-            all_expert_ids_.reserve(static_cast<size_t>(params_.num_experts));
-            for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-            {
-                if (expertComputesLocally(expert_id))
-                    all_expert_ids_.push_back(expert_id);
-            }
-            if (all_expert_ids_.empty())
-                return false;
-            if (!ensureGemmEnginesForExperts(all_expert_ids_))
-                return false;
-
-            MoEPlacementUpdate update;
-            update.epoch = publication_required ? 1u : state.active_epoch + 1u;
-            update.expert_count = static_cast<uint32_t>(params_.num_experts);
-            update.participant_id = static_cast<uint32_t>(params_.my_socket_id);
-            update.participant_count = static_cast<uint32_t>(participant_count);
-            update.experts.resize(static_cast<size_t>(params_.num_experts));
-            update.local_compute_mask.assign(static_cast<size_t>(params_.num_experts), 0u);
-            update.replica_role.assign(static_cast<size_t>(params_.num_experts),
-                                       static_cast<uint8_t>(DeviceMoEReplicaRole::None));
-            update.resident_participant_mask.assign(static_cast<size_t>(params_.num_experts), 0u);
-
-            for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-            {
-                const bool computes_locally = expertComputesLocally(expert_id);
-                const bool replicated =
-                    has_replicas && params_.replica_set.isReplicatedForLayer(params_.layer_idx, expert_id);
-                int owner_participant = params_.my_socket_id;
-                if (has_replicas)
-                    owner_participant = params_.replica_set.ownerParticipant(
-                        params_.layer_idx, expert_id);
-
-                uint32_t resident_mask = 0u;
-                if (owner_participant >= 0 && owner_participant < participant_count)
-                    resident_mask |= (1u << static_cast<uint32_t>(owner_participant));
-                if (replicated)
-                {
-                    for (int participant = 0; participant < participant_count; ++participant)
-                    {
-                        if (params_.replica_set.hasReplicaOnParticipant(
-                                params_.layer_idx, expert_id, participant))
-                        {
-                            resident_mask |= (1u << static_cast<uint32_t>(participant));
-                        }
-                    }
-                }
-                if (computes_locally)
-                    resident_mask |= (1u << static_cast<uint32_t>(params_.my_socket_id));
-                update.resident_participant_mask[static_cast<size_t>(expert_id)] = resident_mask;
-
-                DeviceMoEExpertDescriptor desc;
-                desc.logical_expert_id = expert_id;
-                desc.owner_participant = owner_participant;
-                desc.local_slot = computes_locally ? expert_id : -1;
-                if (replicated)
-                    desc.flags = toMoEExpertFlags(DeviceMoEExpertFlags::Replicated);
-                update.experts[static_cast<size_t>(expert_id)] = desc;
-
-                if (!expertComputesLocally(expert_id))
-                    continue;
-
-                if (!exportDeviceMoEExpertWeightDescriptors(
-                        cached_gate_gemm_[static_cast<size_t>(expert_id)],
-                        cached_up_gemm_[static_cast<size_t>(expert_id)],
-                        cached_down_gemm_[static_cast<size_t>(expert_id)],
-                        params_.d_model,
-                        params_.expert_intermediate,
-                        desc))
-                {
-                    LOG_DEBUG("[MoEExpertComputeStage] Cannot initialize MoE runtime decode bank for layer "
-                              << params_.layer_idx << " expert " << expert_id
-                              << ": prepared GEMM engines did not export a uniform "
-                                 "NativeVNNI/FP16/BF16/FP32 descriptor family");
-                    return false;
-                }
-
-                DeviceMoEExpertFlags flags = DeviceMoEExpertFlags::Valid |
-                                             DeviceMoEExpertFlags::Resident |
-                                             DeviceMoEExpertFlags::LocalCompute;
-                if (!has_replicas || owner_participant == params_.my_socket_id)
-                    flags |= DeviceMoEExpertFlags::PreferredOwner;
-                if (replicated)
-                    flags |= DeviceMoEExpertFlags::Replicated;
-
-                desc.local_slot = expert_id;
-                desc.flags = toMoEExpertFlags(flags);
-                update.experts[static_cast<size_t>(expert_id)] = desc;
-                update.local_compute_mask[static_cast<size_t>(expert_id)] = 1u;
-                if (replicated)
-                {
-                    update.replica_role[static_cast<size_t>(expert_id)] =
-                        static_cast<uint8_t>(owner_participant == params_.my_socket_id
-                                                 ? DeviceMoEReplicaRole::Primary
-                                                 : DeviceMoEReplicaRole::Replica);
-                }
-                else
-                {
-                    update.replica_role[static_cast<size_t>(expert_id)] =
-                        static_cast<uint8_t>(DeviceMoEReplicaRole::Primary);
-                }
-            }
-
-            params_.moe_runtime_table->prepareInactiveBank(params_.layer_idx, update);
-            params_.moe_runtime_table->flipActiveBank(params_.layer_idx, update.epoch, gpuStream());
-            moe_runtime_layer_ = params_.moe_runtime_table->deviceLayerState(params_.layer_idx);
-            return runtimeTableHasActiveGroupedDecodeBank();
-        }
-        catch (const std::exception &ex)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Failed to initialize MoE runtime decode bank for layer "
-                      << params_.layer_idx << ": " << ex.what());
-            return false;
-        }
-    }
-
-    int MoEExpertComputeStage::expectedGroupedDecodeParticipantCount() const
-    {
-        int participant_count = params_.participant_count;
-        const bool has_replicas = params_.replica_set.num_replicated > 0;
-        if (participant_count <= 0 && has_replicas)
-            participant_count = params_.replica_set.participantCount();
-        if (participant_count <= 0)
-            participant_count = std::max(1, params_.my_socket_id + 1);
-        return participant_count;
-    }
-
-    bool MoEExpertComputeStage::initializeMoERuntimeTableForGroupedRows()
-    {
-        moe_runtime_row_grouping_available_ = false;
-        const bool fully_replicated_local_runtime_grouping =
-            params_.routed_row_execution_policy ==
-                RoutedExpertRowExecutionPolicy::FullyReplicatedLocal &&
-            hasFullLocalExpertOwnership() &&
-            expertMaskAllEnabled();
-        const bool static_owner_runtime_grouping =
-            params_.routed_row_execution_policy ==
-                RoutedExpertRowExecutionPolicy::ParticipantAssigned &&
-            params_.routed_assignment_policy == RoutedExpertAssignmentPolicy::StaticOwner &&
-            ((hasFullLocalExpertOwnership() && expertMaskAllEnabled()) ||
-             hasFixedTopologyPrefillExpertMask());
-        const bool least_loaded_runtime_grouping =
-            params_.routed_row_execution_policy ==
-                RoutedExpertRowExecutionPolicy::ParticipantAssigned &&
-            params_.routed_assignment_policy == RoutedExpertAssignmentPolicy::LeastLoadedResident &&
-            hasFixedTopologyPrefillExpertMask();
-        if (!params_.use_runtime_row_grouping ||
-            !params_.moe_runtime_table ||
-            params_.layer_idx < 0 ||
-            params_.seq_len <= 1 ||
-            params_.num_experts <= 0 ||
-            params_.top_k <= 0 ||
-            !supportsGroupedPrefillExecutionBackend(params_.device_id) ||
-            (!fully_replicated_local_runtime_grouping &&
-             !static_owner_runtime_grouping &&
-             !least_loaded_runtime_grouping))
-        {
-            return false;
-        }
-
-        auto *runtime_table = dynamic_cast<DeviceMoERuntimeTable *>(params_.moe_runtime_table);
-        if (!runtime_table)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Runtime prefill grouping requires DeviceMoERuntimeTable"
-                      << " layer=" << params_.layer_idx
-                      << " device=" << params_.device_id.to_string());
-            return false;
-        }
-
-        if (!runtime_table->hasPrefillRouteScratchCapacity(params_.layer_idx, params_.seq_len))
-        {
-            if (isGraphCaptureActive())
-            {
-                LOG_ERROR("[MoEExpertComputeStage] Runtime prefill scratch was not warmed before graph capture"
-                          << " layer=" << params_.layer_idx
-                          << " seq_len=" << params_.seq_len);
-                return false;
-            }
-            runtime_table->ensurePrefillRouteScratchCapacity(params_.seq_len, gpuStream());
-        }
-
-        if (!runtime_table->hasPrefillRouteScratchCapacity(params_.layer_idx, params_.seq_len))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Runtime prefill scratch capacity check failed"
-                      << " layer=" << params_.layer_idx
-                      << " seq_len=" << params_.seq_len);
-            return false;
-        }
-
-        moe_runtime_layer_ = runtime_table->deviceLayerState(params_.layer_idx);
-        const auto &state = runtime_table->hostLayerState(params_.layer_idx);
-        moe_runtime_row_grouping_available_ =
-            moe_runtime_layer_ &&
-            state.expert_count == static_cast<uint32_t>(params_.num_experts) &&
-            state.top_k == static_cast<uint32_t>(params_.top_k) &&
-            state.prefill_token_capacity >= static_cast<uint32_t>(params_.seq_len) &&
-            state.prefill_route_capacity >= static_cast<uint32_t>(params_.seq_len * params_.top_k) &&
-            state.route_expert_ids &&
-            state.route_weights &&
-            state.route_participant_ids &&
-            state.expert_counts &&
-            state.expert_offsets &&
-            state.grouped_token_ids &&
-            state.grouped_route_weights;
-        return moe_runtime_row_grouping_available_;
-    }
-
-    bool MoEExpertComputeStage::initializeFixedTopologyGroupedPrefill()
-    {
-        return false;
-    }
-
-    bool MoEExpertComputeStage::runtimeTableHasActiveGroupedDecodeBank() const
-    {
-        if (!params_.moe_runtime_table ||
-            params_.moe_runtime_table->decodeRuntimePublicationRequired(params_.layer_idx))
-        {
-            return false;
-        }
-
-        const DeviceMoEPlacementBank *bank = activeRuntimePlacementBank();
-        if (!bank || !moe_runtime_layer_)
-            return false;
-
-        const bool mutable_runtime_descriptors =
-            usesRuntimePlacementWeightDescriptors();
-        const bool runtime_owner_metadata =
-            mutable_runtime_descriptors ||
-            params_.runtime_decode_has_explicit_owner_metadata;
-        const bool has_replicas = params_.replica_set.num_replicated > 0;
-        int participant_count = 0;
-        try
-        {
-            const auto &state = params_.moe_runtime_table->hostLayerState(params_.layer_idx);
-            if (state.participant_id != static_cast<uint32_t>(params_.my_socket_id))
-                return false;
-            if (state.expert_count != static_cast<uint32_t>(params_.num_experts) ||
-                state.top_k != static_cast<uint32_t>(params_.top_k))
-            {
-                return false;
-            }
-            if (has_replicas &&
-                (!params_.replica_set.hasLayerReplicaPlacement() ||
-                 params_.replica_set.base_ownership.expertCount() != params_.num_experts ||
-                 params_.layer_idx < 0 ||
-                 params_.layer_idx >= params_.replica_set.base_ownership.layerCount()))
-            {
-                return false;
-            }
-            participant_count = expectedGroupedDecodeParticipantCount();
-            if (params_.my_socket_id < 0 ||
-                params_.my_socket_id >= participant_count ||
-                participant_count <= 0 ||
-                participant_count > static_cast<int>(kDeviceMoEMaxParticipants) ||
-                state.participant_count != static_cast<uint32_t>(participant_count))
-            {
-                return false;
-            }
-        }
-        catch (...)
-        {
-            return false;
-        }
-
-        const uint32_t valid_mask =
-            participant_count >= static_cast<int>(kDeviceMoEMaxParticipants)
-                ? ((1u << kDeviceMoEMaxParticipants) - 1u)
-                : ((1u << static_cast<uint32_t>(participant_count)) - 1u);
-        const uint32_t local_participant_bit =
-            1u << static_cast<uint32_t>(params_.my_socket_id);
-
-        for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-        {
-            const uint32_t raw_resident_mask =
-                bank->resident_participant_mask[static_cast<size_t>(expert_id)];
-            const auto &expert = bank->experts[static_cast<size_t>(expert_id)];
-            int owner_participant = expert.owner_participant;
-            bool replicated = false;
-            uint32_t effective_resident_mask = raw_resident_mask & valid_mask;
-
-            if (runtime_owner_metadata)
-            {
-                if (owner_participant >= 0 && owner_participant < participant_count)
-                    effective_resident_mask |=
-                        1u << static_cast<uint32_t>(owner_participant);
-                const bool external_to_domain =
-                    owner_participant == -1 &&
-                    effective_resident_mask == 0u &&
-                    bank->local_compute_mask[
-                        static_cast<size_t>(expert_id)] == 0u;
-                if ((raw_resident_mask & ~valid_mask) != 0u ||
-                    (effective_resident_mask == 0u &&
-                     !external_to_domain) ||
-                    expert.logical_expert_id != expert_id ||
-                    owner_participant < -1 ||
-                    owner_participant >= participant_count)
-                {
-                    return false;
-                }
-                replicated =
-                    (effective_resident_mask & (effective_resident_mask - 1u)) != 0u;
-            }
-            else
-            {
-                owner_participant = params_.my_socket_id;
-                if (has_replicas)
-                    owner_participant = params_.replica_set.ownerParticipant(
-                        params_.layer_idx, expert_id);
-                replicated =
-                    has_replicas &&
-                    params_.replica_set.isReplicatedForLayer(params_.layer_idx, expert_id);
-            }
-
-            const bool expected_local =
-                runtime_owner_metadata
-                    ? ((effective_resident_mask & local_participant_bit) != 0u)
-                    : expertComputesLocally(expert_id);
-            if (bank->local_compute_mask[static_cast<size_t>(expert_id)] !=
-                (expected_local ? 1u : 0u))
-            {
-                return false;
-            }
-
-            uint32_t expected_resident_mask = 0u;
-            if (owner_participant >= 0 && owner_participant < participant_count)
-                expected_resident_mask |= (1u << static_cast<uint32_t>(owner_participant));
-            // A graph-initialized runtime bank is the sole placement authority
-            // when it carries explicit owner metadata.  In that mode the stage
-            // may intentionally have no static ReplicaSet at all, so consulting
-            // it here would both violate ownership and index an absent geometry.
-            // Static banks still reconstruct the expected mask from ReplicaSet
-            // and compare it below.
-            if (!runtime_owner_metadata && replicated)
-            {
-                for (int participant = 0; participant < participant_count; ++participant)
-                {
-                    if (params_.replica_set.hasReplicaOnParticipant(
-                            params_.layer_idx,
-                            expert_id,
-                            participant))
-                    {
-                        expected_resident_mask |= (1u << static_cast<uint32_t>(participant));
-                    }
-                }
-            }
-            if (expected_local)
-                expected_resident_mask |= (1u << static_cast<uint32_t>(params_.my_socket_id));
-            if (!runtime_owner_metadata && raw_resident_mask != expected_resident_mask)
-            {
-                return false;
-            }
-
-            if (expert.logical_expert_id != expert_id)
-                return false;
-            if (!runtime_owner_metadata &&
-                expert.owner_participant != owner_participant)
-            {
-                return false;
-            }
-
-            if (!mutable_runtime_descriptors)
-            {
-                if (replicated != hasMoEExpertFlag(expert.flags, DeviceMoEExpertFlags::Replicated))
-                    return false;
-                const auto expected_role =
-                    replicated
-                        ? (owner_participant == params_.my_socket_id
-                               ? DeviceMoEReplicaRole::Primary
-                               : DeviceMoEReplicaRole::Replica)
-                        : (expected_local ? DeviceMoEReplicaRole::Primary : DeviceMoEReplicaRole::None);
-                if (bank->replica_role[static_cast<size_t>(expert_id)] !=
-                    static_cast<uint8_t>(expected_role))
-                {
-                    return false;
-                }
-            }
-
-            if (!expected_local)
-                continue;
-
-            if (expert.local_slot < 0 ||
-                !expert.weightsReady() ||
-                !hasMoEExpertFlag(expert.flags, DeviceMoEExpertFlags::Valid) ||
-                !hasMoEExpertFlag(expert.flags, DeviceMoEExpertFlags::Resident) ||
-                !hasMoEExpertFlag(expert.flags, DeviceMoEExpertFlags::LocalCompute))
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool MoEExpertComputeStage::supportsRequestedRoutedAssignmentPolicy() const
-    {
-        if (params_.routed_row_execution_policy ==
-            RoutedExpertRowExecutionPolicy::FullyReplicatedLocal)
-        {
-            return hasFullLocalExpertOwnership() && expertMaskAllEnabled();
-        }
-
-        if (params_.routed_assignment_policy == RoutedExpertAssignmentPolicy::StaticOwner)
-            return true;
-
-        if (params_.routed_assignment_policy != RoutedExpertAssignmentPolicy::LeastLoadedResident)
-            return false;
-
-        const bool supports_llep_prefill =
-            params_.seq_len > 1 &&
-            params_.use_runtime_row_grouping &&
-            params_.moe_runtime_table &&
-            params_.prefill_llep_tp_ctx &&
-            supportsGroupedPrefillExecutionBackend(params_.device_id);
-        if (supports_llep_prefill)
-            return true;
-
-        return params_.seq_len == 1 &&
-               !params_.force_grouped_verifier_prefill_for_decode &&
-               params_.moe_runtime_table &&
-               params_.layer_idx >= 0 &&
-               params_.num_experts > 0 &&
-               params_.top_k > 0 &&
-               supportsDeviceRoutedDecodeGraphCaptureBackend(params_.device_id);
-    }
-
-    bool MoEExpertComputeStage::canUseRuntimeRowGrouping() const
-    {
-        if (!params_.use_runtime_row_grouping ||
-            !moe_runtime_row_grouping_available_ ||
-            !params_.moe_runtime_table ||
-            !moe_runtime_layer_ ||
-            params_.seq_len <= 1)
-        {
-            return false;
-        }
-        /*
-         * Prefix restore and MTP transaction reset mutate the contents behind
-         * this stable runtime-table pointer.  A cached stage-local warmup bit
-         * therefore cannot prove that the current table still owns every
-         * persistent grouping buffer.  Revalidate the authoritative table on
-         * every execution boundary; this is a host metadata check only and
-         * performs no allocation, copy, or synchronization in the hot path.
-         */
-        const auto *runtime_table =
-            dynamic_cast<const DeviceMoERuntimeTable *>(params_.moe_runtime_table);
-        if (!runtime_table ||
-            !runtime_table->hasPrefillRouteScratchCapacity(
-                params_.layer_idx,
-                params_.seq_len))
-        {
-            return false;
-        }
-        if (params_.routed_row_execution_policy ==
-            RoutedExpertRowExecutionPolicy::FullyReplicatedLocal)
-        {
-            return hasFullLocalExpertOwnership() && expertMaskAllEnabled();
-        }
-        if (params_.routed_assignment_policy == RoutedExpertAssignmentPolicy::StaticOwner)
-            return (hasFullLocalExpertOwnership() && expertMaskAllEnabled()) ||
-                   hasFixedTopologyPrefillExpertMask();
-        if (params_.routed_assignment_policy == RoutedExpertAssignmentPolicy::LeastLoadedResident)
-            return hasFixedTopologyPrefillExpertMask();
-        return false;
-    }
-
-    bool MoEExpertComputeStage::ownsRuntimePrefillHistogramPublication() const
-        noexcept
-    {
-        return params_.device_id.is_gpu() &&
-               params_.moe_runtime_table != nullptr &&
-               params_.use_runtime_row_grouping &&
-               params_.seq_len > 1 &&
-               groupedVerifierHistogramRole() ==
-                   MoEGroupedVerifierHistogramRole::NotOwner;
-    }
-
-    bool MoEExpertComputeStage::canUseFixedTopologyGroupedPrefill() const
-    {
-        const bool forced_decode_replay =
-            params_.force_grouped_verifier_prefill_for_decode && params_.seq_len == 1;
-        return supportsGroupedPrefillExecutionBackend(params_.device_id) &&
-               (params_.seq_len > 1 || forced_decode_replay) &&
-               (!forced_decode_replay || params_.replica_set.num_replicated == 0) &&
-               ((hasFullLocalExpertOwnership() && expertMaskAllEnabled()) ||
-                hasFixedTopologyPrefillExpertMask());
-    }
-
-    bool MoEExpertComputeStage::canUseSafeCombinedSharedVerifierComposite() const
-    {
-        return params_.combine_shared_expert_in_verifier &&
-               (params_.device_id.is_cuda() || params_.device_id.is_rocm()) &&
-               params_.seq_len > 1 &&
-               params_.seq_len <= 4 &&
-               params_.d_model > 0 &&
-               params_.expert_intermediate > 0 &&
-               params_.num_experts > 0 &&
-               params_.top_k > 0 &&
-               params_.routing_indices &&
-               params_.routing_weights &&
-               params_.shared_gate_inp &&
-               params_.prepared_store &&
-               params_.prepared_shared_ref_gate &&
-               params_.prepared_shared_ref_up &&
-               params_.prepared_shared_ref_down &&
-               hasFullLocalExpertOwnership() &&
-               expertMaskAllEnabled() &&
-               params_.replica_set.num_replicated == 0;
-    }
-
-    TensorBase *MoEExpertComputeStage::effectiveSafeCompositeSharedGateInput() const
-    {
-        if (!params_.shared_gate_inp)
-            return nullptr;
-        return params_.shared_gate_inp->native_type() == TensorType::FP32
-                   ? params_.shared_gate_inp
-                   : nullptr;
-    }
-
-    bool MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite(IMoEKernel *kernel) const
-    {
-        if (!kernel || grouped_gateup_desc_table_id_ < 0 ||
-            grouped_down_desc_table_id_ < 0 ||
-            combined_shared_gateup_desc_table_id_ < 0 ||
-            combined_shared_down_desc_table_id_ < 0 ||
-            !combined_shared_gate_gemm_ ||
-            !combined_shared_up_gemm_ ||
-            !combined_shared_down_gemm_)
-        {
-            return false;
-        }
-
-        TensorBase *shared_gate_inp = effectiveSafeCompositeSharedGateInput();
-        if (!shared_gate_inp)
-        {
-            LOG_ERROR("[MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite] "
-                      "failed to prepare FP32 shared gate input");
-            return false;
-        }
-
-        const int seq_len = params_.seq_len;
-        const int d_model = params_.d_model;
-        const int intermediate = params_.expert_intermediate;
-
-        auto ensure_scratch = [&](std::shared_ptr<FP32Tensor> &slot,
-                                  size_t rows,
-                                  size_t cols,
-                                  const char *name) -> bool
-        {
-            const std::vector<size_t> expected{rows, cols};
-            if (slot && slot->shape() == expected)
-                return true;
-            if (isGraphCaptureActive())
-            {
-                LOG_ERROR("[MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite] "
-                          << name << " scratch was not warmed before graph capture"
-                          << " layer=" << params_.layer_idx
-                          << " rows=" << rows
-                          << " cols=" << cols);
-                return false;
-            }
-            slot = makeScratchFP32(rows, cols, params_.device_id);
-            return slot != nullptr;
-        };
-
-        if (!ensure_scratch(combined_routed_output_,
-                            static_cast<size_t>(seq_len),
-                            static_cast<size_t>(d_model),
-                            "routed_output") ||
-            !ensure_scratch(combined_shared_output_,
-                            static_cast<size_t>(seq_len),
-                            static_cast<size_t>(d_model),
-                            "shared_output"))
-        {
-            return false;
-        }
-
-        if (!kernel->prepareExpertGroupsAsync(
-                params_.routing_indices,
-                params_.routing_weights,
-                seq_len,
-                params_.num_experts,
-                params_.top_k))
-        {
-            LOG_ERROR("[MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite] grouping failed");
-            return false;
-        }
-
-        /*
-         * This replaces the rejected "shared expert as one more routed expert"
-         * table.  Keep routed and shared math as separate, already-proven branch
-         * computations, but let one stage own the lifetime/order so the graph can
-         * later overlap them without reintroducing shared backend scratch races.
-         */
-        if (!kernel->executeGroupedPrefillPipeline(
-            params_.input,
-            combined_routed_output_.get(),
-            grouped_gateup_desc_table_id_,
-            grouped_down_desc_table_id_,
-            seq_len,
-            d_model,
-            intermediate,
-            params_.num_experts,
-            params_.top_k))
-        {
-            LOG_ERROR("[MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite] routed grouped verifier failed");
-            return false;
-        }
-        gpuExecution().publish(combined_routed_output_.get());
-
-        /*
-         * The standalone shared-expert verifier path targets serial decode's
-         * grouped table-decode family by using the sibling grouped table-prefill
-         * kernels for M=2..4.  The composite path must use that same production
-         * route; otherwise it silently reintroduces the dense GEMM verifier hooks
-         * that can differ by a single FP32 ulp in layer 0 and later flip MoE
-         * routing decisions.  This is still a grouped implementation: one device
-         * grouping setup and one grouped prefill pipeline cover all verifier rows.
-         */
-        if (!kernel->prepareSharedExpertPrefillGroup(
-                params_.active_row_count_device
-                    ? DeviceRowRange::deviceCounted(seq_len, params_.active_row_count_device)
-                    : DeviceRowRange::fullyActive(seq_len)))
-        {
-            LOG_ERROR("[MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite] "
-                      "shared grouped verifier setup failed");
-            return false;
-        }
-        if (!kernel->executeGroupedPrefillPipeline(
-                params_.input,
-                combined_shared_output_.get(),
-                combined_shared_gateup_desc_table_id_,
-                combined_shared_down_desc_table_id_,
-                seq_len,
-                d_model,
-                intermediate,
-                /*num_experts=*/1,
-                /*top_k=*/1))
-        {
-            LOG_ERROR("[MoEExpertComputeStage::executeSafeCombinedSharedVerifierComposite] "
-                      "shared grouped verifier failed");
-            return false;
-        }
-        gpuExecution().publish(combined_shared_output_.get());
-
-        kernel->sharedExpertGateAddFromTensors(
-            params_.input,
-            shared_gate_inp,
-            combined_shared_output_.get(),
-            combined_routed_output_.get(),
-            params_.output,
-            seq_len,
-            d_model);
-        gpuExecution().publish(combined_shared_output_.get());
-            if (params_.device_id.is_gpu())
-            {
-                gpuExecution().publish(
-                    params_.canonical_route_contributions
-                        ? params_.canonical_route_contributions
-                        : params_.output);
-            }
-
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_combined_decode_equivalent_verifier_prefill_rows",
-            static_cast<double>(seq_len),
-            "verifier",
-            params_.device_id.toString(),
-            {{"stage", "routed_plus_shared"},
-             {"route", "safe_composite_grouped_table_prefill"},
-             {"seq_len", std::to_string(seq_len)},
-             {"routed_top_k", std::to_string(params_.top_k)},
-             {"routed_experts", std::to_string(params_.num_experts)},
-             {"layer", std::to_string(params_.layer_idx)}});
-        return true;
-    }
-
-    bool MoEExpertComputeStage::
-        usesGraphPhasedCurrentBatchPrefillLLEP() const noexcept
-    {
-        return params_.prefill_llep_assignment_mode ==
-               PrefillLLEPAssignmentMode::GraphPhasedCurrentBatch;
-    }
-
-    bool MoEExpertComputeStage::hasValidCompactLLEPTransferBinding() const
-    {
-        if (params_.routed_assignment_policy != RoutedExpertAssignmentPolicy::LeastLoadedResident ||
-            !params_.prefill_llep_tp_ctx ||
-            !params_.moe_runtime_table ||
-            !params_.prefill_llep_transfer_slots ||
-            params_.prefill_llep_transfer_slot_count == 0 ||
-            params_.prefill_llep_payload_slot_bytes == 0 ||
-            params_.prefill_llep_payload_slot_capacity == 0 ||
-            !params_.prefill_llep_transfer_state ||
-            params_.layer_idx < 0)
-        {
-            return false;
-        }
-
-        if (params_.prefill_llep_transfer_mode !=
-            DeviceMoERebalanceTransferMode::CompactTransferSlots)
-        {
-            return false;
-        }
-        if (!validateDeviceMoERebalanceConfig(params_.prefill_llep_rebalance_config))
-            return false;
-        if (params_.prefill_llep_tp_ctx->degree() <= 1 ||
-            params_.prefill_llep_tp_ctx->degree() !=
-                static_cast<int>(params_.prefill_llep_rebalance_config.participant_count))
-        {
-            return false;
-        }
-        return params_.prefill_llep_rebalance_config.participant_id <
-               params_.prefill_llep_rebalance_config.participant_count;
-    }
-
-    bool MoEExpertComputeStage::
-        executePrefixRuntimeRehydrationPayloadMovement(
-        IMoEKernel *kernel,
-        DeviceMoERebalanceStatus **transfer_status_out,
-        DeviceMoERebalanceApplyStatus **apply_status_out,
-        DeviceMoERebalanceTransferState *transfer_state_override) const
-    {
-        if (!kernel)
-            return false;
-        if (transfer_status_out)
-            *transfer_status_out = nullptr;
-        if (apply_status_out)
-            *apply_status_out = nullptr;
-        if (!hasValidCompactLLEPTransferBinding())
-        {
-            throw std::logic_error(
-                "MoE compact LLEP payload movement requires a valid graph-owned "
-                "LocalTP transport binding");
-        }
-        if (!bound_workspace_)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill requires bound workspace buffers");
-            return false;
-        }
-
-        void *compute_stream = gpuStream();
-        if (!compute_stream)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill requires an explicit compute stream");
-            return false;
-        }
-
-        auto *runtime_layers = params_.moe_runtime_table->deviceLayerState(0);
-        if (!runtime_layers || !moe_runtime_layer_)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill requires device runtime layers");
-            return false;
-        }
-
-        /* Prefix rehydration publishes placement and histogram evidence that
-         * was already restored from the portable snapshot. This transport must
-         * preserve that evidence so the first maintenance decision after a
-         * cache hit matches uninterrupted execution. Current-batch movement is
-         * owned by MoEGPUCurrentBatchLLEPStage and never enters this method. */
-        const DeviceMoERebalanceConfig config =
-            prefillLLEPTransferConfig(
-                params_.prefill_llep_rebalance_config,
-                PrefillLLEPTransferPurpose::PrefixRuntimeRehydration);
-        if (tracePrefillLLEPStatusEnabled())
-        {
-            LOG_INFO("[MoEExpertComputeStage] prefill LLEP transfer config"
-                     << " device=" << params_.device_id.to_string()
-                     << " layer=" << params_.layer_idx
-                     << " participant_id=" << config.participant_id
-                     << " participant_count=" << config.participant_count
-                     << " root_participant=" << config.root_participant);
-        }
-        const uint32_t captured_payload_slots =
-            std::min<uint32_t>(
-                params_.prefill_llep_payload_slot_capacity,
-                params_.prefill_llep_transfer_slot_count);
-        const uint64_t configured_plan_capacity =
-            deviceMoERebalanceCommandPlanCapacity(
-                config,
-                params_.prefill_llep_transfer_mode);
-        const uint32_t plan_capacity =
-            std::max<uint32_t>(
-                1u,
-                boundedU32(deviceMoEPrefillLLEPMergedPlanCapacity(
-                    config,
-                    configured_plan_capacity,
-                    captured_payload_slots)));
-        const uint32_t payload_slot_count =
-            std::min<uint32_t>(captured_payload_slots, plan_capacity);
-        if (payload_slot_count == 0)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill has zero payload slots");
-            return false;
-        }
-
-        const std::string &workspace_name = params_.prefill_llep_workspace_name;
-        auto *plan_entries = static_cast<DeviceMoERebalancePlanEntry *>(
-            bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                MoEDeviceRebalanceStage::WS_TRANSFER_PLAN,
-                workspace_name)));
-        auto *plan_count = static_cast<uint32_t *>(
-            bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                MoEDeviceRebalanceStage::WS_TRANSFER_PLAN_COUNT,
-                workspace_name)));
-        auto *command_header = static_cast<DeviceMoERebalanceCommandBufferHeader *>(
-            bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                MoEDeviceRebalanceStage::WS_COMMAND_HEADER,
-                workspace_name)));
-        auto *gathered_plan_entries = static_cast<DeviceMoERebalancePlanEntry *>(
-            bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                MoEDeviceRebalanceStage::WS_GATHERED_TRANSFER_PLAN,
-                workspace_name)));
-        auto *gathered_command_headers = static_cast<DeviceMoERebalanceCommandBufferHeader *>(
-            bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                MoEDeviceRebalanceStage::WS_GATHERED_COMMAND_HEADER,
-                workspace_name)));
-        auto *transfer_slot_claim_index =
-            static_cast<DeviceMoETransferSlotClaimIndex *>(
-                bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                    MoEDeviceRebalanceStage::WS_TRANSFER_SLOT_CLAIM_INDEX,
-                    workspace_name)));
-        auto *status = static_cast<DeviceMoERebalanceStatus *>(
-            bound_workspace_->getBuffer(prefillLLEPLayerPublicationBufferName(
-                MoEDeviceRebalanceStage::WS_STATUS,
-                workspace_name,
-                params_.layer_idx)));
-        auto *apply_status = static_cast<DeviceMoERebalanceApplyStatus *>(
-            bound_workspace_->getBuffer(prefillLLEPLayerPublicationBufferName(
-                MoEDeviceRebalanceStage::WS_APPLY_STATUS,
-                workspace_name,
-                params_.layer_idx)));
-        auto *local_source_descriptors = static_cast<DeviceMoEExpertDirectoryEntry *>(
-            bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                MoEDeviceRebalanceStage::WS_LOCAL_SOURCE_DESCRIPTORS,
-                workspace_name)));
-        auto *local_payload = static_cast<uint8_t *>(
-            bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                MoEDeviceRebalanceStage::WS_LOCAL_TRANSFER_PAYLOAD,
-                workspace_name)));
-        auto *gathered_payload = static_cast<uint8_t *>(
-            bound_workspace_->getBuffer(prefillLLEPWorkspaceBufferName(
-                MoEDeviceRebalanceStage::WS_GATHERED_TRANSFER_PAYLOAD,
-                workspace_name)));
-
-        if (!plan_entries || !plan_count || !command_header ||
-            !gathered_plan_entries || !gathered_command_headers ||
-            !transfer_slot_claim_index ||
-            !status || !apply_status || !local_source_descriptors ||
-            !local_payload || !gathered_payload)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Missing transfer-backed LLEP prefill workspace buffers"
-                      << " plan_entries=" << static_cast<void *>(plan_entries)
-                      << " plan_count=" << static_cast<void *>(plan_count)
-                      << " command_header=" << static_cast<void *>(command_header)
-                      << " gathered_plan_entries=" << static_cast<void *>(gathered_plan_entries)
-                      << " gathered_command_headers=" << static_cast<void *>(gathered_command_headers)
-                      << " transfer_slot_claim_index="
-                      << static_cast<void *>(transfer_slot_claim_index)
-                      << " status=" << static_cast<void *>(status)
-                      << " apply_status=" << static_cast<void *>(apply_status)
-                      << " local_source_descriptors=" << static_cast<void *>(local_source_descriptors)
-                      << " local_payload=" << static_cast<void *>(local_payload)
-                      << " gathered_payload=" << static_cast<void *>(gathered_payload));
-            return false;
-        }
-        if (transfer_status_out)
-            *transfer_status_out = status;
-        if (apply_status_out)
-            *apply_status_out = apply_status;
-
-        auto *transfer_state =
-            transfer_state_override
-                ? transfer_state_override
-                : params_.prefill_llep_transfer_state.get();
-        if (!transfer_state ||
-            !transfer_state->isMaterializedFor(
-                params_.device_id,
-                workspace_name) ||
-            !transfer_state->transferStream() ||
-            !transfer_state->computeReadyEvent() ||
-            !transfer_state->transferDoneEvent())
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill could not initialize transfer stream state");
-            return false;
-        }
-
-        IWorkerGPUContext *gpu_ctx = nullptr;
-        try
-        {
-            gpu_ctx = &GPUDeviceContextPool::instance().getContext(params_.device_id);
-        }
-        catch (const std::exception &e)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill could not resolve GPU context for "
-                      << params_.device_id.to_string() << ": " << e.what());
-            return false;
-        }
-        if (!gpu_ctx)
-            return false;
-
-        const MoEKernelLaunchContext compute_launch{
-            .stream = compute_stream,
-            .workspace = bound_workspace_,
-        };
-        if (!kernel->materializePrefillLeastLoadedTransferCommands(
-                compute_launch,
-                moe_runtime_layer_,
-                plan_entries,
-                plan_count,
-                plan_capacity,
-                command_header,
-                status,
-                config,
-                payload_slot_count,
-                static_cast<uint32_t>(params_.layer_idx),
-                1))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed prefix-runtime rehydration command materialization failed");
-            return false;
-        }
-        IBackend *backend = getBackendFor(params_.device_id);
-        if (!tracePrefillLLEPStatus(
-                backend,
-                params_.device_id,
-                compute_stream,
-                "after_materialize",
-                status,
-                apply_status))
-        {
-            return false;
-        }
-
-        void *transfer_stream = transfer_state->transferStream();
-        const MoEKernelLaunchContext transfer_launch{
-            .stream = transfer_stream,
-            .workspace = bound_workspace_,
-        };
-        if (!gpu_ctx->recordEventChecked(transfer_state->computeReadyEvent(), compute_stream) ||
-            !gpu_ctx->waitEventChecked(transfer_state->computeReadyEvent(), transfer_stream))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill failed to queue compute-to-transfer dependency");
-            return false;
-        }
-
-        /* Prefix rehydration restores participant-owned request lists, so it
-         * gathers those lists before destination projection. Ordinary
-         * current-batch LLEP derives mirrored commands locally and uses no
-         * metadata collective. */
-        static_assert((sizeof(DeviceMoERebalancePlanEntry) % sizeof(int32_t)) == 0);
-        static_assert((sizeof(DeviceMoERebalanceCommandBufferHeader) % sizeof(int32_t)) == 0);
-        const size_t plan_int32_words =
-            (static_cast<size_t>(plan_capacity) * sizeof(DeviceMoERebalancePlanEntry)) /
-            sizeof(int32_t);
-        const size_t header_int32_words =
-            sizeof(DeviceMoERebalanceCommandBufferHeader) / sizeof(int32_t);
-        if (!params_.prefill_llep_tp_ctx->allgatherRawOnStream(
-                plan_entries,
-                gathered_plan_entries,
-                plan_int32_words,
-                CollectiveDataType::INT32,
-                static_cast<int>(config.participant_id),
-                transfer_stream,
-                workspace_name.empty()
-                    ? std::string("moe_prefix_runtime_rehydration_transfer_plan")
-                    : workspace_name + "_plan"))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Prefix-runtime rehydration plan allgather failed");
-            return false;
-        }
-        if (!params_.prefill_llep_tp_ctx->allgatherRawOnStream(
-                command_header,
-                gathered_command_headers,
-                header_int32_words,
-                CollectiveDataType::INT32,
-                static_cast<int>(config.participant_id),
-                transfer_stream,
-                workspace_name.empty()
-                    ? std::string("moe_prefix_runtime_rehydration_transfer_header")
-                    : workspace_name + "_header"))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Prefix-runtime rehydration command-header allgather failed");
-            return false;
-        }
-        if (!kernel->projectPrefillLeastLoadedDomainCommands(
-                transfer_launch,
-                gathered_plan_entries,
-                gathered_command_headers,
-                plan_capacity,
-                plan_entries,
-                plan_count,
-                command_header,
-                config,
-                status,
-                payload_slot_count,
-                runtime_layers,
-                params_.prefill_llep_transfer_slots,
-                params_.prefill_llep_transfer_slot_count,
-                transfer_slot_claim_index,
-                1))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill domain command projection failed");
-            return false;
-        }
-        if (!kernel->packDeviceRebalanceSourceDescriptors(
-                transfer_launch,
-                runtime_layers,
-                plan_entries,
-                command_header,
-                plan_capacity,
-                local_source_descriptors,
-                config,
-                nullptr,
-                1))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill source descriptor pack failed");
-            return false;
-        }
-        if (!kernel->packDeviceRebalanceCompactPayloads(
-                transfer_launch,
-                plan_entries,
-                command_header,
-                plan_capacity,
-                local_source_descriptors,
-                local_payload,
-                payload_slot_count,
-                params_.prefill_llep_payload_slot_bytes,
-                config,
-                apply_status,
-                nullptr,
-                1))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill payload pack failed");
-            return false;
-        }
-
-        if (!tracePrefillLLEPStatus(
-                backend,
-                params_.device_id,
-                transfer_stream,
-                "after_pack",
-                status,
-                apply_status))
-        {
-            return false;
-        }
-
-        const size_t local_payload_bytes =
-            static_cast<size_t>(payload_slot_count) *
-            static_cast<size_t>(params_.prefill_llep_payload_slot_bytes);
-        if (!params_.prefill_llep_tp_ctx->allgatherRawOnStream(
-                local_payload,
-                gathered_payload,
-                local_payload_bytes,
-                CollectiveDataType::INT8,
-                static_cast<int>(config.participant_id),
-                transfer_stream,
-                workspace_name.empty()
-                    ? std::string("moe_prefill_llep_transfer_payload")
-                    : workspace_name + "_payload"))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill payload allgather failed");
-            return false;
-        }
-
-        if (!kernel->unpackDeviceRebalanceCollectivePayloads(
-                transfer_launch,
-                plan_entries,
-                plan_count,
-                plan_capacity,
-                command_header,
-                gathered_payload,
-                payload_slot_count,
-                params_.prefill_llep_payload_slot_bytes,
-                params_.prefill_llep_transfer_slots,
-                params_.prefill_llep_transfer_slot_count,
-                config,
-                apply_status,
-                nullptr,
-                1))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill payload unpack failed");
-            return false;
-        }
-
-        if (!tracePrefillLLEPStatus(
-                backend,
-                params_.device_id,
-                transfer_stream,
-                "after_unpack",
-                status,
-                apply_status))
-        {
-            return false;
-        }
-
-        if (!gpu_ctx->recordEventChecked(transfer_state->transferDoneEvent(), transfer_stream) ||
-            !gpu_ctx->waitEventChecked(transfer_state->transferDoneEvent(), compute_stream))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill failed to queue transfer-to-compute dependency");
-            return false;
-        }
-
-        if (!kernel->applyDeviceRebalanceArrivals(
-                compute_launch,
-                runtime_layers,
-                plan_entries,
-                plan_count,
-                plan_capacity,
-                params_.prefill_llep_transfer_slots,
-                params_.prefill_llep_transfer_slot_count,
-                config,
-                apply_status,
-                command_header,
-                params_.layer_idx))
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Transfer-backed LLEP prefill arrival apply failed");
-            return false;
-        }
-
-        if (!tracePrefillLLEPStatus(
-                backend,
-                params_.device_id,
-                compute_stream,
-                "after_apply",
-                status,
-                apply_status))
-        {
-            return false;
-        }
-
-        return true;
-    }
-
-    bool MoEExpertComputeStage::executeFixedTopologyGroupedPrefill(IMoEKernel *kernel, int max_tokens)
-    {
-        (void)max_tokens;
-        if (!kernel)
-            return false;
-
-        const int seq_len = params_.seq_len;
-        const int num_experts = params_.num_experts;
-        const int top_k = params_.top_k;
-        const int d_model = params_.d_model;
-        const int intermediate = params_.expert_intermediate;
-        const MoEKernelLaunchContext compute_launch{
-            .stream = gpuStream(),
-            .workspace = bound_workspace_,
-        };
-        if (!compute_launch.hasExplicitStream())
-        {
-            LOG_ERROR("[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                      "an explicit stage-owned compute stream is required");
-            return false;
-        }
-        if (params_.use_runtime_row_grouping && !canUseRuntimeRowGrouping())
-        {
-            auto *self = const_cast<MoEExpertComputeStage *>(this);
-            if (!self->initializeMoERuntimeTableForGroupedRows())
-            {
-                LOG_ERROR("[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                          "runtime prefill grouping requested but runtime scratch is unavailable");
-                return false;
-            }
-        }
-        const bool runtime_grouping = canUseRuntimeRowGrouping();
-        if (ownsRuntimePrefillHistogramPublication())
-        {
-            if (!runtime_grouping)
-            {
-                LOG_ERROR(
-                    "[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                    "ordinary prefill histogram publication lost its runtime "
-                    "grouping authority"
-                    << " layer=" << params_.layer_idx);
-                return false;
-            }
-            try
-            {
-                /* Validation and identity publication only: producer events
-                 * were allocated before capture by prepareGraphLaunch(). */
-                params_.moe_runtime_table->recordDecodeHistogramProducerStream(
-                    compute_launch.stream);
-            }
-            catch (const std::exception &error)
-            {
-                LOG_ERROR(
-                    "[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                    "ordinary prefill histogram producer was not prepared"
-                    << " layer=" << params_.layer_idx
-                    << " reason=" << error.what());
-                return false;
-            }
-        }
-        uint64_t fixed_topology_trace_sequence = 0;
-        IBackend *assignment_trace_backend = nullptr;
-        void *assignment_trace_stream = nullptr;
-        auto trace_runtime_assignment = [&](const char *tag) -> bool {
-            if (!tracePrefillAssignmentEnabled())
-                return true;
-            if (!params_.device_id.is_gpu())
-                return true;
-            if (!assignment_trace_backend)
-                assignment_trace_backend = getBackendFor(params_.device_id);
-            if (!assignment_trace_stream)
-                assignment_trace_stream = gpuStream();
-            return tracePrefillAssignmentRuntime(
-                assignment_trace_backend,
-                params_.device_id,
-                assignment_trace_stream,
-                tag,
-                moe_runtime_layer_,
-                params_.layer_idx,
-                seq_len,
-                num_experts,
-                top_k);
-        };
-
-        // Async grouping (no D2H, no sync). Masked LocalTP overlays exclude
-        // non-local experts from this participant's grouping scratch while
-        // preserving the original routing tensors for rebalance histograms.
-        const bool masked_grouping = usesPublishedFixedTopologyMaskGrouping();
-        if (tracePrefillAssignmentEnabled() &&
-            tracePrefillAssignmentLayerMatches(params_.layer_idx) &&
-            tracePrefillAssignmentCheckpointMatches("before_group"))
-        {
-            fixed_topology_trace_sequence = nextPrefillAssignmentTraceSequence();
-            const std::vector<int> fixed_expert_ids = fixedTopologyPrefillExpertIds();
-            const std::vector<uint8_t> fixed_mask = fixedTopologyPrefillExpertMaskBytes();
-            uint64_t runtime_placement_hash = 0;
-            uint32_t runtime_active_bank = 0;
-            uint32_t runtime_active_epoch = 0;
-            uint32_t runtime_participant_id = 0;
-            uint32_t runtime_participant_count = 0;
-            bool runtime_state_available = false;
-            if (params_.moe_runtime_table && params_.layer_idx >= 0)
-            {
-                try
-                {
-                    const auto &runtime_state =
-                        params_.moe_runtime_table->hostLayerState(params_.layer_idx);
-                    runtime_placement_hash =
-                        hashPlacementBankSemantics(runtime_state, static_cast<uint32_t>(num_experts));
-                    runtime_active_bank = runtime_state.active_bank;
-                    runtime_active_epoch = runtime_state.active_epoch;
-                    runtime_participant_id = runtime_state.participant_id;
-                    runtime_participant_count = runtime_state.participant_count;
-                    runtime_state_available = true;
-                }
-                catch (const std::exception &ex)
-                {
-                    LOG_ERROR("[MoEExpertComputeStage] fixed topology prefill assignment trace "
-                              "failed to observe host runtime table"
-                              << " device=" << params_.device_id.to_string()
-                              << " layer=" << params_.layer_idx
-                              << " error=" << ex.what());
-                    return false;
-                }
-            }
-
-            const auto enabled_mask_entries =
-                static_cast<uint32_t>(std::count(fixed_mask.begin(), fixed_mask.end(), uint8_t{1}));
-            const uint64_t prepared_desc_surface_hash =
-                hashPreparedExpertDescriptorSurface(
-                    fixed_expert_ids,
-                    cached_gate_gemm_,
-                    cached_up_gemm_,
-                    cached_down_gemm_);
-            LOG_INFO("[MoEExpertComputeStage] fixed topology prefill assignment trace"
-                     << " seq=" << fixed_topology_trace_sequence
-                     << " tag=before_group"
-                     << " device=" << params_.device_id.to_string()
-                     << " layer=" << params_.layer_idx
-                     << " seq_len=" << seq_len
-                     << " top_k=" << top_k
-                     << " assignment_policy="
-                     << routedExpertAssignmentPolicyToString(params_.routed_assignment_policy)
-                     << " row_execution_policy="
-                     << routedExpertRowExecutionPolicyToString(
-                            params_.routed_row_execution_policy)
-                     << " runtime_grouping=" << perfBool(runtime_grouping)
-                     << " masked_grouping=" << perfBool(masked_grouping)
-                     << " requested_runtime_grouping=" << perfBool(params_.use_runtime_row_grouping)
-                     << " has_full_local_ownership=" << perfBool(hasFullLocalExpertOwnership())
-                     << " expert_mask_all_enabled=" << perfBool(expertMaskAllEnabled())
-                     << " participant_id=" << params_.my_socket_id
-                     << " participant_count=" << params_.participant_count
-                     << " local_start=" << params_.local_expert_start
-                     << " local_count=" << params_.local_expert_count
-                     << " fixed_expert_count=" << fixed_expert_ids.size()
-                     << " enabled_mask_entries=" << enabled_mask_entries
-                     << " fixed_expert_ids_hash=" << hashTraceVector(fixed_expert_ids)
-                     << " fixed_mask_hash=" << hashTraceVector(fixed_mask)
-                     << " prepared_desc_surface_hash=" << prepared_desc_surface_hash
-                     << " expert_mask_hash=" << hashTraceBoolVector(params_.expert_mask)
-                     << " replica_prefill_mask_hash="
-                     << hashTraceBoolVector(params_.replica_set.prefill_mask)
-                     << " replica_count=" << params_.replica_set.num_replicated
-                     << " runtime_state_available=" << perfBool(runtime_state_available)
-                     << " runtime_active_bank=" << runtime_active_bank
-                     << " runtime_active_epoch=" << runtime_active_epoch
-                     << " runtime_participant_id=" << runtime_participant_id
-                     << " runtime_participant_count=" << runtime_participant_count
-                     << " runtime_placement_hash=" << runtime_placement_hash
-                     << " gateup_desc_table=" << grouped_gateup_desc_table_id_
-                     << " down_desc_table=" << grouped_down_desc_table_id_);
-        }
-        const bool retain_routes_for_deferred_commit =
-            groupedVerifierHistogramRole() ==
-            MoEGroupedVerifierHistogramRole::DeferredAcceptedRows;
-        if (retain_routes_for_deferred_commit)
-        {
-            if (!runtime_grouping || !params_.moe_runtime_table ||
-                !moe_runtime_layer_)
-            {
-                LOG_ERROR(
-                    "[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                    "deferred verifier publication requires runtime grouping and "
-                    "a per-layer device route ledger"
-                    << " layer=" << params_.layer_idx);
-                return false;
-            }
-            if (params_.routed_assignment_policy !=
-                    RoutedExpertAssignmentPolicy::StaticOwner &&
-                params_.routed_assignment_policy !=
-                    RoutedExpertAssignmentPolicy::LeastLoadedResident)
-            {
-                LOG_ERROR(
-                    "[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                    "deferred verifier publication has no final-route boundary "
-                    "for assignment policy="
-                    << routedExpertAssignmentPolicyToString(
-                           params_.routed_assignment_policy)
-                    << " layer=" << params_.layer_idx);
-                return false;
-            }
-            const auto &runtime_state =
-                params_.moe_runtime_table->hostLayerState(params_.layer_idx);
-            const uint64_t required_routes =
-                static_cast<uint64_t>(seq_len) *
-                static_cast<uint64_t>(top_k);
-            if (!runtime_state.deferred_verifier_route_expert_ids ||
-                !runtime_state.deferred_verifier_route_participant_ids ||
-                required_routes >
-                    runtime_state.deferred_verifier_route_capacity)
-            {
-                LOG_ERROR(
-                    "[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                    "per-layer deferred verifier route ledger is absent or undersized"
-                    << " layer=" << params_.layer_idx
-                    << " required_routes=" << required_routes
-                    << " capacity="
-                    << runtime_state.deferred_verifier_route_capacity);
-                return false;
-            }
-        }
-
-        bool groups_prepared = false;
-        if (runtime_grouping)
-        {
-            const bool fully_replicated_local_rows =
-                params_.routed_row_execution_policy ==
-                RoutedExpertRowExecutionPolicy::FullyReplicatedLocal;
-            const bool filter_runtime_grouping_to_local_experts =
-                fully_replicated_local_rows ||
-                params_.routed_assignment_policy == RoutedExpertAssignmentPolicy::StaticOwner;
-            const bool retain_routes_during_initial_grouping =
-                retain_routes_for_deferred_commit &&
-                (fully_replicated_local_rows ||
-                 params_.routed_assignment_policy ==
-                     RoutedExpertAssignmentPolicy::StaticOwner);
-            const bool requires_participant_assignment =
-                !fully_replicated_local_rows &&
-                params_.routed_assignment_policy ==
-                    RoutedExpertAssignmentPolicy::LeastLoadedResident;
-            if (requires_participant_assignment)
-            {
-                if (usesGraphPhasedCurrentBatchPrefillLLEP())
-                {
-                    /* The explicit PlanAndPack and UnpackApplyAndAssign graph
-                     * nodes already published the route-only ledger and final
-                     * participant ids. Re-grouping here would overwrite that
-                     * publication and make the payload collective's result
-                     * causally irrelevant. This stage owns only the final
-                     * descriptor-table publication below. */
-                    groups_prepared = true;
-                }
-                else
-                {
-                    /* Resident-only LLEP consumes global route counts before it
-                     * can assign participants. This first publication is
-                     * deliberately route-only; the final assignment boundary
-                     * below publishes the complete grouped execution plan. */
-                    groups_prepared = kernel->groupPrefillRoutes(
-                        moe_runtime_layer_,
-                        params_.routing_indices,
-                        params_.routing_weights,
-                        seq_len,
-                        seq_len,
-                        num_experts,
-                        top_k,
-                        filter_runtime_grouping_to_local_experts,
-                        /*retain_routes_for_deferred_commit=*/false);
-                }
-            }
-            else
-            {
-                groups_prepared =
-                    kernel->publishCompleteGroupedPrefillPlanFromRouter(
-                        moe_runtime_layer_,
-                        params_.routing_indices,
-                        params_.routing_weights,
-                        seq_len,
-                        seq_len,
-                        num_experts,
-                        top_k,
-                        grouped_gateup_desc_table_id_,
-                        grouped_down_desc_table_id_,
-                        filter_runtime_grouping_to_local_experts,
-                        retain_routes_during_initial_grouping);
-            }
-            if (groups_prepared && fully_replicated_local_rows)
-            {
-                /*
-                 * A mirrored verifier owns every routed row locally on every
-                 * participant.  It deliberately has no participant assignment,
-                 * current-batch expert transport, or routed-result collective.
-                 * Publish that complete policy as one typed observation so the
-                 * serving gate can distinguish this economical first-class mode
-                 * from a missing LLEP assignment launch.
-                 */
-                PerfStatsCollector::addCounter(
-                    "moe_rebalance",
-                    "fully_replicated_local_verifier_execution_calls",
-                    1.0,
-                    params_.force_grouped_verifier_prefill_for_decode
-                        ? "verifier"
-                        : "prefill",
-                    params_.device_id.toString(),
-                    {{"stage", "moe_expert_grouped_prefill"},
-                     {"execution_policy", "fully_replicated_local"},
-                     {"participant_assignment", "none"},
-                     {"current_batch_transport", "none"},
-                     {"routed_result_collective", "none"},
-                     {"layer", std::to_string(params_.layer_idx)},
-                     {"seq_len", std::to_string(seq_len)},
-                     {"top_k", std::to_string(top_k)}});
-            }
-            if (groups_prepared &&
-                params_.force_grouped_verifier_prefill_for_decode &&
-                !fully_replicated_local_rows &&
-                params_.routed_assignment_policy ==
-                    RoutedExpertAssignmentPolicy::StaticOwner)
-            {
-                /*
-                 * Current-batch LLEP is an ordinary-prefill policy. The
-                 * economical verifier target keeps whole experts on their
-                 * static owners and runs the grouped runtime-table kernel,
-                 * with the graph's apportioned routed-expert result
-                 * collective combining participant outputs afterward.
-                 */
-                PerfStatsCollector::addCounter(
-                    "moe_routed_execution",
-                    "static_owner_grouped_verifier_calls",
-                    1.0,
-                    "verifier",
-                    params_.device_id.toString(),
-                    {{"stage", "moe_expert_grouped_rows"},
-                     {"execution_policy", "static_owner_grouped"},
-                     {"assignment", "static_owner"},
-                     {"runtime_grouping", "runtime_table"},
-                     {"row_execution_policy", "participant_assigned"},
-                     {"current_batch_transport", "none"},
-                     {"layer", std::to_string(params_.layer_idx)},
-                     {"seq_len", std::to_string(seq_len)},
-                     {"top_k", std::to_string(top_k)}});
-            }
-            if (groups_prepared &&
-                !trace_runtime_assignment("after_group"))
-            {
-                return false;
-            }
-            if (groups_prepared &&
-                !fully_replicated_local_rows &&
-                params_.routed_assignment_policy == RoutedExpertAssignmentPolicy::LeastLoadedResident)
-            {
-                if (usesGraphPhasedCurrentBatchPrefillLLEP())
-                {
-                    /* The preceding explicit apply stage is the only owner of
-                     * movement and route assignment. Retain the diagnostic
-                     * boundary here, then publish this expert stage's prepared
-                     * descriptor table over those already-final assignments. */
-                    if (!trace_runtime_assignment("after_llep_transfer_apply"))
-                        return false;
-                    groups_prepared = true;
-                }
-                else
-                {
-                    /*
-                     * Resident grouped assignment consumes the exact
-                     * device-owned position row used by RoPE. Serial decode
-                     * uses the same logical-position tie key, so speculative
-                     * histogram publication remains useful maintenance
-                     * evidence without changing the numerical partition.
-                     *
-                     * This is a first-class no-transfer LLEP policy. Prefix
-                     * restore may bind transport resources beside it, but no
-                     * host position, row replay, or transfer path participates
-                     * in the assignment.
-                     */
-                    groups_prepared =
-                        kernel->assignPrefillRoutesLeastLoadedResident(
-                            compute_launch,
-                            moe_runtime_layer_,
-                            seq_len,
-                            seq_len,
-                            num_experts,
-                            top_k,
-                            params_.absolute_position_ids_device,
-                            params_.active_row_count_device);
-                    if (groups_prepared)
-                    {
-                        PerfStatsCollector::addCounter(
-                            "moe_rebalance",
-                            "device_rebalance_llep_resident_assignment_calls",
-                            1.0,
-                            params_.force_grouped_verifier_prefill_for_decode
-                                ? "verifier"
-                                : "prefill",
-                            params_.device_id.toString(),
-                            {{"stage", "moe_expert_grouped_prefill"},
-                             {"assignment", "logical_position_resident"},
-                             {"current_batch_transport", "none"},
-                             {"layer", std::to_string(params_.layer_idx)},
-                             {"seq_len", std::to_string(seq_len)},
-                             {"top_k", std::to_string(top_k)}});
-                    }
-                }
-                if (!groups_prepared)
-                {
-                    LOG_ERROR("[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                              "least-loaded current-batch route assignment failed");
-                    return false;
-                }
-                if (!trace_runtime_assignment("after_llep_assign"))
-                    return false;
-                groups_prepared =
-                    kernel->publishCompleteGroupedPrefillPlanFromRuntimeAssignments(
-                        moe_runtime_layer_,
-                        seq_len,
-                        seq_len,
-                        num_experts,
-                        top_k,
-                        grouped_gateup_desc_table_id_,
-                        grouped_down_desc_table_id_,
-                        retain_routes_for_deferred_commit);
-                if (groups_prepared &&
-                    !trace_runtime_assignment("after_llep_regroup"))
-                {
-                    return false;
-                }
-            }
-        }
-        else if (masked_grouping)
-        {
-            if (!publishFixedTopologyMaskBeforeCapture(kernel))
-                return false;
-            groups_prepared = kernel->prepareExpertGroupsAsyncUsingPublishedMask(
-                params_.routing_indices, params_.routing_weights,
-                seq_len, num_experts, top_k);
-        }
-        else
-        {
-            groups_prepared = kernel->prepareExpertGroupsAsync(
-                params_.routing_indices, params_.routing_weights,
-                seq_len, num_experts, top_k);
-        }
-
-        if (!groups_prepared)
-        {
-            const char *grouping_name = runtime_grouping
-                                            ? "groupPrefillRoutes"
-                                            : (masked_grouping ? "prepareExpertGroupsAsyncUsingPublishedMask"
-                                                               : "prepareExpertGroupsAsync");
-            LOG_ERROR("[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                      << grouping_name << " failed");
-            return false;
-        }
-
-        if (retain_routes_for_deferred_commit)
-        {
-            PerfStatsCollector::addCounter(
-                "mtp",
-                "moe_grouped_verifier_route_ledger_fused_publications",
-                1.0,
-                "verifier",
-                params_.device_id.toString(),
-                {{"layer", std::to_string(params_.layer_idx)},
-                 {"rows", std::to_string(seq_len)},
-                 {"top_k", std::to_string(top_k)}});
-        }
-
-        // Execute the full grouped pipeline (5 kernel launches, zero sync)
-        bool pipeline_ok = false;
-        if (runtime_grouping)
-        {
-            if (!trace_runtime_assignment("before_runtime_pipeline"))
-                return false;
-            const auto &runtime_state = params_.moe_runtime_table->hostLayerState(params_.layer_idx);
-            pipeline_ok = kernel->executeGroupedPrefillPipelineFromPublishedRuntimePlan(
-                moe_runtime_layer_,
-                runtime_state,
-                params_.input,
-                params_.output,
-                grouped_gateup_desc_table_id_,
-                grouped_down_desc_table_id_,
-                seq_len,
-                d_model,
-                intermediate,
-                num_experts,
-                top_k,
-                params_.canonical_route_contributions);
-        }
-        else
-        {
-            pipeline_ok = kernel->executeGroupedPrefillPipeline(
-                params_.input, params_.output,
-                grouped_gateup_desc_table_id_,
-                grouped_down_desc_table_id_,
-                seq_len, d_model, intermediate,
-                num_experts, top_k,
-                params_.canonical_route_contributions);
-        }
-
-        if (!pipeline_ok)
-        {
-            LOG_ERROR("[MoEExpertComputeStage::executeFixedTopologyGroupedPrefill] "
-                      "grouped prefill pipeline failed");
-            return false;
-        }
-
-        /*
-         * `after_pipeline` is the only checkpoint that can attribute an
-         * asynchronous grouped GEMM fault to the layer that launched it.
-         * The diagnostic is entirely absent unless assignment tracing is
-         * enabled, and tracePrefillAssignmentRuntime() defers it during native
-         * graph capture so production capture topology remains unchanged.
-         */
-        if (!trace_runtime_assignment("after_pipeline"))
-            return false;
-
-        if (fixed_topology_trace_sequence != 0 &&
-            tracePrefillAssignmentCheckpointMatches("after_pipeline"))
-        {
-            LOG_INFO("[MoEExpertComputeStage] fixed topology prefill assignment trace"
-                     << " seq=" << fixed_topology_trace_sequence
-                     << " tag=after_pipeline"
-                     << " device=" << params_.device_id.to_string()
-                     << " layer=" << params_.layer_idx
-                     << " seq_len=" << seq_len
-                     << " runtime_grouping=" << perfBool(runtime_grouping)
-                     << " masked_grouping=" << perfBool(masked_grouping)
-                     << " gateup_desc_table=" << grouped_gateup_desc_table_id_
-                     << " down_desc_table=" << grouped_down_desc_table_id_);
-        }
-
-        return true;
-    }
-
-    bool MoEExpertComputeStage::
-        supportsDeviceRoutedOneRowGraphCapturePreflight() const
-    {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-        return false;
-#else
-        return supportsDeviceRoutedDecodeGraphCaptureBackend(params_.device_id) &&
-               !params_.force_grouped_verifier_prefill_for_decode &&
-               !params_.require_device_routing_tensor_decode &&
-               params_.seq_len == 1 &&
-               params_.d_model > 0 &&
-               params_.expert_intermediate > 0 &&
-               params_.num_experts > 0 &&
-               params_.top_k > 0 &&
-               params_.top_k <= 16 &&
-               params_.top_k <= params_.num_experts &&
-               params_.input &&
-               params_.output &&
-               params_.moe_runtime_table &&
-               params_.layer_idx >= 0;
-#endif
-    }
-
-    bool MoEExpertComputeStage::isDeviceRoutedDecodeGraphCapturable() const
-    {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-        return false;
-#else
-        return supportsDeviceRoutedOneRowGraphCapturePreflight() &&
-               moe_kernel_ &&
-               runtime_grouped_decode_launch_state_prepared_ &&
-               moe_runtime_layer_ &&
-               moe_runtime_table_initialized_ &&
-               runtimeTableHasActiveGroupedDecodeBank();
-#endif
-    }
-
-    bool MoEExpertComputeStage::supportsExplicitRoutingDecodeGraphCapturePreflight() const
-    {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-        return false;
-#else
-        if (params_.force_grouped_verifier_prefill_for_decode ||
-            params_.seq_len != 1 ||
-            !params_.require_device_routing_tensor_decode ||
-            !supportsDeviceRoutingTensorDecodeExecutionBackend(params_.device_id) ||
-            params_.d_model <= 0 ||
-            params_.expert_intermediate <= 0 ||
-            params_.num_experts <= 0 ||
-            params_.top_k <= 0 ||
-            params_.top_k > 16 ||
-            params_.top_k > params_.num_experts ||
-            !params_.input ||
-            !params_.output ||
-            !params_.routing_indices ||
-            !params_.routing_weights ||
-            params_.replica_set.num_replicated != 0 ||
-            (usesRuntimePlacementWeightDescriptors() &&
-             (!params_.moe_runtime_table || params_.layer_idx < 0)) ||
-            (!params_.expert_mask.empty() &&
-             params_.expert_mask.size() !=
-                 static_cast<size_t>(params_.num_experts)))
-        {
-            return false;
-        }
-
-        return hasPreparedExpertGemmEnginesForExperts(
-            fixedTopologyPrefillExpertIds());
-#endif
-    }
-
-    bool MoEExpertComputeStage::isExplicitRoutingDecodeGraphCapturable() const
-    {
-        if (!supportsExplicitRoutingDecodeGraphCapturePreflight() ||
-            !moe_kernel_ ||
-            !runtime_grouped_decode_launch_state_prepared_)
-        {
-            return false;
-        }
-
-        if (usesPublishedFixedTopologyMaskGrouping() &&
-            fixed_topology_mask_publication_state_ !=
-                FixedTopologyMaskPublicationState::Published)
-        {
-            return false;
-        }
-
-        return grouped_gateup_desc_table_id_ >= 0 &&
-               grouped_down_desc_table_id_ >= 0 &&
-               !grouped_gateup_desc_table_dirty_ &&
-               !grouped_down_desc_table_dirty_;
-    }
-
-    bool MoEExpertComputeStage::prepareExplicitRoutingDecodeLaunchState(
-        IMoEKernel *kernel)
-    {
-        if (!kernel ||
-            !supportsExplicitRoutingDecodeGraphCapturePreflight() ||
-            isGraphCaptureActive())
-        {
-            return false;
-        }
-
-        const std::vector<int> local_expert_ids =
-            fixedTopologyPrefillExpertIds();
-        if (local_expert_ids.empty() ||
-            !ensureGemmEnginesForExperts(local_expert_ids) ||
-            !ensureGroupedGateUpDescriptorTable(
-                kernel, params_.d_model, params_.expert_intermediate) ||
-            !ensureGroupedDownDescriptorTable(
-                kernel, params_.d_model, params_.expert_intermediate) ||
-            !publishFixedTopologyMaskBeforeCapture(kernel) ||
-            !kernel->prepareGroupedRuntimeDecodeLaunchState(
-                grouped_gateup_desc_table_id_,
-                grouped_down_desc_table_id_,
-                params_.top_k,
-                params_.d_model,
-                params_.expert_intermediate,
-                params_.weight_descriptor_source))
-        {
-            runtime_grouped_decode_launch_state_prepared_ = false;
-            LOG_ERROR("[MoEExpertComputeStage] Failed to prepare fused "
-                      "explicit-routing grouped-decode launch state"
-                      << " layer=" << params_.layer_idx
-                      << " device=" << params_.device_id.to_string());
-            return false;
-        }
-
-        runtime_grouped_decode_launch_state_prepared_ = true;
-        return true;
-    }
-
-    bool MoEExpertComputeStage::supportsFixedTopologyPrefillGraphCapturePreflight() const
-    {
-        // Cold preflight validates the fixed-topology grouped prefill contract
-        // without requiring lazy warmup resources such as the MoE kernel or its
-        // grouping scratch. Those are checked by isGraphCapturable() before the
-        // actual capture pass begins.
-        const bool forced_decode_replay =
-            params_.force_grouped_verifier_prefill_for_decode && params_.seq_len == 1;
-        if (!supportsGroupedPrefillGraphCaptureBackend(params_.device_id) ||
-            (params_.seq_len <= 1 && !forced_decode_replay))
-            return false;
-
-        // Require either full local expert ownership or a fixed local expert
-        // mask whose non-local routes can be dropped before grouping.
-        if (!((hasFullLocalExpertOwnership() && expertMaskAllEnabled()) ||
-              hasFixedTopologyPrefillExpertMask()))
-            return false;
-        if (forced_decode_replay && params_.replica_set.num_replicated != 0)
-            return false;
-
-        if (params_.d_model <= 0 ||
-            params_.expert_intermediate <= 0 ||
-            params_.num_experts <= 0 ||
-            params_.top_k <= 0 ||
-            params_.top_k > params_.num_experts ||
-            !params_.input ||
-            !params_.output ||
-            !params_.routing_indices ||
-            !params_.routing_weights)
-            return false;
-
-        // Must have prepared GEMM engines for every expert this participant
-        // can actually compute. Descriptor tables tolerate holes for masked
-        // experts because masked grouping never schedules those rows.
-        return hasPreparedExpertGemmEnginesForExperts(fixedTopologyPrefillExpertIds());
-    }
-
-    bool MoEExpertComputeStage::isFixedTopologyPrefillGraphCapturable() const
-    {
-        if (!supportsFixedTopologyPrefillGraphCapturePreflight())
-            return false;
-
-        // MoE kernel must exist and have pre-allocated grouping + scratch
-        if (!moe_kernel_)
-            return false;
-        if (params_.use_runtime_row_grouping && !canUseRuntimeRowGrouping())
-            return false;
-        if (usesPublishedFixedTopologyMaskGrouping() &&
-            fixed_topology_mask_publication_state_ !=
-                FixedTopologyMaskPublicationState::Published)
-        {
-            return false;
-        }
-
-        return true;
-    }
-
-    bool MoEExpertComputeStage::expertComputesLocally(int expert_id) const
-    {
-        if (expert_id < 0 || expert_id >= params_.num_experts)
-            return false;
-
-        if (!params_.expert_mask.empty())
-        {
-            return params_.expert_mask.size() == static_cast<size_t>(params_.num_experts) &&
-                   params_.expert_mask[static_cast<size_t>(expert_id)];
-        }
-
-        const int local_count =
-            params_.local_expert_count < 0 ? params_.num_experts : params_.local_expert_count;
-        return expert_id >= params_.local_expert_start &&
-               expert_id < params_.local_expert_start + local_count;
-    }
-
-    const std::vector<bool> *MoEExpertComputeStage::fixedTopologyPrefillMask() const
-    {
-        if (params_.num_experts <= 0)
-            return nullptr;
-        if (params_.replica_set.num_replicated > 0 &&
-            params_.replica_set.prefill_mask.size() == static_cast<size_t>(params_.num_experts))
-        {
-            return &params_.replica_set.prefill_mask;
-        }
-        if (params_.expert_mask.size() == static_cast<size_t>(params_.num_experts))
-            return &params_.expert_mask;
-        return nullptr;
-    }
-
-    bool MoEExpertComputeStage::hasFixedTopologyPrefillExpertMask() const
-    {
-        const std::vector<bool> *mask = fixedTopologyPrefillMask();
-        if (mask)
-        {
-            return std::any_of(
-                mask->begin(),
-                mask->end(),
-                [](bool enabled)
-                {
-                    return enabled;
-                });
-        }
-
-        /*
-         * Static contiguous ownership is already a complete fixed topology.
-         * Synthesize its device mask instead of requiring graph construction to
-         * duplicate the same range into expert_mask.
-         */
-        const int local_count =
-            params_.local_expert_count < 0
-                ? params_.num_experts
-                : params_.local_expert_count;
-        return params_.local_expert_start >= 0 &&
-               local_count > 0 &&
-               params_.local_expert_start + local_count <= params_.num_experts &&
-               !(params_.local_expert_start == 0 &&
-                 local_count == params_.num_experts);
-    }
-
-    bool MoEExpertComputeStage::usesMaskedFixedTopologyPrefill() const
-    {
-        return hasFixedTopologyPrefillExpertMask() &&
-               !(hasFullLocalExpertOwnership() && expertMaskAllEnabled());
-    }
-
-    bool MoEExpertComputeStage::usesPublishedFixedTopologyMaskGrouping() const
-    {
-        /*
-         * `use_runtime_row_grouping` is a required route, not a preference:
-         * executeFixedTopologyGroupedPrefill() hard-fails if its persistent
-         * runtime table or scratch is unavailable.  Therefore it is both safe
-         * and necessary to choose the placement source from the requested
-         * policy rather than from transient warmup readiness.  Falling through
-         * to the fixed mask when runtime initialization fails would hide a
-         * broken device-resident LLEP contract.
-         */
-        return !params_.use_runtime_row_grouping &&
-               usesMaskedFixedTopologyPrefill();
-    }
-
-    std::vector<int> MoEExpertComputeStage::fixedTopologyPrefillExpertIds() const
-    {
-        std::vector<int> expert_ids;
-        if (const std::vector<bool> *mask = fixedTopologyPrefillMask())
-        {
-            expert_ids.reserve(static_cast<size_t>(params_.num_experts));
-            for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-            {
-                if ((*mask)[static_cast<size_t>(expert_id)])
-                    expert_ids.push_back(expert_id);
-            }
-            return expert_ids;
-        }
-
-        const int local_count =
-            params_.local_expert_count < 0
-                ? params_.num_experts
-                : params_.local_expert_count;
-        const int first =
-            local_count == params_.num_experts ? 0 : params_.local_expert_start;
-        expert_ids.resize(static_cast<size_t>(local_count));
-        std::iota(expert_ids.begin(), expert_ids.end(), first);
-        return expert_ids;
-    }
-
-    std::vector<uint8_t> MoEExpertComputeStage::fixedTopologyPrefillExpertMaskBytes() const
-    {
-        std::vector<uint8_t> mask(static_cast<size_t>(params_.num_experts), 0u);
-        const std::vector<bool> *prefill_mask = fixedTopologyPrefillMask();
-        if (!prefill_mask)
-        {
-            const int local_count =
-                params_.local_expert_count < 0
-                    ? params_.num_experts
-                    : params_.local_expert_count;
-            const int first =
-                local_count == params_.num_experts ? 0 : params_.local_expert_start;
-            const int last = std::min(params_.num_experts, first + local_count);
-            for (int expert_id = std::max(0, first);
-                 expert_id < last;
-                 ++expert_id)
-            {
-                mask[static_cast<size_t>(expert_id)] = 1u;
-            }
-            return mask;
-        }
-
-        for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-        {
-            mask[static_cast<size_t>(expert_id)] =
-                (*prefill_mask)[static_cast<size_t>(expert_id)] ? 1u : 0u;
-        }
-        return mask;
-    }
-
-    bool MoEExpertComputeStage::hasFullLocalExpertOwnership() const
-    {
-        const int local_count = params_.local_expert_count < 0 ? params_.num_experts : params_.local_expert_count;
-        return params_.local_expert_start == 0 && local_count == params_.num_experts;
-    }
-
-    bool MoEExpertComputeStage::expertMaskAllEnabled() const
-    {
-        return params_.expert_mask.empty() ||
-               (params_.expert_mask.size() == static_cast<size_t>(params_.num_experts) &&
-                std::all_of(params_.expert_mask.begin(), params_.expert_mask.end(),
-                            [](bool enabled)
-                            { return enabled; }));
-    }
-
-    bool MoEExpertComputeStage::hasAllPreparedExpertGemmEngines() const
-    {
-        if (params_.prepared_gate_gemm.size() != static_cast<size_t>(params_.num_experts) ||
-            params_.prepared_up_gemm.size() != static_cast<size_t>(params_.num_experts) ||
-            params_.prepared_down_gemm.size() != static_cast<size_t>(params_.num_experts))
-        {
-            return false;
-        }
-        for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-        {
-            if (!params_.prepared_gate_gemm[static_cast<size_t>(expert_id)] ||
-                !params_.prepared_up_gemm[static_cast<size_t>(expert_id)] ||
-                !params_.prepared_down_gemm[static_cast<size_t>(expert_id)])
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool MoEExpertComputeStage::hasPreparedExpertGemmEnginesForLocalOwnership() const
-    {
-        if (params_.prepared_gate_gemm.size() != static_cast<size_t>(params_.num_experts) ||
-            params_.prepared_up_gemm.size() != static_cast<size_t>(params_.num_experts) ||
-            params_.prepared_down_gemm.size() != static_cast<size_t>(params_.num_experts))
-        {
-            return false;
-        }
-
-        bool has_local_expert = false;
-        for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-        {
-            if (!expertComputesLocally(expert_id))
-                continue;
-
-            has_local_expert = true;
-            if (!params_.prepared_gate_gemm[static_cast<size_t>(expert_id)] ||
-                !params_.prepared_up_gemm[static_cast<size_t>(expert_id)] ||
-                !params_.prepared_down_gemm[static_cast<size_t>(expert_id)])
-            {
-                return false;
-            }
-        }
-
-        /*
-         * An empty ownership set is not a usable weight source for this stage.
-         * Device participants that legitimately own no experts are represented
-         * by a graph-level no-op stage rather than by pretending an empty
-         * prepared table is complete.
-         */
-        return has_local_expert;
-    }
-
-    bool MoEExpertComputeStage::hasPreparedExpertGemmEnginesForExperts(
-        const std::vector<int> &expert_ids) const
-    {
-        if (expert_ids.empty())
-            return false;
-        if (params_.prepared_gate_gemm.size() != static_cast<size_t>(params_.num_experts) ||
-            params_.prepared_up_gemm.size() != static_cast<size_t>(params_.num_experts) ||
-            params_.prepared_down_gemm.size() != static_cast<size_t>(params_.num_experts))
-        {
-            return false;
-        }
-
-        for (int expert_id : expert_ids)
-        {
-            if (expert_id < 0 || expert_id >= params_.num_experts)
-                return false;
-            if (!params_.prepared_gate_gemm[static_cast<size_t>(expert_id)] ||
-                !params_.prepared_up_gemm[static_cast<size_t>(expert_id)] ||
-                !params_.prepared_down_gemm[static_cast<size_t>(expert_id)])
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool MoEExpertComputeStage::hasGroupedDecodeDescriptorExportSupport() const
-    {
-        if (!hasAllPreparedExpertGemmEngines())
-            return false;
-
-        std::optional<DeviceMoEWeightFormat> layer_format;
-        for (int expert_id = 0; expert_id < params_.num_experts; ++expert_id)
-        {
-            DeviceMoEExpertDescriptor desc;
-            if (!exportDeviceMoEExpertWeightDescriptors(
-                    params_.prepared_gate_gemm[static_cast<size_t>(expert_id)],
-                    params_.prepared_up_gemm[static_cast<size_t>(expert_id)],
-                    params_.prepared_down_gemm[static_cast<size_t>(expert_id)],
-                    params_.d_model,
-                    params_.expert_intermediate,
-                    desc))
-            {
-                return false;
-            }
-            if (layer_format && *layer_format != desc.weight_format)
-                return false;
-            layer_format = desc.weight_format;
-        }
-        return layer_format.has_value();
-    }
-
-    const DeviceMoEPlacementBank *MoEExpertComputeStage::activeRuntimePlacementBank() const
-    {
-        if (!params_.moe_runtime_table || params_.layer_idx < 0 || params_.num_experts <= 0)
-            return nullptr;
-        if (params_.moe_runtime_table->decodeRuntimePublicationRequired(params_.layer_idx))
-            return nullptr;
-
-        const auto &state = params_.moe_runtime_table->hostLayerState(params_.layer_idx);
-        if (state.active_bank > 1 ||
-            state.active_epoch == 0 ||
-            state.expert_count != static_cast<uint32_t>(params_.num_experts) ||
-            state.top_k != static_cast<uint32_t>(params_.top_k))
-        {
-            return nullptr;
-        }
-
-        const auto &bank = state.banks[state.active_bank];
-        if (bank.epoch != state.active_epoch ||
-            bank.expert_count != static_cast<uint32_t>(params_.num_experts))
-        {
-            return nullptr;
-        }
-        return &bank;
-    }
-
-    bool MoEExpertComputeStage::runtimeLocalComputeEnabled(const DeviceMoEPlacementBank *bank, int expert_id) const
-    {
-        if (!bank || expert_id < 0 || expert_id >= params_.num_experts)
-            return false;
-        return bank->local_compute_mask[static_cast<size_t>(expert_id)] != 0u;
-    }
-
-    // =========================================================================
-    // MoEExpertComputeStage::extractExpertViews — Delegates to MoEExpertWeightService
-    // =========================================================================
-
-    bool MoEExpertComputeStage::extractExpertViews(Params &params)
-    {
-        MoEWeightContext ctx{
-            params.device_id,
-            params.num_experts,
-            params.expert_intermediate,
-            params.d_model,
-            params.local_expert_start,
-            params.local_expert_count,
-            params.layer_idx,
-            params.expert_mask,
-            params.gate_exps,
-            params.up_exps,
-            params.down_exps,
-            params.expert_gate_views,
-            params.expert_up_views,
-            params.expert_down_views,
-            params.prepared_gate_gemm,
-            params.prepared_up_gemm,
-            params.prepared_down_gemm,
-            params.moe_owned_kernels,
-            params.moe_packed_gate_lifetime,
-            params.moe_packed_up_lifetime,
-            params.moe_packed_down_lifetime,
-            nullptr,
-            nullptr,
-            nullptr,
-            {},
-            {},
-            {},
-            true,
-            nullptr,
-            CPUExpertNUMAPlacement::forDevice(params.device_id)};
-        return MoEExpertWeightService::extractExpertViews(ctx);
-    }
-
-    bool MoEExpertComputeStage::prepareExpertGemmEngines(Params &params)
-    {
-        MoEWeightContext ctx{
-            params.device_id,
-            params.num_experts,
-            params.expert_intermediate,
-            params.d_model,
-            params.local_expert_start,
-            params.local_expert_count,
-            params.layer_idx,
-            params.expert_mask,
-            params.gate_exps,
-            params.up_exps,
-            params.down_exps,
-            params.expert_gate_views,
-            params.expert_up_views,
-            params.expert_down_views,
-            params.prepared_gate_gemm,
-            params.prepared_up_gemm,
-            params.prepared_down_gemm,
-            params.moe_owned_kernels,
-            params.moe_packed_gate_lifetime,
-            params.moe_packed_up_lifetime,
-            params.moe_packed_down_lifetime,
-            nullptr,
-            params.prepared_store,
-            params.expert_registry,
-            params.gate_slab_ref,
-            params.up_slab_ref,
-            params.down_slab_ref,
-            true,
-            nullptr,
-            CPUExpertNUMAPlacement::forDevice(params.device_id)};
-        bool ok = MoEExpertWeightService::prepareGemmEngines(ctx);
-        // Phase C: Copy slab refs back to params for rebalance reuse
-        params.gate_slab_ref = ctx.gate_slab_ref;
-        params.up_slab_ref = ctx.up_slab_ref;
-        params.down_slab_ref = ctx.down_slab_ref;
-        return ok;
-    }
-
-    size_t MoEExpertComputeStage::estimatedFlops() const
-    {
-        // Per token: top_k experts × (gate + up + down projections)
-        // gate/up: d_model × intermediate
-        // down: intermediate × d_model
-        size_t per_expert = static_cast<size_t>(6) * params_.d_model * params_.expert_intermediate;
-        return static_cast<size_t>(params_.seq_len) * params_.top_k * per_expert;
-    }
-
-    bool MoEExpertComputeStage::supportsBackend(ComputeBackendType backend) const
-    {
-        switch (backend)
-        {
-        case ComputeBackendType::CPU:
-            return true;
-#if defined(HAVE_CUDA)
-        case ComputeBackendType::GPU_CUDA:
-            return !params_.expert_gate_views.empty() ||
-                   (params_.expert_weight_resolution_policy ==
-                        MoEExpertWeightResolutionPolicy::PreparedRegistryOnly &&
-                    hasPreparedExpertGemmEnginesForLocalOwnership());
-#endif
-#if defined(HAVE_ROCM)
-        case ComputeBackendType::GPU_ROCM:
-            return !params_.expert_gate_views.empty() ||
-                   (params_.expert_weight_resolution_policy ==
-                        MoEExpertWeightResolutionPolicy::PreparedRegistryOnly &&
-                    hasPreparedExpertGemmEnginesForLocalOwnership());
-#endif
-        default:
-            return false;
-        }
-    }
-
-    bool MoEExpertComputeStage::isCollectiveStage() const
-    {
-        /*
-         * Report the graph-build policy, not whether every pointer in the
-         * binding happens to validate. An invalid transport request must remain
-         * a collective-stage construction error; classifying it as ordinary
-         * compute would permit segmented or unordered execution before the
-         * invariant is diagnosed.
-         */
-        return params_.prefix_runtime_device_rehydration;
-    }
-
-    bool MoEExpertComputeStage::isGraphCapturable() const
-    {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-        return false;
-#else
-        if (params_.force_grouped_verifier_prefill_for_decode)
-            return isFixedTopologyPrefillGraphCapturable();
-
-        // Device-routed grouped decode path: after warmup, all descriptor tables
-        // are built and execution is pure kernel launches reading routing info
-        // from the device-resident MoE runtime table.
-        if (isDeviceRoutedDecodeGraphCapturable())
-            return true;
-
-        // Heterogeneous followers consume explicit participant-local routing
-        // tensors. Dynamic followers additionally filter those tensors through
-        // their live epoch-pinned runtime placement table.
-        if (isExplicitRoutingDecodeGraphCapturable())
-            return true;
-
-        // Fixed-topology grouped prefill path
-        return isFixedTopologyPrefillGraphCapturable();
-#endif
-    }
-
-    std::string MoEExpertComputeStage::graphCaptureReadinessDebugString() const
-    {
-        const char *mask_publication = "not_required";
-        switch (fixed_topology_mask_publication_state_)
-        {
-        case FixedTopologyMaskPublicationState::NotRequired:
-            break;
-        case FixedTopologyMaskPublicationState::NeedsPublication:
-            mask_publication = "needs_publication";
-            break;
-        case FixedTopologyMaskPublicationState::Published:
-            mask_publication = "published";
-            break;
-        }
-
-        const bool runtime_row_grouping_requested =
-            params_.use_runtime_row_grouping;
-        const bool runtime_row_grouping_ready =
-            canUseRuntimeRowGrouping();
-        const bool fixed_preflight =
-            supportsFixedTopologyPrefillGraphCapturePreflight();
-        const bool runtime_decode_ready =
-            isDeviceRoutedDecodeGraphCapturable();
-        const bool explicit_decode_preflight =
-            supportsExplicitRoutingDecodeGraphCapturePreflight();
-        const bool explicit_decode_ready =
-            isExplicitRoutingDecodeGraphCapturable();
-        const std::vector<int> fixed_experts =
-            fixedTopologyPrefillExpertIds();
-        const bool fixed_engines_ready =
-            hasPreparedExpertGemmEnginesForExperts(fixed_experts);
-
-        std::ostringstream out;
-        out << "device=" << params_.device_id.to_string()
-            << " layer=" << params_.layer_idx
-            << " seq_len=" << params_.seq_len
-            << " forced_grouped_verifier="
-            << perfBool(params_.force_grouped_verifier_prefill_for_decode)
-            << " route="
-            << (runtime_row_grouping_requested
-                    ? "runtime_table_grouped_rows"
-                    : (explicit_decode_preflight
-                           ? "explicit_routing_decode"
-                           : (params_.seq_len == 1 &&
-                                      !params_.force_grouped_verifier_prefill_for_decode
-                                  ? "runtime_table_decode"
-                                  : "fixed_topology_prefill")))
-            << " backend_grouped="
-            << perfBool(supportsGroupedPrefillGraphCaptureBackend(params_.device_id))
-            << " kernel=" << perfBool(moe_kernel_ != nullptr)
-            << " fixed_preflight=" << perfBool(fixed_preflight)
-            << " fixed_engines=" << perfBool(fixed_engines_ready)
-            << " fixed_expert_count=" << fixed_experts.size()
-            << " active_rows="
-            << perfBool(params_.active_row_count_device != nullptr)
-            << " require_device_routes="
-            << perfBool(params_.require_device_routing_tensor_decode)
-            << " routing_indices=" << perfBool(params_.routing_indices != nullptr)
-            << " routing_weights=" << perfBool(params_.routing_weights != nullptr)
-            << " replica_count=" << params_.replica_set.num_replicated
-            << " expert_mask_size=" << params_.expert_mask.size()
-            << " runtime_descriptors="
-            << perfBool(usesRuntimePlacementWeightDescriptors())
-            << " fixed_mask_consumed="
-            << perfBool(usesPublishedFixedTopologyMaskGrouping())
-            << " fixed_mask_publication=" << mask_publication
-            << " runtime_row_grouping_requested="
-            << perfBool(runtime_row_grouping_requested)
-            << " runtime_row_grouping_ready=" << perfBool(runtime_row_grouping_ready)
-            << " runtime_layer=" << perfBool(moe_runtime_layer_ != nullptr)
-            << " runtime_table=" << perfBool(params_.moe_runtime_table != nullptr)
-            << " runtime_decode_initialized="
-            << perfBool(moe_runtime_table_initialized_)
-            << " runtime_decode_warmed="
-            << perfBool(runtime_grouped_decode_launch_state_prepared_)
-            << " runtime_decode_ready=" << perfBool(runtime_decode_ready)
-            << " explicit_decode_preflight="
-            << perfBool(explicit_decode_preflight)
-            << " explicit_decode_ready=" << perfBool(explicit_decode_ready)
-            << " gateup_desc=" << grouped_gateup_desc_table_id_
-            << " down_desc=" << grouped_down_desc_table_id_;
-        return out.str();
-    }
-
-    bool MoEExpertComputeStage::supportsGraphCaptureAfterLaunchPreparation() const
-    {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-        return false;
-#else
-        const bool one_row_device_routed_supported =
-            supportsDeviceRoutedOneRowGraphCapturePreflight();
-
-        return one_row_device_routed_supported ||
-               supportsExplicitRoutingDecodeGraphCapturePreflight() ||
-               supportsFixedTopologyPrefillGraphCapturePreflight();
-#endif
-    }
-
-    bool MoEExpertComputeStage::supportsLazyPrefillGraphCapturePreflight() const
-    {
-        /*
-         * A restored prefix may leave exactly one uncached token. Its routed
-         * expert arithmetic is one of the ordinary production one-row paths:
-         * a locally routed runtime-table graph, or an explicit-routing graph
-         * used by a heterogeneous continuation participant.  The stable
-         * device row-count pointer proves that the enclosing transaction is
-         * prefill rather than an inferred decode.  Keep both route authorities
-         * behind that same proof so a one-row bucket cannot be rejected merely
-         * because its routes cross an ExpertOverlay domain boundary.
-         */
-        return supportsFixedTopologyPrefillGraphCapturePreflight() ||
-               (params_.active_row_count_device != nullptr &&
-                (supportsDeviceRoutedOneRowGraphCapturePreflight() ||
-                 supportsExplicitRoutingDecodeGraphCapturePreflight()));
-    }
-
-    bool MoEExpertComputeStage::supportsPaddedPrefillGraphCapturePreflight() const
-    {
-        return supportsLazyPrefillGraphCapturePreflight() &&
-               params_.active_row_count_device != nullptr;
-    }
-
-    bool MoEExpertComputeStage::prepareGraphLaunch(
-        IDeviceContext *ctx,
-        void *stream)
-    {
-        (void)ctx;
-        if (!stream)
-        {
-            LOG_ERROR("[MoEExpertComputeStage] Graph launch preparation requires an explicit stream"
-                      << " device=" << params_.device_id.to_string()
-                      << " layer=" << params_.layer_idx);
-            return false;
-        }
-        setGPUStream(stream);
-
-        if (ownsRuntimePrefillHistogramPublication())
-        {
-            try
-            {
-                /* The complete grouped-prefill planner publishes ordinary
-                 * demand from this stage, not from MoERoutingStage. Admit its
-                 * exact capture/replay stream before any graph can retain the
-                 * runtime-table pointer. */
-                params_.moe_runtime_table->prepareDecodeHistogramProducerStream(
-                    stream);
-            }
-            catch (const std::exception &error)
-            {
-                LOG_ERROR(
-                    "[MoEExpertComputeStage] Failed to prepare the ordinary "
-                    "prefill histogram producer"
-                    << " device=" << params_.device_id.to_string()
-                    << " layer=" << params_.layer_idx
-                    << " reason=" << error.what());
-                return false;
-            }
-        }
-
-        if (supportsGraphCaptureAfterLaunchPreparation())
-        {
-            if (!refreshGraphStablePlacement(
-                    /*preserve_capture_ready=*/false))
-            {
-                return false;
-            }
-
-            const bool one_row_device_routed =
-                supportsDeviceRoutedOneRowGraphCapturePreflight();
-            if (one_row_device_routed)
-            {
-                IMoEKernel *kernel = ensureMoEKernel();
-                const MoEDecodeDescriptorSource descriptor_source =
-                    params_.weight_descriptor_source;
-                if (!kernel ||
-                    !kernel->prepareGroupedRuntimeDecodeLaunchState(
-                        grouped_gateup_desc_table_id_,
-                        grouped_down_desc_table_id_,
-                        params_.top_k,
-                        params_.d_model,
-                        params_.expert_intermediate,
-                        descriptor_source))
-                {
-                    LOG_ERROR("[MoEExpertComputeStage] Failed to prepare fused "
-                              "runtime grouped-decode launch state"
-                              << " layer=" << params_.layer_idx
-                              << " device=" << params_.device_id.to_string());
-                    runtime_grouped_decode_launch_state_prepared_ = false;
-                    return false;
-                }
-                runtime_grouped_decode_launch_state_prepared_ = true;
-            }
-            else if (supportsExplicitRoutingDecodeGraphCapturePreflight())
-            {
-                IMoEKernel *kernel = ensureMoEKernel();
-                if (!prepareExplicitRoutingDecodeLaunchState(kernel))
-                    return false;
-            }
-        }
-
-        const bool prepare_prefix_rehydration =
-            params_.prefix_runtime_device_rehydration;
-        if (!prepare_prefix_rehydration)
-        {
-            if (sparse_overlay_invocation_bound_)
-                sparse_overlay_launch_metadata_dirty_ = false;
-            return true;
-        }
-        if (!hasValidCompactLLEPTransferBinding())
-        {
-            throw std::logic_error(
-                "MoE graph launch requested compact LLEP transport without a "
-                "valid graph-owned LocalTP binding");
-        }
-        if (prepare_prefix_rehydration &&
-            (!params_.prefix_runtime_rehydration_transfer_state ||
-             !params_.prefix_runtime_rehydration_transfer_state->
-                 isMaterializedFor(
-                     params_.device_id,
-                     params_.prefill_llep_workspace_name)))
-        {
-            throw std::runtime_error(
-                "Prefix-runtime rehydration graph preparation could not "
-                "materialize distinct transfer-event ownership");
-        }
-
-        PerfStatsCollector::addCounter(
-            "moe_rebalance",
-            "device_rebalance_llep_prefill_capture_resources_validated",
-            1.0,
-            "prefill",
-            params_.device_id.to_string(),
-            {{"stage", "moe_expert_grouped_prefill"},
-             {"layer", std::to_string(params_.layer_idx)},
-             {"current_batch", "explicit_graph_phases"},
-             {"prefix_rehydration",
-              prepare_prefix_rehydration ? "enabled" : "disabled"},
-             {"workspace", params_.prefill_llep_workspace_name}});
-        if (sparse_overlay_invocation_bound_)
-            sparse_overlay_launch_metadata_dirty_ = false;
-        return true;
-    }
-
-    StageBufferRequirements MoEExpertComputeStage::getBufferRequirements() const
-    {
-        StageBufferRequirements reqs;
-        if (params_.input)
-            reqs.addInput("input", params_.input->shape(), toBufferTensorType(params_.input->native_type()));
-        if (params_.canonical_route_contributions)
-        {
-            reqs.addOutput(
-                "canonical_route_contributions",
-                params_.canonical_route_contributions->shape(),
-                toBufferTensorType(
-                    params_.canonical_route_contributions->native_type()));
-        }
-        else if (params_.output)
-        {
-            reqs.addOutput(
-                "output",
-                params_.output->shape(),
-                toBufferTensorType(params_.output->native_type()));
-        }
-        return reqs;
-    }
-
-    StageBufferContract MoEExpertComputeStage::bufferContract() const
-    {
-        auto contract = StageBufferContract::build();
-        contract.inputs.reserve(3);
-        contract.outputs.reserve(1);
-
-        contract.addInput(params_.input_buffer_id);
-        contract.addInput(params_.routing_indices_buffer_id);
-        contract.addInput(params_.routing_weights_buffer_id);
-        if (params_.canonical_route_contributions)
-        {
-            contract.addOutput(
-                params_.canonical_route_contributions_buffer_id);
-        }
-        else if (params_.output_registered_in_arena)
-            contract.addOutput(params_.output_buffer_id);
-
-        if (params_.combine_shared_expert_in_verifier)
-        {
-            if (params_.shared_gate_w)
-            {
-                contract.addPreparedWeight(
-                    params_.shared_gate_w,
-                    params_.prepared_store,
-                    params_.prepared_shared_ref_gate.value_or(PreparedWeightRef{}));
-            }
-            if (params_.shared_up_w)
-            {
-                contract.addPreparedWeight(
-                    params_.shared_up_w,
-                    params_.prepared_store,
-                    params_.prepared_shared_ref_up.value_or(PreparedWeightRef{}));
-            }
-            if (params_.shared_down_w)
-            {
-                contract.addPreparedWeight(
-                    params_.shared_down_w,
-                    params_.prepared_store,
-                    params_.prepared_shared_ref_down.value_or(PreparedWeightRef{}));
-            }
-            if (params_.shared_gate_inp)
-                contract.addWeight(params_.shared_gate_inp);
-        }
-
-        return contract;
-    }
-
-    StageDumpInfo MoEExpertComputeStage::buildDumpInfoImpl() const
-    {
-        StageDumpInfo info;
-        if (params_.input)
-            info.addInput("input", params_.input, params_.seq_len, params_.d_model);
-        if (params_.routing_indices)
-            info.addInput("routing_indices", params_.routing_indices,
-                          static_cast<size_t>(params_.seq_len), static_cast<size_t>(params_.top_k));
-        if (params_.routing_weights)
-            info.addInput("routing_weights", params_.routing_weights,
-                          static_cast<size_t>(params_.seq_len), static_cast<size_t>(params_.top_k));
-        if (params_.gate_exps)
-            info.addWeight("gate_exps", params_.gate_exps);
-        if (params_.up_exps)
-            info.addWeight("up_exps", params_.up_exps);
-        if (params_.down_exps)
-            info.addWeight("down_exps", params_.down_exps);
-        if (params_.canonical_route_contributions)
-        {
-            /*
-             * Canonical LocalTP publication defers routed-row reduction and the
-             * shared-expert add to the rooted finalizer. This stage therefore
-             * owns route slots, not the final MoE output tensor. Keep diagnostics
-             * identical to the arena contract so graph snapshots cannot capture
-             * a stale alias from a previous request.
-             */
-            info.addOutput(
-                "canonical_route_contributions",
-                params_.canonical_route_contributions,
-                static_cast<size_t>(params_.seq_len) *
-                    static_cast<size_t>(params_.top_k),
-                params_.d_model);
-        }
-        else if (params_.output)
-        {
-            /*
-             * The combined shared-verifier path writes the final routed+shared
-             * row into this stage's output buffer.  Give snapshots the semantic
-             * name so parity CSVs do not report a combined row as routed-only
-             * expert output.
-             */
-            info.addOutput(params_.combine_shared_expert_in_verifier
-                               ? "combined_output"
-                               : "output",
-                           params_.output,
-                           params_.seq_len,
-                           params_.d_model);
-        }
-
-        info.addScalarInt("num_experts", params_.num_experts);
-        info.addScalarInt("top_k", params_.top_k);
-        info.addScalarInt("expert_intermediate", params_.expert_intermediate);
-        info.addScalarInt("local_expert_start", params_.local_expert_start);
-        info.addScalarInt("local_expert_count", params_.local_expert_count);
-        info.addScalarInt("participant_id", params_.my_socket_id);
-        info.addScalarInt("participant_count", params_.participant_count);
-        return info;
-    }
-
-    // =========================================================================
-    // MoEExpertComputeStage — IWorkspaceConsumer Implementation
-    // =========================================================================
-
-    WorkspaceRequirements MoEExpertComputeStage::getWorkspaceRequirements(int m, int n, int k) const
-    {
-        WorkspaceRequirements combined;
-        /*
-         * `params_.seq_len` is the concrete graph bucket and `m` is the
-         * allocator's complete serial-family envelope.  Every routed scratch
-         * buffer and nested GEMM must use the same maximum row contract.  If
-         * one component retains the first request's row count, a later larger
-         * request either aliases past its allocation or is rejected after a
-         * graph has already captured the published address.
-         */
-        const int workspace_rows =
-            std::max({1, m, params_.seq_len});
-        const int workspace_experts = params_.num_experts;
-        const int workspace_top_k = params_.top_k;
-        if (params_.device_id.is_cuda())
-        {
-            combined.merge(MoEWorkspaceBuffers::cudaMoE(
-                workspace_rows,
-                params_.d_model,
-                params_.expert_intermediate,
-                workspace_experts,
-                workspace_top_k));
-        }
-        else if (params_.device_id.is_rocm())
-        {
-            combined.merge(MoEWorkspaceBuffers::rocmMoE(
-                workspace_rows,
-                params_.d_model,
-                params_.expert_intermediate,
-                workspace_experts,
-                workspace_top_k));
-        }
-
-        // Names can be shared; format-derived CPU arithmetic geometry cannot.
-        // Each prepared CPU member contributes its own slab envelope. GPUs keep
-        // their existing format-independent simultaneous-width declaration.
-        const auto &engines = params_.prepared_gate_gemm.empty()
-                                  ? cached_gate_gemm_
-                                  : params_.prepared_gate_gemm;
-        for (auto *gemm : engines)
-        {
-            if (!gemm)
-                continue;
-            auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm);
-            if (consumer)
-            {
-                combined.merge(consumer->getWorkspaceRequirements(
-                    workspace_rows,
-                    n,
-                    k));
-                if (params_.device_id.is_cpu())
-                    continue;
-                const int projection_width =
-                    params_.expert_intermediate > 0
-                        ? params_.expert_intermediate
-                        : n;
-                const size_t projection_count = static_cast<size_t>(
-                    std::max(1, workspace_top_k)) * 2u;
-                const std::vector<int> fused_columns(
-                    projection_count, projection_width);
-                consumer->appendFusedProjectionWorkspaceRequirements(
-                    combined,
-                    workspace_rows,
-                    fused_columns,
-                    params_.d_model > 0 ? params_.d_model : k);
-                addCudaConcurrentDecodeGemvSideStreamWorkspace(
-                    combined,
-                    params_.device_id,
-                    workspace_rows,
-                    static_cast<size_t>(std::max(0, workspace_top_k)) * 2u);
-                break;
-            }
-        }
-
-        if (params_.device_id.is_cpu())
-        {
-            const auto &up_engines = params_.prepared_up_gemm.empty()
-                ? cached_up_gemm_ : params_.prepared_up_gemm;
-            for (auto *gemm : up_engines)
-                if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm))
-                    combined.merge(consumer->getWorkspaceRequirements(
-                        workspace_rows, gemm->get_n(), gemm->get_k()));
-        }
-
-        // Down's input width is distinct from gate/up's. Declare its transform
-        // from the actual prepared engine, without mutating shared CPU bindings.
-        const auto &down_engines = params_.prepared_down_gemm.empty()
-            ? cached_down_gemm_ : params_.prepared_down_gemm;
-        for (auto *gemm : down_engines)
-        {
-            if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm))
-            {
-                // Serial gate/up and down reuse one activation bank. Decode's
-                // fused expert-down bundle keeps top-k distinct input rows live.
-                combined.merge(consumer->getWorkspaceRequirements(
-                    std::max(workspace_rows, workspace_top_k), gemm->get_n(), gemm->get_k()));
-                consumer->appendSwiGLUWorkspaceRequirements(
-                    combined, workspace_rows, gemm->get_k());
-                if (!params_.device_id.is_cpu()) break;
-            }
-        }
-
-        if (params_.combine_shared_expert_in_verifier &&
-            params_.prepared_store &&
-            params_.prepared_shared_ref_gate &&
-            params_.prepared_shared_ref_up &&
-            params_.prepared_shared_ref_down)
-        {
-            ITensorGemm *shared_gate =
-                params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_gate);
-            ITensorGemm *shared_up =
-                params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_up);
-            ITensorGemm *shared_down =
-                params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_down);
-            const int rows = workspace_rows;
-            const int d_model = params_.d_model > 0 ? params_.d_model : n;
-            const int intermediate =
-                params_.expert_intermediate > 0 ? params_.expert_intermediate : k;
-
-            if (auto *c = dynamic_cast<IWorkspaceConsumer *>(shared_gate))
-                combined.merge(c->getWorkspaceRequirements(rows, intermediate, d_model));
-            if (auto *c = dynamic_cast<IWorkspaceConsumer *>(shared_up))
-                combined.merge(c->getWorkspaceRequirements(rows, intermediate, d_model));
-            if (auto *c = dynamic_cast<IWorkspaceConsumer *>(shared_down))
-            {
-                combined.merge(c->getWorkspaceRequirements(rows, d_model, intermediate));
-                c->appendSwiGLUWorkspaceRequirements(combined, rows, shared_down->get_k());
-            }
-            if (auto *c = dynamic_cast<IWorkspaceConsumer *>(shared_gate))
-            {
-                const std::array<int, 2> fused_columns = {
-                    intermediate, intermediate};
-                c->appendFusedProjectionWorkspaceRequirements(
-                    combined, rows, fused_columns, d_model);
-            }
-            addCudaConcurrentDecodeGemvSideStreamWorkspace(
-                combined,
-                params_.device_id,
-                rows,
-                /*projection_count=*/2u);
-        }
-        const bool needs_llep_transport_workspace =
-            params_.prefix_runtime_device_rehydration;
-        if (needs_llep_transport_workspace &&
-            !hasValidCompactLLEPTransferBinding())
-        {
-            throw std::logic_error(
-                "MoE compact LLEP transport workspace requested without a "
-                "valid graph-owned LocalTP binding");
-        }
-        if (needs_llep_transport_workspace)
-        {
-            const auto &config = params_.prefill_llep_rebalance_config;
-            const uint32_t captured_payload_slots =
-                std::min<uint32_t>(
-                    params_.prefill_llep_payload_slot_capacity,
-                    params_.prefill_llep_transfer_slot_count);
-            const uint32_t plan_capacity =
-                std::max<uint32_t>(
-                    1u,
-                    boundedU32(deviceMoEPrefillLLEPMergedPlanCapacity(
-                        config,
-                        deviceMoERebalanceCommandPlanCapacity(
-                            config,
-                            params_.prefill_llep_transfer_mode),
-                        captured_payload_slots)));
-            const uint32_t payload_slot_count =
-                std::min<uint32_t>(captured_payload_slots, plan_capacity);
-            const size_t local_payload_bytes =
-                static_cast<size_t>(payload_slot_count) *
-                static_cast<size_t>(params_.prefill_llep_payload_slot_bytes);
-            const size_t participant_count =
-                static_cast<size_t>(std::max<uint32_t>(1u, config.participant_count));
-            const std::string &workspace_name = params_.prefill_llep_workspace_name;
-
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(MoEDeviceRebalanceStage::WS_TRANSFER_PLAN, workspace_name),
-                static_cast<size_t>(plan_capacity) * sizeof(DeviceMoERebalancePlanEntry),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(MoEDeviceRebalanceStage::WS_TRANSFER_PLAN_COUNT, workspace_name),
-                sizeof(uint32_t),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(MoEDeviceRebalanceStage::WS_COMMAND_HEADER, workspace_name),
-                sizeof(DeviceMoERebalanceCommandBufferHeader),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(MoEDeviceRebalanceStage::WS_GATHERED_TRANSFER_PLAN, workspace_name),
-                participant_count * static_cast<size_t>(plan_capacity) *
-                    sizeof(DeviceMoERebalancePlanEntry),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(MoEDeviceRebalanceStage::WS_GATHERED_COMMAND_HEADER, workspace_name),
-                participant_count * sizeof(DeviceMoERebalanceCommandBufferHeader),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(
-                    MoEDeviceRebalanceStage::WS_TRANSFER_SLOT_CLAIM_INDEX,
-                    workspace_name),
-                deviceMoETransferSlotClaimIndexBytes(
-                    params_.prefill_llep_transfer_slot_count),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPLayerPublicationBufferName(
-                    MoEDeviceRebalanceStage::WS_STATUS,
-                    workspace_name,
-                    params_.layer_idx),
-                sizeof(DeviceMoERebalanceStatus),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPLayerPublicationBufferName(
-                    MoEDeviceRebalanceStage::WS_APPLY_STATUS,
-                    workspace_name,
-                    params_.layer_idx),
-                sizeof(DeviceMoERebalanceApplyStatus),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(MoEDeviceRebalanceStage::WS_LOCAL_SOURCE_DESCRIPTORS, workspace_name),
-                participant_count * static_cast<size_t>(plan_capacity) *
-                    sizeof(DeviceMoEExpertDirectoryEntry),
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(MoEDeviceRebalanceStage::WS_LOCAL_TRANSFER_PAYLOAD, workspace_name),
-                local_payload_bytes,
-                256,
-                true});
-            combined.buffers.push_back({
-                prefillLLEPWorkspaceBufferName(MoEDeviceRebalanceStage::WS_GATHERED_TRANSFER_PAYLOAD, workspace_name),
-                participant_count * local_payload_bytes,
-                256,
-                true});
-        }
-        return combined;
-    }
-
-    void MoEExpertComputeStage::bindWorkspace(DeviceWorkspaceManager *workspace)
-    {
-        if (workspace != bound_workspace_)
-        {
-            runtime_grouped_decode_launch_state_prepared_ = false;
-            invalidateFixedTopologyMaskPublication();
-        }
-
-        // Bind workspace to ALL expert GEMM engines (gate, up, down for each expert)
-        auto bindAll = [workspace](const std::vector<ITensorGemm *> &engines)
-        {
-            for (auto *gemm : engines)
-            {
-                if (!gemm)
-                    continue;
-                auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm);
-                if (consumer)
-                    consumer->bindWorkspace(workspace);
-            }
-        };
-
-        const auto &gate = params_.prepared_gate_gemm.empty() ? cached_gate_gemm_ : params_.prepared_gate_gemm;
-        const auto &up = params_.prepared_up_gemm.empty() ? cached_up_gemm_ : params_.prepared_up_gemm;
-        const auto &down = params_.prepared_down_gemm.empty() ? cached_down_gemm_ : params_.prepared_down_gemm;
-
-        bindAll(gate);
-        bindAll(up);
-        bindAll(down);
-
-        auto bindShared = [workspace](ITensorGemm *gemm)
-        {
-            if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm))
-                consumer->bindWorkspace(workspace);
-        };
-        if (params_.combine_shared_expert_in_verifier &&
-            params_.prepared_store &&
-            params_.prepared_shared_ref_gate &&
-            params_.prepared_shared_ref_up &&
-            params_.prepared_shared_ref_down)
-        {
-            bindShared(params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_gate));
-            bindShared(params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_up));
-            bindShared(params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_down));
-        }
-
-        if (moe_kernel_)
-        {
-            if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(moe_kernel_))
-                consumer->bindWorkspace(workspace);
-        }
-
-        bound_workspace_ = workspace;
-        const bool bind_prefix_rehydration =
-            params_.prefix_runtime_device_rehydration;
-        if (workspace && bind_prefix_rehydration)
-        {
-            if (!hasValidCompactLLEPTransferBinding())
-            {
-                throw std::logic_error(
-                    "MoE LLEP workspace binding requires a complete compact "
-                    "transfer topology");
-            }
-            if (bind_prefix_rehydration &&
-                (!params_.prefix_runtime_rehydration_transfer_state ||
-                 !params_.prefix_runtime_rehydration_transfer_state->
-                      materializePersistentResources(
-                          params_.device_id,
-                          params_.prefill_llep_workspace_name)))
-            {
-                throw std::runtime_error(
-                    "MoE LLEP workspace binding could not materialize its "
-                    "distinct prefix-rehydration transfer resources");
-            }
-            PerfStatsCollector::addCounter(
-                "moe_rebalance",
-                "device_rebalance_llep_prefill_persistent_resources_bound",
-                1.0,
-                "setup",
-                params_.device_id.to_string(),
-                {{"stage", "moe_expert_grouped_prefill"},
-                 {"layer", std::to_string(params_.layer_idx)},
-                 {"current_batch", "explicit_graph_phases"},
-                 {"prefix_rehydration",
-                  bind_prefix_rehydration ? "enabled" : "disabled"},
-                 {"workspace", params_.prefill_llep_workspace_name}});
-        }
-        LOG_TRACE("[MoEExpertComputeStage] Bound workspace to "
-                  << gate.size() + up.size() + down.size() << " expert GEMM engines");
-    }
-
-    void MoEExpertComputeStage::unbindWorkspace()
-    {
-        auto unbindAll = [](const std::vector<ITensorGemm *> &engines)
-        {
-            for (auto *gemm : engines)
-            {
-                if (!gemm)
-                    continue;
-                auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm);
-                if (consumer)
-                    consumer->unbindWorkspace();
-            }
-        };
-
-        const auto &gate = params_.prepared_gate_gemm.empty() ? cached_gate_gemm_ : params_.prepared_gate_gemm;
-        const auto &up = params_.prepared_up_gemm.empty() ? cached_up_gemm_ : params_.prepared_up_gemm;
-        const auto &down = params_.prepared_down_gemm.empty() ? cached_down_gemm_ : params_.prepared_down_gemm;
-
-        unbindAll(gate);
-        unbindAll(up);
-        unbindAll(down);
-
-        auto unbindShared = [](ITensorGemm *gemm)
-        {
-            if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm))
-                consumer->unbindWorkspace();
-        };
-        if (params_.combine_shared_expert_in_verifier &&
-            params_.prepared_store &&
-            params_.prepared_shared_ref_gate &&
-            params_.prepared_shared_ref_up &&
-            params_.prepared_shared_ref_down)
-        {
-            unbindShared(params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_gate));
-            unbindShared(params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_up));
-            unbindShared(params_.prepared_store->gemmKernel(*params_.prepared_shared_ref_down));
-        }
-
-        if (moe_kernel_)
-        {
-            if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(moe_kernel_))
-                consumer->unbindWorkspace();
-        }
-
-        bound_workspace_ = nullptr;
-        runtime_grouped_decode_launch_state_prepared_ = false;
-        invalidateFixedTopologyMaskPublication();
-        sparse_overlay_launch_metadata_dirty_ =
-            sparse_overlay_invocation_bound_;
-    }
-
-    bool MoEExpertComputeStage::bindSparseOverlayInvocation(
-        const SparseOverlayInvocation &invocation)
-    {
-        const size_t expert_count =
-            static_cast<size_t>(std::max(params_.num_experts, 0));
-        const bool host_packet_binding =
-            invocation.binding_kind ==
-            SparseOverlayBindingKind::HostPacketPublication;
-        const bool production_service_phase =
-            invocation.service_phase ==
-                MoEOverlayServicePhaseHint::Decode ||
-            invocation.service_phase ==
-                MoEOverlayServicePhaseHint::Prefill ||
-            invocation.service_phase ==
-                MoEOverlayServicePhaseHint::GroupedVerifier;
-        const bool valid_service_phase = host_packet_binding
-            ? production_service_phase
-            : invocation.service_phase ==
-                      MoEOverlayServicePhaseHint::Auto ||
-                  production_service_phase;
-        bool valid_cpu_hidden_binding =
-            invocation.cpu_transported_hidden.empty();
-        if (host_packet_binding)
-        {
-            const auto &hidden = invocation.cpu_transported_hidden;
-            valid_cpu_hidden_binding =
-                params_.device_id.is_cpu() &&
-                params_.cpu_router_q8_input_publication ==
-                    CPURouterQ8InputPublicationPolicy::
-                        PublishTransportedRows &&
-                hidden.source != nullptr &&
-                hidden.source_row_capacity > 0 &&
-                hidden.compact_to_source_row.size() ==
-                    static_cast<size_t>(invocation.live_rows);
-            if (valid_cpu_hidden_binding)
-            {
-                valid_cpu_hidden_binding = std::all_of(
-                    hidden.compact_to_source_row.begin(),
-                    hidden.compact_to_source_row.end(),
-                    [&](int source_row)
-                    {
-                        return source_row >= 0 &&
-                               source_row < hidden.source_row_capacity;
-                    });
-            }
-        }
-        bool valid_binding_identity = false;
-        switch (invocation.binding_kind)
-        {
-        case SparseOverlayBindingKind::SetupPriming:
-            valid_binding_identity =
-                invocation.engine_binding_generation == 0 &&
-                !sparse_overlay_invocation_bound_;
-            break;
-        case SparseOverlayBindingKind::ResidencyPublication:
-            valid_binding_identity =
-                invocation.engine_binding_generation != 0;
-            break;
-        case SparseOverlayBindingKind::HostPacketPublication:
-            valid_binding_identity =
-                params_.device_id.is_cpu() &&
-                invocation.engine_binding_generation != 0;
-            break;
-        }
-        const int route_width =
-            invocation.route_width > 0
-                ? invocation.route_width
-                : params_.top_k;
-        const auto tensorHolds = [](const TensorBase *tensor,
-                                    size_t required_elements)
-        {
-            return tensor && tensor->native_type() == TensorType::FP32 &&
-                   tensor->numel() >= required_elements;
-        };
-
-        if (isGraphCaptureActive() || !params_.device_id.is_valid() ||
-            sparse_overlay_route_width_capacity_ <= 0 ||
-            sparse_overlay_route_width_capacity_ > 16 ||
-            sparse_overlay_route_width_capacity_ > params_.num_experts ||
-            route_width <= 0 ||
-            route_width > sparse_overlay_route_width_capacity_ ||
-            (!host_packet_binding && invocation.route_width > 0 &&
-             route_width != params_.top_k) ||
-            params_.num_experts <= 0 ||
-            params_.d_model <= 0 || invocation.live_rows <= 0 ||
-            !valid_binding_identity ||
-            !valid_service_phase ||
-            !valid_cpu_hidden_binding ||
-            !invocation.expert_mask ||
-            params_.expert_mask.size() != expert_count ||
-            invocation.expert_mask->size() != expert_count ||
-            invocation.gate_engines.size() != expert_count ||
-            invocation.up_engines.size() != expert_count ||
-            invocation.down_engines.size() != expert_count)
-        {
-            LOG_ERROR(
-                "[MoEExpertComputeStage] Invalid sparse-overlay invocation geometry or lifecycle");
-            return false;
-        }
-
-        const size_t rows = static_cast<size_t>(invocation.live_rows);
-        if (rows > std::numeric_limits<size_t>::max() /
-                       static_cast<size_t>(params_.d_model) ||
-            rows > std::numeric_limits<size_t>::max() /
-                       static_cast<size_t>(route_width))
-        {
-            LOG_ERROR(
-                "[MoEExpertComputeStage] Sparse-overlay invocation element count overflows size_t");
-            return false;
-        }
-        const size_t hidden_elements = rows * static_cast<size_t>(params_.d_model);
-        const size_t routing_elements =
-            rows * static_cast<size_t>(route_width);
-        if (!tensorHolds(invocation.input, hidden_elements) ||
-            !tensorHolds(invocation.routing_indices, routing_elements) ||
-            !tensorHolds(invocation.routing_weights, routing_elements) ||
-            !tensorHolds(invocation.output, hidden_elements))
-        {
-            LOG_ERROR(
-                "[MoEExpertComputeStage] Sparse-overlay invocation tensors do not hold the live FP32 prefix");
-            return false;
-        }
-
-        const bool first_binding = !sparse_overlay_invocation_bound_;
-        if (!first_binding && !host_packet_binding &&
-            (params_.input != invocation.input ||
-             params_.routing_indices != invocation.routing_indices ||
-             params_.routing_weights != invocation.routing_weights ||
-             params_.output != invocation.output ||
-             params_.seq_len != invocation.live_rows ||
-             params_.top_k != route_width))
-        {
-            LOG_ERROR(
-                "[MoEExpertComputeStage] Sparse-overlay replay attempted to change a captured tensor-family identity");
-            return false;
-        }
-
-        const bool binding_generation_changed =
-            first_binding ||
-            sparse_overlay_engine_binding_generation_ !=
-                invocation.engine_binding_generation;
-        bool mask_changed = false;
-        bool engines_changed = false;
-        if (binding_generation_changed || host_packet_binding)
-        {
-            mask_changed =
-                !std::equal(
-                    invocation.expert_mask->begin(),
-                    invocation.expert_mask->end(),
-                    params_.expert_mask.begin(),
-                    params_.expert_mask.end());
-            for (size_t expert = 0; expert < expert_count; ++expert)
-            {
-                const bool active = (*invocation.expert_mask)[expert];
-                if (active &&
-                    (!invocation.gate_engines[expert] ||
-                     !invocation.up_engines[expert] ||
-                     !invocation.down_engines[expert]))
-                {
-                    LOG_ERROR(
-                        "[MoEExpertComputeStage] Sparse-overlay invocation has an active expert without complete prepared engines");
-                    return false;
-                }
-                engines_changed = engines_changed ||
-                                  params_.prepared_gate_gemm[expert] !=
-                                      invocation.gate_engines[expert] ||
-                                  params_.prepared_up_gemm[expert] !=
-                                      invocation.up_engines[expert] ||
-                                  params_.prepared_down_gemm[expert] !=
-                                      invocation.down_engines[expert];
-            }
-        }
-
-        params_.input = invocation.input;
-        params_.routing_indices = invocation.routing_indices;
-        params_.routing_weights = invocation.routing_weights;
-        params_.output = invocation.output;
-        params_.seq_len = invocation.live_rows;
-        params_.top_k = route_width;
-        if (host_packet_binding)
-        {
-            if (sparse_overlay_cpu_compact_to_source_row_.size() < rows)
-            {
-                LOG_ERROR(
-                    "[MoEExpertComputeStage] CPU transported hidden-row map exceeds setup capacity");
-                return false;
-            }
-            sparse_overlay_cpu_hidden_source_ =
-                invocation.cpu_transported_hidden.source;
-            sparse_overlay_cpu_hidden_source_row_capacity_ =
-                invocation.cpu_transported_hidden.source_row_capacity;
-            std::copy(
-                invocation.cpu_transported_hidden.compact_to_source_row.begin(),
-                invocation.cpu_transported_hidden.compact_to_source_row.end(),
-                sparse_overlay_cpu_compact_to_source_row_.begin());
-        }
-        if (binding_generation_changed || mask_changed || engines_changed)
-        {
-            std::copy(
-                invocation.expert_mask->begin(),
-                invocation.expert_mask->end(),
-                params_.expert_mask.begin());
-            std::copy(
-                invocation.gate_engines.begin(),
-                invocation.gate_engines.end(),
-                params_.prepared_gate_gemm.begin());
-            std::copy(
-                invocation.up_engines.begin(),
-                invocation.up_engines.end(),
-                params_.prepared_up_gemm.begin());
-            std::copy(
-                invocation.down_engines.begin(),
-                invocation.down_engines.end(),
-                params_.prepared_down_gemm.begin());
-        }
-
-        /*
-         * Weight descriptor tables contain engine-owned device pointers. A
-         * residency epoch that changes only the live route count can reuse the
-         * tables; an actual engine replacement must rebuild them before the
-         * next launch. The vectors were construction-sized above, so these
-         * copies do not allocate in the inference path.
-         */
-        const bool caches_uninitialized =
-            cached_gate_gemm_.size() != expert_count ||
-            cached_up_gemm_.size() != expert_count ||
-            cached_down_gemm_.size() != expert_count;
-        sparse_overlay_invocation_bound_ = true;
-        sparse_overlay_binding_kind_ = invocation.binding_kind;
-        sparse_overlay_service_phase_ = invocation.service_phase;
-        sparse_overlay_engine_binding_generation_ =
-            invocation.engine_binding_generation;
-        if (first_binding || engines_changed || mask_changed ||
-            caches_uninitialized)
-        {
-            cached_gate_gemm_ = params_.prepared_gate_gemm;
-            cached_up_gemm_ = params_.prepared_up_gemm;
-            cached_down_gemm_ = params_.prepared_down_gemm;
-            grouped_gateup_desc_table_dirty_ = true;
-            grouped_down_desc_table_dirty_ = true;
-            runtime_grouped_decode_launch_state_prepared_ = false;
-            invalidateFixedTopologyMaskPublication();
-            sparse_overlay_launch_metadata_dirty_ =
-                !host_packet_binding;
-        }
-        return true;
-    }
-
-    bool MoEExpertComputeStage::hasWorkspace() const
-    {
-        return bound_workspace_ != nullptr;
-    }
-
-    DeviceWorkspaceManager *MoEExpertComputeStage::getWorkspace() const
-    {
-        return bound_workspace_;
-    }
-
-    // =========================================================================
-    // SharedExpertFFNStage — Dense SwiGLU on shared expert
-    // =========================================================================
-
-    SharedExpertFFNStage::SharedExpertFFNStage(Params params)
-        : IComputeStage(params.device_id), params_(std::move(params))
-    {
-        scratch_gate_ = dynamic_cast<FP32Tensor *>(params_.gate_scratch);
-        scratch_up_ = dynamic_cast<FP32Tensor *>(params_.up_scratch);
-
-        /*
-         * Standalone CPU stages have no BufferArena executor. Materialize their
-         * host scratch once at construction. GPU stages are intentionally not
-         * given an analogous path: their stable device buffers are a mandatory
-         * graph-construction contract.
-         */
-        if (params_.device_id.is_cpu() &&
-            params_.seq_len > 0 &&
-            params_.intermediate > 0)
-        {
-            if (!scratch_gate_)
-            {
-                owned_cpu_scratch_gate_ = std::make_shared<FP32Tensor>(
-                    std::vector<size_t>{
-                        static_cast<size_t>(params_.seq_len),
-                        static_cast<size_t>(params_.intermediate)});
-                scratch_gate_ = owned_cpu_scratch_gate_.get();
-            }
-            if (!scratch_up_)
-            {
-                owned_cpu_scratch_up_ = std::make_shared<FP32Tensor>(
-                    std::vector<size_t>{
-                        static_cast<size_t>(params_.seq_len),
-                        static_cast<size_t>(params_.intermediate)});
-                scratch_up_ = owned_cpu_scratch_up_.get();
-            }
-        }
-
-        if (scratch_gate_ && scratch_up_ &&
-            scratch_gate_->shape().size() >= 2 &&
-            scratch_up_->shape().size() >= 2)
-        {
-            scratch_seq_len_ = static_cast<int>(std::min(
-                scratch_gate_->shape()[0],
-                scratch_up_->shape()[0]));
-        }
-    }
-
-    bool SharedExpertFFNStage::validatePlannedScratch(
-        int rows,
-        int intermediate) const
-    {
-        if (!scratch_gate_ || !scratch_up_)
-        {
-            LOG_ERROR(
-                "[SharedExpertFFNStage] Missing graph-owned FP32 gate/up scratch; "
-                "GPU execution cannot allocate scratch dynamically");
-            return false;
-        }
-
-        const auto has_capacity = [rows, intermediate](
-                                      const FP32Tensor *tensor)
-        {
-            const auto &shape = tensor->shape();
-            return shape.size() >= 2 &&
-                   shape[0] >= static_cast<size_t>(rows) &&
-                   shape[1] >= static_cast<size_t>(intermediate);
-        };
-        if (!has_capacity(scratch_gate_) || !has_capacity(scratch_up_))
-        {
-            LOG_ERROR(
-                "[SharedExpertFFNStage] Graph-owned gate/up scratch is undersized: "
-                "required_rows="
-                << rows
-                << " required_intermediate=" << intermediate
-                << " gate_shape="
-                << (scratch_gate_->shape().size() >= 2
-                        ? std::to_string(scratch_gate_->shape()[0]) + "x" +
-                              std::to_string(scratch_gate_->shape()[1])
-                        : "invalid")
-                << " up_shape="
-                << (scratch_up_->shape().size() >= 2
-                        ? std::to_string(scratch_up_->shape()[0]) + "x" +
-                              std::to_string(scratch_up_->shape()[1])
-                        : "invalid"));
-            return false;
-        }
-
-        if (params_.device_id.is_gpu() &&
-            (!scratch_gate_->gpu_data_ptr() ||
-             !scratch_up_->gpu_data_ptr()))
-        {
-            LOG_ERROR(
-                "[SharedExpertFFNStage] Graph executor did not establish "
-                "device storage for arena-owned gate/up scratch");
-            return false;
-        }
-        return true;
-    }
-
-    bool SharedExpertFFNStage::validatePreparedWeights(std::string *error) const
-    {
-        auto fail = [error](const std::string &message)
-        {
-            if (error)
-                *error = message;
-            return false;
-        };
-
-        if (!params_.gate_w && !params_.up_w && !params_.down_w)
-        {
-            if (error)
-                error->clear();
-            return true;
-        }
-
-        if (!params_.prepared_store)
-            return fail("PreparedWeightStore is required for SharedExpertFFNStage weights");
-
-        auto check = [&](const char *name, const TensorBase *weight, const std::optional<PreparedWeightRef> &ref)
-        {
-            if (!weight)
-                return true;
-            if (!ref.has_value())
-                return fail(std::string("missing PreparedWeightRef for ") + name);
-            if (!params_.prepared_store->contains(ref.value()))
-                return fail(std::string("PreparedWeightStore does not contain ref for ") + name);
-            return true;
-        };
-
-        if (!check("gate_w", params_.gate_w, params_.prepared_ref_gate))
-            return false;
-        if (!check("up_w", params_.up_w, params_.prepared_ref_up))
-            return false;
-        if (!check("down_w", params_.down_w, params_.prepared_ref_down))
-            return false;
-
-        if (error)
-            error->clear();
-        return true;
-    }
-
-    void SharedExpertFFNStage::ensureGemmEnginesCached() const
-    {
-        if (cached_gate_gemm_)
-            return;
-
-        if (!params_.prepared_store ||
-            !params_.prepared_ref_gate.has_value() ||
-            !params_.prepared_ref_up.has_value() ||
-            !params_.prepared_ref_down.has_value())
-        {
-            LOG_ERROR("[SharedExpertFFNStage] PreparedWeightStore and gate/up/down PreparedWeightRefs are required");
-            return;
-        }
-
-        cached_gate_gemm_ = params_.prepared_store->gemmKernel(params_.prepared_ref_gate.value());
-        cached_up_gemm_ = params_.prepared_store->gemmKernel(params_.prepared_ref_up.value());
-        cached_down_gemm_ = params_.prepared_store->gemmKernel(params_.prepared_ref_down.value());
-        if (!cached_gate_gemm_ || !cached_up_gemm_ || !cached_down_gemm_)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] PreparedWeightRefs were provided but shared expert kernel(s) were missing from PreparedWeightStore. "
-                      "gate="
-                      << (void *)cached_gate_gemm_ << " up=" << (void *)cached_up_gemm_
-                      << " down=" << (void *)cached_down_gemm_);
-            return;
-        }
-
-        auto bind_if_needed = [this](ITensorGemm *gemm)
-        {
-            if (!gemm)
-                return;
-            /*
-             * Workspace planning resolves prepared engines before the graph
-             * scheduler binds a GPU stream. Propagate a stream only when one
-             * already exists; execute() performs the mandatory propagation
-             * immediately before launching any kernel.
-             */
-            if (!params_.device_id.is_gpu() || hasGPUStream())
-                bindStageStream(gemm);
-            if (bound_workspace_)
-            {
-                auto *consumer = dynamic_cast<IWorkspaceConsumer *>(gemm);
-                if (consumer && !consumer->hasWorkspace())
-                    consumer->bindWorkspace(bound_workspace_);
-            }
-        };
-        bind_if_needed(cached_gate_gemm_);
-        bind_if_needed(cached_up_gemm_);
-        bind_if_needed(cached_down_gemm_);
-    }
-
-    bool SharedExpertFFNStage::ensureSharedGroupedGateUpDescriptorTable(
-        IMoEKernel *kernel, int d_model, int intermediate) const
-    {
-        if (!kernel || !cached_gate_gemm_ || !cached_up_gemm_ || d_model <= 0 || intermediate <= 0)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Cannot publish the shared gate/up "
-                      "descriptor table: kernel="
-                      << perfBool(kernel != nullptr)
-                      << " gate_gemm=" << perfBool(cached_gate_gemm_ != nullptr)
-                      << " up_gemm=" << perfBool(cached_up_gemm_ != nullptr)
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
-            return false;
-        }
-
-        if (shared_grouped_gateup_desc_table_id_ >= 0 &&
-            shared_grouped_gateup_desc_table_d_model_ == d_model &&
-            shared_grouped_gateup_desc_table_intermediate_ == intermediate)
-        {
-            return true;
-        }
-
-        /*
-         * A shared expert is simply an always-selected one-entry expert table.
-         * Export the complete projection triple through the same typed boundary
-         * as routed experts so floating model weights do not get mistaken for
-         * failed NativeVNNI preparation.  Validating down here as part of the
-         * triple also prevents gate/up and down tables from recording different
-         * precision families in one captured launch.
-         */
-        DeviceMoEExpertDescriptor exported;
-        if (!exportDeviceMoEExpertWeightDescriptors(
-                cached_gate_gemm_,
-                cached_up_gemm_,
-                cached_down_gemm_,
-                d_model,
-                intermediate,
-                exported))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Prepared shared gate/up/down "
-                      "weights do not export one supported descriptor family"
-                      << " device=" << params_.device_id.to_string()
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate
-                      << " gate_type="
-                      << (params_.gate_w ? params_.gate_w->dtype_name() : "null")
-                      << " up_type="
-                      << (params_.up_w ? params_.up_w->dtype_name() : "null")
-                      << " down_type="
-                      << (params_.down_w ? params_.down_w->dtype_name() : "null"));
-            return false;
-        }
-
-        const int table_id =
-            exported.weight_format == DeviceMoEWeightFormat::NativeVNNI
-                ? kernel->uploadGroupedExpertGateUpDescriptorTables(
-                      &exported.gate,
-                      &exported.up,
-                      1,
-                      d_model,
-                      intermediate)
-                : kernel->uploadGroupedExpertFloatingGateUpDescriptorTables(
-                      &exported.floating_gate,
-                      &exported.floating_up,
-                      exported.weight_format,
-                      1,
-                      d_model,
-                      intermediate);
-        if (table_id < 0)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Backend rejected the typed shared "
-                      "gate/up descriptor table"
-                      << " device=" << params_.device_id.to_string()
-                      << " weight_format="
-                      << static_cast<std::uint32_t>(exported.weight_format)
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
-            return false;
-        }
-
-        shared_grouped_gateup_desc_table_id_ = table_id;
-        shared_grouped_gateup_desc_table_d_model_ = d_model;
-        shared_grouped_gateup_desc_table_intermediate_ = intermediate;
-        return true;
-    }
-
-    bool SharedExpertFFNStage::ensureSharedGroupedDownDescriptorTable(
-        IMoEKernel *kernel, int d_model, int intermediate) const
-    {
-        if (!kernel || !cached_down_gemm_ || d_model <= 0 || intermediate <= 0)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Cannot publish the shared down "
-                      "descriptor table: kernel="
-                      << perfBool(kernel != nullptr)
-                      << " down_gemm=" << perfBool(cached_down_gemm_ != nullptr)
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
-            return false;
-        }
-
-        if (shared_grouped_down_desc_table_id_ >= 0 &&
-            shared_grouped_down_desc_table_d_model_ == d_model &&
-            shared_grouped_down_desc_table_intermediate_ == intermediate)
-        {
-            return true;
-        }
-
-        /* Keep the down-table format coupled to the validated gate/up triple. */
-        DeviceMoEExpertDescriptor exported;
-        if (!exportDeviceMoEExpertWeightDescriptors(
-                cached_gate_gemm_,
-                cached_up_gemm_,
-                cached_down_gemm_,
-                d_model,
-                intermediate,
-                exported))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Prepared shared gate/up/down "
-                      "weights do not export one supported descriptor family"
-                      << " device=" << params_.device_id.to_string()
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate
-                      << " gate_type="
-                      << (params_.gate_w ? params_.gate_w->dtype_name() : "null")
-                      << " up_type="
-                      << (params_.up_w ? params_.up_w->dtype_name() : "null")
-                      << " down_type="
-                      << (params_.down_w ? params_.down_w->dtype_name() : "null"));
-            return false;
-        }
-
-        const int table_id =
-            exported.weight_format == DeviceMoEWeightFormat::NativeVNNI
-                ? kernel->uploadGroupedExpertDownDescriptorTable(
-                      &exported.down,
-                      1,
-                      d_model,
-                      intermediate)
-                : kernel->uploadGroupedExpertFloatingDownDescriptorTable(
-                      &exported.floating_down,
-                      exported.weight_format,
-                      1,
-                      d_model,
-                      intermediate);
-        if (table_id < 0)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Backend rejected the typed shared "
-                      "down descriptor table"
-                      << " device=" << params_.device_id.to_string()
-                      << " weight_format="
-                      << static_cast<std::uint32_t>(exported.weight_format)
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
-            return false;
-        }
-
-        shared_grouped_down_desc_table_id_ = table_id;
-        shared_grouped_down_desc_table_d_model_ = d_model;
-        shared_grouped_down_desc_table_intermediate_ = intermediate;
-        return true;
-    }
-
-    bool SharedExpertFFNStage::shouldUseGroupedVerifierPrefillRoute() const
-    {
-        return params_.device_id.is_gpu() &&
-               !shouldUseDecodeEquivalentVerifierPrefill() &&
-               params_.force_grouped_verifier_prefill_for_decode &&
-               /*
-                * The verifier-row kernels own the complete small-M contract.
-                * M=1 still represents an MTP verifier bucket whose counters and
-                * publication math must stay aligned with M=2..4 instead of
-                * silently taking the ordinary decode shortcut.
-                */
-               params_.seq_len >= 1 &&
-               supportsGroupedPrefillExecutionBackend(params_.device_id);
-    }
-
-    bool SharedExpertFFNStage::usesGroupedVerifierPrefillRouteForTesting() const
-    {
-        return shouldUseGroupedVerifierPrefillRoute();
-    }
-
-    bool SharedExpertFFNStage::shouldUseDecodeEquivalentVerifierPrefill() const
-    {
-        return (params_.device_id.is_cpu() ||
-                params_.device_id.is_cuda() ||
-                params_.device_id.is_rocm()) &&
-               params_.force_decode_equivalent_verifier_prefill &&
-               params_.seq_len >= 1;
-    }
-
-    bool SharedExpertFFNStage::usesDecodeEquivalentVerifierPrefillForTesting() const
-    {
-        return shouldUseDecodeEquivalentVerifierPrefill();
-    }
-
-    bool SharedExpertFFNStage::usesCPUDecodeEquivalentVerifierPrefillForTesting() const
-    {
-        return usesDecodeEquivalentVerifierPrefillForTesting();
-    }
-
-    bool SharedExpertFFNStage::shouldUseGroupedDecodeRoute() const
-    {
-        return params_.device_id.is_gpu() &&
-               params_.seq_len == 1 &&
-               !shouldUseDecodeEquivalentVerifierPrefill() &&
-               !params_.disable_grouped_decode_shortcut &&
-               shouldUseSharedExpertGroupedDecode(params_.device_id);
-    }
-
-    bool SharedExpertFFNStage::usesGroupedDecodeForTesting() const
-    {
-        return shouldUseGroupedDecodeRoute();
-    }
-
-    bool SharedExpertFFNStage::executeDecodeEquivalentVerifierPrefill(
-        IDeviceContext *ctx, IMoEKernel *kernel, int d_model, int intermediate)
-    {
-        if (!kernel || !params_.input || !params_.output ||
-            !cached_gate_gemm_ || !cached_up_gemm_ || !cached_down_gemm_)
-        {
-            return false;
-        }
-        if (params_.device_id.is_gpu() && isGraphCaptureActive())
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Decode-equivalent shared verifier prefill is not graph-capturable yet; "
-                      "multi-row publication requires a device-resident row copy primitive before capture");
-            return false;
-        }
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_decode_equivalent_verifier_prefill_runs",
-            1.0,
-            "verifier",
-            params_.device_id.toString(),
-            {{"stage", "shared_expert"},
-             {"route", params_.seq_len == 1
-                           ? "single_row_decode"
-                           : ((params_.device_id.is_cuda() ||
-                               params_.device_id.is_rocm())
-                                  ? "gemm_grouped_verifier_hooks"
-                                  : "cpu_grouped_verifier_hooks")},
-             {"seq_len", std::to_string(params_.seq_len)}});
-
-        if (params_.seq_len == 1)
-        {
-            /*
-             * M=1 has no grouped dimension to exploit. Execute the ordinary
-             * production one-row GEMM decode contract once.  Verifier
-             * publication uses this row as the byte-for-byte oracle for grouped
-             * M=2..4 rows, so the ordinary shared-expert grouped-table shortcut
-             * is deliberately suppressed here even when normal decode would use
-             * it.  Otherwise the grouped side and the serial witness can choose
-             * different reduction kernels for the same TP-sharded shared expert
-             * projection, which creates tiny layer-0 drift that later flips MoE
-             * routes.
-             */
-            struct ScopedRuntimeDecodeSharedExpert
-            {
-                SharedExpertFFNStage::Params &params;
-                bool force_grouped_verifier_prefill_for_decode;
-                bool force_decode_equivalent_verifier_prefill;
-                bool disable_grouped_decode_shortcut;
-                int seq_len;
-
-                ~ScopedRuntimeDecodeSharedExpert()
-                {
-                    params.force_grouped_verifier_prefill_for_decode =
-                        force_grouped_verifier_prefill_for_decode;
-                    params.force_decode_equivalent_verifier_prefill =
-                        force_decode_equivalent_verifier_prefill;
-                    params.disable_grouped_decode_shortcut =
-                        disable_grouped_decode_shortcut;
-                    params.seq_len = seq_len;
-                }
-            } restore{
-                params_,
-                params_.force_grouped_verifier_prefill_for_decode,
-                params_.force_decode_equivalent_verifier_prefill,
-                params_.disable_grouped_decode_shortcut,
-                params_.seq_len};
-
-            params_.seq_len = 1;
-            params_.force_decode_equivalent_verifier_prefill = false;
-            params_.force_grouped_verifier_prefill_for_decode = false;
-            params_.disable_grouped_decode_shortcut = true;
-            return execute(ctx);
-        }
-
-        if (!validatePlannedScratch(params_.seq_len, intermediate))
-            return false;
-
-        std::vector<ITensorGemm::TensorProjectionDesc> projections = {
-            {cached_gate_gemm_, scratch_gate_, intermediate, nullptr, "shared_gate"},
-            {cached_up_gemm_, scratch_up_, intermediate, nullptr, "shared_up"}};
-        auto verifier_scopes = beginVerifierDecodeEquivalentScopes(
-            {cached_gate_gemm_, cached_up_gemm_, cached_down_gemm_});
-        if (!cached_gate_gemm_->multiply_fused_verifier_rows_decode_equivalent(
-                params_.input,
-                projections,
-                params_.seq_len,
-                d_model,
-                nullptr,
-                getWorkspace()))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Grouped verifier shared gate/up projection failed"
-                      << " m=" << params_.seq_len
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
-            return false;
-        }
-        if (params_.device_id.is_gpu())
-        {
-            const StageGPUExecution execution = gpuExecution();
-            for (const auto &projection : projections)
-                execution.publish(projection.output);
-        }
-
-        if (!cached_down_gemm_->multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
-                scratch_gate_,
-                scratch_up_,
-                params_.output,
-                params_.seq_len,
-                d_model,
-                intermediate,
-                1.0f,
-                0.0f,
-                getWorkspace()))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Grouped verifier shared SwiGLU/down projection failed"
-                      << " m=" << params_.seq_len
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
-            return false;
-        }
-        if (params_.device_id.is_gpu())
-            gpuExecution().publish(params_.output);
-
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_shared_grouped_decode_equivalent_verifier_prefill_rows",
-            static_cast<double>(params_.seq_len),
-            "verifier",
-             params_.device_id.toString(),
-            {{"stage", "shared_expert"},
-             {"route", (params_.device_id.is_cuda() ||
-                         params_.device_id.is_rocm())
-                           ? "gemm_grouped_verifier_hooks"
-                           : "cpu_grouped_verifier_hooks"}});
-        return true;
-    }
-
-    bool SharedExpertFFNStage::tryGroupedVerifierPrefill(
-        IMoEKernel *kernel, int d_model, int intermediate) const
-    {
-        (void)kernel;
-        if (!shouldUseGroupedVerifierPrefillRoute())
-            return false;
-
-        if (params_.device_id.is_gpu())
-            (void)requireGPUStream();
-
-        /*
-         * The serial CUDA shared-expert decode route uses the MoE grouped table
-         * kernels even though there is only one always-active shared expert.
-         * Verifier rows therefore need to be grouped through the same table
-         * descriptor family, reduction order, and split-K partial layout rather
-         * than through the generic dense GEMM verifier hooks.  This keeps the
-         * implementation genuinely grouped for M=2..4 while making its math
-         * target the exact path that ordinary one-token decode exercises.
-         */
-        if (!ensureSharedGroupedGateUpDescriptorTable(kernel, d_model, intermediate) ||
-            !ensureSharedGroupedDownDescriptorTable(kernel, d_model, intermediate))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Failed to prepare shared expert grouped descriptor tables"
-                      << " device=" << params_.device_id.to_string()
-                      << " m=" << params_.seq_len
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
-            return false;
-        }
-        if (!kernel->prepareSharedExpertPrefillGroup(
-                params_.active_row_count_device
-                    ? DeviceRowRange::deviceCounted(params_.seq_len, params_.active_row_count_device)
-                    : DeviceRowRange::fullyActive(params_.seq_len)))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Failed to prepare shared expert verifier group"
-                      << " device=" << params_.device_id.to_string()
-                      << " m=" << params_.seq_len);
-            return false;
-        }
-        if (!kernel->executeGroupedPrefillPipeline(
-                params_.input,
-                params_.output,
-                shared_grouped_gateup_desc_table_id_,
-                shared_grouped_down_desc_table_id_,
-                params_.seq_len,
-                d_model,
-                intermediate,
-                /*num_experts=*/1,
-                /*top_k=*/1))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Shared expert grouped verifier pipeline failed"
-                      << " device=" << params_.device_id.to_string()
-                      << " m=" << params_.seq_len
-                      << " d_model=" << d_model
-                      << " intermediate=" << intermediate);
-            return false;
-        }
-
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "moe_shared_grouped_decode_equivalent_verifier_prefill_rows",
-            static_cast<double>(params_.seq_len),
-            "verifier",
-            params_.device_id.toString(),
-            {{"stage", "shared_expert"},
-             {"route", "grouped_table_prefill"}});
-        return true;
-    }
-
-    bool SharedExpertFFNStage::tryGroupedDecode(
-        IMoEKernel *kernel, int d_model, int intermediate) const
-    {
-        if (!params_.device_id.is_gpu() || params_.seq_len != 1 ||
-            !shouldUseSharedExpertGroupedDecode(params_.device_id))
-        {
-            return false;
-        }
-
-        if (!ensureSharedGroupedGateUpDescriptorTable(kernel, d_model, intermediate) ||
-            !ensureSharedGroupedDownDescriptorTable(kernel, d_model, intermediate))
-        {
-            return false;
-        }
-
-        constexpr int expert_id = 0;
-        constexpr float expert_weight = 1.0f;
-        ITensor *gate_outputs[1] = {scratch_gate_};
-        ITensor *up_outputs[1] = {scratch_up_};
-        if (!kernel->groupedExpertGateUpDecodeFromTable(
-                params_.input,
-                &expert_id,
-                shared_grouped_gateup_desc_table_id_,
-                1,
-                gate_outputs,
-                up_outputs,
-                d_model,
-                intermediate))
-        {
-            return false;
-        }
-
-        ITensor *gate_tensors[1] = {scratch_gate_};
-        ITensor *up_tensors[1] = {scratch_up_};
-        const bool ok = kernel->groupedExpertDownDecodeFromTable(
-            gate_tensors,
-            up_tensors,
-            &expert_id,
-            &expert_weight,
-            shared_grouped_down_desc_table_id_,
-            1,
-            params_.output,
-            d_model,
-            intermediate);
-        if (ok)
-            grouped_decode_launch_state_prepared_ = true;
-        return ok;
-    }
-
-    bool SharedExpertFFNStage::execute(IDeviceContext *ctx)
-    {
-        if (!ctx)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Null device context");
-            return false;
-        }
-
-        if (!params_.input || !params_.gate_w || !params_.up_w || !params_.down_w || !params_.output)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Null tensor parameter");
-            return false;
-        }
-
-        const int seq_len = params_.seq_len;
-        const int d_model = params_.d_model;
-        const int intermediate = params_.intermediate;
-
-        // Cache GEMM engines on first call
-        ensureGemmEnginesCached();
-        if (!cached_gate_gemm_ || !cached_up_gemm_ || !cached_down_gemm_)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Missing shared expert GEMM engine");
-            return false;
-        }
-        bindStageStream(cached_gate_gemm_);
-        bindStageStream(cached_up_gemm_);
-        bindStageStream(cached_down_gemm_);
-
-        if (!validatePlannedScratch(seq_len, intermediate))
-            return false;
-
-        IMoEKernel *kernel = ensureMoEKernel();
-        if (shouldUseDecodeEquivalentVerifierPrefill())
-        {
-            if (!executeDecodeEquivalentVerifierPrefill(ctx, kernel, d_model, intermediate))
-            {
-                LOG_ERROR("[SharedExpertFFNStage] Decode-equivalent verifier shared expert path failed");
-                return false;
-            }
-            return true;
-        }
-
-        if (shouldUseGroupedVerifierPrefillRoute())
-        {
-            if (!tryGroupedVerifierPrefill(kernel, d_model, intermediate))
-            {
-                LOG_ERROR("[SharedExpertFFNStage] Verifier grouped shared expert path failed");
-                return false;
-            }
-            gpuExecution().publish(params_.output);
-            return true;
-        }
-
-        const bool grouped_decode_required =
-            shouldUseGroupedDecodeRoute();
-        if (grouped_decode_required)
-        {
-            if (!tryGroupedDecode(kernel, d_model, intermediate))
-            {
-                LOG_ERROR("[SharedExpertFFNStage] Grouped shared expert decode path failed");
-                return false;
-            }
-            gpuExecution().publish(params_.output);
-            return true;
-        }
-
-        // Gate+Up projections via fused multi-projection (quantizes input once)
-        std::vector<ITensorGemm::TensorProjectionDesc> projections = {
-            {cached_gate_gemm_, scratch_gate_, intermediate, nullptr, "shared_gate"},
-            {cached_up_gemm_, scratch_up_, intermediate, nullptr, "shared_up"}};
-        if (!cached_gate_gemm_->multiply_fused_tensor(
-                params_.input, projections,
-                seq_len, d_model,
-                nullptr, getWorkspace()))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Shared gate/up projection failed");
-            return false;
-        }
-        if (params_.device_id.is_gpu())
-        {
-            const StageGPUExecution execution = gpuExecution();
-            for (const auto &projection : projections)
-                execution.publish(projection.output);
-        }
-
-        // Mandatory fused SwiGLU/down grouped implementation.
-        if (!fusedSwigluDown(
-                *this,
-                scratch_gate_, scratch_up_, params_.output,
-                cached_down_gemm_, seq_len, d_model, intermediate,
-                getWorkspace()))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Shared SwiGLU/down projection failed");
-            return false;
-        }
-
-        return true;
-    }
-
-    IMoEKernel *SharedExpertFFNStage::ensureMoEKernel() const
-    {
-        if (!moe_kernel_)
-        {
-            owned_moe_kernel_ = KernelFactory::createMoEKernel(params_.device_id);
-            moe_kernel_ = owned_moe_kernel_.get();
-        }
-        if (params_.device_id.is_gpu() &&
-            shouldUseGroupedVerifierPrefillRoute() &&
-            params_.required_router_q8_publication)
-        {
-            if (!moe_kernel_ ||
-                !moe_kernel_->bindRouterQ8HiddenPublication(
-                    params_.required_router_q8_publication,
-                    MoERouterQ8PublicationAccess::RequiredConsumer))
-            {
-                LOG_ERROR("[SharedExpertFFNStage] Failed to bind the required "
-                          "router Q8 publication on "
-                          << params_.device_id.to_string());
-                return nullptr;
-            }
-        }
-        auto *kernel = bindStageStream(moe_kernel_);
-        if (bound_workspace_)
-        {
-            // The shared expert can be the first MoE stage in focused tests
-            // and verifier-only paths. Bind its private workspace explicitly
-            // before any pointer array or descriptor table is materialized.
-            if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(kernel))
-                consumer->bindWorkspace(bound_workspace_);
-        }
-        return kernel;
-    }
-
-    size_t SharedExpertFFNStage::estimatedFlops() const
-    {
-        return static_cast<size_t>(6) * params_.seq_len * params_.d_model * params_.intermediate;
-    }
-
-    bool SharedExpertFFNStage::supportsBackend(ComputeBackendType backend) const
-    {
-        switch (backend)
-        {
-        case ComputeBackendType::CPU:
-            return true;
-#if defined(HAVE_CUDA)
-        case ComputeBackendType::GPU_CUDA:
-            return true;
-#endif
-#if defined(HAVE_ROCM)
-        case ComputeBackendType::GPU_ROCM:
-            return true;
-#endif
-        default:
-            return false;
-        }
-    }
-
-    bool SharedExpertFFNStage::prepareGraphLaunch(
-        IDeviceContext *ctx,
-        void *stream)
-    {
-        (void)ctx;
-        if (!params_.device_id.is_gpu())
-            return true;
-        if (!stream)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Graph launch preparation requires "
-                      "the exact non-null producer stream");
-            return false;
-        }
-        setGPUStream(stream);
-
-        ensureGemmEnginesCached();
-        if (!cached_gate_gemm_ || !cached_up_gemm_ || !cached_down_gemm_)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Persistent shared-expert GEMM "
-                      "engines are unavailable before graph capture");
-            return false;
-        }
-        bindStageStream(cached_gate_gemm_);
-        bindStageStream(cached_up_gemm_);
-        bindStageStream(cached_down_gemm_);
-        if (!validatePlannedScratch(
-                std::max(1, params_.seq_len), params_.intermediate))
-        {
-            return false;
-        }
-
-        IMoEKernel *kernel = ensureMoEKernel();
-        if (!kernel)
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Backend MoE kernel is unavailable "
-                      "after exact-stream binding"
-                      << " device=" << params_.device_id.to_string()
-                      << " seq_len=" << params_.seq_len);
-            return false;
-        }
-
-        if (shouldUseGroupedVerifierPrefillRoute())
-        {
-            if (!ensureSharedGroupedGateUpDescriptorTable(
-                    kernel, params_.d_model, params_.intermediate) ||
-                !ensureSharedGroupedDownDescriptorTable(
-                    kernel, params_.d_model, params_.intermediate) ||
-                !kernel->prepareSharedExpertPrefillGroup(
-                    params_.active_row_count_device
-                        ? DeviceRowRange::deviceCounted(params_.seq_len, params_.active_row_count_device)
-                        : DeviceRowRange::fullyActive(params_.seq_len)))
-            {
-                LOG_ERROR("[SharedExpertFFNStage] Failed to prepare the fixed "
-                          "grouped verifier launch state before graph capture");
-                return false;
-            }
-            return true;
-        }
-
-        if (!shouldUseGroupedDecodeRoute())
-            return true;
-
-        if (!ensureSharedGroupedGateUpDescriptorTable(
-                kernel, params_.d_model, params_.intermediate) ||
-            !ensureSharedGroupedDownDescriptorTable(
-                kernel, params_.d_model, params_.intermediate))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Failed to prepare typed shared "
-                      "expert descriptor tables before grouped-decode capture"
-                      << " device=" << params_.device_id.to_string()
-                      << " d_model=" << params_.d_model
-                      << " intermediate=" << params_.intermediate);
-            return false;
-        }
-
-        constexpr int expert_id = 0;
-        constexpr float expert_weight = 1.0f;
-        ITensor *gate_outputs[1] = {scratch_gate_};
-        ITensor *up_outputs[1] = {scratch_up_};
-        if (!kernel->prepareGroupedTableDecodeLaunchState(
-                &expert_id,
-                &expert_weight,
-                shared_grouped_gateup_desc_table_id_,
-                shared_grouped_down_desc_table_id_,
-                /*num_active=*/1,
-                gate_outputs,
-                up_outputs,
-                params_.output,
-                params_.d_model,
-                params_.intermediate))
-        {
-            LOG_ERROR("[SharedExpertFFNStage] Failed to prepare persistent "
-                      "shared-expert grouped-decode pointer tables");
-            grouped_decode_launch_state_prepared_ = false;
-            return false;
-        }
-
-        grouped_decode_launch_state_prepared_ = true;
-        return true;
-    }
-
-    bool SharedExpertFFNStage::isGraphCapturable() const
-    {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-        return false;
-#else
-        if (!params_.device_id.is_gpu())
-            return false;
-
-        /*
-         * Forced verifier replay is a small-M grouped-prefill path for M=1..4.
-         * Do not test grouped_decode_launch_state_prepared_ here: that flag is only written by
-         * tryGroupedDecode(), while verifier replay deliberately executes
-         * tryGroupedVerifierPrefill() and owns its own warmup contract.
-         */
-        if (shouldUseGroupedVerifierPrefillRoute())
-        {
-            if (!supportsGroupedPrefillGraphCaptureBackend(params_.device_id))
-                return false;
-            return scratch_seq_len_ >= params_.seq_len && moe_kernel_ != nullptr;
-        }
-
-        /*
-         * Normal grouped decode bakes device-side pointer arrays into CUDA graph
-         * replay.  A cold stage can be warmed by Phase 1, but Phase 2 capture
-         * must not start until that warmup has populated arrays for this stage's
-         * current scratch buffers and workspace binding.
-         */
-        if (params_.seq_len == 1)
-        {
-            if (shouldUseGroupedDecodeRoute())
-            {
-                if (!supportsSharedExpertGroupedDecodeGraphCaptureBackend(params_.device_id))
-                    return false;
-                return grouped_decode_launch_state_prepared_ && scratch_seq_len_ >= 1 && moe_kernel_ != nullptr;
-            }
-            return scratch_seq_len_ >= 1;
-        }
-
-        // Prefill capture is safe only after warmup has allocated scratch and
-        // resolved the MoE kernel used by fused SwiGLU/down.
-        if (!supportsGroupedPrefillGraphCaptureBackend(params_.device_id))
-            return false;
-        return scratch_seq_len_ >= params_.seq_len && moe_kernel_ != nullptr;
-#endif
-    }
-
-    bool SharedExpertFFNStage::supportsGraphCaptureAfterLaunchPreparation() const
-    {
-        if (supportsPaddedPrefillGraphCapturePreflight())
-            return true;
-
-        return shouldUseGroupedDecodeRoute() &&
-               supportsSharedExpertGroupedDecodeGraphCaptureBackend(params_.device_id) &&
-               params_.d_model > 0 &&
-               params_.intermediate > 0 &&
-               params_.input &&
-               params_.gate_w &&
-               params_.up_w &&
-               params_.down_w &&
-               params_.output;
-    }
-
-    std::string SharedExpertFFNStage::graphCaptureReadinessDebugString() const
-    {
-        std::ostringstream out;
-        const bool prefill_graph_backend =
-            supportsGroupedPrefillGraphCaptureBackend(params_.device_id);
-        const bool decode_graph_backend =
-            supportsSharedExpertGroupedDecodeGraphCaptureBackend(params_.device_id);
-        const bool verifier_route = shouldUseGroupedVerifierPrefillRoute();
-        const bool decode_equivalent_route = shouldUseDecodeEquivalentVerifierPrefill();
-        const bool grouped_decode_route = shouldUseGroupedDecodeRoute();
-
-        out << "device=" << params_.device_id.toString()
-            << " seq_len=" << params_.seq_len
-            << " d_model=" << params_.d_model
-            << " intermediate=" << params_.intermediate
-            << " prefill_graph_backend=" << perfBool(prefill_graph_backend)
-            << " decode_graph_backend=" << perfBool(decode_graph_backend)
-            << " verifier_route=" << perfBool(verifier_route)
-            << " router_q8_publication_bound="
-            << perfBool(params_.required_router_q8_publication != nullptr)
-            << " decode_equivalent_route=" << perfBool(decode_equivalent_route)
-            << " grouped_decode_route=" << perfBool(grouped_decode_route)
-            << " scratch_seq_len=" << scratch_seq_len_
-            << " scratch_ready=" << perfBool(scratch_seq_len_ >= std::max(1, params_.seq_len))
-            << " moe_kernel=" << perfBool(moe_kernel_ != nullptr)
-            << " grouped_decode_warmed=" << perfBool(grouped_decode_launch_state_prepared_)
-            << " workspace_bound=" << perfBool(bound_workspace_ != nullptr)
-            << " gate_gemm=" << perfBool(cached_gate_gemm_ != nullptr)
-            << " up_gemm=" << perfBool(cached_up_gemm_ != nullptr)
-            << " down_gemm=" << perfBool(cached_down_gemm_ != nullptr)
-            << " input=" << perfBool(params_.input != nullptr)
-            << " gate_w=" << perfBool(params_.gate_w != nullptr)
-            << " up_w=" << perfBool(params_.up_w != nullptr)
-            << " down_w=" << perfBool(params_.down_w != nullptr)
-            << " output=" << perfBool(params_.output != nullptr);
-        return out.str();
-    }
-
-    bool SharedExpertFFNStage::supportsLazyPrefillGraphCapturePreflight() const
-    {
-        /*
-         * Physical M=1 is a valid exact-shape prefill bucket. This occurs when
-         * prefix restore leaves one uncached token. The shared FFN has no
-         * position-dependent arithmetic, so its prepared one-row production
-         * kernel is equally valid in decode and prefill transactions; the
-         * enclosing graph owns the lifecycle distinction.
-         */
-        return supportsGroupedPrefillGraphCaptureBackend(params_.device_id) &&
-               params_.seq_len >= 1 &&
-               params_.d_model > 0 &&
-               params_.intermediate > 0 &&
-               params_.input &&
-               params_.gate_w &&
-               params_.up_w &&
-               params_.down_w &&
-               params_.output;
-    }
-
-    bool SharedExpertFFNStage::supportsPaddedPrefillGraphCapturePreflight() const
-    {
-        if (params_.force_grouped_verifier_prefill_for_decode)
-        {
-            return supportsGroupedPrefillGraphCaptureBackend(params_.device_id) &&
-                   params_.seq_len >= 1 &&
-                   params_.d_model > 0 &&
-                   params_.intermediate > 0 &&
-                   params_.input &&
-                   params_.gate_w &&
-                   params_.up_w &&
-                   params_.down_w &&
-                   params_.output;
-        }
-        return supportsLazyPrefillGraphCapturePreflight();
-    }
-
-    StageBufferRequirements SharedExpertFFNStage::getBufferRequirements() const
-    {
-        StageBufferRequirements reqs;
-        if (params_.input)
-            reqs.addInput("input", params_.input->shape(), toBufferTensorType(params_.input->native_type()));
-        if (params_.output)
-            reqs.addOutput("output", params_.output->shape(), toBufferTensorType(params_.output->native_type()));
-        if (params_.gate_scratch)
-            reqs.addScratch(
-                "gate_scratch",
-                params_.gate_scratch->shape(),
-                toBufferTensorType(params_.gate_scratch->native_type()));
-        if (params_.up_scratch)
-            reqs.addScratch(
-                "up_scratch",
-                params_.up_scratch->shape(),
-                toBufferTensorType(params_.up_scratch->native_type()));
-        return reqs;
-    }
-
-    StageBufferContract SharedExpertFFNStage::bufferContract() const
-    {
-        auto contract = StageBufferContract::build();
-
-        contract.addInput(params_.input_buffer_id);
-        contract.addOutput(params_.output_buffer_id);
-        if (params_.gate_scratch)
-            contract.addOutput(params_.gate_scratch_buffer_id);
-        if (params_.up_scratch)
-            contract.addOutput(params_.up_scratch_buffer_id);
-
-        // Shared-expert GEMMs consume store-owned prepared representations.
-        if (params_.gate_w)
-            contract.addPreparedWeight(
-                params_.gate_w,
-                params_.prepared_store,
-                params_.prepared_ref_gate.value_or(PreparedWeightRef{}));
-        if (params_.up_w)
-            contract.addPreparedWeight(
-                params_.up_w,
-                params_.prepared_store,
-                params_.prepared_ref_up.value_or(PreparedWeightRef{}));
-        if (params_.down_w)
-            contract.addPreparedWeight(
-                params_.down_w,
-                params_.prepared_store,
-                params_.prepared_ref_down.value_or(PreparedWeightRef{}));
-
-        return contract;
-    }
-
-    StageDumpInfo SharedExpertFFNStage::buildDumpInfoImpl() const
-    {
-        StageDumpInfo info;
-        if (params_.input)
-            info.addInput("input", params_.input, params_.seq_len, params_.d_model);
-        if (params_.gate_w)
-            info.addWeight("gate_w", params_.gate_w);
-        if (params_.up_w)
-            info.addWeight("up_w", params_.up_w);
-        if (params_.down_w)
-            info.addWeight("down_w", params_.down_w);
-        if (params_.output)
-            info.addOutput("output", params_.output, params_.seq_len, params_.d_model);
-        info.addScalarInt("seq_len", params_.seq_len);
-        info.addScalarInt("d_model", params_.d_model);
-        info.addScalarInt("intermediate", params_.intermediate);
-        return info;
-    }
-
-    // =========================================================================
-    // SharedExpertFFNStage — IWorkspaceConsumer Implementation
-    // =========================================================================
-
-    WorkspaceRequirements SharedExpertFFNStage::getWorkspaceRequirements(int m, int n, int k) const
-    {
-        auto *self = const_cast<SharedExpertFFNStage *>(this);
-        self->ensureGemmEnginesCached();
-
-        const int rows = std::max({1, m, params_.seq_len});
-        const int d_model =
-            params_.d_model > 0 ? params_.d_model : (n > 0 ? n : 0);
-        const int intermediate =
-            params_.intermediate > 0 ? params_.intermediate : (k > 0 ? k : 0);
-
-        /*
-         * Gate/up and down have transposed logical shapes:
-         *
-         *   gate/up: [rows, d_model]       x [intermediate, d_model]^T
-         *   down:    [rows, intermediate]  x [d_model, intermediate]^T
-         *
-         * The workspace names are intentionally shared by the GEMM engines and the
-         * manager keeps the maximum buffer per name.  Passing the down shape to
-         * gate/up under-sized QUANT_A/TEMP_A for M=2/3 verifier serial replay
-         * (rows * intermediate < 1 * d_model), which corrupted ROCm M=1 oracle
-         * rows.  Request each projection with its true shape so both grouped and
-         * row-wise decode-equivalent paths are covered by the declared workspace.
-         */
-        WorkspaceRequirements combined;
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_gate_gemm_))
-            combined.merge(c->getWorkspaceRequirements(rows, intermediate, d_model));
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_up_gemm_))
-            combined.merge(c->getWorkspaceRequirements(rows, intermediate, d_model));
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_down_gemm_))
-        {
-            combined.merge(c->getWorkspaceRequirements(rows, d_model, intermediate));
-            c->appendSwiGLUWorkspaceRequirements(combined, rows, intermediate);
-        }
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_gate_gemm_))
-        {
-            const std::array<int, 2> fused_columns = {
-                intermediate, intermediate};
-            c->appendFusedProjectionWorkspaceRequirements(
-                combined, rows, fused_columns, d_model);
-        }
-
-        /*
-         * M=1 decode may overlap shared gate/up projections on the fixed CUDA
-         * stream pool. Grouped verifier execution has a different stable
-         * contract: it quantizes all rows once and launches each projection
-         * in-order on the graph stream, so its dedicated grouped KPAR buffer
-         * makes this helper a no-op.
-         */
-        addCudaConcurrentDecodeGemvSideStreamWorkspace(
-            combined,
-            params_.device_id,
-            rows,
-            /*projection_count=*/2);
-
-        /*
-         * Grouped shared-expert decode and verifier prefill use IMoEKernel
-         * scratch in addition to the three projection GEMM workspaces.  Declare
-         * those buffers here so a standalone shared-expert stage cannot rely on
-         * a sibling routed-MoE stage to happen to reserve pointer arrays,
-         * metadata, and INT8 activation scratch for graph capture.
-         */
-        const bool may_use_grouped_moe =
-            params_.device_id.is_gpu() &&
-            (shouldUseGroupedDecodeRoute() || shouldUseGroupedVerifierPrefillRoute());
-        if (may_use_grouped_moe)
-        {
-            const int workspace_seq_len = rows;
-            if (params_.device_id.is_cuda())
-            {
-                combined.merge(MoEWorkspaceBuffers::cudaMoE(
-                    workspace_seq_len,
-                    params_.d_model,
-                    params_.intermediate,
-                    /*num_experts=*/1,
-                    /*top_k=*/1));
-            }
-            else if (params_.device_id.is_rocm())
-            {
-                combined.merge(MoEWorkspaceBuffers::rocmMoE(
-                    workspace_seq_len,
-                    params_.d_model,
-                    params_.intermediate,
-                    /*num_experts=*/1,
-                    /*top_k=*/1));
-            }
-        }
-        return combined;
-    }
-
-    void SharedExpertFFNStage::bindWorkspace(DeviceWorkspaceManager *workspace)
-    {
-        const bool workspace_changed = bound_workspace_ != workspace;
-        ensureGemmEnginesCached();
-
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_gate_gemm_))
-            c->bindWorkspace(workspace);
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_up_gemm_))
-            c->bindWorkspace(workspace);
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_down_gemm_))
-            c->bindWorkspace(workspace);
-
-        bound_workspace_ = workspace;
-        if (workspace_changed)
-            grouped_decode_launch_state_prepared_ = false;
-        LOG_TRACE("[SharedExpertFFNStage] Bound workspace to gate/up/down GEMM engines");
-    }
-
-    void SharedExpertFFNStage::unbindWorkspace()
-    {
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_gate_gemm_))
-            c->unbindWorkspace();
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_up_gemm_))
-            c->unbindWorkspace();
-        if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_down_gemm_))
-            c->unbindWorkspace();
-
-        bound_workspace_ = nullptr;
-        grouped_decode_launch_state_prepared_ = false;
-    }
-
-    bool SharedExpertFFNStage::hasWorkspace() const
-    {
-        return bound_workspace_ != nullptr;
-    }
-
-    DeviceWorkspaceManager *SharedExpertFFNStage::getWorkspace() const
-    {
-        return bound_workspace_;
-    }
-
-    // =========================================================================
-    // SharedExpertGateStage — Sigmoid gating on shared expert output
-    // =========================================================================
-
-    SharedExpertGateStage::SharedExpertGateStage(Params params)
-        : IComputeStage(params.device_id), params_(std::move(params))
-    {
-        if (!params_.gate_inp ||
-            params_.gate_inp->native_type() == TensorType::FP32)
-        {
-            return;
-        }
-
-        throw std::invalid_argument(
-            "[SharedExpertGateStage] Shared-expert input gate must be normalized "
-            "to FP32 by model-weight preparation");
-    }
-
-    void SharedExpertGateStage::invalidateKernelDynamicState()
-    {
-        if (!owned_moe_kernel_)
-            return;
-
-        owned_moe_kernel_->resetDynamicState();
-        owned_moe_kernel_->clearGPUStreamBinding();
-    }
-
-    bool SharedExpertGateStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
-    {
-        (void)ctx;
-        if (params_.device_id.is_gpu() && !stream)
-        {
-            LOG_ERROR("[SharedExpertGateStage] Graph launch preparation requires "
-                      "the exact non-null producer stream");
-            return false;
-        }
-        if (stream)
-            setGPUStream(stream);
-
-        /* A rooted-reduction observer exists only to keep participant graphs
-         * structurally symmetric. It owns no tensor and launches no kernel. */
-        if (!ownsGateArithmetic())
-            return true;
-
-        if (params_.device_id.is_gpu())
-        {
-            TensorBase *gate_input = effectiveGateInput();
-            if (!gate_input || !ensureMoEKernel())
-                return false;
-            if (!gateInputReadyForGraphCapture())
-            {
-                LOG_ERROR("[SharedExpertGateStage] Shared gate vector is not "
-                          "resident on the graph device; model-weight preparation "
-                          "must complete before graph launch preparation");
-                return false;
-            }
-        }
-
-        if (params_.seq_len > 1 && params_.active_row_count_device &&
-            PerfStatsCollector::isDomainEnabled("moe"))
-        {
-            PerfStatsCollector::addCounter(
-                "moe",
-                "shared_gate_device_row_count_bound",
-                1.0,
-                "prefill",
-                params_.device_id.toString(),
-                PerfStatsCollector::Tags{
-                    {"physical_rows", std::to_string(params_.seq_len)},
-                    {"row_count_source", "device_request_geometry"}});
-        }
-        return true;
-    }
-
-    TensorBase *SharedExpertGateStage::effectiveGateInput() const
-    {
-        if (!params_.gate_inp)
-            return nullptr;
-
-        return params_.gate_inp->native_type() == TensorType::FP32
-                   ? params_.gate_inp
-                   : nullptr;
-    }
-
-    bool SharedExpertGateStage::gateInputReadyForGraphCapture() const
-    {
-        if (!params_.gate_inp)
-            return false;
-
-        const TensorBase *gate_input = effectiveGateInput();
-
-        if (!gate_input)
-            return false;
-
-        /**
-         * Graph replay may not perform a hidden H2D for model weights. Warmup is
-         * responsible for materializing the FP32 gate vector and making the
-         * selected tensor resident on the exact backend device used by this
-         * stage; capture readiness is only true after that device-side handoff.
-         */
-        return !params_.device_id.is_gpu() || gate_input->is_on_device(params_.device_id);
-    }
-
-    bool SharedExpertGateStage::execute(IDeviceContext *ctx)
-    {
-        if (!ctx)
-        {
-            LOG_ERROR("[SharedExpertGateStage] Null device context");
-            return false;
-        }
-
-        if (!ownsGateArithmetic())
-            return true;
-
-        if (!params_.input || !params_.gate_inp || !params_.shared_output)
-        {
-            LOG_ERROR("[SharedExpertGateStage] Null tensor parameter");
-            return false;
-        }
-
-        const bool fused_combine = params_.routed_residual || params_.combined_output;
-        if (fused_combine && (!params_.routed_residual || !params_.combined_output))
-        {
-            LOG_ERROR("[SharedExpertGateStage] Fused combine requires both routed_residual and combined_output");
-            return false;
-        }
-
-        const int seq_len = params_.seq_len;
-        const int d_model = params_.d_model;
-
-        // Delegate sigmoid gating to device-appropriate MoE kernel.
-        // Tensor-aware API handles CPU/GPU dispatch internally.
-        TensorBase *gate_inp = effectiveGateInput();
-        if (!gate_inp)
-        {
-            LOG_ERROR("[SharedExpertGateStage] Failed to prepare gate input");
-            return false;
-        }
-
-        IMoEKernel *kernel = ensureMoEKernel();
-        const int32_t *device_active_rows =
-            params_.device_id.is_gpu() && seq_len > 1
-                ? params_.active_row_count_device
-                : nullptr;
-        if (device_active_rows &&
-            PerfStatsCollector::isDomainEnabled("moe"))
-        {
-            PerfStatsCollector::addCounter(
-                "moe",
-                "shared_gate_device_row_count_execute",
-                1.0,
-                "prefill",
-                params_.device_id.toString(),
-                PerfStatsCollector::Tags{
-                    {"physical_rows", std::to_string(seq_len)},
-                    {"row_count_source", "device_request_geometry"}});
-        }
-
-        if (fused_combine)
-        {
-            if (device_active_rows)
-            {
-                if (!kernel->sharedExpertGateAddFromTensorsEffectiveSeqLen(
-                        params_.input, gate_inp, params_.shared_output,
-                        params_.routed_residual, params_.combined_output,
-                        seq_len, d_model,
-                        device_active_rows))
-                {
-                    LOG_ERROR("[SharedExpertGateStage] Effective-length fused shared gate-add failed");
-                    return false;
-                }
-            }
-            else
-            {
-                kernel->sharedExpertGateAddFromTensors(
-                    params_.input, gate_inp, params_.shared_output,
-                    params_.routed_residual, params_.combined_output,
-                    seq_len, d_model);
-            }
-            // Fused gate-add materializes both semantic outputs: the gated
-            // shared contribution and the final routed+shared combined row.
-            if (params_.device_id.is_gpu())
-            {
-                const StageGPUExecution execution = gpuExecution();
-                execution.publish(params_.shared_output);
-                execution.publish(params_.combined_output);
-            }
-            return true;
-        }
-
-        if (device_active_rows)
-        {
-            if (!kernel->sharedExpertGateFromTensorsEffectiveSeqLen(
-                    params_.input, gate_inp, params_.shared_output,
-                    seq_len, d_model,
-                    device_active_rows))
-            {
-                LOG_ERROR("[SharedExpertGateStage] Effective-length shared gate failed");
-                return false;
-            }
-        }
-        else
-        {
-            kernel->sharedExpertGateFromTensors(
-                params_.input, gate_inp, params_.shared_output,
-                seq_len, d_model);
-        }
-        if (params_.device_id.is_gpu())
-            gpuExecution().publish(params_.shared_output);
-
-        return true;
-    }
-
-    IMoEKernel *SharedExpertGateStage::ensureMoEKernel() const
-    {
-        if (!moe_kernel_)
-        {
-            owned_moe_kernel_ = KernelFactory::createMoEKernel(params_.device_id);
-            moe_kernel_ = owned_moe_kernel_.get();
-        }
-        auto *kernel = bindStageStream(moe_kernel_);
-        if (bound_workspace_)
-        {
-            if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(kernel))
-                consumer->bindWorkspace(bound_workspace_);
-        }
-        return kernel;
-    }
-
-    size_t SharedExpertGateStage::estimatedFlops() const
-    {
-        if (!ownsGateArithmetic())
-            return 0u;
-        // Dot product + sigmoid + elementwise multiply, plus one add in fused-combine mode.
-        const size_t per_token = static_cast<size_t>(2 * params_.d_model + params_.d_model);
-        const size_t fused_add = (params_.routed_residual && params_.combined_output)
-                                     ? static_cast<size_t>(params_.d_model)
-                                     : 0u;
-        return static_cast<size_t>(params_.seq_len) * (per_token + fused_add);
-    }
-
-    bool SharedExpertGateStage::supportsBackend(ComputeBackendType backend) const
-    {
-        switch (backend)
-        {
-        case ComputeBackendType::CPU:
-            return true;
-#if defined(HAVE_CUDA)
-        case ComputeBackendType::GPU_CUDA:
-            return true;
-#endif
-#if defined(HAVE_ROCM)
-        case ComputeBackendType::GPU_ROCM:
-            return true;
-#endif
-        default:
-            return false;
-        }
-    }
-
-    bool SharedExpertGateStage::isGraphCapturable() const
-    {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-        return false;
-#else
-        if (!ownsGateArithmetic())
-            return supportsGroupedPrefillGraphCaptureBackend(params_.device_id);
-        // Single kernel call (sigmoid gating): pure kernel launch after explicit
-        // launch-state preparation.
-        // Capturable for both decode (seq_len==1) and prefill (seq_len>1) on supported GPU backends
-        // because the stage is just a kernel launch with stable device pointers.
-        // MoE kernel and stable input placement must already be bound by
-        // prepareGraphLaunch().
-        return supportsGroupedPrefillGraphCaptureBackend(params_.device_id) &&
-               moe_kernel_ != nullptr &&
-               gateInputReadyForGraphCapture();
-#endif
-    }
-
-    bool SharedExpertGateStage::supportsGraphCaptureAfterLaunchPreparation() const
-    {
-#if !defined(HAVE_ROCM) && !defined(HAVE_CUDA)
-        return false;
-#else
-        if (!ownsGateArithmetic())
-            return supportsGroupedPrefillGraphCaptureBackend(params_.device_id);
-        return supportsGroupedPrefillGraphCaptureBackend(params_.device_id) &&
-               params_.seq_len > 0 &&
-               params_.d_model > 0 &&
-               params_.input &&
-               params_.gate_inp &&
-               params_.shared_output &&
-               ((!params_.routed_residual && !params_.combined_output) ||
-                (params_.routed_residual && params_.combined_output));
-#endif
-    }
-
-    bool SharedExpertGateStage::supportsLazyPrefillGraphCapturePreflight() const
-    {
-        /*
-         * Prefix restore may produce a one-row exact-shape prefill. Shared
-         * gating is row-local, and its M=1 launch is the same stable device
-         * kernel used by decode. The serving graph, not physical row count,
-         * supplies the prefill lifecycle identity.
-         */
-        if (!ownsGateArithmetic())
-        {
-            return supportsGroupedPrefillGraphCaptureBackend(
-                       params_.device_id) &&
-                   params_.seq_len >= 1;
-        }
-        return supportsGroupedPrefillGraphCaptureBackend(params_.device_id) &&
-               params_.seq_len >= 1 &&
-               params_.d_model > 0 &&
-               params_.input &&
-               params_.gate_inp &&
-               params_.shared_output &&
-               ((!params_.routed_residual && !params_.combined_output) ||
-                (params_.routed_residual && params_.combined_output));
-    }
-
-    bool SharedExpertGateStage::supportsPaddedPrefillGraphCapturePreflight() const
-    {
-        if (!ownsGateArithmetic())
-            return supportsLazyPrefillGraphCapturePreflight();
-        return supportsLazyPrefillGraphCapturePreflight() &&
-               params_.active_row_count_device != nullptr;
-    }
-
-    bool SharedExpertGateStage::supportsPaddedPrefillRealLengthContract() const
-    {
-        return supportsPaddedPrefillGraphCapturePreflight();
-    }
-
-    WorkspaceRequirements SharedExpertGateStage::getWorkspaceRequirements(int m, int n, int k) const
-    {
-        (void)m;
-        (void)n;
-        (void)k;
-        return WorkspaceRequirements{};
-    }
-
-    void SharedExpertGateStage::bindWorkspace(DeviceWorkspaceManager *workspace)
-    {
-        bound_workspace_ = workspace;
-    }
-
-    void SharedExpertGateStage::unbindWorkspace()
-    {
-        bound_workspace_ = nullptr;
-    }
-
-    bool SharedExpertGateStage::hasWorkspace() const
-    {
-        return bound_workspace_ != nullptr;
-    }
-
-    DeviceWorkspaceManager *SharedExpertGateStage::getWorkspace() const
-    {
-        return bound_workspace_;
-    }
-
-    StageBufferRequirements SharedExpertGateStage::getBufferRequirements() const
-    {
-        StageBufferRequirements reqs;
-        if (!ownsGateArithmetic())
-            return reqs;
-        if (params_.input)
-            reqs.addInput("input", params_.input->shape(), toBufferTensorType(params_.input->native_type()));
-        if (params_.shared_output)
-        {
-            if (params_.routed_residual && params_.combined_output)
-            {
-                reqs.addInput("shared_output", params_.shared_output->shape(), toBufferTensorType(params_.shared_output->native_type()));
-                reqs.addOutput("shared_output", params_.shared_output->shape(), toBufferTensorType(params_.shared_output->native_type()));
-            }
-            else
-                reqs.addOutput("shared_output", params_.shared_output->shape(), toBufferTensorType(params_.shared_output->native_type()));
-        }
-        if (params_.routed_residual)
-            reqs.addInput("routed_residual", params_.routed_residual->shape(), toBufferTensorType(params_.routed_residual->native_type()));
-        if (params_.combined_output)
-            reqs.addOutput("combined_output", params_.combined_output->shape(), toBufferTensorType(params_.combined_output->native_type()));
-        return reqs;
-    }
-
-    StageBufferContract SharedExpertGateStage::bufferContract() const
-    {
-        if (!ownsGateArithmetic())
-            return {};
-        auto contract = StageBufferContract::build();
-
-        contract.addInput(params_.input_buffer_id);
-        if (params_.routed_residual && params_.combined_output)
-        {
-            contract.addInOut(params_.output_buffer_id);
-            contract.addInput(params_.residual_buffer_id);
-            contract.addOutput(params_.combined_output_buffer_id);
-        }
-        else
-        {
-            contract.addInOut(params_.output_buffer_id);
-        }
-
-        // Gate vector is a model weight, not arena-managed
-        if (params_.gate_inp)
-            contract.addWeight(params_.gate_inp);
-
-        return contract;
-    }
-
-    StageDumpInfo SharedExpertGateStage::buildDumpInfoImpl() const
-    {
-        StageDumpInfo info;
-        if (!ownsGateArithmetic())
-        {
-            info.addScalarInt(
-                "execution_role",
-                static_cast<int>(params_.execution_role));
-            return info;
-        }
-        info.addScalarInt(
-            "execution_role",
-            static_cast<int>(params_.execution_role));
-        if (params_.input)
-            info.addInput("input", params_.input, params_.seq_len, params_.d_model);
-        if (params_.gate_inp)
-            info.addWeight("gate_inp", params_.gate_inp);
-        if (params_.shared_output)
-        {
-            if (params_.routed_residual && params_.combined_output)
-                info.addOutput("shared_output", params_.shared_output, params_.seq_len, params_.d_model);
-            else
-                info.addOutput("shared_output", params_.shared_output, params_.seq_len, params_.d_model);
-        }
-        if (params_.routed_residual)
-        {
-            /*
-             * The fused epilogue reads but does not mutate the complete routed
-             * row.  Publish that already-live value as a diagnostic output as
-             * well as an execution input: post-graph snapshot capture copies
-             * outputs only, and this stage is the sole root-owned observation
-             * point when a heterogeneous overlay defers its routed broadcast
-             * until the final shared+routed publication.  This declaration
-             * adds no production copy or buffer; it only authenticates the
-             * existing pointer for the diagnostic manifest.
-             */
-            info.addInput("routed_residual", params_.routed_residual, params_.seq_len, params_.d_model);
-            info.addOutput("routed_output", params_.routed_residual, params_.seq_len, params_.d_model);
-        }
-        if (params_.combined_output)
-            info.addOutput("combined_output", params_.combined_output, params_.seq_len, params_.d_model);
-        info.addScalarInt("seq_len", params_.seq_len);
-        info.addScalarInt("d_model", params_.d_model);
-        return info;
-    }
-
-    // =========================================================================
-    // MoECanonicalRouteReduceStage
-    // =========================================================================
-
-    MoECanonicalRouteReduceStage::MoECanonicalRouteReduceStage(Params params)
-        : IComputeStage(params.device_id),
-          params_(std::move(params))
-    {
-        if (params_.canonical_route_layout ==
-                MoECanonicalRoutePublicationLayout::PackedIndexedRouteRows &&
-            params_.seq_len > 0 && params_.top_k > 0)
-        {
-            packed_record_for_route_slot_.resize(
-                static_cast<size_t>(params_.seq_len) *
-                static_cast<size_t>(params_.top_k),
-                -1);
-        }
-
-        /*
-         * The route scratch is shared serially by every MoE layer, so a host
-         * read after the complete forward can observe only the last layer.
-         * Bind a pure-device view at graph construction instead. Diagnostic
-         * capture then publishes each layer's authenticated ledger at the
-         * reducer boundary, on the same stream/event edge that consumed it.
-         */
-        const std::uint64_t route_slots =
-            static_cast<std::uint64_t>(std::max(0, params_.seq_len)) *
-            static_cast<std::uint64_t>(std::max(0, params_.top_k));
-        if (params_.device_id.is_gpu() &&
-            params_.reduction_role ==
-                MoECanonicalRouteReductionRole::RootOwner &&
-            route_slots > 0u &&
-            route_slots <=
-                static_cast<std::uint64_t>(
-                    std::numeric_limits<std::uint32_t>::max()) &&
-            params_.domain_route_assignment.validFor(
-                static_cast<std::uint32_t>(route_slots)))
-        {
-            /* Global placement and domain scheduling are two projections of
-             * one pinned epoch. The shared view type keeps their geometry and
-             * selected-bank semantics identical at every producer boundary. */
-            pinned_route_evidence_views_ =
-                std::make_unique<MoEOverlayPinnedRouteEvidenceViews>(
-                    MoEOverlayPinnedRouteEvidenceViews::Params{
-                        .device = params_.device_id,
-                        .domain_route_assignment =
-                            params_.domain_route_assignment,
-                        .runtime_route_weights =
-                            params_.runtime_route_weights,
-                        .overlay_route_placement =
-                            params_.overlay_route_placement,
-                        .physical_rows =
-                            static_cast<std::uint32_t>(params_.seq_len),
-                        .top_k =
-                            static_cast<std::uint32_t>(params_.top_k),
-                    });
-        }
-    }
-
-    namespace
-    {
-        /**
-         * @brief Return whether this graph participant owns ordered reduction.
-         *
-         * Callers must validate that the role is not `Unspecified` before
-         * consulting this helper. The helper deliberately contains no
-         * topology arithmetic: graph construction already made the ownership
-         * decision and the stage executes that immutable policy.
-         */
-        bool ownsCanonicalRouteReduction(
-            MoECanonicalRouteReductionRole role) noexcept
-        {
-            return role == MoECanonicalRouteReductionRole::RootOwner ||
-                   role ==
-                       MoECanonicalRouteReductionRole::AllreduceParticipant;
-        }
-
-        /**
-         * @brief Validate the graph-bound final route publication.
-         *
-         * The stable pointer/capacity prove setup binding. Stream-ordered graph
-         * dependencies from route publication through expert completion prove
-         * that the current invocation's contents are ready for this reducer.
-         */
-        bool hasCompleteNodeLocalRouteAssignment(
-            const MoECanonicalRouteReduceStage::Params &params) noexcept
-        {
-            const std::uint64_t slots =
-                static_cast<std::uint64_t>(std::max(0, params.seq_len)) *
-                static_cast<std::uint64_t>(std::max(0, params.top_k));
-            return slots > 0u &&
-                   slots <=
-                       static_cast<std::uint64_t>(
-                           std::numeric_limits<std::uint32_t>::max()) &&
-                   params.domain_route_assignment.validFor(
-                       static_cast<std::uint32_t>(slots));
-        }
-
-        /**
-         * @brief Upload immutable root-side mapped-lane descriptors once.
-         *
-         * INT32Tensor is only the aligned RAII storage owner. The bytes retain
-         * their strongly typed ABI at construction and launch, and preparation
-         * happens before native capture on the stage's exact stream.
-         */
-        bool uploadNodeLocalRoutePeerBindings(
-            const std::vector<MoENodeLocalRoutePeerDeviceBinding> &bindings,
-            DeviceId device,
-            void *stream,
-            std::shared_ptr<MoEOverlayPersistentGraphStorage> *storage)
-        {
-            static_assert(std::is_trivially_copyable_v<
-                          MoENodeLocalRoutePeerDeviceBinding>);
-            static_assert(
-                sizeof(MoENodeLocalRoutePeerDeviceBinding) %
-                    sizeof(std::int32_t) ==
-                0u);
-            if (!storage || bindings.empty() || !device.is_gpu() || !stream)
-                return false;
-            try
-            {
-                const std::size_t bytes =
-                    bindings.size() *
-                    sizeof(MoENodeLocalRoutePeerDeviceBinding);
-                const std::size_t words =
-                    bytes / sizeof(std::int32_t);
-                if (!*storage)
-                {
-                    *storage = std::make_shared<
-                        MoEOverlayPersistentGraphStorage>(
-                        MoEOverlayPersistentGraphStorage::Config{
-                            .device = device,
-                            .type = MoEOverlayGraphStorageType::Int32,
-                            .shape = {words},
-                            .immutable_input = true,
-                            .identity =
-                                "node_local_route_peer_bindings",
-                        });
-                }
-                return (*storage)->sizeBytes() == bytes &&
-                       (*storage)->publishImmutableBytes(
-                           bindings.data(), bytes, stream);
-            }
-            catch (const std::exception &error)
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] Failed to prepare "
-                    "node-local peer bindings: "
-                    << error.what());
-                return false;
-            }
-        }
-
-    } // namespace
-
-    bool MoECanonicalRouteReduceStage::execute(IDeviceContext *ctx)
-    {
-        const bool uses_node_local_exchange =
-            params_.node_local_route_exchange != nullptr;
-        if (!ctx ||
-            !params_.canonical_route_contributions ||
-            !params_.output ||
-            params_.seq_len <= 0 ||
-            params_.top_k <= 0 ||
-            params_.d_model <= 0 ||
-            params_.canonical_route_arithmetic ==
-                MoECanonicalRouteArithmeticPolicy::Unspecified ||
-            params_.canonical_route_layout ==
-                MoECanonicalRoutePublicationLayout::Unspecified ||
-            params_.reduction_role ==
-                MoECanonicalRouteReductionRole::Unspecified ||
-            (uses_node_local_exchange &&
-             (!hasCompleteNodeLocalRouteAssignment(params_) ||
-              params_.external_route_source ==
-                  MoEExternalCanonicalRouteSource::Unspecified ||
-              params_.route_participant_id < 0 ||
-              !params_.node_local_route_exchange->materialized())))
-        {
-            LOG_ERROR("[MoECanonicalRouteReduceStage] Invalid execution contract"
-                      << " ctx=" << (ctx != nullptr)
-                      << " contributions="
-                      << (params_.canonical_route_contributions != nullptr)
-                      << " output=" << (params_.output != nullptr)
-                      << " seq_len=" << params_.seq_len
-                      << " top_k=" << params_.top_k
-                      << " d_model=" << params_.d_model
-                      << " arithmetic="
-                      << moeCanonicalRouteArithmeticPolicyToString(
-                             params_.canonical_route_arithmetic)
-                      << " layout="
-                      << moeCanonicalRoutePublicationLayoutToString(
-                             params_.canonical_route_layout)
-                      << " reduction_role="
-                      << static_cast<int>(params_.reduction_role)
-                      << " node_local_exchange="
-                      << uses_node_local_exchange
-                      << " domain_route_assignment_bound="
-                      << (params_.domain_route_assignment.participant_ids !=
-                          nullptr)
-                      << " domain_route_assignment_capacity="
-                      << params_.domain_route_assignment.capacity
-                      << " domain_route_assignment_complete="
-                      << hasCompleteNodeLocalRouteAssignment(params_)
-                      << " external_route_source="
-                      << static_cast<std::uint32_t>(
-                             params_.external_route_source)
-                      << " route_participant_id="
-                      << params_.route_participant_id);
-            return false;
-        }
-
-        /*
-         * The preceding rooted collective leaves the canonical route slots
-         * valid only on the fixed root. Every graph keeps this node so the DAG
-         * remains symmetric, but non-root participants must not read those
-         * slots or launch redundant arithmetic before the compact broadcast.
-         */
-        if (!uses_node_local_exchange &&
-            !ownsCanonicalRouteReduction(params_.reduction_role))
-            return true;
-
-        if (params_.device_id.is_cpu())
-        {
-            const bool dense_allreduce_slots =
-                params_.canonical_route_layout ==
-                    MoECanonicalRoutePublicationLayout::
-                        DenseOriginalRouteSlots;
-            const bool packed_rooted_rows =
-                params_.canonical_route_layout ==
-                    MoECanonicalRoutePublicationLayout::
-                        PackedIndexedRouteRows;
-            if ((!dense_allreduce_slots && !packed_rooted_rows) ||
-                (dense_allreduce_slots &&
-                 params_.reduction_role !=
-                     MoECanonicalRouteReductionRole::
-                         AllreduceParticipant) ||
-                (packed_rooted_rows &&
-                 params_.reduction_role !=
-                     MoECanonicalRouteReductionRole::RootOwner) ||
-                params_.canonical_route_arithmetic !=
-                    MoECanonicalRouteArithmeticPolicy::
-                        UnweightedExpertRowThenOrderedFMA ||
-                !params_.routing_weights)
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] CPU canonical reduction "
-                    "received incompatible ownership, arithmetic, or layout"
-                    << " role=" << static_cast<int>(params_.reduction_role)
-                    << " arithmetic="
-                    << moeCanonicalRouteArithmeticPolicyToString(
-                           params_.canonical_route_arithmetic)
-                    << " layout="
-                    << moeCanonicalRoutePublicationLayoutToString(
-                           params_.canonical_route_layout)
-                    << " routing_weights="
-                    << (params_.routing_weights != nullptr));
-                return false;
-            }
-
-            const float *route_rows =
-                params_.canonical_route_contributions->data();
-            const float *route_weights = params_.routing_weights->data();
-            float *output = params_.output->mutable_data();
-            if (!route_rows || !route_weights || !output)
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] CPU canonical reduction "
-                    "could not access host tensors");
-                return false;
-            }
-
-            const size_t route_slot_count =
-                static_cast<size_t>(params_.seq_len) *
-                static_cast<size_t>(params_.top_k);
-            const bool publication_timing_enabled =
-                PerfStatsCollector::isDomainEnabled(
-                    "moe_canonical_publication");
-            const auto publication_start = publication_timing_enabled
-                                               ? PerfStatsCollector::Clock::now()
-                                               : PerfStatsCollector::Clock::time_point{};
-            size_t gathered_record_count = 0u;
-            if (packed_rooted_rows)
-            {
-                const size_t record_capacity =
-                    canonical_moe_route_record::recordCapacity(
-                        params_.canonical_route_contributions->numel(),
-                        params_.d_model);
-                gathered_record_count =
-                    canonical_moe_route_record::readRecordCount(
-                        route_rows,
-                        params_.canonical_route_contributions->numel());
-                if (record_capacity < route_slot_count ||
-                    gathered_record_count > route_slot_count ||
-                    packed_record_for_route_slot_.size() != route_slot_count)
-                {
-                    LOG_ERROR(
-                        "[MoECanonicalRouteReduceStage] Packed CPU route "
-                        "publication has invalid capacity/count"
-                        << " capacity=" << record_capacity
-                        << " gathered=" << gathered_record_count
-                        << " route_slots=" << route_slot_count
-                        << " lookup="
-                        << packed_record_for_route_slot_.size());
-                    return false;
-                }
-
-                std::fill(
-                    packed_record_for_route_slot_.begin(),
-                    packed_record_for_route_slot_.end(),
-                    -1);
-                size_t expected_records = 0u;
-                for (size_t record_index = 0;
-                     record_index < gathered_record_count;
-                     ++record_index)
-                {
-                    const float *const route_record =
-                        canonical_moe_route_record::record(
-                            route_rows,
-                            record_index,
-                            params_.d_model);
-                    const size_t flat_slot = static_cast<size_t>(
-                        canonical_moe_route_record::readFlatRouteSlot(
-                            route_record,
-                            params_.d_model));
-                    if (flat_slot >= route_slot_count ||
-                        route_weights[flat_slot] == 0.0f ||
-                        packed_record_for_route_slot_[flat_slot] >= 0)
-                    {
-                        LOG_ERROR(
-                            "[MoECanonicalRouteReduceStage] Packed CPU route "
-                            "record has an invalid, inert, or duplicate slot"
-                            << " record=" << record_index
-                            << " slot=" << flat_slot
-                            << " route_slots=" << route_slot_count
-                            << " weight="
-                            << (flat_slot < route_slot_count
-                                    ? route_weights[flat_slot]
-                                    : 0.0f));
-                        return false;
-                    }
-                    packed_record_for_route_slot_[flat_slot] =
-                        static_cast<int32_t>(record_index);
-                }
-                for (size_t flat_slot = 0;
-                     flat_slot < route_slot_count;
-                     ++flat_slot)
-                {
-                    if (route_weights[flat_slot] == 0.0f)
-                        continue;
-                    ++expected_records;
-                    if (packed_record_for_route_slot_[flat_slot] < 0)
-                    {
-                        LOG_ERROR(
-                            "[MoECanonicalRouteReduceStage] Packed CPU route "
-                            "publication is missing a live original slot"
-                            << " slot=" << flat_slot
-                            << " weight=" << route_weights[flat_slot]);
-                        return false;
-                    }
-                }
-                if (expected_records != gathered_record_count)
-                {
-                    LOG_ERROR(
-                        "[MoECanonicalRouteReduceStage] Packed CPU route "
-                        "record total does not match live router slots"
-                        << " expected=" << expected_records
-                        << " gathered=" << gathered_record_count);
-                    return false;
-                }
-            }
-
-            cpu::moe::CanonicalRouteFoldPlan fold_plan;
-            if (!cpu::moe::reduceCanonicalRouteRowsOrderedFMA(
-                    {
-                        .route_rows = route_rows,
-                        .route_weights = route_weights,
-                        .record_for_route_slot = packed_rooted_rows
-                                                     ? packed_record_for_route_slot_.data()
-                                                     : nullptr,
-                        .output = output,
-                        .rows = params_.seq_len,
-                        .top_k = params_.top_k,
-                        .columns = params_.d_model,
-                    },
-                    &fold_plan))
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] CPU canonical ordered "
-                    "route fold rejected a validated publication"
-                    << " rows=" << params_.seq_len
-                    << " top_k=" << params_.top_k
-                    << " d_model=" << params_.d_model
-                    << " packed=" << packed_rooted_rows);
-                return false;
-            }
-
-            if (publication_timing_enabled)
-            {
-                const PerfStatsCollector::Tags publication_tags{
-                    {"top_k", std::to_string(params_.top_k)},
-                    {"d_model", std::to_string(params_.d_model)},
-                    {"layout",
-                     moeCanonicalRoutePublicationLayoutToString(
-                         params_.canonical_route_layout)},
-                    {"gathered_records",
-                     std::to_string(gathered_record_count)},
-                    {"executor",
-                     cpu::moe::canonicalRouteFoldExecutorName(
-                         fold_plan.executor)},
-                    {"column_tile",
-                     std::to_string(fold_plan.column_tile)},
-                    {"parallel_tasks",
-                     std::to_string(fold_plan.parallel_tasks)},
-                    {"team_threads",
-                     std::to_string(fold_plan.team_threads)}};
-                PerfStatsCollector::addCounter(
-                    "moe_canonical_publication",
-                    packed_rooted_rows
-                        ? "cpu_packed_route_root_ordered_fma_rows"
-                        : "cpu_unweighted_route_slot_ordered_fma_rows",
-                    static_cast<double>(params_.seq_len),
-                    params_.seq_len == 1 ? "decode" : "prefill",
-                    params_.device_id.to_string(),
-                    publication_tags);
-                const auto publication_finish =
-                    PerfStatsCollector::Clock::now();
-                const auto publication_ns =
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        publication_finish - publication_start)
-                        .count();
-                PerfStatsCollector::recordTimingNs(
-                    "moe_canonical_publication",
-                    packed_rooted_rows
-                        ? "cpu_packed_route_root_ordered_fma"
-                        : "cpu_dense_route_root_ordered_fma",
-                    publication_ns > 0
-                        ? static_cast<uint64_t>(publication_ns)
-                        : 0u,
-                    params_.seq_len == 1 ? "decode" : "prefill",
-                    params_.device_id.to_string(),
-                    publication_tags);
-            }
-            return true;
-        }
-
-        if (params_.canonical_route_arithmetic !=
-                MoECanonicalRouteArithmeticPolicy::
-                    PreweightedContributionThenOrderedAdd ||
-            params_.canonical_route_layout !=
-                MoECanonicalRoutePublicationLayout::
-                    DenseOriginalRouteSlots)
-        {
-            LOG_ERROR(
-                "[MoECanonicalRouteReduceStage] GPU canonical reduction "
-                "requires dense preweighted route contributions"
-                << " arithmetic="
-                << moeCanonicalRouteArithmeticPolicyToString(
-                       params_.canonical_route_arithmetic)
-                << " layout="
-                << moeCanonicalRoutePublicationLayoutToString(
-                       params_.canonical_route_layout));
-            return false;
-        }
-
-        if (!moe_kernel_)
-        {
-            owned_moe_kernel_ = KernelFactory::createMoEKernel(params_.device_id);
-            moe_kernel_ = owned_moe_kernel_.get();
-        }
-        IMoEKernel *kernel = bindStageStream(moe_kernel_);
-        if (!kernel)
-        {
-            LOG_ERROR(
-                "[MoECanonicalRouteReduceStage] Device kernel is unavailable"
-                << " device=" << params_.device_id.toString());
-            return false;
-        }
-
-        if (uses_node_local_exchange)
-        {
-            const StageGPUExecution execution = gpuExecution();
-            execution.requirePreparedInput(
-                params_.canonical_route_contributions);
-            const auto *const route_contributions =
-                static_cast<const float *>(
-                    params_.canonical_route_contributions->gpu_data_ptr());
-            const std::uint64_t live_route_slots =
-                static_cast<std::uint64_t>(params_.seq_len) *
-                static_cast<std::uint64_t>(params_.top_k);
-            if (!route_contributions || live_route_slots == 0u ||
-                live_route_slots >
-                    std::numeric_limits<std::uint32_t>::max())
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] Sparse node-local route "
-                    "publication has invalid device input or geometry");
-                return false;
-            }
-            const MoEDomainRouteAssignmentLedger domain_assignment =
-                params_.domain_route_assignment;
-            if (!domain_assignment.validFor(
-                    static_cast<std::uint32_t>(live_route_slots)))
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] Sparse route assignment "
-                    "did not resolve to a complete device binding");
-                return false;
-            }
-            const MoEKernelLaunchContext launch{
-                .stream = execution.nativeStream(),
-            };
-            if (params_.reduction_role ==
-                MoECanonicalRouteReductionRole::RootOwner)
-            {
-                execution.requirePreparedOutput(params_.output);
-                if (!node_local_peer_bindings_storage_ ||
-                    !node_local_validation_storage_ ||
-                    node_local_peer_count_ == 0u)
-                {
-                    LOG_ERROR(
-                        "[MoECanonicalRouteReduceStage] Root sparse route "
-                        "consumer has no prepared peer descriptors/status");
-                    return false;
-                }
-                MoENodeLocalRouteConsumeLaunch consumption{
-                    .peers = static_cast<
-                        const MoENodeLocalRoutePeerDeviceBinding *>(
-                        node_local_peer_bindings_storage_->deviceData()),
-                    .peer_count = node_local_peer_count_,
-                    .root_canonical_route_contributions =
-                        route_contributions,
-                    .domain_assignment = domain_assignment,
-                    .external_route_source =
-                        params_.external_route_source,
-                    .dense_output = static_cast<float *>(
-                        params_.output->gpu_data_ptr()),
-                    .validation_status = static_cast<std::int32_t *>(
-                        node_local_validation_storage_->deviceData()),
-                    .root_participant = params_.route_participant_id,
-                    .physical_rows =
-                        static_cast<std::uint32_t>(params_.seq_len),
-                    .top_k = static_cast<std::uint32_t>(params_.top_k),
-                    .d_model = static_cast<std::uint32_t>(params_.d_model),
-                };
-                if (!kernel->acquireNodeLocalCanonicalRoutes(
-                        launch, consumption))
-                {
-                    LOG_ERROR(
-                        "[MoECanonicalRouteReduceStage] Root sparse route "
-                        "epoch acquisition failed");
-                    return false;
-                }
-                /*
-                 * The acquire kernel above is the device-owned producer edge.
-                 * Pull only owner-selected mapped rows into stable root VRAM;
-                 * a fixed full-lane DMA would transfer mostly stale rows for a
-                 * sparse high-cardinality expert topology.
-                 */
-                if (!kernel->stageNodeLocalCanonicalRoutes(
-                        launch, consumption))
-                {
-                    LOG_ERROR(
-                        "[MoECanonicalRouteReduceStage] Root sparse route "
-                        "owner-selected payload staging failed");
-                    return false;
-                }
-                if (!kernel->foldNodeLocalCanonicalRoutes(
-                        launch, consumption))
-                {
-                    LOG_ERROR(
-                        "[MoECanonicalRouteReduceStage] Root sparse route "
-                        "validation/fold failed");
-                    return false;
-                }
-                execution.publish(params_.output);
-                return true;
-            }
-
-            MoENodeLocalRoutePublishLaunch publication{
-                .lane = node_local_producer_binding_,
-                .canonical_route_contributions = route_contributions,
-                .domain_assignment = domain_assignment,
-                .live_route_slots =
-                    static_cast<std::uint32_t>(live_route_slots),
-            };
-            if (!kernel->publishNodeLocalCanonicalRoutes(
-                    launch, publication))
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] Peer sparse node-local "
-                    "route publication failed");
-                return false;
-            }
-            return true;
-        }
-
-        if (!kernel->reduceCanonicalRouteContributions(
-                params_.canonical_route_contributions,
-                params_.output,
-                params_.seq_len,
-                params_.top_k,
-                params_.d_model))
-        {
-            LOG_ERROR("[MoECanonicalRouteReduceStage] Device reducer failed"
-                      << " device=" << params_.device_id.to_string()
-                      << " seq_len=" << params_.seq_len
-                      << " top_k=" << params_.top_k
-                      << " d_model=" << params_.d_model);
-            return false;
-        }
-
-        const StageGPUExecution execution = gpuExecution();
-        execution.publish(params_.output);
-        return true;
-    }
-
-    size_t MoECanonicalRouteReduceStage::estimatedFlops() const
-    {
-        if (!ownsCanonicalRouteReduction(params_.reduction_role))
-            return 0;
-        return static_cast<size_t>(params_.seq_len) *
-               static_cast<size_t>(params_.d_model) *
-               static_cast<size_t>(std::max(0, params_.top_k - 1));
-    }
-
-    bool MoECanonicalRouteReduceStage::supportsBackend(
-        ComputeBackendType backend) const
-    {
-        switch (backend)
-        {
-        case ComputeBackendType::CPU:
-            return true;
-#if defined(HAVE_CUDA)
-        case ComputeBackendType::GPU_CUDA:
-            return true;
-#endif
-#if defined(HAVE_ROCM)
-        case ComputeBackendType::GPU_ROCM:
-            return true;
-#endif
-        default:
-            return false;
-        }
-    }
-
-    bool MoECanonicalRouteReduceStage::isGraphCapturable() const
-    {
-        if (!supportsGraphCaptureAfterLaunchPreparation())
-            return false;
-        if (params_.node_local_route_exchange)
-            return moe_kernel_ != nullptr;
-        return !ownsCanonicalRouteReduction(params_.reduction_role) ||
-               moe_kernel_ != nullptr;
-    }
-
-    bool MoECanonicalRouteReduceStage::prepareGraphLaunch(
-        IDeviceContext *ctx,
-        void *stream)
-    {
-        (void)ctx;
-        if (!stream)
-        {
-            LOG_ERROR("[MoECanonicalRouteReduceStage] Graph launch preparation "
-                      "requires the exact non-null producer stream");
-            return false;
-        }
-        setGPUStream(stream);
-        const bool uses_node_local_exchange =
-            params_.node_local_route_exchange != nullptr;
-        if (!uses_node_local_exchange &&
-            !ownsCanonicalRouteReduction(params_.reduction_role))
-            return true;
-
-        if (!moe_kernel_)
-        {
-            owned_moe_kernel_ =
-                KernelFactory::createMoEKernel(params_.device_id);
-            moe_kernel_ = owned_moe_kernel_.get();
-        }
-        if (!bindStageStream(moe_kernel_))
-            return false;
-
-        if (!uses_node_local_exchange)
-            return true;
-        if (!hasCompleteNodeLocalRouteAssignment(params_) ||
-            params_.external_route_source ==
-                MoEExternalCanonicalRouteSource::Unspecified ||
-            params_.route_participant_id < 0 ||
-            !params_.node_local_route_exchange->materialized())
-        {
-            LOG_ERROR(
-                "[MoECanonicalRouteReduceStage] Sparse route launch "
-                "preparation requires a materialized fabric and stable "
-                "typed device-owned route assignment");
-            return false;
-        }
-        const bool is_root =
-            params_.reduction_role ==
-            MoECanonicalRouteReductionRole::RootOwner;
-        if (is_root !=
-                (params_.route_participant_id ==
-                 params_.node_local_route_exchange->rootParticipant()) ||
-            is_root !=
-                (params_.device_id ==
-                 params_.node_local_route_exchange->rootDevice()))
-        {
-            LOG_ERROR(
-                "[MoECanonicalRouteReduceStage] Sparse route role disagrees "
-                "with fabric root identity");
-            return false;
-        }
-
-        if (is_root)
-        {
-            const auto bindings =
-                params_.node_local_route_exchange->rootPeerBindings(
-                    params_.device_id);
-            if (bindings.empty())
-            {
-                return false;
-            }
-            node_local_peer_count_ =
-                static_cast<std::uint32_t>(bindings.size());
-            if (!node_local_peer_bindings_storage_)
-            {
-                if (!uploadNodeLocalRoutePeerBindings(
-                        bindings,
-                        params_.device_id,
-                        stream,
-                        &node_local_peer_bindings_storage_))
-                {
-                    return false;
-                }
-            }
-            else
-            {
-                if (!node_local_peer_bindings_storage_->requireInput(stream))
-                    return false;
-            }
-            if (!node_local_validation_storage_)
-            {
-                node_local_validation_storage_ = std::make_shared<
-                    MoEOverlayPersistentGraphStorage>(
-                    MoEOverlayPersistentGraphStorage::Config{
-                        .device = params_.device_id,
-                        .type = MoEOverlayGraphStorageType::Int32,
-                        .shape = {1u},
-                        .immutable_input = false,
-                        .identity = "node_local_route_validation",
-                    });
-                if (!node_local_validation_storage_->requireOutput(stream))
-                    return false;
-            }
-            else
-            {
-                if (!node_local_validation_storage_->requireOutput(stream))
-                    return false;
-            }
-        }
-        else
-        {
-            node_local_producer_binding_ =
-                params_.node_local_route_exchange->producerBinding(
-                    params_.device_id);
-            if (!node_local_producer_binding_.valid() ||
-                node_local_producer_binding_.producer_participant !=
-                    params_.route_participant_id)
-            {
-                LOG_ERROR(
-                    "[MoECanonicalRouteReduceStage] Producer mapped alias "
-                    "does not match graph participant identity");
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool MoECanonicalRouteReduceStage::supportsGraphCaptureAfterLaunchPreparation() const
-    {
-        return params_.device_id.is_gpu() &&
-               params_.canonical_route_contributions &&
-               params_.output &&
-               params_.seq_len > 0 &&
-               params_.top_k > 0 &&
-               params_.d_model > 0 &&
-               (!params_.node_local_route_exchange ||
-                (hasCompleteNodeLocalRouteAssignment(params_) &&
-                 params_.external_route_source !=
-                     MoEExternalCanonicalRouteSource::Unspecified &&
-                 params_.route_participant_id >= 0)) &&
-               params_.reduction_role !=
-                   MoECanonicalRouteReductionRole::Unspecified;
-    }
-
-    bool MoECanonicalRouteReduceStage::supportsLazyPrefillGraphCapturePreflight() const
-    {
-        if (!supportsGraphCaptureAfterLaunchPreparation())
-            return false;
-
-        if (params_.device_id.is_cuda())
-            return supportsBackend(ComputeBackendType::GPU_CUDA);
-        if (params_.device_id.is_rocm())
-            return supportsBackend(ComputeBackendType::GPU_ROCM);
-        return false;
-    }
-
-    bool MoECanonicalRouteReduceStage::supportsPaddedPrefillGraphCapturePreflight() const
-    {
-        /*
-         * Every bucket row is reduced independently and overwritten in full.
-         * Unlike KV, GDN, and short-convolution stages, this epilogue owns no
-         * cross-row state whose lifetime would be advanced by padding rows.
-         */
-        return supportsLazyPrefillGraphCapturePreflight();
-    }
-
-    StageBufferRequirements
-    MoECanonicalRouteReduceStage::getBufferRequirements() const
-    {
-        StageBufferRequirements reqs;
-        const bool participates =
-            params_.node_local_route_exchange ||
-            ownsCanonicalRouteReduction(params_.reduction_role);
-        if (!participates)
-            return reqs;
-        if (params_.canonical_route_contributions)
-        {
-            reqs.addInput(
-                "canonical_route_contributions",
-                params_.canonical_route_contributions->shape(),
-                toBufferTensorType(
-                    params_.canonical_route_contributions->native_type()));
-        }
-        if (params_.canonical_route_arithmetic ==
-                MoECanonicalRouteArithmeticPolicy::
-                    UnweightedExpertRowThenOrderedFMA &&
-            params_.routing_weights)
-        {
-            reqs.addInput(
-                "routing_weights",
-                params_.routing_weights->shape(),
-                toBufferTensorType(
-                    params_.routing_weights->native_type()));
-        }
-        if (ownsCanonicalRouteReduction(params_.reduction_role) &&
-            params_.output)
-        {
-            reqs.addOutput(
-                "output",
-                params_.output->shape(),
-                toBufferTensorType(params_.output->native_type()));
-        }
-        return reqs;
-    }
-
-    StageBufferContract MoECanonicalRouteReduceStage::bufferContract() const
-    {
-        const bool participates =
-            params_.node_local_route_exchange ||
-            ownsCanonicalRouteReduction(params_.reduction_role);
-        if (!participates)
-            return {};
-        auto contract = StageBufferContract::build();
-        contract.addInput(params_.canonical_route_contributions_buffer_id);
-        if (params_.canonical_route_arithmetic ==
-            MoECanonicalRouteArithmeticPolicy::
-                UnweightedExpertRowThenOrderedFMA)
-        {
-            contract.addInput(params_.routing_weights_buffer_id);
-        }
-        if (ownsCanonicalRouteReduction(params_.reduction_role))
-            contract.addOutput(params_.output_buffer_id);
-        return contract;
-    }
-
-    StageDumpInfo MoECanonicalRouteReduceStage::buildDumpInfoImpl() const
-    {
-        StageDumpInfo info;
-        const bool owns_reduction =
-            ownsCanonicalRouteReduction(params_.reduction_role);
-        const bool participates =
-            owns_reduction || params_.node_local_route_exchange;
-        const bool publishes_complete_canonical_bank =
-            owns_reduction && !params_.node_local_route_exchange &&
-            params_.external_route_source ==
-                MoEExternalCanonicalRouteSource::RootCanonicalRouteBank;
-        if (participates && params_.canonical_route_contributions)
-        {
-            info.addInput(
-                "canonical_route_contributions",
-                params_.canonical_route_contributions,
-                static_cast<size_t>(params_.seq_len * params_.top_k),
-                static_cast<size_t>(params_.d_model));
-
-            /* A mapped single-participant continuation materializes every
-             * returned route in this bank before the ordered fold. Publish a
-             * diagnostic output alias at that final boundary so parity sees
-             * the completed bank, not the local-only value emitted by the
-             * earlier expert stage. Node-local peer folding deliberately does
-             * not qualify: peer slots stream directly into the dense result
-             * and are not all resident in this tensor. */
-            if (publishes_complete_canonical_bank)
-            {
-                info.addOutput(
-                    "canonical_route_contributions",
-                    params_.canonical_route_contributions,
-                    static_cast<size_t>(params_.seq_len * params_.top_k),
-                    static_cast<size_t>(params_.d_model));
-            }
-        }
-        if (owns_reduction && params_.routing_weights &&
-            params_.canonical_route_arithmetic ==
-                MoECanonicalRouteArithmeticPolicy::
-                    UnweightedExpertRowThenOrderedFMA)
-        {
-            info.addInput(
-                "routing_weights",
-                params_.routing_weights,
-                params_.seq_len,
-                params_.top_k);
-        }
-        if (owns_reduction && params_.output)
-        {
-            info.addOutput(
-                "output",
-                params_.output,
-                params_.seq_len,
-                params_.d_model);
-        }
-        if (owns_reduction && pinned_route_evidence_views_)
-            pinned_route_evidence_views_->appendOutputs(info);
-        info.addScalarInt("seq_len", params_.seq_len);
-        info.addScalarInt("top_k", params_.top_k);
-        info.addScalarInt("d_model", params_.d_model);
-        info.addScalarInt(
-            "reduction_role",
-            static_cast<int>(params_.reduction_role));
-        info.addScalarInt(
-            "domain_route_assignment_capacity",
-            static_cast<int>(params_.domain_route_assignment.capacity));
-        info.addScalarInt(
-            "external_route_source",
-            static_cast<int>(params_.external_route_source));
-        info.addScalarBool("owns_reduction", owns_reduction);
-        return info;
-    }
-
-    // =========================================================================
-    // MoECanonicalRouteGatherStage
-    // =========================================================================
-
-    MoECanonicalRouteGatherStage::MoECanonicalRouteGatherStage(Params params)
-        : IComputeStage(params.device_id),
-          params_(std::move(params))
-    {
-    }
-
-    bool MoECanonicalRouteGatherStage::execute(IDeviceContext *ctx)
-    {
-        auto *const global_tp =
-            dynamic_cast<IGlobalTPContext *>(params_.tp_ctx);
-        if (!ctx || !params_.device_id.is_cpu() || !global_tp ||
-            !params_.packed_route_records || params_.seq_len <= 0 ||
-            params_.top_k <= 0 || params_.d_model <= 0 ||
-            params_.root_participant < 0 ||
-            params_.root_participant >= global_tp->degree() ||
-            global_tp->degree() <= 1)
-        {
-            LOG_ERROR("[MoECanonicalRouteGatherStage] Invalid rooted packed "
-                      "gather contract"
-                      << " ctx=" << (ctx != nullptr)
-                      << " device=" << params_.device_id.to_string()
-                      << " global_tp=" << (global_tp != nullptr)
-                      << " records="
-                      << (params_.packed_route_records != nullptr)
-                      << " seq_len=" << params_.seq_len
-                      << " top_k=" << params_.top_k
-                      << " d_model=" << params_.d_model
-                      << " root=" << params_.root_participant);
-            return false;
-        }
-
-        float *const records = params_.packed_route_records->mutable_data();
-        const size_t route_slot_count =
-            static_cast<size_t>(params_.seq_len) *
-            static_cast<size_t>(params_.top_k);
-        const size_t record_capacity =
-            canonical_moe_route_record::recordCapacity(
-                params_.packed_route_records->numel(),
-                params_.d_model);
-        const size_t local_record_count =
-            canonical_moe_route_record::readRecordCount(
-                records,
-                params_.packed_route_records->numel());
-        if (!records || record_capacity < route_slot_count ||
-            local_record_count > route_slot_count)
-        {
-            LOG_ERROR("[MoECanonicalRouteGatherStage] Packed publication "
-                      "capacity/count is invalid"
-                      << " stage="
-                      << (params_.stage_name.empty()
-                              ? "(unnamed)"
-                              : params_.stage_name)
-                      << " capacity=" << record_capacity
-                      << " local_records=" << local_record_count
-                      << " route_slots=" << route_slot_count);
-            return false;
-        }
-
-        const bool gather_timing_enabled =
-            PerfStatsCollector::isDomainEnabled(
-                "moe_canonical_publication");
-        const auto gather_start = gather_timing_enabled
-                                      ? PerfStatsCollector::Clock::now()
-                                      : PerfStatsCollector::Clock::time_point{};
-        size_t gathered_record_count = 0u;
-        if (!global_tp->gatherVariableFloatRecordsToRoot(
-                records,
-                local_record_count,
-                records,
-                route_slot_count,
-                canonical_moe_route_record::recordWidth(params_.d_model),
-                params_.root_participant,
-                gathered_record_count,
-                params_.stage_name))
-        {
-            LOG_ERROR("[MoECanonicalRouteGatherStage] Native packed rooted "
-                      "gather failed"
-                      << " stage="
-                      << (params_.stage_name.empty()
-                              ? "(unnamed)"
-                              : params_.stage_name)
-                      << " participant=" << global_tp->myIndex()
-                      << " root=" << params_.root_participant);
-            return false;
-        }
-        if (global_tp->myIndex() == params_.root_participant &&
-            (gathered_record_count > route_slot_count ||
-             !canonical_moe_route_record::writeRecordCount(
-                 records,
-                 params_.packed_route_records->numel(),
-                 gathered_record_count)))
-        {
-            LOG_ERROR("[MoECanonicalRouteGatherStage] Root could not publish "
-                      "the gathered packed-record count"
-                      << " gathered=" << gathered_record_count
-                      << " route_slots=" << route_slot_count);
-            return false;
-        }
-
-        const size_t local_elements =
-            local_record_count *
-            canonical_moe_route_record::recordWidth(params_.d_model);
-        const PerfStatsCollector::Tags tags{
-            {"stage",
-             params_.stage_name.empty() ? "unnamed" : params_.stage_name},
-            {"root", std::to_string(params_.root_participant)},
-            {"participant", std::to_string(global_tp->myIndex())},
-            {"degree", std::to_string(global_tp->degree())},
-            {"local_records", std::to_string(local_record_count)},
-            {"record_width",
-             std::to_string(
-                 canonical_moe_route_record::recordWidth(params_.d_model))}};
-        if (gather_timing_enabled)
-        {
-            const auto gather_finish = PerfStatsCollector::Clock::now();
-            const auto gather_ns =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    gather_finish - gather_start)
-                    .count();
-            PerfStatsCollector::recordTimingNs(
-                "moe_canonical_publication",
-                "cpu_packed_route_gather",
-                gather_ns > 0 ? static_cast<uint64_t>(gather_ns) : 0u,
-                params_.seq_len == 1 ? "decode" : "prefill",
-                params_.device_id.to_string(),
-                tags);
-        }
-        PerfStatsCollector::addCounter(
-            "moe_canonical_publication",
-            "cpu_packed_route_gather_calls",
-            1.0,
-            params_.seq_len == 1 ? "decode" : "prefill",
-            params_.device_id.to_string(),
-            tags);
-        PerfStatsCollector::addCounter(
-            "moe_canonical_publication",
-            "cpu_packed_route_gather_local_bytes",
-            static_cast<double>(local_elements * sizeof(float)),
-            params_.seq_len == 1 ? "decode" : "prefill",
-            params_.device_id.to_string(),
-            tags);
-        return true;
-    }
-
-    bool MoECanonicalRouteGatherStage::supportsBackend(
-        ComputeBackendType backend) const
-    {
-        return backend == ComputeBackendType::CPU;
-    }
-
-    StageBufferRequirements
-    MoECanonicalRouteGatherStage::getBufferRequirements() const
-    {
-        StageBufferRequirements reqs;
-        if (params_.packed_route_records)
-        {
-            reqs.addInout(
-                "packed_route_records",
-                params_.packed_route_records->shape(),
-                toBufferTensorType(
-                    params_.packed_route_records->native_type()));
-        }
-        return reqs;
-    }
-
-    StageBufferContract MoECanonicalRouteGatherStage::bufferContract() const
-    {
-        if (!params_.packed_route_records)
-            return {};
-        return StageBufferContract::build().addPreallocatedInOut(
-            params_.packed_route_records_buffer_id);
-    }
-
-    StageDumpInfo MoECanonicalRouteGatherStage::buildDumpInfoImpl() const
-    {
-        StageDumpInfo info;
-        if (params_.packed_route_records)
-        {
-            info.addInput(
-                "packed_route_records",
-                params_.packed_route_records,
-                params_.packed_route_records->rows(),
-                params_.packed_route_records->cols());
-        }
-        info.addScalarInt("seq_len", params_.seq_len);
-        info.addScalarInt("top_k", params_.top_k);
-        info.addScalarInt("d_model", params_.d_model);
-        info.addScalarInt("root_participant", params_.root_participant);
-        return info;
-    }
-
-    // =========================================================================
-    // MoECanonicalOutputBroadcastStage
-    // =========================================================================
-
-    MoECanonicalOutputBroadcastStage::
-        MoECanonicalOutputBroadcastStage(Params params)
-        : IComputeStage(params.device_id),
-          params_(std::move(params))
-    {
-    }
-
-    bool MoECanonicalOutputBroadcastStage::execute(IDeviceContext *ctx)
-    {
-        auto *const global_tp =
-            dynamic_cast<IGlobalTPContext *>(params_.tp_ctx);
-        if (!ctx || !params_.device_id.is_cpu() || !global_tp ||
-            !params_.output || params_.seq_len <= 0 ||
-            params_.d_model <= 0 || params_.root_participant < 0 ||
-            params_.root_participant >= global_tp->degree() ||
-            global_tp->degree() <= 1)
-        {
-            LOG_ERROR("[MoECanonicalOutputBroadcastStage] Invalid compact "
-                      "broadcast contract"
-                      << " ctx=" << (ctx != nullptr)
-                      << " device=" << params_.device_id.to_string()
-                      << " global_tp=" << (global_tp != nullptr)
-                      << " output=" << (params_.output != nullptr)
-                      << " seq_len=" << params_.seq_len
-                      << " d_model=" << params_.d_model
-                      << " root=" << params_.root_participant);
-            return false;
-        }
-        const size_t element_count =
-            static_cast<size_t>(params_.seq_len) *
-            static_cast<size_t>(params_.d_model);
-        const bool broadcast_timing_enabled =
-            PerfStatsCollector::isDomainEnabled(
-                "moe_canonical_publication");
-        const auto broadcast_start = broadcast_timing_enabled
-                                         ? PerfStatsCollector::Clock::now()
-                                         : PerfStatsCollector::Clock::time_point{};
-        if (!global_tp->broadcastFloatElements(
-                params_.output,
-                element_count,
-                params_.root_participant,
-                params_.stage_name))
-        {
-            LOG_ERROR("[MoECanonicalOutputBroadcastStage] Compact rooted "
-                      "broadcast failed"
-                      << " stage="
-                      << (params_.stage_name.empty()
-                              ? "(unnamed)"
-                              : params_.stage_name)
-                      << " participant=" << global_tp->myIndex()
-                      << " root=" << params_.root_participant);
-            return false;
-        }
-        const PerfStatsCollector::Tags broadcast_tags{
-            {"stage",
-             params_.stage_name.empty() ? "unnamed" : params_.stage_name},
-            {"root", std::to_string(params_.root_participant)},
-            {"participant", std::to_string(global_tp->myIndex())},
-            {"degree", std::to_string(global_tp->degree())},
-            {"bytes", std::to_string(element_count * sizeof(float))}};
-        if (broadcast_timing_enabled)
-        {
-            const auto broadcast_finish = PerfStatsCollector::Clock::now();
-            const auto broadcast_ns =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    broadcast_finish - broadcast_start)
-                    .count();
-            PerfStatsCollector::recordTimingNs(
-                "moe_canonical_publication",
-                "cpu_compact_output_broadcast",
-                broadcast_ns > 0
-                    ? static_cast<uint64_t>(broadcast_ns)
-                    : 0u,
-                params_.seq_len == 1 ? "decode" : "prefill",
-                params_.device_id.to_string(),
-                broadcast_tags);
-        }
-        PerfStatsCollector::addCounter(
-            "moe_canonical_publication",
-            "cpu_compact_output_broadcast_calls",
-            1.0,
-            params_.seq_len == 1 ? "decode" : "prefill",
-            params_.device_id.to_string(),
-            broadcast_tags);
-        return true;
-    }
-
-    bool MoECanonicalOutputBroadcastStage::supportsBackend(
-        ComputeBackendType backend) const
-    {
-        return backend == ComputeBackendType::CPU;
-    }
-
-    StageBufferRequirements
-    MoECanonicalOutputBroadcastStage::getBufferRequirements() const
-    {
-        StageBufferRequirements reqs;
-        if (params_.output)
-        {
-            reqs.addInout(
-                "output",
-                params_.output->shape(),
-                toBufferTensorType(params_.output->native_type()));
-        }
-        return reqs;
-    }
-
-    StageBufferContract
-    MoECanonicalOutputBroadcastStage::bufferContract() const
-    {
-        if (!params_.output)
-            return {};
-        return StageBufferContract::build().addPreallocatedInOut(
-            params_.output_buffer_id);
-    }
-
-    StageDumpInfo
-    MoECanonicalOutputBroadcastStage::buildDumpInfoImpl() const
-    {
-        StageDumpInfo info;
-        if (params_.output)
-        {
-            info.addOutput(
-                "output",
-                params_.output,
-                params_.seq_len,
-                params_.d_model);
-        }
-        info.addScalarInt("seq_len", params_.seq_len);
-        info.addScalarInt("d_model", params_.d_model);
-        info.addScalarInt("root_participant", params_.root_participant);
-        return info;
-    }
-
-    // =========================================================================
-    // MoESharedExpertRankBankPublishStage
-    // =========================================================================
-
-    MoESharedExpertRankBankPublishStage::
-        MoESharedExpertRankBankPublishStage(Params params)
-        : IComputeStage(params.device_id),
-          params_(std::move(params))
-    {
-    }
-
-    bool MoESharedExpertRankBankPublishStage::execute(
-        IDeviceContext *ctx)
-    {
-        if (!ctx || !params_.shared_output ||
-            !params_.canonical_publication || params_.seq_len <= 0 ||
-            params_.top_k <= 0 || params_.d_model <= 0 ||
-            params_.participant_count <= 0 ||
-            params_.participant_device_index < 0 ||
-            params_.participant_device_index >= params_.participant_count)
-        {
-            LOG_ERROR(
-                "[MoESharedExpertRankBankPublishStage] Invalid execution "
-                "contract device="
-                << params_.device_id.to_string()
-                << " seq_len=" << params_.seq_len
-                << " top_k=" << params_.top_k
-                << " d_model=" << params_.d_model
-                << " participant=" << params_.participant_device_index
-                << " participants=" << params_.participant_count);
-            return false;
-        }
-
-        if (!moe_kernel_)
-        {
-            owned_moe_kernel_ =
-                KernelFactory::createMoEKernel(params_.device_id);
-            moe_kernel_ = owned_moe_kernel_.get();
-        }
-        IMoEKernel *kernel = bindStageStream(moe_kernel_);
-        if (!kernel ||
-            !kernel->publishSharedExpertRankBank(
-                params_.shared_output,
-                params_.canonical_publication,
-                params_.seq_len,
-                params_.top_k,
-                params_.d_model,
-                params_.participant_device_index,
-                params_.participant_count,
-                reinterpret_cast<const int *>(
-                    params_.active_row_count_device)))
-        {
-            LOG_ERROR(
-                "[MoESharedExpertRankBankPublishStage] Device publication "
-                "failed device="
-                << params_.device_id.to_string()
-                << " participant=" << params_.participant_device_index
-                << " participants=" << params_.participant_count);
-            return false;
-        }
-
-        const StageGPUExecution execution = gpuExecution();
-        execution.publish(params_.canonical_publication);
-        return true;
-    }
-
-    bool MoESharedExpertRankBankPublishStage::supportsBackend(
-        ComputeBackendType backend) const
-    {
-        switch (backend)
-        {
-#if defined(HAVE_CUDA)
-        case ComputeBackendType::GPU_CUDA:
-            return true;
-#endif
-#if defined(HAVE_ROCM)
-        case ComputeBackendType::GPU_ROCM:
-            return true;
-#endif
-        default:
-            return false;
-        }
-    }
-
-    bool MoESharedExpertRankBankPublishStage::isGraphCapturable() const
-    {
-        return supportsGraphCaptureAfterLaunchPreparation() &&
-               moe_kernel_ != nullptr;
-    }
-
-    bool MoESharedExpertRankBankPublishStage::
-        supportsGraphCaptureAfterLaunchPreparation() const
-    {
-        return params_.device_id.is_gpu() && params_.shared_output &&
-               params_.canonical_publication && params_.seq_len > 0 &&
-               params_.top_k > 0 && params_.d_model > 0 &&
-               params_.participant_count > 0 &&
-               params_.participant_device_index >= 0 &&
-               params_.participant_device_index < params_.participant_count;
-    }
-
-    bool MoESharedExpertRankBankPublishStage::
-        supportsLazyPrefillGraphCapturePreflight() const
-    {
-        if (!supportsGraphCaptureAfterLaunchPreparation())
-            return false;
-        if (params_.device_id.is_cuda())
-            return supportsBackend(ComputeBackendType::GPU_CUDA);
-        if (params_.device_id.is_rocm())
-            return supportsBackend(ComputeBackendType::GPU_ROCM);
-        return false;
-    }
-
-    bool MoESharedExpertRankBankPublishStage::
-        supportsPaddedPrefillGraphCapturePreflight() const
-    {
-        return supportsLazyPrefillGraphCapturePreflight();
-    }
-
-    bool MoESharedExpertRankBankPublishStage::prepareGraphLaunch(
-        IDeviceContext *ctx,
-        void *stream)
-    {
-        (void)ctx;
-        if (!stream)
-        {
-            LOG_ERROR(
-                "[MoESharedExpertRankBankPublishStage] Graph preparation "
-                "requires the exact non-null producer stream");
-            return false;
-        }
-        setGPUStream(stream);
-        if (!moe_kernel_)
-        {
-            owned_moe_kernel_ =
-                KernelFactory::createMoEKernel(params_.device_id);
-            moe_kernel_ = owned_moe_kernel_.get();
-        }
-        return bindStageStream(moe_kernel_) != nullptr;
-    }
-
-    StageBufferRequirements
-    MoESharedExpertRankBankPublishStage::getBufferRequirements() const
-    {
-        StageBufferRequirements reqs;
-        if (params_.shared_output)
-        {
-            reqs.addInput(
-                "shared_output",
-                params_.shared_output->shape(),
-                toBufferTensorType(params_.shared_output->native_type()));
-        }
-        if (params_.canonical_publication)
-        {
-            reqs.addOutput(
-                "canonical_publication",
-                params_.canonical_publication->shape(),
-                toBufferTensorType(
-                    params_.canonical_publication->native_type()));
-        }
-        return reqs;
-    }
-
-    StageBufferContract
-    MoESharedExpertRankBankPublishStage::bufferContract() const
-    {
-        return StageBufferContract::build()
-            .addInput(params_.shared_output_buffer_id)
-            .addInOut(params_.canonical_publication_buffer_id);
-    }
-
-    StageDumpInfo
-    MoESharedExpertRankBankPublishStage::buildDumpInfoImpl() const
-    {
-        StageDumpInfo info;
-        if (params_.shared_output)
-        {
-            info.addInput(
-                "shared_output",
-                params_.shared_output,
-                params_.seq_len,
-                params_.d_model);
-        }
-        if (params_.canonical_publication)
-        {
-            info.addOutput(
-                "canonical_publication",
-                params_.canonical_publication,
-                static_cast<size_t>(params_.seq_len) *
-                    static_cast<size_t>(
-                        params_.top_k + params_.participant_count),
-                params_.d_model);
-        }
-        info.addScalarInt("seq_len", params_.seq_len);
-        info.addScalarInt("top_k", params_.top_k);
-        info.addScalarInt("d_model", params_.d_model);
-        info.addScalarInt(
-            "participant_device_index",
-            params_.participant_device_index);
-        info.addScalarInt("participant_count", params_.participant_count);
-        return info;
-    }
-
-    // =========================================================================
-    // MoECanonicalPublicationFinalizeStage
-    // =========================================================================
-
-    MoECanonicalPublicationFinalizeStage::
-        MoECanonicalPublicationFinalizeStage(Params params)
-        : IComputeStage(params.device_id),
-          params_(std::move(params))
-    {
-    }
-
-    bool MoECanonicalPublicationFinalizeStage::execute(
-        IDeviceContext *ctx)
-    {
-        if (!ctx || !params_.input || !params_.gate_inp ||
-            !params_.canonical_publication || !params_.routed_output ||
-            !params_.shared_output || !params_.combined_output ||
-            params_.seq_len <= 0 || params_.top_k <= 0 ||
-            params_.d_model <= 0 || params_.participant_count <= 0 ||
-            params_.participant_device_index < 0 ||
-            params_.participant_device_index >= params_.participant_count ||
-            params_.root_device_index < 0 ||
-            params_.root_device_index >= params_.participant_count)
-        {
-            LOG_ERROR(
-                "[MoECanonicalPublicationFinalizeStage] Invalid execution "
-                "contract device="
-                << params_.device_id.to_string()
-                << " seq_len=" << params_.seq_len
-                << " top_k=" << params_.top_k
-                << " d_model=" << params_.d_model
-                << " participant=" << params_.participant_device_index
-                << " root=" << params_.root_device_index
-                << " participants=" << params_.participant_count);
-            return false;
-        }
-
-        // The rooted reduction owns valid publication bytes only on this rank.
-        if (params_.participant_device_index != params_.root_device_index)
-            return true;
-
-        if (!moe_kernel_)
-        {
-            owned_moe_kernel_ =
-                KernelFactory::createMoEKernel(params_.device_id);
-            moe_kernel_ = owned_moe_kernel_.get();
-        }
-        IMoEKernel *kernel = bindStageStream(moe_kernel_);
-        if (!kernel ||
-            !kernel->finalizeCanonicalMoEPublication(
-                params_.input,
-                params_.gate_inp,
-                params_.canonical_publication,
-                params_.routed_output,
-                params_.shared_output,
-                params_.combined_output,
-                params_.seq_len,
-                params_.top_k,
-                params_.d_model,
-                params_.participant_count,
-                reinterpret_cast<const int *>(
-                    params_.active_row_count_device)))
-        {
-            LOG_ERROR(
-                "[MoECanonicalPublicationFinalizeStage] Device finalizer "
-                "failed device="
-                << params_.device_id.to_string()
-                << " root=" << params_.root_device_index);
-            return false;
-        }
-
-        const StageGPUExecution execution = gpuExecution();
-        execution.publish(params_.routed_output);
-        execution.publish(params_.shared_output);
-        execution.publish(params_.combined_output);
-        return true;
-    }
-
-    size_t MoECanonicalPublicationFinalizeStage::estimatedFlops() const
-    {
-        if (params_.participant_device_index != params_.root_device_index)
-            return 0;
-        const size_t rows = static_cast<size_t>(params_.seq_len);
-        const size_t columns = static_cast<size_t>(params_.d_model);
-        const size_t route_adds = static_cast<size_t>(
-            std::max(0, params_.top_k - 1));
-        const size_t rank_adds = static_cast<size_t>(
-            std::max(0, params_.participant_count - 1));
-        return rows * columns *
-               (size_t{4} + route_adds + rank_adds);
-    }
-
-    bool MoECanonicalPublicationFinalizeStage::supportsBackend(
-        ComputeBackendType backend) const
-    {
-        switch (backend)
-        {
-#if defined(HAVE_CUDA)
-        case ComputeBackendType::GPU_CUDA:
-            return true;
-#endif
-#if defined(HAVE_ROCM)
-        case ComputeBackendType::GPU_ROCM:
-            return true;
-#endif
-        default:
-            return false;
-        }
-    }
-
-    bool MoECanonicalPublicationFinalizeStage::isGraphCapturable() const
-    {
-        if (!supportsGraphCaptureAfterLaunchPreparation())
-            return false;
-        return params_.participant_device_index !=
-                   params_.root_device_index ||
-               moe_kernel_ != nullptr;
-    }
-
-    bool MoECanonicalPublicationFinalizeStage::
-        supportsGraphCaptureAfterLaunchPreparation() const
-    {
-        return params_.device_id.is_gpu() && params_.input &&
-               params_.gate_inp && params_.canonical_publication &&
-               params_.routed_output && params_.shared_output &&
-               params_.combined_output && params_.seq_len > 0 &&
-               params_.top_k > 0 && params_.d_model > 0 &&
-               params_.participant_count > 0 &&
-               params_.participant_device_index >= 0 &&
-               params_.participant_device_index < params_.participant_count &&
-               params_.root_device_index >= 0 &&
-               params_.root_device_index < params_.participant_count;
-    }
-
-    bool MoECanonicalPublicationFinalizeStage::
-        supportsLazyPrefillGraphCapturePreflight() const
-    {
-        if (!supportsGraphCaptureAfterLaunchPreparation())
-            return false;
-        if (params_.device_id.is_cuda())
-            return supportsBackend(ComputeBackendType::GPU_CUDA);
-        if (params_.device_id.is_rocm())
-            return supportsBackend(ComputeBackendType::GPU_ROCM);
-        return false;
-    }
-
-    bool MoECanonicalPublicationFinalizeStage::
-        supportsPaddedPrefillGraphCapturePreflight() const
-    {
-        return supportsLazyPrefillGraphCapturePreflight();
-    }
-
-    bool MoECanonicalPublicationFinalizeStage::prepareGraphLaunch(
-        IDeviceContext *ctx,
-        void *stream)
-    {
-        (void)ctx;
-        if (!stream)
-        {
-            LOG_ERROR(
-                "[MoECanonicalPublicationFinalizeStage] Graph preparation "
-                "requires the exact non-null producer stream");
-            return false;
-        }
-        setGPUStream(stream);
-        if (params_.participant_device_index != params_.root_device_index)
-            return true;
-        if (!moe_kernel_)
-        {
-            owned_moe_kernel_ =
-                KernelFactory::createMoEKernel(params_.device_id);
-            moe_kernel_ = owned_moe_kernel_.get();
-        }
-        return bindStageStream(moe_kernel_) != nullptr;
-    }
-
-    StageBufferRequirements
-    MoECanonicalPublicationFinalizeStage::getBufferRequirements() const
-    {
-        StageBufferRequirements reqs;
-        if (params_.participant_device_index != params_.root_device_index)
-            return reqs;
-        if (params_.input)
-        {
-            reqs.addInput(
-                "input",
-                params_.input->shape(),
-                toBufferTensorType(params_.input->native_type()));
-        }
-        if (params_.canonical_publication)
-        {
-            reqs.addInput(
-                "canonical_publication",
-                params_.canonical_publication->shape(),
-                toBufferTensorType(
-                    params_.canonical_publication->native_type()));
-        }
-        if (params_.routed_output)
-        {
-            reqs.addOutput(
-                "routed_output",
-                params_.routed_output->shape(),
-                toBufferTensorType(params_.routed_output->native_type()));
-        }
-        if (params_.shared_output)
-        {
-            reqs.addOutput(
-                "shared_output",
-                params_.shared_output->shape(),
-                toBufferTensorType(params_.shared_output->native_type()));
-        }
-        if (params_.combined_output)
-        {
-            reqs.addOutput(
-                "combined_output",
-                params_.combined_output->shape(),
-                toBufferTensorType(params_.combined_output->native_type()));
-        }
-        return reqs;
-    }
-
-    StageBufferContract
-    MoECanonicalPublicationFinalizeStage::bufferContract() const
-    {
-        if (params_.participant_device_index != params_.root_device_index)
-            return {};
-        return StageBufferContract::build()
-            .addInput(params_.input_buffer_id)
-            .addWeight(params_.gate_inp)
-            .addInput(params_.canonical_publication_buffer_id)
-            .addOutput(params_.routed_output_buffer_id)
-            .addOutput(params_.shared_output_buffer_id)
-            .addOutput(params_.combined_output_buffer_id);
-    }
-
-    StageDumpInfo
-    MoECanonicalPublicationFinalizeStage::buildDumpInfoImpl() const
-    {
-        StageDumpInfo info;
-        const bool owns_finalization =
-            params_.participant_device_index == params_.root_device_index;
-        if (owns_finalization && params_.input)
-        {
-            info.addInput(
-                "input", params_.input, params_.seq_len, params_.d_model);
-        }
-        if (owns_finalization && params_.gate_inp)
-            info.addWeight("gate_inp", params_.gate_inp);
-        if (owns_finalization && params_.canonical_publication)
-        {
-            info.addInput(
-                "canonical_publication",
-                params_.canonical_publication,
-                static_cast<size_t>(params_.seq_len) *
-                    static_cast<size_t>(
-                        params_.top_k + params_.participant_count),
-                params_.d_model);
-        }
-        if (owns_finalization && params_.routed_output)
-        {
-            info.addOutput(
-                "routed_output",
-                params_.routed_output,
-                params_.seq_len,
-                params_.d_model);
-        }
-        if (owns_finalization && params_.shared_output)
-        {
-            info.addOutput(
-                "shared_output",
-                params_.shared_output,
-                params_.seq_len,
-                params_.d_model);
-        }
-        if (owns_finalization && params_.combined_output)
-        {
-            info.addOutput(
-                "combined_output",
-                params_.combined_output,
-                params_.seq_len,
-                params_.d_model);
-        }
-        info.addScalarInt("seq_len", params_.seq_len);
-        info.addScalarInt("top_k", params_.top_k);
-        info.addScalarInt("d_model", params_.d_model);
-        info.addScalarInt(
-            "participant_device_index",
-            params_.participant_device_index);
-        info.addScalarInt("root_device_index", params_.root_device_index);
-        info.addScalarInt("participant_count", params_.participant_count);
-        info.addScalarBool("owns_finalization", owns_finalization);
-        return info;
-    }
-
 } // namespace llaminar2

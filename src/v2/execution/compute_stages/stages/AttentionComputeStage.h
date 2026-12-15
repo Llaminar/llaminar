@@ -25,6 +25,7 @@
 namespace llaminar2
 {
     // Forward declarations
+    class ActivationRotation;
     class ITensorAttention;
     class TurboQuantContext;
 
@@ -133,6 +134,15 @@ namespace llaminar2
         explicit AttentionComputeStage(Params params);
 
         WorkspaceRequirements getWorkspaceRequirements(int m, int n = 0, int k = 0) const override;
+        GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
+        {
+#ifdef HAVE_ROCM
+            if (params_.device_id.is_rocm())
+                return GraphLaunchPreparationPolicy::CaptureOnly;
+#endif
+            return GraphLaunchPreparationPolicy::None;
+        }
+        bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override;
 
         bool execute(IDeviceContext *ctx) override;
         ComputeStageType type() const override { return ComputeStageType::ATTENTION; }
@@ -246,6 +256,13 @@ namespace llaminar2
         IWorkspaceConsumer *getKernelAsWorkspaceConsumer() override;
 
     private:
+        /**
+         * @brief Resolve immutable native operands for admission/capture agreement.
+         * @return FP16 only for native half K and V without a read-time transform.
+         * Converted cache views and all other formats retain their ordinary policy.
+         */
+        TensorType nativePrefillKVFormat() const;
+
         Params params_;
 
         /** @return The one physical read policy used by execution and diagnostics. */

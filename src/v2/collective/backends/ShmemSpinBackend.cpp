@@ -3,32 +3,43 @@
  * @brief Shared-memory spin-wait collective backend implementation
  *
  * Fast-path allreduce for N-rank intra-node CPU tensor parallelism.
- * Uses POSIX shared memory + atomic epoch counters + AVX-512 reduction.
+ * Uses process-owned shared mmap files, atomic epoch counters and AVX-512 reduction.
+ * Large rooted gathers reuse the socket team for disjoint live payload copies;
+ * the original caller alone owns header/chunk epochs and slot-reuse authority.
+ * Abort is an absorbing shared epoch across every native publication.
  *
  * @author David Sanftenberg
  * @date April 2026
  */
 
 #include "ShmemSpinBackend.h"
+#include "utils/MPISessionSharedDirectory.h"
 #include "../CollectiveTimeoutPolicy.h"
 #include "../../utils/Assertions.h"
 #include "../../utils/CPUFeatures.h"
 #include "../../utils/DebugEnv.h"
 #include "../../utils/Logger.h"
+#include "../../utils/OpenMPUtils.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstring>    // memcpy
 #include <fcntl.h>    // O_CREAT, O_RDWR
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <limits>
 #include <mpi.h>
 #include <omp.h>
 #include <sstream>
-#include <sys/mman.h> // shm_open, mmap, munmap, shm_unlink
+#include <system_error>
+#include <sys/mman.h> // mmap, munmap
 #include <unistd.h>   // ftruncate, close
 
 namespace llaminar2
@@ -52,7 +63,7 @@ namespace llaminar2
             const uint64_t sequence = g_shmem_name_counter.fetch_add(1, std::memory_order_relaxed) + 1;
 
             std::ostringstream name;
-            name << "/llaminar_shmem_ar_u" << static_cast<unsigned long>(getuid())
+            name << "llaminar_shmem_ar_u" << static_cast<unsigned long>(getuid())
                  << "_d" << domain_id
                  << "_p" << static_cast<unsigned long>(getpid())
                  << "_t" << static_cast<unsigned long long>(now)
@@ -84,9 +95,10 @@ namespace llaminar2
     // =========================================================================
 
     ShmemSpinBackend::ShmemSpinBackend(int domain_id, int my_rank,
-                                       std::unique_ptr<UPICollectiveBackend> general_backend)
+                                       std::unique_ptr<UPICollectiveBackend> general_backend,
+                                       std::shared_ptr<PhysicalMemoryAuthority> original_memory)
         : domain_id_(domain_id), my_rank_(my_rank),
-          general_backend_(std::move(general_backend))
+          general_backend_(std::move(general_backend)), original_memory_(std::move(original_memory))
     {
         LOG_DEBUG("ShmemSpinBackend: Created for domain " << domain_id_
                                                           << " rank " << my_rank_);
@@ -162,7 +174,7 @@ namespace llaminar2
             }
         }
 
-        // Set up shared memory (requires working fallback for barriers)
+        // Set up shared memory (requires its actual construction communicator)
         if (!setupSharedMemory())
         {
             LOG_ERROR("ShmemSpinBackend::initialize - Failed to set up shared memory");
@@ -170,6 +182,8 @@ namespace llaminar2
         }
 
         my_epoch_ = 0;
+        has_deferred_slot_barrier_ = false;
+        next_double_buffer_slot_ = 0;
         abort_requested_.store(false, std::memory_order_release);
         initialized_ = true;
 
@@ -194,6 +208,8 @@ namespace llaminar2
         }
 
         initialized_ = false;
+        has_deferred_slot_barrier_ = false;
+        next_double_buffer_slot_ = 0;
         teardownSharedMemory();
 
         if (general_backend_)
@@ -222,9 +238,10 @@ namespace llaminar2
         // Rank 0 creates a fresh per-run segment with O_EXCL, broadcasts the
         // generated name, then unlinks it after every rank has mapped it. The
         // mapping stays alive through open file descriptors, while the name is
-        // removed from /dev/shm so failed or later runs cannot collide with it.
+        // removed after attachment; pre-unlink failures remain under the existing guardian root.
 
         arena_size_ = ShmemSpinArena::compute_size(num_ranks_);
+        arena_mapping_bytes_=original_memory_?ShmemSpinArena::allocationGeometry(num_ranks_).mapped_bytes:arena_size_;
 
         if (!general_backend_ || general_backend_->domainComm() == MPI_COMM_NULL)
         {
@@ -234,42 +251,49 @@ namespace llaminar2
         }
 
         MPI_Comm comm = general_backend_->domainComm();
+        try {
+            shared_directory_=discoverMPISharedDirectory(comm);
+            if(!shared_directory_)throw std::runtime_error("Owned shared backing requires llaminar_mpi_session around external mpirun");
+        } catch(const std::exception &error) { last_error_=error.what();return false; }
+        MPISessionOwner::SharedIdentity creator_identity{};
         int create_success = 1;
         int name_len = 0;
 
         if (my_rank_ == 0)
         {
-            for (int attempt = 0; attempt < kMaxCreateAttempts; ++attempt)
+            // Admission is exact and creator-only. Other original ranks borrow
+            // the same file pages; their mappings are not physical allocations.
+            if(original_memory_) {
+                try { arena_creator_claim_=original_memory_->claimNewAllocation(DeviceId::cpu(),
+                    PhysicalMemoryOwner::ActivationTransportStaging,arena_mapping_bytes_); }
+                catch(const std::exception &error) {last_error_=error.what();create_success=0;}
+            }
+            for (int attempt = 0; create_success && attempt < kMaxCreateAttempts; ++attempt)
             {
                 shm_name_ = makeUniqueShmemName(domain_id_);
-                shm_unlinked_ = false;
 
-                shm_fd_ = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-                if (shm_fd_ >= 0)
+                try {
+                    shared_file_=shared_directory_->createExclusive(shm_name_);
+                    creator_identity=shared_file_.identity();
                     break;
-
-                if (errno == EEXIST)
-                    continue;
-
-                last_error_ = "shm_open(create) failed for " + shm_name_ + ": " + std::string(strerror(errno));
-                break;
+                } catch(const std::system_error &error) {
+                    if(error.code().value()==EEXIST)continue;
+                    last_error_=error.what();break;
+                } catch(const std::exception &error) { last_error_=error.what();break; }
             }
 
-            if (shm_fd_ < 0)
+            if (shared_file_.descriptor() < 0)
             {
                 if (last_error_.empty())
-                    last_error_ = "shm_open(create) exhausted unique-name attempts";
+                    last_error_ = "owned shared file create exhausted unique-name attempts";
                 LOG_ERROR("ShmemSpinBackend::setupSharedMemory - " << last_error_);
                 create_success = 0;
             }
-            else if (ftruncate(shm_fd_, static_cast<off_t>(arena_size_)) != 0)
+            else if (ftruncate(shared_file_.descriptor(), static_cast<off_t>(arena_size_)) != 0)
             {
                 last_error_ = "ftruncate failed for " + shm_name_ + ": " + std::string(strerror(errno));
                 LOG_ERROR("ShmemSpinBackend::setupSharedMemory - " << last_error_);
-                close(shm_fd_);
-                shm_fd_ = -1;
-                shm_unlink(shm_name_.c_str());
-                shm_unlinked_ = true;
+                shared_file_={};
                 create_success = 0;
             }
 
@@ -298,30 +322,44 @@ namespace llaminar2
             shm_name_.assign(static_cast<size_t>(name_len), '\0');
         }
         MPI_Bcast(shm_name_.data(), name_len, MPI_CHAR, 0, comm);
+        std::array<std::uint64_t,4> creator={creator_identity.device,creator_identity.inode,creator_identity.uid,arena_size_};
+        if(MPI_Bcast(creator.data(),creator.size(),MPI_UINT64_T,0,comm)!=MPI_SUCCESS) {
+            last_error_="Cannot publish original shared arena identity/extent";teardownSharedMemory();return false;
+        }
+        creator_identity={creator[0],creator[1],creator[2]};
 
         if (my_rank_ != 0)
         {
-            shm_fd_ = shm_open(shm_name_.c_str(), O_RDWR, 0);
-            if (shm_fd_ < 0)
+            try {
+                if(creator[3]!=arena_size_)throw std::runtime_error("Shared arena creator extent disagrees with participants");
+                shared_file_=shared_directory_->openExisting(shm_name_,creator_identity,creator[3]);
+            } catch(const std::exception &error) { last_error_=error.what();shared_file_={}; }
+            if (shared_file_.descriptor() < 0)
             {
-                last_error_ = "shm_open(open) failed for " + shm_name_ + ": " + std::string(strerror(errno));
+                if(last_error_.empty())last_error_ = "owned shared file open failed for " + shm_name_;
                 LOG_ERROR("ShmemSpinBackend::setupSharedMemory - " << last_error_);
             }
         }
 
+        int authenticated=shared_file_.descriptor()>=0?1:0,all_authenticated=0;
+        if(authenticated)try { shared_file_.requireExtent(arena_size_); }
+            catch(const std::exception &error) {last_error_=error.what();authenticated=0;}
+        if(MPI_Allreduce(&authenticated,&all_authenticated,1,MPI_INT,MPI_MIN,comm)!=MPI_SUCCESS || !all_authenticated) {
+            if(last_error_.empty())last_error_="A peer rejected original shared arena identity/extent";
+            teardownSharedMemory();return false;
+        }
         void *ptr = MAP_FAILED;
-        if (shm_fd_ >= 0)
+        if (shared_file_.descriptor() >= 0)
         {
-            ptr = mmap(nullptr, arena_size_,
+            ptr = mmap(nullptr, arena_mapping_bytes_,
                        PROT_READ | PROT_WRITE, MAP_SHARED,
-                       shm_fd_, 0);
+                       shared_file_.descriptor(), 0);
 
             if (ptr == MAP_FAILED)
             {
                 last_error_ = "mmap failed for " + shm_name_ + ": " + std::string(strerror(errno));
                 LOG_ERROR("ShmemSpinBackend::setupSharedMemory - " << last_error_);
-                close(shm_fd_);
-                shm_fd_ = -1;
+                shared_file_={};
             }
             else
             {
@@ -381,23 +419,19 @@ namespace llaminar2
         /* `initialize()` promises that the public name is gone on return, not
          * merely that every participant has mapped the segment.  Without the
          * publication below, a non-root rank can leave this method while rank
-         * zero is still between the preceding barrier and `shm_unlink()`.  A
+         * zero is still between the preceding barrier and `typed unlink()`.  A
          * root-authored broadcast is the exact construction edge: observing a
          * successful value proves that unlink already completed, while all
          * open descriptors and mappings continue to own the anonymous object. */
         int unlink_success = 1;
         if (my_rank_ == 0)
         {
-            if (shm_unlink(shm_name_.c_str()) == 0 || errno == ENOENT)
-            {
-                shm_unlinked_ = true;
-            }
-            else
-            {
+            try { shared_file_.unlink(); }
+            catch(const std::exception &error) {
                 unlink_success = 0;
                 last_error_ =
-                    "shm_unlink failed after every rank mapped " +
-                    shm_name_ + ": " + std::string(strerror(errno));
+                    "owned shared name unlink failed after every rank mapped " +
+                    shm_name_ + ": " + error.what();
             }
         }
         if (MPI_Bcast(&unlink_success, 1, MPI_INT, 0, comm) != MPI_SUCCESS)
@@ -428,35 +462,35 @@ namespace llaminar2
         return true;
     }
 
+    bool ShmemSpinBackend::closeOriginalExpertMapping() noexcept {
+        if(!original_memory_)return false;
+        if(original_expert_mapping_closed_)return true;
+        if(arena_ && munmap(arena_,arena_mapping_bytes_)!=0)return false;
+        arena_=nullptr;original_expert_mapping_closed_=true;
+        return true;
+    }
+    void ShmemSpinBackend::retireOriginalExpertBacking() {
+        if(!original_memory_ || !original_expert_mapping_closed_)
+            throw std::logic_error("Original shared arena backing cannot retire before exact local unmap");
+        if(original_expert_backing_retired_)return;
+        shared_file_={};shared_directory_.reset();arena_creator_claim_={};shm_name_.clear();
+        original_expert_backing_retired_=true;
+    }
+
     void ShmemSpinBackend::teardownSharedMemory()
     {
         if (arena_)
         {
-            munmap(arena_, arena_size_);
+            if(munmap(arena_, arena_mapping_bytes_)!=0)std::terminate();
             arena_ = nullptr;
         }
 
-        if (shm_fd_ >= 0)
-        {
-            close(shm_fd_);
-            shm_fd_ = -1;
-        }
-
-        // Rank 0 normally unlinks immediately after all ranks map the segment.
-        // Retry here only for failures that occurred before that point.
-        if (my_rank_ == 0 && !shm_name_.empty() && !shm_unlinked_)
-        {
-            if (shm_unlink(shm_name_.c_str()) == 0 || errno == ENOENT)
-            {
-                shm_unlinked_ = true;
-            }
-            else
-            {
-                LOG_WARN("ShmemSpinBackend::teardownSharedMemory - shm_unlink(" << shm_name_
-                                                                                 << ") failed: " << strerror(errno));
-            }
-        }
-
+        // The typed file owns its descriptor and validates exact name/inode
+        // before creator cleanup. A replaced entry is retained for the ancestor,
+        // never deleted as though it were the original arena.
+        shared_file_={};
+        shared_directory_.reset();
+        arena_creator_claim_={};
         shm_name_.clear();
     }
 
@@ -484,15 +518,86 @@ namespace llaminar2
         }
     }
 
+    bool ShmemSpinBackend::publishNextEpoch()
+    {
+        if (abort_requested_.load(std::memory_order_acquire))
+        {
+            last_error_ = "local abort rejects shared-memory epoch publication";
+            abort();
+            return false;
+        }
+        // The reserved terminal epoch cannot be reached by normal progression.
+        if (my_epoch_ >= kAbortEpoch - 1u)
+        {
+            last_error_ = "shared-memory epoch exhausted before publication";
+            abort();
+            return false;
+        }
+        uint64_t expected = my_epoch_;
+        const uint64_t next = expected + 1u;
+        if (!arena_->epoch_at(my_rank_)->epoch.compare_exchange_strong(
+                expected, next, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            last_error_ = expected == kAbortEpoch
+                ? "shared-memory abort witness rejects epoch publication"
+                : "shared-memory epoch changed outside its original protocol owner";
+            abort();
+            return false;
+        }
+        my_epoch_ = next;
+        // Abort may have won immediately after the successful CAS. It already
+        // owns the shared marker; never clear it or report this phase completed.
+        if (abort_requested_.load(std::memory_order_acquire))
+        {
+            last_error_ = "local abort interrupted shared-memory epoch publication";
+            abort();
+            return false;
+        }
+        return true;
+    }
+
     bool ShmemSpinBackend::waitForPeerEpoch(int peer_rank, uint64_t target_epoch, const char *phase, size_t count)
     {
+        // Fast path: observe ready peer epochs without paying steady_clock::now() or
+        // reading timeout policy when the peer already published (common in tight TP2 decode).
+        const auto &peer_atomic = arena_->epoch_at(peer_rank)->epoch;
+        for (int quick = 0; quick < 64; ++quick)
+        {
+            const uint64_t peer_epoch = peer_atomic.load(std::memory_order_acquire);
+            if (__builtin_expect(peer_epoch >= target_epoch, 1))
+            {
+                if (__builtin_expect(peer_epoch == kAbortEpoch, 0))
+                    break;
+                if (__builtin_expect(abort_requested_.load(std::memory_order_acquire), 0))
+                    break;
+                return true;
+            }
+            if (quick >= 2)
+            {
+#if defined(__x86_64__) || defined(__i386__)
+                _mm_pause();
+#elif defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+            }
+        }
+
         const int timeout_ms = shmemSpinTimeoutMs();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         uint64_t spins = 0;
 
         while (true)
         {
-            const uint64_t peer_epoch = arena_->epoch_at(peer_rank)->epoch.load(std::memory_order_acquire);
+            if (abort_requested_.load(std::memory_order_acquire))
+            {
+                last_error_ = "ShmemSpinBackend abort requested while waiting for peer rank " +
+                              std::to_string(peer_rank) + " to reach epoch " + std::to_string(target_epoch) +
+                              " while " + phase;
+                LOG_ERROR("ShmemSpinBackend - " << last_error_);
+                abort();
+                return false;
+            }
+            const uint64_t peer_epoch = peer_atomic.load(std::memory_order_acquire);
             if (peer_epoch == kAbortEpoch)
             {
                 last_error_ = "peer rank " + std::to_string(peer_rank) +
@@ -503,15 +608,11 @@ namespace llaminar2
                 return false;
             }
             if (peer_epoch >= target_epoch)
-                return true;
-            if (abort_requested_.load(std::memory_order_acquire))
             {
-                last_error_ = "ShmemSpinBackend abort requested while waiting for peer rank " +
-                              std::to_string(peer_rank) + " to reach epoch " + std::to_string(target_epoch) +
-                              " while " + phase;
-                LOG_ERROR("ShmemSpinBackend - " << last_error_);
-                abort();
-                return false;
+                // A ready peer does not cancel an abort observed on this rank.
+                if (abort_requested_.load(std::memory_order_acquire))
+                    continue;
+                return true;
             }
             if (timeout_ms > 0 && (++spins & 0x3fffU) == 0 && std::chrono::steady_clock::now() >= deadline)
             {
@@ -529,8 +630,30 @@ namespace llaminar2
                 MPI_Abort(MPI_COMM_WORLD, 1);
                 return false;
             }
+#if defined(__x86_64__) || defined(__i386__)
             _mm_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#endif
         }
+    }
+
+    bool ShmemSpinBackend::drainDeferredSlotBarrier(const char *phase)
+    {
+        if (!has_deferred_slot_barrier_)
+            return true;
+        if (!publishNextEpoch())
+            return false;
+        for (int rank = 0; rank < num_ranks_; ++rank)
+        {
+            if (rank == my_rank_)
+                continue;
+            if (!waitForPeerEpoch(rank, my_epoch_, phase, 0))
+                return false;
+        }
+        has_deferred_slot_barrier_ = false;
+        next_double_buffer_slot_ = 0;
+        return true;
     }
 
     // =========================================================================
@@ -553,8 +676,8 @@ namespace llaminar2
         }
 
         // The native SUM path is total over payload size. Large tensors are
-        // reduced in bounded chunks so geometry never selects a different
-        // protocol merely because it crossed an arena-size threshold.
+        // reduced in bounded double-buffered half-arena slots so every chunk
+        // requires only one cross-socket barrier (no trailing release barrier).
         if (usesSharedMemoryAllreduce(count, dtype, op))
         {
             // Element size depends on dtype; the support predicate admits only
@@ -582,13 +705,12 @@ namespace llaminar2
                 return false;
             }
 
+            constexpr size_t kSlotElements = ShmemSpinArena::DOUBLE_BUFFER_SLOT_CAPACITY;
             auto *payload = static_cast<std::byte *>(buffer);
             const auto publish_epoch = [&](const char *phase,
                                            size_t chunk_count) {
-                ++my_epoch_;
-                arena_->epoch_at(my_rank_)->epoch.store(
-                    my_epoch_,
-                    std::memory_order_release);
+                if (!publishNextEpoch())
+                    return false;
                 for (int rank = 0; rank < num_ranks_; ++rank)
                 {
                     if (rank == my_rank_)
@@ -607,6 +729,7 @@ namespace llaminar2
 
             const auto reduce_range = [&](
                                           void *chunk_output,
+                                          uint64_t slot,
                                           size_t range_begin,
                                           size_t range_count) {
                 switch (dtype)
@@ -614,17 +737,19 @@ namespace llaminar2
                 case CollectiveDataType::FLOAT32:
                 {
                     auto *out = static_cast<float *>(chunk_output) + range_begin;
-                    reduce(
-                        out,
-                        arena_->buffer_at(0) + range_begin,
-                        arena_->buffer_at(1) + range_begin,
-                        range_count);
+                    const float *buf0 = (my_rank_ == 0)
+                        ? out
+                        : (arena_->double_buffer_slot_at(0, slot) + range_begin);
+                    const float *buf1 = (my_rank_ == 1)
+                        ? out
+                        : (arena_->double_buffer_slot_at(1, slot) + range_begin);
+                    reduce(out, buf0, buf1, range_count);
                     for (int rank = 2; rank < num_ranks_; ++rank)
                     {
                         reduce(
                             out,
                             out,
-                            arena_->buffer_at(rank) + range_begin,
+                            arena_->double_buffer_slot_at(rank, slot) + range_begin,
                             range_count);
                     }
                     return;
@@ -633,14 +758,14 @@ namespace llaminar2
                 {
                     auto *out = static_cast<uint16_t *>(chunk_output) + range_begin;
                     const auto *buffer0 =
-                        reinterpret_cast<const uint16_t *>(arena_->buffer_at(0)) + range_begin;
+                        reinterpret_cast<const uint16_t *>(arena_->double_buffer_slot_at(0, slot)) + range_begin;
                     const auto *buffer1 =
-                        reinterpret_cast<const uint16_t *>(arena_->buffer_at(1)) + range_begin;
+                        reinterpret_cast<const uint16_t *>(arena_->double_buffer_slot_at(1, slot)) + range_begin;
                     reduce_fp16(out, buffer0, buffer1, range_count);
                     for (int rank = 2; rank < num_ranks_; ++rank)
                     {
                         const auto *rank_buffer =
-                            reinterpret_cast<const uint16_t *>(arena_->buffer_at(rank)) + range_begin;
+                            reinterpret_cast<const uint16_t *>(arena_->double_buffer_slot_at(rank, slot)) + range_begin;
                         reduce_fp16(out, out, rank_buffer, range_count);
                     }
                     return;
@@ -649,14 +774,14 @@ namespace llaminar2
                 {
                     auto *out = static_cast<uint16_t *>(chunk_output) + range_begin;
                     const auto *buffer0 =
-                        reinterpret_cast<const uint16_t *>(arena_->buffer_at(0)) + range_begin;
+                        reinterpret_cast<const uint16_t *>(arena_->double_buffer_slot_at(0, slot)) + range_begin;
                     const auto *buffer1 =
-                        reinterpret_cast<const uint16_t *>(arena_->buffer_at(1)) + range_begin;
+                        reinterpret_cast<const uint16_t *>(arena_->double_buffer_slot_at(1, slot)) + range_begin;
                     reduce_bf16(out, buffer0, buffer1, range_count);
                     for (int rank = 2; rank < num_ranks_; ++rank)
                     {
                         const auto *rank_buffer =
-                            reinterpret_cast<const uint16_t *>(arena_->buffer_at(rank)) + range_begin;
+                            reinterpret_cast<const uint16_t *>(arena_->double_buffer_slot_at(rank, slot)) + range_begin;
                         reduce_bf16(out, out, rank_buffer, range_count);
                     }
                     return;
@@ -668,40 +793,48 @@ namespace llaminar2
             };
 
             constexpr size_t kParallelThresholdElements = 64u * 1024u;
-            constexpr size_t kWorkSliceElements = 16u * 1024u;
             const bool parallelize =
                 count >= kParallelThresholdElements && omp_in_parallel() == 0;
 
             if (parallelize)
             {
                 bool protocol_ok = true;
-#pragma omp parallel shared(payload, protocol_ok)
+                uint64_t slot = next_double_buffer_slot_;
+::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel shared(payload, protocol_ok, slot)
                 {
+                    const int tid = omp_get_thread_num();
+                    const int nt = std::max(1, omp_get_num_threads());
                     for (size_t chunk_offset = 0;
                          chunk_offset < count && protocol_ok;)
                     {
                         const size_t chunk_count = std::min(
-                            ShmemSpinArena::CHUNK_CAPACITY,
+                            kSlotElements,
                             count - chunk_offset);
+                        const uint64_t cur_slot = slot;
                         void *chunk_output = payload + chunk_offset * elem_size;
-                        const size_t work_slices =
-                            (chunk_count + kWorkSliceElements - 1u) /
-                            kWorkSliceElements;
+                        // Partition chunk_count directly across the active team in 16-element
+                        // vector-aligned contiguous slices so every worker gets balanced work
+                        // (eliminating the 32-slice on 28-core 2x tail imbalance in prefill).
+                        const size_t total_vecs = (chunk_count + 15u) / 16u;
+                        const size_t range_begin = std::min(
+                            chunk_count,
+                            ((static_cast<size_t>(tid) * total_vecs) / static_cast<size_t>(nt)) * 16u);
+                        const size_t range_end = std::min(
+                            chunk_count,
+                            ((static_cast<size_t>(tid + 1) * total_vecs) / static_cast<size_t>(nt)) * 16u);
+                        const size_t range_count = (range_end > range_begin) ? (range_end - range_begin) : 0u;
 
-#pragma omp for schedule(static)
-                        for (size_t slice = 0; slice < work_slices; ++slice)
+                        if (range_count > 0u)
                         {
-                            const size_t range_begin = slice * kWorkSliceElements;
-                            const size_t range_count = std::min(
-                                kWorkSliceElements,
-                                chunk_count - range_begin);
                             std::memcpy(
-                                reinterpret_cast<std::byte *>(arena_->buffer_at(my_rank_)) +
+                                reinterpret_cast<std::byte *>(arena_->double_buffer_slot_at(my_rank_, cur_slot)) +
                                     range_begin * elem_size,
                                 static_cast<std::byte *>(chunk_output) +
                                     range_begin * elem_size,
                                 range_count * elem_size);
                         }
+#pragma omp barrier
 
 #pragma omp master
                         {
@@ -711,31 +844,22 @@ namespace llaminar2
                         }
 #pragma omp barrier
 
-                        if (protocol_ok)
+                        if (protocol_ok && range_count > 0u)
                         {
-#pragma omp for schedule(static)
-                            for (size_t slice = 0; slice < work_slices; ++slice)
-                            {
-                                const size_t range_begin = slice * kWorkSliceElements;
-                                const size_t range_count = std::min(
-                                    kWorkSliceElements,
-                                    chunk_count - range_begin);
-                                reduce_range(
-                                    chunk_output,
-                                    range_begin,
-                                    range_count);
-                            }
+                            reduce_range(
+                                chunk_output,
+                                cur_slot,
+                                range_begin,
+                                range_count);
                         }
+#pragma omp barrier
 
-                        // No participant may overwrite its sole staging buffer
-                        // until every peer has completed the reduction reads.
 #pragma omp master
                         {
                             if (protocol_ok)
                             {
-                                protocol_ok = publish_epoch(
-                                    "leaving parallel chunked allreduce",
-                                    chunk_count);
+                                slot ^= 1u;
+                                has_deferred_slot_barrier_ = true;
                             }
                         }
 #pragma omp barrier
@@ -743,18 +867,20 @@ namespace llaminar2
                         chunk_offset += chunk_count;
                     }
                 }
-
+                if (protocol_ok)
+                    next_double_buffer_slot_ = slot;
                 return protocol_ok;
             }
 
             for (size_t chunk_offset = 0; chunk_offset < count;)
             {
                 const size_t chunk_count = std::min(
-                    ShmemSpinArena::CHUNK_CAPACITY,
+                    kSlotElements,
                     count - chunk_offset);
+                const uint64_t cur_slot = next_double_buffer_slot_;
                 void *chunk_output = payload + chunk_offset * elem_size;
                 std::memcpy(
-                    arena_->buffer_at(my_rank_),
+                    arena_->double_buffer_slot_at(my_rank_, cur_slot),
                     chunk_output,
                     chunk_count * elem_size);
                 if (!publish_epoch(
@@ -762,11 +888,24 @@ namespace llaminar2
                         chunk_count))
                     return false;
 
-                reduce_range(chunk_output, 0, chunk_count);
-                if (!publish_epoch(
-                        "leaving chunked allreduce",
-                        chunk_count))
-                    return false;
+                // For FP32 allreduce on rank 0 or rank 1, chunk_output already holds this rank's
+                // exact payload in L1d; reading it directly instead of re-reading our shared-memory
+                // staging slot preserves identical rank-0 + rank-1 operand order while halving reads.
+                if (dtype == CollectiveDataType::FLOAT32 && (my_rank_ == 0 || my_rank_ == 1))
+                {
+                    auto *out = static_cast<float *>(chunk_output);
+                    const float *buf0 = (my_rank_ == 0) ? out : arena_->double_buffer_slot_at(0, cur_slot);
+                    const float *buf1 = (my_rank_ == 1) ? out : arena_->double_buffer_slot_at(1, cur_slot);
+                    reduce(out, buf0, buf1, chunk_count);
+                    for (int rank = 2; rank < num_ranks_; ++rank)
+                        reduce(out, out, arena_->double_buffer_slot_at(rank, cur_slot), chunk_count);
+                }
+                else
+                {
+                    reduce_range(chunk_output, cur_slot, 0, chunk_count);
+                }
+                next_double_buffer_slot_ = cur_slot ^ 1u;
+                has_deferred_slot_barrier_ = true;
                 chunk_offset += chunk_count;
             }
             return true;
@@ -785,6 +924,222 @@ namespace llaminar2
     bool ShmemSpinBackend::allgather(const void *send_buf, void *recv_buf,
                                      size_t send_count, CollectiveDataType dtype)
     {
+        if (abort_requested_.load(std::memory_order_acquire))
+        {
+            last_error_ = "ShmemSpinBackend abort has been requested";
+            return false;
+        }
+        const size_t elem_size = collectiveElementSize(dtype);
+        if (initialized_ && arena_ && elem_size > 0u)
+        {
+            if (send_count == 0u)
+                return true;
+            if (!send_buf || !recv_buf ||
+                send_count > std::numeric_limits<size_t>::max() / elem_size)
+            {
+                last_error_ = "invalid native shared-memory allgather contract";
+                LOG_ERROR("ShmemSpinBackend::allgather - " << last_error_);
+                return false;
+            }
+            const size_t total_send_bytes = send_count * elem_size;
+            if (num_ranks_ == 1)
+            {
+                if (recv_buf != send_buf)
+                    std::memcpy(recv_buf, send_buf, total_send_bytes);
+                return true;
+            }
+            constexpr size_t kArenaBytes = ShmemSpinArena::CHUNK_CAPACITY * sizeof(float);
+            constexpr size_t kSlotBytes = ShmemSpinArena::DOUBLE_BUFFER_SLOT_CAPACITY * sizeof(float);
+            constexpr size_t kParallelThresholdBytes = 128u * 1024u;
+            constexpr size_t kWorkSliceBytes = 32u * 1024u;
+            const auto *src = static_cast<const std::byte *>(send_buf);
+            auto *dst = static_cast<std::byte *>(recv_buf);
+
+            const auto publish_epoch = [&](const char *phase, size_t chunk_bytes) {
+                if (!publishNextEpoch())
+                    return false;
+                for (int rank = 0; rank < num_ranks_; ++rank)
+                {
+                    if (rank == my_rank_)
+                        continue;
+                    if (!waitForPeerEpoch(rank, my_epoch_, phase, chunk_bytes))
+                        return false;
+                }
+                return true;
+            };
+
+            const bool in_team = ::llaminar::v2::inLexicalWorkshare();
+            const bool parallelize =
+                total_send_bytes * static_cast<size_t>(num_ranks_) >= kParallelThresholdBytes &&
+                (in_team || omp_get_max_threads() > 1);
+
+            // Fast single-barrier double-buffered path when each rank's payload fits in one
+            // half-arena slot (<= 2 MiB, e.g. LM-head vocabulary allgather). Shares the exact
+            // alternating-slot invariant with allreduce so no drain or trailing barrier is needed.
+            if (total_send_bytes <= kSlotBytes)
+            {
+                const uint64_t cur_slot = next_double_buffer_slot_;
+                if (parallelize)
+                {
+                    // Use member-safe shared protocol status via atomic when invoked collectively
+                    // by every thread of a retained OpenMP team (zero fork/join).
+                    const size_t send_slices = (total_send_bytes + kWorkSliceBytes - 1u) / kWorkSliceBytes;
+                    const size_t total_recv_slices = send_slices * static_cast<size_t>(num_ranks_);
+                    auto *my_staging = reinterpret_cast<std::byte *>(
+                        arena_->double_buffer_slot_at(my_rank_, cur_slot));
+                    auto run_slot_allgather = [&]() {
+#pragma omp for schedule(static)
+                        for (size_t s = 0u; s < send_slices; ++s)
+                        {
+                            const size_t off = s * kWorkSliceBytes;
+                            const size_t len = std::min(kWorkSliceBytes, total_send_bytes - off);
+                            std::memcpy(my_staging + off, src + off, len);
+                        }
+#pragma omp master
+                        {
+                            const bool ok = publish_epoch("entering double-buffered parallel allgather", total_send_bytes);
+                            if (ok)
+                            {
+                                next_double_buffer_slot_ = cur_slot ^ 1u;
+                                has_deferred_slot_barrier_ = true;
+                            }
+                            in_team_allgather_ok_.store(ok, std::memory_order_release);
+                        }
+#pragma omp barrier
+                        if (in_team_allgather_ok_.load(std::memory_order_acquire))
+                        {
+#pragma omp for schedule(static)
+                            for (size_t task = 0u; task < total_recv_slices; ++task)
+                            {
+                                const int rank = static_cast<int>(task / send_slices);
+                                const size_t s = task % send_slices;
+                                const size_t off = s * kWorkSliceBytes;
+                                const size_t len = std::min(kWorkSliceBytes, total_send_bytes - off);
+                                const auto *peer_staging = reinterpret_cast<const std::byte *>(
+                                    arena_->double_buffer_slot_at(rank, cur_slot));
+                                std::memcpy(
+                                    dst + static_cast<size_t>(rank) * total_send_bytes + off,
+                                    peer_staging + off, len);
+                            }
+                        }
+                    };
+                    OMP_WORKSHARE_REGION(run_slot_allgather);
+                    return in_team_allgather_ok_.load(std::memory_order_acquire);
+                }
+                else
+                {
+                    if (in_team)
+                    {
+#pragma omp master
+                        {
+                            std::memcpy(arena_->double_buffer_slot_at(my_rank_, cur_slot), src, total_send_bytes);
+                            const bool ok = publish_epoch("entering double-buffered allgather", total_send_bytes);
+                            if (ok)
+                            {
+                                for (int rank = 0; rank < num_ranks_; ++rank)
+                                {
+                                    std::memcpy(
+                                        dst + static_cast<size_t>(rank) * total_send_bytes,
+                                        arena_->double_buffer_slot_at(rank, cur_slot),
+                                        total_send_bytes);
+                                }
+                                next_double_buffer_slot_ = cur_slot ^ 1u;
+                                has_deferred_slot_barrier_ = true;
+                            }
+                            in_team_allgather_ok_.store(ok, std::memory_order_release);
+                        }
+#pragma omp barrier
+                        return in_team_allgather_ok_.load(std::memory_order_acquire);
+                    }
+                    bool protocol_ok = true;
+                    std::memcpy(arena_->double_buffer_slot_at(my_rank_, cur_slot), src, total_send_bytes);
+                    protocol_ok = publish_epoch("entering double-buffered allgather", total_send_bytes);
+                    if (protocol_ok)
+                    {
+                        for (int rank = 0; rank < num_ranks_; ++rank)
+                        {
+                            std::memcpy(
+                                dst + static_cast<size_t>(rank) * total_send_bytes,
+                                arena_->double_buffer_slot_at(rank, cur_slot),
+                                total_send_bytes);
+                        }
+                        next_double_buffer_slot_ = cur_slot ^ 1u;
+                        has_deferred_slot_barrier_ = true;
+                    }
+                    return protocol_ok;
+                }
+            }
+
+            if (!drainDeferredSlotBarrier("draining deferred slot before multi-chunk native allgather"))
+                return false;
+
+            if (parallelize)
+            {
+                bool protocol_ok = true;
+                auto run_allgather = [&]() {
+                    for (size_t byte_offset = 0u; byte_offset < total_send_bytes && protocol_ok;)
+                    {
+                        const size_t chunk_bytes = std::min(kArenaBytes, total_send_bytes - byte_offset);
+                        const size_t send_slices = (chunk_bytes + kWorkSliceBytes - 1u) / kWorkSliceBytes;
+                        auto *my_staging = reinterpret_cast<std::byte *>(arena_->buffer_at(my_rank_));
+#pragma omp for schedule(static)
+                        for (size_t s = 0u; s < send_slices; ++s)
+                        {
+                            const size_t off = s * kWorkSliceBytes;
+                            const size_t len = std::min(kWorkSliceBytes, chunk_bytes - off);
+                            std::memcpy(my_staging + off, src + byte_offset + off, len);
+                        }
+#pragma omp master
+                        {
+                            protocol_ok = publish_epoch("entering parallel native allgather", chunk_bytes);
+                        }
+#pragma omp barrier
+                        if (!protocol_ok)
+                            break;
+                        const size_t total_recv_slices = send_slices * static_cast<size_t>(num_ranks_);
+#pragma omp for schedule(static)
+                        for (size_t task = 0u; task < total_recv_slices; ++task)
+                        {
+                            const int rank = static_cast<int>(task / send_slices);
+                            const size_t s = task % send_slices;
+                            const size_t off = s * kWorkSliceBytes;
+                            const size_t len = std::min(kWorkSliceBytes, chunk_bytes - off);
+                            const auto *peer_staging = reinterpret_cast<const std::byte *>(arena_->buffer_at(rank));
+                            std::memcpy(
+                                dst + static_cast<size_t>(rank) * total_send_bytes + byte_offset + off,
+                                peer_staging + off, len);
+                        }
+#pragma omp master
+                        {
+                            protocol_ok = publish_epoch("leaving parallel native allgather", chunk_bytes);
+                        }
+#pragma omp barrier
+                        byte_offset += chunk_bytes;
+                    }
+                };
+                OMP_WORKSHARE_REGION(run_allgather);
+                return protocol_ok;
+            }
+
+            for (size_t byte_offset = 0u; byte_offset < total_send_bytes;)
+            {
+                const size_t chunk_bytes = std::min(kArenaBytes, total_send_bytes - byte_offset);
+                std::memcpy(arena_->buffer_at(my_rank_), src + byte_offset, chunk_bytes);
+                if (!publish_epoch("entering native allgather", chunk_bytes))
+                    return false;
+                for (int rank = 0; rank < num_ranks_; ++rank)
+                {
+                    std::memcpy(
+                        dst + static_cast<size_t>(rank) * total_send_bytes + byte_offset,
+                        arena_->buffer_at(rank),
+                        chunk_bytes);
+                }
+                if (!publish_epoch("leaving native allgather", chunk_bytes))
+                    return false;
+                byte_offset += chunk_bytes;
+            }
+            return true;
+        }
         if (general_backend_)
         {
             return general_backend_->allgather(send_buf, recv_buf, send_count, dtype);
@@ -821,15 +1176,25 @@ namespace llaminar2
     }
 
     bool ShmemSpinBackend::gatherVariableFloatRecordsToRoot(
+        const float *local, size_t count, float *root, size_t capacity, size_t width,
+        int root_rank, size_t &gathered) {
+        return gatherVariableFloatRecordsToRoot(local,count,root,capacity,width,root_rank,gathered,{});
+    }
+
+    bool ShmemSpinBackend::gatherVariableFloatRecordsToRoot(
         const float *local_records,
         size_t local_record_count,
         float *root_records,
         size_t root_record_capacity,
         size_t record_width_elements,
         int root_rank,
-        size_t &gathered_record_count)
+        size_t &gathered_record_count,
+        std::span<RootedFloatRecordRange> source_ranges)
     {
         gathered_record_count = 0u;
+        for (auto &range:source_ranges) range={};
+        if ((!source_ranges.empty() && my_rank_!=root_rank) ||
+            (!source_ranges.empty() && source_ranges.size()!=static_cast<size_t>(num_ranks_))) return false;
         if (abort_requested_.load(std::memory_order_acquire))
         {
             last_error_ = "ShmemSpinBackend abort has been requested";
@@ -865,18 +1230,63 @@ namespace llaminar2
 
         const size_t local_elements =
             local_record_count * record_width_elements;
+        if (!drainDeferredSlotBarrier("draining deferred slot before rooted packed-record gather"))
+            return false;
         auto *const my_slot = arena_->epoch_at(my_rank_);
 
         /*
-         * The size publication is a transaction header. Every participant
-         * waits for every header before computing the common chunk count, so
-         * ranks with no local routes still execute exactly the same epoch DAG.
+         * Pre-stage chunk 0 before Epoch 1 for non-root participants. Each
+         * peer's staging slot was retired by the previous collective's final
+         * epoch, so writing it here overlaps cross-socket memory traffic with
+         * slower peers still finishing compute and collapses single-chunk
+         * gathers (all decode / MTP packets) from 5 cross-socket epochs to 2.
+         */
+        const size_t inline_local_elements =
+            std::min(local_elements, ShmemSpinArena::CHUNK_CAPACITY);
+        constexpr size_t kParallelThresholdElements = 64u * 1024u;
+        constexpr size_t kWorkSliceElements = 16u * 1024u;
+        if (my_rank_ != root_rank && inline_local_elements > 0u)
+        {
+            if (inline_local_elements >= kParallelThresholdElements &&
+                omp_in_parallel() == 0 && omp_get_max_threads() > 1)
+            {
+                const size_t slices =
+                    (inline_local_elements + kWorkSliceElements - 1u) / kWorkSliceElements;
+                auto copy_inline = [&]()
+                {
+#pragma omp for schedule(static)
+                    for (size_t slice = 0u; slice < slices; ++slice)
+                    {
+                        const size_t offset = slice * kWorkSliceElements;
+                        const size_t elements =
+                            std::min(kWorkSliceElements, inline_local_elements - offset);
+                        std::memcpy(
+                            arena_->buffer_at(my_rank_) + offset,
+                            local_records + offset,
+                            elements * sizeof(float));
+                    }
+                };
+                OMP_WORKSHARE_REGION(copy_inline);
+            }
+            else
+            {
+                std::memcpy(
+                    arena_->buffer_at(my_rank_),
+                    local_records,
+                    inline_local_elements * sizeof(float));
+            }
+        }
+
+        /*
+         * The size publication is a transaction header (paired with chunk 0).
+         * Every participant waits for every header before validating counts and
+         * consuming chunk 0, so empty ranks follow the exact same epoch DAG.
          */
         my_slot->payload_elements.store(
             static_cast<uint64_t>(local_elements),
             std::memory_order_relaxed);
-        ++my_epoch_;
-        my_slot->epoch.store(my_epoch_, std::memory_order_release);
+        if (!publishNextEpoch())
+            return false;
         for (int rank = 0; rank < num_ranks_; ++rank)
         {
             if (rank == my_rank_)
@@ -933,36 +1343,6 @@ namespace llaminar2
                 std::max(maximum_participant_elements, rank_elements);
         }
 
-        /*
-         * Close the transaction-header lifetime before any participant may
-         * return or publish the next header. The first epoch above proves that
-         * every count is available; this second epoch proves that every rank
-         * has consumed every count. Both edges are required because the count
-         * field is a single persistent slot rather than an epoch-indexed ring.
-         *
-         * This is especially important for an all-empty transaction. Such a
-         * transaction has no payload chunk whose ready/consumed handshake could
-         * otherwise delay slot reuse. Without this explicit consumed edge, a
-         * fast participant can publish transaction N+1 while a slower root is
-         * still reading transaction N and the root can observe a stale/future
-         * count under an epoch that it has already acquired.
-         */
-        ++my_epoch_;
-        my_slot->epoch.store(my_epoch_, std::memory_order_release);
-        for (int rank = 0; rank < num_ranks_; ++rank)
-        {
-            if (rank == my_rank_)
-                continue;
-            if (!waitForPeerEpoch(
-                    rank,
-                    my_epoch_,
-                    "retiring rooted packed-record size headers",
-                    total_elements))
-            {
-                return false;
-            }
-        }
-
         /* Root's contribution is always the first packed block. */
         size_t next_offset =
             rooted_publication_element_counts_[
@@ -990,97 +1370,337 @@ namespace llaminar2
         if (my_rank_ == root_rank && local_elements > 0u &&
             local_records != root_records)
         {
-            std::memmove(
-                root_records,
-                local_records,
-                local_elements * sizeof(float));
-        }
-
-        for (size_t chunk_offset = 0u;
-             chunk_offset < maximum_participant_elements;
-             chunk_offset += ShmemSpinArena::CHUNK_CAPACITY)
-        {
-            const size_t my_chunk_elements =
-                chunk_offset < local_elements
-                    ? std::min(
-                          ShmemSpinArena::CHUNK_CAPACITY,
-                          local_elements - chunk_offset)
-                    : 0u;
-            if (my_rank_ != root_rank && my_chunk_elements > 0u)
+            const auto src_begin = reinterpret_cast<std::uintptr_t>(local_records);
+            const auto dst_begin = reinterpret_cast<std::uintptr_t>(root_records);
+            const size_t copy_bytes = local_elements * sizeof(float);
+            const bool disjoint =
+                (src_begin + copy_bytes <= dst_begin) ||
+                (dst_begin + copy_bytes <= src_begin);
+            if (disjoint && local_elements >= kParallelThresholdElements &&
+                omp_in_parallel() == 0 && omp_get_max_threads() > 1)
             {
-                std::memcpy(
-                    arena_->buffer_at(my_rank_),
-                    local_records + chunk_offset,
-                    my_chunk_elements * sizeof(float));
-            }
-
-            ++my_epoch_;
-            my_slot->epoch.store(my_epoch_, std::memory_order_release);
-            if (my_rank_ == root_rank)
-            {
-                for (int rank = 0; rank < num_ranks_; ++rank)
+                const size_t slices =
+                    (local_elements + kWorkSliceElements - 1u) / kWorkSliceElements;
+                auto copy_local_root = [&]()
                 {
-                    if (rank == root_rank)
-                        continue;
-                    if (!waitForPeerEpoch(
-                            rank,
-                            my_epoch_,
-                            "waiting for a packed-record chunk",
-                            total_elements))
+#pragma omp for schedule(static)
+                    for (size_t slice = 0u; slice < slices; ++slice)
                     {
-                        return false;
+                        const size_t offset = slice * kWorkSliceElements;
+                        const size_t elements =
+                            std::min(kWorkSliceElements, local_elements - offset);
+                        std::memcpy(
+                            root_records + offset,
+                            local_records + offset,
+                            elements * sizeof(float));
                     }
-                }
-
-                for (int rank = 0; rank < num_ranks_; ++rank)
-                {
-                    if (rank == root_rank)
-                        continue;
-                    const size_t rank_elements =
-                        rooted_publication_element_counts_[
-                            static_cast<size_t>(rank)];
-                    const size_t rank_chunk_elements =
-                        chunk_offset < rank_elements
-                            ? std::min(
-                                  ShmemSpinArena::CHUNK_CAPACITY,
-                                  rank_elements - chunk_offset)
-                            : 0u;
-                    if (rank_chunk_elements == 0u)
-                        continue;
-                    std::memcpy(
-                        root_records +
-                            rooted_publication_element_offsets_[
-                                static_cast<size_t>(rank)] +
-                            chunk_offset,
-                        arena_->buffer_at(rank),
-                        rank_chunk_elements * sizeof(float));
-                }
-
-                // Release every peer to reuse its sole staging buffer.
-                ++my_epoch_;
-                my_slot->epoch.store(my_epoch_, std::memory_order_release);
+                };
+                OMP_WORKSHARE_REGION(copy_local_root);
             }
             else
             {
-                const uint64_t consumed_epoch = my_epoch_ + 1u;
-                if (!waitForPeerEpoch(
-                        root_rank,
-                        consumed_epoch,
-                        "waiting for root to consume a packed-record chunk",
-                        my_chunk_elements))
+                std::memmove(
+                    root_records,
+                    local_records,
+                    copy_bytes);
+            }
+        }
+
+        // Consume every peer's pre-staged chunk 0 before retiring Epoch 2.
+        if (my_rank_ == root_rank && maximum_participant_elements > 0u)
+        {
+            size_t max_peer_chunk0 = 0u;
+            for (int rank = 0; rank < num_ranks_; ++rank)
+            {
+                if (rank == root_rank)
+                    continue;
+                max_peer_chunk0 = std::max(
+                    max_peer_chunk0,
+                    std::min(
+                        ShmemSpinArena::CHUNK_CAPACITY,
+                        rooted_publication_element_counts_[static_cast<size_t>(rank)]));
+            }
+            if (max_peer_chunk0 >= kParallelThresholdElements &&
+                omp_in_parallel() == 0 && omp_get_max_threads() > 1)
+            {
+                auto consume_chunk0 = [&]()
                 {
-                    return false;
+                    for (int rank = 0; rank < num_ranks_; ++rank)
+                    {
+                        if (rank == root_rank)
+                            continue;
+                        const size_t chunk_elements = std::min(
+                            ShmemSpinArena::CHUNK_CAPACITY,
+                            rooted_publication_element_counts_[static_cast<size_t>(rank)]);
+                        if (chunk_elements == 0u)
+                            continue;
+                        const size_t slices =
+                            (chunk_elements + kWorkSliceElements - 1u) / kWorkSliceElements;
+#pragma omp for schedule(static)
+                        for (size_t slice = 0u; slice < slices; ++slice)
+                        {
+                            const size_t offset = slice * kWorkSliceElements;
+                            const size_t elements =
+                                std::min(kWorkSliceElements, chunk_elements - offset);
+                            std::memcpy(
+                                root_records +
+                                    rooted_publication_element_offsets_[static_cast<size_t>(rank)] +
+                                    offset,
+                                arena_->buffer_at(rank) + offset,
+                                elements * sizeof(float));
+                        }
+                    }
+                };
+                OMP_WORKSHARE_REGION(consume_chunk0);
+            }
+            else
+            {
+                for (int rank = 0; rank < num_ranks_; ++rank)
+                {
+                    if (rank == root_rank)
+                        continue;
+                    const size_t chunk_elements = std::min(
+                        ShmemSpinArena::CHUNK_CAPACITY,
+                        rooted_publication_element_counts_[static_cast<size_t>(rank)]);
+                    if (chunk_elements == 0u)
+                        continue;
+                    std::memcpy(
+                        root_records +
+                            rooted_publication_element_offsets_[static_cast<size_t>(rank)],
+                        arena_->buffer_at(rank),
+                        chunk_elements * sizeof(float));
                 }
-                ++my_epoch_;
-                my_slot->epoch.store(my_epoch_, std::memory_order_release);
+            }
+        }
+
+        /*
+         * Epoch 2 retires BOTH every peer's payload_elements header AND every
+         * peer's chunk 0 staging slot (root publishes only after finishing all
+         * chunk-0 reads). Single-chunk transactions are completely retired here.
+         */
+        if (!publishNextEpoch())
+            return false;
+        for (int rank = 0; rank < num_ranks_; ++rank)
+        {
+            if (rank == my_rank_)
+                continue;
+            if (!waitForPeerEpoch(
+                    rank,
+                    my_epoch_,
+                    "retiring rooted packed-record size headers and chunk 0",
+                    total_elements))
+            {
+                return false;
+            }
+        }
+
+        if (maximum_participant_elements > ShmemSpinArena::CHUNK_CAPACITY)
+        {
+        // Reuse the native allreduce's work granularity for overflow chunks.
+        bool parallelize = false;
+        if (maximum_participant_elements >= kParallelThresholdElements &&
+            omp_in_parallel() == 0 && omp_get_max_threads() > 1)
+        {
+            size_t local_copy_elements = local_elements;
+            if (my_rank_ == root_rank)
+            {
+                local_copy_elements = 0u;
+                for (int rank = 0; rank < num_ranks_; ++rank)
+                    if (rank != root_rank)
+                        local_copy_elements = std::max(local_copy_elements,
+                            rooted_publication_element_counts_[static_cast<size_t>(rank)]);
+            }
+            parallelize = local_copy_elements >= kParallelThresholdElements;
+        }
+        if (parallelize)
+        {
+            bool protocol_ok = true;
+            // Double-buffered overflow gather using the two existing half-slots
+            // (DOUBLE_BUFFER_SLOT_CAPACITY = 2 MiB each) of every rank's arena:
+            // non-root ranks stage slot `step` into half-buffer `step & 1` IN
+            // PARALLEL while root drains slot `step - 1` from `(step - 1) & 1`,
+            // cutting cross-socket barriers in half with zero extra memory.
+            constexpr size_t kSlotCap = ShmemSpinArena::DOUBLE_BUFFER_SLOT_CAPACITY;
+            const size_t overflow_elements =
+                maximum_participant_elements - ShmemSpinArena::CHUNK_CAPACITY;
+            const size_t total_slots = (overflow_elements + kSlotCap - 1u) / kSlotCap;
+            auto copy_chunks = [&]()
+            {
+                for (size_t step = 0u; step <= total_slots && protocol_ok; ++step)
+                {
+                    // Producer (non-root): write slot `step` into half-buffer `step & 1`.
+                    if (my_rank_ != root_rank && step < total_slots)
+                    {
+                        const size_t chunk_offset =
+                            ShmemSpinArena::CHUNK_CAPACITY + step * kSlotCap;
+                        const size_t my_chunk_elements = chunk_offset < local_elements
+                            ? std::min(kSlotCap, local_elements - chunk_offset) : 0u;
+                        if (my_chunk_elements > 0u)
+                        {
+                            float *const dst_slot =
+                                arena_->buffer_at(my_rank_) + (step & 1u) * kSlotCap;
+                            const size_t slices =
+                                (my_chunk_elements + kWorkSliceElements - 1u) / kWorkSliceElements;
+#pragma omp for schedule(static)
+                            for (size_t slice = 0u; slice < slices; ++slice)
+                            {
+                                const size_t offset = slice * kWorkSliceElements;
+                                const size_t elements =
+                                    std::min(kWorkSliceElements, my_chunk_elements - offset);
+                                std::memcpy(dst_slot + offset,
+                                    local_records + chunk_offset + offset,
+                                    elements * sizeof(float));
+                            }
+                        }
+                    }
+
+                    // Consumer (root): concurrently drain previous slot `step - 1`
+                    // from disjoint half-buffer `(step - 1) & 1`.
+                    if (my_rank_ == root_rank && step > 0u)
+                    {
+                        const size_t prev_step = step - 1u;
+                        const size_t chunk_offset =
+                            ShmemSpinArena::CHUNK_CAPACITY + prev_step * kSlotCap;
+                        const size_t slot_base = (prev_step & 1u) * kSlotCap;
+                        for (int rank = 0; rank < num_ranks_; ++rank)
+                        {
+                            if (rank == root_rank) continue;
+                            const size_t rank_elements =
+                                rooted_publication_element_counts_[static_cast<size_t>(rank)];
+                            const size_t chunk_elements = chunk_offset < rank_elements
+                                ? std::min(kSlotCap, rank_elements - chunk_offset) : 0u;
+                            if (chunk_elements == 0u) continue;
+                            const float *const src_slot =
+                                arena_->buffer_at(rank) + slot_base;
+                            const size_t slices =
+                                (chunk_elements + kWorkSliceElements - 1u) / kWorkSliceElements;
+#pragma omp for schedule(static)
+                            for (size_t slice = 0u; slice < slices; ++slice)
+                            {
+                                const size_t offset = slice * kWorkSliceElements;
+                                const size_t elements =
+                                    std::min(kWorkSliceElements, chunk_elements - offset);
+                                std::memcpy(
+                                    root_records +
+                                        rooted_publication_element_offsets_[static_cast<size_t>(rank)] +
+                                        chunk_offset + offset,
+                                    src_slot + offset,
+                                    elements * sizeof(float));
+                            }
+                        }
+                    }
+
+                    // Single all-to-all epoch barrier both publishes slot `step`
+                    // to root and retires slot `step - 1` for producer reuse.
+#pragma omp master
+                    {
+                        protocol_ok = publishNextEpoch();
+                        if (protocol_ok)
+                        {
+                            for (int rank = 0; rank < num_ranks_ && protocol_ok; ++rank)
+                            {
+                                if (rank == my_rank_) continue;
+                                protocol_ok = waitForPeerEpoch(
+                                    rank, my_epoch_,
+                                    "double-buffered packed-record overflow chunk",
+                                    total_elements);
+                            }
+                        }
+                    }
+#pragma omp barrier
+                }
+            };
+            OMP_WORKSHARE_REGION(copy_chunks);
+            if (!protocol_ok) return false;
+        }
+        else
+        {
+            for (size_t chunk_offset = ShmemSpinArena::CHUNK_CAPACITY;
+                 chunk_offset < maximum_participant_elements;
+                 chunk_offset += ShmemSpinArena::CHUNK_CAPACITY)
+            {
+                const size_t my_chunk_elements =
+                    chunk_offset < local_elements
+                        ? std::min(
+                              ShmemSpinArena::CHUNK_CAPACITY,
+                              local_elements - chunk_offset)
+                        : 0u;
+                if (my_rank_ != root_rank && my_chunk_elements > 0u)
+                {
+                    std::memcpy(
+                        arena_->buffer_at(my_rank_),
+                        local_records + chunk_offset,
+                        my_chunk_elements * sizeof(float));
+                }
+
+                if (!publishNextEpoch())
+                    return false;
+                if (my_rank_ == root_rank)
+                {
+                    for (int rank = 0; rank < num_ranks_; ++rank)
+                    {
+                        if (rank == root_rank)
+                            continue;
+                        if (!waitForPeerEpoch(
+                                rank,
+                                my_epoch_,
+                                "waiting for a packed-record chunk",
+                                total_elements))
+                        {
+                            return false;
+                        }
+                    }
+
+                    for (int rank = 0; rank < num_ranks_; ++rank)
+                    {
+                        if (rank == root_rank)
+                            continue;
+                        const size_t rank_elements =
+                            rooted_publication_element_counts_[
+                                static_cast<size_t>(rank)];
+                        const size_t rank_chunk_elements =
+                            chunk_offset < rank_elements
+                                ? std::min(
+                                      ShmemSpinArena::CHUNK_CAPACITY,
+                                      rank_elements - chunk_offset)
+                                : 0u;
+                        if (rank_chunk_elements == 0u)
+                            continue;
+                        std::memcpy(
+                            root_records +
+                                rooted_publication_element_offsets_[
+                                    static_cast<size_t>(rank)] +
+                                chunk_offset,
+                            arena_->buffer_at(rank),
+                            rank_chunk_elements * sizeof(float));
+                    }
+
+                    // Release every peer to reuse its sole staging buffer.
+                    if (!publishNextEpoch())
+                        return false;
+                }
+                else
+                {
+                    const uint64_t consumed_epoch = my_epoch_ + 1u;
+                    if (!waitForPeerEpoch(
+                            root_rank,
+                            consumed_epoch,
+                            "waiting for root to consume a packed-record chunk",
+                            my_chunk_elements))
+                    {
+                        return false;
+                    }
+                    if (!publishNextEpoch())
+                        return false;
+                }
             }
         }
 
         /*
          * Root waits for the final peer acknowledgement so successful return
-         * means the complete transaction, not merely root's local copy, is done.
+         * means the complete multi-chunk transaction is done.
          */
-        if (my_rank_ == root_rank && maximum_participant_elements > 0u)
+        if (my_rank_ == root_rank)
         {
             for (int rank = 0; rank < num_ranks_; ++rank)
             {
@@ -1096,9 +1716,18 @@ namespace llaminar2
                 }
             }
         }
+        }
 
-        if (my_rank_ == root_rank)
+        if (my_rank_ == root_rank) {
+            if (!source_ranges.empty()) {
+                for (int rank=0;rank<num_ranks_;++rank)
+                    source_ranges[static_cast<size_t>(rank)]={rank,
+                        rooted_publication_element_offsets_[static_cast<size_t>(rank)]/record_width_elements,
+                        rooted_publication_element_counts_[static_cast<size_t>(rank)]/record_width_elements};
+                if (!validRootedFloatRecordRanges(source_ranges,total_elements/record_width_elements)) return false;
+            }
             gathered_record_count = total_elements / record_width_elements;
+        }
         return true;
     }
 
@@ -1127,15 +1756,93 @@ namespace llaminar2
         }
         if (count == 0u || num_ranks_ == 1)
             return true;
+        if (!drainDeferredSlotBarrier("draining deferred slot before native broadcast"))
+            return false;
 
         constexpr size_t kArenaBytes =
             ShmemSpinArena::CHUNK_CAPACITY * sizeof(float);
+        constexpr size_t kParallelBroadcastThresholdBytes = 256u * 1024u;
+        constexpr size_t kParallelBroadcastSliceBytes = 64u * 1024u;
         const size_t chunk_capacity_elements = kArenaBytes / element_size;
         auto *const payload = static_cast<std::byte *>(buffer);
         auto *const root_staging = reinterpret_cast<std::byte *>(
             arena_->buffer_at(root_rank));
-        auto *const my_slot = arena_->epoch_at(my_rank_);
+        const size_t total_bytes = count * element_size;
+        if (total_bytes >= kParallelBroadcastThresholdBytes &&
+            omp_in_parallel() == 0 && omp_get_max_threads() > 1)
+        {
+            bool protocol_ok = true;
+            auto run_parallel_broadcast = [&]()
+            {
+                for (size_t chunk_offset = 0u; chunk_offset < count && protocol_ok;)
+                {
+                    const size_t chunk_elements = std::min(
+                        chunk_capacity_elements,
+                        count - chunk_offset);
+                    const size_t chunk_bytes = chunk_elements * element_size;
+                    const size_t byte_offset = chunk_offset * element_size;
+                    const uint64_t transaction_epoch = my_epoch_ + 1u;
+                    const size_t slices =
+                        (chunk_bytes + kParallelBroadcastSliceBytes - 1u) /
+                        kParallelBroadcastSliceBytes;
 
+                    if (my_rank_ == root_rank)
+                    {
+#pragma omp for schedule(static)
+                        for (size_t slice = 0u; slice < slices; ++slice)
+                        {
+                            const size_t off = slice * kParallelBroadcastSliceBytes;
+                            const size_t len = std::min(kParallelBroadcastSliceBytes, chunk_bytes - off);
+                            std::memcpy(root_staging + off, payload + byte_offset + off, len);
+                        }
+#pragma omp master
+                        {
+                            protocol_ok = publishNextEpoch();
+                            for (int rank = 0; rank < num_ranks_ && protocol_ok; ++rank)
+                            {
+                                if (rank == root_rank)
+                                    continue;
+                                protocol_ok = waitForPeerEpoch(
+                                    rank,
+                                    transaction_epoch,
+                                    "waiting for shared-memory broadcast consumption",
+                                    chunk_elements);
+                            }
+                        }
+#pragma omp barrier
+                    }
+                    else
+                    {
+#pragma omp master
+                        {
+                            protocol_ok = waitForPeerEpoch(
+                                root_rank,
+                                transaction_epoch,
+                                "waiting for shared-memory broadcast publication",
+                                chunk_elements);
+                        }
+#pragma omp barrier
+                        if (!protocol_ok)
+                            break;
+#pragma omp for schedule(static)
+                        for (size_t slice = 0u; slice < slices; ++slice)
+                        {
+                            const size_t off = slice * kParallelBroadcastSliceBytes;
+                            const size_t len = std::min(kParallelBroadcastSliceBytes, chunk_bytes - off);
+                            std::memcpy(payload + byte_offset + off, root_staging + off, len);
+                        }
+#pragma omp master
+                        {
+                            protocol_ok = publishNextEpoch();
+                        }
+#pragma omp barrier
+                    }
+                    chunk_offset += chunk_elements;
+                }
+            };
+            OMP_WORKSHARE_REGION(run_parallel_broadcast);
+            return protocol_ok;
+        }
         for (size_t chunk_offset = 0u; chunk_offset < count;)
         {
             const size_t chunk_elements = std::min(
@@ -1151,8 +1858,8 @@ namespace llaminar2
                     root_staging,
                     payload + byte_offset,
                     chunk_bytes);
-                ++my_epoch_;
-                my_slot->epoch.store(my_epoch_, std::memory_order_release);
+                if (!publishNextEpoch())
+                    return false;
                 for (int rank = 0; rank < num_ranks_; ++rank)
                 {
                     if (rank == root_rank)
@@ -1181,8 +1888,8 @@ namespace llaminar2
                     payload + byte_offset,
                     root_staging,
                     chunk_bytes);
-                ++my_epoch_;
-                my_slot->epoch.store(my_epoch_, std::memory_order_release);
+                if (!publishNextEpoch())
+                    return false;
             }
             chunk_offset += chunk_elements;
         }
@@ -1200,8 +1907,8 @@ namespace llaminar2
         {
             return false;
         }
-        my_epoch_++;
-        arena_->epoch_at(my_rank_)->epoch.store(my_epoch_, std::memory_order_release);
+        if (!publishNextEpoch())
+            return false;
         for (int r = 0; r < num_ranks_; ++r)
         {
             if (r == my_rank_)
@@ -1209,6 +1916,8 @@ namespace llaminar2
             if (!waitForPeerEpoch(r, my_epoch_, "synchronizing", 0))
                 return false;
         }
+        has_deferred_slot_barrier_ = false;
+        next_double_buffer_slot_ = 0;
         return true;
     }
 
@@ -1367,6 +2076,16 @@ namespace llaminar2
     {
 #if defined(__AVX512F__)
         size_t i = 0;
+        const size_t vec32_end = count & ~size_t(31);
+        for (; i < vec32_end; i += 32)
+        {
+            __m512 va0 = _mm512_loadu_ps(a + i);
+            __m512 vb0 = _mm512_loadu_ps(b + i);
+            __m512 va1 = _mm512_loadu_ps(a + i + 16);
+            __m512 vb1 = _mm512_loadu_ps(b + i + 16);
+            _mm512_storeu_ps(out + i, _mm512_add_ps(va0, vb0));
+            _mm512_storeu_ps(out + i + 16, _mm512_add_ps(va1, vb1));
+        }
         const size_t vec_end = count & ~size_t(15); // Round down to multiple of 16
         for (; i < vec_end; i += 16)
         {
@@ -1387,6 +2106,22 @@ namespace llaminar2
 #endif
     }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    void ShmemSpinBackend::reduce_neon(float *out,
+                                       const float *a,
+                                       const float *b,
+                                       size_t count)
+    {
+        // Elementwise FP32 add: byte-identical to the scalar program. out may
+        // alias a; each lane is loaded before its store.
+        size_t i = 0;
+        for (; i + 4 <= count; i += 4)
+            vst1q_f32(out + i, vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+        for (; i < count; ++i)
+            out[i] = a[i] + b[i];
+    }
+#endif
+
     void ShmemSpinBackend::reduce(float *out,
                                   const float *a,
                                   const float *b,
@@ -1400,6 +2135,12 @@ namespace llaminar2
         case ISALevel::AVX2:
             reduce_avx2(out, a, b, count);
             break;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        case ISALevel::NEON:
+        case ISALevel::NEONDotProd:
+            reduce_neon(out, a, b, count);
+            break;
+#endif
         default:
             reduce_scalar(out, a, b, count);
             break;

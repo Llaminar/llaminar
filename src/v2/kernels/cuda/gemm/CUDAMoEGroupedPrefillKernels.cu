@@ -9,17 +9,20 @@
  * directory directly and execute exact `mma.sync.m16n8k32` integer products.
  *
  * Integer equality alone is not the MTP contract. Every 32-value block is
- * converted through the shared NativeVNNI FP32 contribution helper, accumulated
+ * converted through the shared NativeQuantised FP32 contribution helper, accumulated
  * inside the public serial-M1 K partitions, and then folded in ascending
  * partition order. Consequently row grouping, directory order, and CTA
  * scheduling cannot alter a result byte. There are no atomics, allocations,
  * transfers, default streams, host-authored replay metadata, or synchronization
  * calls in this path.
+ * IQ4_XS physical format 24 preserves the original half base and raw six-bit
+ * coefficient in separate 16-bit planes. Its LUT payload and source4 reduction
+ * schedule are unchanged; the coefficient is storage metadata, never a minimum.
  */
 
 #include "CUDAMoEGroupedPrefillKernels.h"
 
-#include "CUDANativeVNNIDecodeCommon.cuh"
+#include "CUDANativeQuantisedDecodeCommon.cuh"
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
 #include "kernels/common/DeviceSwiGLUNumericalContract.h"
 
@@ -31,7 +34,7 @@
 
 namespace
 {
-    constexpr uint32_t kExpertBits = 9u;
+    constexpr uint32_t kExpertBits = llaminar2::moe_grouped_directory::kExpertBits;
     constexpr uint32_t kExpertMask = (uint32_t{1} << kExpertBits) - 1u;
     constexpr uint32_t kUnusedDirectoryEntry = UINT32_MAX;
     constexpr int kRows = llaminar2::cuda::moe::kGroupedImmaTileRows;
@@ -100,6 +103,9 @@ namespace
     constexpr uint32_t kSupportedCodebookMask =
         (uint32_t{1} << 0) |
         (uint32_t{1} << 4) |
+        (uint32_t{1} << llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook) |
+        (uint32_t{1} << llaminar2::kNativeQuantisedMXFP4Codebook) |
+        (uint32_t{1} << llaminar2::kNativeQuantisedQ2_0Codebook) |
         (uint32_t{1} << 5) |
         (uint32_t{1} << 6) |
         (uint32_t{1} << 7) |
@@ -113,8 +119,7 @@ namespace
         (uint32_t{1} << 15) |
         (uint32_t{1} << 16) |
         (uint32_t{1} << 17) |
-        (uint32_t{1} << 19) |
-        (uint32_t{1} << llaminar2::kNativeVnniExpandedInt8MinCodebook);
+        (uint32_t{1} << 19);
 
     /** Abort the captured graph when device-owned grouping metadata is invalid. */
     __device__ __forceinline__ void failFastInvalidGroupedImmaState()
@@ -222,18 +227,41 @@ namespace
      */
     template <uint8_t CodebookId>
     __device__ __forceinline__ bool descriptorMatches(
-        const llaminar2::DeviceNativeVNNIMatrixDesc &desc,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc &desc,
         int N,
         int K)
     {
         using Traits =
-            llaminar2::cuda_native_vnni::CodebookTraits<CodebookId>;
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
         return desc.payload && desc.scales &&
                desc.n == N && desc.k == K &&
                desc.blocks_per_row == static_cast<uint32_t>(K / kQuantBlock) &&
-               desc.codebook_id == CodebookId &&
-               (!(Traits::is_asymmetric || Traits::is_dual_scale) || desc.mins) &&
-               (!Traits::is_dual_scale_asym || desc.emins);
+               llaminar2::cuda_native_quantised::native_quantised_descriptor_codebook_matches<CodebookId>(desc.codebook_id) &&
+               ::llaminar2::nativeQuantisedLayoutValid(desc.codebook_id, desc.metadata_layout) &&
+               // A coded matrix keeps its superblock plane in `mins` and has no emins plane.
+               ((desc.metadata_layout & 0x80u) ? desc.mins != nullptr
+                : ((!Traits::requires_secondary_metadata ||
+                    (Traits::is_iq4_source_scale && desc.codebook_id == 4) || desc.mins) &&
+                   (!Traits::is_dual_scale_asym || desc.emins)));
+    }
+
+    /**
+     * @brief Validate an IQ4 peer operand while the exact gate id owns dispatch.
+     * @tparam CodebookId Physical gate format of this specialization.
+     * @param desc Operand whose physical metadata remains authoritative.
+     * @param N Output columns.
+     * @param K Input columns.
+     * @return True only for the declared format or its explicit IQ4 LUT peer.
+     */
+    template <uint8_t CodebookId>
+    __device__ __forceinline__ bool pairedDescriptorMatches(
+        const llaminar2::DeviceNativeQuantisedMatrixDesc &desc, int N, int K)
+    {
+        if constexpr (llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_lut)
+            return desc.codebook_id == 4 ? descriptorMatches<4>(desc, N, K)
+                : desc.codebook_id == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook &&
+                  descriptorMatches<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(desc, N, K);
+        return descriptorMatches<CodebookId>(desc, N, K);
     }
 
     /**
@@ -242,52 +270,72 @@ namespace
      * MMA changes only how the exact integer terms are obtained. Activation
      * sums, scale/minimum metadata, IQ1 delta terms, and every FP32 rounding
      * boundary remain identical to serial DP4A decode.
+     * @param physical_codebook Actual operand identity within the IQ4 payload family.
+     * @tparam MetadataForm `void` reads the block metadata through the runtime
+     *         representation branch; a NativeQuantisedMetadataReadFormTag reads
+     *         it with that compile-time form (see loadBlockMetadataAs()).
      */
-    template <uint8_t CodebookId>
+    template <uint8_t CodebookId, class MetadataForm = void>
     __device__ __forceinline__ float contributionFromMma(
         const int8_t *activation_values,
         int32_t dot_lo,
         int32_t dot_hi,
         const uint8_t *payload,
-        const uint16_t *scales,
-        const uint16_t *mins,
-        const uint32_t *emins,
-        size_t linear,
-        float activation_scale)
+        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataPlanes meta,
+        ::llaminar2::native_quantised_scale::BlockAddress address,
+        float activation_scale,
+        uint8_t physical_codebook = CodebookId)
     {
         using Traits =
-            llaminar2::cuda_native_vnni::CodebookTraits<CodebookId>;
-        const uint16_t secondary_bits =
-            mins ? mins[linear] : uint16_t{0};
-        const uint32_t emin_bits =
-            emins ? emins[linear] : uint32_t{0};
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
+        // Per-block words for either metadata representation (one authority).
+        const auto words = [&]
+        {
+            if constexpr (std::is_void_v<MetadataForm>)
+                return ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(meta, address);
+            else
+                return ::llaminar2::native_quantised_scale::loadBlockMetadataAs<CodebookId, MetadataForm::value>(
+                    meta, address);
+        }();
+        if constexpr (Traits::is_iq4_lut)
+        {
+            const float scale = physical_codebook == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook
+                ? llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(words.primary, words.secondary)
+                : llaminar2::cuda_native_quantised::fp16_bits_to_float(words.primary);
+            return llaminar2::device_native_quantised_contract::singleScaleBlock(
+                dot_lo, scale, activation_scale);
+        }
+        const uint16_t secondary_bits = words.secondary;
+        const uint32_t emin_bits = words.emin;
         const uint16_t iq1m_qh = Traits::is_iq1_m
             ? static_cast<uint16_t>(payload[4]) |
                   (static_cast<uint16_t>(payload[5]) << 8)
             : uint16_t{0};
-        const int32_t *activation_words =
-            reinterpret_cast<const int32_t *>(activation_values);
-        const int subgroup_sum0 =
-            llaminar2::cuda_native_vnni::sum_packed_i8(activation_words[0]) +
-            llaminar2::cuda_native_vnni::sum_packed_i8(activation_words[1]);
-        const int subgroup_sum1 =
-            llaminar2::cuda_native_vnni::sum_packed_i8(activation_words[2]) +
-            llaminar2::cuda_native_vnni::sum_packed_i8(activation_words[3]);
-        const int subgroup_sum2 =
-            llaminar2::cuda_native_vnni::sum_packed_i8(activation_words[4]) +
-            llaminar2::cuda_native_vnni::sum_packed_i8(activation_words[5]);
-        const int subgroup_sum3 =
-            llaminar2::cuda_native_vnni::sum_packed_i8(activation_words[6]) +
-            llaminar2::cuda_native_vnni::sum_packed_i8(activation_words[7]);
-        const int activation_sum_lo = subgroup_sum0 + subgroup_sum1;
-        const int activation_sum_hi = subgroup_sum2 + subgroup_sum3;
+        int subgroup_sum0 = 0;
+        int subgroup_sum1 = 0;
+        int subgroup_sum2 = 0;
+        int subgroup_sum3 = 0;
+        int activation_sum_lo = 0;
+        int activation_sum_hi = 0;
+        if constexpr (Traits::is_asymmetric || Traits::is_dual_scale_asym || Traits::is_iq1_m)
+        {
+            const int4 *aw4 = reinterpret_cast<const int4 *>(activation_values);
+            const int4 lo = aw4[0];
+            const int4 hi = aw4[1];
+            subgroup_sum0 = __dp4a(lo.y, 0x01010101, __dp4a(lo.x, 0x01010101, 0));
+            subgroup_sum1 = __dp4a(lo.w, 0x01010101, __dp4a(lo.z, 0x01010101, 0));
+            subgroup_sum2 = __dp4a(hi.y, 0x01010101, __dp4a(hi.x, 0x01010101, 0));
+            subgroup_sum3 = __dp4a(hi.w, 0x01010101, __dp4a(hi.z, 0x01010101, 0));
+            activation_sum_lo = subgroup_sum0 + subgroup_sum1;
+            activation_sum_hi = subgroup_sum2 + subgroup_sum3;
+        }
 
-        return llaminar2::cuda_native_vnni::
-            native_vnni_block_contribution_from_reduced_terms_rn<CodebookId>(
+        return llaminar2::cuda_native_quantised::
+            native_quantised_block_contribution_from_reduced_terms_rn<CodebookId>(
                 dot_lo,
                 dot_hi,
                 activation_scale,
-                scales[linear],
+                words.primary,
                 secondary_bits,
                 emin_bits,
                 activation_sum_lo + activation_sum_hi,
@@ -301,21 +349,23 @@ namespace
     }
 
     /**
-     * @brief Publish an ordinary dual-scale MMA dot from staged raw FP16 bits.
+     * @brief Publish a dual-scale MMA dot from staged raw metadata words.
      *
-     * IQ2_S uses independent scales for the low and high sixteen-value halves
-     * but has no minimum or IQ1 correction term. The paired gate/up kernel can
-     * therefore stage the two raw scale words once per output column and reuse
-     * them for all sixteen rows. This helper deliberately enters the same
+     * IQ2_S stages its original half base and raw scale-nibble byte; Q6_K
+     * stages its half base and signed coefficient pair. Both reconstruct their
+     * independent sixteen-value scales in the shared contribution resolver.
+     * Other ordinary dual-scale formats stage two derived half words. The
+     * paired gate/up kernel reuses those exact metadata words across sixteen
+     * rows, and this helper enters the same
      * canonical contribution function as the generic path; shared-memory
      * placement changes where metadata is loaded, never its arithmetic.
      *
-     * @tparam CodebookId NativeVNNI ordinary dual-scale codebook identifier.
+     * @tparam CodebookId NativeQuantised ordinary dual-scale codebook identifier.
      * @param dot_lo Exact low-half integer dot product from IMMA.
      * @param dot_hi Exact high-half integer dot product from IMMA.
      * @param activation_scale Exact FP32 activation scale for this row/block.
-     * @param packed_scales Low-scale bits in bits 0--15 and high-scale bits in
-     *        bits 16--31.
+     * @param packed_scales Primary metadata in bits 0--15 and secondary
+     *        metadata in bits16--31; original source factors are never half-converted.
      * @return Canonically rounded FP32 contribution for this quant block.
      */
     template <uint8_t CodebookId>
@@ -326,12 +376,12 @@ namespace
         uint32_t packed_scales)
     {
         using Traits =
-            llaminar2::cuda_native_vnni::CodebookTraits<CodebookId>;
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
         static_assert(Traits::is_dual_scale);
         static_assert(!Traits::is_dual_scale_asym);
         static_assert(!Traits::is_iq1_m);
-        return llaminar2::cuda_native_vnni::
-            native_vnni_block_contribution_from_reduced_terms_rn<CodebookId>(
+        return llaminar2::cuda_native_quantised::
+            native_quantised_block_contribution_from_reduced_terms_rn<CodebookId>(
                 dot_lo,
                 dot_hi,
                 activation_scale,
@@ -349,37 +399,47 @@ namespace
     }
 
     /**
-     * @brief Publish a symmetric MMA dot from one staged raw FP16 scale.
+     * @brief Publish a symmetric MMA dot from staged original metadata words.
      *
-     * Symmetric codebooks have no correction metadata, so a scale loaded once
-     * per output column can be shared by all sixteen row owners. The call still
-     * enters the canonical NativeVNNI FP32 publication contract and therefore
+     * One32-bit shared slot holds the raw primary word and, for tuple24, the
+     * raw source coefficient. IQ4_NL retains only its original half scale.
+     * Metadata loaded once per column is shared by all sixteen row owners. The call still
+     * enters the canonical NativeQuantised FP32 publication contract and therefore
      * preserves every serial-row rounding boundary.
      *
-     * @tparam CodebookId NativeVNNI symmetric codebook identifier.
+     * @tparam CodebookId NativeQuantised symmetric codebook identifier.
      * @param dot Exact integer dot product from IMMA.
      * @param activation_scale Exact FP32 activation scale for this row/block.
-     * @param scale_bits Raw FP16 weight-scale bits.
+     * @param scale_bits Primary word in low16, raw coefficient in high16 for24.
+     * @param physical_codebook Actual descriptor identity;4 never reads a coefficient.
      * @return Canonically rounded FP32 contribution for this quant block.
      */
     template <uint8_t CodebookId>
     __device__ __forceinline__ float contributionFromStagedSymmetricMma(
         int32_t dot,
         float activation_scale,
-        uint16_t scale_bits)
+        uint32_t scale_bits, uint8_t physical_codebook)
     {
         using Traits =
-            llaminar2::cuda_native_vnni::CodebookTraits<CodebookId>;
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>;
         static_assert(!Traits::is_asymmetric);
         static_assert(!Traits::is_dual_scale);
         static_assert(!Traits::is_iq1_m);
-        return llaminar2::cuda_native_vnni::
-            native_vnni_block_contribution_from_reduced_terms_rn<CodebookId>(
+        if constexpr (Traits::is_iq4_lut)
+        {
+            const float scale = physical_codebook == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook
+                ? llaminar2::cuda_native_quantised::native_quantised_single_scale_rn<llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook>(
+                      static_cast<uint16_t>(scale_bits), static_cast<uint16_t>(scale_bits >> 16))
+                : llaminar2::cuda_native_quantised::fp16_bits_to_float(static_cast<uint16_t>(scale_bits));
+            return llaminar2::device_native_quantised_contract::singleScaleBlock(dot, scale, activation_scale);
+        }
+        return llaminar2::cuda_native_quantised::
+            native_quantised_block_contribution_from_reduced_terms_rn<CodebookId>(
                 dot,
                 /*dot_hi=*/0,
                 activation_scale,
-                scale_bits,
-                /*secondary_bits=*/0,
+                static_cast<uint16_t>(scale_bits),
+                /*secondary_bits=*/static_cast<uint16_t>(scale_bits >> 16),
                 /*emin_bits=*/0,
                 /*activation_sum=*/0,
                 /*activation_sum_lo=*/0,
@@ -392,25 +452,14 @@ namespace
     }
 
     /**
-     * @brief Decode paired IQ2_S gate/up fragments with independent loads in flight.
+     * @brief Decode paired IQ2_{S,XS,XXS} gate/up fragments with independent loads in flight.
      *
-     * Gate and up payloads use unrelated immutable weight arrays, so their
-     * codebook lookups have no ordering dependency. Issuing both random
-     * read-only-table loads before applying either sign mask gives the SM two
-     * independent misses to overlap. The decoded bytes and their shared-memory
-     * destinations are exactly the same as two calls to the ordinary IQ2_S
-     * fragment decoder; only instruction scheduling changes.
-     *
-     * @param gate_payload_base Device-owned gate payload allocation.
-     * @param up_payload_base Device-owned up payload allocation.
-     * @param shared_gate_weights Warp-private gate destination.
-     * @param shared_up_weights Warp-private up destination.
-     * @param block Quantization block along K.
-     * @param N Projection output width.
-     * @param column_base First output column owned by this warp.
-     * @param lane Lane index within the warp.
+     * Gate and up payloads use unrelated immutable weight arrays, so issuing both
+     * read-only grid lookups before applying sign masks gives the SM two independent
+     * table requests to overlap across all 32 lanes (4 lanes/col x 8 cols).
      */
-    __device__ __forceinline__ void decodePairedIQ2SWeightFragments(
+    template <uint8_t CodebookId>
+    __device__ __forceinline__ void decodePairedIQ2WeightFragments(
         const uint8_t *__restrict__ gate_payload_base,
         const uint8_t *__restrict__ up_payload_base,
         int8_t *__restrict__ shared_gate_weights,
@@ -420,8 +469,10 @@ namespace
         int column_base,
         int lane)
     {
+        static_assert(CodebookId == 13 || CodebookId == 14 || CodebookId == 15);
         constexpr int kPayloadBytes =
-            llaminar2::cuda_native_vnni::CodebookTraits<13>::payload_bytes;
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::payload_bytes;
+        constexpr int kSignBase = (CodebookId == 15) ? 4 : 5;
         const int local_column = lane >> 2;
         const int lookup = lane & 3;
         const int column = column_base + local_column;
@@ -435,41 +486,45 @@ namespace
                 gate_payload_base + linear * kPayloadBytes;
             const uint8_t *up_payload =
                 up_payload_base + linear * kPayloadBytes;
-            const uint8_t gate_qh = gate_payload[4];
-            const uint8_t up_qh = up_payload[4];
-            const int gate_index =
-                static_cast<int>(gate_payload[lookup]) |
-                (static_cast<int>((gate_qh >> (2 * lookup)) & 0x3u) << 8);
-            const int up_index =
-                static_cast<int>(up_payload[lookup]) |
-                (static_cast<int>((up_qh >> (2 * lookup)) & 0x3u) << 8);
+            int gate_index = static_cast<int>(gate_payload[lookup]);
+            int up_index = static_cast<int>(up_payload[lookup]);
+            if constexpr (CodebookId == 13)
+            {
+                gate_index |= static_cast<int>((gate_payload[4] >> (2 * lookup)) & 0x3u) << 8;
+                up_index |= static_cast<int>((up_payload[4] >> (2 * lookup)) & 0x3u) << 8;
+            }
+            else if constexpr (CodebookId == 14)
+            {
+                gate_index |= static_cast<int>((gate_payload[4] >> lookup) & 0x1u) << 8;
+                up_index |= static_cast<int>((up_payload[4] >> lookup) & 0x1u) << 8;
+            }
 
-            /*
-             * Keep these adjacent and ahead of all dependent sign arithmetic.
-             * nvcc can therefore issue both independent read-only requests
-             * before either result reaches its packed-byte data path.
-             */
             const uint64_t gate_grid =
-                llaminar2::cuda_native_vnni::iq2_grid_lookup<13>(gate_index);
+                llaminar2::cuda_native_quantised::iq2_grid_lookup<CodebookId>(gate_index);
             const uint64_t up_grid =
-                llaminar2::cuda_native_vnni::iq2_grid_lookup<13>(up_index);
-            const uint8_t gate_signs = gate_payload[5 + lookup];
-            const uint8_t up_signs = up_payload[5 + lookup];
+                llaminar2::cuda_native_quantised::iq2_grid_lookup<CodebookId>(up_index);
+            uint8_t gate_signs = gate_payload[kSignBase + lookup];
+            uint8_t up_signs = up_payload[kSignBase + lookup];
+            if constexpr (CodebookId == 14 || CodebookId == 15)
+            {
+                gate_signs = static_cast<uint8_t>((gate_signs & 0x7Fu) | ((__popc(gate_signs & 0x7Fu) & 1u) << 7));
+                up_signs = static_cast<uint8_t>((up_signs & 0x7Fu) | ((__popc(up_signs & 0x7Fu) & 1u) << 7));
+            }
 
             const uint32_t gate_low =
-                llaminar2::cuda_native_vnni::iq_apply_signs_4(
+                llaminar2::cuda_native_quantised::iq_apply_signs_4(
                     static_cast<uint32_t>(gate_grid),
                     gate_signs & 0x0Fu);
             const uint32_t gate_high =
-                llaminar2::cuda_native_vnni::iq_apply_signs_4(
+                llaminar2::cuda_native_quantised::iq_apply_signs_4(
                     static_cast<uint32_t>(gate_grid >> 32),
                     gate_signs >> 4);
             const uint32_t up_low =
-                llaminar2::cuda_native_vnni::iq_apply_signs_4(
+                llaminar2::cuda_native_quantised::iq_apply_signs_4(
                     static_cast<uint32_t>(up_grid),
                     up_signs & 0x0Fu);
             const uint32_t up_high =
-                llaminar2::cuda_native_vnni::iq_apply_signs_4(
+                llaminar2::cuda_native_quantised::iq_apply_signs_4(
                     static_cast<uint32_t>(up_grid >> 32),
                     up_signs >> 4);
             signed_gate_grid =
@@ -490,118 +545,240 @@ namespace
     }
 
     /**
-     * @brief Decode one warp's 32x8 signed-INT8 B fragment into shared memory.
-     *
-     * IQ2_S and IQ4_NL are the dominant mixed-format expert tensors in the
-     * production Qwen 3.6 model. Their payloads naturally split into four
-     * independent decode groups per output column, so four adjacent lanes own
-     * one column and all 32 lanes perform useful work. This removes the former
-     * four-lookups-in-one-lane dependency chain while preserving every decoded
-     * byte. Other formats retain their established whole-column decoder until
-     * an equally exact cooperative mapping is defined for their payload.
+     * @brief Decode one warp's 32x8 signed-INT8 B fragment into shared memory cooperatively
+     *        across all 32 lanes (4 lanes/column x 8 columns) for all 19 NativeQuantised codebooks.
      */
     template <uint8_t CodebookId>
     __device__ __forceinline__ void decodeMmaWeightFragment(
-        const llaminar2::DeviceNativeVNNIMatrixDesc &descriptor,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc &descriptor,
         int8_t *__restrict__ shared_warp_weights,
         int block,
         int N,
         int column_base,
         int lane)
     {
-        constexpr int kPayloadBytes =
-            llaminar2::cuda_native_vnni::CodebookTraits<CodebookId>::
-                payload_bytes;
+        namespace cnq = llaminar2::cuda_native_quantised;
+        constexpr int kPayloadBytes = cnq::CodebookTraits<CodebookId>::payload_bytes;
+        const int local_column = lane >> 2;
+        const int group = lane & 3;
+        const int column = column_base + local_column;
+        const bool valid_col = column < N;
+        const uint8_t *payload = valid_col
+            ? (descriptor.payload + (static_cast<size_t>(block) * N + column) * kPayloadBytes)
+            : nullptr;
 
-        if constexpr (CodebookId == 13)
+        if constexpr (CodebookId == 19)
         {
-            const int local_column = lane >> 2;
-            const int lookup = lane & 3;
-            const int column = column_base + local_column;
-            uint64_t signed_grid = 0;
-            if (column < N)
-            {
-                const size_t linear =
-                    static_cast<size_t>(block) * N + column;
-                const uint8_t *payload =
-                    descriptor.payload + linear * kPayloadBytes;
-                const uint8_t qh = payload[4];
-                const int index =
-                    static_cast<int>(payload[lookup]) |
-                    (static_cast<int>((qh >> (2 * lookup)) & 0x3u) << 8);
-                const uint64_t grid =
-                    llaminar2::cuda_native_vnni::iq2_grid_lookup<13>(index);
-                const uint8_t signs = payload[5 + lookup];
-                const uint32_t low =
-                    llaminar2::cuda_native_vnni::iq_apply_signs_4(
-                        static_cast<uint32_t>(grid),
-                        signs & 0x0Fu);
-                const uint32_t high =
-                    llaminar2::cuda_native_vnni::iq_apply_signs_4(
-                        static_cast<uint32_t>(grid >> 32),
-                        signs >> 4);
-                signed_grid =
-                    static_cast<uint64_t>(low) |
-                    (static_cast<uint64_t>(high) << 32);
-            }
+            const uint64_t word = valid_col
+                ? reinterpret_cast<const uint64_t *>(payload)[group]
+                : uint64_t{0};
             *reinterpret_cast<uint64_t *>(
-                shared_warp_weights + local_column * kQuantBlock +
-                lookup * sizeof(uint64_t)) = signed_grid;
+                shared_warp_weights + local_column * kQuantBlock + group * sizeof(uint64_t)) = word;
         }
-        else if constexpr (CodebookId == 4)
+        else if constexpr (CodebookId == 0 || CodebookId == 5 || cnq::CodebookTraits<CodebookId>::is_nibble_lut)
         {
-            const int local_column = lane >> 2;
-            const int group = lane & 3;
-            const int column = column_base + local_column;
-            uint32_t low = 0;
-            uint32_t high = 0;
-            if (column < N)
+            uint32_t low = 0u, high = 0u;
+            if (valid_col)
             {
-                const size_t linear =
-                    static_cast<size_t>(block) * N + column;
-                const uint8_t *payload =
-                    descriptor.payload + linear * kPayloadBytes;
-                const uint32_t raw = *reinterpret_cast<const uint32_t *>(
-                    payload + group * sizeof(uint32_t));
-                llaminar2::cuda_native_vnni::iq4nl_decode_word(
-                    raw,
-                    low,
-                    high);
+                const uint32_t raw = reinterpret_cast<const uint32_t *>(payload)[group];
+                if constexpr (CodebookId == 0)
+                {
+                    low = __vsub4(raw & 0x0F0F0F0Fu, 0x08080808u);
+                    high = __vsub4((raw >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+                }
+                else if constexpr (CodebookId == 5)
+                {
+                    low = raw & 0x0F0F0F0Fu;
+                    high = (raw >> 4) & 0x0F0F0F0Fu;
+                }
+                else
+                {
+                    cnq::nibble_lut_decode_word<CodebookId>(raw, low, high);
+                }
             }
             uint32_t *column_groups = reinterpret_cast<uint32_t *>(
                 shared_warp_weights + local_column * kQuantBlock);
             column_groups[group] = low;
             column_groups[group + 4] = high;
         }
+        else if constexpr (CodebookId == 6 || CodebookId == 7)
+        {
+            uint32_t low = 0u, high = 0u;
+            if (valid_col)
+            {
+                const auto *p32 = reinterpret_cast<const uint32_t *>(payload);
+                const uint32_t raw = p32[group];
+                const uint32_t qh = p32[4];
+                const uint32_t hb_lo = llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> (group * 4)) & 0xFu);
+                const uint32_t hb_hi = llaminar2::native_quantised::q5HighBitsToPackedBytes((qh >> (group * 4 + 16)) & 0xFu);
+                low = (raw & 0x0F0F0F0Fu) | hb_lo;
+                high = ((raw >> 4) & 0x0F0F0F0Fu) | hb_hi;
+                if constexpr (CodebookId == 6)
+                {
+                    low = cnq::centered_sub_16(low);
+                    high = cnq::centered_sub_16(high);
+                }
+            }
+            uint32_t *column_groups = reinterpret_cast<uint32_t *>(
+                shared_warp_weights + local_column * kQuantBlock);
+            column_groups[group] = low;
+            column_groups[group + 4] = high;
+        }
+        else if constexpr (CodebookId == 8)
+        {
+            uint32_t low = 0u, high = 0u;
+            if (valid_col)
+            {
+                const uint32_t raw = reinterpret_cast<const uint32_t *>(payload)[group];
+                const uint32_t qhl = payload[16 + group];
+                const uint32_t qhh = payload[20 + group];
+                const uint32_t hb_lo = ((qhl & 0x03u) << 4) | ((qhl & 0x0Cu) << 10) |
+                                       ((qhl & 0x30u) << 16) | ((qhl & 0xC0u) << 22);
+                const uint32_t hb_hi = ((qhh & 0x03u) << 4) | ((qhh & 0x0Cu) << 10) |
+                                       ((qhh & 0x30u) << 16) | ((qhh & 0xC0u) << 22);
+                low = __vsub4((raw & 0x0F0F0F0Fu) | hb_lo, 0x20202020u);
+                high = __vsub4(((raw >> 4) & 0x0F0F0F0Fu) | hb_hi, 0x20202020u);
+            }
+            uint32_t *column_groups = reinterpret_cast<uint32_t *>(
+                shared_warp_weights + local_column * kQuantBlock);
+            column_groups[group] = low;
+            column_groups[group + 4] = high;
+        }
+        else if constexpr (CodebookId == 9)
+        {
+            uint32_t low = 0u, high = 0u;
+            if (valid_col)
+            {
+                const auto *p32 = reinterpret_cast<const uint32_t *>(payload);
+                const uint32_t raw_lo = p32[0];
+                const uint32_t raw_hi = p32[1];
+                const uint32_t hbits = p32[2];
+                low = cnq::centered_sub_4(((raw_lo >> (group * 2)) & 0x03030303u) |
+                    cnq::q3k_highbit_pack((hbits >> (group * 4)) & 0xFu));
+                high = cnq::centered_sub_4(((raw_hi >> (group * 2)) & 0x03030303u) |
+                    cnq::q3k_highbit_pack((hbits >> (16 + group * 4)) & 0xFu));
+            }
+            uint32_t *column_groups = reinterpret_cast<uint32_t *>(
+                shared_warp_weights + local_column * kQuantBlock);
+            column_groups[group] = low;
+            column_groups[group + 4] = high;
+        }
+        else if constexpr (CodebookId == 10)
+        {
+            uint32_t low = 0u, high = 0u;
+            if (valid_col)
+            {
+                const auto *p32 = reinterpret_cast<const uint32_t *>(payload);
+                low = (p32[0] >> (group * 2)) & 0x03030303u;
+                high = (p32[1] >> (group * 2)) & 0x03030303u;
+            }
+            uint32_t *column_groups = reinterpret_cast<uint32_t *>(
+                shared_warp_weights + local_column * kQuantBlock);
+            column_groups[group] = low;
+            column_groups[group + 4] = high;
+        }
+        else if constexpr (CodebookId == 11 || CodebookId == 12)
+        {
+            constexpr int kSignBase = (CodebookId == 11) ? 9 : 8;
+            uint64_t packed = 0u;
+            if (valid_col)
+            {
+                const int g0 = group * 2;
+                const int g1 = g0 + 1;
+                int idx0 = static_cast<int>(payload[g0]);
+                int idx1 = static_cast<int>(payload[g1]);
+                if constexpr (CodebookId == 11)
+                {
+                    const uint8_t qh = payload[8];
+                    idx0 |= static_cast<int>((qh >> g0) & 1u) << 8;
+                    idx1 |= static_cast<int>((qh >> g1) & 1u) << 8;
+                }
+                const uint32_t grid0 = cnq::iq3_grid_lookup<CodebookId>(idx0);
+                const uint32_t grid1 = cnq::iq3_grid_lookup<CodebookId>(idx1);
+                uint8_t signs = payload[kSignBase + group];
+                if constexpr (CodebookId == 12)
+                    signs = static_cast<uint8_t>((signs & 0x7Fu) | ((__popc(signs & 0x7Fu) & 1u) << 7));
+                const uint32_t w0 = cnq::iq_apply_signs_4(grid0, signs & 0x0Fu);
+                const uint32_t w1 = cnq::iq_apply_signs_4(grid1, signs >> 4);
+                packed = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+            }
+            *reinterpret_cast<uint64_t *>(
+                shared_warp_weights + local_column * kQuantBlock + group * sizeof(uint64_t)) = packed;
+        }
+        else if constexpr (CodebookId == 13 || CodebookId == 14 || CodebookId == 15)
+        {
+            constexpr int kSignBase = (CodebookId == 15) ? 4 : 5;
+            uint64_t signed_grid = 0u;
+            if (valid_col)
+            {
+                int index = static_cast<int>(payload[group]);
+                if constexpr (CodebookId == 13)
+                    index |= static_cast<int>((payload[4] >> (2 * group)) & 0x3u) << 8;
+                else if constexpr (CodebookId == 14)
+                    index |= static_cast<int>((payload[4] >> group) & 0x1u) << 8;
+                const uint64_t grid = cnq::iq2_grid_lookup<CodebookId>(index);
+                uint8_t signs = payload[kSignBase + group];
+                if constexpr (CodebookId == 14 || CodebookId == 15)
+                    signs = static_cast<uint8_t>((signs & 0x7Fu) | ((__popc(signs & 0x7Fu) & 1u) << 7));
+                const uint32_t low = cnq::iq_apply_signs_4(static_cast<uint32_t>(grid), signs & 0x0Fu);
+                const uint32_t high = cnq::iq_apply_signs_4(static_cast<uint32_t>(grid >> 32), signs >> 4);
+                signed_grid = static_cast<uint64_t>(low) | (static_cast<uint64_t>(high) << 32);
+            }
+            *reinterpret_cast<uint64_t *>(
+                shared_warp_weights + local_column * kQuantBlock + group * sizeof(uint64_t)) = signed_grid;
+        }
+        else if constexpr (CodebookId == 16 || CodebookId == 17)
+        {
+            uint64_t grid8 = 0u;
+            if (valid_col)
+            {
+                const uint16_t qh = static_cast<uint16_t>(payload[4]) |
+                                    (static_cast<uint16_t>(payload[5]) << 8);
+                constexpr int kShiftStep = (CodebookId == 16) ? 3 : 4;
+                const int idx = static_cast<int>(payload[group]) |
+                                (static_cast<int>((qh >> (kShiftStep * group)) & 0x7u) << 8);
+                grid8 = cnq::iq1_grid_lookup(idx);
+            }
+            *reinterpret_cast<uint64_t *>(
+                shared_warp_weights + local_column * kQuantBlock + group * sizeof(uint64_t)) = grid8;
+        }
+        else if constexpr (CodebookId == llaminar2::kNativeQuantisedQ2_0Codebook)
+        {
+            uint64_t packed = 0u;
+            if (valid_col)
+            {
+                const uint16_t b2 = reinterpret_cast<const uint16_t *>(payload)[group];
+                const uint32_t b0 = b2 & 0xFFu;
+                const uint32_t b1 = b2 >> 8;
+                const uint32_t u0 = (b0 & 0x03u) | ((b0 & 0x0Cu) << 6) | ((b0 & 0x30u) << 12) | ((b0 & 0xC0u) << 18);
+                const uint32_t u1 = (b1 & 0x03u) | ((b1 & 0x0Cu) << 6) | ((b1 & 0x30u) << 12) | ((b1 & 0xC0u) << 18);
+                const uint32_t w0 = (u0 + 0x7F7F7F7Fu) ^ 0x80808080u;
+                const uint32_t w1 = (u1 + 0x7F7F7F7Fu) ^ 0x80808080u;
+                packed = static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32);
+            }
+            *reinterpret_cast<uint64_t *>(
+                shared_warp_weights + local_column * kQuantBlock + group * sizeof(uint64_t)) = packed;
+        }
         else if (lane < kColumnsPerWarp)
         {
             int32_t packed_groups[8] = {};
-            const int column = column_base + lane;
-            if (column < N)
+            const int col_s = column_base + lane;
+            if (col_s < N)
             {
-                const size_t linear =
-                    static_cast<size_t>(block) * N + column;
-                llaminar2::cuda_native_vnni::decode_groups_vec<CodebookId>(
-                    descriptor.payload + linear * kPayloadBytes,
-                    packed_groups);
+                const size_t linear = static_cast<size_t>(block) * N + col_s;
+                cnq::decode_groups_vec<CodebookId>(descriptor.payload + linear * kPayloadBytes, packed_groups);
             }
-            *reinterpret_cast<int4 *>(
-                shared_warp_weights + lane * kQuantBlock) =
-                make_int4(
-                    packed_groups[0], packed_groups[1],
-                    packed_groups[2], packed_groups[3]);
-            *reinterpret_cast<int4 *>(
-                shared_warp_weights + lane * kQuantBlock + sizeof(int4)) =
-                make_int4(
-                    packed_groups[4], packed_groups[5],
-                    packed_groups[6], packed_groups[7]);
+            *reinterpret_cast<int4 *>(shared_warp_weights + lane * kQuantBlock) =
+                make_int4(packed_groups[0], packed_groups[1], packed_groups[2], packed_groups[3]);
+            *reinterpret_cast<int4 *>(shared_warp_weights + lane * kQuantBlock + sizeof(int4)) =
+                make_int4(packed_groups[4], packed_groups[5], packed_groups[6], packed_groups[7]);
         }
     }
 
     /**
      * @brief Build a compact directory of populated 16-row expert tiles.
      *
-     * One 512-thread CTA performs a deterministic inclusive scan over expert
+     * One 1024-thread CTA performs a deterministic inclusive scan over expert
      * tile counts. The captured projection grid uses the conservative directory
      * capacity and exits on the explicit sentinel tail, so replay never needs a
      * host-visible live tile count.
@@ -643,7 +820,7 @@ namespace
             (count + kRows - 1) / kRows;
         __syncthreads();
 
-        for (int stride = 1; stride < kMaximumExperts; stride <<= 1)
+        for (int stride = 1; stride < static_cast<int>(blockDim.x); stride <<= 1)
         {
             const int addend = tid >= stride
                                    ? inclusive_tile_counts[tid - stride]
@@ -653,7 +830,7 @@ namespace
             __syncthreads();
         }
 
-        const int total_tiles = inclusive_tile_counts[kMaximumExperts - 1];
+        const int total_tiles = inclusive_tile_counts[blockDim.x - 1];
         if (total_tiles > directory_entries)
         {
             if (tid == 0)
@@ -687,16 +864,22 @@ namespace
      * column and reused across all valid rows. K work is processed partition by
      * partition in one CTA; no global partial buffer or cross-CTA reduction is
      * required, and the final FP32 tree is exactly the public serial-M1 tree.
+     * The narrow IQ4/IQ2S kernels target ten resident CTAs per SM; this
+     * compiler scheduling bound limits live registers without changing storage
+     * or the integer/FP contribution order.
      */
     template <uint8_t CodebookId, int ColumnsPerBlock>
     __global__ __launch_bounds__(
         GroupedImmaGeometry<ColumnsPerBlock>::projection_threads,
+        (ColumnsPerBlock == 32 &&
+         (llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_lut ||
+          CodebookId == 13)) ? 10 :
         GroupedImmaGeometry<ColumnsPerBlock>::
             projection_minimum_blocks_per_sm)
     void groupedImmaProjectionKernel(
         const int8_t *__restrict__ A_int8,
         const float *__restrict__ scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *__restrict__ descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *__restrict__ descriptors,
         const int *__restrict__ group_counts,
         const int *__restrict__ group_offsets,
         const uint32_t *__restrict__ directory,
@@ -737,7 +920,7 @@ namespace
         }
 
         const auto descriptor = descriptors[expert];
-        if (descriptor.codebook_id != CodebookId)
+        if (!llaminar2::cuda_native_quantised::native_quantised_descriptor_codebook_matches<CodebookId>(descriptor.codebook_id))
             return;
         if (!descriptorMatches<CodebookId>(descriptor, N, K) ||
             k_partitions <= 0)
@@ -754,8 +937,22 @@ namespace
             (static_cast<int>(blockIdx.x) * Geometry::projection_warps + warp) *
             kColumnsPerWarp;
 
+        // Stream the narrow dominant formats through lane-owned shared slots.
+        // The partition totals and integer MMA results must not stay live across
+        // metadata decoding; the 128-lane plane stride keeps accesses bank-local.
+        constexpr bool kStreamContributions =
+            ColumnsPerBlock == 32 && (CodebookId == 4 || CodebookId == 13);
+        constexpr int kStreamThreads = Geometry::projection_threads;
+        // CB13 reuses the retired warp-private B tile for two high-dot planes;
+        // only the remaining two high-dot planes need dedicated storage.
+        constexpr int kStreamDotPlanes = CodebookId == 13 ? 6 : 4;
+        __shared__ float streamed_sums[
+            kStreamContributions ? 8 * kStreamThreads : 1];
+        __shared__ int32_t streamed_dots[
+            kStreamContributions ? kStreamDotPlanes * kStreamThreads : 1];
+        const int stream_lane = static_cast<int>(threadIdx.x);
         constexpr bool kStageIQ4Metadata =
-            CodebookId == 4 && ColumnsPerBlock == 32;
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_lut && ColumnsPerBlock == 32;
         constexpr int kScaleColumns =
             Geometry::projection_warps * kColumnsPerWarp;
         constexpr int kOperandBytes =
@@ -775,22 +972,30 @@ namespace
             shared_storage + kOperandBytes / sizeof(uint32_t);
 
         constexpr int kPayloadBytes =
-            llaminar2::cuda_native_vnni::CodebookTraits<CodebookId>::
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::
                 payload_bytes;
-        const uint16_t *weight_scales =
-            static_cast<const uint16_t *>(descriptor.scales);
-        const uint16_t *weight_mins =
-            static_cast<const uint16_t *>(descriptor.mins);
-        const uint32_t *weight_emins =
-            static_cast<const uint32_t *>(descriptor.emins);
+        const auto weight_meta = ::llaminar2::native_quantised_scale::metadataPlanes(descriptor);
         const int blocks_per_row = K / kQuantBlock;
         const int blocks_per_partition =
             (blocks_per_row + k_partitions - 1) / k_partitions;
         float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+        if constexpr (kStreamContributions)
+        {
+#pragma unroll
+            for (int element = 0; element < 4; ++element)
+                streamed_sums[element * kStreamThreads + stream_lane] = 0.0f;
+        }
+
         for (int partition = 0; partition < k_partitions; ++partition)
         {
             float partial[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if constexpr (kStreamContributions)
+            {
+#pragma unroll
+                for (int element = 0; element < 4; ++element)
+                    streamed_sums[(4 + element) * kStreamThreads + stream_lane] = 0.0f;
+            }
             const int block_begin = partition * blocks_per_partition;
             const int block_end = min(
                 blocks_per_row,
@@ -836,9 +1041,13 @@ namespace
                         uint32_t scale_bits = 0;
                         if (column < N)
                         {
-                            const size_t linear =
-                                static_cast<size_t>(block) * N + column;
-                            scale_bits = weight_scales[linear];
+                            // The slot carries the normalized staged word (low 16 bits).
+                            const auto words = ::llaminar2::native_quantised_scale::loadBlockMetadata<CodebookId>(
+                                weight_meta, ::llaminar2::native_quantised_scale::blockMajorAddress(weight_meta, block, column, N));
+                            scale_bits = words.primary;
+                            if constexpr (llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_source_scale)
+                                if (descriptor.codebook_id == llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook)
+                                    scale_bits |= uint32_t{words.secondary} << 16;
                         }
                         shared_weight_scales[
                             warp * kColumnsPerWarp + lane] = scale_bits;
@@ -859,7 +1068,7 @@ namespace
 
                 int32_t dot_lo[4] = {0, 0, 0, 0};
                 int32_t dot_hi[4] = {0, 0, 0, 0};
-                if constexpr (llaminar2::cuda_native_vnni::
+                if constexpr (llaminar2::cuda_native_quantised::
                                   CodebookTraits<CodebookId>::is_dual_scale)
                 {
                     const uint32_t b_lo[2] = {b_fragment[0], 0u};
@@ -872,62 +1081,114 @@ namespace
                     mmaM16N8K32(dot_lo, a_fragment, b_fragment);
                 }
 
-#pragma unroll
-                for (int element = 0; element < 4; ++element)
+                if constexpr (kStreamContributions)
                 {
-                    const int local_row = mmaFragmentRow(lane, element);
-                    const int column =
-                        column_base + mmaFragmentColumn(lane, element);
-                    if (local_row >= active_rows || column >= N)
-                        continue;
-
-                    const int grouped_row = grouped_row_base + local_row;
-                    const float activation_scale = scales_A[
-                        static_cast<size_t>(grouped_row) * blocks_per_row +
-                        block];
-                    if constexpr (kStageIQ4Metadata)
+                    if constexpr (CodebookId == 13)
                     {
-                        const int scale_index =
-                            warp * kColumnsPerWarp +
-                            mmaFragmentColumn(lane, element);
-                        partial[element] = __fadd_rn(
-                            partial[element],
-                            contributionFromStagedSymmetricMma<CodebookId>(
-                                dot_lo[element],
-                                activation_scale,
-                                static_cast<uint16_t>(
-                                    shared_weight_scales[scale_index])));
+                        // All lanes have loaded B into registers before any lane
+                        // overwrites it. Each warp owns a disjoint aligned 256B
+                        // tile: exactly two planes of 32 signed int32 dots. A is
+                        // separate and remains live for the contribution helper.
+                        __syncwarp();
                     }
-                    else
+#pragma unroll
+                    for (int element = 0; element < 4; ++element)
                     {
-                        const size_t linear =
-                            static_cast<size_t>(block) * N + column;
-                        const uint8_t *payload =
-                            descriptor.payload + linear * kPayloadBytes;
-                        partial[element] = __fadd_rn(
-                            partial[element],
-                            contributionFromMma<CodebookId>(
-                                shared_a + local_row * kQuantBlock,
-                                dot_lo[element],
-                                dot_hi[element],
-                                payload,
-                                weight_scales,
-                                weight_mins,
-                                weight_emins,
-                                linear,
-                                activation_scale));
+                        streamed_dots[element * kStreamThreads + stream_lane] = dot_lo[element];
+                        if constexpr (CodebookId == 13)
+                        {
+                            if (element < 2)
+                                reinterpret_cast<int32_t *>(shared_b)[element * 32 + lane] = dot_hi[element];
+                            else
+                                streamed_dots[(2 + element) * kStreamThreads + stream_lane] = dot_hi[element];
+                        }
                     }
                 }
+
+                // The four fragment elements read their metadata under one uniform
+                // representation branch, so their loads overlap instead of each
+                // element waiting behind its own branch (loadBlockMetadataAs()).
+                const auto accumulate_elements = [&](auto metadata_form)
+                {
+    #pragma unroll (kStreamContributions ? 1 : 4)
+                    for (int element = 0; element < 4; ++element)
+                    {
+                        const int local_row = mmaFragmentRow(lane, element);
+                        const int column =
+                            column_base + mmaFragmentColumn(lane, element);
+                        if (local_row >= active_rows || column >= N)
+                            continue;
+
+                        const int grouped_row = grouped_row_base + local_row;
+                        const float activation_scale = scales_A[
+                            static_cast<size_t>(grouped_row) * blocks_per_row +
+                            block];
+                        const int32_t low_dot = kStreamContributions
+                            ? streamed_dots[element * kStreamThreads + stream_lane]
+                            : dot_lo[element];
+                        int32_t high_dot = 0;
+                        if constexpr (kStreamContributions && CodebookId == 13)
+                            high_dot = element < 2
+                                ? reinterpret_cast<const int32_t *>(shared_b)[element * 32 + lane]
+                                : streamed_dots[(2 + element) * kStreamThreads + stream_lane];
+                        else if constexpr (!kStreamContributions)
+                            high_dot = dot_hi[element];
+                        const float previous = kStreamContributions
+                            ? streamed_sums[(4 + element) * kStreamThreads + stream_lane]
+                            : partial[element];
+                        float contribution;
+                        if constexpr (kStageIQ4Metadata)
+                        {
+                            const int scale_index =
+                                warp * kColumnsPerWarp +
+                                mmaFragmentColumn(lane, element);
+                            contribution = contributionFromStagedSymmetricMma<CodebookId>(
+                                    low_dot,
+                                    activation_scale,
+                                    shared_weight_scales[scale_index], descriptor.codebook_id);
+                        }
+                        else
+                        {
+                            const size_t linear =
+                                static_cast<size_t>(block) * N + column;
+                            const uint8_t *payload =
+                                descriptor.payload + linear * kPayloadBytes;
+                            contribution = contributionFromMma<CodebookId, decltype(metadata_form)>(
+                                    shared_a + local_row * kQuantBlock,
+                                    low_dot,
+                                    high_dot,
+                                    payload,
+                                    weight_meta,
+                                    ::llaminar2::native_quantised_scale::blockMajorAddress(weight_meta, block, column, N),
+                                    activation_scale, descriptor.codebook_id);
+                        }
+                        const float next = __fadd_rn(previous, contribution);
+                        if constexpr (kStreamContributions)
+                            streamed_sums[(4 + element) * kStreamThreads + stream_lane] = next;
+                        else
+                            partial[element] = next;
+                    }
+                };
+                if constexpr (kStageIQ4Metadata)
+                    accumulate_elements(::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadFormTag<
+                                        ::llaminar2::native_quantised_scale::NativeQuantisedMetadataReadForm::PerBlock>{});
+                else
+                    ::llaminar2::native_quantised_scale::withMetadataRepresentation<CodebookId>(weight_meta,
+                                                                                               accumulate_elements);
+                // Retire every contribution read (including CB13's aliased B
+                // dots) before the next block decodes fresh operand bytes.
                 __syncthreads();
             }
 
 #pragma unroll
             for (int element = 0; element < 4; ++element)
             {
-                const int local_row = mmaFragmentRow(lane, element);
-                total[element] = __fadd_rn(
-                    total[element],
-                    partial[element]);
+                if constexpr (kStreamContributions)
+                    streamed_sums[element * kStreamThreads + stream_lane] = __fadd_rn(
+                        streamed_sums[element * kStreamThreads + stream_lane],
+                        streamed_sums[(4 + element) * kStreamThreads + stream_lane]);
+                else
+                    total[element] = __fadd_rn(total[element], partial[element]);
             }
         }
 
@@ -939,7 +1200,9 @@ namespace
                 column_base + mmaFragmentColumn(lane, element);
             if (local_row < active_rows && column < N)
             {
-                float value = total[element];
+                float value = kStreamContributions
+                    ? streamed_sums[element * kStreamThreads + stream_lane]
+                    : total[element];
                 if (route_weights)
                 {
                     value = __fmul_rn(
@@ -976,8 +1239,9 @@ namespace
     void groupedImmaGateUpSwiGluKernel(
         const int8_t *__restrict__ A_int8,
         const float *__restrict__ scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *__restrict__ gate_descriptors,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *__restrict__ up_descriptors,
+        llaminar2::MoEGroupedSourceRows source_rows,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *__restrict__ gate_descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *__restrict__ up_descriptors,
         const int *__restrict__ group_counts,
         const int *__restrict__ group_offsets,
         const uint32_t *__restrict__ directory,
@@ -1018,11 +1282,11 @@ namespace
         }
 
         /*
-         * Gate/up table upload rejects unlike codebooks for one expert. Testing
-         * the gate id therefore gives every thread the same specialization
+         * Gate/up table upload permits only equal or explicit IQ4 peers. Testing
+         * the exact gate id gives every thread the same specialization
          * decision and makes the early exit safe before any CTA barrier.
          */
-        if (gate_descriptors[expert].codebook_id != CodebookId)
+        if (!llaminar2::cuda_native_quantised::native_quantised_descriptor_codebook_matches<CodebookId>(gate_descriptors[expert].codebook_id))
             return;
 
         const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -1037,8 +1301,7 @@ namespace
         const auto descriptor = is_up_projection
                                     ? up_descriptors[expert]
                                     : gate_descriptors[expert];
-        if (!descriptorMatches<CodebookId>(descriptor, N, K) ||
-            descriptor.codebook_id != CodebookId || k_partitions <= 0)
+        if (!pairedDescriptorMatches<CodebookId>(descriptor, N, K) || k_partitions <= 0)
         {
             failFastInvalidGroupedImmaState();
             return;
@@ -1046,6 +1309,14 @@ namespace
 
         const int active_rows = min(kRows, count - local_first_row);
         const int grouped_row_base = group_offset + local_first_row;
+        // Decode once per CTA. Keep the tiny integer map explicitly shared:
+        // holding several row roles in every lane's registers spills the wide
+        // codebook specializations. Volatile keeps each lookup's lifetime local
+        // to its load; it is not a coherence or synchronization substitute.
+        __shared__ volatile int original_rows[kRows];
+        if (int(threadIdx.x) < active_rows)
+            original_rows[threadIdx.x] = source_rows.sourceRow(grouped_row_base + threadIdx.x);
+        __syncthreads();
         const int column_base =
             (static_cast<int>(blockIdx.x) *
                  Geometry::Projection::projection_warps +
@@ -1063,14 +1334,9 @@ namespace
             warp * kColumnsPerWarp * kQuantBlock;
 
         constexpr int kPayloadBytes =
-            llaminar2::cuda_native_vnni::CodebookTraits<CodebookId>::
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::
                 payload_bytes;
-        const uint16_t *weight_scales =
-            static_cast<const uint16_t *>(descriptor.scales);
-        const uint16_t *weight_mins =
-            static_cast<const uint16_t *>(descriptor.mins);
-        const uint32_t *weight_emins =
-            static_cast<const uint32_t *>(descriptor.emins);
+        const auto weight_meta = ::llaminar2::native_quantised_scale::metadataPlanes(descriptor);
         const int blocks_per_row = K / kQuantBlock;
         const int blocks_per_partition =
             (blocks_per_row + k_partitions - 1) / k_partitions;
@@ -1093,9 +1359,8 @@ namespace
                     int4 activation = make_int4(0, 0, 0, 0);
                     if (local_row < active_rows)
                     {
-                        const int grouped_row = grouped_row_base + local_row;
                         activation = *reinterpret_cast<const int4 *>(
-                            A_int8 + static_cast<size_t>(grouped_row) * K +
+                            A_int8 + static_cast<size_t>(original_rows[local_row]) * K +
                             block * kQuantBlock + half * sizeof(int4));
                     }
                     *reinterpret_cast<int4 *>(
@@ -1125,7 +1390,7 @@ namespace
 
                 int32_t dot_lo[4] = {0, 0, 0, 0};
                 int32_t dot_hi[4] = {0, 0, 0, 0};
-                if constexpr (llaminar2::cuda_native_vnni::
+                if constexpr (llaminar2::cuda_native_quantised::
                                   CodebookTraits<CodebookId>::is_dual_scale)
                 {
                     const uint32_t b_lo[2] = {b_fragment[0], 0u};
@@ -1147,24 +1412,21 @@ namespace
                     if (local_row >= active_rows || column >= N)
                         continue;
 
-                    const int grouped_row = grouped_row_base + local_row;
                     const size_t linear =
                         static_cast<size_t>(block) * N + column;
                     const uint8_t *payload =
                         descriptor.payload + linear * kPayloadBytes;
                     const float activation_scale = scales_A[
-                        static_cast<size_t>(grouped_row) * blocks_per_row +
+                        static_cast<size_t>(original_rows[local_row]) * blocks_per_row +
                         block];
                     const float contribution = contributionFromMma<CodebookId>(
                         shared_a + local_row * kQuantBlock,
                         dot_lo[element],
                         dot_hi[element],
                         payload,
-                        weight_scales,
-                        weight_mins,
-                        weight_emins,
-                        linear,
-                        activation_scale);
+                        weight_meta,
+                                ::llaminar2::native_quantised_scale::blockMajorAddress(weight_meta, block, column, N),
+                        activation_scale, descriptor.codebook_id);
                     partial[element] = __fadd_rn(
                         partial[element],
                         contribution);
@@ -1238,11 +1500,15 @@ namespace
                                           swigluValue(gate, up)
                                     : 0.0f;
 
-            float abs_value = fabsf(value);
+            float abs_value =
+
+                llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
+
+                    value, 0.0f);
 #pragma unroll
             for (int mask = 16; mask > 0; mask >>= 1)
             {
-                abs_value = fmaxf(
+                abs_value = llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
                     abs_value,
                     __shfl_xor_sync(0xffffffffu, abs_value, mask));
             }
@@ -1287,8 +1553,9 @@ namespace
     void groupedImmaPairedGateUpSwiGluKernel(
         const int8_t *__restrict__ A_int8,
         const float *__restrict__ scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *__restrict__ gate_descriptors,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *__restrict__ up_descriptors,
+        llaminar2::MoEGroupedSourceRows source_rows,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *__restrict__ gate_descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *__restrict__ up_descriptors,
         const int *__restrict__ group_counts,
         const int *__restrict__ group_offsets,
         const uint32_t *__restrict__ directory,
@@ -1327,13 +1594,13 @@ namespace
             failFastInvalidGroupedImmaState();
             return;
         }
-        if (gate_descriptors[expert].codebook_id != CodebookId)
+        if (!llaminar2::cuda_native_quantised::native_quantised_descriptor_codebook_matches<CodebookId>(gate_descriptors[expert].codebook_id))
             return;
 
         const auto &gate_descriptor = gate_descriptors[expert];
         const auto &up_descriptor = up_descriptors[expert];
         if (!descriptorMatches<CodebookId>(gate_descriptor, N, K) ||
-            !descriptorMatches<CodebookId>(up_descriptor, N, K) ||
+            !pairedDescriptorMatches<CodebookId>(up_descriptor, N, K) ||
             k_partitions <= 0)
         {
             failFastInvalidGroupedImmaState();
@@ -1344,6 +1611,12 @@ namespace
         const int lane = static_cast<int>(threadIdx.x) & 31;
         const int active_rows = min(kRows, count - local_first_row);
         const int grouped_row_base = group_offset + local_first_row;
+        // One shared integer map replaces the expanded global activation bank.
+        // Short lookup lifetimes preserve the existing spill-free warp budget.
+        __shared__ volatile int original_rows[kRows];
+        if (int(threadIdx.x) < active_rows)
+            original_rows[threadIdx.x] = source_rows.sourceRow(grouped_row_base + threadIdx.x);
+        __syncthreads();
         const int column_base =
             (static_cast<int>(blockIdx.x) * Geometry::gate_up_warps + warp) *
             kColumnsPerWarp;
@@ -1378,22 +1651,12 @@ namespace
             shared_up_scale_pairs + kScaleColumns);
 
         constexpr int kPayloadBytes =
-            llaminar2::cuda_native_vnni::CodebookTraits<CodebookId>::
+            llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::
                 payload_bytes;
         const uint8_t *gate_payload_base = gate_descriptor.payload;
         const uint8_t *up_payload_base = up_descriptor.payload;
-        const auto *gate_scales =
-            static_cast<const uint16_t *>(gate_descriptor.scales);
-        const auto *gate_mins =
-            static_cast<const uint16_t *>(gate_descriptor.mins);
-        const auto *gate_emins =
-            static_cast<const uint32_t *>(gate_descriptor.emins);
-        const auto *up_scales =
-            static_cast<const uint16_t *>(up_descriptor.scales);
-        const auto *up_mins =
-            static_cast<const uint16_t *>(up_descriptor.mins);
-        const auto *up_emins =
-            static_cast<const uint32_t *>(up_descriptor.emins);
+        const auto gate_meta = ::llaminar2::native_quantised_scale::metadataPlanes(gate_descriptor);
+        const auto up_meta = ::llaminar2::native_quantised_scale::metadataPlanes(up_descriptor);
         const int blocks_per_row = K / kQuantBlock;
         const int blocks_per_partition =
             (blocks_per_row + k_partitions - 1) / k_partitions;
@@ -1419,11 +1682,9 @@ namespace
                     int4 activation = make_int4(0, 0, 0, 0);
                     if (local_row < active_rows)
                     {
-                        const int grouped_row =
-                            grouped_row_base + local_row;
                         activation = *reinterpret_cast<const int4 *>(
                             A_int8 +
-                            static_cast<size_t>(grouped_row) * K +
+                            static_cast<size_t>(original_rows[local_row]) * K +
                             block * kQuantBlock + half * sizeof(int4));
                     }
                     *reinterpret_cast<int4 *>(
@@ -1431,9 +1692,9 @@ namespace
                         half * sizeof(int4)) = activation;
                 }
 
-                if constexpr (CodebookId == 13)
+                if constexpr (CodebookId == 13 || CodebookId == 14 || CodebookId == 15)
                 {
-                    decodePairedIQ2SWeightFragments(
+                    decodePairedIQ2WeightFragments<CodebookId>(
                         gate_payload_base,
                         up_payload_base,
                         shared_gate_b,
@@ -1470,15 +1731,26 @@ namespace
                         uint32_t up_scale_pair = 0;
                         if (column < N)
                         {
-                            const size_t linear =
-                                static_cast<size_t>(block) * N + column;
-                            gate_scale_pair =
-                                static_cast<uint32_t>(gate_scales[linear]) |
-                                (static_cast<uint32_t>(gate_mins[linear])
-                                 << 16);
-                            up_scale_pair =
-                                static_cast<uint32_t>(up_scales[linear]) |
-                                (static_cast<uint32_t>(up_mins[linear]) << 16);
+                            // Branch once per matrix representation, then read
+                            // gate and up metadata in one straight-line block so
+                            // their global loads overlap (loadBlockMetadataAs());
+                            // a branch per read serialized two load latencies
+                            // before this barrier (PR #73 GB10 prefill regression).
+                            namespace nqs = ::llaminar2::native_quantised_scale;
+                            nqs::withMetadataRepresentation<CodebookId>(gate_meta, [&](auto gate_form) {
+                                nqs::withMetadataRepresentation<CodebookId>(up_meta, [&](auto up_form) {
+                                    const auto gate_words =
+                                        nqs::loadBlockMetadataAs<CodebookId, decltype(gate_form)::value>(
+                                            gate_meta, nqs::blockMajorAddress(gate_meta, block, column, N));
+                                    const auto up_words =
+                                        nqs::loadBlockMetadataAs<CodebookId, decltype(up_form)::value>(
+                                            up_meta, nqs::blockMajorAddress(up_meta, block, column, N));
+                                    gate_scale_pair = static_cast<uint32_t>(gate_words.primary) |
+                                                      (static_cast<uint32_t>(gate_words.secondary) << 16);
+                                    up_scale_pair = static_cast<uint32_t>(up_words.primary) |
+                                                    (static_cast<uint32_t>(up_words.secondary) << 16);
+                                });
+                            });
                         }
                         const int scale_index =
                             warp * kColumnsPerWarp + lane;
@@ -1493,8 +1765,7 @@ namespace
                         if (local_row < active_rows)
                         {
                             activation_scale = scales_A[
-                                static_cast<size_t>(
-                                    grouped_row_base + local_row) *
+                                static_cast<size_t>(original_rows[local_row]) *
                                     blocks_per_row +
                                 block];
                         }
@@ -1568,13 +1839,101 @@ namespace
                 }
                 else
                 {
-                    // Direct metadata loads reuse activation scales between
-                    // gate and up, so retain their element-interleaved fold.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                    // Narrow the live range below the 64-register paired
+                    // budget: fold the complete gate dot pair and its
+                    // per-element contributions before the up dots exist, so
+                    // the kernel never holds both dot sets at once. Element
+                    // indices stay compile-time constants, so all four
+                    // accumulators remain registers.
+                    int32_t gate_dot_lo[4] = {0, 0, 0, 0};
+                    int32_t gate_dot_hi[4] = {0, 0, 0, 0};
+                    if constexpr (llaminar2::cuda_native_quantised::
+                                      CodebookTraits<CodebookId>::is_dual_scale)
+                    {
+                        const uint32_t gate_b_lo[2] = {
+                            gate_b_fragment[0], 0u};
+                        const uint32_t gate_b_hi[2] = {
+                            0u, gate_b_fragment[1]};
+                        mmaM16N8K32(gate_dot_lo, a_fragment, gate_b_lo);
+                        mmaM16N8K32(gate_dot_hi, a_fragment, gate_b_hi);
+                    }
+                    else
+                    {
+                        mmaM16N8K32(gate_dot_lo, a_fragment, gate_b_fragment);
+                    }
+#pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                    {
+                        const int local_row = mmaFragmentRow(lane, element);
+                        const int column =
+                            column_base + mmaFragmentColumn(lane, element);
+                        if (local_row >= active_rows || column >= N)
+                            continue;
+                        const size_t linear =
+                            static_cast<size_t>(block) * N + column;
+                        const float activation_scale = scales_A[
+                            static_cast<size_t>(original_rows[local_row]) * blocks_per_row +
+                            block];
+                        gate_partial[element] = __fadd_rn(
+                            gate_partial[element],
+                            contributionFromMma<CodebookId>(
+                                shared_a + local_row * kQuantBlock,
+                                gate_dot_lo[element],
+                                gate_dot_hi[element],
+                                gate_payload_base + linear * kPayloadBytes,
+                                gate_meta,
+                                ::llaminar2::native_quantised_scale::blockMajorAddress(gate_meta, block, column, N),
+                                activation_scale, gate_descriptor.codebook_id));
+                    }
+                    int32_t up_dot_lo[4] = {0, 0, 0, 0};
+                    int32_t up_dot_hi[4] = {0, 0, 0, 0};
+                    if constexpr (llaminar2::cuda_native_quantised::
+                                      CodebookTraits<CodebookId>::is_dual_scale)
+                    {
+                        const uint32_t up_b_lo[2] = {
+                            up_b_fragment[0], 0u};
+                        const uint32_t up_b_hi[2] = {
+                            0u, up_b_fragment[1]};
+                        mmaM16N8K32(up_dot_lo, a_fragment, up_b_lo);
+                        mmaM16N8K32(up_dot_hi, a_fragment, up_b_hi);
+                    }
+                    else
+                    {
+                        mmaM16N8K32(up_dot_lo, a_fragment, up_b_fragment);
+                    }
+#pragma unroll
+                    for (int element = 0; element < 4; ++element)
+                    {
+                        const int local_row = mmaFragmentRow(lane, element);
+                        const int column =
+                            column_base + mmaFragmentColumn(lane, element);
+                        if (local_row >= active_rows || column >= N)
+                            continue;
+                        const size_t linear =
+                            static_cast<size_t>(block) * N + column;
+                        const float activation_scale = scales_A[
+                            static_cast<size_t>(original_rows[local_row]) * blocks_per_row +
+                            block];
+                        up_partial[element] = __fadd_rn(
+                            up_partial[element],
+                            contributionFromMma<CodebookId>(
+                                shared_a + local_row * kQuantBlock,
+                                up_dot_lo[element],
+                                up_dot_hi[element],
+                                up_payload_base + linear * kPayloadBytes,
+                                up_meta,
+                                ::llaminar2::native_quantised_scale::blockMajorAddress(up_meta, block, column, N),
+                                activation_scale, up_descriptor.codebook_id));
+                    }
+#else
+                    // Original element-interleaved fold: direct metadata loads
+                    // reuse activation scales between gate and up.
                     int32_t gate_dot_lo[4] = {0, 0, 0, 0};
                     int32_t gate_dot_hi[4] = {0, 0, 0, 0};
                     int32_t up_dot_lo[4] = {0, 0, 0, 0};
                     int32_t up_dot_hi[4] = {0, 0, 0, 0};
-                    if constexpr (llaminar2::cuda_native_vnni::
+                    if constexpr (llaminar2::cuda_native_quantised::
                                       CodebookTraits<CodebookId>::is_dual_scale)
                     {
                         const uint32_t gate_b_lo[2] = {
@@ -1608,15 +1967,12 @@ namespace
                         const int local_row = mmaFragmentRow(lane, element);
                         const int column =
                             column_base + mmaFragmentColumn(lane, element);
-                        // Non-staged metadata is read directly from weights
-                        // and activations, so its loads require valid indices.
                         if (local_row >= active_rows || column >= N)
                             continue;
-                        const int grouped_row = grouped_row_base + local_row;
                         const size_t linear =
                             static_cast<size_t>(block) * N + column;
                         const float activation_scale = scales_A[
-                            static_cast<size_t>(grouped_row) * blocks_per_row +
+                            static_cast<size_t>(original_rows[local_row]) * blocks_per_row +
                             block];
                         gate_partial[element] = __fadd_rn(
                             gate_partial[element],
@@ -1625,11 +1981,9 @@ namespace
                                 gate_dot_lo[element],
                                 gate_dot_hi[element],
                                 gate_payload_base + linear * kPayloadBytes,
-                                gate_scales,
-                                gate_mins,
-                                gate_emins,
-                                linear,
-                                activation_scale));
+                                gate_meta,
+                                ::llaminar2::native_quantised_scale::blockMajorAddress(gate_meta, block, column, N),
+                                activation_scale, gate_descriptor.codebook_id));
                         up_partial[element] = __fadd_rn(
                             up_partial[element],
                             contributionFromMma<CodebookId>(
@@ -1637,12 +1991,11 @@ namespace
                                 up_dot_lo[element],
                                 up_dot_hi[element],
                                 up_payload_base + linear * kPayloadBytes,
-                                up_scales,
-                                up_mins,
-                                up_emins,
-                                linear,
-                                activation_scale));
+                                up_meta,
+                                ::llaminar2::native_quantised_scale::blockMajorAddress(up_meta, block, column, N),
+                                activation_scale, up_descriptor.codebook_id));
                     }
+#endif
                 }
                 __syncthreads();
             }
@@ -1700,11 +2053,13 @@ namespace
             const float value = quant_column_active
                                     ? shared_values[fragment_index]
                                     : 0.0f;
-            float abs_value = fabsf(value);
+            float abs_value =
+                llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
+                    value, 0.0f);
 #pragma unroll
             for (int mask = 16; mask > 0; mask >>= 1)
             {
-                abs_value = fmaxf(
+                abs_value = llaminar2::device_q8_activation_contract::maximumAbsoluteValue(
                     abs_value,
                     __shfl_xor_sync(0xffffffffu, abs_value, mask));
             }
@@ -1764,7 +2119,7 @@ namespace
         cudaStream_t stream,
         const int8_t *A_int8,
         const float *scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *descriptors,
         const int *group_counts,
         const int *group_offsets,
         const uint32_t *directory,
@@ -1811,8 +2166,9 @@ namespace
         cudaStream_t stream,
         const int8_t *A_int8,
         const float *scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *gate_descriptors,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *up_descriptors,
+        llaminar2::MoEGroupedSourceRows source_rows,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *gate_descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *up_descriptors,
         const int *group_counts,
         const int *group_offsets,
         const uint32_t *directory,
@@ -1835,6 +2191,7 @@ namespace
             stream>>>(
             A_int8,
             scales_A,
+            source_rows,
             gate_descriptors,
             up_descriptors,
             group_counts,
@@ -1860,8 +2217,9 @@ namespace
         cudaStream_t stream,
         const int8_t *A_int8,
         const float *scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *gate_descriptors,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *up_descriptors,
+        llaminar2::MoEGroupedSourceRows source_rows,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *gate_descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *up_descriptors,
         const int *group_counts,
         const int *group_offsets,
         const uint32_t *directory,
@@ -1886,6 +2244,7 @@ namespace
             stream>>>(
             A_int8,
             scales_A,
+            source_rows,
             gate_descriptors,
             up_descriptors,
             group_counts,
@@ -1910,7 +2269,7 @@ namespace
         cudaStream_t stream,
         const int8_t *A_int8,
         const float *scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *descriptors,
         const int *group_counts,
         const int *group_offsets,
         const uint32_t *directory,
@@ -1943,6 +2302,9 @@ namespace
 
         LAUNCH_CODEBOOK(0);
         LAUNCH_CODEBOOK(4);
+        LAUNCH_CODEBOOK(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+        LAUNCH_CODEBOOK(llaminar2::kNativeQuantisedMXFP4Codebook);
+        LAUNCH_CODEBOOK(llaminar2::kNativeQuantisedQ2_0Codebook);
         LAUNCH_CODEBOOK(5);
         LAUNCH_CODEBOOK(6);
         LAUNCH_CODEBOOK(7);
@@ -1957,7 +2319,6 @@ namespace
         LAUNCH_CODEBOOK(16);
         LAUNCH_CODEBOOK(17);
         LAUNCH_CODEBOOK(19);
-        LAUNCH_CODEBOOK(llaminar2::kNativeVnniExpandedInt8MinCodebook);
 
 #undef LAUNCH_CODEBOOK
         return launched;
@@ -1970,8 +2331,9 @@ namespace
         cudaStream_t stream,
         const int8_t *A_int8,
         const float *scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *gate_descriptors,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *up_descriptors,
+        llaminar2::MoEGroupedSourceRows source_rows,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *gate_descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *up_descriptors,
         const int *group_counts,
         const int *group_offsets,
         const uint32_t *directory,
@@ -1993,7 +2355,7 @@ namespace
     do                                                                           \
     {                                                                            \
         if (!launchCodebookGateUpSwiGlu<CB, ColumnsPerBlock>(                    \
-                codebook_mask, grid, stream, A_int8, scales_A,                  \
+                codebook_mask, grid, stream, A_int8, scales_A, source_rows,     \
                 gate_descriptors, up_descriptors, group_counts, group_offsets,  \
                 directory, swiglu_int8, swiglu_scales, directory_entries,       \
                 num_experts, total_slots, N, K, k_partitions, launched))         \
@@ -2004,6 +2366,9 @@ namespace
 
         LAUNCH_GATE_UP_CODEBOOK(0);
         LAUNCH_GATE_UP_CODEBOOK(4);
+        LAUNCH_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+        LAUNCH_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedMXFP4Codebook);
+        LAUNCH_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedQ2_0Codebook);
         LAUNCH_GATE_UP_CODEBOOK(5);
         LAUNCH_GATE_UP_CODEBOOK(6);
         LAUNCH_GATE_UP_CODEBOOK(7);
@@ -2018,8 +2383,6 @@ namespace
         LAUNCH_GATE_UP_CODEBOOK(16);
         LAUNCH_GATE_UP_CODEBOOK(17);
         LAUNCH_GATE_UP_CODEBOOK(19);
-        LAUNCH_GATE_UP_CODEBOOK(
-            llaminar2::kNativeVnniExpandedInt8MinCodebook);
 
 #undef LAUNCH_GATE_UP_CODEBOOK
         return launched;
@@ -2032,8 +2395,9 @@ namespace
         cudaStream_t stream,
         const int8_t *A_int8,
         const float *scales_A,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *gate_descriptors,
-        const llaminar2::DeviceNativeVNNIMatrixDesc *up_descriptors,
+        llaminar2::MoEGroupedSourceRows source_rows,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *gate_descriptors,
+        const llaminar2::DeviceNativeQuantisedMatrixDesc *up_descriptors,
         const int *group_counts,
         const int *group_offsets,
         const uint32_t *directory,
@@ -2055,7 +2419,7 @@ namespace
     do                                                                           \
     {                                                                            \
         if (!launchCodebookPairedGateUpSwiGlu<CB, ColumnsPerBlock>(              \
-                codebook_mask, grid, stream, A_int8, scales_A,                  \
+                codebook_mask, grid, stream, A_int8, scales_A, source_rows,     \
                 gate_descriptors, up_descriptors, group_counts, group_offsets,  \
                 directory, swiglu_int8, swiglu_scales, directory_entries,       \
                 num_experts, total_slots, N, K, k_partitions, launched))         \
@@ -2066,6 +2430,9 @@ namespace
 
         LAUNCH_PAIRED_GATE_UP_CODEBOOK(0);
         LAUNCH_PAIRED_GATE_UP_CODEBOOK(4);
+        LAUNCH_PAIRED_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+        LAUNCH_PAIRED_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedMXFP4Codebook);
+        LAUNCH_PAIRED_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedQ2_0Codebook);
         LAUNCH_PAIRED_GATE_UP_CODEBOOK(5);
         LAUNCH_PAIRED_GATE_UP_CODEBOOK(6);
         LAUNCH_PAIRED_GATE_UP_CODEBOOK(7);
@@ -2080,8 +2447,6 @@ namespace
         LAUNCH_PAIRED_GATE_UP_CODEBOOK(16);
         LAUNCH_PAIRED_GATE_UP_CODEBOOK(17);
         LAUNCH_PAIRED_GATE_UP_CODEBOOK(19);
-        LAUNCH_PAIRED_GATE_UP_CODEBOOK(
-            llaminar2::kNativeVnniExpandedInt8MinCodebook);
 
 #undef LAUNCH_PAIRED_GATE_UP_CODEBOOK
         return launched;
@@ -2100,7 +2465,9 @@ extern "C" bool cudaMoEGroupedImma_buildDirectory(
     if (!d_group_counts || !d_directory || !stream ||
         num_experts <= 0 ||
         num_experts > llaminar2::cuda::moe::kGroupedImmaMaximumExperts ||
-        total_slots <= 0 || directory_entries <= 0 ||
+        total_slots <= 0 ||
+        static_cast<uint32_t>(total_slots) > llaminar2::moe_grouped_directory::kMaximumRows ||
+        directory_entries <= 0 ||
         static_cast<std::size_t>(directory_entries) <
             llaminar2::cuda::moe::groupedImmaDirectoryEntries(
                 static_cast<std::size_t>(total_slots),
@@ -2113,7 +2480,7 @@ extern "C" bool cudaMoEGroupedImma_buildDirectory(
 
     buildGroupedImmaDirectoryKernel<<<
         1,
-        llaminar2::cuda::moe::kGroupedImmaMaximumExperts,
+        llaminar2::moe_grouped_directory::directoryThreads(num_experts),
         0,
         static_cast<cudaStream_t>(stream)>>>(
         d_group_counts,
@@ -2127,7 +2494,7 @@ extern "C" bool cudaMoEGroupedImma_buildDirectory(
 extern "C" bool cudaMoEGroupedImma_project(
     const int8_t *d_A_int8,
     const float *d_scales_A,
-    const llaminar2::DeviceNativeVNNIMatrixDesc *d_desc_table,
+    const llaminar2::DeviceNativeQuantisedMatrixDesc *d_desc_table,
     const int *d_group_counts,
     const int *d_group_offsets,
     const uint32_t *d_directory,
@@ -2144,6 +2511,7 @@ extern "C" bool cudaMoEGroupedImma_project(
     int device_idx,
     void *stream)
 {
+    codebook_mask = llaminar2::cuda_native_quantised::native_quantised_iq4_launch_mask(codebook_mask);
     if (!d_A_int8 || !d_scales_A || !d_desc_table ||
         !d_group_counts || !d_group_offsets || !d_directory || !d_output ||
         !stream || directory_entries <= 0 || num_experts <= 0 ||
@@ -2193,8 +2561,9 @@ extern "C" bool cudaMoEGroupedImma_project(
 extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
     const int8_t *d_A_int8,
     const float *d_scales_A,
-    const llaminar2::DeviceNativeVNNIMatrixDesc *d_gate_desc_table,
-    const llaminar2::DeviceNativeVNNIMatrixDesc *d_up_desc_table,
+    llaminar2::MoEGroupedSourceRows source_rows,
+    const llaminar2::DeviceNativeQuantisedMatrixDesc *d_gate_desc_table,
+    const llaminar2::DeviceNativeQuantisedMatrixDesc *d_up_desc_table,
     const int *d_group_counts,
     const int *d_group_offsets,
     const uint32_t *d_directory,
@@ -2212,6 +2581,7 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
     int device_idx,
     void *stream)
 {
+    codebook_mask = llaminar2::cuda_native_quantised::native_quantised_iq4_launch_mask(codebook_mask);
     if (!d_A_int8 || !d_scales_A || !d_gate_desc_table ||
         !d_up_desc_table || !d_group_counts || !d_group_offsets ||
         !d_directory || !d_swiglu_int8 || !d_swiglu_scales || !stream ||
@@ -2240,13 +2610,13 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
     case GroupedImmaColumns::Columns32:
         return paired
                    ? launchGroupedImmaPairedGateUpTable<32>(
-                         codebook_mask, cuda_stream, d_A_int8, d_scales_A,
+                         codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
                          total_slots, N, K, k_partitions)
                    : launchGroupedImmaGateUpTable<32>(
-                         codebook_mask, cuda_stream, d_A_int8, d_scales_A,
+                         codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
@@ -2254,13 +2624,13 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
     case GroupedImmaColumns::Columns64:
         return paired
                    ? launchGroupedImmaPairedGateUpTable<64>(
-                         codebook_mask, cuda_stream, d_A_int8, d_scales_A,
+                         codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
                          total_slots, N, K, k_partitions)
                    : launchGroupedImmaGateUpTable<64>(
-                         codebook_mask, cuda_stream, d_A_int8, d_scales_A,
+                         codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
@@ -2268,13 +2638,13 @@ extern "C" bool cudaMoEGroupedImma_projectGateUpSwiGlu(
     case GroupedImmaColumns::Columns128:
         return paired
                    ? launchGroupedImmaPairedGateUpTable<128>(
-                         codebook_mask, cuda_stream, d_A_int8, d_scales_A,
+                         codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
                          total_slots, N, K, k_partitions)
                    : launchGroupedImmaGateUpTable<128>(
-                         codebook_mask, cuda_stream, d_A_int8, d_scales_A,
+                         codebook_mask, cuda_stream, d_A_int8, d_scales_A, source_rows,
                          d_gate_desc_table, d_up_desc_table, d_group_counts,
                          d_group_offsets, d_directory, d_swiglu_int8,
                          d_swiglu_scales, directory_entries, num_experts,
@@ -2425,6 +2795,9 @@ namespace
         {
             QUERY_CODEBOOK(0);
             QUERY_CODEBOOK(4);
+            QUERY_CODEBOOK(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+            QUERY_CODEBOOK(llaminar2::kNativeQuantisedMXFP4Codebook);
+            QUERY_CODEBOOK(llaminar2::kNativeQuantisedQ2_0Codebook);
             QUERY_CODEBOOK(5);
             QUERY_CODEBOOK(6);
             QUERY_CODEBOOK(7);
@@ -2439,7 +2812,6 @@ namespace
             QUERY_CODEBOOK(16);
             QUERY_CODEBOOK(17);
             QUERY_CODEBOOK(19);
-            QUERY_CODEBOOK(llaminar2::kNativeVnniExpandedInt8MinCodebook);
         default:
             return false;
         }
@@ -2475,6 +2847,9 @@ namespace
         {
             QUERY_GATE_UP_CODEBOOK(0);
             QUERY_GATE_UP_CODEBOOK(4);
+            QUERY_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedIQ4XSSourceScaleCodebook);
+            QUERY_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedMXFP4Codebook);
+            QUERY_GATE_UP_CODEBOOK(llaminar2::kNativeQuantisedQ2_0Codebook);
             QUERY_GATE_UP_CODEBOOK(5);
             QUERY_GATE_UP_CODEBOOK(6);
             QUERY_GATE_UP_CODEBOOK(7);
@@ -2489,8 +2864,6 @@ namespace
             QUERY_GATE_UP_CODEBOOK(16);
             QUERY_GATE_UP_CODEBOOK(17);
             QUERY_GATE_UP_CODEBOOK(19);
-            QUERY_GATE_UP_CODEBOOK(
-                llaminar2::kNativeVnniExpandedInt8MinCodebook);
         default:
             return false;
         }

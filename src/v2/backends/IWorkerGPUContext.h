@@ -7,7 +7,10 @@
  * identities; no method may reinterpret a null stream as an ambient default.
  */
 
-#pragma once
+#ifndef LLAMINAR2_BACKENDS_IWORKERGPUCONTEXT_H
+#define LLAMINAR2_BACKENDS_IWORKERGPUCONTEXT_H
+
+#include "GPUProjectionSubmission.h"
 
 #include "IGPUGraphCapture.h"
 #include "GPUBlasSubmission.h"
@@ -22,6 +25,39 @@
 
 namespace llaminar2
 {
+    class PreparedGPUContextUsePermit;
+    class GPUCaptureDependencyRoster;
+
+    /**
+     * @brief The semantic purpose of a persistent native GPU event.
+     *
+     * Ordering receipts certify a producer frontier without measuring it.
+     * Timing instrumentation explicitly opts into native timestamp work; it
+     * must not be imposed on transfer and graph-lifecycle receipts.
+     */
+    enum class GPUEventPurpose : std::uint8_t
+    {
+        Ordering = 0, ///< Exact producer/consumer completion, without timestamps.
+        Timing, ///< Diagnostic elapsed-time measurement on this device.
+    };
+
+    /**
+     * @brief Validate an event purpose before choosing native creation flags.
+     * @param purpose Typed event semantics requested by the resource owner.
+     * @return Whether the native event must retain timestamp instrumentation.
+     * @throws std::invalid_argument For any value outside the declared policy.
+     */
+    [[nodiscard]] constexpr bool gpuEventHasTiming(GPUEventPurpose purpose)
+    {
+        switch (purpose)
+        {
+        case GPUEventPurpose::Ordering:
+            return false;
+        case GPUEventPurpose::Timing:
+            return true;
+        }
+        throw std::invalid_argument("GPU event creation requires Ordering or Timing purpose");
+    }
 
     /**
      * @brief Scheduling class for a persistent named auxiliary GPU stream.
@@ -306,9 +342,48 @@ namespace llaminar2
         }
 
         /**
-         * @brief Destroy all named auxiliary streams owned by this context.
+         * @brief Resolve one original-PMA ordinary named stream before capture.
+         * @param name Immutable purpose shared by serial graph variants.
+         * @param original Exact source-prepared worker/PMA permit.
+         * @param created True only after a new native stream was created.
+         * @return Stream retained by this actual context until native teardown.
+         * @throws std::logic_error For missing implementation or authority mismatch.
+         */
+        virtual void *getOrCreateAdmittedAuxiliaryStream(
+            const std::string &name,const PreparedGPUContextUsePermit &original,bool *created = nullptr)
+        {return getOrCreateAdmittedAuxiliaryStream(name,GPUAuxiliaryStreamSchedulingClass::Normal,original,created);}
+
+        /**
+         * @brief Resolve one original-PMA named stream with immutable native priority.
+         * @param name Stable context-owned stream purpose.
+         * @param scheduling_class Original scheduling class, unchanged on repeated lookup.
+         * @param original Exact prepared worker/PMA permit.
+         * @param created True only after a new native creator completed.
+         * @return Exact stream retained until its original context destroys the handle.
+         * @throws std::exception For unsupported implementation, class mismatch or foreign ownership.
+         */
+        virtual void *getOrCreateAdmittedAuxiliaryStream(const std::string &name,
+            GPUAuxiliaryStreamSchedulingClass scheduling_class,const PreparedGPUContextUsePermit &original,bool *created = nullptr)
+        {throw std::logic_error("Backend lacks original-PMA scheduled auxiliary stream ownership");}
+
+        /** @brief Retain/grow the actual Batch capture-edge roster cold on its original source.
+         * @param lanes Actual simultaneous lane-admission edges, never model layers/families.
+         * @param shared_groups Actual simultaneous shared physical payload edges.
+         * @param original Exact admitted original context and PMA.
+         * @return Context-owned roster; only its scoped construction borrow permits event use.
+         */
+        virtual std::shared_ptr<GPUCaptureDependencyRoster> prepareBatchCaptureDependencies(
+            std::size_t,std::size_t,const PreparedGPUContextUsePermit&)
+        {throw std::logic_error("Backend lacks original Batch capture dependency roster");}
+
+        /**
+         * @brief Reset unadmitted named streams, or retire the full set during original context cleanup.
          *
-         * Primarily used during context cleanup and tests.
+         * An admitted stream has a context lifetime and may still be retained
+         * by lane/graph borrowers. Public reset rejects that set before mutation;
+         * actual context teardown destroys its handles under the existing guards.
+         * @throws std::logic_error For admitted streams outside native context teardown,
+         *         or retained graph/event obligations.
          * @thread_safety Thread-safe, can be called from any thread.
          */
         virtual void resetAuxiliaryStreams() = 0;
@@ -318,13 +393,19 @@ namespace llaminar2
         // =========================================================================
 
         /**
-         * @brief Create a new event on this device
+         * @brief Create an event with explicit ordering or timing semantics.
+         * @param purpose Ordering by default; timing callers must opt in.
          * @return Platform-specific event handle (cudaEvent_t or hipEvent_t)
+         * @throws std::invalid_argument If the purpose is not a declared value.
+         * @throws std::runtime_error If native device/event admission fails.
          * @thread_safety Must be called from worker thread (within submitted work)
          *
-         * @note Caller is responsible for destroying the event with destroyEvent()
+         * An ordering event must disable timing, just like IBackend's ordinary
+         * events. In particular a DMA receipt must not acquire timestamp work
+         * on an unrelated shared compute queue. Callers retain ownership and
+         * destroy the event with destroyEvent().
          */
-        virtual void *createEvent() = 0;
+        virtual void *createEvent(GPUEventPurpose purpose = GPUEventPurpose::Ordering) = 0;
 
         /**
          * @brief Destroy a previously created event
@@ -364,6 +445,28 @@ namespace llaminar2
                 throw std::invalid_argument("IWorkerGPUContext::recordEventChecked requires the exact non-null producer stream");
             recordEvent(event, stream);
             return true;
+        }
+
+        /**
+         * @brief Retain a timestamp-producing event node in an active native capture.
+         * @param event Existing original-device event created with GPUEventPurpose::Timing.
+         * @param stream Exact non-default stream currently being captured on this device.
+         * @return Whether the native timestamp node was recorded successfully.
+         * @throws std::invalid_argument For a missing event or default stream.
+         * @throws std::logic_error When the stream is not capturing or the implementation lacks this operation.
+         *
+         * Ordinary captured event records may become dependency bookkeeping and
+         * cannot certify elapsed time. This explicit diagnostic operation uses
+         * the native external-event node flag; it does not publish tensor
+         * coherence or allocate a new event. The caller retains the event until
+         * all captured readers retire and queries it only after the terminal.
+         * @thread_safety Invoke on the original stream's capture owner.
+         */
+        virtual bool recordCapturedTimingEventChecked(void *event, void *stream)
+        {
+            if (!event || reinterpret_cast<std::uintptr_t>(stream) <= 2)
+                throw std::invalid_argument("Captured timing requires an event and exact non-default stream");
+            throw std::logic_error("This worker does not implement captured timing event nodes");
         }
 
         /**
@@ -463,7 +566,7 @@ namespace llaminar2
          * @return Elapsed time in milliseconds, or -1.0f on error
          * @thread_safety Must be called from worker thread after both events have completed
          *
-         * @note Both events must have been recorded on the same device.
+         * @note Both events must use GPUEventPurpose::Timing and have been recorded on the same device.
          *       The stop event must have completed (synchronize first).
          */
         virtual float eventElapsedTime(void *start, void *stop) = 0;
@@ -512,6 +615,37 @@ namespace llaminar2
                 throw std::logic_error("GPU BLAS submission requires a live worker context");
             return GPUBlasSubmission(blas_submission_mutex_, blasHandle(), blasLtHandle());
         }
+
+        /**
+         * @brief Retain the bound pool generation or explicitly borrow a standalone context.
+         *
+         * A directly constructed context has no pool generation: its caller must
+         * outlive every capture and lease. This never looks up a replacement by
+         * ordinal. A bound but expired pool owner is always a fatal state error.
+         */
+        [[nodiscard]] std::shared_ptr<IWorkerGPUContext> retainProjectionContextOwner()
+        {
+            auto owner = projection_pool_owner_.lock();
+            if (projection_pool_bound_ && !owner)
+                throw std::logic_error("Projection context owner has already retired");
+            return owner;
+        }
+
+        /** @brief Cold-publish this exact context's complete fork/join resources. */
+        virtual void prepareProjectionResources()
+        { throw std::logic_error("This context does not implement concurrent projection resources"); }
+
+        /** @brief Lease an entire native capture or eager fork/join submission. */
+        [[nodiscard]] virtual GPUProjectionSubmission acquireProjectionSubmission(
+            void *root, GPUProjectionSubmissionKind kind, bool native_capturing = false)
+        {
+            (void)root; (void)kind; (void)native_capturing;
+            throw std::logic_error("This context does not implement concurrent projection submission");
+        }
+        /** @brief Validate liveness before removing a worker context generation. */
+        virtual void assertProjectionResourcesRetirable() {}
+        /** @brief Close projection acquisition before exclusive context retirement. */
+        virtual void beginProjectionResourcesRetirement() {}
 
         // =========================================================================
         // Collective Communicator (set by collective backend during initialization)
@@ -691,10 +825,32 @@ namespace llaminar2
         virtual bool isDeviceGraphCaptureActive() const { return false; }
 
     protected:
+        /** @brief Bind this context's exact owner once, before publishing a lease. */
+        void retainProjectionSubmission(GPUProjectionSubmission &submission)
+        {
+            if (!submission.owner_ || submission.context_owner_bound_ ||
+                submission.owner_->context_identity_ != this)
+                throw std::logic_error("Projection submission lifetime requires its exact context owner");
+            submission.context_owner_ = retainProjectionContextOwner();
+            submission.context_owner_bound_ = true;
+        }
         IWorkerGPUContext() = default;
 
     private:
+        friend class GPUDeviceContextPool;
+        /** @brief Bind only the exact existing pool owner; never reacquire by ordinal. */
+        void bindProjectionContextOwner(const std::shared_ptr<IWorkerGPUContext> &owner)
+        {
+            if (owner.get() != this || projection_pool_bound_)
+                throw std::logic_error("Projection owner binding requires one exact context identity");
+            projection_pool_owner_ = owner;
+            projection_pool_bound_ = true;
+        }
+        std::weak_ptr<IWorkerGPUContext> projection_pool_owner_;
+        bool projection_pool_bound_ = false;
         std::mutex blas_submission_mutex_; ///< Host API state, not a GPU execution barrier.
     };
 
 } // namespace llaminar2
+
+#endif // LLAMINAR2_BACKENDS_IWORKERGPUCONTEXT_H

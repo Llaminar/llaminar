@@ -46,6 +46,22 @@ namespace llaminar2
     inline constexpr std::uint64_t kMoENodeLocalRouteExchangeAbortEpoch =
         std::numeric_limits<std::uint64_t>::max();
 
+    /**
+     * @brief High-bit flags encoded in per-slot `slot_epochs[slot]` words under FixedPoint32Adaptive16.
+     *
+     * Low 62 bits hold the monotonic publication epoch (`1 .. (1<<62)-1`).
+     * - `kMoENodeLocalSlotEpochWideBit` (bit 63): payload holds `d_model` `int32_t` values (`10 KB`)
+     *   rather than compact `int16_t` (`5 KB`).
+     * - `kMoENodeLocalSlotEpochFoldedZeroBit` (bit 62): this peer-owned slot's contribution was
+     *   already pre-folded into an earlier owned slot for the same row (`owned[0]`) in exact
+     *   commutative/associative `int32_t` arithmetic; no payload bytes were written and consumers
+     *   skip reading `route_payload` for this slot (exact zero contribution, `0-ULP` identical).
+     */
+    inline constexpr std::uint64_t kMoENodeLocalSlotEpochWideBit = (std::uint64_t{1} << 63u);
+    inline constexpr std::uint64_t kMoENodeLocalSlotEpochFoldedZeroBit = (std::uint64_t{1} << 62u);
+    inline constexpr std::uint64_t kMoENodeLocalSlotEpochFlagsMask =
+        kMoENodeLocalSlotEpochWideBit | kMoENodeLocalSlotEpochFoldedZeroBit;
+
     /** Device-visible semantic state of one producer-to-root lane. */
     enum class MoENodeLocalRouteExchangeState : std::uint32_t
     {
@@ -113,6 +129,10 @@ namespace llaminar2
         std::int32_t producer_participant = -1;
         std::uint32_t route_capacity = 0u;
         std::uint32_t d_model = 0u;
+        /** Optional producer-mapped or direct-P2P root-VRAM shared-expert partial `[max_rows, d_model]`. */
+        float *shared_payload = nullptr;
+        /** Exact mapped source alias for root-side shared-expert reduction when non-P2P. */
+        const float *mapped_shared_payload = nullptr;
 
         /** @return Whether every endpoint pointer and immutable scalar is valid. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
@@ -177,6 +197,21 @@ namespace llaminar2
         RootCanonicalRouteBank = 2u, ///< Read the materialized root canonical slot.
     };
 
+    /** @brief Which original local participants contribute to an assigned route. */
+    enum class MoENodeLocalRouteOwnership : std::uint32_t
+    {
+        ExclusiveParticipant = 0u, ///< Only the member named by the route assignment.
+        ContinuationCohort = 1u, ///< Every member of the original continuation cohort.
+    };
+
+    /** @return Whether a launch encodes one of the original route ownership policies. */
+    [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
+    validMoENodeLocalRouteOwnership(MoENodeLocalRouteOwnership policy) noexcept
+    {
+        return policy == MoENodeLocalRouteOwnership::ExclusiveParticipant ||
+               policy == MoENodeLocalRouteOwnership::ContinuationCohort;
+    }
+
     /**
      * @brief Producer launch for sparse mapped route publication.
      *
@@ -186,12 +221,21 @@ namespace llaminar2
      * The publication kernel copies a route slot only when that ledger selects
      * this producer.
      */
+    /** @brief Wire element precision for node-local peer route staging. */
+    enum class MoENodeLocalRoutePayloadPrecision : std::uint32_t
+    {
+        FP32 = 0u,                   ///< Canonical FP32 route contributions (Decode / GroupedVerifier / default).
+        FixedPoint32Adaptive16 = 1u, ///< Prefill-only placement-invariant exact fixed-point int32 (adaptive 16/32b wire).
+    };
+
     struct MoENodeLocalRoutePublishLaunch
     {
         MoENodeLocalRoutePeerDeviceBinding lane{};
         const float *canonical_route_contributions = nullptr;
         MoEDomainRouteAssignmentLedger domain_assignment{};
         std::uint32_t live_route_slots = 0u;
+        MoENodeLocalRouteOwnership ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        MoENodeLocalRoutePayloadPrecision payload_precision = MoENodeLocalRoutePayloadPrecision::FP32;
 
         /** @return Whether the fixed-capacity producer launch is complete. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
@@ -199,6 +243,7 @@ namespace llaminar2
         {
             return lane.valid() && canonical_route_contributions != nullptr &&
                    domain_assignment.validFor(live_route_slots) &&
+                   validMoENodeLocalRouteOwnership(ownership) &&
                    live_route_slots <= lane.route_capacity;
         }
     };
@@ -225,6 +270,11 @@ namespace llaminar2
         std::uint32_t physical_rows = 0u;
         std::uint32_t top_k = 0u;
         std::uint32_t d_model = 0u;
+        MoENodeLocalRouteOwnership ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
+        const float *cohort_route_weights = nullptr; ///< Exact original-slot router factors for raw shard rows.
+        std::uint32_t cohort_route_capacity = 0u; ///< Element extent of the router's published factor plane.
+        const float *gated_shared_residual = nullptr; ///< Optional pre-gated shared expert row added after routed fold.
+        MoENodeLocalRoutePayloadPrecision payload_precision = MoENodeLocalRoutePayloadPrecision::FP32;
 
         /** @return Whether the root launch has a complete immutable geometry. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
@@ -236,6 +286,9 @@ namespace llaminar2
                 validation_status == nullptr ||
                 external_route_source ==
                     MoEExternalCanonicalRouteSource::Unspecified ||
+                !validMoENodeLocalRouteOwnership(ownership) ||
+                (ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
+                    external_route_source != MoEExternalCanonicalRouteSource::RootCanonicalRouteBank) ||
                 root_participant < 0 || physical_rows == 0u || top_k == 0u ||
                 d_model == 0u)
             {
@@ -244,7 +297,10 @@ namespace llaminar2
             const std::uint64_t slots =
                 static_cast<std::uint64_t>(physical_rows) *
                 static_cast<std::uint64_t>(top_k);
+            const bool joint = ownership == MoENodeLocalRouteOwnership::ContinuationCohort;
             return slots <= static_cast<std::uint64_t>(UINT32_MAX) &&
+                   (joint ? cohort_route_weights && slots <= cohort_route_capacity
+                          : !cohort_route_weights && cohort_route_capacity == 0u) &&
                    domain_assignment.validFor(
                        static_cast<std::uint32_t>(slots));
         }
@@ -314,12 +370,61 @@ namespace llaminar2
         std::uint32_t state = static_cast<std::uint32_t>(
             MoENodeLocalDensePublicationState::Ready);
         std::uint64_t consumed_epoch = 0u;
-        std::uint64_t reserved[6] = {};
+        /** Peer releases after publishing its exact combined_output VRAM VA & capacity. */
+        std::uint64_t direct_p2p_ready_epoch = 0u;
+        /** Root releases in ReturnFoldGate Phase 4 after Phase-3 P2P TX + system fence. */
+        std::uint64_t direct_p2p_done_epoch = 0u;
+        /** Exact capture-time GPU device VA of this peer's FP32 combined_output buffer. */
+        std::uint64_t direct_p2p_dst_ptr = 0u;
+        /** Admitted FP32 element capacity of `direct_p2p_dst_ptr`. */
+        std::uint64_t direct_p2p_element_capacity = 0u;
+        std::uint64_t reserved[2] = {};
     };
 
     static_assert(sizeof(MoENodeLocalDensePublicationPeer) == 64u);
     static_assert(
         std::is_trivially_copyable_v<MoENodeLocalDensePublicationPeer>);
+
+    /**
+     * @brief Root-VRAM mailbox slot (one per peer) for overlapped direct-P2P broadcast.
+     *
+     * Peer `p` writes `dst_ptr` and `element_capacity` via direct P2P and releases
+     * `ready_epoch` directly into root VRAM; root polls `ready_epoch` locally in VRAM
+     * with zero host-RAM PCIe round-trips on the live path. `done_shadow` is root-private
+     * monotonic state stored in root VRAM.
+     */
+    struct alignas(64) MoENodeLocalDirectP2PRootMailboxSlot
+    {
+        std::uint64_t ready_epoch = 0u;
+        std::uint64_t dst_ptr = 0u;
+        std::uint64_t element_capacity = 0u;
+        std::uint64_t done_shadow = 0u;
+        std::uint64_t reserved[4] = {};
+    };
+
+    static_assert(sizeof(MoENodeLocalDirectP2PRootMailboxSlot) == 64u);
+    static_assert(
+        std::is_trivially_copyable_v<MoENodeLocalDirectP2PRootMailboxSlot>);
+
+    /**
+     * @brief Peer-VRAM mailbox (one per peer GPU) for overlapped direct-P2P broadcast.
+     *
+     * Root releases `done_epoch` directly into peer VRAM after Phase-3 P2P TX + grid.sync(),
+     * strictly PCIe-ordered behind the payload writes; peer polls `done_epoch` locally in VRAM
+     * with zero host-RAM PCIe reads on the live path.
+     */
+    struct alignas(64) MoENodeLocalDirectP2PPeerMailbox
+    {
+        std::uint64_t done_epoch = 0u;
+        std::uint64_t local_ready_epoch = 0u;
+        std::int32_t status_scratch = 0;
+        std::uint32_t reserved0 = 0u;
+        std::uint64_t reserved[5] = {};
+    };
+
+    static_assert(sizeof(MoENodeLocalDirectP2PPeerMailbox) == 64u);
+    static_assert(
+        std::is_trivially_copyable_v<MoENodeLocalDirectP2PPeerMailbox>);
 
     /** Role embedded in one endpoint's captured dense-publication binding. */
     enum class MoENodeLocalDensePublicationRole : std::uint32_t
@@ -348,6 +453,25 @@ namespace llaminar2
         std::uint64_t element_capacity = 0u;
         MoENodeLocalDensePublicationRole role =
             MoENodeLocalDensePublicationRole::PeerConsumer;
+        /**
+         * Root-VRAM direct-P2P mailbox pointer (nullptr unless bidirectional P2P is active).
+         * RootProducer: array of `peer_count` slots in local VRAM.
+         * PeerConsumer: direct-P2P pointer to this peer's slot `&root_slots[p]` in root VRAM.
+         */
+        MoENodeLocalDirectP2PRootMailboxSlot *direct_p2p_root_mailbox = nullptr;
+        /**
+         * Peer-VRAM direct-P2P mailbox pointer (PeerConsumer local VRAM only; nullptr on root).
+         */
+        MoENodeLocalDirectP2PPeerMailbox *direct_p2p_peer_mailbox = nullptr;
+        /**
+         * Root-VRAM array of `peer_count` device pointers to each peer's VRAM mailbox
+         * (RootProducer local VRAM only; nullptr on peers).
+         */
+        MoENodeLocalDirectP2PPeerMailbox *const *direct_p2p_peer_mailboxes = nullptr;
+        /**
+         * Root-VRAM L2-cached scratch (`1 + 2 * peer_count` uint64_t, RootProducer only).
+         */
+        std::uint64_t *direct_p2p_root_scratch = nullptr;
 
         /** @return Whether every pointer, role, and immutable bound is valid. */
         [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
@@ -371,6 +495,20 @@ namespace llaminar2
         {
             return role ==
                    MoENodeLocalDensePublicationRole::RootProducer;
+        }
+
+        /** @return Whether bidirectional local-VRAM direct-P2P mailboxes are bound. */
+        [[nodiscard]] LLAMINAR_MOE_NODE_LOCAL_ROUTE_HD constexpr bool
+        hasDirectP2PMailbox() const noexcept
+        {
+            if (!valid())
+                return false;
+            return isRoot()
+                       ? (direct_p2p_root_mailbox != nullptr &&
+                          direct_p2p_peer_mailboxes != nullptr &&
+                          direct_p2p_root_scratch != nullptr)
+                       : (direct_p2p_root_mailbox != nullptr &&
+                          direct_p2p_peer_mailbox != nullptr);
         }
     };
 

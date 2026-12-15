@@ -7,13 +7,16 @@
  * These fixtures never allocate accelerator memory or load model weights.
  */
 
+#include "execution/moe/DeviceMoECommittedMaintenanceScope.h"
 #include <gtest/gtest.h>
 #include "execution/moe/DeviceMoERebalanceABI.h"
 #include "execution/moe/DeviceMoERebalanceController.h"
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "execution/moe/MoERebalanceController.h"
 #include <algorithm>
+#include <cstring>
 #include <array>
+#include <cstddef>
 #include <initializer_list>
 #include <iterator>
 #include <string>
@@ -309,12 +312,23 @@ TEST(Test__MoERebalanceController,
      DevicePlanAbiCarriesAuthenticatedTransferSlotLease)
 {
     static_assert(std::is_trivially_copyable_v<DeviceMoERebalancePlanEntry>);
-    EXPECT_EQ(kDeviceMoERebalanceVersion, 15u);
+    // Version 18 appends completed decisions to the controller; v17's exact
+    // command payload/lease fields and zero-reserved word remain unchanged.
+    // v20 assigns the former config padding word to the explicit histogram
+    // layout without changing the config extent, so a default (raw-kernel)
+    // config stays resident-only and has no transfer family ranges.
+    EXPECT_EQ(kDeviceMoERebalanceVersion, 20u);
     EXPECT_NE(DeviceMoERebalanceWaveLifecycle::PreparedForPublication,
               DeviceMoERebalanceWaveLifecycle::Applied);
     EXPECT_EQ(
         sizeof(DeviceMoERebalanceConfig),
         moe_rebalance_abi::kConfigBytes);
+    EXPECT_EQ(offsetof(DeviceMoERebalanceConfig, histogram_layout),
+              moe_rebalance_abi::kConfigHistogramLayoutOffset);
+    const DeviceMoERebalanceConfig config{};
+    EXPECT_EQ(config.histogram_layout,
+              moe_rebalance_abi::HistogramLayout::ResidentOnly);
+    EXPECT_EQ(config.transfer_slot_layer_ranges, nullptr);
 
     const DeviceMoERebalancePlanEntry plan{};
     EXPECT_EQ(plan.destination_slot, kDeviceMoEInvalidSlot);
@@ -323,6 +337,7 @@ TEST(Test__MoERebalanceController,
     EXPECT_EQ(plan.destination_previous_expert, kDeviceMoEInvalidSlot);
     EXPECT_EQ(plan.destination_generation, 0u);
     EXPECT_EQ(plan.destination_overlay_participant, -1);
+    EXPECT_EQ(plan.reserved, 0u);
 }
 
 /**
@@ -2558,4 +2573,165 @@ TEST(Test__MoERebalanceController, DynamicMasksReflectLayerSpecificOwners)
                                [static_cast<size_t>(expert)]);
         }
     }
+}
+
+/** @brief The IQ4_XS tuple is a 20-byte block and requires stable auxiliary capacity.
+ * No tensor/device payload is executed. Inert arrays establish valid borrowed
+ * addresses while the production pure descriptor contract selects capacities.
+ */
+TEST(DeviceMoETransferFormats, IQ4XSSourceTupleRetainsSecondaryCapacityAndIdentity)
+{
+    std::array<uint8_t, 32> payload{}, destination_payload{};
+    std::array<uint16_t, 2> primary{0x3c01u, 0x8001u}, coefficient{35u, 63u};
+    std::array<uint16_t, 2> destination_primary{}, destination_coefficient{};
+    DeviceNativeQuantisedMatrixDesc source{};
+    source.payload = payload.data(); source.scales = primary.data(); source.mins = coefficient.data();
+    source.n = 2; source.k = 32; source.blocks_per_row = 1;
+    source.codebook_id = 24; source.source_codebook_id = 4;
+    source.source_is_superblock = 1; source.source_identity_present = 1;
+    uint8_t width = 0, auxiliary = 0, emins = 0;
+    ASSERT_TRUE(deviceMoEProjectionFormat(source, width, auxiliary, emins));
+    EXPECT_EQ(width, 16); EXPECT_EQ(auxiliary, 1); EXPECT_EQ(emins, 0);
+    EXPECT_EQ(unsigned(width) + 2u + unsigned(auxiliary) * 2u, 20u);
+    ASSERT_TRUE(deviceMoEProjectionAllocationCapacity(source, width, auxiliary, emins));
+    EXPECT_EQ(width, 16); EXPECT_EQ(auxiliary, 1); EXPECT_EQ(emins, 0);
+
+    DeviceNativeQuantisedMatrixDesc destination = source;
+    destination.payload = destination_payload.data(); destination.scales = destination_primary.data();
+    destination.mins = destination_coefficient.data(); destination.codebook_id = 4;
+    destination.source_is_superblock = 0;
+    destination.allocation_payload_bytes_per_block = 16;
+    destination.allocation_has_mins = 0;
+    EXPECT_FALSE(deviceMoEMatrixFitsTransferCapacity(source, destination));
+    destination.allocation_has_mins = 1;
+    EXPECT_TRUE(deviceMoEMatrixFitsTransferCapacity(source, destination));
+    deviceMoERetargetTransferMatrixFormat(destination, source);
+    EXPECT_EQ(destination.codebook_id, 24); EXPECT_EQ(destination.source_codebook_id, 4);
+    EXPECT_EQ(destination.source_is_superblock, 1); EXPECT_EQ(destination.source_identity_present, 1);
+    EXPECT_EQ(destination.arithmeticPolicyCodebookId(), 4);
+    EXPECT_EQ(destination.payload, destination_payload.data());
+    EXPECT_EQ(destination.scales, destination_primary.data());
+    EXPECT_EQ(destination.mins, destination_coefficient.data());
+    EXPECT_EQ(destination.allocation_has_mins, 1);
+
+    // IQ4_NL retains its old plane-free physical 4 layout and source policy 4.
+    source.codebook_id = 4; source.source_is_superblock = 0; source.mins = nullptr;
+    ASSERT_TRUE(deviceMoEProjectionFormat(source, width, auxiliary, emins));
+    EXPECT_EQ(width, 16); EXPECT_EQ(auxiliary, 0); EXPECT_EQ(emins, 0);
+    // MXFP4 (25) moves exactly like IQ4_NL: 16 code bytes, one FP16 scale.
+    source.codebook_id = kNativeQuantisedMXFP4Codebook;
+    source.source_codebook_id = kNativeQuantisedMXFP4Codebook;
+    ASSERT_TRUE(deviceMoEProjectionFormat(source, width, auxiliary, emins));
+    EXPECT_EQ(width, 16); EXPECT_EQ(auxiliary, 0); EXPECT_EQ(emins, 0);
+    // Q2_0 (26): 8 code bytes, one FP16 scale.
+    source.codebook_id = kNativeQuantisedQ2_0Codebook;
+    source.source_codebook_id = kNativeQuantisedQ2_0Codebook;
+    ASSERT_TRUE(deviceMoEProjectionFormat(source, width, auxiliary, emins));
+    EXPECT_EQ(width, 8); EXPECT_EQ(auxiliary, 0); EXPECT_EQ(emins, 0);
+    source.codebook_id = 27; // Outside the ABI.
+    EXPECT_FALSE(deviceMoEProjectionFormat(source, width, auxiliary, emins));
+}
+
+/**
+ * @brief IQ3_S transfers retain original base and raw source-nibble planes.
+ *
+ * Independently fixed physical extents prevent a missing metadata flag from
+ * making both the capacity admission and its expected result omit live bytes.
+ * Retargeting changes only identity; destination addresses and capacity survive.
+ */
+TEST(DeviceMoETransferFormats, IQ3SSourceTupleRetainsSecondaryCapacityAndIdentity)
+{
+    std::array<uint8_t, 26> payload{}, destination_payload{};
+    std::array<uint16_t, 2> primary{0x3c01u, 0x8001u}, coefficient{0u, 15u};
+    std::array<uint16_t, 2> destination_primary{}, destination_coefficient{};
+    DeviceNativeQuantisedMatrixDesc source{};
+    source.payload = payload.data(); source.scales = primary.data(); source.mins = coefficient.data();
+    source.n = 2; source.k = 32; source.blocks_per_row = 1;
+    source.codebook_id = 11; source.source_codebook_id = 11;
+    source.source_is_superblock = 1; source.source_identity_present = 1;
+    uint8_t width = 0, secondary = 0, emins = 0;
+    ASSERT_TRUE(deviceMoEProjectionFormat(source, width, secondary, emins));
+    EXPECT_EQ(width, 13); EXPECT_EQ(secondary, 1); EXPECT_EQ(emins, 0);
+    EXPECT_EQ(unsigned(width) + 2u + unsigned(secondary) * 2u, 17u);
+    ASSERT_TRUE(deviceMoEProjectionAllocationCapacity(source, width, secondary, emins));
+    EXPECT_EQ(width, 13); EXPECT_EQ(secondary, 1); EXPECT_EQ(emins, 0);
+    DeviceMoEExpertDirectoryEntry entry{};
+    EXPECT_EQ(deviceMoEMatrixPayloadBytes(source, entry), 26u);
+    EXPECT_EQ(deviceMoEMatrixScalesBytes(source), 4u);
+    EXPECT_EQ(deviceMoEMatrixMinsBytes(source, entry), 4u);
+    EXPECT_EQ(deviceMoEMatrixEminsBytes(source, entry), 0u);
+
+    DeviceNativeQuantisedMatrixDesc destination = source;
+    destination.payload = destination_payload.data(); destination.scales = destination_primary.data();
+    destination.mins = destination_coefficient.data(); destination.codebook_id = 12;
+    destination.source_codebook_id = 12;
+    destination.allocation_payload_bytes_per_block = 13;
+    destination.allocation_has_mins = 0;
+    EXPECT_FALSE(deviceMoEMatrixFitsTransferCapacity(source, destination));
+    destination.allocation_has_mins = 1;
+    EXPECT_TRUE(deviceMoEMatrixFitsTransferCapacity(source, destination));
+    deviceMoERetargetTransferMatrixFormat(destination, source);
+    EXPECT_EQ(destination.codebook_id, 11); EXPECT_EQ(destination.source_codebook_id, 11);
+    EXPECT_EQ(destination.source_is_superblock, 1); EXPECT_EQ(destination.source_identity_present, 1);
+    EXPECT_EQ(destination.payload, destination_payload.data());
+    EXPECT_EQ(destination.scales, destination_primary.data());
+    EXPECT_EQ(destination.mins, destination_coefficient.data());
+    EXPECT_EQ(destination.allocation_payload_bytes_per_block, 13);
+    EXPECT_EQ(destination.allocation_has_mins, 1);
+}
+
+/** @brief All 64 wire bytes have field authority after poisoned host publication. */
+TEST(DeviceMoERebalanceCommandABI, ReservedWordAndWholeRepresentationAreDeterministic)
+{
+    using Entry = llaminar2::DeviceMoERebalancePlanEntry;
+    static_assert(sizeof(Entry) == 64);
+    static_assert(offsetof(Entry, reserved) == 52);
+    static_assert(offsetof(Entry, activation_count) == 56);
+    static_assert(std::has_unique_object_representations_v<Entry>);
+    Entry expected{};
+    expected.op = static_cast<uint32_t>(
+        llaminar2::DeviceMoERebalancePlanOp::ExpertPayloadArrival);
+    expected.expert = 3u;
+    expected.activation_count = 17u;
+    for (int repeat = 0; repeat < 20; ++repeat)
+    {
+        Entry source = expected;
+        source.reserved = 0xa5a5a5a5u; // Canonicalization may change no live field.
+        Entry output{};
+        std::memset(&output, repeat % 2 ? 0xa5 : 0x5a, sizeof(output));
+        uint32_t count = 0;
+        llaminar2::DeviceMoERebalanceStatus status{};
+        ASSERT_TRUE(llaminar2::deviceMoEAppendPlanEntry(
+            &output, &count, 1, source, &status));
+        ASSERT_EQ(count, 1u);
+        EXPECT_EQ(output.reserved, 0u);
+        EXPECT_EQ(std::memcmp(&output, &expected, sizeof(output)), 0);
+    }
+}
+
+/** @test Post-commit policy consumes every main layer without requiring speculative NextN evidence. */
+TEST(DeviceMoECommittedMaintenance, OriginalMainIntervalExcludesPredictorOnlyHistograms)
+{
+    for (const uint32_t main_layers : {1u, 2u, 3u, 5u, 17u})
+        for (const uint32_t predictor_layers : {0u, 1u, 3u})
+            for (const uint32_t first : {0u, 2u})
+            {
+                DeviceMoERebalanceConfig original;
+                original.num_layers = first + main_layers + predictor_layers;
+                original.layer_window_start = first + main_layers;
+                original.layer_window_count = predictor_layers;
+                original.layer_wave_count = 4;
+                const auto scoped = deviceMoECommittedMainLayerScope(original, first, main_layers);
+                EXPECT_EQ(scoped.num_layers, original.num_layers);
+                EXPECT_EQ(scoped.layer_window_start, first);
+                EXPECT_EQ(scoped.layer_window_count, main_layers);
+                EXPECT_EQ(scoped.layer_wave_count, original.layer_wave_count);
+                EXPECT_EQ(deviceMoECommittedMainLayerScope(scoped, first, main_layers).layer_window_start, first);
+            }
+    DeviceMoERebalanceConfig original;
+    original.num_layers = 3;
+    EXPECT_THROW(deviceMoECommittedMainLayerScope(original, 0, 0), std::invalid_argument);
+    EXPECT_THROW(deviceMoECommittedMainLayerScope(original, 3, 1), std::invalid_argument);
+    EXPECT_THROW(deviceMoECommittedMainLayerScope(original, 2, 2), std::invalid_argument);
+    EXPECT_THROW(deviceMoECommittedMainLayerScope(original, UINT32_MAX, 1), std::invalid_argument);
 }

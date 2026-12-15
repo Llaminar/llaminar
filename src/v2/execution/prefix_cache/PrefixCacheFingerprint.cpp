@@ -5,9 +5,12 @@
  * Fields are sorted before hashing so construction order cannot change a key.
  * The movement epoch enters through one typed argument and is returned with
  * the key; independently sampled epochs must never relabel cached state.
+ * Arithmetic generations reject incompatible retained KV, recurrent state and
+ * terminal logits using metadata before any payload is accessed.
  */
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "execution/moe/MoERuntimeTable.h"
+#include "kernels/cpu/gdn/CPUAdjustedGDNReadout.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -48,6 +51,94 @@ namespace llaminar2
         }
     } // namespace
 
+    void appendQwen4ExpAttentionBaseFingerprintFields(
+        std::vector<PrefixFingerprintField> &fields,
+        qwen4exp::QwenSparseAttentionArithmetic arithmetic)
+    {
+        using Arithmetic = qwen4exp::QwenSparseAttentionArithmetic;
+        if (arithmetic != Arithmetic::FixedFP32 && arithmetic != Arithmetic::TileFP16WithFP32Totals)
+            throw std::invalid_argument("QFN prefix identity requires a concrete setup base attention program");
+        if (std::any_of(fields.begin(), fields.end(), [](const auto &field) {
+                return field.name == "qfn_sparse_attention_arithmetic";
+            }))
+            throw std::invalid_argument("Duplicate QFN base attention fingerprint authority");
+        if (arithmetic != Arithmetic::FixedFP32)
+            fields.push_back({"qfn_sparse_attention_arithmetic",
+                std::string(qwen4exp::qwenSparseAttentionArithmeticName(arithmetic))});
+    }
+
+    void appendProjectionArithmeticFingerprintFields(
+        std::vector<PrefixFingerprintField> &fields,
+        GDNProjectionArithmetic gdn,
+        MoERouterArithmetic router,
+        CUDARouterPrefillArithmetic cuda_prefill)
+    {
+        const std::string gdn_name(gdnProjectionArithmeticName(gdn));
+        const std::string router_name(moeRouterArithmeticName(router));
+        const std::string prefill_name(cudaRouterPrefillArithmeticName(cuda_prefill));
+        for (const auto &field : fields)
+            if (field.name == "projection_arithmetic_revision" ||
+                field.name == "gdn_projection_arithmetic" ||
+                field.name == "moe_router_arithmetic" ||
+                field.name == "cuda_router_prefill_arithmetic" ||
+                field.name == "cpu_gdn_readout_arithmetic")
+                throw std::invalid_argument("Duplicate projection prefix arithmetic authority");
+        // This revision also distinguishes historical diagnostic FP16 decode,
+        // whose accumulator order did not certify grouped verifier equivalence.
+        fields.push_back({"projection_arithmetic_revision", "half-operands-v1"});
+        fields.push_back({"gdn_projection_arithmetic", gdn_name});
+        fields.push_back({"moe_router_arithmetic", router_name});
+        fields.push_back({"cuda_router_prefill_arithmetic", prefill_name});
+        // Changed readouts affect later layers' KV and recurrent state even
+        // when the current layer retains the same state-update arithmetic.
+        fields.push_back({"cpu_gdn_readout_arithmetic", std::string(kCPUGDNReadoutArithmetic)});
+    }
+
+    void appendQwen4ExpArithmeticFingerprintFields(
+        std::vector<PrefixFingerprintField> &fields,
+        QuantizedActivationOperandPrecision hc_up,
+        QuantizedActivationOperandPrecision gdn_output,
+        QuantizedActivationOperandPrecision fa_output,
+        QuantizedActivationOperandPrecision gdn_qkv,
+        qwen4exp::QwenSparseAttentionPhaseSchedule attention_phase_schedule)
+    {
+        if(attention_phase_schedule!=qwen4exp::QwenSparseAttentionPhaseSchedule::Uniform &&
+           attention_phase_schedule!=qwen4exp::QwenSparseAttentionPhaseSchedule::Prefill8Decode33)
+            throw std::invalid_argument("Invalid Flash Next attention phase schedule fingerprint");
+        const std::string name(quantizedActivationOperandPrecisionName(hc_up));
+        const std::string gdn_name(quantizedActivationOperandPrecisionName(gdn_output));
+        const std::string fa_name(quantizedActivationOperandPrecisionName(fa_output));
+        const std::string qkv_name(quantizedActivationOperandPrecisionName(gdn_qkv));
+        for (const auto &field : fields)
+            if (field.name == "qfn_hc_up_activation" || field.name == "qfn_hc_up_activation_revision" ||
+                field.name == "qfn_gdn_output_activation" || field.name == "qfn_gdn_output_activation_revision" ||
+                field.name == "qfn_fa_output_activation" || field.name == "qfn_fa_output_activation_revision" ||
+                field.name == "qfn_gdn_qkv_activation" || field.name == "qfn_gdn_qkv_activation_revision" ||
+                field.name == "qfn_attention_phase_schedule")
+                throw std::invalid_argument("Duplicate Flash Next projection arithmetic authority");
+        fields.push_back({"qfn_hc_up_activation", name});
+        fields.push_back({"qfn_hc_up_activation_revision", "native-primary-residual-folds-v2"});
+        if (gdn_output != QuantizedActivationOperandPrecision::SingleQ8)
+        {
+            fields.push_back({"qfn_gdn_output_activation", gdn_name});
+            fields.push_back({"qfn_gdn_output_activation_revision", "native-primary-residual-folds-v2"});
+        }
+        if (fa_output != QuantizedActivationOperandPrecision::SingleQ8)
+        {
+            fields.push_back({"qfn_fa_output_activation", fa_name});
+            fields.push_back({"qfn_fa_output_activation_revision", "main-native-primary-residual-folds-v1"});
+        }
+        if (gdn_qkv != QuantizedActivationOperandPrecision::SingleQ8)
+        {
+            fields.push_back({"qfn_gdn_qkv_activation", qkv_name});
+            fields.push_back({"qfn_gdn_qkv_activation_revision", "main-gdn-native-primary-residual-folds-v1"});
+        }
+        // Uniform emits exactly the historical field sequence. The selected
+        // schedule is a copied admission value, never a reloadable setup read.
+        if(attention_phase_schedule!=qwen4exp::QwenSparseAttentionPhaseSchedule::Uniform)
+            fields.push_back({"qfn_attention_phase_schedule",std::to_string(static_cast<unsigned>(attention_phase_schedule))});
+    }
+
     uint64_t hashPrefixFingerprintFields(
         const std::string &part_name,
         const std::vector<PrefixFingerprintField> &fields)
@@ -69,6 +160,37 @@ namespace llaminar2
             hash = fnvUpdateString(hash, field.value);
         }
         return hash;
+    }
+
+    void
+    appendGDNStateLayoutFingerprintFields(std::vector<PrefixFingerprintField> &fields,
+                                          std::optional<GDNRecurrenceStateLayout> host_layout,
+                                          std::optional<GDNRecurrenceStateLayout> device_layout)
+    {
+        if ((host_layout && !validGDNRecurrenceStateLayout(*host_layout)) ||
+            (device_layout && !validGDNRecurrenceStateLayout(*device_layout)))
+            throw std::invalid_argument("Unknown GDN prefix recurrence layout");
+        for (const auto &field : fields)
+            if (field.name == "gdn_host_recurrence_layout" ||
+                field.name == "gdn_device_recurrence_layout")
+                throw std::invalid_argument("Duplicate GDN prefix recurrence layout authority");
+        if (host_layout)
+            fields.push_back({"gdn_host_recurrence_layout",
+                              std::string(gdnRecurrenceStateLayoutName(*host_layout))});
+        if (device_layout)
+            fields.push_back({"gdn_device_recurrence_layout",
+                              std::string(gdnRecurrenceStateLayoutName(*device_layout))});
+    }
+
+    void appendCPUHostPrefixEncodingFingerprintFields(std::vector<PrefixFingerprintField> &fields,
+                                                       HybridPrefixHostEncoding encoding)
+    {
+        if (encoding != HybridPrefixHostEncoding::CPUFixedEpochPackedV2)
+            throw std::invalid_argument("Durable CPU GDN prefix requires PackedV2 encoding");
+        for (const auto &field : fields)
+            if (field.name == "cpu_gdn_host_prefix_encoding")
+                throw std::invalid_argument("Duplicate CPU GDN prefix serialization authority");
+        fields.push_back({"cpu_gdn_host_prefix_encoding", "cpu-fixed-epoch-packed-v2"});
     }
 
     PrefixFingerprintParts buildPrefixFingerprintParts(
@@ -93,8 +215,51 @@ namespace llaminar2
         // cannot certify the request-partition-invariant first-input contract.
         // V2 could also persist rank-zero terminal logits in every TP shard
         // after a full-vocabulary publication. V3 archives the owned vocabulary
-        // interval. Retain old files, but never admit their corrupted rows.
-        hash = fnvUpdateString(hash, "prefix-cache-v3");
+        // interval. V9 authenticates the safeguarded CUDA FP16 prefill
+        // arithmetic across partial/larger query buckets and saturated grids.
+        // This fresh generation also fences the unvalidated V8 checkpoint,
+        // whose unrelated MTP/admission changes are not installed here.
+        // Earlier V6/V7 tensor dispatch covered fewer geometries, so the same
+        // model/topology key could retain FP32-produced GDN state or logits.
+        // ROCm register-score scheduling preserves its original FP32 bytes.
+        // Retain old files, but reject old arithmetic before reading payloads.
+        // V10 preserves original embedding source values instead of the lossy
+        // secondary EmbedQ8 representation. Even identical model metadata can
+        // now produce different KV/recurrent/terminal state on every backend;
+        // reject V9 archives before examining any persisted payload.
+        // V11 corrects GDN Q/K normalization to sqrt(sum(x*x) + epsilon)
+        // on CPU, CUDA and ROCm. V10's denominator clamp produced different
+        // recurrent state; metadata alone must reject those persisted entries.
+        // V12 bounds Q8 activation scales to the positive finite half range
+        // and saturates rounded values before integer conversion. Earlier
+        // zero/infinite scales could produce different downstream state. It
+        // also preserves subnormal values in the explicit FP32 byte contract;
+        // CUDA's ordinary fast-math policy must not erase those dependencies.
+        // V13 gives standalone/full/column shared gating the same separately
+        // rounded FP32 product and residual sum, preserving subnormal values.
+        // It also includes every ROCm residual tail element. Either correction
+        // can change recurrent/KV state; reject V12 metadata before payload I/O.
+        // V14 preserves original Q6_K scale factors in prepared GEMM weights.
+        // Earlier half-rounded factors can produce different recurrent/KV state;
+        // reject that arithmetic using metadata before accessing cached payloads.
+        // V15 preserves original IQ2_S base/coefficient words instead of
+        // narrowing derived factors. Identical model metadata may produce
+        // different recurrent/KV state; reject V14 before payload access.
+        // V16 preserves IQ4_XS source base/coefficient products instead of
+        // narrowing the derived factor. Fence V15 state before payload access.
+        // V17 preserves IQ3_S original factors and rejects V16 state before payload I/O.
+        // V18 corrects CUDA grouped DP4A physical-row cursor ownership when
+        // register-bounded CTAs cover fewer rows than the logical tuning tile.
+        // V17 can retain incorrect projection outputs and all downstream KV,
+        // hybrid recurrent state and terminal observations under identical
+        // model/policy fields. Fence those archives before payload access;
+        // storage generations and CPU readout identities do not version this fix.
+        // V19 evaluates ordinary explicit-operand (half-RNE) GPU prefill
+        // projections with the fixed-K partition contract instead of vendor
+        // BLAS, whose reduction order followed the chunk's row count. GDN
+        // alpha/beta, and therefore recurrent/KV state, can differ from V18
+        // under identical model/policy fields; reject V18 before payload I/O.
+        hash = fnvUpdateString(hash, "prefix-cache-v19");
 
         const std::array<std::pair<const char *, uint64_t>, 7> ordered_parts{{
             {"model", parts.model},

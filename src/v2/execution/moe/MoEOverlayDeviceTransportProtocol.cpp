@@ -291,15 +291,32 @@ namespace llaminar2
             return true;
         }
 
+        /**
+         * @return Whether command identity and immutable stage geometry match.
+         *
+         * Equal-shaped pipeline stages may share topology and transaction
+         * numbers. Every scheduler and completion edge must also bind the
+         * origin before it can acknowledge work or release physical storage.
+         */
+        bool matchesTransportGeometry(
+            const MoEOverlayDeviceControllerTransportBinding &binding,
+            const MoEOverlayDeviceTransportCommandBatch &batch) noexcept
+        {
+            return binding.valid() && batch.valid() &&
+                batch.header.topology_fingerprint == binding.topology_fingerprint &&
+                batch.participant_count == binding.layout->participant_count &&
+                batch.num_layers == binding.layout->num_layers &&
+                batch.num_experts == binding.layout->num_experts &&
+                batch.first_model_layer == binding.layout->first_model_layer;
+        }
+
         /** @return Whether @p batch still names the live controller transaction. */
         bool exactControllerTransaction(
             const MoEOverlayDeviceControllerTransportBinding &binding,
             const MoEOverlayDeviceTransportCommandBatch &batch,
             MoEOverlayDeviceControllerState state) noexcept
         {
-            return binding.valid() && batch.valid() &&
-                batch.header.topology_fingerprint ==
-                    binding.topology_fingerprint &&
+            return matchesTransportGeometry(binding, batch) &&
                 loadAcquire(binding.controller->transaction_id) ==
                     batch.header.transaction_id &&
                 loadAcquire(binding.controller->transaction_kind) ==
@@ -375,13 +392,30 @@ namespace llaminar2
         }
     } // namespace
 
+    int MoEOverlayDeviceTransportCommandBatch::modelLayerForStorageIndex(
+        std::uint32_t storage_index) const
+    {
+        if (first_model_layer < 0 || num_layers == 0u ||
+            num_layers > static_cast<std::uint32_t>(
+                std::numeric_limits<std::int32_t>::max() - first_model_layer) ||
+            storage_index >= num_layers)
+        {
+            throw std::out_of_range(
+                "device movement row is outside its immutable pipeline stage");
+        }
+        return first_model_layer + static_cast<int>(storage_index);
+    }
+
     bool MoEOverlayDeviceTransportCommandBatch::valid() const noexcept
     {
         if (header.magic != kMoEOverlayDeviceControllerMagic ||
             header.version != kMoEOverlayDeviceControllerVersion ||
             header.topology_fingerprint == 0u || header.transaction_id == 0u ||
             header.base_epoch == 0u || participant_count == 0u ||
-            num_layers == 0u || num_experts == 0u ||
+            first_model_layer < 0 || num_layers == 0u ||
+            num_layers > static_cast<std::uint32_t>(
+                std::numeric_limits<std::int32_t>::max() - first_model_layer) ||
+            num_experts == 0u ||
             entries.size() != header.command_count ||
             header.parallel_command_count != header.command_count ||
             header.movement_round_count !=
@@ -404,11 +438,17 @@ namespace llaminar2
                 : demand_phase == MoEOverlayDeviceDemandPhase::Invalid;
         if (!phase_valid)
             return false;
+        const bool durable =
+            kind == MoEOverlayDeviceControllerTransactionKind::DynamicPlacement ||
+            kind == MoEOverlayDeviceControllerTransactionKind::PreparedContextRestore;
+        if (durable && header.accepted_cycles > entries.size())
+            return false;
         std::uint64_t payload_bytes = 0u;
         for (std::size_t index = 0u; index < entries.size(); ++index)
         {
             const auto &entry = entries[index];
-            if (!moeOverlayMovementCommandValid(
+            if ((durable && moeOverlayMovementCycle(entry.flags) > header.accepted_cycles) ||
+                !moeOverlayMovementCommandValid(
                     entry,
                     static_cast<std::uint32_t>(index),
                     kind,
@@ -452,14 +492,20 @@ namespace llaminar2
         case MoEOverlayDeviceControllerTransactionKind::DynamicPlacement:
         {
             const bool has_movement = !entries.empty();
-            const bool measured_cost_fits =
-                header.projected_transfer_and_repack_ns <=
-                    std::numeric_limits<std::uint64_t>::max() -
-                        header.projected_inference_interference_ns;
-            const std::uint64_t measured_cost = measured_cost_fits
-                ? header.projected_transfer_and_repack_ns +
-                      header.projected_inference_interference_ns
-                : std::numeric_limits<std::uint64_t>::max();
+            const bool async_pricing =
+                (header.economy_flags &
+                 moe_rebalance_policy::kEconomyFlagAsyncWallPricing) != 0u;
+            const bool measured_cost_fits = async_pricing
+                ? true
+                : (header.projected_transfer_and_repack_ns <=
+                   std::numeric_limits<std::uint64_t>::max() -
+                       header.projected_inference_interference_ns);
+            const std::uint64_t measured_cost = async_pricing
+                ? header.projected_inference_interference_ns
+                : (measured_cost_fits
+                       ? header.projected_transfer_and_repack_ns +
+                             header.projected_inference_interference_ns
+                       : std::numeric_limits<std::uint64_t>::max());
             const bool measured_economy_is_coherent = has_movement
                 ? measured_cost_fits &&
                       header.projected_service_gain_ns > measured_cost &&
@@ -601,6 +647,7 @@ namespace llaminar2
         result.batch.participant_count = binding_.layout->participant_count;
         result.batch.num_layers = binding_.layout->num_layers;
         result.batch.num_experts = binding_.layout->num_experts;
+        result.batch.first_model_layer = binding_.layout->first_model_layer;
         result.batch.entries.resize(header.command_count);
         if (header.command_count != 0u)
         {
@@ -711,9 +758,7 @@ namespace llaminar2
     {
         if (error)
             error->clear();
-        if (!batch.valid() ||
-            batch.header.topology_fingerprint !=
-                binding_.topology_fingerprint ||
+        if (!matchesTransportGeometry(binding_, batch) ||
             loadAcquire(binding_.transport->status_code) !=
                 static_cast<std::uint32_t>(
                     MoEOverlayDeviceControllerError::None) ||
@@ -769,9 +814,7 @@ namespace llaminar2
     bool MoEOverlayDeviceTransportProtocol::allGroupsPrepared(
         const MoEOverlayDeviceTransportCommandBatch &batch) const noexcept
     {
-        return binding_.valid() && batch.valid() &&
-               batch.header.topology_fingerprint ==
-                   binding_.topology_fingerprint &&
+        return matchesTransportGeometry(binding_, batch) &&
                loadAcquire(binding_.controller->transaction_id) >=
                    batch.header.transaction_id &&
                allGroupsReached(
@@ -782,9 +825,7 @@ namespace llaminar2
     bool MoEOverlayDeviceTransportProtocol::commitRequested(
         const MoEOverlayDeviceTransportCommandBatch &batch) const noexcept
     {
-        return batch.valid() &&
-               batch.header.topology_fingerprint ==
-                   binding_.topology_fingerprint &&
+        return matchesTransportGeometry(binding_, batch) &&
                loadAcquire(binding_.controller->commit_transaction) ==
                    batch.header.transaction_id &&
                loadAcquire(binding_.controller->state) ==
@@ -805,9 +846,7 @@ namespace llaminar2
     bool MoEOverlayDeviceTransportProtocol::authorityRejected(
         const MoEOverlayDeviceTransportCommandBatch &batch) const noexcept
     {
-        return batch.valid() &&
-               batch.header.topology_fingerprint ==
-                   binding_.topology_fingerprint &&
+        return matchesTransportGeometry(binding_, batch) &&
                loadAcquire(binding_.controller->transaction_id) ==
                    batch.header.transaction_id &&
                (loadAcquire(binding_.controller->state) ==
@@ -865,9 +904,7 @@ namespace llaminar2
     bool MoEOverlayDeviceTransportProtocol::allGroupsPublished(
         const MoEOverlayDeviceTransportCommandBatch &batch) const noexcept
     {
-        return binding_.valid() && batch.valid() &&
-               batch.header.topology_fingerprint ==
-                   binding_.topology_fingerprint &&
+        return matchesTransportGeometry(binding_, batch) &&
                loadAcquire(binding_.controller->transaction_id) >=
                    batch.header.transaction_id &&
                allGroupsReached(
@@ -910,6 +947,49 @@ namespace llaminar2
                    binding_,
                    ParticipantPhase::RetirementReady,
                    batch.header.base_epoch);
+    }
+
+    std::size_t MoEOverlayDeviceTransportProtocol::runtimeReaderObservationCount() const noexcept
+    {
+        if (!binding_.valid()) return 0u;
+        std::size_t count=0u;
+        for(std::uint32_t group=0u;group<binding_.group_record_count;++group)
+            count+=binding_.topology_participant_record_counts[group];
+        return count;
+    }
+
+    bool MoEOverlayDeviceTransportProtocol::observeRuntimeReaders(
+        const MoEOverlayDeviceTransportCommandBatch &batch,
+        std::span<MoEOverlayRuntimeReaderObservation> observations) const noexcept
+    {
+        using Observation=MoEOverlayRuntimeReaderObservation;
+        if(!retirementOpen(batch) || !batch.movesWeights() ||
+           batch.header.candidate_epoch<=batch.header.base_epoch ||
+           observations.empty() || observations.size()!=runtimeReaderObservationCount()) return false;
+        std::size_t index=0u;
+        for(std::uint32_t group=0u;group<binding_.group_record_count;++group) {
+            const auto *records=binding_.topology_participant_records[group];
+            const auto count=binding_.topology_participant_record_counts[group];
+            if(!records || !count)return false;
+            for(std::uint32_t member=0u;member<count;++member) {
+                const auto &record=records[member];
+                auto &out=observations[index++];out={};
+                if(record.magic!=kMoEOverlayDeviceControllerFabricMagic ||
+                   record.version!=kMoEOverlayDeviceControllerFabricVersion ||
+                   record.group_id!=group || record.topology_fingerprint!=binding_.topology_fingerprint ||
+                   loadAcquire(record.status_code)!=static_cast<std::uint32_t>(MoEOverlayDeviceControllerError::None))return false;
+                if(loadAcquire(record.retirement_ready_epoch)>=batch.header.base_epoch) {
+                    out.state=Observation::State::Ready;continue;
+                }
+                if(loadAcquire(record.finite_deferred_transaction)==batch.header.transaction_id) {
+                    out.parent_generation=loadAcquire(record.finite_parent_generation);
+                    out.parent_progress=loadAcquire(record.finite_parent_progress);
+                    if(!out.parent_generation || !out.parent_progress)return false;
+                    out.state=Observation::State::FiniteDeferred;
+                }
+            }
+        }
+        return true;
     }
 
     bool MoEOverlayDeviceTransportProtocol::publishRetired(
@@ -960,9 +1040,7 @@ namespace llaminar2
     bool MoEOverlayDeviceTransportProtocol::allGroupsRetired(
         const MoEOverlayDeviceTransportCommandBatch &batch) const noexcept
     {
-        return binding_.valid() && batch.valid() &&
-               batch.header.topology_fingerprint ==
-                   binding_.topology_fingerprint &&
+        return matchesTransportGeometry(binding_, batch) &&
                durablePlacementKind(static_cast<
                    MoEOverlayDeviceControllerTransactionKind>(
                    batch.header.kind)) &&
@@ -976,9 +1054,7 @@ namespace llaminar2
     bool MoEOverlayDeviceTransportProtocol::transactionComplete(
         const MoEOverlayDeviceTransportCommandBatch &batch) const noexcept
     {
-        return binding_.valid() && batch.valid() &&
-               batch.header.topology_fingerprint ==
-                   binding_.topology_fingerprint &&
+        return matchesTransportGeometry(binding_, batch) &&
                loadAcquire(binding_.controller->completed_transaction) >=
                    batch.header.transaction_id;
     }
@@ -986,7 +1062,7 @@ namespace llaminar2
     bool MoEOverlayDeviceTransportProtocol::restorationRequested(
         const MoEOverlayDeviceTransportCommandBatch &batch) const noexcept
     {
-        return batch.valid() &&
+        return matchesTransportGeometry(binding_, batch) &&
                batch.header.kind == static_cast<std::uint32_t>(
                    MoEOverlayDeviceControllerTransactionKind::
                        CurrentBatchLLEP) &&

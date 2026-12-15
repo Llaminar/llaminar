@@ -149,7 +149,7 @@ namespace llaminar2
          * @param n Product/output columns, not the input reduction width.
          *
          * Call only when beta is nonzero. Backends that accumulate directly
-         * need no additional storage; CPU NativeVNNI preserves the prior output
+         * need no additional storage; CPU NativeQuantised preserves the prior output
          * while its unchanged GEMM writes a separate complete product.
          */
         virtual void appendOutputAccumulationWorkspaceRequirements(
@@ -265,6 +265,12 @@ namespace llaminar2
         constexpr const char *ROCM_SCATTER_PARTIAL = "rocm_scatter_partial"; ///< [KB_MAX × N] FP32 scatter partials
         constexpr const char *ROCM_SCATTER_PARTIAL_BATCHED = "rocm_scatter_partial_batched"; ///< [batch × KB_MAX × N] FP32 scatter partials
         constexpr const char *ROCM_SELFREDUCE_COUNTERS = "rocm_selfreduce_counters"; ///< [ceil(N/128)] INT32 self-reduce counters
+        constexpr const char *ROCM_PERSISTENT_HC_BARRIER = "rocm_persistent_hc_barrier"; ///< [8] UINT32 4-phase resident grid barrier state
+        constexpr const char *ROCM_LM_HEAD_ARGMAX_COMPLETION = "rocm_lm_head_argmax_completion"; ///< [1] UINT32 self-resetting last-CTA completion counter for fused LMHead+ShardLocalArgmax
+        // Track 70 Certified Q4_0_L2opt M=1 LMHead shadow screen scratch (overlaid across non-concurrent graphs)
+        constexpr const char *LM_HEAD_SHADOW_UB = "lm_head_shadow_ub";                         ///< [N] FP32 Pass 1 certified upper bounds
+        constexpr const char *LM_HEAD_SHADOW_SURVIVOR_IDS = "lm_head_shadow_survivor_ids";     ///< [N] INT32 compacted survivor local row indices
+        constexpr const char *LM_HEAD_SHADOW_CONTROL = "lm_head_shadow_control";               ///< [16] UINT32 device control block (norm/seed/count/self-resetting retire ctrs)
 
         // ROCm FP32 hipBLAS batched pointer arrays for graph-capturable fused projections
         constexpr const char *ROCM_FP32_BATCH_A_PTRS = "rocm_fp32_batch_a_ptrs"; ///< [batch] device pointers to A matrices
@@ -276,14 +282,18 @@ namespace llaminar2
         constexpr const char *ROCM_FP32_MAPPED_REDIRECT = "rocm_fp32_mapped_redirect"; ///< [M × N] HBM redirect for mapped FP32 outputs
         constexpr const char *CUDA_FP32_MAPPED_REDIRECT = "cuda_fp32_mapped_redirect"; ///< [batch × M × N] HBM redirect for mapped FP32 outputs
 
-        // GEMV kpar partials buffer for CUDA NativeVNNI two-phase reduction
+        // GEMV kpar partials buffer for CUDA NativeQuantised two-phase reduction
         constexpr const char *GEMV_KPAR_PARTIALS = "gemv_kpar_partials"; ///< [kpar × bounded verifier rows × N] FP32 serial/grouped reduction arena
         constexpr const char *CUDA_CONCURRENT_DECODE_GEMV_KPAR_PARTIALS = "cuda_concurrent_decode_gemv_kpar_partials"; ///< aligned side-stream [kpar × bounded rows × stream_N] FP32 GEMV partials
 
-        // CUDA NativeVNNI public-M1 K-partition scratch. This persistent arena
+        // CUDA NativeQuantised public-M1 K-partition scratch. This persistent arena
         // is sized before capture and shared only across non-concurrent graphs.
-        constexpr const char *CUDA_NATIVE_VNNI_PREFILL_CANONICAL_KPART_PARTIALS = "cuda_native_vnni_prefill_canonical_kpart_partials"; ///< serial [kpart × M × N], concurrent [slot × kpart × M × max_N] FP32 partials
+        constexpr const char *CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS = "cuda_native_quantised_prefill_canonical_kpart_partials"; ///< serial [kpart × M × N], concurrent [slot × kpart × M × max_N] FP32 partials
         constexpr const char *CUDA_CONCURRENT_PREFILL_ACC_INT32 = "cuda_concurrent_prefill_acc_int32";               ///< per-slot [M × max_N] INT32 accumulator
+
+        // Fixed-K explicit-operand prefill projections publish one FP32 chain per
+        // K partition before their ordered fold; bounded by the schedule policy.
+        constexpr const char *FIXED_K_PARTIALS = "gemm_fixed_k_partials"; ///< [partitions × M × group columns] FP32 partition chains
     }
 
     // =============================================================================
@@ -312,6 +322,7 @@ namespace llaminar2
         constexpr const char *POSITION_IDS = "rope_position_ids";   ///< [max_seq_len] INT32 position IDs
         constexpr const char *INV_FREQ = "rope_inv_freq";           ///< Fixed slots of immutable [head_dim/2] FP32 frequency tables
         constexpr const char *DEVICE_PARAMS = "rope_device_params"; ///< RoPEDeviceParams struct for graph capture
+        constexpr const char *CPU_ANGLES = "cpu_rope_angles";      ///< CPU absolute-position angle planes, rows x head_dim/2
     }
 
 } // namespace llaminar2

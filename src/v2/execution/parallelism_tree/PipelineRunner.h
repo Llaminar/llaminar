@@ -159,6 +159,11 @@ namespace llaminar2
          * @param seq_len Sequence length
          * @return true if forward succeeded
          */
+        /** @copydoc IInferenceRunner::admitSparseQueryExecutionProgram */
+        bool admitSparseQueryExecutionProgram(const DeviceGenerationAdmissionRequest &request) override;
+        /** @copydoc IInferenceRunner::endSparseQueryExecutionProgram */
+        void endSparseQueryExecutionProgram() noexcept override;
+
         bool forward(const int *tokens, int seq_len) override;
 
         /**
@@ -178,6 +183,10 @@ namespace llaminar2
 
         /** @copydoc IInferenceRunner::purgePrefixCache */
         bool purgePrefixCache() override;
+        /** @copydoc IInferenceRunner::collectPrefixCacheShutdown */
+        void collectPrefixCacheShutdown(PrefixCacheShutdown &shutdown) const override;
+        /** @copydoc IInferenceRunner::prefixCacheTelemetrySources */
+        PrefixCacheTelemetrySources prefixCacheTelemetrySources() const override;
 
         /**
          * @brief Get current position in sequence

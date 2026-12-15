@@ -1,6 +1,6 @@
 #include "loaders/gpu_pipeline/WeightVRAMPool.h"
 #include "loaders/GPUVramPreflight.h"
-#include "tensors/NativeVnniFormatInfo.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include "backends/IBackend.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -127,8 +127,10 @@ namespace llaminar2
 
     void WeightVRAMPool::planWeight(const std::string &name, int N, int K,
                                     int payload_bytes_per_block, bool is_asymmetric,
-                                    bool has_emins, size_t raw_gguf_bytes,
-                                    ContiguousAlias alias)
+                                    bool has_emins, NativeQuantisedScalePlaneWidth scale_plane,
+                                    size_t raw_gguf_bytes,
+                                    ContiguousAlias alias,
+                                    std::optional<SuperblockCodedMetadata> coded)
     {
         if (allocated_)
         {
@@ -146,21 +148,31 @@ namespace llaminar2
         plan.K = K;
         plan.staging_bytes = raw_gguf_bytes;
 
-        const NativeVnniFormatInfo format{
-            .codebook_id = 0,
-            .payload_bytes = payload_bytes_per_block,
-            .is_asymmetric = is_asymmetric,
-            .is_superblock = false,
-            .has_emins = has_emins,
-            .max_abs_factor = 0.0f,
+        // Region extents come from the single metadata-plane authority with
+        // the caller's explicit primary-plane capacity.
+        const size_t blocks = static_cast<size_t>(N) * static_cast<size_t>(K / 32);
+        if (coded && (!nativeQuantisedSuperblockCodable(coded->physical_codebook) || coded->superblock_phase >= 8 ||
+                      N <= 0 || K <= 0 || K % 32 != 0))
+            throw std::invalid_argument("WeightVRAMPool: invalid superblock-coded metadata declaration for '" +
+                                        name + "'");
+        // Superblock-coded matrices store codes and superblock words; every
+        // other matrix keeps the per-block planes of the metadata authority.
+        const auto planes = coded
+            ? NativeQuantisedMetadataPlaneBytes::coded(coded->physical_codebook, static_cast<size_t>(N),
+                                                       static_cast<uint32_t>(K / 32), coded->superblock_phase)
+            : NativeQuantisedMetadataPlaneBytes::of(blocks, scale_plane, is_asymmetric, has_emins);
+        plan.metadata_layout = coded
+            ? nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded,
+                                            coded->superblock_phase)
+            : uint8_t{0};
+        const NativeQuantisedPackedRegionSizes regions{
+            .payload_bytes = blocks * static_cast<size_t>(payload_bytes_per_block),
+            .scales_bytes = planes.scales,
+            .mins_bytes = planes.secondary,
+            .emins_bytes = planes.emins,
         };
-        const NativeVnniPackedRegionSizes regions =
-            nativeVnniPackedRegionSizes(
-                static_cast<size_t>(N),
-                static_cast<size_t>(K),
-                format);
 
-        // Every persistent region uses the canonical native-VNNI layout.
+        // Every persistent region uses the canonical native-quantised layout.
         plan.payload_bytes = regions.payload_bytes;
         plan.payload_offset = allocateRegion(plan.payload_bytes);
 
@@ -423,13 +435,14 @@ namespace llaminar2
         slot.mins_bytes = plan.mins_bytes;
         slot.emins_bytes = plan.emins_bytes;
         slot.staging_bytes = plan.staging_bytes;
+        slot.metadata_layout = plan.metadata_layout;
 
         if (base)
         {
-            slot.d_native_vnni_payload = base + plan.payload_offset;
-            slot.d_native_vnni_scales = plan.scales_bytes > 0 ? base + plan.scales_offset : nullptr;
-            slot.d_native_vnni_mins = plan.mins_bytes > 0 ? base + plan.mins_offset : nullptr;
-            slot.d_native_vnni_emins = plan.emins_bytes > 0 ? base + plan.emins_offset : nullptr;
+            slot.d_native_quantised_payload = base + plan.payload_offset;
+            slot.d_native_quantised_scales = plan.scales_bytes > 0 ? base + plan.scales_offset : nullptr;
+            slot.d_native_quantised_mins = plan.mins_bytes > 0 ? base + plan.mins_offset : nullptr;
+            slot.d_native_quantised_emins = plan.emins_bytes > 0 ? base + plan.emins_offset : nullptr;
         }
 
         return slot;
@@ -499,8 +512,8 @@ namespace llaminar2
                 backend_->setDevice(device_id_);
                 if (!backend_->synchronize(device_id_))
                 {
-                    LOG_WARN("WeightVRAMPool: device synchronize failed before releasing temporary staging on device "
-                             << device_id_);
+                    throw std::runtime_error(
+                        "WeightVRAMPool: setup drain failed; temporary staging and its admission remain live");
                 }
                 backend_->free(d_staging_base_, device_id_);
             }

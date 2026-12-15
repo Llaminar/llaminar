@@ -21,6 +21,8 @@
 
 #pragma once
 
+#include "collective/NativeCollectiveBytes.h"
+
 #include "../ICollectiveBackend.h"
 #include "../DeviceGroup.h"
 #include "../CollectiveRuntimeLifecycle.h"
@@ -54,11 +56,13 @@ namespace llaminar2
     public:
         /**
          * @brief Construct RCCLBackend
+         * @param peer_quote Original model ownership of measured native connector storage.
          * @param mpi_ctx Optional MPI context for multi-process initialization.
          *                If provided and world_size > 1, uses MPI to coordinate
          *                RCCL communicator creation across processes.
          */
-        explicit RCCLBackend(std::shared_ptr<IMPIContext> mpi_ctx = nullptr);
+        explicit RCCLBackend(std::shared_ptr<IMPIContext> mpi_ctx = nullptr,
+            RankOrderedQuotePolicy peer_quote = RankOrderedQuotePolicy::ExplicitOnly);
         ~RCCLBackend() override;
 
         // =====================================================================
@@ -263,13 +267,21 @@ namespace llaminar2
             const std::vector<void *> &streams) override;
         bool supportsAllreduceMultiOnStreams() const override;
 
+        bool supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept override;
+        bool allreduceFP32ViaFP16MultiOnStreams(
+            const std::vector<void *> &buffers,
+            size_t count,
+            const std::vector<void *> &streams,
+            const std::vector<NativeCollectiveRows> &live_rows = {}) override;
+
         bool allreduceWithSidebandsMultiOnStreams(
             const std::vector<void *> &buffers,
             size_t count,
             CollectiveDataType dtype,
             CollectiveOp op,
             const std::vector<CollectiveSidebandMultiOnStreamsOp> &sidebands,
-            const std::vector<void *> &streams) override;
+            const std::vector<void *> &streams,
+            const std::vector<NativeCollectiveRows> &live_rows = {}) override;
         bool supportsAllreduceWithSidebandsMultiOnStreams() const override;
 
         bool collectiveSidebandsMultiOnStreams(
@@ -299,6 +311,51 @@ namespace llaminar2
             void *stream) override;
         bool supportsReduceSingleDeviceOnStream() const override;
 
+        /** @copydoc ICollectiveBackend::signalNativeCompletionAbort */
+        bool signalNativeCompletionAbort() override;
+
+        /** @copydoc ICollectiveBackend::nativeCompletionAuthority */
+        NativeCompletionAuthority nativeCompletionAuthority(int participant) override;
+
+        /** @copydoc ICollectiveBackend::nativeTransferBytesOnStream */
+        NativeCollectiveEnqueueResult nativeTransferBytesOnStream(void* payload,const NativeCollectiveBytes& bytes,
+            NativeByteEdge edge,int participant,void* stream) override;
+
+        /**
+         * @brief Record original fixed/prefix/slice bytes on a native rooted stream.
+         * @param send Original root source bank (unused contribution on receivers).
+         * @param receive Original participant-local destination bank.
+         * @param bytes Borrowed original communication metadata and admitted bounds.
+         * @param root Original communicator coordinate, never a device ordinal.
+         * @param participant Calling original communicator coordinate.
+         * @param stream Exact original producer/consumer stream.
+         * @return Successful native enqueue, with no host count read or fallback.
+         */
+        NativeCollectiveEnqueueResult nativeBroadcastBytesOnStream(const void* send, void* receive,
+            const NativeCollectiveBytes& bytes, int root, int participant, void* stream) override;
+
+        /** @copydoc ICollectiveBackend::rankOrderedResources */
+        std::vector<RankOrderedNativeResources> rankOrderedResources() const override;
+        /** @copydoc ICollectiveBackend::hasRankOrderedPeerPush */
+        bool hasRankOrderedPeerPush() const noexcept override;
+        /** @copydoc ICollectiveBackend::prepareRankOrderedResources */
+        bool prepareRankOrderedResources(const std::shared_ptr<PhysicalMemoryAuthority> &memory) override;
+        /** @copydoc ICollectiveBackend::rankOrderedFP32OnStream */
+        bool rankOrderedFP32OnStream(const void *send, void *banks, void *output,
+            const NativeCollectiveRows &rows, int participant, void *stream) override;
+
+        /** @copydoc ICollectiveBackend::nativeRowsOnStream */
+        bool nativeRowsOnStream(
+            NativeRowCollective operation, const void *send, void *receive,
+            const NativeCollectiveRows &rows, CollectiveDataType dtype,
+            CollectiveOp reduction, int participant, void *stream,
+            unsigned long long *payload_bytes = nullptr) override;
+
+        /** @copydoc ICollectiveBackend::reduceScatterSingleDeviceOnStream */
+        bool reduceScatterSingleDeviceOnStream(
+            const void *send_buf, void *recv_buf, size_t receive_count,
+            CollectiveDataType dtype, int device_idx, void *stream) override;
+
         bool allgatherSingleDeviceOnStream(
             const void *send_buf,
             void *recv_buf,
@@ -317,6 +374,41 @@ namespace llaminar2
             int device_idx,
             void *stream) override;
         bool supportsBroadcastSingleDeviceOnStream() const override;
+        bool broadcastFP32ViaFP16SingleDeviceOnStream(
+            const void *send_buf,
+            void *recv_buf,
+            size_t count,
+            int root,
+            int device_idx,
+            void *stream) override;
+        bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept override;
+        bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept override;
+        bool exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept override;
+        bool peerPushReduceScatterRowsSingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool peerPushAllGatherRowsFP32SingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr) override;
+        bool broadcastPackedSingleDeviceOnStream(
+            const PeerPushPackedBroadcastPacket &packet,
+            int root,
+            int device_idx,
+            void *stream) override;
+        bool supportsPackedBroadcastSingleDeviceOnStream() const override;
 
         bool groupedP2PSingleDeviceOnStream(
             const std::vector<CollectiveP2POp> &ops,
@@ -399,11 +491,16 @@ namespace llaminar2
         int localRank() const { return local_rank_; }
 
     private:
+        friend class LocalTPContext;
+        /** @brief End the original model's peer lease after its last graph reader. */
+        void retireRankOrderedAttachmentAfterGraphRelease() noexcept;
+
         bool initialized_ = false;
         std::string last_error_;
         int num_ranks_ = 0;
         int local_rank_ = 0;
         std::shared_ptr<IMPIContext> mpi_ctx_;     // Optional MPI context for multi-process
+        RankOrderedQuotePolicy peer_quote_; ///< Original caller owns this choice across communicator pooling.
         bool is_multi_gpu_single_process_ = false; // True if multi-GPU without MPI
         bool p2p_available_ = false;               // True if P2P available between all devices
 

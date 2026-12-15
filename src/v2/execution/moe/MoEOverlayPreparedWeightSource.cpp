@@ -32,65 +32,20 @@ namespace llaminar2
             bool has_emins = false;
         };
 
-        /**
-         * @brief Recover physical GPU bytes without confusing source identity.
-         *
-         * A GPU source may either retain its original prepared format or be a
-         * normalized promotion from CPU ExpandedInt8. The latter deliberately
-         * uses codebook 19/23 while keeping the original GGUF identity in the
-         * engine, so both cases must be recognized explicitly.
-         */
-        bool resolveGpuExecutionFormat(
-            const DeviceNativeVNNIMatrixDesc &descriptor,
-            const NativeVnniFormatInfo &source,
-            GpuExecutionFormat &format,
-            std::string *error) noexcept
+        /** @brief Resolve the GPU planes for the exact original source tuple. */
+        bool resolveGpuExecutionFormat(const DeviceNativeQuantisedMatrixDesc &descriptor,
+            const NativeQuantisedFormatInfo &source, GpuExecutionFormat &format, std::string *error) noexcept
         {
-            const std::uint8_t canonical =
-                canonicalDeviceVnniCodebookId(source.codebook_id);
-            if (descriptor.codebook_id == canonical)
-            {
-                format = {
-                    .payload_bytes =
-                        static_cast<std::uint8_t>(source.payload_bytes),
-                    .is_asymmetric = source.is_asymmetric,
-                    .has_emins = source.has_emins,
-                };
-                return true;
-            }
-
-            const auto cpu_encoding =
-                cpu::native_vnni::preparedEncodingForCodebook(
-                    source.codebook_id);
-            if (cpu_encoding !=
-                cpu::native_vnni::CPUNativeVNNIEncoding::ExpandedInt8)
-            {
-                return rejectPreparedSource(
-                    error,
-                    "GPU execution codebook differs from non-normalizable source identity");
-            }
-
-            const std::uint8_t normalized =
-                source.is_asymmetric
-                    ? kNativeVnniExpandedInt8MinCodebook
-                    : static_cast<std::uint8_t>(19);
-            if (descriptor.codebook_id != normalized)
-            {
-                return rejectPreparedSource(
-                    error,
-                    "GPU execution codebook is neither canonical nor the exact CPU-promotion normalization");
-            }
-            format = {
-                .payload_bytes = 32,
-                .is_asymmetric = source.is_asymmetric,
-                .has_emins = false,
-            };
+            const auto physical = canonicalDeviceVnniFormat(source);
+            if (descriptor.codebook_id != physical.codebook_id)
+                return rejectPreparedSource(error, "GPU execution codebook differs from canonical source identity");
+            format = {physical.payload_bytes_per_block, physical.is_asymmetric, physical.has_emins};
             return true;
         }
 
         /** @brief Validate optional GPU arrays and reusable-slot capacities. */
         bool validateGpuPhysicalStorage(
-            const DeviceNativeVNNIMatrixDesc &descriptor,
+            const DeviceNativeQuantisedMatrixDesc &descriptor,
             const GpuExecutionFormat &format,
             std::string *error) noexcept
         {
@@ -100,7 +55,22 @@ namespace llaminar2
             {
                 return rejectPreparedSource(
                     error,
-                    "GPU prepared source has invalid NativeVNNI geometry");
+                    "GPU prepared source has invalid NativeQuantised geometry");
+            }
+            if (!nativeQuantisedLayoutValid(descriptor.codebook_id, descriptor.metadata_layout))
+                return rejectPreparedSource(error, "GPU prepared source has an invalid metadata layout");
+            if (descriptor.metadata_layout)
+            {
+                // Coded Q2_K reconstructs extended minima from its original
+                // codes and header; no staged extended-minima allocation exists.
+                if (!descriptor.mins || descriptor.emins ||
+                    (native_quantised_superblock::superblockCodeInPayload(descriptor.codebook_id) &&
+                        descriptor.scales != descriptor.payload) ||
+                    (descriptor.allocation_payload_bytes_per_block &&
+                        (descriptor.allocation_payload_bytes_per_block != format.payload_bytes ||
+                            !descriptor.allocation_has_mins || descriptor.allocation_has_emins)))
+                    return rejectPreparedSource(error, "GPU prepared source does not retain exact coded metadata planes");
+                return true;
             }
             if (format.is_asymmetric && !descriptor.mins)
             {
@@ -154,16 +124,16 @@ namespace llaminar2
                 "Prepared migration source lacks retained engine ownership or valid format provenance");
         }
 
-        if (kind == MoEOverlayPreparedWeightSourceKind::CpuNativeVnni)
+        if (kind == MoEOverlayPreparedWeightSourceKind::CpuNativeQuantised)
         {
-            if (!format.isNativeVnni() || !device.is_cpu() || !cpu_packed ||
+            if (!format.isNativeQuantised() || !device.is_cpu() || !cpu_packed ||
                 gpu_packed.valid() || floating.valid() ||
                 cpu_packed->N <= 0 || cpu_packed->K <= 0 ||
                 cpu_packed->blocks_per_row != cpu_packed->K / 32 ||
                 cpu_packed->native_interleaved.empty() ||
-                cpu_packed->codebook_id != format.native_vnni.codebook_id ||
+                cpu_packed->codebook_id != format.native_quantised.codebook_id ||
                 cpu_packed->is_superblock !=
-                    format.native_vnni.is_superblock)
+                    format.native_quantised.is_superblock)
             {
                 return rejectPreparedSource(
                     error,
@@ -173,14 +143,14 @@ namespace llaminar2
         }
 
         if (kind ==
-            MoEOverlayPreparedWeightSourceKind::GpuSeparatedNativeVnni)
+            MoEOverlayPreparedWeightSourceKind::GpuSeparatedNativeQuantised)
         {
-            if (!format.isNativeVnni() || !device.is_gpu() || cpu_packed ||
+            if (!format.isNativeQuantised() || !device.is_gpu() || cpu_packed ||
                 !gpu_packed.valid() || floating.valid())
             {
                 return rejectPreparedSource(
                     error,
-                    "GPU prepared migration source disagrees with its device or NativeVNNI layout authority");
+                    "GPU prepared migration source disagrees with its device or NativeQuantised layout authority");
             }
             return true;
         }
@@ -221,9 +191,9 @@ namespace llaminar2
                 "Prepared migration source requires an owned engine and CPU/GPU participant");
         }
 
-        NativeVnniSourceIdentity source_identity;
+        NativeQuantisedSourceIdentity source_identity;
         const bool has_native_identity =
-            engine->exportNativeVNNISourceIdentity(source_identity) &&
+            engine->exportNativeQuantisedSourceIdentity(source_identity) &&
             source_identity.present;
         ContiguousFloatingPointWeightDescriptor floating;
         const bool has_floating =
@@ -252,8 +222,8 @@ namespace llaminar2
             return output.valid(error);
         }
 
-        const NativeVnniFormatInfo *source =
-            native_vnni_formats::forSourceIdentity(
+        const NativeQuantisedFormatInfo *source =
+            native_quantised_formats::forSourceIdentity(
                 source_identity.codebook_id,
                 source_identity.is_superblock);
         if (!source)
@@ -264,10 +234,10 @@ namespace llaminar2
         }
 
         const auto *cpu_packed =
-            engine->exportCPUNativeVNNIPackedWeights();
-        DeviceNativeVNNIMatrixDesc gpu_descriptor;
+            engine->exportCPUNativeQuantisedPackedWeights();
+        DeviceNativeQuantisedMatrixDesc gpu_descriptor;
         const bool has_gpu_descriptor =
-            engine->exportNativeVNNIMatrixDesc(gpu_descriptor);
+            engine->exportNativeQuantisedMatrixDesc(gpu_descriptor);
         if (device.is_cpu())
         {
             if (!cpu_packed || has_gpu_descriptor)
@@ -278,9 +248,9 @@ namespace llaminar2
             }
             output = {
                 .kind =
-                    MoEOverlayPreparedWeightSourceKind::CpuNativeVnni,
+                    MoEOverlayPreparedWeightSourceKind::CpuNativeQuantised,
                 .device = device,
-                .format = ExpertWeightFormat::nativeVnni(source_identity),
+                .format = ExpertWeightFormat::nativeQuantised(source_identity),
                 .engine = std::move(engine),
                 .cpu_packed = cpu_packed,
             };
@@ -303,9 +273,9 @@ namespace llaminar2
 
         output = {
             .kind =
-                MoEOverlayPreparedWeightSourceKind::GpuSeparatedNativeVnni,
+                MoEOverlayPreparedWeightSourceKind::GpuSeparatedNativeQuantised,
             .device = device,
-            .format = ExpertWeightFormat::nativeVnni(source_identity),
+            .format = ExpertWeightFormat::nativeQuantised(source_identity),
             .engine = std::move(engine),
             .gpu_packed = makeGpuExpertPackedDescriptor(
                 gpu_descriptor,

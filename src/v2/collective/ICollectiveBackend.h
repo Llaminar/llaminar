@@ -22,11 +22,17 @@
 
 #pragma once
 
+#include "collective/PeerPushReduction.h"
+#include "collective/RankOrderedNativeResources.h"
+
+#include "collective/NativeCollectiveBytes.h"
+
 #include "../backends/DeviceId.h"
 #include "../backends/DeviceType.h"
 #include "../config/OrchestrationConfig.h" // For CollectiveBackendType (canonical definition)
 #include "DeviceGroup.h"
 #include "IBufferRegistration.h"
+#include "NativeCollectiveRows.h"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -37,6 +43,7 @@
 
 namespace llaminar2
 {
+    class PhysicalMemoryAuthority;
 
     class ICollectiveBackend;
 
@@ -54,6 +61,8 @@ namespace llaminar2
         ALLGATHER,      ///< Gather slices from all devices into full buffer
         REDUCE_SCATTER, ///< Reduce then scatter result slices
         BROADCAST       ///< Broadcast from one device to all
+
+
     };
 
     /**
@@ -930,6 +939,45 @@ namespace llaminar2
         virtual bool supportsAllreduceMultiOnStreams() const { return false; }
 
         /**
+         * @brief Whether fused FP32->FP16->rank-ordered-sum->FP32 peer push is ready.
+         */
+        virtual bool supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept { return false; }
+
+        /**
+         * @brief Execute fused FP32->FP16->rank-ordered-sum->FP32 across explicit streams.
+         */
+        virtual bool allreduceFP32ViaFP16MultiOnStreams(
+            const std::vector<void *> &buffers,
+            size_t count,
+            const std::vector<void *> &streams,
+            const std::vector<NativeCollectiveRows> &live_rows = {})
+        {
+            (void)buffers;
+            (void)count;
+            (void)streams;
+            (void)live_rows;
+            return false;
+        }
+
+        /**
+         * @brief Execute participant-local fused FP32->FP16->rank-ordered-sum->FP32 peer push on one stream.
+         */
+        virtual bool allreduceFP32ViaFP16SingleDeviceOnStream(
+            void *buffer,
+            size_t count,
+            const NativeCollectiveRows *live_rows,
+            int device_idx,
+            void *stream)
+        {
+            (void)buffer;
+            (void)count;
+            (void)live_rows;
+            (void)device_idx;
+            (void)stream;
+            return false;
+        }
+
+        /**
          * @brief Submit a grouped allreduce completed by a host-observed ticket.
          *
          * This contract is reserved for explicit heterogeneous graph boundaries
@@ -1003,6 +1051,10 @@ namespace llaminar2
          * This is the required path for MoE rebalance control traffic that is
          * intended to ride an existing LocalTP allreduce, rather than launch
          * separate rebalance-specific collectives.
+         * @param live_rows Empty for a fixed anchor, otherwise one device-owned
+         * prefix per participant. All entries have identical capacity and row
+         * width, while their pointers belong to their respective devices. Only
+         * the anchor is clipped; control sidebands retain their exact extents.
          */
         virtual bool allreduceWithSidebandsMultiOnStreams(
             const std::vector<void *> &buffers,
@@ -1010,7 +1062,8 @@ namespace llaminar2
             CollectiveDataType dtype,
             CollectiveOp op,
             const std::vector<CollectiveSidebandMultiOnStreamsOp> &sidebands,
-            const std::vector<void *> &streams)
+            const std::vector<void *> &streams,
+            const std::vector<NativeCollectiveRows> &live_rows = {})
         {
             (void)buffers;
             (void)count;
@@ -1018,6 +1071,7 @@ namespace llaminar2
             (void)op;
             (void)sidebands;
             (void)streams;
+            (void)live_rows;
             return false;
         }
 
@@ -1263,6 +1317,114 @@ namespace llaminar2
         virtual bool supportsAllgatherSingleDeviceOnStream() const { return false; }
 
         /**
+         * @brief Enqueue native sum/reduce-scatter on one participant's exact stream.
+         *
+         * Calls from all participants must name the same receive count, type
+         * and collective position. The output is a communicator-indexed block
+         * of the reduced rank-major input. There is no host rendezvous, copy,
+         * allocation, precision conversion or completion wait in this API.
+         * @param send_buf Read-only input with nranks*receive_count elements.
+         * @param recv_buf Disjoint device output with receive_count elements.
+         * @param receive_count Number of result elements per participant.
+         * @param dtype Explicit native reduction type.
+         * @param device_idx Index in the native communicator, not GPU ordinal.
+         * @param stream Exact non-null CUDA/HIP producer and consumer stream.
+         * @return False when unsupported or enqueue fails; never emulates the operation.
+         */
+        virtual bool reduceScatterSingleDeviceOnStream(
+            const void *send_buf, void *recv_buf, size_t receive_count,
+            CollectiveDataType dtype, int device_idx, void *stream)
+        {
+            (void)send_buf; (void)recv_buf; (void)receive_count;
+            (void)dtype; (void)device_idx; (void)stream;
+            return false;
+        }
+
+        /** @brief Signal the original completed-family communicator abort words without reclaiming it.
+         * @return Whether every original participant received the absorbing signal.
+         * Native graph/event owners still require terminal proof before definition and communicator retirement.
+         */
+        virtual bool signalNativeCompletionAbort() { return false; }
+
+        /** @brief Borrow immutable original native completion provenance during cold preparation.
+         * @param participant Original local communicator coordinate.
+         * @return Unbound only for unsupported/uninitialized backend; callers must reject it.
+         * No device state is read and no native operation/allocation is issued.
+         */
+        virtual NativeCompletionAuthority nativeCompletionAuthority(int participant)
+        { (void)participant; return {}; }
+
+        /**
+         * @brief Record original fixed/prefix/slice bytes on a native rooted stream.
+         * @param send Original root source bank (unused contribution on receivers).
+         * @param receive Original participant-local destination bank.
+         * @param bytes Borrowed original communication metadata and admitted bounds.
+         * @param root Original communicator coordinate, never a device ordinal.
+         * @param participant Calling original communicator coordinate.
+         * @param stream Exact original producer/consumer stream.
+         * @return Caller-owned native enqueue outcome, with no shared diagnostic, host count read or fallback.
+         */
+        virtual NativeCollectiveEnqueueResult nativeBroadcastBytesOnStream(const void* send, void* receive,
+            const NativeCollectiveBytes& bytes, int root, int participant, void* stream)
+        {
+            (void)send; (void)receive; (void)bytes; (void)root; (void)participant; (void)stream;
+            return NativeCollectiveEnqueueResult::failure("Original backend does not support native byte Broadcast");
+        }
+
+        /** @return Cold original-communicator resource quotes; empty for unselected policy. */
+        virtual std::vector<RankOrderedNativeResources> rankOrderedResources() const { return {}; }
+        /** @return Whether the bound communicator owns a native direct-push quote, without copying its BOM. */
+        virtual bool hasRankOrderedPeerPush() const noexcept { return false; }
+
+        /** @brief Admit and prepare original native peer edges before graph capture.
+         * @param memory Original rank PMA; every native owner remains reserved through retirement.
+         * @return Success only for a complete supported native preparation.
+         */
+        virtual bool prepareRankOrderedResources(const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+        { (void)memory; return false; }
+
+        /** @brief Publish the canonical ascending-rank FP32 sum in one native operation.
+         * @param send Original local contribution, possibly identical to output.
+         * @param banks Persistent arena bank per original rank.
+         * @param output Participant-local FP32 result bank.
+         * @param rows Original device live prefix or fixed complete rows.
+         * @param participant Original communicator coordinate.
+         * @param stream Exact producer/consumer stream; never a default stream.
+         * @return Enqueue success; missing preparation or unsupported transport fails.
+         */
+        virtual bool rankOrderedFP32OnStream(const void *send, void *banks, void *output,
+            const NativeCollectiveRows &rows, int participant, void *stream)
+        { (void)send; (void)banks; (void)output; (void)rows; (void)participant; (void)stream; return false; }
+
+        /**
+         * @brief Submit equal-prefix rows without communicating inactive capacity.
+         * @param operation Native gather, allreduce or reduce-scatter semantics.
+         * @param send Read-only source; only allreduce may alias the receive bank.
+         * @param receive Result bank, using the original capacity-sized rank strides.
+         * @param rows Immutable row geometry and borrowed device count authority.
+         * @param dtype Exact scalar/wire type; no implicit precision conversion.
+         * @param reduction SUM/MIN/MAX for reductions; ALLGATHER for a byte gather.
+         * @param participant Communicator coordinate, not physical device ordinal.
+         * @param stream Exact non-null producer/consumer stream.
+         * @param payload_bytes Optional persistent device-only diagnostic counter.
+         * @return Enqueue success; unsupported backends fail, never send capacity instead.
+         *
+         * All participants publish the same live row prefix before this native
+         * batch. Counts are device operands, not host scheduling decisions.
+         * The optional counter observes native useful sends, not PCIe framing.
+         */
+        virtual bool nativeRowsOnStream(
+            NativeRowCollective operation, const void *send, void *receive,
+            const NativeCollectiveRows &rows, CollectiveDataType dtype,
+            CollectiveOp reduction, int participant, void *stream,
+            unsigned long long *payload_bytes = nullptr)
+        {
+            (void)operation; (void)send; (void)receive; (void)rows; (void)dtype;
+            (void)reduction; (void)participant; (void)stream; (void)payload_bytes;
+            return false;
+        }
+
+        /**
          * @brief Per-device broadcast on a caller-provided stream (graph-capturable).
          *
          * Each participant calls independently with its own send/recv buffers.
@@ -1303,6 +1465,108 @@ namespace llaminar2
          * @brief Whether broadcastSingleDeviceOnStream is implemented.
          */
         virtual bool supportsBroadcastSingleDeviceOnStream() const { return false; }
+
+        /**
+         * @brief Execute participant-local fused FP32->FP16->FP32 peer-push broadcast on one stream.
+         *
+         * Both root (even in-place) and non-root participants receive the identical
+         * widened `FP32(FP16(x))` bit pattern without separate scratch staging.
+         */
+        virtual bool broadcastFP32ViaFP16SingleDeviceOnStream(
+            const void *send_buf,
+            void *recv_buf,
+            size_t count,
+            int root,
+            int device_idx,
+            void *stream)
+        {
+            (void)send_buf;
+            (void)recv_buf;
+            (void)count;
+            (void)root;
+            (void)device_idx;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Whether fused FP32->FP16->FP32 direct-P2P broadcast is ready on this communicator.
+         */
+        virtual bool supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept { return false; }
+
+        /** @brief Whether row-sharded PeerPush collectives (RS/AG/LastRow) are ready on this communicator. */
+        virtual bool supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept { return false; }
+
+        /** @brief Export the immutable PeerPush binding for fused in-megakernel SP-HC collectives. */
+        virtual bool exportPeerPushBinding(int /*device_idx*/, struct PeerPushBinding & /*out_binding*/) const noexcept
+        {
+            return false;
+        }
+
+        /** @brief Enqueue rank-ordered FP32 or FP32-via-FP16 row-sharded ReduceScatter on one stream. */
+        virtual bool peerPushReduceScatterRowsSingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns, bool via_fp16,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+            (void)via_fp16; (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /** @brief Enqueue bit-exact uint32 contiguous row-sharded AllGather on one stream. */
+        virtual bool peerPushAllGatherRowsFP32SingleDeviceOnStream(
+            const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+            std::size_t rows, std::size_t columns,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+            (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /** @brief Enqueue bit-exact dynamic-owner broadcast of global row `(live - 1)` on one stream. */
+        virtual bool peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+            const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+            const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+            const std::int32_t *live_rows, std::size_t rows,
+            int device_idx, void *stream,
+            unsigned long long *payload_bytes = nullptr,
+            unsigned long long *metadata_bytes = nullptr)
+        {
+            (void)trunk_shard; (void)trunk_row0; (void)trunk_cols; (void)gates_shard;
+            (void)gates_row0; (void)gate_cols; (void)live_rows; (void)rows;
+            (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+            return false;
+        }
+
+        /**
+         * @brief Broadcast up to 8 small 32-bit fields in one direct-P2P kernel launch.
+         *
+         * Only called when supportsPackedBroadcastSingleDeviceOnStream() is true.
+         * Failure is fatal (no fallback to NCCL/RCCL).
+         */
+        virtual bool broadcastPackedSingleDeviceOnStream(
+            const PeerPushPackedBroadcastPacket &packet,
+            int root,
+            int device_idx,
+            void *stream)
+        {
+            (void)packet;
+            (void)root;
+            (void)device_idx;
+            (void)stream;
+            return false;
+        }
+
+        /**
+         * @brief Whether direct-P2P packed multi-field broadcast is ready on this communicator.
+         */
+        virtual bool supportsPackedBroadcastSingleDeviceOnStream() const { return false; }
 
         /**
          * @brief Per-device grouped P2P send/recv on a caller-provided stream.
@@ -1623,6 +1887,17 @@ namespace llaminar2
         {
             return false; // Most backends don't need registration
         }
+        /** @brief Enqueue only an actual original peer edge; unrelated members contribute nothing.
+         * @param payload Original local bank. @param bytes Original count/slice binding.
+         * @param edge Exact immutable source/consumer coordinates. @param participant Calling coordinate.
+         * @param stream Exact endpoint stream. @return Caller-owned enqueue outcome, without alternate routes. */
+        virtual NativeCollectiveEnqueueResult nativeTransferBytesOnStream(void* payload,const NativeCollectiveBytes& bytes,
+            NativeByteEdge edge,int participant,void* stream) {
+            (void)payload;(void)bytes;(void)edge;(void)participant;(void)stream;
+            return NativeCollectiveEnqueueResult::failure("Original backend does not implement addressed completed bytes");
+        }
+
+
     };
 
     /**

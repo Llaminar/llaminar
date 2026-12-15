@@ -18,6 +18,7 @@
  * - Snapshot info generation
  */
 
+#include "kernels/rocm/moe/ROCmLiveArrivalGrid.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cmath>
@@ -26,9 +27,18 @@
 #include <vector>
 
 #include "execution/compute_stages/ComputeStages.h"
+#include "execution/compute_stages/stages/FusedQKVGEMMStage.h"
+#include "execution/compute_stages/stages/GDNProjectionStage.h"
+#include "execution/compute_stages/stages/LMHeadStage.h"
+#include "execution/compute_stages/stages/StageWeightBytesEstimate.h"
+#include <fstream>
+#include <sstream>
+#include "../../../utils/CPURoPETestBinding.h"
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/moe/DeviceMoETransferSlotDirectory.h"
+#include "execution/moe/DeviceMoEArrivalForwardDeclaration.h"
 #include "execution/moe/MoERuntimeTable.h"
+#include "loaders/GPUPreparedWeightPoolLayout.h"
 #include "tensors/Tensors.h"
 #include "tensors/TensorFactory.h"
 #include "tensors/SIMDHelpers.h"
@@ -346,6 +356,7 @@ TEST_F(ComputeStagesTest, MoEDeviceRebalanceStage_WorkspaceContract)
         compact_payload_local_bytes * static_cast<size_t>(compact_params.config.participant_count);
     EXPECT_EQ(compact_stage.estimatedMemoryBytes(),
               (compact_local_entries + compact_gathered_entries) * sizeof(uint64_t) +
+                  (1u + compact_params.config.participant_count) * sizeof(uint32_t) +
                   24u * sizeof(DeviceMoERebalanceMovementEdge) +
                   12u * sizeof(DeviceMoERebalanceMovementWave) +
                   transfer_command_buffers * compact_plan_entries * sizeof(DeviceMoERebalancePlanEntry) +
@@ -461,6 +472,7 @@ TEST_F(ComputeStagesTest, MoEDeviceRebalanceStage_WorkspaceContract)
         collective_payload_local_bytes * static_cast<size_t>(config.participant_count);
     EXPECT_EQ(transfer_stage.estimatedMemoryBytes(),
               (local_entries + gathered_entries) * sizeof(uint64_t) +
+                  config.num_layers * (1u + config.participant_count) * sizeof(uint32_t) +
                   24u * sizeof(DeviceMoERebalanceMovementEdge) +
                   12u * sizeof(DeviceMoERebalanceMovementWave) +
                   transfer_command_buffers * plan_entries * sizeof(DeviceMoERebalancePlanEntry) +
@@ -591,7 +603,7 @@ TEST_F(ComputeStagesTest, MoEDeviceRebalanceStage_WorkspaceContract)
  * discovered these persistent maintenance buffers while constructing the
  * serial graph family.  Keep the model geometry, transfer-directory capacity,
  * and Q4_K_XL wire stride explicit here so a later lifecycle refactor cannot
- * silently drop any portion of the 10.5 MB physical claim again.
+ * silently drop any typed scratch or compact payload allocation again.
  */
 TEST_F(ComputeStagesTest,
        MoEDeviceRebalanceWorkspaceContract_CoversQwen35DynamicProductionGeometry)
@@ -626,12 +638,25 @@ TEST_F(ComputeStagesTest,
     const auto requirements =
         DeviceMoERebalanceWorkspaceContract::requirements(binding);
     ASSERT_EQ(requirements.buffers.size(), 21u);
+    const auto *placement_scratch = requirements.find(
+        "moe_rebalance_placement_plan_scratch_qwen35_dynamic_production_geometry");
+    ASSERT_NE(placement_scratch, nullptr);
+    EXPECT_EQ(placement_scratch->size_bytes, sizeof(DeviceMoEPlacementBank));
+    EXPECT_EQ(placement_scratch->size_bytes, moe_runtime_abi::kPlacementBankBytes);
+    WorkspaceRequirements placement_only;
+    placement_only.buffers.push_back(*placement_scratch);
+    // One uint32 occupancy word for each of four live layers and three
+    // participant segments (one local + two gathered). Each of those two
+    // previously aligned buffers grows by one 256-byte allocation alignment.
+    constexpr size_t occupancy_wire_bytes = 4u * (1u + 2u) * sizeof(uint32_t);
+    constexpr size_t occupancy_alignment_bytes = 2u * 256u;
     EXPECT_EQ(
         DeviceMoERebalanceWorkspaceContract::logicalBytes(binding),
-        12412280u);
+        12348264u + occupancy_wire_bytes + moe_runtime_abi::kPlacementBankBytes +
+            sizeof(DeviceMoERebalanceCompletedDecision));
     EXPECT_EQ(
         DeviceMoERebalanceWorkspaceContract::allocationBytes(binding),
-        12413696u);
+        12349440u + occupancy_alignment_bytes + placement_only.total_bytes_with_alignment());
     EXPECT_EQ(
         requirements.total_bytes_with_alignment(),
         DeviceMoERebalanceWorkspaceContract::allocationBytes(binding));
@@ -734,7 +759,7 @@ TEST_F(ComputeStagesTest, MoEDeviceRebalanceTransferCapacityRetargetsMixedProjec
 
     auto descFor = [&](uint8_t codebook_id, bool with_mins, bool with_emins)
     {
-        DeviceNativeVNNIMatrixDesc desc;
+        DeviceNativeQuantisedMatrixDesc desc;
         desc.payload = &payload;
         desc.scales = &scales;
         desc.mins = with_mins ? &mins : nullptr;
@@ -761,7 +786,7 @@ TEST_F(ComputeStagesTest, MoEDeviceRebalanceTransferCapacityRetargetsMixedProjec
     destination.descriptor.gate = descFor(/*codebook_id=*/4, true, true);
     destination.descriptor.up = descFor(/*codebook_id=*/4, true, true);
     destination.descriptor.down = descFor(/*codebook_id=*/4, true, true);
-    for (DeviceNativeVNNIMatrixDesc *projection : {
+    for (DeviceNativeQuantisedMatrixDesc *projection : {
              &destination.descriptor.gate,
              &destination.descriptor.up,
              &destination.descriptor.down})
@@ -794,118 +819,169 @@ TEST_F(ComputeStagesTest, MoEDeviceRebalanceTransferCapacityRetargetsMixedProjec
         << "A Q8 source must fail closed when the stable destination allocation is too small";
 }
 
-TEST_F(ComputeStagesTest, MoEDeviceRebalanceFormatProfileSeparatesWireBytesFromStorageCapacity)
-{
-    using ProjectionSpec = DeviceMoETransferSlotDirectory::ProjectionSpec;
-    auto spec =
-        [](const char *label,
-           int payload_bytes,
-           bool has_mins,
-           bool has_emins,
-           uint8_t codebook_id,
-           bool is_superblock)
-    {
-        ProjectionSpec result;
-        result.label = label;
-        result.N = 4;
-        result.K = 32;
-        result.payload_bytes_per_block = payload_bytes;
-        result.is_asymmetric = has_mins;
-        result.has_emins = has_emins;
-        result.codebook_id = codebook_id;
-        result.format = ExpertWeightFormat::nativeVnni({
-            .codebook_id = codebook_id,
-            .is_superblock = is_superblock,
-            .present = true,
-        });
-        return result;
-    };
-
-    const std::vector<ProjectionSpec> q4_layer{
-        spec("gate", 16, false, false, 4, false),
-        spec("up", 16, false, false, 4, false),
-        spec("down", 16, false, false, 4, false)};
-    const std::vector<ProjectionSpec> mixed_layer{
-        spec("gate", 32, false, false, 19, false),
-        spec("up", 8, true, true, 10, true),
-        spec("down", 9, true, false, 14, true)};
-
-    const auto profile =
-        DeviceMoETransferSlotDirectory::profileForLayerFormats(
-            {q4_layer, mixed_layer});
-    ASSERT_EQ(profile.allocation_specs.size(), 3u);
-    EXPECT_EQ(profile.allocation_specs[0].payload_bytes_per_block, 32);
-    EXPECT_EQ(profile.allocation_specs[1].payload_bytes_per_block, 16);
-    EXPECT_TRUE(profile.allocation_specs[1].is_asymmetric);
-    EXPECT_TRUE(profile.allocation_specs[1].has_emins);
-    EXPECT_EQ(profile.allocation_specs[2].payload_bytes_per_block, 16);
-    EXPECT_TRUE(profile.allocation_specs[2].is_asymmetric);
-
-    EXPECT_EQ(profile.max_wire_payload_bytes, 252u)
-        << "The collective wire slot should match the largest real layer payload";
-
-    constexpr size_t kBlocksPerProjection = 4;
-    constexpr size_t kCapacityBytesPerBlock =
-        (32 + 2) + (16 + 2 + 2 + 4) + (16 + 2 + 2);
-    EXPECT_EQ(
-        kBlocksPerProjection * kCapacityBytesPerBlock,
-        312u)
-        << "Component-wise storage capacity may exceed every realizable wire payload without inflating collectives";
-}
-
-/**
- * @brief Prove scheduling windows never alter domain slot identity.
- *
- * Prefill starts at layer zero while decode maintenance starts after the first
- * routed layer. Both graphs publish into one runtime table, so they must derive
- * the same directory capacity despite their different scheduling windows.
- */
-TEST_F(ComputeStagesTest, MoEDeviceRebalanceFloatingAndQuantizedCapacityShareOneAllocation)
+/** @brief Quote only exact layout families, including their immutable membership. */
+TEST_F(ComputeStagesTest, MoEDeviceRebalanceExactSlotFamilies)
 {
     using Directory = DeviceMoETransferSlotDirectory;
-    const auto capacity = Directory::planBufferedCapacity(1, 1, 1);
-    std::vector<std::vector<Directory::ProjectionSpec>> layers;
-    for (const auto type : {TensorType::FP16, TensorType::BF16, TensorType::FP32})
+    const auto quantized = [](const NativeQuantisedFormatInfo &source)
     {
+        const auto layout = gpuPreparedWeightPoolAllocation(source, GPUPreparedWeightPoolLayout::MigrationReusable);
         std::vector<Directory::ProjectionSpec> specs;
-        for (const auto *label : {"gate", "up", "down"})
-            specs.push_back({.label = label, .N = 32, .K = 64,
-                             .format = ExpertWeightFormat::floating(type)});
-        const auto profile = Directory::profileForLayerFormats({specs});
-        EXPECT_EQ(profile.max_wire_payload_bytes,
-                  3u * 32u * 64u * (type == TensorType::FP32 ? 4u : 2u));
-        EXPECT_EQ(Directory::allocationBOM(capacity, profile).payload_bytes,
-                  capacity.total_slots * profile.max_wire_payload_bytes);
-        layers.push_back(std::move(specs));
-    }
-    const auto raw_profile = Directory::profileForLayerFormats(layers);
-    const auto raw_bytes = Directory::allocationBOM(capacity, raw_profile).payload_bytes;
-    for (const auto &source_format : native_vnni_formats::kAllSourceFormats)
+        for (const char *role : {"gate", "up", "down"})
+            specs.push_back({.label = role, .N = 64, .K = 288,
+                .payload_bytes_per_block = layout.payload_bytes_per_block,
+                .is_asymmetric = layout.has_mins, .has_emins = layout.has_emins,
+                .codebook_id = canonicalDeviceVnniCodebookId(source),
+                .format = ExpertWeightFormat::nativeQuantised({
+                    .codebook_id = source.codebook_id, .is_superblock = source.is_superblock, .present = true})});
+        return specs;
+    };
+    const auto iq3 = quantized(native_quantised_formats::IQ3_XXS);
+    const auto q4 = quantized(native_quantised_formats::Q4_K);
+    const auto q8 = quantized(native_quantised_formats::Q8_0);
+    ASSERT_TRUE(iq3.front().codedDeclaration());
+    ASSERT_TRUE(q4.front().codedDeclaration());
+    ASSERT_FALSE(q8.front().codedDeclaration());
+    std::vector<Directory::ProjectionSpec> floating;
+    for (const char *role : {"gate", "up", "down"})
+        floating.push_back({.label = role, .N = 64, .K = 288,
+            .format = ExpertWeightFormat::floating(TensorType::FP16)});
+    const auto profile = Directory::profileForLayerFormats({iq3, q4, iq3, q8, floating});
+    ASSERT_EQ(profile.families.size(), 4u);
+    EXPECT_EQ(profile.layer_families, (std::vector<uint32_t>{0, 1, 0, 2, 3}));
+    DeviceMoERebalanceConfig config;
+    config.num_layers = 5u;
+    config.max_hot_replicas_per_participant = 3u;
+    const auto capacity = Directory::planRuntimeCapacity(config, 0u, 2u, 2u);
+    const auto bom = Directory::allocationBOM(capacity, profile);
+    EXPECT_EQ(bom.active_slots, 15u);
+    EXPECT_EQ(bom.total_slots, 31u);
+    size_t sum = 0u;
+    for (size_t index = 0; index < profile.families.size(); ++index)
     {
-        const auto &format = *source_format.metadata;
-        std::vector<Directory::ProjectionSpec> quantized;
-        for (const auto *label : {"gate", "up", "down"})
-            quantized.push_back({.label = label, .N = 32, .K = 64,
-                .payload_bytes_per_block = format.payload_bytes,
-                .is_asymmetric = format.is_asymmetric, .has_emins = format.has_emins,
-                .codebook_id = format.codebook_id,
-                .format = ExpertWeightFormat::nativeVnni({
-                    .codebook_id = format.codebook_id,
-                    .is_superblock = format.is_superblock, .present = true})});
-        auto mixed = layers;
-        mixed.push_back(quantized);
-        const auto profile = Directory::profileForLayerFormats(mixed);
-        EXPECT_EQ(profile.floating_allocation_format, DeviceMoEWeightFormat::FP32);
-        EXPECT_EQ(profile.max_wire_payload_bytes, raw_profile.max_wire_payload_bytes);
-        EXPECT_EQ(Directory::allocationBOM(capacity, profile).payload_bytes, raw_bytes);
-        // Order must not alter either admission or the actual wire capacity.
-        std::reverse(mixed.begin(), mixed.end());
-        const auto reversed = Directory::profileForLayerFormats(mixed);
-        EXPECT_EQ(Directory::allocationBOM(capacity, reversed).payload_bytes, raw_bytes);
-        EXPECT_EQ(reversed.max_wire_payload_bytes, profile.max_wire_payload_bytes);
+        const auto &family = profile.families[index];
+        const auto exact = Directory::allocationBOM(
+            Directory::planBufferedCapacity(family.layer_count * 3u, 2u, 2u),
+            Directory::profileForLayerFormats({family.projections}));
+        const auto &line = bom.families[index];
+        EXPECT_EQ(line.range.end - line.range.first, family.layer_count * 3u + 4u);
+        EXPECT_EQ(line.payload_bytes, exact.payload_bytes);
+        EXPECT_EQ(line.descriptor_bytes, exact.descriptor_bytes);
+        sum += line.totalBytes();
     }
-    layers.front()[1].format = ExpertWeightFormat::floating(TensorType::BF16);
-    EXPECT_THROW(Directory::profileForLayerFormats(layers), std::invalid_argument);
+    EXPECT_EQ(bom.total_bytes, sum + 5u * sizeof(DeviceMoETransferSlotRange));
+    const auto other_membership = Directory::profileForLayerFormats({iq3, q4, q8, iq3, floating});
+    EXPECT_NE(Directory::captureIdentity(profile, capacity), Directory::captureIdentity(other_membership, capacity));
+    auto other_phase = iq3;
+    other_phase.front().gpu_superblock_phase = 7u;
+    const auto phased = Directory::profileForLayerFormats({iq3, q4, other_phase, q8, floating});
+    EXPECT_EQ(phased.families.size(), 5u);
+    EXPECT_NE(Directory::captureIdentity(profile, capacity), Directory::captureIdentity(phased, capacity));
+    floating.front() = iq3.front();
+    EXPECT_THROW(Directory::profileForLayerFormats({iq3, floating}), std::invalid_argument);
+}
+
+/** @test Arrival topology follows the exact forward phase, row policy and prefix attachment. */
+TEST_F(ComputeStagesTest, DeviceMoEArrivalForwardDeclaresIndependentSites)
+{
+    using Arrival = DeviceMoEArrivalForwardDeclaration;
+    Arrival::Request request{
+        .phase = Arrival::Phase::OrdinaryPrefill,
+        .prefix_payload = Arrival::PrefixPayload::Absent,
+        .row_execution = RoutedExpertRowExecutionPolicy::ParticipantAssigned,
+        .prefill_assignment = RoutedExpertAssignmentPolicy::LeastLoadedResident,
+        .row_count = 5,
+        .top_k = 3,
+        .minimum_routed_rows = 16,
+    };
+    constexpr auto native = Arrival::Transport::NativeLocalTP;
+    constexpr auto absent = Arrival::Transport::None;
+    EXPECT_EQ(Arrival::declare(request, absent).sites(), 0u);
+    request.row_count = 6;
+    EXPECT_EQ(Arrival::declare(request, native).sites(), 1u);
+    EXPECT_THROW((void)Arrival::declare(request, absent), std::invalid_argument);
+    request.prefix_payload = Arrival::PrefixPayload::Attached;
+    EXPECT_EQ(Arrival::declare(request, native).sites(), 2u);
+    for (const auto execution : {RoutedExpertRowExecutionPolicy::FullyReplicatedLocal,
+            RoutedExpertRowExecutionPolicy::IntermediateShardLocal})
+    {
+        request.row_execution = execution;
+        const auto declaration = Arrival::declare(request, native);
+        EXPECT_TRUE(declaration.prefix());
+        EXPECT_FALSE(declaration.currentBatch());
+    }
+    request.row_execution = RoutedExpertRowExecutionPolicy::ParticipantAssigned;
+    request.prefill_assignment = RoutedExpertAssignmentPolicy::StaticOwner;
+    EXPECT_EQ(Arrival::declare(request, native).sites(), 1u);
+    request.prefill_assignment = RoutedExpertAssignmentPolicy::LeastLoadedResident;
+    request.phase = Arrival::Phase::DecodeOrVerifier;
+    request.row_count = 1;
+    EXPECT_EQ(Arrival::declare(request, native).sites(), 1u);
+    EXPECT_THROW((void)Arrival::declare(request, absent), std::invalid_argument);
+    request.phase = Arrival::Phase::Predictor;
+    EXPECT_EQ(Arrival::declare(request, absent).sites(), 0u);
+}
+
+/** @brief Admit a range-bound planner only when its collective wire layout agrees. */
+TEST_F(ComputeStagesTest, MoEDeviceRebalanceHistogramLayoutMatchesTransferAdmission)
+{
+    namespace abi = moe_rebalance_abi;
+    using Mode = DeviceMoERebalanceTransferMode;
+    DeviceMoERebalanceConfig config;
+    config.num_layers = 3u;
+    config.num_experts = 4u;
+    config.participant_count = 3u;
+    config.layer_wave_count = 1u;
+    const auto capacity = [&](Mode mode)
+    {
+        return DeviceMoERebalanceWorkspaceCapacity::fromRuntime(
+            config, mode == Mode::ResidentOnly ? 0u : 4u, 1u,
+            DeviceMoERebalanceStagePhase::PlanCopyApply, mode);
+    };
+    const auto resident = capacity(Mode::ResidentOnly);
+    const auto transfer = capacity(Mode::CompactTransferSlots);
+    ASSERT_TRUE(resident.matchesHistogramConfig(config));
+    EXPECT_FALSE(transfer.matchesHistogramConfig(config));
+    EXPECT_EQ(resident.localHistogramWords(), 8u);
+    EXPECT_EQ(transfer.localHistogramWords(), 9u);
+
+    config.histogram_layout = abi::HistogramLayout::TransferFamilyOccupancy;
+    EXPECT_FALSE(transfer.matchesHistogramConfig(config));
+    const std::array ranges{DeviceMoETransferSlotRange{0u, 2u, 1u},
+                            DeviceMoETransferSlotRange{2u, 4u, 1u},
+                            DeviceMoETransferSlotRange{0u, 2u, 1u}};
+    config.transfer_slot_layer_ranges = ranges.data();
+    ASSERT_TRUE(transfer.matchesHistogramConfig(config));
+    EXPECT_FALSE(resident.matchesHistogramConfig(config));
+    const auto requirements = DeviceMoERebalanceWorkspaceContract::requirements({
+        .capacity = transfer, .collective_payload_slot_bytes = 256u, .workspace_suffix = "range_bound"});
+    const auto *local = requirements.find("moe_rebalance_local_histogram_range_bound");
+    const auto *gathered = requirements.find("moe_rebalance_gathered_histogram_range_bound");
+    ASSERT_NE(local, nullptr);
+    ASSERT_NE(gathered, nullptr);
+    EXPECT_EQ(local->size_bytes, 9u * sizeof(uint32_t));
+    EXPECT_EQ(gathered->size_bytes, 27u * sizeof(uint32_t));
+}
+
+/** @brief Admission bounds HIP work by hardware, commands and distinct destination slots. */
+TEST_F(ComputeStagesTest, ROCmLiveArrivalGridUsesActiveHardwareBound)
+{
+    const ROCmLiveArrivalGrid::Hardware hardware{.active_cus = 64, .blocks_per_cu = 2};
+    for (const auto &[capacity, expected] : std::array{
+            std::pair{ROCmLiveArrivalGrid::ArrivalCapacity{4u, 256u}, 4u},
+            std::pair{ROCmLiveArrivalGrid::ArrivalCapacity{256u, 5u}, 5u},
+            std::pair{ROCmLiveArrivalGrid::ArrivalCapacity{256u, 384u}, 128u},
+            std::pair{ROCmLiveArrivalGrid::ArrivalCapacity{0u, 384u}, 0u},
+            std::pair{ROCmLiveArrivalGrid::ArrivalCapacity{256u, 0u}, 0u}})
+    {
+        const auto grid = ROCmLiveArrivalGrid::admit(hardware, capacity);
+        ASSERT_TRUE(grid);
+        EXPECT_EQ(grid->blocks(), expected);
+    }
+    EXPECT_FALSE(ROCmLiveArrivalGrid::admit({0, 1}, {4u, 4u}));
+    EXPECT_FALSE(ROCmLiveArrivalGrid::admit({17, 0}, {4u, 4u}));
+    EXPECT_FALSE(ROCmLiveArrivalGrid::admit({std::numeric_limits<int>::max(), 2},
+        {std::numeric_limits<uint32_t>::max(), std::numeric_limits<uint32_t>::max()}));
 }
 
 /** @brief Scheduling windows must not change the runtime-domain allocation. */
@@ -1305,27 +1381,18 @@ TEST_F(ComputeStagesTest, RoPEStage_PreservesNorm)
         .theta_base = 10000.0f};
 
     RoPEStage stage(params);
+    const test::StageWorkspaceTestBinding workspace(stage, seq_len);
 
-    bool success = false;
-    try
-    {
-        success = stage.execute(ctx_.get());
-    }
-    catch (const std::exception &e)
-    {
-        GTEST_SKIP() << "RoPE execution requires device enumeration: " << e.what();
-    }
+    // A CPU context with a bound workspace must execute; any failure is a test failure.
+    ASSERT_TRUE(stage.execute(ctx_.get()));
 
-    if (success)
-    {
-        q_data = Q->data(); // Refresh after execution
-        float norm0_after = computeNorm(&q_data[0], head_dim);
-        float norm1_after = computeNorm(&q_data[head_dim], head_dim);
+    q_data = Q->data(); // Refresh after execution
+    float norm0_after = computeNorm(&q_data[0], head_dim);
+    float norm1_after = computeNorm(&q_data[head_dim], head_dim);
 
-        // Norms should be preserved (rotations don't change magnitude)
-        EXPECT_NEAR(norm0_before, norm0_after, 1e-4f);
-        EXPECT_NEAR(norm1_before, norm1_after, 1e-4f);
-    }
+    // Norms should be preserved (rotations don't change magnitude)
+    EXPECT_NEAR(norm0_before, norm0_after, 1e-4f);
+    EXPECT_NEAR(norm1_before, norm1_after, 1e-4f);
 }
 
 // =============================================================================
@@ -1689,4 +1756,158 @@ TEST_F(ComputeStagesTest, AllreduceStage_EstimatedFlops)
     size_t flops = stage.estimatedFlops();
     // May be 0 or small value
     EXPECT_GE(flops, 0);
+}
+
+// =============================================================================
+// Weight-Format Memory Estimators & Live Audit Contract Regressions
+// =============================================================================
+
+namespace
+{
+    /** @brief Minimal metadata-only ITensor stub mirroring PreparedCPUWeightTensor (size_bytes()==0). */
+    class MetadataOnlyWeightTensor final : public ITensor
+    {
+    public:
+        MetadataOnlyWeightTensor(std::vector<std::size_t> dims, TensorType type)
+            : shape_(std::move(dims)), type_(type) {}
+
+        int native_type_id() const override { return static_cast<int>(type_); }
+        const std::vector<std::size_t> &shape() const override { return shape_; }
+        std::size_t numel() const override
+        {
+            std::size_t n = 1;
+            for (const std::size_t d : shape_)
+                n *= d;
+            return n;
+        }
+        DeviceId home_device() const override { return DeviceId::cpu(); }
+        std::size_t size_bytes() const override { return 0; }
+        const float *data() const override { return nullptr; }
+        float *mutable_data() override { return nullptr; }
+        const void *raw_data() const override { return nullptr; }
+        void *raw_mutable_data() override { return nullptr; }
+        const void *active_data_ptr() const override { return nullptr; }
+        void *active_mutable_data_ptr() override { return nullptr; }
+        const void *gpu_data_ptr() const override { return nullptr; }
+        void *gpu_data_ptr() override { return nullptr; }
+        void to_fp32(float *) const override {}
+
+    private:
+        std::vector<std::size_t> shape_;
+        TensorType type_;
+    };
+
+    std::string readRepoSource(const char *rel_path)
+    {
+        const std::string full = std::string(LLAMINAR_SOURCE_DIR) + "/" + rel_path;
+        std::ifstream ifs(full);
+        if (!ifs)
+            return {};
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    }
+} // namespace
+
+TEST_F(ComputeStagesTest, EstimatedMemoryBytesReflectActualWeightFormats)
+{
+    // QFN LM head geometry [248320, 2560] in Q8_0: 675,430,400 B (not 2,542,796,800 B FP32).
+    constexpr int kVocab = 248320;
+    constexpr int kHidden = 2560;
+    MetadataOnlyWeightTensor qfn_lm_head({kVocab, kHidden}, TensorType::Q8_0);
+    LMHeadStage::Params lm_params{};
+    lm_params.lm_head_weight = &qfn_lm_head;
+    lm_params.seq_len = 1;
+    lm_params.d_model = kHidden;
+    lm_params.vocab_size = kVocab;
+    LMHeadStage lm_stage(lm_params);
+    const std::size_t expected_lm_weights = 675430400ULL;
+    const std::size_t expected_lm_total =
+        static_cast<std::size_t>(kHidden) * sizeof(float) +
+        expected_lm_weights +
+        static_cast<std::size_t>(kVocab) * sizeof(float);
+    EXPECT_EQ(lm_stage.estimatedMemoryBytes(), expected_lm_total);
+    EXPECT_EQ(static_cast<std::size_t>(kVocab) * kHidden * sizeof(float) - expected_lm_weights,
+              1867366400ULL);
+
+    // Real materialized Q8_0Tensor and Q4_KTensor weights on GEMMStage, FusedQKVGEMMStage, GDNProjectionStage.
+    std::vector<uint8_t> q8_raw(64ULL * 128ULL / 32ULL * sizeof(Q8_0Block), 0);
+    Q8_0Tensor q8_w({64, 128}, q8_raw);
+    ASSERT_EQ(q8_w.size_bytes(), 8704ULL);
+
+    GEMMStage::Params gemm_p{};
+    gemm_p.m = 4;
+    gemm_p.n = 64;
+    gemm_p.k = 128;
+    gemm_p.B = &q8_w;
+    GEMMStage gemm_stage(gemm_p);
+    EXPECT_EQ(gemm_stage.estimatedMemoryBytes(),
+              4ULL * 128ULL * sizeof(float) + 8704ULL + 4ULL * 64ULL * sizeof(float));
+
+    FusedQKVGEMMStage::Params qkv_p{};
+    qkv_p.m = 2;
+    qkv_p.k = 128;
+    qkv_p.n_q = 64;
+    qkv_p.n_k = 64;
+    qkv_p.n_v = 64;
+    qkv_p.wq = &q8_w;
+    qkv_p.wk = &q8_w;
+    qkv_p.wv = &q8_w;
+    FusedQKVGEMMStage qkv_stage(qkv_p);
+    EXPECT_EQ(qkv_stage.estimatedMemoryBytes(),
+              2ULL * 128ULL * sizeof(float) + 3ULL * 8704ULL + 2ULL * 192ULL * sizeof(float));
+
+    GDNProjectionStage::Params gdn_p{};
+    gdn_p.m = 2;
+    gdn_p.k = 128;
+    gdn_p.n_qkv = 64;
+    gdn_p.n_z = 64;
+    gdn_p.n_a = 64;
+    gdn_p.n_b = 64;
+    gdn_p.w_qkv = &q8_w;
+    gdn_p.w_z = &q8_w;
+    gdn_p.w_a = &q8_w;
+    gdn_p.w_b = &q8_w;
+    GDNProjectionStage gdn_stage(gdn_p);
+    EXPECT_EQ(gdn_stage.estimatedMemoryBytes(),
+              2ULL * 128ULL * sizeof(float) + 4ULL * 8704ULL + 2ULL * 256ULL * sizeof(float));
+
+    // Spot-check exact block byte formulas for core shipping codebooks.
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::Q4_K, 256), sizeof(Q4_KBlock));
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::IQ4_XS, 256), sizeof(IQ4_XSBlock));
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::MXFP4, 32), sizeof(MXFP4Block));
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::FP16, 128), 256ULL);
+    EXPECT_EQ(encodedTensorBytesForType(TensorType::BF16, 128), 256ULL);
+}
+
+TEST_F(ComputeStagesTest, RetainedLoweringAndKernelAuditContracts)
+{
+    // 1. No dangling read_node->device dereference after lowerLocalMegakernelRegion destroys member nodes.
+    const std::string moe_pipe = readRepoSource("src/v2/execution/compute_stages/stages/MoEIntermediateShardPipeline.cpp");
+    ASSERT_FALSE(moe_pipe.empty());
+    EXPECT_EQ(moe_pipe.find("read_node->device.toString(),\n        {{\"layer\""), std::string::npos);
+
+    // 2. Specialized ROCm prefill HCFFN shards must publish hc_normalized_out for FP16/BF16 injection weights.
+    const std::string hcffn_kern = readRepoSource("src/v2/kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNKernel.hip.inc");
+    ASSERT_FALSE(hcffn_kern.empty());
+    EXPECT_NE(hcffn_kern.find("inv.hc_injection.encoding == WeightEncoding::FP16"), std::string::npos);
+    EXPECT_NE(hcffn_kern.find("inv.hc_injection.encoding == WeightEncoding::BF16"), std::string::npos);
+
+    // 3. All retained QSA post-attention matchers must gate wo_proj on SingleQ8 precision.
+    for (const char *path : {
+             "src/v2/execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp",
+             "src/v2/execution/compute_stages/stages/qwen4exp/RetainedROCmQSAAttentionStage.cpp",
+             "src/v2/execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.cpp",
+             "src/v2/execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp"})
+    {
+        const std::string src = readRepoSource(path);
+        ASSERT_FALSE(src.empty()) << path;
+        EXPECT_NE(src.find("wp.quantized_operand_precision"), std::string::npos) << path;
+    }
+
+    // 4. CUDA grouped verifier QSA fold must match M1 CUDARetainedQSA zero-partition fmaf & denom trap.
+    const std::string cuda_gv_qsa = readRepoSource("src/v2/kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cuh");
+    ASSERT_FALSE(cuda_gv_qsa.empty());
+    EXPECT_NE(cuda_gv_qsa.find("if (!(isfinite(denom) && denom > 0.0f))"), std::string::npos);
+    EXPECT_NE(cuda_gv_qsa.find("(pd == 0.0f) ? 0.0f : __ldg(&pbase[p].weighted[tid])"), std::string::npos);
 }

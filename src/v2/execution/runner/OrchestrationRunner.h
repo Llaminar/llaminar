@@ -14,15 +14,27 @@
  * - Compute graphs (with PP Send/Recv stages)
  * - LOCAL TP context for intra-rank collectives
  * - KV cache state
+ * - Requested weight identity installed with its canonical resolved topology,
+ *   before later physical quotas and placements replace declarative intent.
+ * - Per-stage expert runtime lifetimes for local PP composition; each stage
+ *   shares its owners only among that stage's TP participants.
  *
  * @author David Sanftenberg
  * @date January 2026
+ *
+ * Local and global pipeline stages share the original rank-owned prepared
+ * source and PMA handoff. Global topology remains immutable metadata; remote
+ * execution, activation transport and model-context reuse are not impersonated.
  */
 
 #pragma once
 
+#include "../../models/ModelGenerationPolicy.h"
+
 #include "IOrchestrationRunner.h"
+#include "OrchestrationInitializationLifecycle.h"
 #include "RankInitializationLifecycle.h"
+#include "ContinuationRequestGroup.h"
 #include "../mpi_orchestration/IExecutionPlanBuilder.h"
 #include "../local_execution/orchestrators/IInferenceRunner.h"
 #include "../mpi_orchestration/DeviceInventory.h"
@@ -40,6 +52,7 @@
 #include "../../utils/Assertions.h"
 #include "../../utils/MPIContext.h"
 #include "../../utils/Tokenizer.h"
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <atomic>
@@ -53,10 +66,22 @@
 
 namespace llaminar2
 {
+    class GlobalTPContext;
+    struct GlobalPPTopology;
+    class CapturedTransferRankSession;
+    enum class MTPRankParticipation;
+
+    struct MoEOverlayParticipantGraphRunnerConfig;
+    enum class MoEOverlayParticipantGraphOwnership : std::uint8_t;
+    enum class ModelContextPhysicalSealBoundary;
 
     class MoEOverlayResidencyAuthority;
+    class MoEOverlayCPUHostMaintenance;
     class MoEOverlayParticipantResidencyRegistry;
     class MoEOverlayPhysicalResidencyFabric;
+    class MoEOverlayPipelineStageBinding;
+    class MoEPipelinePreparedPlan;
+    class ResolvedRankOrchestration;
     struct MoEOverlayReusableContextSeal;
     class MoEOverlayHostAuthorityDeviceBankPublisher;
     class MoEOverlayParticipantPreparedWaveFactory;
@@ -96,7 +121,8 @@ namespace llaminar2
     std::shared_ptr<MoERoutedExpertPlacementPlan> freezeMoEExpertOverlayPlanForModel(
         IModelContext &model_ctx,
         const std::shared_ptr<MoERoutedExpertPlacementPlan> &plan,
-        const MTPRuntimeConfig &mtp);
+        const MTPRuntimeConfig &mtp,
+        const std::optional<MoERoutedExpertStartupSeedingConfig> &startup_seeding = std::nullopt);
 
     /**
      * @brief Concrete implementation of IOrchestrationRunner
@@ -127,6 +153,7 @@ namespace llaminar2
      */
     class OrchestrationRunner : public IOrchestrationRunner
     {
+        friend class OrchestrationRunnerResolvedAdmissionTestAccess;
     public:
         /**
          * @brief Construct from configuration
@@ -242,8 +269,30 @@ namespace llaminar2
         // IOrchestrationRunner: Lifecycle
         // =====================================================================
 
+        /**
+         * @brief Prepare and publish a complete inference lifetime.
+         * @return Whether model, graph and capture preparation completed.
+         * An admission-only lifetime must be shut down before full preparation.
+         */
         bool initialize() override;
+        /**
+         * @brief Observe the original runner's status for one locally owned global pipeline stage.
+         * @param stage_id Authored global stage identifier.
+         * @return Passive leaf observation, or absence for a nonlocal stage or another runner kind.
+         */
+        std::optional<MoEOptimizationStatus> localPipelineStageOptimizationStatus(int stage_id) const;
+
+        /** @return Borrowed stage preparation authority while initialized; never a reusable context export. */
+        const MoEPipelinePreparedPlan *pipelinePreparedPlanForDiagnostics() const noexcept
+        { return isInitialized() ? moe_pipeline_prepared_plan_.get() : nullptr; }
+
+        /**
+         * @brief Validate admission without publishing inference readiness.
+         * @return Whether planning and memory admission completed successfully.
+         * No prepared-weight retention seal is owed by this lifecycle.
+         */
         bool initializeForDryRun() override;
+        /** @brief Retire exactly the resources owned by the completed preparation kind. */
         void shutdown() override;
 
         // =====================================================================
@@ -265,7 +314,49 @@ namespace llaminar2
         void setDecodeStepTokenBudget(int max_tokens) override;
         bool maybeApplyMoERebalance(uint64_t committed_tokens) override;
         uint64_t moeRuntimeMovementEpoch() const override;
+
+        /** @copydoc IOrchestrationRunner::withMoEOverlayDevicePlacementScope */
+        void withMoEOverlayDevicePlacementScope(const std::function<void()> &body) override;
+
+        /** @copydoc IOrchestrationRunner::withMoEOverlayInferencePlacementScope */
+        MoEOverlayInferencePlacementScopeObservation withMoEOverlayInferencePlacementScope(
+            const std::function<void()> &body) override;
+
         MoEOptimizationStatus moeOptimizationStatus() const override;
+        /** @copydoc IOrchestrationRunner::moeOptimizationMovementTopology */
+        MoEOptimizationMovementTopology moeOptimizationMovementTopology() const override;
+
+        /** @brief One rank-local global pipeline stage's frozen movement metadata. */
+        struct GlobalPipelineStageMovementEntry
+        {
+            int stage_id = -1;
+            int first_layer = -1;
+            int main_last_layer = -1;
+            int routed_last_layer = -1;
+            bool terminal = false;
+            std::vector<GlobalDeviceAddress> participants;
+            MoEOptimizationMovementTopology topology;
+        };
+
+        /**
+         * @brief Gather and strictly seal movement topology across every global pipeline rank.
+         *
+         * Each global stage is published by its canonical owning rank (or first
+         * participating rank for global-TP stages) during cold setup so every rank
+         * holds the complete sealed pipeline topology without weakening
+         * MoEOptimizationStages::seal() or performing hot-path MPI collectives.
+         *
+         * @param global_topology Complete cluster-wide pipeline stage specification.
+         * @param local_stages Frozen stage movement entries physically owned by this rank.
+         * @param mpi_ctx Original all-rank MPI communicator shared by every stage.
+         * @return Sealed pipeline movement topology covering stages 0..S-1.
+         * @throws std::invalid_argument on incomplete, foreign, or contradictory stages.
+         */
+        [[nodiscard]] static MoEOptimizationMovementTopology
+        gatherGlobalMoEPipelineMovementTopology(
+            const GlobalPPTopology &global_topology,
+            const std::vector<GlobalPipelineStageMovementEntry> &local_stages,
+            const IMPIContext &mpi_ctx);
         MoEOptimizationMovementLedger
         moeOptimizationMovementLedger() const override;
 
@@ -289,6 +380,8 @@ namespace llaminar2
         int currentPosition() const override;
         void clearCache() override;
         bool purgePrefixCache() override;
+        /** @copydoc IInferenceRunner::prefixCacheTelemetrySources */
+        PrefixCacheTelemetrySources prefixCacheTelemetrySources() const override;
         void drainCompletedDecodeBoundaryMaintenanceDiagnostics() override;
         /** @return Existing prefix outcome and validated terminal MTP observations. */
         RequestRuntimeSummary requestRuntimeSummary() const override;
@@ -310,6 +403,10 @@ namespace llaminar2
         std::shared_ptr<ITokenizer> tokenizer() const override;
         const std::string &architecture() const override;
         const IModelContext *modelContextForDiagnostics() const override;
+        /** @return Actual immutable topology/model economics with current width strategy. */
+        [[nodiscard]] MTPDepthPolicyScope mtpDepthPolicyScope() const override;
+        /** @return Explicit reason for generic scope, without changing execution policy. */
+        [[nodiscard]] const char *mtpDepthPolicyScopeGenericReason() const override;
 
         /**
          * @brief Return the immutable live ExpertOverlay map for diagnostics.
@@ -330,6 +427,10 @@ namespace llaminar2
 
         void enableSnapshotCapture(const std::string &output_dir = "") override;
         void setSnapshotCaptureFilter(const std::vector<std::string> &keys) override;
+        /** @brief Freeze authored ordinary output demand before plan compilation.
+         * @param capacity Positive diagnostic demand or selected-final-row policy.
+         * @return False after plan compilation/admission/runner creation. */
+        bool setOrdinaryTerminalProjectionCapacity(OrdinaryTerminalProjectionCapacity capacity) override;
         bool setSnapshotMemoryCapacity(
             GraphSnapshotMemoryCapacity capacity) override;
         bool prepareInactiveSnapshotCapture(
@@ -338,6 +439,8 @@ namespace llaminar2
         void disableSnapshotCapture() override;
         void clearSnapshots() override;
         const float *getSnapshot(const std::string &key, size_t &out_size) const override;
+        /** @brief Return the immutable typed snapshot; integer values never enter the float adapter. */
+        SnapshotInfo getSnapshotWithShape(const std::string &key) const override;
         std::vector<std::string> getSnapshotKeys() const override;
 
         // =====================================================================
@@ -363,7 +466,18 @@ namespace llaminar2
         void flushStageTimeline() override;
         void setSamplingParams(const SamplingParams &params) override;
         SamplingParams getSamplingParams() const { return active_sampling_params_; }
-        SamplingParams getRecommendedSamplingParams() const override;
+        /**
+         * @brief Return loaded-model defaults for the request's template reasoning mode.
+         * @param mode Reasoning choice also supplied to prompt rendering.
+         * @return Recommendations prior to explicit per-field request overrides.
+         */
+        SamplingParams getRecommendedSamplingParams(
+            ThinkingMode mode = ThinkingMode::ModelDefault) const override;
+        /** @return The loaded revision's documented reasoning default. */
+        ThinkingMode getDefaultThinkingMode() const override
+        {
+            return model_generation_policy_.defaultThinkingMode();
+        }
         std::string getStopThinkingPrompt() const override;
         ToolCallFormat getToolCallFormat() const override;
 
@@ -424,6 +538,16 @@ namespace llaminar2
          * command so old residency banks retire before terminal evidence.
          */
         void shutdownMPIWorkers() override;
+
+        /**
+         * @brief Terminate a failed coordinated lane through its original rank authority.
+         * @param reason Original failure detail retained in the fatal worker diagnostic.
+         * @note Roots retain ordinary terminal publication. Followers cannot publish
+         * root commands and terminate the original communicator instead.
+         * @throws std::runtime_error For a fatal follower failure under a scripted
+         * MPI context with no live communicator; a real communicator terminates.
+         */
+        void abortMPIWorkers(const std::string& reason) override;
         int coordinatedRootRank() const override
         {
             return mpi_coordinated_root_rank_;
@@ -468,6 +592,7 @@ namespace llaminar2
                     MPIWorkerCommandLifecycle::AcceptingCommands;
             }
             mpi_coordinated_mode_ = enabled;
+            request_state_clean_ = false;
         }
 
         /**
@@ -479,6 +604,9 @@ namespace llaminar2
         void broadcastCommand(MPICommand cmd);
 
     private:
+        /** @brief Once-only shutdown selection and rank-local persistence lifecycle. */
+        enum class PrefixShutdownLifecycle { Pending, Preparing, Ready, Complete };
+        PrefixShutdownLifecycle prefix_shutdown_lifecycle_ = PrefixShutdownLifecycle::Pending;
         // =====================================================================
         // Initialization Helpers
         // =====================================================================
@@ -487,6 +615,17 @@ namespace llaminar2
          * @brief Build execution plan from config
          */
         bool buildExecutionPlan();
+
+        /**
+         * @brief Install one canonical resolved topology and its pre-freeze request identity.
+         * @param resolved Model-aware rank compiler result, before capacity freezing.
+         *
+         * Implicit TP may synthesize the first routed authority during resolution.
+         * The identity must be captured with that exact config/rank-plan install,
+         * then retained while model-aware quotas and placements are frozen later.
+         * Pipeline stages instead contribute their complete aggregate identity.
+         */
+        void installResolvedExecutionPlan(const ResolvedRankOrchestration &resolved);
 
         /**
          * @brief Gather cluster inventory for plan building
@@ -529,27 +668,32 @@ namespace llaminar2
         bool awaitMmapReclaimBeforeRuntimeAllocation();
 
         bool freezeMoEExpertOverlayPlanForLoadedModel();
+        /**
+         * @brief Admit all local MoE pipeline stages and freeze model-owned placements.
+         * @return True after the exact aggregate PMA is published to the weight manager.
+         * Reuse retains the original certificate and never resamples already-owned bytes.
+         */
+        bool freezeMoEPipelinePlanForLoadedModel();
 
         /**
-         * @brief Freeze the MPI scope that owns continuation prefix/KV state.
+         * @brief Gather and seal the complete global pipeline movement topology across ranks.
+         * @return True when single-rank or after all ranks seal stages 0..S-1.
+         */
+        bool publishGlobalMoEPipelineMovementTopology();
+
+        /**
+         * @brief Freeze the one recipient group for prompt and prefix/KV state.
          *
          * Heterogeneous overlays may contain expert-only ranks that follow
          * retained sparse transactions but own no prefix cache.  This setup
-         * phase creates a persistent communicator containing only dense
-         * continuation ranks, before any request enters the hot path.
+         * phase retains the execution plan's continuation ranks before any
+         * request enters the hot path. Prompt distribution and prefix consensus
+         * share this membership; expert-only followers receive neither payload.
          *
          * @return False when the frozen execution plan cannot produce one
          *         valid continuation-state authority set.
          */
-        bool initializeMoEContinuationPrefixCoordination();
-
-        /**
-         * @brief Release an owned continuation-prefix communicator.
-         *
-         * This runs after inference and worker-loop admission have closed.
-         * World and process-local scopes own no communicator and are inert.
-         */
-        void releaseMoEContinuationPrefixCoordination() noexcept;
+        bool initializeContinuationRequestGroup();
 
         /**
          * @brief Create the one process-local RCU authority for a tiered overlay.
@@ -559,24 +703,16 @@ namespace llaminar2
          * double-buffered histogram from the exact owner-map geometry.
          */
         bool initializeMoEExpertOverlayResidencyAuthority();
+        /** @brief Materialize the one original Static CPU expert domain after exact source/PMA setup. */
+        bool initializeCPUExpertShardDomain();
 
         /**
-         * @brief Return whether the frozen authority is a homogeneous GPU tier.
-         *
-         * The authority execution enum deliberately also covers homogeneous
-         * CPU tiers, where host and participant memory are the same domain.
-         * This narrower predicate selects the captured CUDA/ROCm executor and
-         * prevents the host maintenance service from becoming a second writer.
+         * @brief Identify native GPU controllers in one domain or every PP stage.
+         * @return True only for the captured NCCL/RCCL stage implementation.
+         * A heterogeneous pipeline boundary does not change each child
+         * controller's device ownership or introduce a host maintenance writer.
          */
-        /**
-         * @brief Return whether the installed one-domain native GPU controller can own this plan.
-         *
-         * Every all-GPU plan is logically device-resident. This narrower
-         * predicate identifies only the already-composed homogeneous,
-         * single-tier NCCL/RCCL implementation; it must never be used to
-         * choose host authority for another all-GPU topology.
-         */
-        bool usesSingleDomainNativeGpuDeviceResidentMoEOverlayAuthority() const;
+        bool usesNativeGpuStageMoEOverlayAuthority() const;
 
         /**
          * @brief Materialize the topology-selected authority executor.
@@ -716,6 +852,12 @@ namespace llaminar2
             std::string *error = nullptr) noexcept;
 
         /**
+         * @return Physical sealing edge selected by every frozen stage storage contract.
+         * @throws std::logic_error when the exported reuse authority is not owned.
+         */
+        ModelContextPhysicalSealBoundary preparedContextSealBoundary() const;
+
+        /**
          * @brief Restore Dynamic placement and atomically rebind prepared keys.
          * @param error Receives the first protocol or registry failure.
          * @return True when the model context is physically reusable.
@@ -744,6 +886,7 @@ namespace llaminar2
          * @brief Rebind the model registry from a canonical physical seal.
          * @param seal Exact loader-allocation aliases produced after reader drain.
          * @param error Receives missing-bank or atomic replacement diagnostics.
+         * @param residency Exact stage or ordinary registry; null is a fatal scope error.
          * @return True only after every process-local scope is rebound.
          *
          * Published participant banks may still name temporary shadow slots even
@@ -752,7 +895,8 @@ namespace llaminar2
          */
         bool rebindModelRegistryFromReusableContextSeal(
             const MoEOverlayReusableContextSeal &seal,
-            std::string *error = nullptr) noexcept;
+            std::string *error,
+            const std::shared_ptr<MoEOverlayParticipantResidencyRegistry> &residency) noexcept;
 
         /**
          * @brief Validate TP/PP configuration against loaded model
@@ -778,25 +922,24 @@ namespace llaminar2
         bool validateContextLength();
 
         /**
-         * @brief Refresh live GPU capacity in the rank inventory.
+         * @brief Prepare selected GPU workers under their original physical authority.
          *
-         * Discovery-time free memory is valid only before persistent model
-         * allocations begin. A reused ModelContext observes free bytes after
-         * its certified weights and workspace are already resident, so final
-         * admission must replace the stale discovery value with one exact
-         * backend observation before applying retained-allocation credits.
-         * Capacity solving and final memory validation both use this method so
-         * they cannot drift onto different physical-memory authorities.
+         * Every native graph/resource BOM consumes an authenticated prepared
+         * worker, independently of ngram storage policy. Adaptive storage adds
+         * its explicitly authored endpoints to the compute participants. One
+         * source owns their original inventory observations, exact worker
+         * storage and typed opaque commitments before capacity solving.
          *
-         * Every selected context is initialized before any device is sampled;
-         * this preserves a common post-runtime-initialization observation
-         * boundary on backends with process-wide lazy state.
+         * Reuse preserves that source's PMA and generation; it does not adopt
+         * an ordinary worker or replace capacity with a late free-memory sample.
+         * The final admission later consumes the same preparation snapshot.
+         * CPU-only ranks require no native source.
          *
-         * @param devices Rank-local devices participating in the physical plan.
-         * @param purpose Stable diagnostic identity for the observation edge.
-         * @return True after every unique GPU has updated the rank inventory.
+         * @param devices Rank-local compute participants in the physical plan.
+         * @param purpose Stable diagnostic identity for this preparation edge.
+         * @return True after every selected GPU has its original prepared owner.
          */
-        bool refreshRankLocalGPUCapacityObservations(
+        bool prepareRankLocalGPUContexts(
             const std::vector<DeviceId> &devices,
             std::string_view purpose);
 
@@ -857,6 +1000,13 @@ namespace llaminar2
          * @brief Build compute graphs
          */
         bool buildComputeGraph();
+        /**
+         * @brief Project the same original expert graph configuration for either actual owner role.
+         * @param ownership Existing expert-only rank or subordinate same-rank endpoint ownership.
+         * @return Original model/PMA/residency/controller family and exact admitted row bounds.
+         */
+        MoEOverlayParticipantGraphRunnerConfig makeMoEOverlayParticipantConfig(
+            MoEOverlayParticipantGraphOwnership ownership) const;
 
         /**
          * @brief Initialize MPI context if needed
@@ -927,6 +1077,12 @@ namespace llaminar2
          * Consolidates topology, config, model, and preflight info.
          */
         void printStartupBanner(FILE *stream = stderr);
+
+        /** @brief Project MTP participation from installed original transaction owners.
+         * @return Exact pipeline/expert service role, otherwise the full-model MPI participation.
+         * Original GPU stage followers never become vocabulary peers from world size alone.
+         */
+        MTPRankParticipation mtpRankParticipation() const;
 
         bool shouldUseMTPDecode() const;
         /**
@@ -1053,6 +1209,39 @@ namespace llaminar2
             int transaction_base_tokens,
             int committed_rows,
             const char *source);
+        /** @brief Authority which submitted the first transaction of a response window. */
+        enum class DeviceGenerationFirstTransaction
+        {
+            External, ///< Fresh request's externally scheduled captured transaction.
+            AdmissionTicket, ///< Continued response's native ticket-zero retained branch.
+        };
+
+        /**
+         * @brief Detect a hosted adaptive response continuation without observing depth.
+         * @param mtp Immutable active request policy.
+         * @return Whether the next admitted transaction must be selected by native ticket zero.
+         */
+        bool isHostedDynamicMTPContinuation(const MTPRuntimeConfig &mtp) const;
+
+        /**
+         * @brief Validate and publish one scalar controller's immutable terminal ledger.
+         * @param sampling_mode Exact captured sampling law.
+         * @param transaction_base_cached_tokens Scheduler position before admitted work.
+         * @param first_transaction Explicit owner of the first transaction's submission.
+         * @param requested_draft_depth External selected depth; zero for admission-ticket work.
+         * @param initial_transaction_draft_depth External geometry to retire from host draft
+         *        statistics; zero for retained work, whose geometry stays ticket-owned.
+         * @param result Current response object to receive terminal tokens and evidence.
+         * @return Complete response or a fatal controller/ownership/ledger error.
+         */
+        GenerationResult finishScalarDeviceResidentGeneration(
+            DeviceGenerationSamplingMode sampling_mode,
+            int transaction_base_cached_tokens,
+            DeviceGenerationFirstTransaction first_transaction,
+            int requested_draft_depth,
+            int initial_transaction_draft_depth,
+            GenerationResult result);
+
         /**
          * @brief Run and surface one complete native device-generation parent.
          *
@@ -1068,8 +1257,8 @@ namespace llaminar2
          * @param sampling_mode Greedy or stochastic parent topology.
          * @param transaction_base_cached_tokens Scheduler position at entry.
          * @param requested_draft_depth Device-selected first-transaction depth.
-         * @param capture_draft_depth Physical child-family capacity materialized
-         *        by the first transaction.
+         * @param initial_transaction_draft_depth Exact first transaction geometry;
+         *        retained parent capacity is resolved independently from admitted policy.
          * @param result Current decode result to complete with terminal tokens.
          * @return Completed result, or an error suitable for atomic rollback.
          */
@@ -1078,7 +1267,7 @@ namespace llaminar2
             DeviceGenerationSamplingMode sampling_mode,
             int transaction_base_cached_tokens,
             int requested_draft_depth,
-            int capture_draft_depth,
+            int initial_transaction_draft_depth,
             GenerationResult result);
         /**
          * @brief Complete a request batch from one native device-generation parent.
@@ -1132,13 +1321,50 @@ namespace llaminar2
             const char *context,
             std::string *error = nullptr) const;
         void recordMTPDepthZeroBypass();
+        /**
+         * @brief Publish one actual host transaction to its adaptive owner and optional trace.
+         * @param requested_depth Controller-requested draft count.
+         * @param effective_depth Actually attempted draft count after budget admission.
+         * @param accepted_speculative_prefix Actual verifier-accepted prefix.
+         * @param budget_limited Whether this observation is excluded from adaptive samples.
+         * @param rollback Actual host rollback signal.
+         * @param publication Exact committed source output/state/debt/stop witness.
+         */
         void recordMTPDepthObservation(
             int requested_depth,
             int effective_depth,
             int accepted_speculative_prefix,
             bool budget_limited,
-            bool rollback);
+            bool rollback,
+            const MTPPublicationWitness &publication);
         GenerationResult decodeStepMTP();
+        /**
+         * @brief Diagnostic host oracle checking committed MTP prefix state against serial replay.
+         * @param verify_commit_replay_check Whether the opt-in replay check is active.
+         * @param use_ready_logits Whether prefill logits were already ready at step entry.
+         * @param mtp Active request MTP runtime configuration.
+         * @param condition_token Leading condition token for mismatch diagnostics.
+         * @param base_sidecar_position Base shifted-sidecar position at transaction entry.
+         * @param verifier_replay_base_checkpoint Captured pre-commit live prefix checkpoint.
+         * @param path Diagnostic verifier path label.
+         * @param tokens_to_replay Committed token sequence to replay serially.
+         * @param expected_next_token Expected ready next token, or negative if deferred.
+         * @param state_advanced_token_count State-advanced row count, or -1 for full prefix.
+         * @param debug_context Optional diagnostic context string.
+         * @return Error message on mismatch/failure, or std::nullopt on match/skip.
+         */
+        std::optional<std::string> verifyCommittedPrefixReplay(
+            bool verify_commit_replay_check,
+            bool use_ready_logits,
+            const MTPRuntimeConfig &mtp,
+            int32_t condition_token,
+            int base_sidecar_position,
+            const std::optional<PrefixStateSnapshot> &verifier_replay_base_checkpoint,
+            const char *path,
+            const std::vector<int32_t> &tokens_to_replay,
+            int32_t expected_next_token,
+            int state_advanced_token_count = -1,
+            const std::string &debug_context = {});
         void clearBatchedDecodeState();
         /**
          * @brief Open this rank's ExpertOverlay demand bank at request admission.
@@ -1334,9 +1560,11 @@ namespace llaminar2
          * Physical graph and weight identity never enters this value.
          */
         std::optional<MTPRequestPolicy> mtp_request_policy_;
-        /** Requested routed-weight identity captured before model-aware freezing. */
+        /** Requested identity installed with canonical topology, before capacity freezing. */
         std::string requested_routed_weight_authority_identity_;
         RankExecutionPlan plan_;
+        /** Setup-only declaration consumed by the pure rank compiler before child projection. */
+        OrdinaryTerminalProjectionCapacity ordinary_terminal_projection_setup_;
         bool plan_built_{false};
         ClusterInventory cluster_inventory_;
         /** Root-published metadata retained for placement and canonical BOM construction. */
@@ -1346,29 +1574,18 @@ namespace llaminar2
         std::unique_ptr<IExecutionPlanBuilder> plan_builder_;
         std::shared_ptr<IMPIContext> mpi_ctx_;
         std::shared_ptr<IMPIContext> moe_expert_overlay_mpi_ctx_;
-        /**
-         * @brief Typed scope for prefix/KV consensus during request admission.
-         *
-         * `OrchestrationWorld` is the ordinary TP/PP policy.
-         * `ProcessLocalContinuation` means one rank already aggregates every
-         * continuation device. `ContinuationRankGroup` owns an MPI
-         * communicator excluding expert-only followers.
-         */
-        enum class PrefixCoordinationScope : std::uint8_t
-        {
-            OrchestrationWorld,
-            ProcessLocalContinuation,
-            ContinuationRankGroup,
-        };
-        PrefixCoordinationScope prefix_coordination_scope_{
-            PrefixCoordinationScope::OrchestrationWorld};
-        /** Persistent subgroup communicator, owned only in group scope. */
-        MPI_Comm continuation_prefix_comm_{MPI_COMM_NULL};
-        /** Whether this rank owns continuation state in the frozen scope. */
-        bool continuation_prefix_participant_{true};
+        /** Sole request-data membership; owns any retained continuation subgroup. */
+        std::unique_ptr<ContinuationRequestGroup> continuation_request_group_;
         /** Shared route evidence retained by authority and every child graph. */
         std::shared_ptr<DecodeExpertHistogram>
             moe_expert_overlay_decode_histogram_;
+        /**
+         * Exact PP-stage expert owners retained until all child graphs retire.
+         * The ordinary model-wide authority below is never broadcast into this
+         * vector. Stage admission must publish the complete authored order.
+         */
+        std::vector<std::shared_ptr<const MoEOverlayPipelineStageBinding>>
+            moe_pipeline_stage_bindings_;
         /** The only live owner-map publication authority in this process. */
         std::shared_ptr<MoEOverlayResidencyAuthority>
             moe_expert_overlay_residency_authority_;
@@ -1400,8 +1617,12 @@ namespace llaminar2
         std::shared_ptr<MoEOverlayMPIResidencyProposalPublisher>
             moe_expert_overlay_proposal_publisher_;
         /** Sole host background scheduler for durable overlay movement. */
-        std::unique_ptr<MoEOverlayResidencyMaintenanceService>
+        std::shared_ptr<MoEOverlayResidencyMaintenanceService>
             moe_expert_overlay_maintenance_service_;
+        /** Common CPU-only owner also used by exact mutable pipeline stages. */
+        std::shared_ptr<MoEOverlayCPUHostMaintenance> moe_cpu_host_maintenance_;
+        /** Mutable roots restore before child retirement; final proof follows retirement. */
+        bool model_context_pipeline_host_restored_ = false;
         /** Lock-free live inference interval boundary used only when armed. */
         std::shared_ptr<MoEOverlayInferenceInterferenceProbe>
             moe_expert_overlay_interference_probe_;
@@ -1434,6 +1655,12 @@ namespace llaminar2
          */
         std::shared_ptr<MoEOverlayNodeLocalDeviceControllerFabric>
             moe_overlay_device_controller_fabric_;
+        /** Host submission intent only: the actual parent epoch/lease lives on device. */
+        enum class FiniteDevicePlacementSubmission { Inactive, PendingArm, Armed };
+        FiniteDevicePlacementSubmission finite_device_placement_submission_=
+            FiniteDevicePlacementSubmission::Inactive;
+        /** @brief Arm after public reset, before any new original source/follower launch. */
+        void ensureFiniteDevicePlacementArmed();
         /** Retained group-root graphs on dedicated controller streams. */
         std::unique_ptr<MoEOverlayDeviceControllerGraphService>
             moe_overlay_device_controller_graph_service_;
@@ -1496,6 +1723,20 @@ namespace llaminar2
         /** Sole physical-memory proof selected for this runner's overlay. */
         std::shared_ptr<const MoEOverlayResolvedCapacityPlan>
             moe_expert_overlay_memory_admission_;
+        /** Compiled immutable stage topology retained through live model admission. */
+        std::shared_ptr<const ResolvedRankOrchestration> moe_pipeline_topology_;
+        /** Exact initial stage placements and their joint model-owned admission. */
+        std::shared_ptr<const MoEPipelinePreparedPlan> moe_pipeline_prepared_plan_;
+        /** Complete sealed movement topology across all global pipeline stages (cold setup). */
+        std::optional<MoEOptimizationMovementTopology> global_pipeline_movement_topology_;
+        /**
+         * True after a complete request-boundary clearCache() when no request-state
+         * mutation or coordinated-mode transition has occurred since. Allows a
+         * redundant back-to-back entry clearCache() (e.g. immediately following a
+         * previous request's RAII exit cleanup) to avoid duplicating MPI barriers
+         * and GPU state scrubs while preserving strict host resets.
+         */
+        bool request_state_clean_ = false;
         /**
          * Sole topology-wide CPU/GPU admission proof for this runner.
          *
@@ -1505,6 +1746,8 @@ namespace llaminar2
          */
         std::shared_ptr<const PhysicalMemoryPlanAdmissionCertificate>
             physical_memory_admission_;
+        /** Original source created by this runner before model publication; borrowed/exported sources are never adopted here. */
+        std::shared_ptr<NativeContextPreparation> created_native_context_source_;
         /** Rank-bound admission and live-allocation authority. */
         std::shared_ptr<PhysicalMemoryAuthority>
             physical_memory_authority_;
@@ -1537,9 +1780,14 @@ namespace llaminar2
         bool model_context_reuse_seal_succeeded_{true};
         /** First terminal seal failure retained until contract invalidation. */
         std::string model_context_reuse_seal_error_;
+        std::shared_ptr<GlobalTPContext> cpu_expert_shard_ctx_; ///< Original declared CPU expert-domain owner; explicit terminal retirement before arena/PMA release.
         std::unique_ptr<ILocalTPContext> local_tp_ctx_;
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> pipeline_stage_local_tp_ctxs_;
         std::unique_ptr<ILocalPPContext> local_pp_ctx_;
 
+        // The original all-rank channel session encloses runner/graph/alias
+        // destruction; explicit shutdown closes peer mappings before PMA release.
+        std::shared_ptr<CapturedTransferRankSession> rank_pipeline_transfer_session_;
         // Execution infrastructure
         std::unique_ptr<IInferenceRunner> runner_;
 
@@ -1607,8 +1855,8 @@ namespace llaminar2
          */
         mutable std::unordered_map<std::string, std::vector<float>> snapshot_combined_cache_;
 
-        // Status
-        std::atomic<bool> initialized_{false};
+        /** Admission-only completion never grants inference or prepared-retention ownership. */
+        OrchestrationInitializationLifecycle initialization_lifecycle_;
         std::string last_error_;
         mutable std::mutex error_mutex_;
         /** Serializes the idempotent application-startup preparation boundary. */
@@ -1618,9 +1866,9 @@ namespace llaminar2
         std::vector<int32_t> stop_tokens_;
         Sampler sampler_;
         SamplingParams active_sampling_params_;                         // Current sampling params for decodeStep()
-        /** Immutable ordinary request seeds, retained across budget continuations. */
-        std::optional<GenerationRequestSeeds> ordinary_generation_seeds_;
-        SamplingParams recommended_sampling_params_;                    // Model-specific defaults
+        /** Immutable request entropy for ordinary/MTP draws, retained across budget continuations. */
+        std::optional<GenerationRequestSeeds> generation_request_seeds_;
+        ModelGenerationPolicy model_generation_policy_;              ///< Loaded revision's mode-specific defaults.
         std::string stop_thinking_prompt_;                              // Model-specific stop-thinking prompt
         ToolCallFormat tool_call_format_{ToolCallFormat::HERMES_2_PRO}; // Model-specific tool call format
         int32_t last_token_{0};                                         // Last token for decode step
@@ -1660,10 +1908,17 @@ namespace llaminar2
             SamplingParams sampling_params;
             std::optional<DeviceResidentLogicalSequenceStateHandle>
                 resident_state;
+            enum class Origin : uint8_t
+            {
+                VerifierOrGenerationTerminal = 0,
+                DeferredBudgetOneDirectEmit = 1,
+            };
+
             sampling_math::DeviceGenerationLeadingRowDisposition
                 response_disposition =
                     sampling_math::DeviceGenerationLeadingRowDisposition::
                         PendingResponse;
+            Origin origin = Origin::VerifierOrGenerationTerminal;
 
             /**
              * @brief Construct a host-visible ready condition.
@@ -1686,6 +1941,7 @@ namespace llaminar2
                         sampling_math::
                             DeviceGenerationLeadingRowDisposition::
                                 PendingResponse,
+                    .origin = Origin::VerifierOrGenerationTerminal,
                 };
             }
 
@@ -1695,12 +1951,16 @@ namespace llaminar2
              * @param resident Exact terminal mailbox retained by the GPU.
              * @param disposition Whether the retained row is still owed to the
              *        response or was emitted by the preceding controller.
+             * @param condition_origin Whether this continuation came from a
+             *        completed verifier/generation loop or a deferred
+             *        budget-one direct emit.
              */
             [[nodiscard]] static ReadyMTPCondition deviceResident(
                 const SamplingParams &params,
                 DeviceResidentLogicalSequenceStateHandle resident,
                 sampling_math::DeviceGenerationLeadingRowDisposition
-                    disposition)
+                    disposition,
+                Origin condition_origin = Origin::VerifierOrGenerationTerminal)
             {
                 return ReadyMTPCondition{
                     .authority = Authority::DeviceResident,
@@ -1708,6 +1968,7 @@ namespace llaminar2
                     .sampling_params = params,
                     .resident_state = std::move(resident),
                     .response_disposition = disposition,
+                    .origin = condition_origin,
                 };
             }
 
@@ -1721,6 +1982,7 @@ namespace llaminar2
                 case Authority::HostVisible:
                     return host_token.has_value() && *host_token >= 0 &&
                            resident_valid &&
+                           origin == Origin::VerifierOrGenerationTerminal &&
                            response_disposition ==
                                sampling_math::
                                    DeviceGenerationLeadingRowDisposition::
@@ -1731,7 +1993,9 @@ namespace llaminar2
                            resident_state->coversRequest(0) &&
                            sampling_math::
                                valid_device_generation_leading_row_disposition(
-                                   response_disposition);
+                                   response_disposition) &&
+                           (origin != Origin::DeferredBudgetOneDirectEmit ||
+                            wasAlreadyEmitted());
                 }
                 return false;
             }
@@ -1748,6 +2012,12 @@ namespace llaminar2
                 return response_disposition ==
                        sampling_math::DeviceGenerationLeadingRowDisposition::
                            AlreadyEmitted;
+            }
+
+            /** @return true when a prior budget-one direct emit deferred its commit. */
+            [[nodiscard]] bool isDeferredBudgetOneDirectEmit() const noexcept
+            {
+                return origin == Origin::DeferredBudgetOneDirectEmit;
             }
         };
 
@@ -1815,6 +2085,17 @@ namespace llaminar2
          * hidden state, and publication metadata remain device-owned.
          */
         std::optional<int> decode_transaction_planning_position_;
+        /** One immutable CPU/composed response admission; never a progress counter. */
+        std::optional<DeviceGenerationAdmissionRequest> host_sparse_query_admission_;
+        /**
+         * @brief Build host response metadata from the existing budget and host position authority.
+         * @param budget Existing caller response budget, or zero for existing context remainder.
+         * @param forward_only Explicit one-target-row forced transaction on either backend.
+         * @return No new admission for a resident path or nested host response.
+         * @throws std::invalid_argument When the existing boundary has invalid geometry.
+         */
+        std::optional<DeviceGenerationAdmissionRequest> hostSparseQueryAdmission(int budget, bool forward_only = false) const;
+
         /**
          * @brief Typed scheduler lifecycle for the resident generation controller.
          *
@@ -1838,6 +2119,8 @@ namespace llaminar2
                 Inactive,
                 /** A live request awaits a positive caller response budget. */
                 AwaitingBudget,
+                /** A published window awaits another budget in the same request. */
+                AwaitingContinuationBudget,
                 /** One resident controller owns the recorded response budget. */
                 ControllerActive,
             };
@@ -1878,7 +2161,7 @@ namespace llaminar2
              */
             [[nodiscard]] bool admitController(int token_budget) noexcept
             {
-                if (phase != Phase::AwaitingBudget ||
+                if (!awaitsAdmission() ||
                     admitted_token_budget != 0 || token_budget <= 0)
                 {
                     return false;
@@ -1907,15 +2190,50 @@ namespace llaminar2
                 }
                 phase = request_complete
                             ? Phase::Inactive
-                            : Phase::AwaitingBudget;
+                            : Phase::AwaitingContinuationBudget;
                 admitted_token_budget = 0;
+                return true;
+            }
+
+            /**
+             * @brief Open a fresh ordinary response after a completed sampler-free model row.
+             * @return True only at an already-open zero-budget admission boundary.
+             *
+             * A forced ordinary token first consumes its prior emitted condition.
+             * Pipeline ForwardOnly owns that no-response transaction and replaces
+             * the original ordinary controller row with its own policy. A later
+             * response must therefore initialize its ordinary policy freshly;
+             * ContinueResponse may preserve only an unchanged controller policy.
+             * This edge neither resets request/KV/history nor invents prefill,
+             * and it cannot reopen a stopped or active controller. The caller
+             * invokes it only after the actual model-only forward succeeds.
+             */
+            [[nodiscard]] bool reopenAfterOrdinaryForwardOnly() noexcept
+            {
+                if (!awaitsAdmission() || admitted_token_budget != 0)
+                    return false;
+                phase = Phase::AwaitingBudget;
                 return true;
             }
 
             /** @return true when the next grouped decode must admit a controller. */
             [[nodiscard]] bool awaitsAdmission() const noexcept
             {
-                return phase == Phase::AwaitingBudget;
+                return phase == Phase::AwaitingBudget || phase == Phase::AwaitingContinuationBudget;
+            }
+
+            /**
+             * @brief Name the only legal initialization for this admission edge.
+             * @return Fresh initialization after prefill, otherwise continuation.
+             * @throws std::logic_error when no budget admission is currently open.
+             */
+            [[nodiscard]] sampling_math::DeviceGenerationAdmissionKind admissionKind() const
+            {
+                if (!awaitsAdmission())
+                    throw std::logic_error("Device-generation admission kind requires an open budget boundary");
+                return phase == Phase::AwaitingBudget
+                    ? sampling_math::DeviceGenerationAdmissionKind::NewRequest
+                    : sampling_math::DeviceGenerationAdmissionKind::ContinueResponse;
             }
 
             /** @return true while exactly one resident controller is active. */
@@ -2019,6 +2337,9 @@ namespace llaminar2
             MPIWorkerCommandLifecycle::AcceptingCommands};
         std::shared_ptr<ITokenizer> tokenizer_;
         MTPStats mtp_stats_;
+        /** Frozen setup metadata; request reset does not change geometry or ownership. */
+        MTPDepthPolicyScope mtp_depth_policy_scope_geometry_;
+        const char *mtp_depth_policy_scope_generic_reason_ = "model_free";
         std::unique_ptr<MTPDepthController> mtp_depth_controller_;
         PrefillChunkStats prefill_chunk_stats_;
         PrefixCacheRequestSummary prefix_request_summary_;

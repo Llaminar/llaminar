@@ -1,13 +1,25 @@
 /**
  * @file MoERuntimeTable.cpp
  * @brief Stable graph-facing MoE placement runtime tables.
+ *
+ * Captured model bindings and mutable placement have separate lifetimes.
+ * Projection-distributed tables retain immutable down slices while ordinary
+ * placement banks publish only gate/up payloads. Portable request restore
+ * rehydrates the declared family without rebinding model-owned graph weights.
+ * GPU F-shard tables retain closed source geometry without pinning an initial
+ * execution bank. Live cohort targets replace scalar ownership/replica masks.
  */
 
 #include "MoERuntimeTable.h"
+#include "MoEIntermediateShardDescriptorDeclaration.h"
 
 #include "DecodeExpertHistogram.h"
 #include "DeviceMoEOverlayEpochArena.h"
 #include "MoEOverlayEconomyCalibrationPlanner.h"
+#include "MoEOverlayFixedDownProjectionBank.h"
+#include "MoEOverlayParticipantResidency.h"
+#include "MoEExpertOverlayPreparationPlan.h"
+#include "MoEExpertShardCohort.h"
 #include "../../backends/BackendManager.h"
 #include "../../utils/Logger.h"
 #include "../../utils/PerfStatsCollector.h"
@@ -28,9 +40,10 @@ namespace llaminar2
 {
     namespace
     {
-        bool descriptorReady(const DeviceMoEExpertDescriptor &desc)
+        /** @brief Require the exact graph-declared family, never an accidental partial FFN. */
+        bool descriptorReady(const DeviceMoEExpertDescriptor &desc, DeviceMoEProjectionSet projections)
         {
-            return desc.weightsReady();
+            return desc.projection_set == projections && desc.movableWeightsReady();
         }
 
         uint32_t portableMoEExpertFlags(uint32_t flags) noexcept
@@ -88,6 +101,7 @@ namespace llaminar2
 
                 if (saved.logical_expert_id != live_logical_expert ||
                     saved.owner_participant != live.owner_participant ||
+                    saved.overlay_route_participant != bank.overlay_route_participant[expert] ||
                     saved.local_compute !=
                         (bank.local_compute_mask[expert] != 0u ? 1u : 0u) ||
                     saved.replica_role != bank.replica_role[expert] ||
@@ -465,6 +479,10 @@ namespace llaminar2
         {
             if (!update.resident_participant_mask.empty())
                 return update.resident_participant_mask[expert];
+            // A fragment is one member of a cohort, not a whole-expert replica.
+            // Its immutable family and acquired target replace the finite mask.
+            if (update.experts[expert].projection_set == DeviceMoEProjectionSet::IntermediateShard)
+                return 0u;
             return synthesizedResidentParticipantMask(update, expert);
         }
 
@@ -641,14 +659,15 @@ namespace llaminar2
         bool findReadyDescriptorForExpertInBank(const DeviceMoEPlacementBank &bank,
                                                 uint32_t expert,
                                                 int32_t expected_local_slot,
-                                                DeviceMoEExpertDescriptor &out) noexcept
+                                                DeviceMoEExpertDescriptor &out,
+                                                DeviceMoEProjectionSet projections) noexcept
         {
             if (expert >= bank.expert_count || expert >= kDeviceMoEMaxExperts)
                 return false;
             const auto &candidate = bank.experts[expert];
             if (candidate.logical_expert_id != static_cast<int32_t>(expert) ||
                 (expected_local_slot >= 0 && candidate.local_slot != expected_local_slot) ||
-                !descriptorReady(candidate))
+                !descriptorReady(candidate, projections))
             {
                 return false;
             }
@@ -659,11 +678,12 @@ namespace llaminar2
         bool findReadyDescriptorForExpert(const DeviceMoELayerRuntime &state,
                                           uint32_t expert,
                                           int32_t expected_local_slot,
-                                          DeviceMoEExpertDescriptor &out) noexcept
+                                          DeviceMoEExpertDescriptor &out,
+                                          DeviceMoEProjectionSet projections) noexcept
         {
             if (state.active_bank <= 1u &&
                 findReadyDescriptorForExpertInBank(
-                    state.banks[state.active_bank], expert, expected_local_slot, out))
+                    state.banks[state.active_bank], expert, expected_local_slot, out, projections))
             {
                 return true;
             }
@@ -672,7 +692,7 @@ namespace llaminar2
                 if (bank_idx == state.active_bank)
                     continue;
                 if (findReadyDescriptorForExpertInBank(
-                        state.banks[bank_idx], expert, expected_local_slot, out))
+                        state.banks[bank_idx], expert, expected_local_slot, out, projections))
                 {
                     return true;
                 }
@@ -686,16 +706,17 @@ namespace llaminar2
          * The restore path will add placement flags such as LocalCompute after it
          * binds the payload descriptor, so this check intentionally focuses on the
          * pointer-bearing contract: the descriptor must name the requested expert,
-         * have complete gate/up/down payloads, and match the stable local slot
+         * have the graph's exact movable payload family, and match the stable local slot
          * recorded in the portable blob when that slot is known.
          */
         bool descriptorMatchesPortableLocalClaim(const DeviceMoEExpertDescriptor &desc,
                                                  int expert,
-                                                 int32_t expected_local_slot) noexcept
+                                                 int32_t expected_local_slot,
+                                                 DeviceMoEProjectionSet projections) noexcept
         {
             return desc.logical_expert_id == static_cast<int32_t>(expert) &&
                    (expected_local_slot < 0 || desc.local_slot == expected_local_slot) &&
-                   descriptorReady(desc);
+                   descriptorReady(desc, projections);
         }
 
         /**
@@ -781,7 +802,7 @@ namespace llaminar2
             auto &descriptor = update.experts[static_cast<size_t>(expert)];
             if (descriptor.logical_expert_id != static_cast<int32_t>(expert) ||
                 descriptor.local_slot < 0 ||
-                !descriptorReady(descriptor) ||
+                !descriptorReady(descriptor, DeviceMoEProjectionSet::CompleteExpert) ||
                 !hasMoEExpertFlag(descriptor.flags, DeviceMoEExpertFlags::Valid) ||
                 !hasMoEExpertFlag(descriptor.flags, DeviceMoEExpertFlags::Resident) ||
                 !hasMoEExpertFlag(descriptor.flags, DeviceMoEExpertFlags::LocalCompute))
@@ -866,9 +887,65 @@ namespace llaminar2
             "[DeviceMoESerialRouteScratchArena] free");
     }
 
+    size_t DeviceMoESerialRouteScratchArena::plannedAllocationBytes(const Config& config)
+    {
+        if(!config.device_id.is_gpu() || config.num_experts<=0 ||
+           config.num_experts>int(kDeviceMoEMaxExperts) || config.top_k<=0 ||
+           config.top_k>int(kDeviceMoEMaxTopK) || config.token_capacity<=0)
+            throw std::invalid_argument("MoE route scratch quote requires its original valid geometry");
+        DeviceMoEPrefillRouteScratchBindings planned;
+        planned.route_capacity=checkedRouteCapacity(config.token_capacity,config.top_k);
+        planned.expert_capacity=uint32_t(config.num_experts);
+        planned.llep_plan_capacity=uint32_t(config.num_experts)*kDeviceMoEMaxParticipants;
+        return prefillRouteScratchBindingBytes(planned);
+    }
+
+    DeviceMoERuntimeTable::PreparedServiceStorageGeometry
+    DeviceMoERuntimeTable::preparedFragmentServiceStorageGeometry(DeviceId device,int experts,int rows)
+    {
+        const auto route=DeviceMoESerialRouteScratchArena::plannedAllocationBytes({device,experts,1,rows});
+        constexpr size_t templates=kStateTemplateCopies*sizeof(DeviceMoELayerRuntime);
+        return {sizeof(DeviceMoERuntimeTable)+templates+2u*sizeof(uint8_t)+
+                    sizeof(DeviceMoEPrefillRouteScratchBindings)+
+                    sizeof(std::shared_ptr<const MoEOverlayFragmentFamily>),
+                templates+route};
+    }
+
     size_t DeviceMoESerialRouteScratchArena::allocationBytes() const noexcept
     {
         return prefillRouteScratchBindingBytes(bindings_);
+    }
+
+    DeviceMoEIntermediateShardBinding DeviceMoEIntermediateShardBinding::fromOriginalFamily(
+        const MoEOverlayFragmentFamily &family)
+    {
+        const auto &preparation = family.preparation();
+        const auto &cohort = family.cohort();
+        if (!family.model().value || !preparation || !preparation->jointOwnerMap() || !cohort ||
+            family.participantIndex() >= cohort->participants().size())
+            throw std::invalid_argument("GPU fragment binding requires the original prepared family");
+        const auto &member = cohort->participants()[family.participantIndex()];
+        const auto *original = preparation->jointOwnerMap()->participantForId(member.participant_id);
+        const auto &ownership = cohort->ownership(family.participantIndex());
+        const auto &geometry = ownership.geometry();
+        const auto source = original ? preparation->shardSourceFor(cohort->source().layer_idx, *original)
+                                     : nullptr;
+        if (!original || !original->device.is_gpu() || !member.address.isGPU() ||
+            original->address != member.address || original->world_rank != member.world_rank ||
+            !source || source->cohort() != cohort || source->cohort().owner_before(cohort) ||
+            cohort.owner_before(source->cohort()) || source->participantIndex() != family.participantIndex() ||
+            source->ownership() != ownership || geometry.experts <= 0 ||
+            geometry.experts > static_cast<int>(moe_runtime_abi::kMaxExperts))
+            throw std::invalid_argument("GPU fragment binding changed its original source/member geometry");
+        const auto &interval = ownership.intermediateIntervals()[family.participantIndex()];
+        DeviceMoEIntermediateShardBinding result;
+        result.target_ = MoEOverlayJointRouteTarget::fromOriginalCohort(
+            geometry.experts, member.participant_id, cohort->source().layer_idx, original->tier_idx);
+        result.model_columns_ = geometry.model_columns;
+        result.intermediate_columns_ = geometry.intermediate_columns;
+        result.first_intermediate_column_ = interval.first_column;
+        result.local_intermediate_columns_ = interval.columns;
+        return result;
     }
 
     DeviceMoERuntimeTable::DeviceMoERuntimeTable(Config config)
@@ -890,12 +967,15 @@ namespace llaminar2
               std::move(config.serial_route_scratch_arena)),
           overlay_epoch_arena_(std::move(config.overlay_epoch_arena)),
           overlay_epoch_ticket_slot_(config.overlay_epoch_ticket_slot),
-          overlay_placement_source_(config.overlay_placement_source)
+          overlay_placement_source_(config.overlay_placement_source),
+          fixed_down_banks_(std::move(config.fixed_down_banks)),
+          first_model_layer_(config.first_model_layer)
     {
         if (!device_id_.is_valid())
             throw std::invalid_argument("[MoERuntimeTable] device_id must be valid");
-        if (num_layers_ <= 0)
-            throw std::invalid_argument("[MoERuntimeTable] num_layers must be positive");
+        if (num_layers_ <= 0 || first_model_layer_ < 0 ||
+            num_layers_ > std::numeric_limits<int>::max() - first_model_layer_)
+            throw std::invalid_argument("[MoERuntimeTable] requires a positive, non-overflowing owned model-layer interval");
         if (num_experts_ <= 0 || num_experts_ > static_cast<int>(kDeviceMoEMaxExperts))
             throw std::invalid_argument("[MoERuntimeTable] num_experts must be in [1, " +
                                         std::to_string(kDeviceMoEMaxExperts) + "]");
@@ -904,6 +984,50 @@ namespace llaminar2
                                         std::to_string(kDeviceMoEMaxTopK) + "]");
         if (mirror_to_device_ && !device_id_.is_gpu())
             throw std::runtime_error("[MoERuntimeTable] device mirroring requires a GPU device");
+        if (!config.fragment_families.empty())
+        {
+            if (!device_id_.is_gpu() || !fixed_down_banks_.empty() ||
+                config.fragment_families.size() != static_cast<size_t>(num_layers_))
+                throw std::invalid_argument("[MoERuntimeTable] fragment execution requires one original GPU family per layer and no fixed down bank");
+            fragment_descriptor_declarations_.reserve(num_layers_);
+            for (int row = 0; row < num_layers_; ++row)
+            {
+                const auto &family = config.fragment_families[row];
+                if (!family)
+                    throw std::invalid_argument("[MoERuntimeTable] fragment family is absent");
+                auto declaration = MoEIntermediateShardDescriptorDeclaration::fromOriginalFamily(family);
+                const auto &cohort = *family->cohort();
+                const auto &member = cohort.participants()[family->participantIndex()];
+                const auto *original = family->preparation()->jointOwnerMap()->participantForId(member.participant_id);
+                const auto &first = *config.fragment_families.front();
+                const auto &first_member = first.cohort()->participants()[first.participantIndex()];
+                if (original->device != device_id_ || cohort.source().layer_idx != firstModelLayer() + row ||
+                    cohort.ownership(family->participantIndex()).geometry().experts != num_experts_ ||
+                    family->model() != first.model() || family->preparation() != first.preparation() ||
+                    family->preparation().owner_before(first.preparation()) ||
+                    first.preparation().owner_before(family->preparation()) ||
+                    member != first_member || family->participantIndex() != first.participantIndex() ||
+                    !std::ranges::equal(cohort.participants(), first.cohort()->participants()))
+                    throw std::invalid_argument("[MoERuntimeTable] fragment families changed original model/layer/member identity");
+                fragment_descriptor_declarations_.push_back(std::move(declaration));
+            }
+        }
+        if (!fixed_down_banks_.empty())
+        {
+            if (!device_id_.is_gpu() || fixed_down_banks_.size() != static_cast<size_t>(num_layers_))
+                throw std::invalid_argument("[MoERuntimeTable] projected execution requires every GPU layer's fixed down bank");
+            for (int layer = 0; layer < num_layers_; ++layer)
+            {
+                const auto &bank = fixed_down_banks_[static_cast<size_t>(layer)];
+                if (!bank || bank->device() != device_id_ || bank->layer() != firstModelLayer() + layer ||
+                    bank->ownership().geometry().experts != num_experts_ ||
+                    bank->ownership().movableProjections() != DeviceMoEProjectionSet::GateUp ||
+                    (layer > 0 && (bank->participantId() != fixed_down_banks_.front()->participantId() ||
+                        bank->ownership().participant() != fixed_down_banks_.front()->ownership().participant() ||
+                        bank->ownership().participants() != fixed_down_banks_.front()->ownership().participants())))
+                    throw std::invalid_argument("[MoERuntimeTable] fixed down banks disagree with the table's source/participant geometry");
+            }
+        }
         if (grouped_verifier_histogram_publication_ !=
                 GroupedVerifierHistogramPublicationMode::Disabled &&
             !mirror_to_device_)
@@ -937,8 +1061,12 @@ namespace llaminar2
             break;
         case MoEOverlayServiceTelemetryCoverage::CatalogStratifiedSample:
             if (!overlay_service_telemetry_catalog_ ||
-                overlay_service_telemetry_catalog_->layerCount() <
-                    static_cast<std::size_t>(num_layers_))
+                overlay_service_telemetry_catalog_->firstModelLayer() > firstModelLayer() ||
+                overlay_service_telemetry_catalog_->firstModelLayer() +
+                        static_cast<int>(overlay_service_telemetry_catalog_->layerCount()) < endModelLayer() ||
+                (!overlay_placement_source_ &&
+                    (overlay_service_telemetry_catalog_->firstModelLayer() != firstModelLayer() ||
+                     overlay_service_telemetry_catalog_->layerCount() != static_cast<std::size_t>(num_layers_))))
             {
                 throw std::invalid_argument(
                     "[MoERuntimeTable] stratified service telemetry requires a catalog covering every runtime layer");
@@ -968,7 +1096,7 @@ namespace llaminar2
             }
             if (serial_route_scratch_arena_->deviceId() != device_id_ ||
                 serial_route_scratch_arena_->expertCount() != num_experts_ ||
-                serial_route_scratch_arena_->topK() != top_k_)
+                serial_route_scratch_arena_->topK() < top_k_)
             {
                 throw std::invalid_argument(
                     "[MoERuntimeTable] serial route scratch arena shape/device "
@@ -1033,6 +1161,27 @@ namespace llaminar2
         }
         if (overlay_placement_source_)
         {
+            if (movableProjections() != overlay_placement_source_->movableProjections())
+                throw std::invalid_argument("[MoERuntimeTable] child and canonical table cannot change movable projection family");
+            if (overlay_placement_source_->firstModelLayer() > firstModelLayer() ||
+                overlay_placement_source_->endModelLayer() < endModelLayer())
+                throw std::invalid_argument("[MoERuntimeTable] child interval is outside its canonical placement source");
+            for (int layer = 0; !fixed_down_banks_.empty() && layer < num_layers_; ++layer)
+            {
+                const auto *source = overlay_placement_source_->fixedDownProjectionBank(firstModelLayer() + layer);
+                if (!source || !fixed_down_banks_[static_cast<size_t>(layer)]->sameIdentity(*source))
+                    throw std::invalid_argument("[MoERuntimeTable] child and canonical table require identical fixed down bindings");
+            }
+            for (int layer = 0; !fragment_descriptor_declarations_.empty() && layer < num_layers_; ++layer)
+            {
+                const auto *source = overlay_placement_source_->fragmentFamily(firstModelLayer() + layer);
+                const auto &family = *fragment_descriptor_declarations_[layer].originalFamily();
+                if (!source || family.model() != source->model() ||
+                    family.preparation() != source->preparation() || family.cohort() != source->cohort() ||
+                    family.cohort().owner_before(source->cohort()) || source->cohort().owner_before(family.cohort()) ||
+                    family.participantIndex() != source->participantIndex())
+                    throw std::invalid_argument("[MoERuntimeTable] child and canonical table require the same original fragment family");
+            }
             if (grouped_verifier_histogram_publication_ !=
                 GroupedVerifierHistogramPublicationMode::Disabled)
             {
@@ -1044,7 +1193,7 @@ namespace llaminar2
                 overlay_placement_source_->deviceId() != device_id_ ||
                 overlay_placement_source_->layerCount() < num_layers_ ||
                 overlay_placement_source_->expertCount() != num_experts_ ||
-                overlay_placement_source_->topK() != top_k_ ||
+                overlay_placement_source_->topK() < top_k_ ||
                 !overlay_placement_source_->usesOverlayEpochTicket() ||
                 overlay_placement_source_->overlayEpochTicket() !=
                     overlayEpochTicket() ||
@@ -1070,10 +1219,10 @@ namespace llaminar2
         (void)checkedRouteCapacity(deferred_verifier_token_capacity_, top_k_);
 
         host_layers_.resize(static_cast<size_t>(num_layers_));
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            auto &state = host_layers_[static_cast<size_t>(layer_idx)];
-            resetLayer(state);
+            auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
+            resetLayer(state, layer_idx);
             if (overlay_placement_source_)
             {
                 state.overlay_placement_banks =
@@ -1102,7 +1251,7 @@ namespace llaminar2
                 }
                 if (serial_route_scratch_arena_)
                 {
-                    for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+                    for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
                     {
                         bindPrefillRouteScratchToLayer(
                             layer_idx,
@@ -1112,7 +1261,7 @@ namespace llaminar2
                 else if (prefill_token_capacity_ > 0)
                 {
                     prefill_route_scratch_.resize(host_layers_.size());
-                    for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+                    for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
                         allocatePrefillRouteScratchForLayer(layer_idx, prefill_token_capacity_);
                 }
                 if (deferred_verifier_token_capacity_ > 0)
@@ -1157,24 +1306,28 @@ namespace llaminar2
     {
         validateLayerIndex(layer_idx);
         if (mirror_to_device_)
-            return device_layers_ + layer_idx;
-        return host_layers_.data() + layer_idx;
+            return device_layers_ + storageIndexForModelLayer(layer_idx);
+        return host_layers_.data() + storageIndexForModelLayer(layer_idx);
     }
 
     DeviceMoEOverlayServiceTelemetryCell *
     DeviceMoERuntimeTable::deviceOverlayServiceTelemetry() const noexcept
     {
-        return overlay_placement_source_
-                   ? overlay_placement_source_
-                         ->deviceOverlayServiceTelemetry()
-                   : device_overlay_service_telemetry_;
+        if (!overlay_placement_source_)
+            return device_overlay_service_telemetry_;
+        auto *const base = overlay_placement_source_->deviceOverlayServiceTelemetry();
+        // A child exposes its own compact interval within the parent's single
+        // telemetry allocation. Its public layer lookups still use global IDs.
+        return base ? base + static_cast<std::size_t>(
+            firstModelLayer() - overlay_placement_source_->firstModelLayer()) *
+                kDeviceMoEOverlayServicePhaseCount : nullptr;
     }
 
     DeviceMoEOverlayServiceTelemetrySample *
     DeviceMoERuntimeTable::deviceOverlayServiceTelemetrySample(
         int layer_idx) const noexcept
     {
-        if (layer_idx < 0 || layer_idx >= num_layers_)
+        if (!containsModelLayer(layer_idx))
             return nullptr;
         if (overlay_placement_source_)
         {
@@ -1182,7 +1335,7 @@ namespace llaminar2
                 ->deviceOverlayServiceTelemetrySample(layer_idx);
         }
         return device_overlay_service_samples_
-                   ? device_overlay_service_samples_ + layer_idx
+                   ? device_overlay_service_samples_ + storageIndexForModelLayer(layer_idx)
                    : nullptr;
     }
 
@@ -1190,7 +1343,7 @@ namespace llaminar2
         collectsDeviceOverlayServiceTelemetryForLayer(
             int layer_idx) const noexcept
     {
-        if (layer_idx < 0 || layer_idx >= num_layers_)
+        if (!containsModelLayer(layer_idx))
             return false;
         if (overlay_placement_source_)
         {
@@ -1214,13 +1367,13 @@ namespace llaminar2
     DeviceMoELayerRuntime &DeviceMoERuntimeTable::hostLayerState(int layer_idx)
     {
         validateLayerIndex(layer_idx);
-        return host_layers_[static_cast<size_t>(layer_idx)];
+        return host_layers_[storageIndexForModelLayer(layer_idx)];
     }
 
     const DeviceMoELayerRuntime &DeviceMoERuntimeTable::hostLayerState(int layer_idx) const
     {
         validateLayerIndex(layer_idx);
-        return host_layers_[static_cast<size_t>(layer_idx)];
+        return host_layers_[storageIndexForModelLayer(layer_idx)];
     }
 
     const DeviceMoEOverlayEpochTicket *
@@ -1247,8 +1400,8 @@ namespace llaminar2
         validateLayerIndex(layer_idx);
         const DeviceMoELayerRuntime *layer =
             mirror_to_device_
-                ? device_layers_ + layer_idx
-                : host_layers_.data() + layer_idx;
+                ? device_layers_ + storageIndexForModelLayer(layer_idx)
+                : host_layers_.data() + storageIndexForModelLayer(layer_idx);
         return reinterpret_cast<const DeviceMoEPlacementBank *>(
             reinterpret_cast<const std::byte *>(layer) +
             offsetof(DeviceMoELayerRuntime, banks));
@@ -1266,7 +1419,7 @@ namespace llaminar2
                 "[MoERuntimeTable] inactive-bank publication recipe requires a mirrored GPU table");
         }
 
-        auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+        auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
         const uint32_t inactive_bank = 1u - state.active_bank;
         auto &prepared = state.banks[inactive_bank];
         if (epoch == 0u || prepared.epoch != epoch ||
@@ -1278,7 +1431,7 @@ namespace llaminar2
                 "requested GPU publication does not match the prepared inactive bank");
         }
 
-        auto *const device_runtime = device_layers_ + layer_idx;
+        auto *const device_runtime = device_layers_ + storageIndexForModelLayer(layer_idx);
         DeviceMoERuntimeBankPublicationRecipe recipe{
             .bank = inactive_bank,
             .epoch = epoch,
@@ -1307,7 +1460,7 @@ namespace llaminar2
                 "[MoERuntimeTable] device publication acknowledgement requires a mirrored GPU table");
         }
 
-        const size_t layer = static_cast<size_t>(layer_idx);
+        const size_t layer = storageIndexForModelLayer(layer_idx);
         auto &state = host_layers_[layer];
         const uint32_t inactive_bank = 1u - state.active_bank;
         if (bank != inactive_bank || bank >= kDeviceMoEOverlayEpochBankCount ||
@@ -1373,7 +1526,7 @@ namespace llaminar2
     bool DeviceMoERuntimeTable::decodeRuntimePublicationRequired(int layer_idx) const
     {
         validateLayerIndex(layer_idx);
-        return decode_runtime_publication_required_[static_cast<size_t>(layer_idx)] != 0u;
+        return decode_runtime_publication_required_[storageIndexForModelLayer(layer_idx)] != 0u;
     }
 
     bool DeviceMoERuntimeTable::hasPrefillRouteScratchCapacity(int layer_idx, int token_count) const
@@ -1381,7 +1534,7 @@ namespace llaminar2
         validateLayerIndex(layer_idx);
         if (token_count <= 0)
             return false;
-        const auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+        const auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
         const uint32_t route_count = checkedRouteCapacity(token_count, top_k_);
         return state.prefill_token_capacity >= static_cast<uint32_t>(token_count) &&
                state.prefill_route_capacity >= route_count &&
@@ -1408,7 +1561,7 @@ namespace llaminar2
         validateLayerIndex(layer_idx);
         if (token_count <= 0)
             return false;
-        const auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+        const auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
         const uint32_t route_count = checkedRouteCapacity(token_count, top_k_);
         return state.deferred_verifier_route_capacity >= route_count &&
                state.deferred_verifier_route_expert_ids &&
@@ -1625,6 +1778,17 @@ namespace llaminar2
                 "Runtime histogram drain was polled before model-setup enablement");
         }
 
+        const auto &geometry = histogram.config();
+        if (histogram.firstModelLayer() != firstModelLayer() ||
+            geometry.num_layers != num_layers_ ||
+            geometry.num_experts != num_experts_ || geometry.top_k != top_k_)
+        {
+            // Validate before querying or rotating any device bank: rejecting
+            // after D2H would already have consumed this stage's generation.
+            return RuntimeExpertHistogramDrainResult::failed(
+                "Runtime histogram drain requires its exact owned model-layer interval and geometry");
+        }
+
         if (!mirror_to_device_)
         {
             return syncDecodeHistogramToHost(
@@ -1711,14 +1875,14 @@ namespace llaminar2
                 std::move(publication_failure));
         }
 
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
             auto *source =
                 device_runtime_histogram_banks_ +
-                static_cast<std::size_t>(layer_idx) * 2u + frozen_bank;
+                storageIndexForModelLayer(layer_idx) * 2u + frozen_bank;
             auto *destination =
                 host_runtime_histogram_snapshot_ +
-                static_cast<std::size_t>(layer_idx);
+                storageIndexForModelLayer(layer_idx);
             if (!backend->deviceToHostOnStream(
                     destination,
                     source,
@@ -1824,13 +1988,16 @@ namespace llaminar2
         bool reset_runtime_counts)
     {
         const auto &hist_config = histogram.config();
-        if (hist_config.num_layers != num_layers_ ||
+        if (histogram.firstModelLayer() != firstModelLayer() ||
+            hist_config.num_layers != num_layers_ ||
             hist_config.num_experts != num_experts_ ||
             hist_config.top_k != top_k_)
         {
             LOG_ERROR("[MoERuntimeTable] decode histogram config mismatch: table layers="
-                      << num_layers_ << " experts=" << num_experts_ << " top_k=" << top_k_
-                      << " histogram layers=" << hist_config.num_layers
+                      << num_layers_ << " first=" << firstModelLayer()
+                      << " experts=" << num_experts_ << " top_k=" << top_k_
+                      << " histogram first=" << histogram.firstModelLayer()
+                      << " layers=" << hist_config.num_layers
                       << " experts=" << hist_config.num_experts
                       << " top_k=" << hist_config.top_k);
             return false;
@@ -1871,9 +2038,9 @@ namespace llaminar2
 
         if (!mirror_to_device_)
         {
-            for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+            for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
             {
-                const auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+                const auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
                 const std::array<const uint64_t *,
                                  kExpertHistogramProductionSourceCount>
                     selected_sources{
@@ -1889,7 +2056,7 @@ namespace llaminar2
                         state.grouped_verifier_local_histogram,
                     };
                 const std::size_t layer_offset =
-                    static_cast<size_t>(layer_idx) *
+                    storageIndexForModelLayer(layer_idx) *
                     static_cast<size_t>(num_experts_);
                 for (std::size_t source = 0;
                      source < kExpertHistogramProductionSourceCount;
@@ -1908,9 +2075,9 @@ namespace llaminar2
         }
         else
         {
-            for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+            for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
             {
-                const auto &state = device_layers_[layer_idx];
+                const auto &state = device_layers_[storageIndexForModelLayer(layer_idx)];
                 const std::array<const uint64_t *,
                                  kExpertHistogramProductionSourceCount>
                     selected_sources{
@@ -1926,7 +2093,7 @@ namespace llaminar2
                         state.grouped_verifier_local_histogram,
                     };
                 const std::size_t layer_offset =
-                    static_cast<size_t>(layer_idx) *
+                    storageIndexForModelLayer(layer_idx) *
                     static_cast<size_t>(num_experts_);
                 for (std::size_t source = 0;
                      source < kExpertHistogramProductionSourceCount;
@@ -1952,10 +2119,10 @@ namespace llaminar2
             }
         }
 
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
             const std::size_t layer_offset =
-                static_cast<size_t>(layer_idx) *
+                storageIndexForModelLayer(layer_idx) *
                 static_cast<size_t>(num_experts_);
             uint64_t selected_slots = 0;
             uint64_t local_slots = 0;
@@ -1989,7 +2156,7 @@ namespace llaminar2
                 if (PerfStatsCollector::isDomainEnabled("moe_rebalance"))
                 {
                     const auto &state =
-                        host_layers_[static_cast<size_t>(layer_idx)];
+                        host_layers_[storageIndexForModelLayer(layer_idx)];
                     const PerfStatsCollector::Tags phase_tags{
                         {"layer", std::to_string(layer_idx)},
                         {"phase", source_names[source]},
@@ -2016,7 +2183,7 @@ namespace llaminar2
 
             if (PerfStatsCollector::isDomainEnabled("moe_rebalance"))
             {
-                const auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+                const auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
                 const PerfStatsCollector::Tags tags{
                     {"layer", std::to_string(layer_idx)},
                     {"participant", std::to_string(state.participant_id)},
@@ -2058,15 +2225,15 @@ namespace llaminar2
                 offsetof(DeviceMoELayerRuntime,
                          router_hot_cache_eligible_dispatches) -
                 offsetof(DeviceMoELayerRuntime, decode_histogram);
-            for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+            for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
             {
-                auto *dst = device_layers_[layer_idx].decode_histogram;
+                auto *dst = device_layers_[storageIndexForModelLayer(layer_idx)].decode_histogram;
                 memsetMirror(device_id_, dst, 0,
                              histogram_bytes,
                              stream,
                              layerPrefix(layer_idx) + "all phase histograms reset");
                 auto *counter_dst =
-                    reinterpret_cast<std::byte *>(device_layers_ + layer_idx) + counters_offset;
+                    reinterpret_cast<std::byte *>(device_layers_ + storageIndexForModelLayer(layer_idx)) + counters_offset;
                 memsetMirror(device_id_, counter_dst, 0,
                              counters_bytes,
                              stream,
@@ -2090,13 +2257,13 @@ namespace llaminar2
 
         if (!mirror_to_device_)
         {
-            for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+            for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
             {
-                const auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+                const auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
                 auto *selected_dst =
-                    selected_counts.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(num_experts_);
+                    selected_counts.data() + storageIndexForModelLayer(layer_idx) * static_cast<size_t>(num_experts_);
                 auto *local_dst =
-                    local_counts.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(num_experts_);
+                    local_counts.data() + storageIndexForModelLayer(layer_idx) * static_cast<size_t>(num_experts_);
                 std::copy(state.decode_histogram,
                           state.decode_histogram + num_experts_,
                           selected_dst);
@@ -2111,19 +2278,19 @@ namespace llaminar2
             throw std::invalid_argument(
                 "[MoERuntimeTable] mirrored decode histogram capture requires an explicit stream");
 
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            const auto *selected_src = device_layers_[layer_idx].decode_histogram;
+            const auto *selected_src = device_layers_[storageIndexForModelLayer(layer_idx)].decode_histogram;
             auto *selected_dst =
-                selected_counts.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(num_experts_);
+                selected_counts.data() + storageIndexForModelLayer(layer_idx) * static_cast<size_t>(num_experts_);
             copyMirrorToHost(device_id_, selected_dst, selected_src,
                              static_cast<size_t>(num_experts_) * sizeof(uint64_t),
                              stream,
                              layerPrefix(layer_idx) + "decode histogram capture");
 
-            const auto *local_src = device_layers_[layer_idx].decode_local_histogram;
+            const auto *local_src = device_layers_[storageIndexForModelLayer(layer_idx)].decode_local_histogram;
             auto *local_dst =
-                local_counts.data() + static_cast<size_t>(layer_idx) * static_cast<size_t>(num_experts_);
+                local_counts.data() + storageIndexForModelLayer(layer_idx) * static_cast<size_t>(num_experts_);
             copyMirrorToHost(device_id_, local_dst, local_src,
                              static_cast<size_t>(num_experts_) * sizeof(uint64_t),
                              stream,
@@ -2138,28 +2305,31 @@ namespace llaminar2
         const uint64_t *local_counts,
         size_t layer_count,
         size_t expert_count,
+        int first_model_layer,
         void *stream)
     {
         if (!selected_counts || !local_counts)
             return false;
-        if (layer_count != static_cast<size_t>(num_layers_) ||
+        if (first_model_layer != firstModelLayer() ||
+            layer_count != static_cast<size_t>(num_layers_) ||
             expert_count != static_cast<size_t>(num_experts_))
         {
             LOG_ERROR("[MoERuntimeTable] decode histogram restore shape mismatch: table layers="
-                      << num_layers_ << " experts=" << num_experts_
-                      << " blob layers=" << layer_count
+                      << num_layers_ << " first=" << firstModelLayer()
+                      << " experts=" << num_experts_
+                      << " blob first=" << first_model_layer << " layers=" << layer_count
                       << " experts=" << expert_count);
             return false;
         }
 
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+            auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
             resetRuntimeHistogramFields(state, num_experts_);
             const auto *selected_src =
-                selected_counts + static_cast<size_t>(layer_idx) * static_cast<size_t>(num_experts_);
+                selected_counts + storageIndexForModelLayer(layer_idx) * static_cast<size_t>(num_experts_);
             const auto *local_src =
-                local_counts + static_cast<size_t>(layer_idx) * static_cast<size_t>(num_experts_);
+                local_counts + storageIndexForModelLayer(layer_idx) * static_cast<size_t>(num_experts_);
             std::copy(selected_src, selected_src + num_experts_, state.decode_histogram);
             std::copy(local_src, local_src + num_experts_, state.decode_local_histogram);
             resetRouterHotCacheCounters(state);
@@ -2179,34 +2349,34 @@ namespace llaminar2
             offsetof(DeviceMoELayerRuntime,
                      router_hot_cache_eligible_dispatches) -
             offsetof(DeviceMoELayerRuntime, decode_histogram);
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
             memsetMirror(
                 device_id_,
-                device_layers_[layer_idx].decode_histogram,
+                device_layers_[storageIndexForModelLayer(layer_idx)].decode_histogram,
                 0,
                 histogram_bytes,
                 stream,
                 layerPrefix(layer_idx) +
                     "phase histogram restore reset");
             const auto *selected_src =
-                selected_counts + static_cast<size_t>(layer_idx) * static_cast<size_t>(num_experts_);
-            auto *selected_dst = device_layers_[layer_idx].decode_histogram;
+                selected_counts + storageIndexForModelLayer(layer_idx) * static_cast<size_t>(num_experts_);
+            auto *selected_dst = device_layers_[storageIndexForModelLayer(layer_idx)].decode_histogram;
             copyHostToMirror(device_id_, selected_dst, selected_src,
                              static_cast<size_t>(num_experts_) * sizeof(uint64_t),
                              stream,
                              layerPrefix(layer_idx) + "decode histogram restore");
 
             const auto *local_src =
-                local_counts + static_cast<size_t>(layer_idx) * static_cast<size_t>(num_experts_);
-            auto *local_dst = device_layers_[layer_idx].decode_local_histogram;
+                local_counts + storageIndexForModelLayer(layer_idx) * static_cast<size_t>(num_experts_);
+            auto *local_dst = device_layers_[storageIndexForModelLayer(layer_idx)].decode_local_histogram;
             copyHostToMirror(device_id_, local_dst, local_src,
                              static_cast<size_t>(num_experts_) * sizeof(uint64_t),
                              stream,
                              layerPrefix(layer_idx) + "decode local histogram restore");
 
             auto *counter_dst =
-                reinterpret_cast<std::byte *>(device_layers_ + layer_idx) + counters_offset;
+                reinterpret_cast<std::byte *>(device_layers_ + storageIndexForModelLayer(layer_idx)) + counters_offset;
             memsetMirror(device_id_, counter_dst, 0,
                          counters_bytes,
                          stream,
@@ -2233,15 +2403,15 @@ namespace llaminar2
             offsetof(DeviceMoELayerRuntime,
                      router_hot_cache_eligible_dispatches) -
             offsetof(DeviceMoELayerRuntime, decode_histogram);
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            auto *dst = device_layers_[layer_idx].decode_histogram;
+            auto *dst = device_layers_[storageIndexForModelLayer(layer_idx)].decode_histogram;
             memsetMirror(device_id_, dst, 0,
                          histogram_bytes,
                          stream,
                          layerPrefix(layer_idx) + "all phase histograms reset");
             auto *counter_dst =
-                reinterpret_cast<std::byte *>(device_layers_ + layer_idx) + counters_offset;
+                reinterpret_cast<std::byte *>(device_layers_ + storageIndexForModelLayer(layer_idx)) + counters_offset;
             memsetMirror(device_id_, counter_dst, 0,
                          counters_bytes,
                          stream,
@@ -2280,9 +2450,9 @@ namespace llaminar2
             return;
         }
 
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+            auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
             /*
              * Scratch bindings are model-lifetime graph identities, not
              * request state.  Capture them from the authoritative live table
@@ -2295,7 +2465,7 @@ namespace llaminar2
             const RuntimePersistentBindings scratch =
                 captureRuntimePersistentBindings(state);
 
-            resetLayer(state);
+            resetLayer(state, layer_idx);
             restoreRuntimePersistentBindings(state, scratch);
         }
     }
@@ -2338,6 +2508,14 @@ namespace llaminar2
             }
         }
         return true;
+    }
+
+    bool DeviceMoERuntimeTable::hasInitialLayerRuntimeState(int layer_idx) const
+    {
+        validateLayerIndex(layer_idx);
+        const auto layer = storageIndexForModelLayer(layer_idx);
+        return initial_layer_captured_[layer] != 0u &&
+               decode_runtime_publication_required_[layer] == 0u;
     }
 
     void DeviceMoERuntimeTable::sealAndPublishCompleteInitialRuntimeState(
@@ -2438,17 +2616,17 @@ namespace llaminar2
             return;
         }
 
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+            auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
             const auto scratch = captureRuntimePersistentBindings(state);
-            state = initial_layer_captured_[static_cast<size_t>(layer_idx)] != 0u
-                        ? initial_host_layers_[static_cast<size_t>(layer_idx)]
-                        : empty_host_layers_[static_cast<size_t>(layer_idx)];
+            state = initial_layer_captured_[storageIndexForModelLayer(layer_idx)] != 0u
+                        ? initial_host_layers_[storageIndexForModelLayer(layer_idx)]
+                        : empty_host_layers_[storageIndexForModelLayer(layer_idx)];
             restoreRuntimePersistentBindings(state, scratch);
             resetPerRequestRuntimeFields(state, num_experts_);
-            decode_runtime_publication_required_[static_cast<size_t>(layer_idx)] =
-                initial_layer_captured_[static_cast<size_t>(layer_idx)] == 0u ? 1u : 0u;
+            decode_runtime_publication_required_[storageIndexForModelLayer(layer_idx)] =
+                initial_layer_captured_[storageIndexForModelLayer(layer_idx)] == 0u ? 1u : 0u;
         }
     }
 
@@ -2468,11 +2646,11 @@ namespace llaminar2
 
         try
         {
-            for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+            for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
             {
                 copyMirrorToHost(device_id_,
-                                 host_layers_.data() + layer_idx,
-                                 device_layers_ + layer_idx,
+                                 host_layers_.data() + storageIndexForModelLayer(layer_idx),
+                                 device_layers_ + storageIndexForModelLayer(layer_idx),
                                  sizeof(DeviceMoELayerRuntime),
                                  active_stream,
                                  layerPrefix(layer_idx) + "runtime table D2H");
@@ -2499,12 +2677,61 @@ namespace llaminar2
     void DeviceMoERuntimeTable::restoreRuntimeStateSnapshot(
         const DeviceMoELayerRuntime *layers,
         size_t layer_count,
+        int first_model_layer,
         void *stream)
     {
         if (!layers)
             throw std::invalid_argument("[MoERuntimeTable] runtime snapshot restore requires layer data");
-        if (layer_count != static_cast<size_t>(num_layers_))
-            throw std::invalid_argument("[MoERuntimeTable] runtime snapshot layer count mismatch");
+        if (layer_count != static_cast<size_t>(num_layers_) ||
+            first_model_layer != firstModelLayer())
+            throw std::invalid_argument("[MoERuntimeTable] runtime snapshot owned model-layer interval mismatch");
+
+        // Authenticate the entire snapshot before mutating any layer. Model
+        // topology is never restored from request data, even for this legacy
+        // pointer-bearing diagnostic format.
+        for (int layer = 0; layer < num_layers_; ++layer)
+        {
+            const auto &snapshot = layers[static_cast<size_t>(layer)];
+            if (snapshot.expert_count != static_cast<uint32_t>(num_experts_) ||
+                snapshot.top_k != static_cast<uint32_t>(top_k_) || snapshot.active_bank > 1u)
+                throw std::invalid_argument(layerPrefix(firstModelLayer() + layer) + "runtime snapshot metadata mismatch");
+            const auto *fragment = fragmentFamily(firstModelLayer() + layer);
+            const auto expected_fragment = fragment ? DeviceMoEIntermediateShardBinding::fromOriginalFamily(*fragment)
+                                                    : DeviceMoEIntermediateShardBinding{};
+            if (snapshot.overlay_epoch_ticket != overlayEpochTicket() || snapshot.overlay_epoch_status != overlayEpochStatus())
+                throw std::invalid_argument(layerPrefix(firstModelLayer() + layer) + "snapshot cannot replace original epoch ticket/status aliases");
+            if (!snapshot.intermediate_shard.sameIdentity(expected_fragment))
+                throw std::invalid_argument(layerPrefix(firstModelLayer() + layer) + "snapshot cannot replace the original fragment binding");
+            if (const auto *family = fragmentFamily(firstModelLayer() + layer))
+                if (snapshot.participant_id != family->participantIndex() ||
+                    snapshot.participant_count != family->cohort()->participants().size())
+                    throw std::invalid_argument(layerPrefix(firstModelLayer() + layer) + "snapshot changed original fragment member coordinates");
+            if (snapshot.active_epoch == 0u) continue;
+            if (snapshot.banks[snapshot.active_bank].epoch != snapshot.active_epoch)
+                throw std::invalid_argument(layerPrefix(firstModelLayer() + layer) + "runtime snapshot active bank epoch mismatch");
+            if (const auto *fixed = fixedDownProjectionBank(firstModelLayer() + layer))
+            {
+                if (snapshot.participant_id != static_cast<uint32_t>(fixed->ownership().participant()) ||
+                    snapshot.participant_count != static_cast<uint32_t>(fixed->ownership().participants()))
+                    throw std::invalid_argument(layerPrefix(firstModelLayer() + layer) + "snapshot cannot replace the fixed output-column partition");
+            }
+            for (const auto &bank : snapshot.banks)
+            {
+                if (bank.epoch == 0u) continue;
+                if (bank.expert_count != static_cast<uint32_t>(num_experts_))
+                    throw std::invalid_argument(layerPrefix(firstModelLayer() + layer) + "runtime snapshot bank geometry mismatch");
+                MoEPlacementUpdate contents{
+                    .epoch = bank.epoch, .expert_count = bank.expert_count,
+                    .participant_id = snapshot.participant_id, .participant_count = snapshot.participant_count,
+                    .experts = {bank.experts, bank.experts + num_experts_},
+                    .local_compute_mask = {bank.local_compute_mask, bank.local_compute_mask + num_experts_},
+                    .replica_role = {bank.replica_role, bank.replica_role + num_experts_},
+                    .resident_participant_mask = {bank.resident_participant_mask, bank.resident_participant_mask + num_experts_},
+                    .overlay_route_participant = {bank.overlay_route_participant, bank.overlay_route_participant + num_experts_},
+                    .transient_placement_observed = bank.transient_placement_observed != 0u};
+                validatePlacementContents(firstModelLayer() + layer, contents);
+            }
+        }
 
         void *owned_stream = nullptr;
         void *active_stream = stream;
@@ -2517,19 +2744,11 @@ namespace llaminar2
 
         try
         {
-            for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+            for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
             {
-                auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+                auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
                 const auto scratch = captureRuntimePersistentBindings(state);
-                const auto &snapshot = layers[static_cast<size_t>(layer_idx)];
-                if (snapshot.expert_count != static_cast<uint32_t>(num_experts_) ||
-                    snapshot.top_k != static_cast<uint32_t>(top_k_) ||
-                    snapshot.active_bank > 1u)
-                {
-                    throw std::invalid_argument(
-                        layerPrefix(layer_idx) + "runtime snapshot metadata mismatch");
-                }
-
+                const auto &snapshot = layers[storageIndexForModelLayer(layer_idx)];
                 if (snapshot.active_epoch == 0u)
                 {
                     resetPerRequestRuntimeFields(state, num_experts_);
@@ -2543,7 +2762,7 @@ namespace llaminar2
                 resetPerRequestRuntimeFields(state, num_experts_);
                 if (mirror_to_device_)
                     uploadLayerState(layer_idx, active_stream);
-                decode_runtime_publication_required_[static_cast<size_t>(layer_idx)] = 0u;
+                decode_runtime_publication_required_[storageIndexForModelLayer(layer_idx)] = 0u;
             }
 
             if (mirror_to_device_)
@@ -2594,9 +2813,9 @@ namespace llaminar2
 
         layers.reserve(static_cast<size_t>(num_layers_));
         uint32_t rehydratable_placement_layers = 0;
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            const auto &state = source_layers[static_cast<size_t>(layer_idx)];
+            const auto &state = source_layers[storageIndexForModelLayer(layer_idx)];
             if (state.expert_count != static_cast<uint32_t>(num_experts_) ||
                 state.top_k != static_cast<uint32_t>(top_k_) ||
                 state.active_bank > 1u)
@@ -2633,7 +2852,7 @@ namespace llaminar2
             const bool domain_has_transient_placement =
                 live_bank.transient_placement_observed != 0u ||
                 local_transient_payload;
-            const size_t idx = static_cast<size_t>(layer_idx);
+            const size_t idx = storageIndexForModelLayer(layer_idx);
             const DeviceMoELayerRuntime *initial_state = nullptr;
             if (domain_has_transient_placement)
             {
@@ -2661,6 +2880,7 @@ namespace llaminar2
 
             const auto &bank = live_bank;
             DeviceMoEPortableLayerRuntimeState captured;
+            captured.model_layer = layer_idx;
             captured.active_epoch = state.active_epoch;
             captured.expert_count = state.expert_count;
             captured.top_k = state.top_k;
@@ -2702,6 +2922,7 @@ namespace llaminar2
                 dst.flags = portableMoEExpertFlags(desc.flags);
                 dst.local_compute = bank.local_compute_mask[static_cast<size_t>(expert)] != 0u ? 1u : 0u;
                 dst.replica_role = bank.replica_role[static_cast<size_t>(expert)];
+                dst.overlay_route_participant = bank.overlay_route_participant[static_cast<size_t>(expert)];
                 dst.resident_participant_mask =
                     bank.resident_participant_mask[static_cast<size_t>(expert)];
                 if (initial_state)
@@ -2750,11 +2971,16 @@ namespace llaminar2
             throw std::invalid_argument(
                 "[MoERuntimeTable] mirrored portable runtime restore requires an explicit stream");
 
-        bool placement_changed = false;
-        bool requires_device_payload_rehydration = false;
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        // Authenticate every row before a matching earlier row can be restored.
+        // A foreign final row must not leave this stage partially mutated.
+        for (std::size_t row = 0; row < layers.size(); ++row)
         {
-            const auto &snapshot = layers[static_cast<size_t>(layer_idx)];
+            if (layers[row].model_layer != firstModelLayer() + static_cast<int>(row))
+            {
+                LOG_ERROR("[MoERuntimeTable] portable runtime snapshot belongs to another model-layer interval");
+                return {};
+            }
+            const auto &snapshot = layers[row];
             if (snapshot.expert_count != static_cast<uint32_t>(num_experts_) ||
                 snapshot.top_k != static_cast<uint32_t>(top_k_) ||
                 snapshot.experts.size() != static_cast<size_t>(num_experts_) ||
@@ -2769,13 +2995,19 @@ namespace llaminar2
                 snapshot.grouped_verifier_local_histogram.size() !=
                     static_cast<size_t>(num_experts_))
             {
-                LOG_ERROR("[MoERuntimeTable] layer " << layer_idx
+                LOG_ERROR("[MoERuntimeTable] layer " << snapshot.model_layer
                                                      << ": portable runtime restore metadata mismatch");
                 return {};
             }
 
-            auto &state = host_layers_[static_cast<size_t>(layer_idx)];
-            const size_t layer_offset = static_cast<size_t>(layer_idx);
+        }
+        bool placement_changed = false;
+        bool requires_device_payload_rehydration = false;
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
+        {
+            const auto &snapshot = layers[storageIndexForModelLayer(layer_idx)];
+            auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
+            const size_t layer_offset = storageIndexForModelLayer(layer_idx);
             const bool has_initial_baseline =
                 layer_offset < initial_layer_captured_.size() &&
                 initial_layer_captured_[layer_offset] != 0u;
@@ -2802,7 +3034,7 @@ namespace llaminar2
                  * the explicit RAM/disk prefix import boundary; expert payload
                  * bytes themselves never leave the GPU domain.
                  */
-                const size_t idx = static_cast<size_t>(layer_idx);
+                const size_t idx = storageIndexForModelLayer(layer_idx);
                 if (!mirror_to_device_ ||
                     !device_id_.is_gpu() ||
                     idx >= initial_layer_captured_.size() ||
@@ -2970,6 +3202,7 @@ namespace llaminar2
                 static_cast<size_t>(num_experts_),
                 static_cast<uint8_t>(DeviceMoEReplicaRole::None));
             update.resident_participant_mask.assign(static_cast<size_t>(num_experts_), 0u);
+            update.overlay_route_participant.assign(static_cast<size_t>(num_experts_), -1);
 
             for (int expert = 0; expert < num_experts_; ++expert)
             {
@@ -2984,6 +3217,7 @@ namespace llaminar2
                 }
 
                 DeviceMoEExpertDescriptor desc;
+                desc.projection_set = movableProjections();
                 desc.logical_expert_id = expert;
                 desc.owner_participant = saved.owner_participant;
                 desc.local_slot = saved.local_compute ? saved.local_slot : -1;
@@ -3017,7 +3251,8 @@ namespace llaminar2
                         }
                         if (!descriptorMatchesPortableLocalClaim(ready_desc,
                                                                  expert,
-                                                                 saved.local_slot))
+                                                                 saved.local_slot,
+                                                                 movableProjections()))
                         {
                             LOG_ERROR("[MoERuntimeTable] layer " << layer_idx
                                                                  << ": portable runtime restore resolver returned an invalid descriptor for expert "
@@ -3031,7 +3266,8 @@ namespace llaminar2
                             findReadyDescriptorForExpert(state,
                                                          static_cast<uint32_t>(expert),
                                                          saved.local_slot,
-                                                         ready_desc);
+                                                         ready_desc,
+                                                         movableProjections());
                         if (!has_ready_descriptor && local_payload_resolver)
                         {
                             has_ready_descriptor =
@@ -3042,7 +3278,8 @@ namespace llaminar2
                             if (has_ready_descriptor &&
                                 !descriptorMatchesPortableLocalClaim(ready_desc,
                                                                      expert,
-                                                                     saved.local_slot))
+                                                                     saved.local_slot,
+                                                                     movableProjections()))
                             {
                                 LOG_ERROR("[MoERuntimeTable] layer " << layer_idx
                                                                      << ": portable runtime restore resolver returned an invalid descriptor for expert "
@@ -3080,6 +3317,7 @@ namespace llaminar2
                 update.local_compute_mask[static_cast<size_t>(expert)] =
                     saved.local_compute != 0u ? 1u : 0u;
                 update.replica_role[static_cast<size_t>(expert)] = saved.replica_role;
+                update.overlay_route_participant[static_cast<size_t>(expert)] = saved.overlay_route_participant;
                 update.resident_participant_mask[static_cast<size_t>(expert)] =
                     saved.resident_participant_mask;
             }
@@ -3097,7 +3335,7 @@ namespace llaminar2
                 return {};
             }
 
-            auto &restored = host_layers_[static_cast<size_t>(layer_idx)];
+            auto &restored = host_layers_[storageIndexForModelLayer(layer_idx)];
             std::copy(snapshot.selected_histogram.begin(),
                       snapshot.selected_histogram.end(),
                       restored.decode_histogram);
@@ -3172,9 +3410,9 @@ namespace llaminar2
             prefill_route_scratch_.resize(static_cast<size_t>(num_layers_));
 
         bool changed = false;
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            const auto &allocation = prefill_route_scratch_[static_cast<size_t>(layer_idx)];
+            const auto &allocation = prefill_route_scratch_[storageIndexForModelLayer(layer_idx)];
             if (!prefillRouteScratchAllocationHasCapacity(allocation, token_capacity))
             {
                 allocatePrefillRouteScratchForLayer(layer_idx, token_capacity);
@@ -3185,7 +3423,7 @@ namespace llaminar2
         if (changed)
         {
             prefill_token_capacity_ = std::max(prefill_token_capacity_, token_capacity);
-            for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+            for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
             {
                 uploadLayerState(layer_idx, stream);
                 uploadResetTemplatesForLayer(layer_idx, stream);
@@ -3198,7 +3436,7 @@ namespace llaminar2
     {
         validateLayerIndex(layer_idx);
 
-        const size_t layer = static_cast<size_t>(layer_idx);
+        const size_t layer = storageIndexForModelLayer(layer_idx);
         if (decode_runtime_publication_required_[layer] != 0u)
         {
             /*
@@ -3211,7 +3449,7 @@ namespace llaminar2
             auto &staging_state = host_layers_[layer];
             const RuntimePersistentBindings scratch =
                 captureRuntimePersistentBindings(staging_state);
-            resetLayer(staging_state);
+            resetLayer(staging_state, layer_idx);
             restoreRuntimePersistentBindings(staging_state, scratch);
         }
 
@@ -3259,7 +3497,7 @@ namespace llaminar2
                 "explicit non-null producer stream");
         }
         validateLayerIndex(layer_idx);
-        auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+        auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
         const uint32_t inactive_bank = 1u - state.active_bank;
         const auto &prepared_bank = state.banks[inactive_bank];
 
@@ -3277,30 +3515,70 @@ namespace llaminar2
         if (mirror_to_device_)
             uploadLayerState(layer_idx, stream);
 
-        decode_runtime_publication_required_[static_cast<size_t>(layer_idx)] = 0u;
+        decode_runtime_publication_required_[storageIndexForModelLayer(layer_idx)] = 0u;
         return true;
     }
 
     void DeviceMoERuntimeTable::validateLayerIndex(int layer_idx) const
     {
-        if (layer_idx < 0 || layer_idx >= num_layers_)
-            throw std::out_of_range("[MoERuntimeTable] layer index out of range: " + std::to_string(layer_idx));
+        if (!containsModelLayer(layer_idx))
+            throw std::out_of_range("[MoERuntimeTable] model layer " + std::to_string(layer_idx) +
+                " is outside owned interval [" + std::to_string(firstModelLayer()) +
+                ", " + std::to_string(endModelLayer()) + ")");
+    }
+
+    const MoEOverlayFixedDownProjectionBank *DeviceMoERuntimeTable::fixedDownProjectionBank(int layer_idx) const
+    {
+        validateLayerIndex(layer_idx);
+        return fixed_down_banks_.empty() ? nullptr : fixed_down_banks_[storageIndexForModelLayer(layer_idx)].get();
+    }
+
+    const MoEOverlayFragmentFamily *DeviceMoERuntimeTable::fragmentFamily(int layer_idx) const
+    {
+        const auto *source = fragmentDescriptorDeclaration(layer_idx);
+        return source ? source->originalFamily() : nullptr;
+    }
+
+    const MoEIntermediateShardDescriptorDeclaration *DeviceMoERuntimeTable::fragmentDescriptorDeclaration(
+        int layer_idx) const
+    {
+        validateLayerIndex(layer_idx);
+        return fragment_descriptor_declarations_.empty() ? nullptr :
+            &fragment_descriptor_declarations_[storageIndexForModelLayer(layer_idx)];
     }
 
     void DeviceMoERuntimeTable::validateUpdate(int layer_idx, const MoEPlacementUpdate &update) const
     {
         if (update.epoch == 0)
             throw std::invalid_argument(layerPrefix(layer_idx) + "placement update epoch must be non-zero");
-        const auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+        const auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
         if (update.epoch <= state.active_epoch)
             throw std::invalid_argument(layerPrefix(layer_idx) + "placement update epoch must be newer than active epoch");
+        validatePlacementContents(layer_idx, update);
+    }
+
+    void DeviceMoERuntimeTable::validatePlacementContents(int layer_idx, const MoEPlacementUpdate &update) const
+    {
         if (update.expert_count != static_cast<uint32_t>(num_experts_))
             throw std::invalid_argument(layerPrefix(layer_idx) + "placement update expert_count must match table expert_count");
-        if (update.participant_count == 0 || update.participant_count > kDeviceMoEMaxParticipants)
+        const auto *source_declaration = fragmentDescriptorDeclaration(layer_idx);
+        const auto *fragment = source_declaration ? source_declaration->originalFamily() : nullptr;
+        if (update.participant_count == 0 || (!fragment && update.participant_count > kDeviceMoEMaxParticipants))
             throw std::invalid_argument(layerPrefix(layer_idx) + "participant_count must be in [1, " +
                                         std::to_string(kDeviceMoEMaxParticipants) + "]");
         if (update.participant_id >= update.participant_count)
             throw std::invalid_argument(layerPrefix(layer_idx) + "participant_id must be less than participant_count");
+        if (fragment && (update.participant_id != fragment->participantIndex() ||
+                         update.participant_count != fragment->cohort()->participants().size() ||
+                         update.overlay_route_participant.size() != update.expert_count ||
+                         update.transient_placement_observed))
+            throw std::invalid_argument(layerPrefix(layer_idx) + "fragment publication changed original member geometry or entered whole-expert LLEP");
+        if (const auto *fixed = fixedDownProjectionBank(layer_idx))
+        {
+            if (update.participant_id != static_cast<uint32_t>(fixed->ownership().participant()) ||
+                update.participant_count != static_cast<uint32_t>(fixed->ownership().participants()))
+                throw std::invalid_argument(layerPrefix(layer_idx) + "placement cannot change the fixed output-column partition");
+        }
         if (update.experts.size() != update.expert_count ||
             update.local_compute_mask.size() != update.expert_count ||
             update.replica_role.size() != update.expert_count ||
@@ -3312,10 +3590,12 @@ namespace llaminar2
             throw std::invalid_argument(layerPrefix(layer_idx) + "placement update vectors must match expert_count");
         }
 
-        const uint32_t valid_participant_mask = participantMaskLimit(update.participant_count);
+        const uint32_t valid_participant_mask = fragment ? 0u : participantMaskLimit(update.participant_count);
         for (uint32_t expert = 0; expert < update.expert_count; ++expert)
         {
             const auto &desc = update.experts[expert];
+            if (desc.projection_set != movableProjections() || !deviceMoEProjectionPayloadValid(desc))
+                throw std::invalid_argument(layerPrefix(layer_idx) + "placement descriptor has the wrong movable projection family");
             if (desc.logical_expert_id != -1 && desc.logical_expert_id != static_cast<int32_t>(expert))
                 throw std::invalid_argument(layerPrefix(layer_idx) + "descriptor logical_expert_id must match table index");
             if (desc.local_slot < -1)
@@ -3324,12 +3604,52 @@ namespace llaminar2
                 throw std::invalid_argument(layerPrefix(layer_idx) + "local_compute_mask entries must be 0 or 1");
             if (update.replica_role[expert] > static_cast<uint8_t>(DeviceMoEReplicaRole::PreferredReplica))
                 throw std::invalid_argument(layerPrefix(layer_idx) + "replica_role entries must be valid DeviceMoEReplicaRole values");
-            if (overlayRouteParticipantForUpdate(update, expert) < -1)
+            const auto route_target =
+                MoEOverlayRouteTarget::fromWord(overlayRouteParticipantForUpdate(update, expert));
+            if (fragment)
             {
+                const auto &binding = source_declaration->originalBinding();
+                // A published fragment bank is complete for every expert, even
+                // rows owned by another cohort. Reject a missing destination or
+                // a whole-owner alias of this cohort member at the producer,
+                // before either physical bank can be changed. Consumers may
+                // then rely on the same immutable acquired ownership facts.
+                std::int32_t resolved_participant = -1;
+                if (route_target.isAbsent() ||
+                    !binding.target().resolve(static_cast<std::int32_t>(expert), route_target.word(),
+                                              &resolved_participant))
+                    throw std::invalid_argument(layerPrefix(layer_idx) +
+                        "fragment publication requires a complete destination without a whole/cohort member conflict");
+                const bool selected = route_target.word() == binding.target().cohortTarget();
+                const bool local = update.local_compute_mask[expert] != 0u;
+                if (desc.owner_participant != -1 || residentParticipantMaskForUpdate(update, expert) != 0u ||
+                    update.replica_role[expert] != static_cast<uint8_t>(DeviceMoEReplicaRole::None) ||
+                    hasMoEExpertFlag(desc.flags, DeviceMoEExpertFlags::Replicated) ||
+                    hasMoEExpertFlag(desc.flags, DeviceMoEExpertFlags::PreferredOwner) ||
+                    hasMoEExpertFlag(desc.flags, DeviceMoEExpertFlags::TransferSlot) || selected != local ||
+                    (!local && desc.flags != 0u))
+                    throw std::invalid_argument(layerPrefix(layer_idx) + "fragment membership must match its acquired cohort without a whole owner, replica or LLEP slot");
+                if (local)
+                {
+                    if (desc.logical_expert_id != static_cast<int32_t>(expert) || desc.local_slot < 0 ||
+                        !deviceMoEIntermediateShardFlagsValid(desc.flags) ||
+                        !descriptorReady(desc, DeviceMoEProjectionSet::IntermediateShard) ||
+                        desc.weight_format != source_declaration->weightFormat() ||
+                        !(desc.weight_format == DeviceMoEWeightFormat::NativeQuantised
+                            ? (source_declaration->matchesPublishedNativeGateUp(desc.gate,desc.up) &&
+                               source_declaration->matchesPublishedNativeDown(desc.down))
+                            : (source_declaration->matchesFloatingGateUp(desc.floating_gate,desc.floating_up) &&
+                               source_declaration->matchesFloatingDown(desc.floating_down))))
+                        throw std::invalid_argument(layerPrefix(layer_idx) + "fragment descriptor disagrees with original source precision/format or local geometry");
+                }
+                continue;
+            }
+            if (route_target.isCohort() &&
+                (desc.owner_participant >= 0 || update.local_compute_mask[expert] != 0u ||
+                 residentParticipantMaskForUpdate(update, expert) != 0u))
                 throw std::invalid_argument(
                     layerPrefix(layer_idx) +
-                    "overlay_route_participant entries must be -1 or non-negative");
-            }
+                    "External cohort target cannot name a GPU-domain compute owner or resident mask");
 
             const uint32_t resident_mask = residentParticipantMaskForUpdate(update, expert);
             if ((resident_mask & ~valid_participant_mask) != 0u)
@@ -3350,21 +3670,33 @@ namespace llaminar2
             {
                 if (desc.logical_expert_id != static_cast<int32_t>(expert))
                     throw std::invalid_argument(layerPrefix(layer_idx) + "active descriptor must name its logical expert");
-                if (!descriptorReady(desc))
-                    throw std::invalid_argument(layerPrefix(layer_idx) + "active descriptor must include ready gate/up/down payload descriptors");
+                if (!descriptorReady(desc, movableProjections()))
+                    throw std::invalid_argument(layerPrefix(layer_idx) + "active descriptor must include the declared movable payload descriptors");
             }
         }
     }
 
-    void DeviceMoERuntimeTable::resetLayer(DeviceMoELayerRuntime &state) const
+    void DeviceMoERuntimeTable::resetLayer(DeviceMoELayerRuntime &state, int layer_idx) const
     {
         state = DeviceMoELayerRuntime{};
         state.expert_count = static_cast<uint32_t>(num_experts_);
         state.top_k = static_cast<uint32_t>(top_k_);
         state.participant_id = 0;
         state.participant_count = 1;
+        if (const auto *family = fragmentFamily(layer_idx))
+        {
+            state.intermediate_shard = DeviceMoEIntermediateShardBinding::fromOriginalFamily(*family);
+            state.participant_id = static_cast<uint32_t>(family->participantIndex());
+            state.participant_count = static_cast<uint32_t>(family->cohort()->participants().size());
+        }
         state.banks[0].expert_count = static_cast<uint32_t>(num_experts_);
         state.banks[1].expert_count = static_cast<uint32_t>(num_experts_);
+        for (auto &bank : state.banks)
+            for (uint32_t expert = 0; expert < kDeviceMoEMaxExperts; ++expert)
+            {
+                bank.experts[expert].projection_set = movableProjections();
+                bank.overlay_route_participant[expert] = MoEOverlayRouteTarget{}.word();
+            }
         /* The ticket address is model topology. Request reset clears routed
          * data but must never unbind the captured residency authority. */
         state.overlay_epoch_ticket = overlayEpochTicket();
@@ -3375,7 +3707,7 @@ namespace llaminar2
         int layer_idx,
         void *stream)
     {
-        const auto idx = static_cast<size_t>(layer_idx);
+        const auto idx = storageIndexForModelLayer(layer_idx);
         if (idx >= initial_layer_captured_.size() ||
             initial_layer_captured_[idx] != 0u)
         {
@@ -3422,7 +3754,7 @@ namespace llaminar2
         if (static_cast<int>(prefill_route_scratch_.size()) != num_layers_)
             prefill_route_scratch_.resize(static_cast<size_t>(num_layers_));
 
-        auto &allocation = prefill_route_scratch_[static_cast<size_t>(layer_idx)];
+        auto &allocation = prefill_route_scratch_[storageIndexForModelLayer(layer_idx)];
         if (prefillRouteScratchAllocationHasCapacity(allocation, token_capacity))
             return;
 
@@ -3453,7 +3785,7 @@ namespace llaminar2
                 layerPrefix(layer_idx) +
                 "cannot bind incomplete prefill route scratch");
         }
-        auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+        auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
         state.route_expert_ids = allocation.route_expert_ids;
         state.route_weights = allocation.route_weights;
         state.route_participant_ids = allocation.route_participant_ids;
@@ -3478,18 +3810,18 @@ namespace llaminar2
          * This happens only during setup/replanning, never in inference.
          */
         const auto scratch = captureRuntimePersistentBindings(state);
-        auto &empty = empty_host_layers_[static_cast<size_t>(layer_idx)];
-        resetLayer(empty);
+        auto &empty = empty_host_layers_[storageIndexForModelLayer(layer_idx)];
+        resetLayer(empty, layer_idx);
         restoreRuntimePersistentBindings(empty, scratch);
-        if (initial_layer_captured_[static_cast<size_t>(layer_idx)] != 0u)
+        if (initial_layer_captured_[storageIndexForModelLayer(layer_idx)] != 0u)
         {
             restoreRuntimePersistentBindings(
-                initial_host_layers_[static_cast<size_t>(layer_idx)],
+                initial_host_layers_[storageIndexForModelLayer(layer_idx)],
                 scratch);
         }
         else
         {
-            initial_host_layers_[static_cast<size_t>(layer_idx)] = empty;
+            initial_host_layers_[storageIndexForModelLayer(layer_idx)] = empty;
         }
     }
 
@@ -3593,10 +3925,10 @@ namespace llaminar2
 
         const size_t route_capacity =
             static_cast<size_t>(deferred_verifier_route_capacity_);
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
-            const size_t offset = static_cast<size_t>(layer_idx) * route_capacity;
-            auto &state = host_layers_[static_cast<size_t>(layer_idx)];
+            const size_t offset = storageIndexForModelLayer(layer_idx) * route_capacity;
+            auto &state = host_layers_[storageIndexForModelLayer(layer_idx)];
             state.deferred_verifier_route_expert_ids =
                 deferred_verifier_route_expert_ids_ + offset;
             state.deferred_verifier_route_participant_ids =
@@ -3605,18 +3937,18 @@ namespace llaminar2
                 deferred_verifier_route_capacity_;
 
             const auto bindings = captureRuntimePersistentBindings(state);
-            auto &empty = empty_host_layers_[static_cast<size_t>(layer_idx)];
-            resetLayer(empty);
+            auto &empty = empty_host_layers_[storageIndexForModelLayer(layer_idx)];
+            resetLayer(empty, layer_idx);
             restoreRuntimePersistentBindings(empty, bindings);
-            if (initial_layer_captured_[static_cast<size_t>(layer_idx)] != 0u)
+            if (initial_layer_captured_[storageIndexForModelLayer(layer_idx)] != 0u)
             {
                 restoreRuntimePersistentBindings(
-                    initial_host_layers_[static_cast<size_t>(layer_idx)],
+                    initial_host_layers_[storageIndexForModelLayer(layer_idx)],
                     bindings);
             }
             else
             {
-                initial_host_layers_[static_cast<size_t>(layer_idx)] = empty;
+                initial_host_layers_[storageIndexForModelLayer(layer_idx)] = empty;
             }
         }
     }
@@ -3641,12 +3973,11 @@ namespace llaminar2
         const size_t bytes = host_layers_.size() * sizeof(DeviceMoELayerRuntime);
         try
         {
-            device_layers_ = static_cast<DeviceMoELayerRuntime *>(
-                allocateMirror(device_id_, bytes, "[MoERuntimeTable] runtime table mirror allocation"));
-            device_initial_layers_ = static_cast<DeviceMoELayerRuntime *>(
-                allocateMirror(device_id_, bytes, "[MoERuntimeTable] initial runtime template allocation"));
-            device_empty_layers_ = static_cast<DeviceMoELayerRuntime *>(
-                allocateMirror(device_id_, bytes, "[MoERuntimeTable] empty runtime template allocation"));
+            const std::array<DeviceMoELayerRuntime**,kStateTemplateCopies> templates{
+                &device_layers_,&device_initial_layers_,&device_empty_layers_};
+            for(auto** destination:templates)
+                *destination=static_cast<DeviceMoELayerRuntime*>(allocateMirror(
+                    device_id_,bytes,"[MoERuntimeTable] runtime state/template allocation"));
         }
         catch (...)
         {
@@ -3915,10 +4246,10 @@ namespace llaminar2
             /* Each layer points at its adjacent two-bank pair. Request-reset
              * templates receive the same model-lifetime addresses, so a D2D
              * reset changes request state without erasing routing evidence. */
-            for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+            for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
             {
                 const auto layer_offset =
-                    static_cast<std::size_t>(layer_idx) * 2u;
+                    storageIndexForModelLayer(layer_idx) * 2u;
                 const auto bind = [&](DeviceMoELayerRuntime &state)
                 {
                     state.runtime_histogram_banks =
@@ -3926,9 +4257,9 @@ namespace llaminar2
                     state.runtime_histogram_active_bank =
                         device_runtime_histogram_active_bank_;
                 };
-                bind(host_layers_[static_cast<std::size_t>(layer_idx)]);
-                bind(initial_host_layers_[static_cast<std::size_t>(layer_idx)]);
-                bind(empty_host_layers_[static_cast<std::size_t>(layer_idx)]);
+                bind(host_layers_[storageIndexForModelLayer(layer_idx)]);
+                bind(initial_host_layers_[storageIndexForModelLayer(layer_idx)]);
+                bind(empty_host_layers_[storageIndexForModelLayer(layer_idx)]);
             }
 
             /* Enabling is model-setup only, immediately after construction.
@@ -4379,6 +4710,7 @@ namespace llaminar2
     {
         const auto &hist_config = histogram.config();
         if (!host_runtime_histogram_snapshot_ ||
+            histogram.firstModelLayer() != firstModelLayer() ||
             hist_config.num_layers != num_layers_ ||
             hist_config.num_experts != num_experts_ ||
             hist_config.top_k != top_k_)
@@ -4397,11 +4729,11 @@ namespace llaminar2
                              moe_runtime_abi::kHistogramSourceCount>
             source_names{"decode", "prefill", "grouped_verifier"};
 
-        for (int layer_idx = 0; layer_idx < num_layers_; ++layer_idx)
+        for (int layer_idx = firstModelLayer(); layer_idx < endModelLayer(); ++layer_idx)
         {
             const auto &bank =
                 host_runtime_histogram_snapshot_[
-                    static_cast<std::size_t>(layer_idx)];
+                    storageIndexForModelLayer(layer_idx)];
             for (std::size_t source = 0;
                  source < moe_runtime_abi::kHistogramSourceCount;
                  ++source)
@@ -4471,8 +4803,8 @@ namespace llaminar2
                 "[MoERuntimeTable] GPU runtime-table upload requires an "
                 "explicit non-null producer stream");
         }
-        auto *dst = device_layers_ + layer_idx;
-        auto *src = host_layers_.data() + layer_idx;
+        auto *dst = device_layers_ + storageIndexForModelLayer(layer_idx);
+        auto *src = host_layers_.data() + storageIndexForModelLayer(layer_idx);
         copyHostToMirror(device_id_, dst, src, sizeof(DeviceMoELayerRuntime), stream,
                          layerPrefix(layer_idx) + "runtime table upload");
     }
@@ -4488,17 +4820,17 @@ namespace llaminar2
                 "explicit non-null producer stream");
         }
         validateLayerIndex(layer_idx);
-        const auto idx = static_cast<size_t>(layer_idx);
+        const auto idx = storageIndexForModelLayer(layer_idx);
         copyHostToMirror(
             device_id_,
-            device_initial_layers_ + layer_idx,
+            device_initial_layers_ + storageIndexForModelLayer(layer_idx),
             initial_host_layers_.data() + idx,
             sizeof(DeviceMoELayerRuntime),
             stream,
             layerPrefix(layer_idx) + "initial runtime template upload");
         copyHostToMirror(
             device_id_,
-            device_empty_layers_ + layer_idx,
+            device_empty_layers_ + storageIndexForModelLayer(layer_idx),
             empty_host_layers_.data() + idx,
             sizeof(DeviceMoELayerRuntime),
             stream,

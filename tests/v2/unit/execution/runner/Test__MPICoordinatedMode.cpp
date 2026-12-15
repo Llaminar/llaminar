@@ -2,9 +2,11 @@
  * @file Test__MPICoordinatedMode.cpp
  * @brief Unit tests for MPI coordinated mode in OrchestrationRunner
  *
- * Tests the MPI worker loop protocol where rank 0 broadcasts commands
- * to non-root ranks, enabling them to participate in inference collectives
- * (AllreduceStage) in lockstep.
+ * Tests the MPI worker loop protocol where the resolved command root publishes
+ * metadata to peers. Prompt payloads reach only continuation consumers; expert
+ * followers retain their sparse ticket lifecycle without unused token traffic.
+ * Sampling checks authenticate the complete law, including prompt repetition,
+ * on both the command publisher and worker receiver.
  *
  * Uses a RecordingMPIContext that records all broadcast calls (data + types)
  * so we can verify the protocol without real MPI.
@@ -14,6 +16,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "../../SourceShardReader.h"
 #include <gmock/gmock.h>
 
 #include "execution/runner/OrchestrationRunner.h"
@@ -25,6 +28,7 @@
 
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string_view>
 
 using namespace llaminar2;
@@ -192,6 +196,20 @@ namespace
             logits_[3] = 10.0f; // Token 3 is always argmax
         }
 
+        /**
+         * @brief Admit response policy in this model-free protocol/sampling witness.
+         * @param request Existing immutable admission, including any target-count proof.
+         * @return True only for a valid closed program; no QSA/indexer graph exists here.
+         */
+        bool admitSparseQueryExecutionProgram(const DeviceGenerationAdmissionRequest &request) override
+        {
+            if (!request.valid()) return false;
+            (void)resolveSparseQueryExecutionProgram(request);
+            return true;
+        }
+        /** @brief No query graph policy is retained by this explicit no-consumer witness. */
+        void endSparseQueryExecutionProgram() noexcept override {}
+
         bool forward(const int *tokens, int seq_len) override
         {
             forward_call_count_++;
@@ -201,6 +219,36 @@ namespace
             if (fail_after_n_forwards_ > 0 && forward_call_count_ > fail_after_n_forwards_)
                 return false;
             return forward_success_;
+        }
+
+        /**
+         * @brief Admit positive live prompt extents in the protocol-only witness.
+         * @param seq_len Live prompt token count.
+         * @return Whether this witness can record the scheduled request.
+         */
+        bool supportsPrefillChunkSchedule(int seq_len) const override
+        {
+            return seq_len > 0;
+        }
+
+        /**
+         * @brief Accept the production prefill entrypoint in this protocol witness.
+         * @param tokens Exact unpadded request data to record.
+         * @param seq_len Live prompt count.
+         * @param policy Scheduling policy, irrelevant to the device-free witness.
+         * @param pad_token_id Unused: this witness never adds padded model rows.
+         * @param allow_padded_execution Unused: only live tokens are recorded.
+         * @return The same injected outcome as the ordinary forward witness.
+         */
+        bool forwardPrefillChunkSchedule(
+            const int *tokens, int seq_len,
+            const PrefillChunkSchedulerPolicy &policy, int pad_token_id,
+            bool allow_padded_execution) override
+        {
+            (void)policy;
+            (void)pad_token_id;
+            (void)allow_padded_execution;
+            return forward(tokens, seq_len);
         }
 
         const float *logits() const override { return logits_.data(); }
@@ -325,7 +373,8 @@ namespace
         RunnerBundle createRunner(
             int mpi_rank,
             int mpi_world_size,
-            int retained_mtp_draft_capacity = 0)
+            int retained_mtp_draft_capacity = 0,
+            std::shared_ptr<MoERoutedExpertPlacementPlan> overlay = {})
         {
             auto mock = std::make_unique<MockInferenceRunner>();
             auto *mock_ptr = mock.get();
@@ -340,6 +389,7 @@ namespace
                 PrefixCacheStorageMode::Disabled;
             config.mtp.graph_capacity_draft_tokens =
                 retained_mtp_draft_capacity;
+            config.moe_routed_expert_plan = std::move(overlay);
 
             auto plan = createPlan(mpi_rank);
             plan.runtime.prefix_cache.enabled = false;
@@ -434,6 +484,104 @@ namespace
         // Verify forward was called with the tokens
         EXPECT_EQ(mock->forwardCallCount(), 1);
         EXPECT_THAT(mock->lastForwardTokens(), ElementsAre(1, 2, 3));
+    }
+
+    // =========================================================================
+    // Prompt recipients: ordinary consumers versus expert-only followers
+    // =========================================================================
+
+    /** @brief Device-free resolved topology with one continuation and one expert rank. */
+    std::shared_ptr<MoERoutedExpertPlacementPlan> promptRecipientOverlay(int root)
+    {
+        auto overlay = std::make_shared<MoERoutedExpertPlacementPlan>();
+        overlay->enabled = true;
+        overlay->topology = RoutedExpertPlacementTopology::TieredOverlay;
+        overlay->continuation_domain = overlay->base_model_domain =
+            overlay->shared_expert_domain = "continuation";
+        overlay->residency_policy = RoutedExpertResidencyPolicy::StaticById;
+        for (int role = 0; role != 2; ++role)
+        {
+            RoutedExpertDomain domain;
+            domain.name = role == 0 ? "continuation" : "experts";
+            domain.scope = ExecutionDomainScope::RANK_LOCAL;
+            domain.backend = CollectiveBackendType::HOST;
+            domain.owner_rank = role == 0 ? root : 1 - root;
+            domain.participants = {GlobalDeviceAddress::cpu(domain.owner_rank)};
+            overlay->domains.push_back(domain);
+            RoutedExpertTier tier;
+            tier.name = domain.name;
+            tier.domain = domain.name;
+            tier.priority = role;
+            tier.fallback = role == 1;
+            overlay->routed_tiers.push_back(tier);
+        }
+        return overlay;
+    }
+
+    TEST_F(Test__MPICoordinatedMode, ExpertOverlayPrefillPublishesHeaderWithoutUnusedPromptBytes)
+    {
+        for (int root : {0, 1})
+        {
+            auto [runner, mock, mpi] = createRunner(root, 2, 0, promptRecipientOverlay(root));
+            ASSERT_EQ(runner->coordinatedRootRank(), root);
+            runner->setMPICoordinatedMode(true);
+            for (std::size_t count : {8192u, 1u, 65u, 3u})
+            {
+                const std::vector<std::int32_t> prompt(count, 7);
+                mpi->clearRecords();
+                ASSERT_TRUE(runner->prefill(prompt)) << runner->lastError();
+                // The ordinary PREFILL tag and three-word progress header are
+                // retained. The sole consumer owns its tokens already.
+                ASSERT_EQ(mpi->broadcastCount(), 2u);
+                EXPECT_THAT(mpi->broadcasts()[0].int_data, ElementsAre(
+                    static_cast<int32_t>(OrchestrationRunner::MPICommand::PREFILL)));
+                EXPECT_THAT(mpi->broadcasts()[1].int_data,
+                            ElementsAre(static_cast<int32_t>(count), 0, 0));
+                EXPECT_EQ(mpi->broadcasts()[0].root, root);
+                EXPECT_EQ(mpi->broadcasts()[1].root, root);
+                EXPECT_EQ(mock->lastForwardTokens(), prompt);
+            }
+            EXPECT_EQ(mpi->barrierCount(), 0u);
+        }
+    }
+
+    TEST(ContinuationRequestGroup, ExpertFollowersNeverAllocateOrReceivePromptPayloads)
+    {
+        for (int root : {0, 1})
+        {
+            auto mpi = std::make_shared<RecordingMPIContext>(1 - root, 2);
+            ContinuationRequestGroup group(mpi, {root});
+            EXPECT_EQ(group.role(), ContinuationRequestGroup::Role::ExpertOnly);
+            EXPECT_EQ(group.scope(), ContinuationRequestGroup::Scope::ProcessLocalContinuation);
+            for (std::size_t count : {8192u, 1u, 31u})
+            {
+                const auto tokens = group.receivePrompt(count, root);
+                EXPECT_TRUE(tokens.empty());
+                EXPECT_EQ(tokens.capacity(), 0u);
+            }
+            EXPECT_EQ(mpi->broadcastCount(), 0u);
+            EXPECT_EQ(mpi->barrierCount(), 0u);
+            EXPECT_THROW((void)group.coordinationCommunicator(), std::logic_error);
+            EXPECT_THROW(group.publishPrompt(std::vector<int32_t>{1}, root), std::logic_error);
+        }
+    }
+
+    TEST(ContinuationRequestGroup, InvalidMembershipAndPromptAuthorityFailBeforeTransport)
+    {
+        auto mpi = std::make_shared<RecordingMPIContext>(0, 3);
+        for (const auto &members : std::vector<std::vector<int>>{
+                 {}, {-1}, {3}, {0, 0}, {1, 0}, {0, 1, 1}})
+            EXPECT_THROW((void)ContinuationRequestGroup(mpi, members), std::invalid_argument);
+        ContinuationRequestGroup group(mpi, {0});
+        EXPECT_THROW(group.publishPrompt({}, 0), std::invalid_argument);
+        EXPECT_THROW(group.publishPrompt(std::vector<int32_t>{1}, 1), std::invalid_argument);
+        EXPECT_THROW((void)group.receivePrompt(1, 0), std::logic_error);
+        ContinuationRequestGroup excluded(std::make_shared<RecordingMPIContext>(1, 3), {0});
+        EXPECT_THROW((void)excluded.receivePrompt(0, 0), std::invalid_argument);
+        EXPECT_THROW((void)excluded.receivePrompt(
+            static_cast<std::size_t>(std::numeric_limits<int>::max()) + 1u, 0),
+            std::invalid_argument);
+        EXPECT_EQ(mpi->broadcastCount(), 0u);
     }
 
     // =========================================================================
@@ -627,10 +775,11 @@ namespace
         params.top_p = 0.9f;
         params.top_k = 40;
         params.seed = 42;
+        params.repetition_penalty = 1.1f;
 
         runner->setSamplingParams(params);
 
-        // Expected: command tag + the complete six-field sampling policy.
+        // Expected: command tag plus all seven fields of the sampling policy.
         ASSERT_EQ(mpi->broadcastCount(), 2u);
 
         // Command tag
@@ -638,16 +787,17 @@ namespace
         EXPECT_EQ(cmd.int_data[0],
                   static_cast<int32_t>(OrchestrationRunner::MPICommand::SET_SAMPLING));
 
-        // Params buffer: temperature, top_p, top_k, seed, and both penalties.
+        // Params buffer includes multiplicative repetition after additive penalties.
         const auto &data = mpi->broadcasts()[1];
         EXPECT_EQ(data.type, RecordingMPIContext::BroadcastRecord::Type::FLOAT);
-        ASSERT_EQ(data.float_data.size(), 6u);
+        ASSERT_EQ(data.float_data.size(), 7u);
         EXPECT_FLOAT_EQ(data.float_data[0], 0.7f);
         EXPECT_FLOAT_EQ(data.float_data[1], 0.9f);
         EXPECT_FLOAT_EQ(data.float_data[2], 40.0f);
         EXPECT_FLOAT_EQ(data.float_data[3], 42.0f);
         EXPECT_FLOAT_EQ(data.float_data[4], 0.0f);
         EXPECT_FLOAT_EQ(data.float_data[5], 0.0f);
+        EXPECT_FLOAT_EQ(data.float_data[6], 1.1f);
     }
 
     // =========================================================================
@@ -818,6 +968,65 @@ namespace
                   static_cast<int32_t>(OrchestrationRunner::MPICommand::SHUTDOWN));
     }
 
+    /** @test Fatal authority cleanup uses the existing terminal command once,
+     * including a nonzero original coordinated root. This scripted context
+     * grants no model/native execution readiness.
+     */
+    TEST_F(Test__MPICoordinatedMode, AbortAuthorityPublishesOriginalShutdownExactlyOnce)
+    {
+        for (const int root : {0, 1})
+        {
+            auto [runner, mock, mpi] = createRunner(root, 2, 0, promptRecipientOverlay(root));
+            ASSERT_EQ(runner->coordinatedRootRank(), root);
+            runner->setMPICoordinatedMode(true);
+            IOrchestrationRunner &original = *runner;
+            EXPECT_NO_THROW(original.abortMPIWorkers("original authority observation failure"));
+            EXPECT_NO_THROW(original.abortMPIWorkers("repeated terminal observation"));
+            runner->shutdownMPIWorkers();
+            ASSERT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mpi->broadcasts()[0].root, root);
+            EXPECT_THAT(mpi->broadcasts()[0].int_data,
+                        ElementsAre(static_cast<int32_t>(OrchestrationRunner::MPICommand::SHUTDOWN)));
+            EXPECT_EQ(mpi->barrierCount(), 0u);
+            EXPECT_EQ(mock->forwardCallCount(), 0);
+        }
+    }
+
+    /** @test A follower preserves its original failure and abort authority;
+     * it must never enter root-only SHUTDOWN publication or an unrelated wait.
+     * MPI_COMM_NULL is the fixture's existing device-free fatal-throw boundary.
+     */
+    TEST_F(Test__MPICoordinatedMode, AbortFollowerPreservesFailureWithoutRootPublication)
+    {
+        for (const int root : {0, 1})
+        {
+            const int follower = 1 - root;
+            auto [runner, mock, mpi] = createRunner(follower, 2, 0, promptRecipientOverlay(root));
+            ASSERT_EQ(runner->coordinatedRootRank(), root);
+            ASSERT_EQ(mpi->communicator(), MPI_COMM_NULL);
+            runner->setMPICoordinatedMode(true);
+            IOrchestrationRunner &original = *runner;
+            const std::string reason = "original rank-" + std::to_string(follower) + " observer failure";
+            try
+            {
+                original.abortMPIWorkers(reason);
+                FAIL() << "A failed follower must not return to coordinated work";
+            }
+            catch (const std::runtime_error &error)
+            {
+                const std::string diagnostic = error.what();
+                EXPECT_THAT(diagnostic, HasSubstr(reason));
+                EXPECT_THAT(diagnostic, HasSubstr("rank " + std::to_string(follower)));
+                EXPECT_THAT(diagnostic, HasSubstr("coordinated cancellation"));
+                EXPECT_THAT(diagnostic, HasSubstr("further collective order is indeterminate"));
+                EXPECT_THAT(diagnostic, Not(HasSubstr("Only the coordinated root")));
+            }
+            EXPECT_EQ(mpi->broadcastCount(), 0u);
+            EXPECT_EQ(mpi->barrierCount(), 0u);
+            EXPECT_EQ(mock->forwardCallCount(), 0);
+        }
+    }
+
     TEST_F(Test__MPICoordinatedMode,
            RootRejectsRequestResetAfterWorkerShutdown)
     {
@@ -842,11 +1051,9 @@ namespace
          * maintenance Barrier until SHUTDOWN has released that receive. The
          * runtime test above proves wire identity and this source invariant
          * locks down the otherwise unobservable cross-component ordering. */
-        std::ifstream source(LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
-        ASSERT_TRUE(source.good());
-        const std::string text{
-            std::istreambuf_iterator<char>(source),
-            std::istreambuf_iterator<char>()};
+        const std::string text = llaminar2::test_support::readSourceFileOrFamily(
+            LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
+        ASSERT_FALSE(text.empty());
         const auto function_begin = text.find(
             "void OrchestrationRunner::shutdownMPIWorkers()");
         ASSERT_NE(function_begin, std::string::npos);
@@ -882,11 +1089,9 @@ namespace
         /* A one-rank topology has no command wire to observe, so lock down the
          * lifecycle edge structurally. Real device integration independently
          * proves that this drain retires old banks and recycles live slots. */
-        std::ifstream source(LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
-        ASSERT_TRUE(source.good());
-        const std::string text{
-            std::istreambuf_iterator<char>(source),
-            std::istreambuf_iterator<char>()};
+        const std::string text = llaminar2::test_support::readSourceFileOrFamily(
+            LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
+        ASSERT_FALSE(text.empty());
         const auto function_begin = text.find(
             "void OrchestrationRunner::shutdownMPIWorkers()");
         ASSERT_NE(function_begin, std::string::npos);
@@ -1536,11 +1741,9 @@ namespace
          * device-free tests, while production parity proves this exact branch
          * with a retained transaction follower and real weights.
          */
-        std::ifstream source(LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
-        ASSERT_TRUE(source.good());
-        const std::string text{
-            std::istreambuf_iterator<char>(source),
-            std::istreambuf_iterator<char>()};
+        const std::string text = llaminar2::test_support::readSourceFileOrFamily(
+            LLAMINAR_ORCHESTRATION_RUNNER_SOURCE);
+        ASSERT_FALSE(text.empty());
         const auto prefill_case = text.find("case MPICommand::PREFILL:");
         ASSERT_NE(prefill_case, std::string::npos);
         const auto next_case = text.find(
@@ -1614,7 +1817,7 @@ namespace
     {
         auto scripted = std::make_shared<ScriptedMPIContext>(1, 2);
         scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::SET_SAMPLING)});
-        scripted->scriptFloat({0.7f, 0.9f, 40.0f, 42.0f}); // temp, top_p, top_k, seed
+        scripted->scriptFloat({0.7f, 0.9f, 40.0f, 42.0f, 0.0f, 0.0f, 1.1f});
         scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::SHUTDOWN)});
 
         auto [runner, mock, mpi] = createWorkerRunner(scripted);
@@ -1626,6 +1829,7 @@ namespace
         EXPECT_FLOAT_EQ(params.top_p, 0.9f);
         EXPECT_EQ(params.top_k, 40);
         EXPECT_EQ(params.seed, 42u);
+        EXPECT_FLOAT_EQ(params.repetition_penalty, 1.1f);
     }
 
     TEST_F(Test__MPICoordinatedMode, WorkerLoopInstallsRootStopPolicyBeforeInference)
@@ -1678,7 +1882,7 @@ namespace
         // Typical server sequence: clear → set sampling → prefill → decode → decode → shutdown
         scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::CLEAR_CACHE)});
         scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::SET_SAMPLING)});
-        scripted->scriptFloat({0.0f, 1.0f, 0.0f, 0.0f}); // greedy params
+        scripted->scriptFloat({0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}); // greedy params
         scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::PREFILL)});
         scripted->scriptInt32({2, 0, 0}); // token count and retired progress
         scripted->scriptInt32({10, 20}); // tokens
@@ -1901,6 +2105,60 @@ namespace
         EXPECT_EQ(mock->clearCacheCount(), 2);
         // All script entries consumed
         EXPECT_EQ(mpi->scriptPosition(), mpi->scriptSize());
+    }
+
+    TEST_F(Test__MPICoordinatedMode, ClearCacheSkipsRedundantBackToBackCleanResetOnRootButResetsWhenDirty)
+    {
+        // Coordinated root: first clearCache() resets & broadcasts; immediate
+        // back-to-back clearCache() skips redundant MPI/GPU reset; prefill()
+        // dirties state so the next clearCache() runs cleanly again.
+        {
+            auto [runner, mock, mpi] = createRunner(0, 2);
+            runner->setMPICoordinatedMode(true);
+
+            runner->clearCache();
+            EXPECT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mock->clearCacheCount(), 1);
+
+            // Second consecutive clearCache() with no intervening request state
+            // mutation must skip redundant broadcast and runner reset.
+            runner->clearCache();
+            EXPECT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mock->clearCacheCount(), 1);
+
+            // Prefill marks state dirty -> next clearCache() must broadcast & reset.
+            ASSERT_TRUE(runner->prefill({1, 2, 3}));
+            mpi->clearRecords();
+            runner->clearCache();
+            EXPECT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mock->clearCacheCount(), 2);
+
+            // Immediately calling clearCache() again (simulating entry clearCache
+            // right after exit ~RequestCacheCleanup) is skipped cleanly.
+            runner->clearCache();
+            EXPECT_EQ(mpi->broadcastCount(), 1u);
+            EXPECT_EQ(mock->clearCacheCount(), 2);
+
+            // Toggling coordinated mode invalidates clean tracking.
+            runner->setMPICoordinatedMode(false);
+            runner->clearCache();
+            EXPECT_EQ(mock->clearCacheCount(), 3);
+        }
+
+        // Non-root coordinated worker MUST NEVER skip CLEAR_CACHE received from root,
+        // even when two CLEAR_CACHE commands arrive back-to-back.
+        {
+            auto scripted = std::make_shared<ScriptedMPIContext>(1, 2);
+            scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::CLEAR_CACHE)});
+            scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::CLEAR_CACHE)});
+            scripted->scriptInt32({static_cast<int32_t>(OrchestrationRunner::MPICommand::SHUTDOWN)});
+
+            auto [runner, mock, mpi] = createWorkerRunner(scripted);
+            runner->runMPIWorkerLoop();
+
+            EXPECT_EQ(mock->clearCacheCount(), 2);
+            EXPECT_EQ(mpi->scriptPosition(), mpi->scriptSize());
+        }
     }
 
 } // namespace

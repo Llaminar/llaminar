@@ -19,6 +19,10 @@
  *
  * @author David Sanftenberg
  * @date May 2026
+ *
+ * Local and global pipeline stages share the original rank-owned prepared
+ * source and PMA handoff. Global topology remains immutable metadata; remote
+ * execution, activation transport and model-context reuse are not impersonated.
  */
 
 #pragma once
@@ -32,9 +36,11 @@
 #include "DomainCommunicatorRegistry.h"
 
 #include <memory>
+#include <unordered_map>
 
 namespace llaminar2
 {
+    class ILocalTPContext;
 
     // =========================================================================
     // StageBuildContext
@@ -62,9 +68,21 @@ namespace llaminar2
         /// One model-owned additive binding namespace, shared by every stage.
         std::shared_ptr<PreparedWeightStore> prepared_weight_store;
 
+        /// Explicit model-light admission, rejected for concrete model contexts.
+        TestableInferenceRunnerOverrides test_runner_overrides;
+
+        /// Exact local stage bindings; empty for a dense model. The complete
+        /// set is installed before any child prepares weights or captures.
+        std::vector<std::shared_ptr<const MoEOverlayPipelineStageBinding>> moe_stage_bindings;
+
         /// Registry of domain communicators for global TP stages.
         /// May be nullptr; if so, global TP stage building will throw.
         DomainCommunicatorRegistry *domain_registry = nullptr;
+
+        /// Optional pre-created per-stage LocalTP contexts quoted during
+        /// OrchestrationRunner::setupLocalTPContext() before PMA admission.
+        /// Ownership moves to the stage's RankOrchestrator when present.
+        std::unordered_map<int, std::unique_ptr<ILocalTPContext>> *precreated_local_tp_contexts = nullptr;
     };
 
     // =========================================================================

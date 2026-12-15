@@ -4,17 +4,26 @@
  *
  * Also verifies that fatal physical-progress diagnostics preserve immutable
  * endpoint identity, distinguish projection roles, and never mutate receipts.
+ * Metadata-only cohort sweeps prove whole/sharded targets and physical shadow
+ * obligations without creating artificial MPI ranks or claiming device execution.
  */
 
 #include <gtest/gtest.h>
 
 #include "execution/moe/MoEOverlayDeviceControllerKernels.h"
 #include "execution/moe/MoEOverlayDevicePhysicalMovement.h"
+#include "execution/moe/MoEOverlayCycleSearch.h"
+#include "execution/moe/MoEOverlayPhysicalLaneDemand.h"
+#include "execution/moe/MoEExpertShardCohort.h"
+#include "execution/moe/MoEOverlayDevicePreparedArrivalInbox.h"
+#include "execution/moe/MoEOverlayNodeLocalDeviceControllerFabric.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace llaminar2::test
@@ -137,42 +146,27 @@ namespace llaminar2::test
             MoEOverlayDeviceControllerTransactionKind kind,
             std::uint64_t base_epoch,
             std::vector<MoEOverlayDeviceMovementCommand> entries,
-            std::uint64_t topology_fingerprint = kTopologyFingerprint)
+            std::uint64_t topology_fingerprint = kTopologyFingerprint,
+            const MoEOverlayDeviceControllerTopology *original = nullptr)
         {
             const bool durable_placement =
                 kind == MoEOverlayDeviceControllerTransactionKind::
                             DynamicPlacement ||
                 kind == MoEOverlayDeviceControllerTransactionKind::
                             PreparedContextRestore;
-            const auto frozen_topology = topology();
-            const auto participantPriority =
-                [&frozen_topology](std::uint32_t participant_id)
+            const auto frozen_topology = original ? *original : topology();
+            const auto participantPriority = [&frozen_topology](MoEOverlayRouteTarget target)
             {
-                const auto participant = std::find_if(
-                    frozen_topology.participants.begin(),
-                    frozen_topology.participants.end(),
-                    [participant_id](const auto &candidate)
-                    {
-                        return candidate.participant_id ==
-                               static_cast<int>(participant_id);
-                    });
-                if (participant == frozen_topology.participants.end())
-                    throw std::logic_error(
-                        "test command names an unknown participant");
-                const auto group = std::find_if(
-                    frozen_topology.groups.begin(),
-                    frozen_topology.groups.end(),
-                    [&participant](const auto &candidate)
-                    {
-                        return candidate.tier_index == participant->tier_idx;
-                    });
-                if (group == frozen_topology.groups.end())
-                    throw std::logic_error(
-                        "test participant has no immutable tier group");
+                const auto *group = frozen_topology.groupForTarget(target);
+                if (!group)
+                    throw std::logic_error("test command has no original target group");
                 return group->tier_priority;
             };
             std::uint64_t bytes = 0u;
-            std::vector<std::uint8_t> changed_layers(3u, 0u);
+            std::uint32_t layer_count = 3u;
+            for (const auto &entry : entries)
+                layer_count = std::max(layer_count, entry.layer + 1u);
+            std::vector<std::uint8_t> changed_layers(layer_count, 0u);
             std::uint32_t promotions = 0u;
             std::uint32_t demotions = 0u;
             std::uint32_t same_priority_moves = 0u;
@@ -185,9 +179,9 @@ namespace llaminar2::test
                 }
                 changed_layers.at(entry.layer) = 1u;
                 const int source_priority =
-                    participantPriority(entry.source_participant);
+                    participantPriority(entry.source_target);
                 const int destination_priority =
-                    participantPriority(entry.destination_participant);
+                    participantPriority(entry.destination_target);
                 if (destination_priority < source_priority)
                     ++promotions;
                 else if (destination_priority > source_priority)
@@ -261,8 +255,8 @@ namespace llaminar2::test
                 }
             }
             result.entries = std::move(entries);
-            result.participant_count = 4u;
-            result.num_layers = 3u;
+            result.participant_count = static_cast<std::uint32_t>(frozen_topology.participants.size());
+            result.num_layers = layer_count;
             result.num_experts = 16u;
             return result;
         }
@@ -282,9 +276,10 @@ namespace llaminar2::test
                 .op = static_cast<std::uint32_t>(op),
                 .layer = layer,
                 .expert = expert,
-                .source_participant = source,
-                .destination_participant = destination,
-                .flags = static_cast<std::uint32_t>(axis),
+                .source_target = MoEOverlayRouteTarget::whole(source),
+                .destination_target = MoEOverlayRouteTarget::whole(destination),
+                .flags = moeOverlayMovementFlags(axis,
+                    op == MoEOverlayDeviceMovementOp::DurableMove ? 1u : 0u),
                 .payload_bytes = bytes,
             };
         }
@@ -300,14 +295,241 @@ namespace llaminar2::test
                     MoEOverlayDeviceMovementOp::TransientAssignment),
                 .layer = layer,
                 .expert = expert,
-                .source_participant = participant,
-                .destination_participant = participant,
+                .source_target = MoEOverlayRouteTarget::whole(participant),
+                .destination_target = MoEOverlayRouteTarget::whole(participant),
                 .payload_slot = kMoEOverlayDeviceInvalidSlot,
                 .flags = static_cast<std::uint32_t>(
                     MoEOverlayDeviceMovementAxis::ParticipantPlacement),
             };
         }
     } // namespace
+
+    namespace
+    {
+        /**
+         * @brief Build source-checked whole/cohort metadata without a live backend.
+         * @param backend Common compute type, validated by the cohort constructor.
+         * @param width Physical member extent; one denotes a whole expert.
+         * @param tier Logical target, also separating metadata-only rank identities.
+         * @param first_id First sparse canonical physical ID, never an array offset.
+         * @return Complete original source/cut target for logical expert zero.
+         */
+        MoEExpertOwner fragmentMovementTarget(DeviceType backend, int width, int tier, int first_id)
+        {
+            MoEExpertOwner result;
+            result.layer_idx = 0;
+            result.expert_id = 0;
+            result.tier_idx = tier;
+            result.tier_name = "tier_" + std::to_string(tier);
+            result.domain_name = "domain_" + std::to_string(tier);
+            const auto address = [backend](int ordinal) {
+                return backend == DeviceType::CPU ? GlobalDeviceAddress::cpu(ordinal)
+                    : backend == DeviceType::CUDA ? GlobalDeviceAddress::cuda(ordinal)
+                    : GlobalDeviceAddress::rocm(ordinal);
+            };
+            if (width == 1)
+            {
+                result.owner_participant = first_id;
+                result.device = address(0).toLocalDeviceId();
+                result.owner_world_rank = tier;
+                result.owner_world_rank_known = true;
+                result.domain_participant_index = 0;
+                return result;
+            }
+            result.device = DeviceId::invalid();
+            MoEOverlayLayerWeightManifest source;
+            source.layer_idx = 0;
+            source.projections = {
+                MoEOverlayProjectionWeightManifest{.projection = ExpertTierWeightProjection::Gate,
+                    .N = 4096, .K = 256, .format = ExpertWeightFormat::floating(TensorType::FP32)},
+                MoEOverlayProjectionWeightManifest{.projection = ExpertTierWeightProjection::Up,
+                    .N = 4096, .K = 256, .format = ExpertWeightFormat::floating(TensorType::FP32)},
+                MoEOverlayProjectionWeightManifest{.projection = ExpertTierWeightProjection::Down,
+                    .N = 256, .K = 4096, .format = ExpertWeightFormat::floating(TensorType::FP32)},
+            };
+            std::vector<MoEExpertShardCohort::Participant> members;
+            for (int member = 0; member < width; ++member)
+                members.push_back({.participant_id = first_id + 3 * member,
+                    .world_rank = backend == DeviceType::CPU ? tier * 64 + member : tier,
+                    .address = address(member)});
+            auto cuts = backend == DeviceType::CPU
+                ? MoEExpertShardCohort::balancedIntervals(source, width)
+                : MoEExpertShardCohort::gpuIntervals(source, width, 0);
+            result.shard_cohort = std::make_shared<const MoEExpertShardCohort>(backend == DeviceType::CPU
+                ? MoEExpertShardCohort::checked(source, 8, std::move(members), std::move(cuts))
+                : MoEExpertShardCohort::checkedRankLocalGPU(source, 8, std::move(members), std::move(cuts)));
+            return result;
+        }
+
+        /**
+         * @brief Retain two original logical targets in one closed swap receipt.
+         * @param source Original whole or cohort owner of expert zero.
+         * @param destination Original whole or cohort owner of expert one.
+         * @return Physical receipt with one shadow per arriving member and no fake owner.
+         * @note This tests validation of already-authenticated metadata, not the
+         * still-pending GPU controller authoring of cohort movement commands.
+         */
+        MoEOverlayDevicePhysicalMovementBatch fragmentMovementBatch(
+            MoEExpertOwner source, MoEExpertOwner destination)
+        {
+            MoEOverlayDevicePhysicalMovementBatch result;
+            result.kind = MoEOverlayDeviceControllerTransactionKind::DynamicPlacement;
+            result.topology_fingerprint = kTopologyFingerprint;
+            result.transaction_id = result.base_epoch = 1;
+            result.candidate_epoch = 2;
+            result.command_digest = 17;
+            result.command_count = 2;
+            result.participant_count = static_cast<std::uint32_t>(
+                MoEExpertPlacementTarget::fromPlacement(source)->participantCount() +
+                MoEExpertPlacementTarget::fromPlacement(destination)->participantCount());
+            result.num_layers = 1;
+            result.num_experts = 8;
+            result.execution_fingerprint = {.low = 7, .high = 9};
+            constexpr std::size_t expert_bytes = 3u * 4096u * 256u * sizeof(float);
+            result.migrations.push_back({.layer_idx = 0, .expert_id = 0,
+                .estimated_weight_bytes = expert_bytes, .source = source, .destination = destination});
+            source.expert_id = destination.expert_id = 1;
+            result.migrations.push_back({.layer_idx = 0, .expert_id = 1,
+                .estimated_weight_bytes = expert_bytes, .source = destination, .destination = source});
+            result.packed_weight_bytes = 2u * expert_bytes;
+            result.migration_cycles = buildMoEOverlayMigrationCycles(result.migrations);
+            result.shadow_requirements = buildMoEOverlayShadowRequirements(result.migrations);
+            return result;
+        }
+    }
+
+    /** @brief Typed commands retain complete targets at unequal metadata degrees without fake owners. */
+    /** @brief Empty-local ranks and original sparse members never resolve through cohort sentinels. */
+    /** Both durable objectives translate every row without changing payload volume. */
+    TEST(Test__MoEOverlayDevicePhysicalMovement,
+         PipelineStageDurableCyclesRetainGlobalLayerIdentity)
+    {
+        for (const auto kind : {MoEOverlayDeviceControllerTransactionKind::DynamicPlacement,
+                               MoEOverlayDeviceControllerTransactionKind::PreparedContextRestore})
+        for (const int origin : {0, 32, 40, std::numeric_limits<int>::max() - 3})
+        for (std::uint32_t row = 0u; row < 3u; ++row)
+        {
+            SCOPED_TRACE(::testing::Message() << "kind=" << static_cast<int>(kind)
+                << " origin=" << origin << " row=" << row);
+            auto command = commandBatch(kind, 7u, {
+                move(MoEOverlayDeviceMovementOp::DurableMove, row, 3, 3, 0),
+                move(MoEOverlayDeviceMovementOp::DurableMove, row, 2, 2, 1),
+                move(MoEOverlayDeviceMovementOp::DurableMove, row, 0, 0, 2),
+                move(MoEOverlayDeviceMovementOp::DurableMove, row, 1, 1, 3),
+            });
+            const auto zero_origin = makeMoEOverlayDevicePhysicalMovementBatch(command, topology());
+            command.first_model_layer = origin;
+            ASSERT_TRUE(command.valid());
+            const auto physical = makeMoEOverlayDevicePhysicalMovementBatch(command, topology());
+            ASSERT_TRUE(physical.valid());
+            EXPECT_EQ(physical.first_model_layer, origin);
+            EXPECT_EQ(physical.num_layers, 3u);
+            EXPECT_EQ(physical.packed_weight_bytes, 16384u);
+            ASSERT_EQ(physical.migrations.size(), 4u);
+            ASSERT_EQ(physical.migration_cycles.size(), 1u);
+            ASSERT_EQ(physical.shadow_requirements.size(), 4u);
+            const int global_layer = origin + static_cast<int>(row);
+            EXPECT_EQ(physical.migration_cycles.front().layer_idx, global_layer);
+            for (std::size_t index = 0; index < physical.migrations.size(); ++index)
+            {
+                const auto &migration = physical.migrations[index];
+                EXPECT_EQ(migration.layer_idx, global_layer);
+                EXPECT_EQ(migration.source.layer_idx, global_layer);
+                EXPECT_EQ(migration.destination.layer_idx, global_layer);
+                EXPECT_EQ(migration.estimated_weight_bytes, 4096u);
+                EXPECT_EQ(migration.source.device, zero_origin.migrations[index].source.device);
+                EXPECT_EQ(migration.destination.device, zero_origin.migrations[index].destination.device);
+                EXPECT_EQ(command.entries[index].layer, row);
+                EXPECT_EQ(physical.shadow_requirements[index].layer_idx, global_layer);
+                EXPECT_EQ(physical.shadow_requirements[index].slot_count, 1u);
+            }
+            EXPECT_EQ(physical.execution_fingerprint == zero_origin.execution_fingerprint, origin == 0);
+        }
+    }
+
+    /** Transient assignments retain compact device rows; only actual arrivals move bytes. */
+    TEST(Test__MoEOverlayDevicePhysicalMovement,
+         PipelineStageLLEPArrivalsAndAssignmentsKeepExactExtent)
+    {
+        for (const int origin : {0, 32, 40, std::numeric_limits<int>::max() - 3})
+        {
+            auto command = commandBatch(MoEOverlayDeviceControllerTransactionKind::CurrentBatchLLEP,
+                17u, {assignment(2, 5, 1),
+                      move(MoEOverlayDeviceMovementOp::TransientArrival, 2, 7, 0, 2,
+                           8192u, MoEOverlayDeviceMovementAxis::ParticipantPlacement)});
+            command.first_model_layer = origin;
+            const auto physical = makeMoEOverlayDevicePhysicalMovementBatch(command, topology());
+            ASSERT_TRUE(physical.valid());
+            ASSERT_EQ(physical.migrations.size(), 1u);
+            EXPECT_EQ(physical.migrations[0].layer_idx, origin + 2);
+            EXPECT_EQ(physical.migrations[0].source.layer_idx, origin + 2);
+            EXPECT_EQ(physical.migrations[0].destination.layer_idx, origin + 2);
+            EXPECT_EQ(physical.command_count, 2u);
+            EXPECT_EQ(physical.packed_weight_bytes, 8192u);
+            EXPECT_TRUE(physical.migration_cycles.empty());
+            ASSERT_EQ(physical.shadow_requirements.size(), 1u);
+            EXPECT_EQ(physical.shadow_requirements[0].layer_idx, origin + 2);
+
+            auto resident = commandBatch(MoEOverlayDeviceControllerTransactionKind::CurrentBatchLLEP,
+                17u, {assignment(2, 5, 1)});
+            resident.first_model_layer = origin;
+            const auto assignment_only = makeMoEOverlayDevicePhysicalMovementBatch(resident, topology());
+            ASSERT_TRUE(assignment_only.valid());
+            EXPECT_EQ(assignment_only.first_model_layer, origin);
+            EXPECT_FALSE(assignment_only.movesWeights());
+            EXPECT_EQ(assignment_only.packed_weight_bytes, 0u);
+        }
+    }
+
+    /** No-movement receipts still distinguish equal-shaped stages and bound arithmetic. */
+    TEST(Test__MoEOverlayDevicePhysicalMovement,
+         PipelineStageNoOpIdentityAndInvalidIntervals)
+    {
+        for (const auto kind : {MoEOverlayDeviceControllerTransactionKind::StaticCheck,
+                               MoEOverlayDeviceControllerTransactionKind::DynamicPlacement,
+                               MoEOverlayDeviceControllerTransactionKind::PreparedContextRestore})
+        {
+            auto command = commandBatch(kind, 23u, {});
+            const auto zero_origin = makeMoEOverlayDevicePhysicalMovementBatch(command, topology());
+            command.first_model_layer = 32;
+            const auto physical = makeMoEOverlayDevicePhysicalMovementBatch(command, topology());
+            ASSERT_TRUE(physical.valid());
+            EXPECT_EQ(physical.first_model_layer, 32);
+            EXPECT_FALSE(physical.movesWeights());
+            EXPECT_NE(physical.execution_fingerprint, zero_origin.execution_fingerprint);
+            for (const int invalid_origin : {-1, std::numeric_limits<int>::max() - 2})
+            {
+                command.first_model_layer = invalid_origin;
+                EXPECT_FALSE(command.valid());
+                EXPECT_THROW((void)makeMoEOverlayDevicePhysicalMovementBatch(command, topology()),
+                    std::invalid_argument);
+                auto invalid = physical;
+                invalid.first_model_layer = invalid_origin;
+                EXPECT_FALSE(invalid.valid());
+            }
+        }
+    }
+
+    /** A coherent foreign migration must fail before cycle or shadow-slot admission. */
+    TEST(Test__MoEOverlayDevicePhysicalMovement,
+         PipelineStageRejectsForeignPhysicalLayerCoordinates)
+    {
+        auto command = commandBatch(MoEOverlayDeviceControllerTransactionKind::CurrentBatchLLEP,
+            17u, {move(MoEOverlayDeviceMovementOp::TransientArrival, 1, 7, 0, 2,
+                8192u, MoEOverlayDeviceMovementAxis::ParticipantPlacement)});
+        command.first_model_layer = 32;
+        const auto physical = makeMoEOverlayDevicePhysicalMovementBatch(command, topology());
+        ASSERT_TRUE(physical.valid());
+        for (const int foreign_layer : {0, 31, 35, std::numeric_limits<int>::max()})
+        {
+            auto foreign = physical;
+            foreign.migrations[0].layer_idx = foreign_layer;
+            foreign.migrations[0].source.layer_idx = foreign_layer;
+            foreign.migrations[0].destination.layer_idx = foreign_layer;
+            foreign.shadow_requirements[0].layer_idx = foreign_layer;
+            EXPECT_FALSE(foreign.valid()) << foreign_layer;
+        }
+    }
 
     TEST(Test__MoEOverlayDevicePhysicalMovement,
          ProjectionDiagnosticsPreserveExactPendingEndpointsAndReadiness)
@@ -384,6 +606,168 @@ namespace llaminar2::test
         EXPECT_TRUE(physical.migrations[0].destination.device.is_cuda());
         EXPECT_EQ(physical.migrations[0].source.owner_world_rank, 0);
         EXPECT_EQ(physical.migrations[0].destination.owner_world_rank, 1);
+    }
+
+    /** @test Invalid objective/cycle inputs cannot alias an admitted wire identity. */
+    TEST(Test__MoEOverlayDevicePhysicalMovement, MovementFlagsRejectInvalidIdentity)
+    {
+        constexpr auto maximum_cycle = UINT32_MAX >> 2u;
+        for (const auto raw_axis : {0u, 4u, 5u, UINT32_MAX})
+            for (const auto cycle : {0u, 1u, maximum_cycle})
+            {
+                const auto flags = moeOverlayMovementFlags(
+                    static_cast<MoEOverlayDeviceMovementAxis>(raw_axis), cycle);
+                EXPECT_EQ(flags, 0u);
+                EXPECT_EQ(moeOverlayMovementCycle(flags), 0u);
+                EXPECT_EQ(static_cast<std::uint32_t>(moeOverlayMovementAxis(flags)), 0u);
+            }
+        for (const auto axis : {MoEOverlayDeviceMovementAxis::TierResidency,
+                                MoEOverlayDeviceMovementAxis::ParticipantPlacement,
+                                MoEOverlayDeviceMovementAxis::Combined})
+        {
+            for (const auto cycle : {0u, 1u, maximum_cycle})
+            {
+                const auto flags = moeOverlayMovementFlags(axis, cycle);
+                EXPECT_EQ(moeOverlayMovementAxis(flags), axis);
+                EXPECT_EQ(moeOverlayMovementCycle(flags), cycle);
+            }
+            for (const auto overflow : {maximum_cycle + 1u, UINT32_MAX})
+                EXPECT_EQ(moeOverlayMovementFlags(axis, overflow), 0u);
+        }
+    }
+
+    /**
+     * @test Original production cycle search survives canonical destination sort.
+     * Two opposite authored triangles must consume two lanes, not the three
+     * swaps found by regrouping; three later layers prove the default 5/6 case.
+     */
+    TEST(Test__MoEOverlayDevicePhysicalMovement,
+         AuthoredCycleIdentityRetainsOriginalLaneBound)
+    {
+        for (const std::uint32_t admitted : {2u, 5u})
+        {
+            std::array<std::int32_t, 6> current{0, 1, 0, 2, 1, 2};
+            const std::array<std::int32_t, 6> desired{1, 2, 2, 1, 0, 0};
+            std::array<std::uint8_t, 6> excluded{};
+            std::array<std::uint8_t, 4> visited{};
+            std::array<std::uint32_t, 5> sources{}, next{}, cycle{};
+            std::vector<MoEOverlayDeviceMovementCommand> entries;
+            std::uint32_t authored = 0u;
+            for (;;)
+            {
+                const auto found = findMoEOverlayPlacementCycle(
+                    current.data(), desired.data(), excluded.data(), 4u, 6u,
+                    visited.data(), sources.data(), next.data(), cycle.data());
+                if (found.length == 0u)
+                    break;
+                ++authored;
+                for (std::uint32_t index = 0u; index < found.length; ++index)
+                {
+                    const auto expert = cycle[index];
+                    auto entry = move(MoEOverlayDeviceMovementOp::DurableMove,
+                                      0u, expert, current[expert], desired[expert]);
+                    entry.flags = moeOverlayMovementFlags(
+                        MoEOverlayDeviceMovementAxis::TierResidency, authored);
+                    entries.push_back(entry);
+                    current[expert] = desired[expert];
+                }
+            }
+            ASSERT_EQ(authored, 2u);
+            for (std::uint32_t id = 3u; id <= admitted; ++id)
+                for (std::uint32_t source : {0u, 1u})
+                {
+                    auto entry = move(MoEOverlayDeviceMovementOp::DurableMove,
+                                      id - 2u, source, source, 1u - source);
+                    entry.flags = moeOverlayMovementFlags(
+                        MoEOverlayDeviceMovementAxis::TierResidency, id);
+                    entries.push_back(entry);
+                }
+            std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b)
+            {
+                return std::tuple(a.destination_target.word(), a.layer, a.expert) <
+                       std::tuple(b.destination_target.word(), b.layer, b.expert);
+            });
+            auto command = commandBatch(
+                MoEOverlayDeviceControllerTransactionKind::DynamicPlacement, 7u, entries);
+            command.header.accepted_cycles = admitted;
+            ASSERT_TRUE(command.valid());
+            const auto physical = makeMoEOverlayDevicePhysicalMovementBatch(command, topology());
+            ASSERT_EQ(physical.migration_cycles.size(), admitted);
+            EXPECT_NO_THROW(requireSimpleMoEOverlayPhysicalCycles(
+                physical.migrations, physical.migration_cycles));
+            // This calls the genuine alternate host planner; it demonstrates
+            // why re-planning authenticated device groups changes lane demand.
+            EXPECT_EQ(decomposeMoEOverlayMigrationCycles(physical.migrations).size(), admitted + 1u);
+            for (const auto malformed : {0u, admitted + 1u, 1u})
+            {
+                auto bad = command;
+                bad.entries.front().flags = moeOverlayMovementFlags(
+                    MoEOverlayDeviceMovementAxis::TierResidency, malformed);
+                bad.header.command_digest = commandDigest(bad.entries);
+                if (malformed == 1u &&
+                    moeOverlayMovementCycle(command.entries.front().flags) == 1u)
+                    bad.entries.back().flags = moeOverlayMovementFlags(
+                        MoEOverlayDeviceMovementAxis::TierResidency, 1u);
+                bad.header.command_digest = commandDigest(bad.entries);
+                EXPECT_THROW(makeMoEOverlayDevicePhysicalMovementBatch(bad, topology()),
+                             std::invalid_argument);
+            }
+        }
+    }
+
+    /** @test Immutable device commands preserve distinct simple cycles sharing a target. */
+    TEST(Test__MoEOverlayDevicePhysicalMovement,
+         DurableCommandsRetainSimpleCyclesAcrossSharedTargets)
+    {
+        for (const auto kind : {
+                 MoEOverlayDeviceControllerTransactionKind::DynamicPlacement,
+                 MoEOverlayDeviceControllerTransactionKind::PreparedContextRestore})
+        {
+            for (const int first_layer : {0, 31})
+            {
+                auto command = commandBatch(kind, 7u, {
+                    move(MoEOverlayDeviceMovementOp::DurableMove, 1, 0, 2, 0),
+                    move(MoEOverlayDeviceMovementOp::DurableMove, 1, 1, 3, 0),
+                    move(MoEOverlayDeviceMovementOp::DurableMove, 1, 2, 0, 2),
+                    move(MoEOverlayDeviceMovementOp::DurableMove, 1, 3, 0, 3),
+                });
+                command.first_model_layer = first_layer;
+                command.entries[1].flags = moeOverlayMovementFlags(
+                    moeOverlayMovementAxis(command.entries[1].flags), 2u);
+                command.entries[3].flags = moeOverlayMovementFlags(
+                    moeOverlayMovementAxis(command.entries[3].flags), 2u);
+                command.header.command_digest = commandDigest(command.entries);
+                command.header.accepted_cycles = 2u;
+                ASSERT_TRUE(command.valid());
+                const auto physical = makeMoEOverlayDevicePhysicalMovementBatch(command, topology());
+                ASSERT_TRUE(physical.valid());
+
+                // Both swaps use target 0, but each original admitted cycle
+                // visits it only once. Joining them into an Euler circuit
+                // invents a repeated-target cycle outside the lane-plan bound.
+                EXPECT_NO_THROW(requireSimpleMoEOverlayPhysicalCycles(
+                    physical.migrations, physical.migration_cycles));
+                ASSERT_EQ(physical.migration_cycles.size(), 2u);
+                EXPECT_EQ(physical.migration_cycles[0].migration_indices,
+                          (std::vector<std::size_t>{0u, 2u}));
+                EXPECT_EQ(physical.migration_cycles[1].migration_indices,
+                          (std::vector<std::size_t>{1u, 3u}));
+                for (const auto &cycle : physical.migration_cycles)
+                    EXPECT_EQ(cycle.layer_idx, first_layer + 1);
+
+                EXPECT_EQ(physical.command_digest, command.header.command_digest);
+                EXPECT_EQ(physical.packed_weight_bytes, 4u * 4096u);
+                ASSERT_EQ(physical.migrations.size(), command.entries.size());
+                for (std::size_t index = 0; index < physical.migrations.size(); ++index)
+                {
+                    const auto &edge = physical.migrations[index];
+                    EXPECT_EQ(edge.expert_id, command.entries[index].expert);
+                    EXPECT_EQ(edge.source.owner_participant, command.entries[index].source_target.word());
+                    EXPECT_EQ(edge.destination.owner_participant, command.entries[index].destination_target.word());
+                    EXPECT_EQ(edge.axis, MoEOptimizationMovementAxis::TierResidency);
+                }
+            }
+        }
     }
 
     TEST(Test__MoEOverlayDevicePhysicalMovement,

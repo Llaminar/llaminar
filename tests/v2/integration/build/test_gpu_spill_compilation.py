@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 
@@ -20,10 +21,13 @@ ROOT = Path(__file__).resolve().parents[4]
 PROOF_INPUTS = (
     "tests/v2/integration/build/test_gpu_spill_compilation.py",
     "tests/v2/integration/build/CMakeLists.txt",
+    "tests/v2/integration/build/GpuSpillProbe.h",
     "tests/v2/integration/build/gpu_spill_probe.cu",
     "tests/v2/integration/build/gpu_spill_probe.hip",
     "cmake/GpuSpillGuard.cmake",
+    "cmake/gpu_kernel_text_budgets.json",
     "scripts/build/gpu_spill_guard.py",
+    "scripts/build/gpu_text_guard.py",
 )
 
 
@@ -36,7 +40,8 @@ def source_identity():
 def cases():
     """One inventory owns configuration, pressure witness and rebuild coverage."""
     for config in ("Release", "Integration", "Debug"):
-        variants = ("clean", "private", "spill", "helper", "clean_helper")
+        variants = ("clean", "private", "spill", "helper", "clean_helper",
+                    "text_bloat", "private_forbidden")
         if config != "Debug":
             # Scalar-register constraints require optimized uniformity analysis.
             variants += ("scalar", "mixed")
@@ -49,14 +54,29 @@ def verify_observation(language, observation):
     """Require the actual diagnostic, exit status and object-retirement result."""
     config, variant = observation["config"], observation["variant"]
     diagnostic = observation["diagnostic"]
-    rejected = config != "Debug" and variant in ("spill", "helper")
-    if rejected:
+    spill_rejected = config != "Debug" and variant in ("spill", "helper")
+    text_rejected = config != "Debug" and variant == "text_bloat"
+    private_rejected = config != "Debug" and variant == "private_forbidden"
+    if spill_rejected:
         expected = ("register spills are forbidden" if language == "HIP"
                     else "Registers are spilled")
         if observation["returncode"] == 0 or expected not in diagnostic:
             raise RuntimeError(f"{config}: {variant} was not rejected for register spills:\n{diagnostic}")
         if observation["objects_present"]:
             raise RuntimeError("failed spill compilation retained a linkable object")
+    elif text_rejected:
+        if (observation["returncode"] == 0
+                or "kernel .text size / private-memory limit exceeded" not in diagnostic
+                or "exceeds limit 64 B" not in diagnostic):
+            raise RuntimeError(f"{config}: {variant} was not rejected for kernel .text bloat:\n{diagnostic}")
+        if observation["objects_present"]:
+            raise RuntimeError("failed text-bloat compilation retained a linkable object")
+    elif private_rejected:
+        if (observation["returncode"] == 0
+                or "private/local memory is forbidden" not in diagnostic):
+            raise RuntimeError(f"{config}: {variant} was not rejected for forbidden private memory:\n{diagnostic}")
+        if observation["objects_present"]:
+            raise RuntimeError("failed private-memory compilation retained a linkable object")
     elif observation["returncode"] != 0 or not observation["objects_present"]:
         raise RuntimeError(f"{config}: {variant} did not produce a valid object:\n{diagnostic}")
     if language == "HIP" and variant in ("scalar", "mixed"):
@@ -78,6 +98,57 @@ def verify_report(report, language, compiler, architectures):
         raise RuntimeError("GPU spill compiler proof has incomplete or duplicate cases")
     for observation in observations:
         verify_observation(language, observation)
+
+
+def failed_hip_inspection(args, build, variant):
+    """Expose native bundle inspection after an unexpected HIP proof failure.
+
+    Replay only the private fixture's exact Ninja compile command through the
+    production guard. The guard still owns acceptance and retires failed objects;
+    this diagnostic cannot produce a successful proof or replace the first result.
+    SDK/toolchain cache inputs remain untouched while cloud-only inspection
+    failures retain the actual target IDs and extracted bundle header.
+    """
+    commands = subprocess.check_output(
+        [args.ninja, "-C", str(build), "-t", "commands", f"probe_{variant}"], text=True)
+    guard_path = str(ROOT / "scripts/build/gpu_spill_guard.py")
+    text_guard_path = str(ROOT / "scripts/build/gpu_text_guard.py")
+    compiles = [shlex.split(line) for line in commands.splitlines()
+                if guard_path in shlex.split(line)]
+    if len(compiles) != 1:
+        raise RuntimeError("HIP diagnostic requires one direct production-guard compile command")
+    direct = compiles[0]
+    if direct[1:2] == [text_guard_path] and "--" in direct[2:]:
+        inner = direct[direct.index("--", 2) + 1:]
+        if inner[1:2] != [guard_path]:
+            raise RuntimeError("HIP diagnostic requires one direct production-guard compile command")
+        direct = inner
+    elif direct[1:2] != [guard_path]:
+        raise RuntimeError("HIP diagnostic requires one direct production-guard compile command")
+    trace = f"""
+import importlib.util
+from pathlib import Path
+import sys
+spec = importlib.util.spec_from_file_location("gpu_spill_guard", {guard_path!r})
+guard = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = guard
+spec.loader.exec_module(guard)
+native_tool = guard.run_tool
+def inspect(command):
+    result = native_tool(command)
+    if Path(command[0]).name == "clang-offload-bundler" and "--list" in command:
+        source = Path(next(value.partition("=")[2] for value in command if value.startswith("--input=")))
+        with source.open("rb") as stream:
+            prefix = stream.read(64)
+        print("HIP bundle inspection: bytes=" + str(source.stat().st_size)
+              + " prefix=" + repr(prefix) + " targets=" + repr(result), file=sys.stderr, flush=True)
+    return result
+guard.run_tool = inspect
+sys.exit(guard.main())
+"""
+    result = subprocess.run([direct[0], "-c", trace, *direct[2:]],
+                            cwd=build, text=True, capture_output=True, timeout=30)
+    return f"HIP inspection replay exit={result.returncode}:\n{result.stdout}{result.stderr}"
 
 
 def compile_report(args):
@@ -107,7 +178,15 @@ def compile_report(args):
             observation = {"config": config, "variant": variant, "attempt": attempt,
                            "returncode": result.returncode, "diagnostic": result.stdout + result.stderr,
                            "objects_present": bool(list((build / f"CMakeFiles/probe_{variant}.dir").glob("*.o")))}
-            verify_observation(args.language, observation)
+            try:
+                verify_observation(args.language, observation)
+            except RuntimeError:
+                if args.language == "HIP":
+                    try:
+                        print(failed_hip_inspection(args, build, variant), flush=True)
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as diagnostic_error:
+                        print(f"HIP inspection diagnostic failed: {diagnostic_error}", flush=True)
+                raise
             report["observations"].append(observation)
             print(f"{args.language} {config} {variant} {attempt}: expected outcome verified", flush=True)
     verify_report(report, args.language, args.compiler, args.architectures)

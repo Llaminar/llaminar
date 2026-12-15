@@ -10,7 +10,9 @@
  * fine-tune's larger weights require the two-CUDA overlay instead of one CUDA;
  * ROCm covers both one device and the two-device overlay, alongside CPU NodeTP.
  * The independent Q8 accuracy workload retains the production four-ROCm drift
- * reproducer and its CPU control without granting an HTTP certification tag.
+ * reproducer and its diagnostic CPU control. The four-ROCm overlay additionally
+ * declares matched whole-expert and automatic projection HTTP/benchmark
+ * selectors; CPU diagnostics stay untagged.
  */
 #pragma once
 
@@ -19,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace llaminar2::test::parity::qwen36
@@ -142,14 +145,48 @@ What is 2+2?<|im_end|>
     }
 
     /**
-     * @brief Add Ornith's single-ROCm and overlay certification definitions.
+     * @brief Retain the reported Ornith Q8 four-ROCm numerical workload.
+     * @return Existing exact-weight numerical matrix without release eligibility.
+     *
+     * The 424-token/89-step HF diagnosis remains unchanged. Its standard HTTP
+     * profile independently exercises long needles, prefix restore, stochastic
+     * MTP, movement and shutdown; the benchmark exporter derives production
+     * defaults from the same model/topology declaration. A tag is eligibility,
+     * never a passing certificate or permission to replace serial controls.
+     */
+    inline ModelParityDefinition ornith15MoEQ8Rocm4CertificationDefinition()
+    {
+        auto definition = ornith15MoEQ8AccuracyParityDefinition(
+            ornith15MoERocm4ExpertOverlayTopology(),
+            "pytorch_ornith15_q8_natural_decode_rocm4_snapshots");
+        return definition;
+    }
+
+    /**
+     * @brief Retain the four-ROCm numerical projection beside its control.
+     * @return The same model, HF oracle, matrix and HTTP profile with a distinct
+     *         physical projection topology and artifact identity.
+     *
+     * Derive the variant rather than copying weights, prompts or feature axes.
+     * Its public exporters omit a compute override and authenticate the resolved
+     * projection policy, so routine E2E exercises the degree-four rank-fold fork.
+     */
+    inline ModelParityDefinition ornith15MoEQ8Rocm4ProjectionCertificationDefinition()
+    {
+        auto definition = ornith15MoEQ8Rocm4CertificationDefinition();
+        definition.topology = qwen36MoEProjectionTopology(std::move(definition.topology));
+        return definition;
+    }
+
+    /**
+     * @brief Add Ornith's single-ROCm and overlay numerical definitions.
      * @param definitions Canonical Qwen3.6 topology/feature definitions.
      * @return Original definitions followed by independent Ornith identities.
      *
      * Copying the typed definition preserves budgets, topology, precision and
      * prefix obligations without another topology table. Overlay definitions
-     * select Dynamic/Ordinal/adaptive MTP, including the two-GPU topologies
-     * that the parent model exercises numerically but does not tag for HTTP.
+     * retain the complete feature product, including the two-GPU topologies.
+     * Every inherited runtime eligibility profile is withdrawn.
      */
     inline std::vector<ModelParityDefinition> withOrnith15CertificationModels(
         std::span<const ModelParityDefinition> definitions)
@@ -164,23 +201,12 @@ What is 2+2?<|im_end|>
                 source.topology.participants.front().address.isROCm();
             if (!overlay && !single_rocm) continue;
             auto variant = source;
-            // Cloud certification is explicit model eligibility, not an
-            // inherited promise for a different set of fine-tuned weights.
-            for (auto &selection : variant.e2e_certifiable)
-                selection.remote_cpu_overlays.clear();
+            variant.e2e_certifiable.clear();
             variant.model.test_id = "Ornith15MoE_35B_Q4KM";
             variant.model.model_path = "/opt/llaminar-models/Ornith-1.5-35B-Q4_K_M.gguf";
             // Never authenticate the fine-tune against its parent's reference pack.
             variant.model.reference_directory =
                 "pytorch_ornith15_moe_" + source.topology.test_id + "_snapshots";
-            // Preserve already-authored CPU certification budgets and coverage;
-            // only previously untagged overlay topologies need a new selector.
-            if (overlay && variant.e2e_certifiable.empty())
-                variant.e2e_certifiable = {{
-                    .mtp = ModelParityMTP::DynamicDepth,
-                    .owner_order = RoutedExpertOwnerOrder::Ordinal,
-                    .movement = ModelParityExpertMovement::Dynamic,
-                }};
             result.push_back(std::move(variant));
         }
         return result;

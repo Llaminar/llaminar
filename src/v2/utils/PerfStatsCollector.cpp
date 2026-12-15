@@ -10,10 +10,10 @@
  * reference-count increment, lock, environment lookup, or allocation in the
  * inference path.
  *
- * Actual enabled records remain protected by the collector mutex. Callers that
- * need expensive arguments or tags should still guard their construction with
- * @ref PerfStatsCollector::isDomainEnabled; the policy cache makes that guard
- * economical in both enabled and disabled configurations.
+ * Only admitted record families enter the mutex-protected retained map; an export
+ * filter must not hide accumulating sibling diagnostics. Callers constructing
+ * expensive arguments or tags should additionally use the same immutable
+ * @ref PerfStatsCollector::isRecordFamilyEnabled gate before construction.
  */
 
 #include "PerfStatsCollector.h"
@@ -72,6 +72,8 @@ namespace llaminar2
             uint64_t sequence_word_count = 0;
             uint64_t sequence_digest_lo = 0;
             uint64_t sequence_digest_hi = 0;
+            std::vector<uint64_t> sequence_minimum_words;
+            std::vector<uint64_t> sequence_maximum_words;
         };
 
         struct PerfStatsState
@@ -541,7 +543,7 @@ namespace llaminar2
         /** Append one delimited step to both independent digest lanes. */
         void appendSequenceStep(
             PerfStatAccumulator &record,
-            std::initializer_list<uint64_t> words) noexcept
+            std::span<const uint64_t> words) noexcept
         {
             constexpr uint64_t kLowOffset = 14695981039346656037ull;
             constexpr uint64_t kLowPrime = 1099511628211ull;
@@ -571,6 +573,36 @@ namespace llaminar2
             mixSequenceWord(record.sequence_digest_lo, kStepEnd, kLowPrime);
             mixSequenceWord(record.sequence_digest_hi, ~kStepEnd, kHighPrime);
             record.sequence_word_count += static_cast<uint64_t>(words.size());
+        }
+
+        /** @brief Retain exact extrema using one fixed-width vector pair per counter family. */
+        void observeSequenceRanges(PerfStatAccumulator &record,
+            std::span<const uint64_t> words)
+        {
+            if (record.count == 0u)
+            {
+                record.sequence_minimum_words.assign(words.begin(), words.end());
+                record.sequence_maximum_words.assign(words.begin(), words.end());
+                return;
+            }
+            size_t index = 0;
+            for (const auto word : words)
+            {
+                record.sequence_minimum_words[index] = std::min(record.sequence_minimum_words[index], word);
+                record.sequence_maximum_words[index] = std::max(record.sequence_maximum_words[index], word);
+                ++index;
+            }
+        }
+
+        /** @brief Serialize integer observations without rounding large generation identities. */
+        std::string sequenceWordsJson(const std::vector<uint64_t> &words)
+        {
+            std::ostringstream out;
+            out << '[';
+            for (size_t index = 0; index < words.size(); ++index)
+                out << (index ? "," : "") << words[index];
+            out << ']';
+            return out.str();
         }
 
         std::string jsonEscape(const std::string &value)
@@ -660,7 +692,69 @@ namespace llaminar2
             out << contents;
             return true;
         }
+        /** @brief Mutate the sole counter map for bound, ordinary and batched producers.
+         * @param key Original complete semantic key; no caller retains an accumulator.
+         * @param batch Actual observation count and summed value.
+         * @throws std::invalid_argument If an empty batch claims a nonzero value.
+         * @throws std::logic_error If an existing family requires sequence evidence.
+         * @throws std::overflow_error Before changing an existing overflowing count.
+         */
+        void addCounterObservationBatch(const PerfStatKey &key,
+            PerfStatsCollector::CounterObservationBatch batch)
+        {
+            if (batch.observations == 0)
+            {
+                if (batch.value != 0.0)
+                    throw std::invalid_argument("An empty counter observation batch has a nonzero value");
+                return;
+            }
+            if (!PerfStatsCollector::isRecordFamilyEnabled(key.domain, key.name))
+                return;
+            auto &s = state();
+            std::lock_guard<std::mutex> lock(s.mutex);
+            auto entry = s.records.try_emplace(key).first;
+            auto &record = entry->second;
+            if (record.sequence_word_count != 0u)
+                throw std::logic_error("PerfStats counter family omitted its lifecycle evidence");
+            if (batch.observations > std::numeric_limits<uint64_t>::max() - record.count)
+                throw std::overflow_error("PerfStats counter observation count overflow");
+            record.kind = PerfStatRecord::Kind::Counter;
+            record.count += batch.observations;
+            record.value += batch.value;
+            ++s.version;
+        }
+
     } // namespace
+
+    /** @brief Stable metadata only; the collector owns all mutable accumulators. */
+    struct PerfStatsCollector::CounterIdentity::Impl
+    {
+        PerfStatKey key;
+    };
+
+    PerfStatsCollector::CounterIdentity PerfStatsCollector::bindCounter(
+        std::string domain, std::string name, std::string phase,
+        std::string device, Tags tags)
+    {
+        if (domain.empty() || name.empty())
+            throw std::invalid_argument("Counter identity requires domain and name");
+        return CounterIdentity(std::make_shared<const CounterIdentity::Impl>(
+            CounterIdentity::Impl{PerfStatKey{PerfStatRecord::Kind::Counter,
+                std::move(domain), std::move(name), std::move(phase),
+                std::move(device), std::move(tags)}}));
+    }
+
+    void PerfStatsCollector::addCounter(const CounterIdentity &identity, double value)
+    {
+        addCounter(identity, CounterObservationBatch{.observations=1u, .value=value});
+    }
+
+    void PerfStatsCollector::addCounter(const CounterIdentity &identity, CounterObservationBatch batch)
+    {
+        if (!identity.impl_)
+            throw std::invalid_argument("Counter identity has been moved from");
+        addCounterObservationBatch(identity.impl_->key, batch);
+    }
 
     bool PerfStatsCollector::isEnabled()
     {
@@ -670,6 +764,24 @@ namespace llaminar2
     bool PerfStatsCollector::isDomainEnabled(std::string_view domain)
     {
         return collectionPolicy().requestsDomain(domain);
+    }
+
+    bool PerfStatsCollector::isRecordFamilyEnabled(std::string_view domain, std::string_view name)
+    {
+        const auto& policy=collectionPolicy();
+        if(name.empty() || !policy.requestsDomain(domain))return false;
+        if(policy.collect_all_domains ||
+           ((domain=="stage_cpu" || domain=="stage_cpu_detail") && policy.collect_cpu_stage_family) ||
+           ((domain=="stage_gpu" || domain=="mtp_stage_gpu") && policy.collect_gpu_stage_family))return true;
+        for(const auto& filter:policy.filters) {
+            if(filter=="*" || filter=="all" || filter==domain)return true;
+            if(filter.size()>domain.size() && filter.starts_with(domain) && filter[domain.size()]=='.') {
+                const auto requested=std::string_view(filter).substr(domain.size()+1u);
+                if(name==requested || (name.size()>requested.size() && name.starts_with(requested) &&
+                   name[requested.size()]=='.'))return true;
+            }
+        }
+        return false;
     }
 
     bool PerfStatsCollector::cpuStageTimingEnabled()
@@ -754,24 +866,83 @@ namespace llaminar2
         std::string device,
         Tags tags)
     {
-        if (!isDomainEnabled(domain))
-            return;
+        addCounter(std::move(domain), std::move(name),
+            CounterObservationBatch{.observations = 1u, .value = value},
+            std::move(phase), std::move(device), std::move(tags));
+    }
 
-        PerfStatKey key;
-        key.kind = PerfStatRecord::Kind::Counter;
-        key.domain = std::move(domain);
-        key.name = std::move(name);
-        key.phase = std::move(phase);
-        key.device = std::move(device);
-        key.tags = std::move(tags);
+    void PerfStatsCollector::addCounter(std::string domain, std::string name,
+        CounterObservationBatch batch, std::string phase, std::string device, Tags tags)
+    {
+        const PerfStatKey key{PerfStatRecord::Kind::Counter, std::move(domain),
+            std::move(name), std::move(phase), std::move(device), std::move(tags)};
+        addCounterObservationBatch(key, batch);
+    }
 
+    /** @brief Shared collector mutation for both cold-bound and ordinary sequence counters.
+     * @param key Original immutable counter dimensions, prepared by the existing caller API.
+     * @param value Completed observation increment.
+     * @param words Nonempty fixed lifecycle schema, already validated before locking.
+     * @throws std::logic_error For incompatible prior sequence dimensions, before mutation.
+     */
+    static void addCounterSequence(const PerfStatKey& key,double value,std::initializer_list<uint64_t> words)
+    {
         auto &s = state();
         std::lock_guard<std::mutex> lock(s.mutex);
         auto &record = s.records[key];
+        // A family chooses its word schema once. Missing or differently shaped
+        // observations cannot silently authenticate only part of the event stream.
+        if (record.count != 0u &&
+            (record.sequence_word_count / record.count != words.size() ||
+             record.sequence_word_count % record.count != 0u))
+            throw std::logic_error("PerfStats counter family changed its lifecycle evidence schema");
         record.kind = PerfStatRecord::Kind::Counter;
-        record.count += 1;
+        observeSequenceRanges(record, words);
+        appendSequenceStep(record, words);
+        ++record.count;
         record.value += value;
         ++s.version;
+    }
+
+    void PerfStatsCollector::addCounterWithSequence(
+        std::string domain,std::string name,double value,std::initializer_list<uint64_t> words,
+        std::string phase,std::string device,Tags tags)
+    {
+        if(!isRecordFamilyEnabled(domain,name))return;
+        if(words.size()==0u)throw std::invalid_argument("PerfStats counter sequence requires lifecycle words");
+        const PerfStatKey key{PerfStatRecord::Kind::Counter,std::move(domain),std::move(name),
+            std::move(phase),std::move(device),std::move(tags)};
+        addCounterSequence(key,value,words);
+    }
+    void PerfStatsCollector::addCounterWithSequence(const CounterIdentity& identity,double value,
+        std::initializer_list<uint64_t> words)
+    {
+        if(!identity.impl_)throw std::invalid_argument("Counter identity has been moved from");
+        if(!isRecordFamilyEnabled(identity.impl_->key.domain,identity.impl_->key.name))return;
+        if(words.size()==0u)throw std::invalid_argument("PerfStats counter sequence requires lifecycle words");
+        addCounterSequence(identity.impl_->key,value,words);
+    }
+
+    bool PerfStatsCollector::matchesCounterSequence(const PerfStatRecord &record,
+        std::span<const uint64_t> words, std::size_t words_per_step)
+    {
+        if (record.kind != PerfStatRecord::Kind::Counter || words.empty() || words_per_step == 0 ||
+            words.size() % words_per_step != 0 || record.count != words.size() / words_per_step ||
+            record.sequence_word_count != words.size())
+            return false;
+
+        PerfStatAccumulator expected;
+        for (std::size_t offset = 0; offset < words.size(); offset += words_per_step)
+        {
+            const auto step = words.subspan(offset, words_per_step);
+            observeSequenceRanges(expected, step);
+            appendSequenceStep(expected, step);
+            ++expected.count;
+        }
+        return record.sequence_digest_lo == expected.sequence_digest_lo &&
+            record.sequence_digest_hi == expected.sequence_digest_hi &&
+            record.sequence_minimum_words == expected.sequence_minimum_words &&
+            record.sequence_maximum_words == expected.sequence_maximum_words;
     }
 
     void PerfStatsCollector::recordTimingNs(
@@ -782,7 +953,7 @@ namespace llaminar2
         std::string device,
         Tags tags)
     {
-        if (!isDomainEnabled(domain))
+        if (!isRecordFamilyEnabled(domain, name))
             return;
 
         PerfStatKey key;
@@ -796,8 +967,38 @@ namespace llaminar2
         auto &s = state();
         std::lock_guard<std::mutex> lock(s.mutex);
         auto &record = s.records[key];
+        if (record.sequence_word_count != 0u)
+            throw std::logic_error("PerfStats timer family omitted its lifecycle evidence");
         record.kind = PerfStatRecord::Kind::Timer;
         record.count += 1;
+        record.total_ns += duration_ns;
+        record.min_ns = std::min(record.min_ns, duration_ns);
+        record.max_ns = std::max(record.max_ns, duration_ns);
+        ++s.version;
+    }
+
+    void PerfStatsCollector::recordTimingNsWithSequence(
+        std::string domain, std::string name, uint64_t duration_ns,
+        std::initializer_list<uint64_t> words,
+        std::string phase, std::string device, Tags tags)
+    {
+        if (!isRecordFamilyEnabled(domain, name))
+            return;
+        if (words.size() == 0u)
+            throw std::invalid_argument("PerfStats timer sequence requires lifecycle words");
+        PerfStatKey key{PerfStatRecord::Kind::Timer, std::move(domain),
+            std::move(name), std::move(phase), std::move(device), std::move(tags)};
+        auto &s = state();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        auto &record = s.records[key];
+        if (record.count != 0u &&
+            (record.sequence_word_count / record.count != words.size() ||
+             record.sequence_word_count % record.count != 0u))
+            throw std::logic_error("PerfStats timer family changed its lifecycle evidence schema");
+        record.kind = PerfStatRecord::Kind::Timer;
+        observeSequenceRanges(record, words);
+        appendSequenceStep(record, words);
+        ++record.count;
         record.total_ns += duration_ns;
         record.min_ns = std::min(record.min_ns, duration_ns);
         record.max_ns = std::max(record.max_ns, duration_ns);
@@ -812,7 +1013,7 @@ namespace llaminar2
         std::string device,
         Tags tags)
     {
-        if (!isDomainEnabled(domain))
+        if (!isRecordFamilyEnabled(domain, name))
             return;
         if (words.size() == 0u)
         {
@@ -863,6 +1064,8 @@ namespace llaminar2
             record.sequence_word_count = acc.sequence_word_count;
             record.sequence_digest_lo = acc.sequence_digest_lo;
             record.sequence_digest_hi = acc.sequence_digest_hi;
+            record.sequence_minimum_words = acc.sequence_minimum_words;
+            record.sequence_maximum_words = acc.sequence_maximum_words;
             result.push_back(std::move(record));
         };
 
@@ -947,6 +1150,8 @@ namespace llaminar2
             out << "      \"avg_us\": " << std::setprecision(17) << avg_us << ",\n";
             out << "      \"min_us\": " << std::setprecision(17) << min_us << ",\n";
             out << "      \"max_us\": " << std::setprecision(17) << max_us << ",\n";
+            out << "      \"sequence_minimum_words\": " << sequenceWordsJson(record.sequence_minimum_words) << ",\n";
+            out << "      \"sequence_maximum_words\": " << sequenceWordsJson(record.sequence_maximum_words) << ",\n";
             out << "      \"sequence_word_count\": "
                 << record.sequence_word_count << ",\n";
             out << "      \"sequence_digest_lo\": "
@@ -964,7 +1169,7 @@ namespace llaminar2
     {
         const auto records = snapshot(filters);
         std::ostringstream out;
-        out << "kind,domain,name,phase,device,tags,count,value,total_ns,total_ms,avg_us,min_us,max_us,sequence_word_count,sequence_digest_lo,sequence_digest_hi\n";
+        out << "kind,domain,name,phase,device,tags,count,value,total_ns,total_ms,avg_us,min_us,max_us,sequence_word_count,sequence_digest_lo,sequence_digest_hi,sequence_minimum_words,sequence_maximum_words\n";
         for (const auto &record : records)
         {
             const double total_ms = static_cast<double>(record.total_ns) / 1.0e6;
@@ -989,7 +1194,9 @@ namespace llaminar2
                 << std::setprecision(17) << max_us << ','
                 << record.sequence_word_count << ','
                 << record.sequence_digest_lo << ','
-                << record.sequence_digest_hi << '\n';
+                << record.sequence_digest_hi << ','
+                << csvEscape(sequenceWordsJson(record.sequence_minimum_words)) << ','
+                << csvEscape(sequenceWordsJson(record.sequence_maximum_words)) << '\n';
         }
         return out.str();
     }
@@ -1160,6 +1367,15 @@ namespace llaminar2
             std::cout << summary << std::flush;
     }
 
+    std::string PerfStatsCollector::jsonExportPath()
+    {
+        const int rank = Logger::getInstance().getRank();
+        auto path = exportPathFromEnv("LLAMINAR_PERF_STATS_JSON", "/tmp/llaminar_perf_stats.json");
+        if (rank > 0 && !hasRankToken(path))
+            return {};
+        return expandRankToken(std::move(path), rank);
+    }
+
     bool PerfStatsCollector::flushFromEnv()
     {
         const int rank = Logger::getInstance().getRank();
@@ -1182,20 +1398,15 @@ namespace llaminar2
                 });
         }
 
-        std::string json_path =
-            exportPathFromEnv("LLAMINAR_PERF_STATS_JSON", "/tmp/llaminar_perf_stats.json");
+        const std::string json_path = jsonExportPath();
         std::string csv_path =
             exportPathFromEnv("LLAMINAR_PERF_STATS_CSV", "/tmp/llaminar_perf_stats.csv");
-        const bool json_is_rank_qualified = hasRankToken(json_path);
         const bool csv_is_rank_qualified = hasRankToken(csv_path);
         if (rank > 0)
         {
-            if (!json_is_rank_qualified)
-                json_path.clear();
             if (!csv_is_rank_qualified)
                 csv_path.clear();
         }
-        json_path = expandRankToken(std::move(json_path), rank);
         csv_path = expandRankToken(std::move(csv_path), rank);
 
         // Human-readable summaries remain a single rank-zero stream. Use a
@@ -1263,7 +1474,7 @@ namespace llaminar2
           device_(std::move(device)),
           tags_(std::move(tags))
     {
-        enabled_ = PerfStatsCollector::isDomainEnabled(domain_);
+        enabled_ = PerfStatsCollector::isRecordFamilyEnabled(domain_, name_);
         if (device_.empty() && ProfilingContext::hasDeviceContext())
             device_ = ProfilingContext::getCurrentDeviceKey();
         if (enabled_)

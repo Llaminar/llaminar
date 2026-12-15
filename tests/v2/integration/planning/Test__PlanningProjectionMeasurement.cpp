@@ -12,9 +12,13 @@
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IWorkerGPUContext.h"
 #include "utils/CPUFeatures.h"
+#include "utils/DebugEnv.h"
 #include "../../utils/PlanningGGUFFixture.h"
 #include "../../utils/QuantizedVerifierFormats.h"
 #include <gtest/gtest.h>
+#include <memory>
+#include <limits>
+#include "loaders/PreparedHalfWeights.h"
 #include <omp.h>
 
 using namespace llaminar2;
@@ -49,6 +53,14 @@ namespace
     /** @return Test resource ceiling; all demand comes from the production contributor. */
     PhysicalMemoryResource resource(DeviceId device)
     {
+        if (device.is_gpu())
+        {
+            auto *backend = getBackendFor(device);
+            if (!backend) throw std::runtime_error("Projection proof lost its physical GPU backend");
+            return {.world_rank = 0, .device = device,
+                .total_bytes = backend->deviceMemoryTotal(device.ordinal),
+                .admission_available_bytes = backend->deviceMemoryFree(device.ordinal)};
+        }
         return {.world_rank = 0, .device = device, .total_bytes = 256u << 20,
             .admission_available_bytes = 256u << 20};
     }
@@ -147,7 +159,9 @@ namespace
                             EXPECT_EQ(phase.graph_nodes != 0, device.is_gpu());
                             EXPECT_NE(phase.service.provenance().find("repeated-same-prepared-matrix"), std::string::npos);
                             EXPECT_NE(phase.service.provenance().find("activations=FP32"), std::string::npos);
-                            if (device.is_gpu()) EXPECT_NE(phase.service.provenance().find("retained graph native events"), std::string::npos);
+                            EXPECT_NE(phase.service.provenance().find("; activation-operand-policy=" +
+                                std::to_string(static_cast<int>(plan.operandPrecision())) + ";"), std::string::npos);
+                            if (device.is_gpu()) EXPECT_NE(phase.service.provenance().find("one contiguous original body warmup before clock start; timed_invocations=3; one ordered parent launch"), std::string::npos);
                         }
                         EXPECT_EQ(memory->claimedBytes(device, PhysicalMemoryOwner::PrimaryModelWeights,
                             PhysicalMemoryMaterializationKind::NewAllocation), 0u);
@@ -162,6 +176,70 @@ namespace
         }
     }
 
+    /**
+     * @brief Public FP32 tensors retain independent native, half and FP32 operand provenance.
+     *
+     * Original FP32 and BF16 controls exercise both half preparation and FP32
+     * promotion. Each policy is resolved before admission and stays fixed until
+     * the source, prepared engine and all phase work have retired.
+     */
+    void proveOperandPolicyProvenance()
+    {
+        struct RestorePolicy final
+        {
+            GDNProjectionArithmetic previous = debugEnv().gemm.gdn_projection_arithmetic;
+            /** @brief Restore setup selection only after every sample owner retires. */
+            ~RestorePolicy() { mutableDebugEnv().gemm.gdn_projection_arithmetic = previous; }
+        } restore;
+        FixedWorkers workers(1);
+        if (!hasCPUBackend()) initCPUBackend(-1);
+        for (const auto source_type : {TensorType::FP32, TensorType::BF16})
+        {
+            PlanningGGUFFixture fixture(false, false, GGUFTensorType::F32, 256,
+                PlanningGGUFFixture::sourceType(source_type));
+            for (const auto &name : {"blk.0.ssm_alpha.weight", "blk.0.ssm_beta.weight"})
+            {
+                std::unique_ptr<TensorBase> tensor;
+                if (source_type == TensorType::FP32)
+                    tensor = TestTensorFactory::createFP32Random({256, 256}, 713);
+                else
+                    tensor = TestTensorFactory::createBF16Random({256, 256}, 713);
+                fixture.writePayload(name, 0,
+                    {static_cast<const uint8_t *>(tensor->raw_data()), tensor->size_bytes()});
+            }
+            PlanningModelSource source(fixture.path());
+            for (const auto mode : {GDNProjectionArithmetic::Native,
+                GDNProjectionArithmetic::FP16AlphaBeta, GDNProjectionArithmetic::FP32})
+            {
+                mutableDebugEnv().gemm.gdn_projection_arithmetic = mode;
+                const auto expected = mode == GDNProjectionArithmetic::Native ?
+                    FloatingActivationOperandPrecision::Native : mode == GDNProjectionArithmetic::FP32 ?
+                    FloatingActivationOperandPrecision::FP32 : FloatingActivationOperandPrecision::FP16RNE;
+                for (const auto &request : std::array<PlanningModelSampleRequest, 2>{{
+                    {"blk.0.ssm_alpha.weight", PlanningWholeMatrix{}},
+                    {"blk.0.ssm_beta.weight", PlanningMatrixRows{3, 8}}}})
+                {
+                    const auto plan = PlanningMatrixSamplePlan::resolve(source, request);
+                    ASSERT_EQ(plan.operandPrecision(), expected);
+                    auto memory = memoryFor(plan, DeviceId::cpu());
+                    {
+                        const auto sample = plan.load(source, memory, DeviceId::cpu());
+                        const auto observed = PlanningProjectionMeasurement::measure(sample, DeviceId::cpu(), memory, 7);
+                        EXPECT_EQ(observed.source.serialize(), plan.serialize());
+                        ASSERT_EQ(observed.phases.size(), 2u);
+                        for (const auto &phase : observed.phases)
+                        {
+                            EXPECT_NE(phase.service.provenance().find("; activations=FP32;"), std::string::npos);
+                            EXPECT_NE(phase.service.provenance().find("; activation-operand-policy=" +
+                                std::to_string(static_cast<int>(expected)) + ";"), std::string::npos);
+                        }
+                    }
+                    expectRetired(*memory, DeviceId::cpu());
+                }
+            }
+        }
+    }
+
     /** @brief Promotion retires its larger host allocation even when downstream preparation fails. */
     void provePromotionFailures(DeviceId device)
     {
@@ -171,7 +249,7 @@ namespace
             {"blk.0.ssm_alpha.weight", PlanningMatrixRows{3, 8}});
         auto memory = memoryFor(plan, device);
         ASSERT_EQ(memory->plannedBytes(DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights),
-            plan.executionPayloadBytes());
+            CPUStoragePlacement::local().physicalBytes<uint8_t>(plan.executionPayloadBytes()));
         {
             auto sample = plan.load(source, memory, DeviceId::cpu());
             for (const auto allocator : {DeviceId::cpu(), device})
@@ -288,6 +366,103 @@ TEST(PlanningExecutionMeasurementIntegration, CPU_ProjectionSamples)
     for (int count : {1, 3}) { FixedWorkers workers(count); proveSamples(DeviceId::cpu()); }
 }
 TEST(PlanningExecutionMeasurementIntegration, CPU_ProjectionFailures) { proveFailures(DeviceId::cpu()); }
+/** @brief Measurement metadata separates public activation storage from prepared operand arithmetic. */
+TEST(PlanningExecutionMeasurementIntegration, CPU_ProjectionOperandPolicyProvenance)
+{
+    proveOperandPolicyProvenance();
+}
+/** @brief Odd row slices charge their actual converted root and retire failed allocations. */
+TEST(PlanningExecutionMeasurementIntegration, CPU_ProjectionConvertedRootLifecycle)
+{
+    struct RestorePolicy final
+    {
+        GDNProjectionArithmetic previous = debugEnv().gemm.gdn_projection_arithmetic;
+        ~RestorePolicy() { mutableDebugEnv().gemm.gdn_projection_arithmetic = previous; }
+    } restore;
+    FixedWorkers workers(1);
+    if (!hasCPUBackend()) initCPUBackend(-1);
+    for (const auto source_type : {TensorType::FP32, TensorType::BF16})
+    {
+        SCOPED_TRACE(tensorTypeName(source_type));
+        mutableDebugEnv().gemm.gdn_projection_arithmetic = source_type == TensorType::FP32 ?
+            GDNProjectionArithmetic::FP16AlphaBeta : GDNProjectionArithmetic::FP32;
+        PlanningGGUFFixture fixture(false, false, GGUFTensorType::F32, 256,
+            PlanningGGUFFixture::sourceType(source_type));
+        std::unique_ptr<TensorBase> original;
+        if (source_type == TensorType::FP32) original = TestTensorFactory::createFP32Random({256,256}, 713);
+        else original = TestTensorFactory::createBF16Random({256,256}, 713);
+        fixture.writePayload("blk.0.ssm_alpha.weight", 0,
+            {static_cast<const uint8_t *>(original->raw_data()), original->size_bytes()});
+        PlanningModelSource source(fixture.path());
+        const auto plan = PlanningMatrixSamplePlan::resolve(source,
+            {"blk.0.ssm_alpha.weight", PlanningMatrixRows{0,9}});
+        ASSERT_EQ(plan.geometry().n, 9u);
+        ASSERT_EQ(plan.executionType(), source_type == TensorType::FP32 ? TensorType::FP16 : TensorType::FP32);
+        const auto physical = CPUStoragePlacement::local().physicalBytes<uint8_t>(plan.executionPayloadBytes());
+        EXPECT_GE(physical, plan.executionPayloadBytes());
+        auto memory = memoryFor(plan, DeviceId::cpu());
+        ASSERT_EQ(memory->plannedBytes(DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights), physical);
+        ASSERT_EQ(memory->plannedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ModelSourcePayload),
+            plan.geometry().physicalBytes());
+        {
+            auto occupied = memory->reserveNewAllocations(DeviceId::cpu(), PhysicalMemoryOwner::ModelSourcePayload, 1);
+            EXPECT_THROW((void)plan.load(source, memory, DeviceId::cpu()), std::logic_error);
+            EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ModelSourcePayload,
+                PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+        }
+        {
+            const auto sample = plan.load(source, memory, DeviceId::cpu());
+            EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ModelSourcePayload,
+                PhysicalMemoryMaterializationKind::NewAllocation), plan.geometry().physicalBytes());
+            if (source_type == TensorType::FP32)
+            {
+                auto half = materializePreparedHalfWeights(sample.tensor(), CPUWeightStoragePlacement::accounted(
+                    memory, DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights, CPUWeightStoragePlacement::local()));
+                const auto *values = static_cast<const float *>(sample.tensor().raw_data());
+                const auto *words = static_cast<const uint16_t *>(half->raw_data());
+                for (size_t index = 0; index < 9u * 256; ++index)
+                    ASSERT_EQ(words[index], canonicalPreparedHalfBits(values[index]));
+                EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights,
+                    PhysicalMemoryMaterializationKind::NewAllocation), physical);
+            }
+            EXPECT_NO_THROW((void)PlanningProjectionMeasurement::measure(sample, DeviceId::cpu(), memory, 7));
+            EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights,
+                PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+            // Exactly one byte unavailable must reject the real converted root,
+            // without leaving its failed allocation or downstream kernel live.
+            auto occupied = memory->reserveNewAllocations(DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights, 1);
+            EXPECT_THROW((void)PlanningProjectionMeasurement::measure(sample, DeviceId::cpu(), memory, 7), std::logic_error);
+            EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights,
+                PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+        }
+        expectRetired(*memory, DeviceId::cpu());
+        {
+            const auto sample = plan.load(source, memory, DeviceId::cpu());
+            auto occupied = memory->reserveNewAllocations(DeviceId::cpu(), PhysicalMemoryOwner::ExecutionWorkspace, 1);
+            EXPECT_THROW((void)PlanningProjectionMeasurement::measure(sample, DeviceId::cpu(), memory, 7), std::exception);
+            EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ExecutionWorkspace,
+                PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+            EXPECT_EQ(memory->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::PrimaryModelWeights,
+                PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+        }
+        expectRetired(*memory, DeviceId::cpu());
+        if (source_type == TensorType::FP32)
+        {
+            static_cast<FP32Tensor *>(original.get())->mutable_typed_data()[0] = std::numeric_limits<float>::infinity();
+            fixture.writePayload("blk.0.ssm_alpha.weight", 0,
+                {static_cast<const uint8_t *>(original->raw_data()), original->size_bytes()});
+            PlanningModelSource invalid_source(fixture.path());
+            const auto invalid_plan = PlanningMatrixSamplePlan::resolve(invalid_source,
+                {"blk.0.ssm_alpha.weight", PlanningMatrixRows{0,9}});
+            auto invalid_memory = memoryFor(invalid_plan, DeviceId::cpu());
+            {
+                const auto sample = invalid_plan.load(invalid_source, invalid_memory, DeviceId::cpu());
+                EXPECT_THROW((void)PlanningProjectionMeasurement::measure(sample, DeviceId::cpu(), invalid_memory, 7), std::invalid_argument);
+            }
+            expectRetired(*invalid_memory, DeviceId::cpu());
+        }
+    }
+}
 TEST(PlanningExecutionMeasurementIntegration, CPU_ProjectionArithmetic)
 {
     for (int count : {1, 3}) { FixedWorkers workers(count); proveArithmetic(DeviceId::cpu()); }

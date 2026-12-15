@@ -10,12 +10,16 @@
  * capture setup never dereferences a GPU pointer, independently of hardware.
  */
 
+#include "utils/HostPageSize.h"
 #include "execution/moe/MoEOverlayDeviceControllerTopology.h"
 #include "execution/moe/MoEOverlayNodeLocalDeviceControllerFabric.h"
+#include "execution/moe/MoEOverlayParticipantGraphRunner.h"
+#include "execution/moe/MoEExpertShardCohort.h"
 
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <limits>
 #include <type_traits>
 #include <vector>
 #include <sys/mman.h>
@@ -172,6 +176,102 @@ namespace llaminar2::test
     } // namespace
 
     TEST(Test__MoEOverlayDeviceControllerTopology,
+         ParticipantGPUOwnershipSingleRankKeepsBothOriginalOwners)
+    {
+        auto plan = cudaContinuationPlan();
+        plan.domains[1].owner_rank = 0;
+        const auto original = MoEExpertOwnerMap::build(plan);
+        const std::vector<int> fabric{5, 0, 3, 1, 4, 2};
+        const std::vector<int> followers{5, 3, 4, 2};
+        // The previous equality rejected these genuine roles: the DGO GPUs
+        // belong to the fabric but must not be adopted by the follower runner.
+        EXPECT_NE(fabric.size(), followers.size());
+        EXPECT_NO_THROW(requireMoEOverlayParticipantGPUOwnership(
+            plan, original, 0,
+            MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary,
+            fabric, followers));
+    }
+
+    TEST(Test__MoEOverlayDeviceControllerTopology,
+         ParticipantGPUOwnershipReversedVendorAndDeclarationOrder)
+    {
+        auto plan = rocmContinuationPlan();
+        plan.domains[0].owner_rank = 0;
+        const auto original = MoEExpertOwnerMap::build(plan);
+        const std::vector<int> fabric{0, 1, 2, 3, 4, 5};
+        const std::vector<int> followers{3, 2, 1, 0};
+        EXPECT_NO_THROW(requireMoEOverlayParticipantGPUOwnership(
+            plan, original, 0,
+            MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary,
+            fabric, followers));
+    }
+
+    TEST(Test__MoEOverlayDeviceControllerTopology,
+         ParticipantGPUOwnershipExpertOnlyRankUsesExactOriginalRank)
+    {
+        const auto plan = cudaContinuationPlan();
+        const auto original = MoEExpertOwnerMap::build(plan);
+        const std::vector<int> followers{2, 3, 4, 5};
+        EXPECT_NO_THROW(requireMoEOverlayParticipantGPUOwnership(
+            plan, original, 1,
+            MoEOverlayParticipantGraphOwnership::ExpertOnlyRank,
+            followers, followers));
+        const std::vector<int> foreign_rank{0, 1};
+        EXPECT_THROW(requireMoEOverlayParticipantGPUOwnership(
+            plan, original, 1,
+            MoEOverlayParticipantGraphOwnership::ExpertOnlyRank,
+            foreign_rank, followers), std::invalid_argument);
+        // Even matching full arrays cannot transfer original DGO ownership to
+        // an expert-only runner on the continuation rank.
+        EXPECT_THROW(requireMoEOverlayParticipantGPUOwnership(
+            plan, original, 0,
+            MoEOverlayParticipantGraphOwnership::ExpertOnlyRank,
+            foreign_rank, foreign_rank), std::invalid_argument);
+    }
+
+    TEST(Test__MoEOverlayDeviceControllerTopology,
+         ParticipantGPUOwnershipRejectsMissingForeignDuplicateAndWrongRole)
+    {
+        auto plan = cudaContinuationPlan();
+        plan.domains[1].owner_rank = 0;
+        const auto original = MoEExpertOwnerMap::build(plan);
+        const std::vector<int> fabric{0, 1, 2, 3, 4, 5};
+        const std::vector<int> followers{2, 3, 4, 5};
+        const std::vector<std::vector<int>> invalid_fabrics{
+            {}, {2, 3, 4, 5}, {0, 1}, {0, 1, 2, 3, 4},
+            {0, 1, 2, 3, 4, 99}, {0, 1, 2, 3, 4, 4},
+            {0, 1, 2, 3, 4, 5, 5}, {-1, 0, 1, 2, 3, 4, 5}};
+        for (const auto &actual : invalid_fabrics)
+        {
+            SCOPED_TRACE(::testing::PrintToString(actual));
+            EXPECT_THROW(requireMoEOverlayParticipantGPUOwnership(
+                plan, original, 0,
+                MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary,
+                actual, followers), std::invalid_argument);
+        }
+        const std::vector<std::vector<int>> invalid_followers{
+            {}, {2, 3, 4}, {2, 3, 4, 99}, {2, 3, 4, 4},
+            {2, 3, 4, 5, 5}, {-1, 2, 3, 4, 5}, {0, 2, 3, 4, 5},
+            {0, 1, 2, 3, 4, 5}, {0, 1}};
+        for (const auto &actual : invalid_followers)
+        {
+            SCOPED_TRACE(::testing::PrintToString(actual));
+            EXPECT_THROW(requireMoEOverlayParticipantGPUOwnership(
+                plan, original, 0,
+                MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary,
+                fabric, actual), std::invalid_argument);
+        }
+        EXPECT_THROW(requireMoEOverlayParticipantGPUOwnership(
+            plan, original, -1,
+            MoEOverlayParticipantGraphOwnership::RankLocalAuxiliary,
+            fabric, followers), std::invalid_argument);
+        EXPECT_THROW(requireMoEOverlayParticipantGPUOwnership(
+            plan, original, 0,
+            static_cast<MoEOverlayParticipantGraphOwnership>(255),
+            fabric, followers), std::invalid_argument);
+    }
+
+    TEST(Test__MoEOverlayDeviceControllerTopology,
          TwoCudaContinuationAndFourRocmFollowersUseTwoNativeGroups)
     {
         const auto topology = resolve(
@@ -320,7 +420,7 @@ namespace llaminar2::test
                 /*command_capacity=*/32u);
 
         ASSERT_TRUE(layout.valid());
-        EXPECT_EQ(layout.page_bytes, 4096u);
+        EXPECT_EQ(layout.page_bytes, hostPageBytes());
         EXPECT_EQ(layout.leader_owned_begin, layout.page_bytes);
         EXPECT_EQ(layout.leader_owned_end % layout.page_bytes, 0u);
         EXPECT_EQ(
@@ -340,10 +440,10 @@ namespace llaminar2::test
         ASSERT_EQ(layout.groups.size(), 2u);
         EXPECT_EQ(
             layout.groups[0].collected_state_words,
-            2u * kMoEOverlayDeviceControllerDemandPhaseCount * 48u * 256u);
+            (2u + 2u) * 48u * 256u);
         EXPECT_EQ(
             layout.groups[1].collected_state_words,
-            4u * kMoEOverlayDeviceControllerDemandPhaseCount * 48u * 256u);
+            4u * 48u * 256u);
         EXPECT_EQ(
             layout.groups[0].owned_page_begin,
             layout.leader_owned_end);
@@ -385,23 +485,81 @@ namespace llaminar2::test
         EXPECT_EQ(layout.groups[2].group_id, 2u);
     }
 
+    /** @brief Whole domain coordinates survive singleton control groups without becoming roster positions. */
+    /** @brief Logical roster, scratch and live snapshot wire extents remain independent of GPU cohort degree. */
+    /** @brief Empty targets retain original source blocks without becoming whole owners or loading experts. */
+    /** @brief GPU1 remains a complete-F cohort over a single-device group; CPU1 retains whole ownership. */
     TEST(Test__MoEOverlayDeviceControllerTopology,
          FabricLayoutRejectsGeometryOutsideTheSharedRuntimeABI)
     {
         const auto topology = resolve(
             cudaContinuationPlan(), std::vector<int>{9, 9});
+        // The enlarged ABI must admit both the former overflow and its exact limit.
+        for (const auto experts : {257u, moe_runtime_abi::kMaxExperts})
+        {
+            const auto layout = MoEOverlayNodeLocalDeviceControllerFabric::planLayout(
+                topology, 48u, experts, 1u);
+            ASSERT_TRUE(layout.valid());
+            EXPECT_EQ(layout.header.num_experts, experts);
+        }
         EXPECT_THROW(
             (void)MoEOverlayNodeLocalDeviceControllerFabric::planLayout(
-                topology, 0u, 256u, 1u),
+                topology, 48u, 0u, 1u),
             std::invalid_argument);
         EXPECT_THROW(
             (void)MoEOverlayNodeLocalDeviceControllerFabric::planLayout(
-                topology, 48u, 257u, 1u),
+                topology, 0u, moe_runtime_abi::kMaxExperts, 1u),
             std::invalid_argument);
         EXPECT_THROW(
             (void)MoEOverlayNodeLocalDeviceControllerFabric::planLayout(
-                topology, 48u, 256u, 0u),
+                topology, 48u, moe_runtime_abi::kMaxExperts + 1u, 1u),
             std::invalid_argument);
+        EXPECT_THROW(
+            (void)MoEOverlayNodeLocalDeviceControllerFabric::planLayout(
+                topology, 48u, moe_runtime_abi::kMaxExperts, 0u),
+            std::invalid_argument);
+    }
+
+    /** Global stage origins alter identity without adding stored or communicated rows. */
+    TEST(Test__MoEOverlayDeviceControllerTopology, PipelineStageFabricKeepsCompactGeometry)
+    {
+        const auto topology = resolve(cudaContinuationPlan(), std::vector<int>{9, 9});
+        const auto stage_layout = [&](int first)
+        {
+            return MoEOverlayNodeLocalDeviceControllerFabric::planLayout(
+                topology, 2u, 12u, 7u, 4096u, {4096, 8192},
+                1u, 1u, 1200u, 1u, 1u, 7u, 1u, first);
+        };
+        const auto control = stage_layout(0);
+        for (const int first : {20, 40, std::numeric_limits<int>::max() - 2})
+        {
+            const auto layout = stage_layout(first);
+            ASSERT_TRUE(layout.valid());
+            EXPECT_EQ(layout.header.first_model_layer, first);
+            EXPECT_EQ(layout.mapping_bytes, control.mapping_bytes);
+            EXPECT_EQ(layout.header.demand_history_words, control.header.demand_history_words);
+            EXPECT_EQ(layout.header.economy_service_cost_words, control.header.economy_service_cost_words);
+            EXPECT_NE(layout.header.payload_geometry_fingerprint, control.header.payload_geometry_fingerprint);
+            for (std::size_t group = 0; group < layout.groups.size(); ++group)
+            {
+                EXPECT_EQ(layout.groups[group].collected_state_words,
+                          control.groups[group].collected_state_words);
+                EXPECT_EQ(layout.groups[group].service_telemetry_stride_bytes,
+                          control.groups[group].service_telemetry_stride_bytes);
+            }
+            EXPECT_EQ(layout.storageIndexForModelLayer(first), 0u);
+            EXPECT_EQ(layout.storageIndexForModelLayer(first + 1), 1u);
+            EXPECT_FALSE(layout.containsModelLayer(first - 1));
+            EXPECT_FALSE(layout.containsModelLayer(first + 2));
+            EXPECT_THROW(layout.storageIndexForModelLayer(first - 1), std::out_of_range);
+            EXPECT_THROW(layout.storageIndexForModelLayer(first + 2), std::out_of_range);
+        }
+        for (const int first : {-1, std::numeric_limits<int>::max() - 1})
+            EXPECT_THROW((void)stage_layout(first), std::invalid_argument);
+        auto malformed = control;
+        malformed.header.first_model_layer = std::numeric_limits<int>::max();
+        EXPECT_FALSE(malformed.valid());
+        EXPECT_FALSE(malformed.containsModelLayer(std::numeric_limits<int>::max()));
     }
 
     /**
@@ -439,6 +597,7 @@ namespace llaminar2::test
             };
             binding.group_root = true;
             binding.mapped_bytes = bytes;
+            binding.inference_epoch_storage_bytes = 256u;
             binding.lifetime = guard;
             // Every address is deliberately inaccessible, but suitably aligned
             // and non-null. Export may copy it, never inspect its pointee.
@@ -448,15 +607,16 @@ namespace llaminar2::test
             };
             opaque_aliases(
                 binding.mapped_base_device, binding.layout, binding.participants,
-                binding.groups, binding.controller, binding.inference_epoch_record,
+                binding.groups, binding.logical_targets, binding.controller, binding.inference_epoch_record,
                 binding.command, binding.command_entries, binding.payload_bytes_per_layer,
-                binding.initial_owner_participants, binding.demand_history,
+                binding.initial_route_targets, binding.demand_history,
                 binding.economy, binding.economy_service_costs,
                 binding.economy_migration_costs, binding.economy_last_moved,
                 binding.local_group, binding.local_transport,
                 binding.group_participant_records, binding.local_participant_record,
                 binding.group_collected_state, binding.participant_collected_state,
-                binding.service_telemetry_publication);
+                binding.service_telemetry_publication,
+                binding.admission_filter, binding.admission_wave_counters);
             ASSERT_TRUE(binding.valid());
             const auto captured = binding.deviceBinding();
             EXPECT_EQ(captured.mapped_base, binding.mapped_base_device);

@@ -6,6 +6,9 @@
  * Library creation/destruction therefore belongs exclusively to device-context
  * initialization/retirement. Each host call locks handle configuration through
  * submission and binds its own arena workspace after selecting its exact stream.
+ * Explicit operand policy never inherits the shared handle's fast math mode:
+ * FP32 uses pedantic compute; FP16 A/B retain FP32 C and disallow reduced
+ * reduction precision. Scoped handle math is restored while its lock is held.
  *
  * @author David Sanftenberg
  * @date January 2026
@@ -24,6 +27,7 @@
 #include <array>
 #include <cstdlib>
 #include <vector>
+#include <exception>
 
 #ifdef HAVE_CUDA
 #include <cuda_runtime.h>
@@ -154,16 +158,24 @@ namespace llaminar2
         // Constructor / Destructor
         // =====================================================================
 
-        CuBLASGemmKernel::CuBLASGemmKernel(int device_id, Precision precision)
+        CuBLASGemmKernel::CuBLASGemmKernel(int device_id, Precision precision,
+            FloatingActivationOperandPrecision operand_precision)
             : CuBLASGemmKernel(
                   &GPUDeviceContextPool::instance().getNvidiaContext(device_id),
-                  precision)
+                  precision, operand_precision)
         {
         }
 
-        CuBLASGemmKernel::CuBLASGemmKernel(IWorkerGPUContext *ctx, Precision precision)
-            : precision_(precision)
+        CuBLASGemmKernel::CuBLASGemmKernel(IWorkerGPUContext *ctx, Precision precision,
+            FloatingActivationOperandPrecision operand_precision)
+            : precision_(precision), operand_precision_(operand_precision)
         {
+            if ((operand_precision_ == FloatingActivationOperandPrecision::FP32 && precision_ != Precision::FP32) ||
+                (operand_precision_ == FloatingActivationOperandPrecision::FP16RNE && precision_ != Precision::FP16) ||
+                (operand_precision_ != FloatingActivationOperandPrecision::Native &&
+                 operand_precision_ != FloatingActivationOperandPrecision::FP32 &&
+                 operand_precision_ != FloatingActivationOperandPrecision::FP16RNE))
+                throw std::invalid_argument("cuBLAS prepared weight and operand arithmetic disagree");
             if (!ctx || !ctx->isInitialized())
                 throw std::invalid_argument("CuBLAS GEMM requires an initialized worker context");
             setDeviceContext(ctx);
@@ -187,6 +199,8 @@ namespace llaminar2
             bool transA, bool transB,
             float alpha, float beta)
         {
+            if (operand_precision_ != FloatingActivationOperandPrecision::Native)
+                throw std::invalid_argument("Explicit operands use the fixed-K projection contract, never cuBLAS");
             const auto submission = device_ctx_->acquireBlasSubmission();
             const auto handle_ = static_cast<cublasHandle_t>(submission.handle());
             if (!handle_)
@@ -283,6 +297,7 @@ namespace llaminar2
             // cuBLAS call: gemm(opB, opA, N, M, K, alpha, B, ldb, A, lda, beta, C, ldc)
             // Computes: op(B_cm) @ op(A_cm) where B_cm, A_cm are cuBLAS's col-major views
 
+
             CUBLAS_CHECK(cublasSgemm(
                 handle_,
                 opB, opA,
@@ -307,6 +322,8 @@ namespace llaminar2
             bool transA, bool transB,
             float alpha, float beta)
         {
+            if (operand_precision_ != FloatingActivationOperandPrecision::Native)
+                throw std::invalid_argument("Explicit GDN operand GEMM does not support a bias epilogue");
             const auto submission = device_ctx_->acquireBlasSubmission();
             const auto lt_handle_ = static_cast<cublasLtHandle_t>(submission.ltHandle());
             if (!lt_handle_)
@@ -509,6 +526,8 @@ namespace llaminar2
             float alpha, float beta,
             DeviceWorkspaceManager *workspace_override)
         {
+            if (operand_precision_ == FloatingActivationOperandPrecision::FP16RNE)
+                throw std::invalid_argument("Half fused groups require the explicit shared-half-A projection path");
             const auto submission = device_ctx_->acquireBlasSubmission();
             const auto handle_ = static_cast<cublasHandle_t>(submission.handle());
             if (!handle_)
@@ -634,7 +653,9 @@ namespace llaminar2
                 }
             }
 
-            cublasStatus_t status = cublasSgemmBatched(
+            if (operand_precision_ != FloatingActivationOperandPrecision::Native)
+                throw std::invalid_argument("Explicit operands use the fixed-K projection contract, never cuBLAS");
+            const cublasStatus_t status = cublasSgemmBatched(
                 handle_,
                 opB, opA,
                 N, M, K,
@@ -722,14 +743,16 @@ namespace llaminar2
 
         // Stub implementations when CUDA is not available
 
-        CuBLASGemmKernel::CuBLASGemmKernel(int device_id, Precision precision)
-            : device_id_(device_id), precision_(precision)
+        CuBLASGemmKernel::CuBLASGemmKernel(int device_id, Precision precision,
+            FloatingActivationOperandPrecision operand_precision)
+            : device_id_(device_id), precision_(precision), operand_precision_(operand_precision)
         {
             throw std::runtime_error("[CuBLASGemmKernel] CUDA support not compiled");
         }
 
-        CuBLASGemmKernel::CuBLASGemmKernel(IWorkerGPUContext * /*ctx*/, Precision precision)
-            : precision_(precision)
+        CuBLASGemmKernel::CuBLASGemmKernel(IWorkerGPUContext * /*ctx*/, Precision precision,
+            FloatingActivationOperandPrecision operand_precision)
+            : precision_(precision), operand_precision_(operand_precision)
         {
             throw std::runtime_error("[CuBLASGemmKernel] CUDA support not compiled");
         }

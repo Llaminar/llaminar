@@ -1,23 +1,27 @@
 /**
  * @file MoEExpertComputeStage.h
- * @brief Unified MoE FFN stage: route → expert SwiGLU → combine
+ * @brief Routed expert arithmetic and explicitly scoped shared-expert contributions.
  *
- * Implements the full MoE feed-forward block as a single stage:
- * 1. Router: hidden × gate_weights → softmax → top-k selection
- * 2. Expert FFN: per-expert SwiGLU (gate, up, down) with gather/scatter
- * 3. Combine: weighted sum of expert outputs
- *
- * This is implemented as a single stage because routing creates dynamic
- * control flow that cannot be expressed as a static compute graph.
+ * Reusable graph builders own routing, participant placement and collective
+ * edges. These stages bind prepared projection engines and graph-owned scratch
+ * to the selected backend arithmetic. Shared output is explicitly either an
+ * existing complete contribution or a participant-local F partial; the latter
+ * must pass through local gating/addition and the declared FFN sum before a
+ * graph may publish the complete FFN result.
  */
 
 #pragma once
+#include "execution/moe/ICUDANativeArrivalCaptureStage.h"
+#include "../../../loaders/ExpertGemmRegistry.h"
+#include "../../moe/MoEOverlayParticipantResidency.h"
 
 #include "../IComputeStage.h"
 #include "../StageParamsBase.h"
 #include "MoEOverlayPinnedRouteEvidenceViews.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
 #include "../../../memory/BufferId.h"
+#include "../../../memory/CPUGroupedMoEStorageLayout.h"
+#include "../../../memory/CPUGroupedMoEStorageBacking.h"
 #include "../../../kernels/IMoEKernel.h"
 #include "../../../loaders/WeightPlan.h"
 #include "../../../loaders/ExpertSlabTypes.h"
@@ -39,6 +43,13 @@
 
 namespace llaminar2
 {
+    /** @brief Immutable diagnostic ownership of an expert stage's canonical route bank. */
+    enum class MoECanonicalRouteDiagnosticPublication : std::uint8_t
+    {
+        CompleteBank, ///< Existing canonical producer surface for ordinary/native compute.
+        ContinuationLocalBank, ///< Heterogeneous continuation routes before remote ingress/join.
+    };
+
 
     // Forward declarations
     class ITensorGemm;
@@ -69,6 +80,8 @@ namespace llaminar2
     class CPUGroupedMoESerialWorkspace final
     {
     public:
+        /** @brief Standalone root declaration shared with topology/BOM planning. */
+        using StorageLayout = CPUGroupedMoEStorageLayout;
         /** @brief Complete immutable capacity contract. */
         struct Config
         {
@@ -78,7 +91,19 @@ namespace llaminar2
             int num_experts = 0; ///< Logical expert-table width.
             int routing_top_k = 0; ///< Maximum routes admitted per row.
             std::string debug_name; ///< Stable diagnostics identity.
+            DeviceId device_id = DeviceId::invalid(); ///< Exact admitted CPU allocator.
+            std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority; ///< Sole root issuer.
+            /** @brief Exact enclosing serial declaration, authenticated before materialization. */
+            std::shared_ptr<const StorageLayout> declared_storage;
         };
+
+        /** @brief Declare all physical roots from one exact execution configuration.
+         * @param config Complete serial geometry and exact CPU allocator.
+         * @return Allocation-free layout used by admission and materialization.
+         * @throws std::invalid_argument For incomplete geometry or allocator identity.
+         * @throws std::overflow_error For unrepresentable extents.
+         */
+        [[nodiscard]] static StorageLayout storageLayout(const Config &config);
 
         /** @brief Exclusive invocation lease for one serial participant stage. */
         class InvocationLease final
@@ -110,9 +135,9 @@ namespace llaminar2
         ~CPUGroupedMoESerialWorkspace();
 
         /**
-         * @brief Price the exact payload allocated by this workspace before construction.
+         * @brief Price all exact physical roots before construction.
          * @param config Same immutable geometry consumed by the constructor.
-         * @return FP32, Q8 and kernel-publication bytes, without allocating anything.
+         * @return Rounded FP32, Q8 and kernel-publication roots, without allocation.
          * @throws std::invalid_argument for incomplete geometry.
          * @throws std::overflow_error for unrepresentable row or byte counts.
          */
@@ -144,7 +169,7 @@ namespace llaminar2
             int num_experts,
             int layer_idx);
 
-        /** @brief Return all setup-owned payload bytes. */
+        /** @brief Return all setup-owned physical backing bytes. */
         [[nodiscard]] size_t allocationBytes() const noexcept
         {
             return allocation_bytes_;
@@ -163,13 +188,7 @@ namespace llaminar2
         size_t allocation_bytes_ = 0;
         std::atomic_flag invocation_active_ = ATOMIC_FLAG_INIT;
 
-        std::shared_ptr<FP32Tensor> scratch_batch_;
-        std::shared_ptr<FP32Tensor> scratch_gate_;
-        std::shared_ptr<FP32Tensor> scratch_up_;
-        std::shared_ptr<FP32Tensor> scratch_out_;
-        std::vector<Q8_1Block> router_q8_;
-        std::vector<Q8_1Block> swiglu_q8_;
-        std::vector<float> route_outputs_;
+        std::shared_ptr<CPUGroupedMoEStorageBacking> backing_; ///< Same eight-root owner used by ordinary workspace domains.
         std::unique_ptr<IMoEKernel> moe_kernel_;
     };
 
@@ -213,7 +232,7 @@ namespace llaminar2
     };
 
     /**
-     * @brief Select the authority that publishes CPU NativeVNNI input rows.
+     * @brief Select the authority that publishes CPU NativeQuantised input rows.
      *
      * Ordinary CPU graphs require the immediately preceding CPU router to own
      * the canonical Q8_1 publication. A heterogeneous ExpertOverlay participant
@@ -225,21 +244,6 @@ namespace llaminar2
     {
         RequireRouterStage = 0,
         PublishTransportedRows = 1,
-    };
-
-    /**
-     * @brief Select the sole graph-build authority for routed-expert weights.
-     *
-     * Ordinary standalone graphs may prepare engines from their bound raw
-     * three-dimensional parent tensors. ExpertOverlay graphs instead receive
-     * participant-scoped engines from @ref ExpertGemmRegistry; consulting a
-     * generic raw-parent binding there can select another participant's packed
-     * slice when CPU and GPU tiers share a model layer.
-     */
-    enum class MoEExpertWeightResolutionPolicy : uint8_t
-    {
-        RawOrPrepared = 0,
-        PreparedRegistryOnly = 1,
     };
 
     /**
@@ -270,7 +274,8 @@ namespace llaminar2
      */
     class MoEExpertComputeStage : public IComputeStage,
                                   public IWorkspaceConsumer,
-                                  public IMoEGroupedVerifierHistogramPublisher
+                                  public IMoEGroupedVerifierHistogramPublisher,
+                                  public ICUDANativeArrivalCaptureStage
     {
     public:
         struct Params
@@ -295,11 +300,11 @@ namespace llaminar2
             std::shared_ptr<MoERoutedPipelineKernelOwner> routed_pipeline_kernel_owner;
 
             /**
-             * @brief Authority for the CPU NativeVNNI hidden-row publication.
+             * @brief Authority for the CPU NativeQuantised hidden-row publication.
              *
              * Graph-native heterogeneous local-expert stages set
              * PublishTransportedRows after compact ticket dispatch. Both the
-             * serial one-row and grouped-row NativeVNNI paths publish the
+             * serial one-row and grouped-row NativeQuantised paths publish the
              * transported bytes before consuming them. Every ordinary CPU
              * graph retains RequireRouterStage and fails if its router/expert
              * publication edge is missing.
@@ -331,6 +336,9 @@ namespace llaminar2
              * expert. This makes an ExpertOverlay graph unable to fall back to
              * a coincidentally bound slice owned by another tier participant.
              */
+            /** @brief Exact persistent owner from the graph's immutable weight plan. */
+            PhysicalMemoryOwner persistent_weight_owner = PhysicalMemoryOwner::Count;
+
             MoEExpertWeightResolutionPolicy expert_weight_resolution_policy =
                 MoEExpertWeightResolutionPolicy::RawOrPrepared;
 
@@ -417,6 +425,8 @@ namespace llaminar2
             // owned_kernels keeps MoE batch-constructed kernels alive,
             // packed_*_lifetime keeps the shared GPU allocation alive.
             std::vector<std::shared_ptr<ITensorGemm>> moe_owned_kernels;
+            /** Original selected source triplets and native engines; never a whole-owner alias. */
+            std::shared_ptr<const MoEOverlayParticipantResidencyRegistry::JointLayer> cpu_joint_layer;
             std::shared_ptr<void> moe_packed_gate_lifetime;
             std::shared_ptr<void> moe_packed_up_lifetime;
             std::shared_ptr<void> moe_packed_down_lifetime;
@@ -519,6 +529,10 @@ namespace llaminar2
              * own the globally ordered fold.
              */
             TensorBase *canonical_route_contributions = nullptr;
+
+            /** Frozen producer identity; never infer completeness from shape, M, or current masks. */
+            MoECanonicalRouteDiagnosticPublication canonical_route_diagnostic_publication =
+                MoECanonicalRouteDiagnosticPublication::CompleteBank;
 
             /** Arithmetic represented by each canonical route slot. */
             MoECanonicalRouteArithmeticPolicy canonical_route_arithmetic =
@@ -765,6 +779,10 @@ namespace llaminar2
             std::span<ITensorGemm *const> down_engines;     ///< Global-id-indexed down engines.
             /** Exact CPU-only hidden rows borrowed for this host packet. */
             CPUTransportedHiddenRows cpu_transported_hidden;
+            /** Exact acquired fixed-family CPU fragment epoch; copied as an RCU reader until GEMM completes. */
+            const MoEOverlayParticipantResidencyRegistry::JointLayer* cpu_joint_epoch=nullptr;
+            /** True only when the caller guarantees the immutable bank vectors are unchanged from the prior accepted generation. */
+            bool immutable_bank_binding_reused = false;
         };
 
         /**
@@ -784,6 +802,23 @@ namespace llaminar2
         bool bindSparseOverlayInvocation(
             const SparseOverlayInvocation &invocation);
 
+        /**
+         * @brief Borrow the completed CPU invocation's sorted unique expert IDs.
+         * @return Empty before completion, after reset/failure/empty work, and on GPU.
+         * The existing CPU route schedule owns the storage. The view is valid only
+         * until the next bind, execute or reset; it never owns residency or kernels.
+         */
+        std::span<const int> completedCPUActiveExpertIds() const noexcept
+        {
+            return cpu_active_expert_view_published_
+                ? std::span<const int>(cpu_grouped_active_experts_) : std::span<const int>{};
+        }
+        /** @brief Revoke only the last completed observation before packet reuse. */
+        void clearCompletedCPUActiveExpertView() noexcept
+        {
+            cpu_active_expert_view_published_ = false;
+            cpu_grouped_active_experts_.clear();
+        }
         bool execute(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
         ComputeStageType type() const override { return ComputeStageType::MOE_EXPERT_FFN; }
@@ -825,6 +860,9 @@ namespace llaminar2
         /// True when this stage can consume dynamic MoE placement without a
         /// graph recapture.
         bool usesGraphStableMoEPlacement() const;
+
+        /** @return Immutable graph-declared parameters for declarative local-region lowering. */
+        [[nodiscard]] const Params &declaration() const noexcept { return params_; }
 
         /**
          * @brief Test whether an ownership publication would change this stage.
@@ -917,6 +955,49 @@ namespace llaminar2
         {
             return params_.moe_runtime_table;
         }
+        /**
+         * @brief Read-only witness of one graph-frozen native expert source.
+         *
+         * Construction regressions compare these const engine identities with
+         * the admitted registry and retained RCU bank. This value grants no
+         * parameter mutation, ownership publication or executable capability.
+         */
+        struct NativePreparedExpertObservation
+        {
+            MoEExpertWeightResolutionPolicy resolution;
+            int participant_count;
+            const int32_t *live_rows;
+            bool has_raw_parents;
+            bool explicit_owner_metadata;
+            const ITensorGemm *gate;
+            const ITensorGemm *up;
+            const ITensorGemm *down;
+        };
+
+        /**
+         * @brief Observe immutable source/count bindings for one logical expert.
+         * @param expert Zero-based logical expert in the complete prepared table.
+         * @return Const source identities and graph-frozen native metadata.
+         * @throws std::out_of_range For an absent or incomplete prepared row.
+         */
+        [[nodiscard]] NativePreparedExpertObservation
+        nativePreparedExpertObservationForTesting(int expert) const
+        {
+            if (expert < 0 || expert >= params_.num_experts ||
+                static_cast<std::size_t>(expert) >= params_.prepared_gate_gemm.size() ||
+                static_cast<std::size_t>(expert) >= params_.prepared_up_gemm.size() ||
+                static_cast<std::size_t>(expert) >= params_.prepared_down_gemm.size())
+                throw std::out_of_range("Native prepared-expert observation has no complete row");
+            return {.resolution = params_.expert_weight_resolution_policy,
+                .participant_count = params_.participant_count,
+                .live_rows = params_.active_row_count_device,
+                .has_raw_parents = params_.gate_exps || params_.up_exps || params_.down_exps,
+                .explicit_owner_metadata = params_.runtime_decode_has_explicit_owner_metadata,
+                .gate = params_.prepared_gate_gemm[expert],
+                .up = params_.prepared_up_gemm[expert],
+                .down = params_.prepared_down_gemm[expert]};
+        }
+
         bool hasPrefillLLEPTPContextForTesting() const { return params_.prefill_llep_tp_ctx != nullptr; }
         bool usesGraphPhasedCurrentBatchLLEPForTesting() const
         {
@@ -1104,6 +1185,12 @@ namespace llaminar2
 
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override;
+
+        /** @copydoc ICUDANativeArrivalCaptureStage::cudaLiveArrivalSites */
+        std::size_t cudaLiveArrivalSites() const noexcept override
+        {
+            return params_.device_id.is_cuda() && params_.prefix_runtime_device_rehydration ? 1u : 0u;
+        }
         /**
          * @brief Describe every routed-expert graph-capture readiness invariant.
          *
@@ -1149,6 +1236,7 @@ namespace llaminar2
          */
         void resetSessionState() override
         {
+            clearCompletedCPUActiveExpertView();
             IComputeStage::resetSessionState();
             runtime_grouped_decode_launch_state_prepared_ = false;
         }
@@ -1166,6 +1254,7 @@ namespace llaminar2
          */
         void invalidateKernelDynamicState() override
         {
+            clearCompletedCPUActiveExpertView();
             IMoEKernel *kernel =
                 params_.routed_pipeline_kernel_owner &&
                         params_.routed_pipeline_kernel_owner->kernel
@@ -1181,14 +1270,14 @@ namespace llaminar2
             grouped_gateup_desc_table_d_model_ = 0;
             grouped_gateup_desc_table_intermediate_ = 0;
             grouped_gateup_desc_table_weight_format_ =
-                DeviceMoEWeightFormat::NativeVNNI;
+                DeviceMoEWeightFormat::NativeQuantised;
             grouped_gateup_desc_table_dirty_ = false;
             grouped_down_desc_table_id_ = -1;
             grouped_down_desc_table_num_experts_ = 0;
             grouped_down_desc_table_d_model_ = 0;
             grouped_down_desc_table_intermediate_ = 0;
             grouped_down_desc_table_weight_format_ =
-                DeviceMoEWeightFormat::NativeVNNI;
+                DeviceMoEWeightFormat::NativeQuantised;
             grouped_down_desc_table_dirty_ = false;
             combined_shared_gateup_desc_table_id_ = -1;
             combined_shared_gateup_desc_table_d_model_ = 0;
@@ -1216,6 +1305,7 @@ namespace llaminar2
          */
         void resetSessionStatePreservingCapturedReplay() override
         {
+            clearCompletedCPUActiveExpertView();
             IComputeStage::resetSessionState();
         }
         StageBufferRequirements getBufferRequirements() const override;
@@ -1360,6 +1450,10 @@ namespace llaminar2
             int rows_per_request,
             void *producer_stream) override;
 
+        /** @inheritdoc IMoEGroupedVerifierHistogramPublisher */
+        [[nodiscard]] std::optional<MoEGroupedVerifierHistogramBatchBinding>
+        groupedVerifierHistogramBatchBinding() const noexcept override;
+
         // Test accessor
         void setMoEKernelForTesting(IMoEKernel *kernel)
         {
@@ -1436,6 +1530,12 @@ namespace llaminar2
         }
 
     private:
+        /** @brief Clear invocation-owned engine indexes before releasing their exact RCU reader.
+         * @note Packet-published tables clear on normal return and exceptions. Explicit complete-bank
+         * construction retains its original source-bound table contract. No allocation or publication.
+         */
+        void releaseCPUJointInvocation() noexcept;
+
         /**
          * @brief Query the already-selected weight-descriptor authority.
          * @return True only for request-pinned runtime placement descriptors.
@@ -1497,6 +1597,13 @@ namespace llaminar2
 
         Params params_;
         bool raw_weights_released_ = false;                       ///< Set by releaseRawExpertWeights()
+        /**
+         * @brief Bind immutable CPU payload roots and setup-only decode views.
+         * @param backing Exact finalized serial or exclusive workspace owner.
+         * @throws std::logic_error If geometry or publication storage is absent.
+         */
+        void bindCPUGroupedStorage(std::shared_ptr<CPUGroupedMoEStorageBacking> backing);
+        std::shared_ptr<CPUGroupedMoEStorageBacking> cpu_grouped_backing_; ///< Frozen workspace owner, never allocated by execution.
         DeviceWorkspaceManager *bound_workspace_ = nullptr;       ///< Workspace for expert GEMM engines
         ExpertWeightPayloadProvider *payload_provider_ = nullptr; ///< Model-context owned
 
@@ -1505,21 +1612,8 @@ namespace llaminar2
         mutable std::vector<ITensorGemm *> cached_up_gemm_;
         mutable std::vector<ITensorGemm *> cached_down_gemm_;
 
-        /**
-         * @brief Reusable host scratch for CPU routed-expert execution.
-         *
-         * Fixed-M verifier stages bind their complete bounded capacity during
-         * construction. Heterogeneous CPU ExpertOverlay stages instead borrow
-         * @ref CPUGroupedMoESerialWorkspace across mutually exclusive layers
-         * and graph roles. Ordinary standalone large-prefill stages retain
-         * these private grow-only buffers because they have no serial overlay
-         * ownership contract to authorize cross-layer aliasing.
-         */
-        mutable std::shared_ptr<FP32Tensor> scratch_batch_;
-        mutable std::shared_ptr<FP32Tensor> scratch_gate_;
-        mutable std::shared_ptr<FP32Tensor> scratch_up_;
+        /// First output row aliases the declared output root for serial decode.
         mutable std::shared_ptr<FP32Tensor> scratch_out_;
-        mutable int scratch_capacity_ = 0;
 
         /// Batched gate+up scratch buffers for M=1 decode (one per top-k expert).
         /// Enables fusing all experts' gate+up into a single OMP region.
@@ -1530,7 +1624,7 @@ namespace llaminar2
         mutable std::vector<std::shared_ptr<FP32Tensor>> scratch_down_batch_;
 
         /// Per-expert SwiGLU scratch buffers for fused Phase 2.
-        mutable std::vector<std::vector<float>> swiglu_scratch_batch_;
+        mutable std::vector<std::span<float>> swiglu_scratch_batch_;
 
         /// Reusable projection descriptor vector (avoids per-call heap alloc)
         mutable std::vector<ITensorGemm::TensorProjectionDesc> batch_projections_;
@@ -1556,7 +1650,7 @@ namespace llaminar2
         /**
          * @brief Local logical slot to its expert-major output row.
          *
-         * NativeVNNI computes every active expert into one contiguous
+         * NativeQuantised computes every active expert into one contiguous
          * expert-major layer buffer. This inverse map lets the final
          * row-owned accumulation restore original router order without an
          * intermediate output copy.
@@ -1565,9 +1659,12 @@ namespace llaminar2
 
         /** @brief Ascending IDs of experts with at least one local route row. */
         mutable std::vector<int> cpu_grouped_active_experts_;
+        /** Completed-call observation validity; never a topology/execution decision. */
+        bool cpu_active_expert_view_published_ = false;
 
         /** @brief Gather indices reused for each complete expert batch. */
         mutable std::vector<int> cpu_grouped_token_indices_;
+        mutable std::vector<int> cpu_grouped_router_row_indices_;
 
         /** Borrowed FP32 transport base for the current synchronous CPU packet. */
         const float *sparse_overlay_cpu_hidden_source_ = nullptr;
@@ -1577,15 +1674,6 @@ namespace llaminar2
 
         /** Compact CPU execution row to borrowed physical source-row index. */
         std::vector<int> sparse_overlay_cpu_compact_to_source_row_;
-
-        /** @brief Canonical router-Q8 rows gathered in expert-major layer order. */
-        mutable std::vector<Q8_1Block> cpu_grouped_router_q8_;
-
-        /** @brief Pre-quantized SwiGLU rows for the batched expert down phase. */
-        mutable std::vector<Q8_1Block> cpu_grouped_swiglu_q8_;
-
-        /** @brief Floating-format expert outputs indexed by local logical route slot. */
-        mutable std::vector<float> cpu_grouped_route_outputs_;
 
         /** @brief Per-expert route counts used only while PerfStats is enabled. */
         mutable std::vector<uint32_t> cpu_grouped_routed_rows_by_expert_;
@@ -1638,8 +1726,86 @@ namespace llaminar2
             MoEOverlayServicePhaseHint::Auto;
         /** Maximum compact route width certified before any host rebind. */
         int sparse_overlay_route_width_capacity_ = 0;
+        int cpu_workspace_row_capacity_ = 0; ///< Original setup envelope, independent of smaller packet publications.
         /** @brief Residency generation currently certified by the bound tables. */
         uint64_t sparse_overlay_engine_binding_generation_ = 0;
+        MoEOverlayParticipantBankLease cpu_joint_invocation_bank_; ///< One execute-scoped reader, never an idle bank cache.
+        const MoEOverlayParticipantLayerBank *cpu_joint_invocation_layer_ = nullptr; ///< Execute-scoped O(1) view into the leased layer bank.
+        bool cpu_joint_invocation_layer_has_local_ = false; ///< Cached non-empty completeness proof for the bound immutable bank.
+        bool cpu_joint_tables_dirty_ = false; ///< Whether legacy vector tables need clearing on release.
+        const void *last_verified_cpu_joint_bank_ = nullptr;
+        bool last_verified_cpu_joint_has_local_ = false;
+        const std::vector<bool> *last_verified_mask_ptr_ = nullptr;
+        ITensorGemm *const *last_verified_gate_ptr_ = nullptr;
+        ITensorGemm *const *last_verified_up_ptr_ = nullptr;
+        ITensorGemm *const *last_verified_down_ptr_ = nullptr;
+
+        /** @brief Return whether @p expert_id is resident on this participant for the active invocation. */
+        [[nodiscard]] bool activeExpertResident(int expert_id) const noexcept
+        {
+            const size_t idx = static_cast<size_t>(expert_id);
+            if (cpu_joint_invocation_layer_)
+                return idx < cpu_joint_invocation_layer_->resident_mask.size() &&
+                       cpu_joint_invocation_layer_->resident_mask[idx];
+            if (!params_.expert_mask.empty())
+                return idx < params_.expert_mask.size() && params_.expert_mask[idx];
+            const int local_start = params_.local_expert_start;
+            const int local_end = local_start +
+                (params_.local_expert_count < 0 ? params_.num_experts : params_.local_expert_count);
+            return expert_id >= local_start && expert_id < local_end;
+        }
+
+        /** @brief Return the active gate engine for @p expert_id from the leased RCU layer or legacy cache. */
+        [[nodiscard]] ITensorGemm *activeGateGemm(int expert_id) const noexcept
+        {
+            const size_t idx = static_cast<size_t>(expert_id);
+            if (cpu_joint_invocation_layer_)
+            {
+                return cpu_joint_invocation_layer_->fragment_family
+                    ? (idx < cpu_joint_invocation_layer_->fragments.size()
+                           ? cpu_joint_invocation_layer_->fragments[idx].gate().get()
+                           : nullptr)
+                    : (idx < cpu_joint_invocation_layer_->experts.size()
+                           ? cpu_joint_invocation_layer_->experts[idx].gate().get()
+                           : nullptr);
+            }
+            return idx < cached_gate_gemm_.size() ? cached_gate_gemm_[idx] : nullptr;
+        }
+
+        /** @brief Return the active up engine for @p expert_id from the leased RCU layer or legacy cache. */
+        [[nodiscard]] ITensorGemm *activeUpGemm(int expert_id) const noexcept
+        {
+            const size_t idx = static_cast<size_t>(expert_id);
+            if (cpu_joint_invocation_layer_)
+            {
+                return cpu_joint_invocation_layer_->fragment_family
+                    ? (idx < cpu_joint_invocation_layer_->fragments.size()
+                           ? cpu_joint_invocation_layer_->fragments[idx].up().get()
+                           : nullptr)
+                    : (idx < cpu_joint_invocation_layer_->experts.size()
+                           ? cpu_joint_invocation_layer_->experts[idx].up().get()
+                           : nullptr);
+            }
+            return idx < cached_up_gemm_.size() ? cached_up_gemm_[idx] : nullptr;
+        }
+
+        /** @brief Return the active down engine for @p expert_id from the leased RCU layer or legacy cache. */
+        [[nodiscard]] ITensorGemm *activeDownGemm(int expert_id) const noexcept
+        {
+            const size_t idx = static_cast<size_t>(expert_id);
+            if (cpu_joint_invocation_layer_)
+            {
+                return cpu_joint_invocation_layer_->fragment_family
+                    ? (idx < cpu_joint_invocation_layer_->fragments.size()
+                           ? cpu_joint_invocation_layer_->fragments[idx].down().get()
+                           : nullptr)
+                    : (idx < cpu_joint_invocation_layer_->experts.size()
+                           ? cpu_joint_invocation_layer_->experts[idx].down().get()
+                           : nullptr);
+            }
+            return idx < cached_down_gemm_.size() ? cached_down_gemm_[idx] : nullptr;
+        }
+
         /**
          * @brief Whether the next sparse replay must republish placement metadata.
          *
@@ -1679,9 +1845,13 @@ namespace llaminar2
          */
         void publishPublicationTarget() const;
 
-        /// Fast path for decode (seq_len=1): avoids token grouping, gather/scatter,
-        /// and per-expert heap allocations. Uses routing results directly.
-        bool executeSingleToken(IDeviceContext *ctx);
+        /**
+         * @brief Execute one row with the exact original router publication and ordered local result.
+         * @param ctx Original participant context.
+         * @param phase Original semantic graph phase, including degenerate verifier rows.
+         * @return Whether all routed projections and their original output publication completed.
+         */
+        bool executeSingleToken(IDeviceContext *ctx, MoEOverlayServicePhaseHint phase);
 
         /**
          * @brief Execute verifier-sized batches with grouped serial-row math.
@@ -1701,7 +1871,7 @@ namespace llaminar2
          *
          * The executor builds a flat CSR schedule without per-expert heap
          * objects, consumes the router's canonical Q8 publication for every
-         * NativeVNNI expert bundle, and invokes one runtime-M gate/up and down
+         * NativeQuantised expert bundle, and invokes one runtime-M gate/up and down
          * operation per active expert.  Expert outputs remain separate until
          * they are accumulated in original row/top-k order, so ordinary
          * prefill and MTP verification are both serial-row byte-equivalent.
@@ -1899,6 +2069,22 @@ namespace llaminar2
         const DeviceMoEPlacementBank *activeRuntimePlacementBank() const;
         bool runtimeLocalComputeEnabled(const DeviceMoEPlacementBank *bank, int expert_id) const;
         void ensureScratchBuffers(int max_batch) const;
+        /**
+         * @brief Acquire the existing graph-owned kernel object without stream binding.
+         * @return Borrowed kernel, or null if construction fails.
+         *
+         * Accepted-state preparation calls this before native capture. Object
+         * ownership is independent of the verifier compute stream; no model
+         * arithmetic, workspace rebinding or stream substitution occurs here.
+         */
+        IMoEKernel *acquireMoEKernelObject() const;
+
+        /**
+         * @brief Resolve the ordinary compute kernel and its exact stage binding.
+         * @return Graph-owned kernel bound to this stage's compute stream/workspace.
+         * Histogram publication instead uses the prepared object and its explicit
+         * table-owned MoEKernelLaunchContext, never this compute-stream boundary.
+         */
         IMoEKernel *ensureMoEKernel() const;
 
         mutable int grouped_gateup_desc_table_id_ = -1;
@@ -1906,7 +2092,7 @@ namespace llaminar2
         mutable int grouped_gateup_desc_table_d_model_ = 0;
         mutable int grouped_gateup_desc_table_intermediate_ = 0;
         mutable DeviceMoEWeightFormat grouped_gateup_desc_table_weight_format_ =
-            DeviceMoEWeightFormat::NativeVNNI;
+            DeviceMoEWeightFormat::NativeQuantised;
         bool grouped_gateup_desc_table_dirty_ = false;
 
         mutable int grouped_down_desc_table_id_ = -1;
@@ -1914,7 +2100,7 @@ namespace llaminar2
         mutable int grouped_down_desc_table_d_model_ = 0;
         mutable int grouped_down_desc_table_intermediate_ = 0;
         mutable DeviceMoEWeightFormat grouped_down_desc_table_weight_format_ =
-            DeviceMoEWeightFormat::NativeVNNI;
+            DeviceMoEWeightFormat::NativeQuantised;
         bool grouped_down_desc_table_dirty_ = false;
 
         mutable int combined_shared_desc_table_d_model_ = 0;
@@ -1946,6 +2132,13 @@ namespace llaminar2
         bool moe_runtime_row_grouping_available_ = false;
         bool moe_prefill_fixed_topology_available_ = false;
         std::vector<GpuDirectTransferCompletion> pending_gpu_direct_transfers_;
+    };
+
+    /** @brief Numerical scope of a shared-expert H publication, independent of storage capacity. */
+    enum class SharedExpertOutputRole : uint8_t
+    {
+        CompleteContribution, ///< Existing complete shared output for this execution domain.
+        ParticipantLocalPartial ///< Local F contribution; requires the following explicit FFN sum.
     };
 
     /**
@@ -1987,6 +2180,8 @@ namespace llaminar2
             int seq_len = 0;
             int d_model = 0;
             int intermediate = 0;
+            SharedExpertOutputRole output_role = SharedExpertOutputRole::CompleteContribution;
+            MoEOverlayServicePhaseHint phase = MoEOverlayServicePhaseHint::Auto; ///< Required for a local-partial graph.
 
             BufferId input_buffer_id = BufferId::NORMALIZED;
             BufferId output_buffer_id = BufferId::MOE_SHARED_EXPERT_OUTPUT;
@@ -2035,7 +2230,17 @@ namespace llaminar2
             PreparedWeightStore *prepared_store = nullptr;
         };
 
+        /**
+         * @brief Bind original prepared shared projections and the declared publication scope.
+         * @param params Immutable source, arena, count and arithmetic policy.
+         * @throws std::invalid_argument For an unknown scope/phase or a local partial without an explicit GPU phase.
+         */
         explicit SharedExpertFFNStage(Params params);
+        /** @return Original immutable graph declaration, never live execution state. */
+        [[nodiscard]] const Params &declaration() const noexcept { return params_; }
+        /** @return Numerical publication role and explicit phase in captured graph identity. */
+        uint64_t graphCaptureVariantSignature() const override;
+
 
         bool execute(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
@@ -2213,7 +2418,7 @@ namespace llaminar2
          * @brief Publish the one-entry typed gate/up table used by grouped decode.
          *
          * The prepared gate, up, and down engines are validated as one uniform
-         * NativeVNNI or FP16/BF16/FP32 family before the backend receives any
+         * NativeQuantised or FP16/BF16/FP32 family before the backend receives any
          * descriptor. The backend owns the resulting graph-stable table.
          *
          * @param kernel Exact-stream-bound backend MoE kernel.
@@ -2315,7 +2520,7 @@ namespace llaminar2
          */
         enum class ExecutionRole
         {
-            ReplicatedOwner, ///< Every graph owns a complete shared row.
+            ReplicatedOwner, ///< Every graph owns its declared shared contribution and gate arithmetic.
             RootOwner,       ///< This graph owns the rooted reduction result.
             NonRootObserver  ///< Symmetric graph node with no tensor authority.
         };
@@ -2337,6 +2542,9 @@ namespace llaminar2
             TensorBase *combined_output = nullptr;
             int seq_len = 0;
             int d_model = 0;
+            SharedExpertOutputRole output_role = SharedExpertOutputRole::CompleteContribution;
+            MoEOverlayServicePhaseHint phase = MoEOverlayServicePhaseHint::Auto; ///< Same explicit phase as both local producers.
+
             /**
              * @brief Device-owned logical row count for variable-row GPU graphs.
              *
@@ -2359,10 +2567,15 @@ namespace llaminar2
         /**
          * @brief Construct the shared-expert sigmoid gate stage.
          * @param params Immutable weights, graph buffers, and device row geometry.
-         * @throws std::invalid_argument if a supplied input gate is not FP32;
-         *         model-weight preparation owns that normalization on every backend.
+         * @throws std::invalid_argument If the gate is not FP32, a device-owned count is bound to CPU,
+         *         or local-partial publication lacks a GPU owner, phase, fused outputs or local arithmetic role.
+         *         Model-weight preparation owns gate normalization on every backend.
          */
         explicit SharedExpertGateStage(Params params);
+        /** @return Numerical publication scope and phase in captured graph identity. */
+        uint64_t graphCaptureVariantSignature() const override;
+        /** @return Original immutable local arithmetic and arena declaration. */
+        [[nodiscard]] const Params &declaration() const noexcept { return params_; }
 
         bool execute(IDeviceContext *ctx) override;
         ComputeStageType type() const override { return ComputeStageType::MOE_SHARED_EXPERT_GATE; }
@@ -2486,9 +2699,25 @@ namespace llaminar2
      * share one visible FP32 addition tree without redundant per-device work or
      * host orchestration.
      */
+    /** @brief Optional split execution phase for root node-local sparse route consumption. */
+    enum class MoENodeLocalSparsePhase : std::uint8_t
+    {
+        Complete = 0,   ///< Acquire, stage peer rows, validate, and fold in one stage.
+        StageOnly = 1,  ///< Root-only acquire + sparse staging before external returns finish.
+        FoldStaged = 2, ///< Root-only validation + ordered fold after StageOnly and external returns.
+    };
+
     class MoECanonicalRouteReduceStage final : public IComputeStage
     {
     public:
+        /** @brief Shared prepared bindings/validation status between paired StageOnly and FoldStaged nodes. */
+        struct SharedNodeLocalSparseState
+        {
+            std::shared_ptr<MoEOverlayPersistentGraphStorage> peer_bindings_storage;
+            std::shared_ptr<MoEOverlayPersistentGraphStorage> validation_storage;
+            std::uint32_t peer_count = 0u;
+        };
+
         /** @brief Immutable graph-bound reducer parameters. */
         struct Params
         {
@@ -2525,6 +2754,9 @@ namespace llaminar2
              * this invocation-local schedule from setup metadata.
              */
             MoEDomainRouteAssignmentLedger domain_route_assignment{};
+            /** Original publication semantics for the exact continuation route ledger. */
+            MoENodeLocalRouteOwnership node_local_route_ownership =
+                MoENodeLocalRouteOwnership::ExclusiveParticipant;
             /** Typed source for routes assigned outside this continuation domain. */
             MoEExternalCanonicalRouteSource external_route_source =
                 MoEExternalCanonicalRouteSource::Unspecified;
@@ -2545,9 +2777,39 @@ namespace llaminar2
                 BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS;
             BufferId routing_weights_buffer_id = BufferId::MOE_EXPERT_WEIGHTS;
             BufferId output_buffer_id = BufferId::MOE_COMBINED_OUTPUT;
+            /** Optional pre-gated shared-expert row added to the final routed fold on RootOwner. */
+            TensorBase *gated_shared_residual = nullptr;
+            BufferId gated_shared_residual_buffer_id = BufferId::_COUNT;
+            /** Split execution phase for overlapping sparse peer staging with external waits. */
+            MoENodeLocalSparsePhase node_local_sparse_phase =
+                MoENodeLocalSparsePhase::Complete;
+            /** Shared device bindings/validation status when StageOnly and FoldStaged are paired. */
+            std::shared_ptr<SharedNodeLocalSparseState> node_local_sparse_shared_state;
+            /** Wire element precision for node-local peer route staging (FP16 on prefill only). */
+            MoENodeLocalRoutePayloadPrecision node_local_route_precision =
+                MoENodeLocalRoutePayloadPrecision::FP32;
+            /**
+             * Optional shared-expert partial `[seq_len, d_model]` reduced alongside sparse routes
+             * through `node_local_route_exchange` (lowered into CUDA Region-1/Region-2 megakernels).
+             */
+            TensorBase *node_local_shared_expert_output = nullptr;
+            BufferId node_local_shared_expert_output_buffer_id = BufferId::_COUNT;
         };
 
         explicit MoECanonicalRouteReduceStage(Params params);
+
+        /**
+         * @brief Bind an already-gated shared-expert row to be folded into the final combined output.
+         * @param shared_output Root-owned pre-gated shared expert tensor [1, d_model].
+         * @param combined_output Final combined output tensor (e.g. ATTN_PROJ).
+         * @param shared_id Buffer identity for shared_output.
+         * @param combined_id Buffer identity for combined_output.
+         */
+        void bindGatedSharedResidual(
+            TensorBase *shared_output,
+            TensorBase *combined_output,
+            BufferId shared_id,
+            BufferId combined_id);
 
         bool execute(IDeviceContext *ctx) override;
         ComputeStageType type() const override
@@ -2558,6 +2820,8 @@ namespace llaminar2
         {
             return "moe_canonical_route_reduce";
         }
+        /** @return Captured sparse ownership policy, alongside base topology and buffer identity. */
+        uint64_t graphCaptureVariantSignature() const override;
         size_t estimatedFlops() const override;
         bool supportsBackend(ComputeBackendType backend) const override;
         bool isGraphCapturable() const override;

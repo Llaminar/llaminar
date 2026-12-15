@@ -5,9 +5,10 @@
  * Static policies fill setup-resolved quotas in strict integer-priority order.
  * Dynamic policies may consume exact decode, prefill, and grouped-verifier
  * demand together with a complete service profile. That path solves a fixed-
- * quota bipartite min-cost flow using integer arithmetic, so every distributed
- * participant derives the same placement without floating-point or declaration-
- * order ambiguity.
+ * quota objective using exact two-tier differences or general min-cost flow,
+ * so every distributed participant derives the same placement without floating-point or declaration-
+ * order ambiguity. Compact arrays are indexed relative to the authenticated
+ * stage origin; weights, histograms and published placements retain global IDs.
  */
 
 #include "execution/moe/MoERoutedExpertPlacementPlanner.h"
@@ -41,8 +42,9 @@ namespace llaminar2
 
         void validateMetadata(const MoERoutedExpertModelMetadata &metadata)
         {
-            if (metadata.num_layers <= 0)
-                throw std::invalid_argument("MoE expert planner metadata num_layers must be > 0");
+            if (metadata.num_layers <= 0 || metadata.first_model_layer < 0 ||
+                metadata.num_layers > std::numeric_limits<int>::max() - metadata.first_model_layer)
+                throw std::invalid_argument("MoE expert planner metadata requires a nonempty, nonoverflowing stage interval");
             if (metadata.num_experts <= 0)
                 throw std::invalid_argument("MoE expert planner metadata num_experts must be > 0");
             if (metadata.d_model <= 0)
@@ -150,6 +152,13 @@ namespace llaminar2
                               : (live ? live->config().num_layers : 0);
             }
 
+            /** @return Model identity of the first retained evidence row. */
+            int firstModelLayer() const noexcept
+            {
+                return frozen ? frozen->firstModelLayer()
+                              : (live ? live->firstModelLayer() : 0);
+            }
+
             int numExperts() const noexcept
             {
                 return frozen ? frozen->numExperts()
@@ -195,8 +204,10 @@ namespace llaminar2
         struct PhaseServiceProfileView
         {
             const MoERoutedTierServiceProfile *profile = nullptr;
+            const MoERoutedExpertPlacementPlan *plan = nullptr;
             int tier_count = 0;
             int layer_count = 0;
+            int first_model_layer = 0;
             std::vector<const MoERoutedTierLayerPhaseServiceCost *> rows;
 
             explicit operator bool() const noexcept
@@ -232,13 +243,16 @@ namespace llaminar2
                 const auto offset =
                     static_cast<std::size_t>(tier) *
                         static_cast<std::size_t>(layer_count) +
-                    static_cast<std::size_t>(layer);
+                    static_cast<std::size_t>(layer - first_model_layer);
                 const auto phase = servicePhaseIndex(source);
                 const auto cost =
                     rows.at(offset)->nanoseconds_per_activation[phase];
+                const bool tier_active =
+                    !plan || plan->tierHasFrozenResidencyForLayer(
+                                 static_cast<std::size_t>(tier), layer);
                 if (!profile->production_topology.requiresServiceEvidence(
                         layer, phase) ||
-                    cost == 0u)
+                    (tier_active && cost == 0u))
                 {
                     throw std::logic_error(
                         "MoE service cost is missing for an economy-priced layer phase");
@@ -268,6 +282,7 @@ namespace llaminar2
                     "MoE tier phase service profile requires a non-empty setup identity");
             }
             if (!profile->production_topology.valid() ||
+                profile->production_topology.firstModelLayer() != metadata.first_model_layer ||
                 profile->production_topology.layerCount() !=
                     static_cast<std::size_t>(metadata.num_layers))
             {
@@ -277,8 +292,10 @@ namespace llaminar2
 
             PhaseServiceProfileView view;
             view.profile = profile;
+            view.plan = &plan;
             view.tier_count = static_cast<int>(plan.routed_tiers.size());
             view.layer_count = metadata.num_layers;
+            view.first_model_layer = metadata.first_model_layer;
             const auto expected_rows =
                 static_cast<std::size_t>(view.tier_count) *
                 static_cast<std::size_t>(view.layer_count);
@@ -291,11 +308,13 @@ namespace llaminar2
             for (const auto &row : profile->costs)
             {
                 if (row.tier_index < 0 || row.tier_index >= view.tier_count ||
-                    row.layer < 0 || row.layer >= view.layer_count)
+                    !metadata.containsModelLayer(row.layer))
                 {
                     throw std::invalid_argument(
                         "MoE tier phase service profile row lies outside plan geometry");
                 }
+                const bool tier_active = plan.tierHasFrozenResidencyForLayer(
+                    static_cast<std::size_t>(row.tier_index), row.layer);
                 bool invalid_phase_cost = false;
                 for (std::size_t phase = 0;
                      phase < kExpertHistogramProductionSourceCount;
@@ -303,12 +322,13 @@ namespace llaminar2
                 {
                     const uint64_t value =
                         row.nanoseconds_per_activation[phase];
+                    const bool requires_positive =
+                        tier_active &&
+                        profile->production_topology.requiresServiceEvidence(
+                            row.layer, phase);
                     invalid_phase_cost = invalid_phase_cost ||
-                                         (profile->production_topology
-                                                  .requiresServiceEvidence(
-                                                      row.layer, phase)
-                                              ? value == 0
-                                              : value != 0);
+                                         (requires_positive ? value == 0
+                                                            : value != 0);
                 }
                 if (invalid_phase_cost)
                 {
@@ -318,7 +338,7 @@ namespace llaminar2
                 const auto offset =
                     static_cast<std::size_t>(row.tier_index) *
                         static_cast<std::size_t>(view.layer_count) +
-                    static_cast<std::size_t>(row.layer);
+                    metadata.storageIndexForModelLayer(row.layer);
                 if (view.rows[offset] != nullptr)
                 {
                     throw std::invalid_argument(
@@ -401,6 +421,15 @@ namespace llaminar2
             return expert_order;
         }
 
+        /**
+         * @brief Read one admitted compact quota or resolve a uniform tier bound.
+         * @param tier Declarative tier and any model-aware resolved quotas.
+         * @param layer Local storage row, translated from the global layer by metadata.
+         * @param num_experts Number of logical experts in every owned layer.
+         * @param routed_expert_bytes_per_expert Prepared expert footprint input.
+         * @return Logical expert capacity; physical admission remains PMA-owned.
+         * @throws std::invalid_argument if a resolved quota row is absent.
+         */
         size_t tierCapacityPerLayer(
             const RoutedExpertTier &tier,
             int layer,
@@ -453,7 +482,7 @@ namespace llaminar2
                 const auto &tier = plan.routed_tiers[tier_idx];
                 const size_t capacity = tierCapacityPerLayer(
                     tier,
-                    layer,
+                    static_cast<int>(metadata.storageIndexForModelLayer(layer)),
                     metadata.num_experts,
                     routed_expert_bytes_per_expert);
                 size_t assigned = 0;
@@ -621,8 +650,7 @@ namespace llaminar2
 
             for (const auto &placement : options.previous_placements)
             {
-                if (placement.layer < 0 ||
-                    placement.layer >= metadata.num_layers ||
+                if (!metadata.containsModelLayer(placement.layer) ||
                     placement.routed_expert_tier.size() !=
                         static_cast<std::size_t>(metadata.num_experts))
                 {
@@ -630,7 +658,7 @@ namespace llaminar2
                         "MoE previous placements do not match model geometry");
                 }
                 auto &slot = result.at(
-                    static_cast<std::size_t>(placement.layer));
+                    metadata.storageIndexForModelLayer(placement.layer));
                 if (slot != nullptr)
                 {
                     throw std::invalid_argument(
@@ -662,7 +690,8 @@ namespace llaminar2
         /**
          * @brief Solve the exact phase-weighted fixed-quota assignment.
          *
-         * This is a deterministic successive-shortest-path solver over the
+         * Two tiers use exact fixed-quota cost-difference selection. More
+         * than two tiers use a deterministic successive-shortest-path solver over the
          * bipartite expert-to-tier graph. Primary cost is exact integer
          * nanoseconds, secondary cost is the number of incumbent moves, and
          * the final expert-id term assigns lower ids to more-preferred tiers.
@@ -708,6 +737,64 @@ namespace llaminar2
             {
                 priority_rank[static_cast<std::size_t>(
                     priority_order[static_cast<std::size_t>(rank)])] = rank;
+            }
+
+            // Construct the SAME checked lexicographic edge cost for both
+            // algorithms. In particular, even a zero-quota tier must validate
+            // every expert's phase evidence and service arithmetic.
+            const auto assignment_cost = [&](int expert, int tier)
+            {
+                const auto tie_value = static_cast<__int128>(expert) *
+                    static_cast<__int128>(tier_count - 1 -
+                        priority_rank[static_cast<std::size_t>(tier)]);
+                if (tie_value > static_cast<__int128>(
+                                    std::numeric_limits<int64_t>::max()))
+                    throw std::overflow_error(
+                        "MoE deterministic expert-id assignment tie overflowed");
+                return ExactAssignmentCost{
+                    .service_time_ns = phaseWeightedServiceTime(
+                        histogram, profile, tier, layer, expert),
+                    .moved_experts = previous &&
+                        previous->routed_expert_tier[static_cast<std::size_t>(expert)] != tier ? 1 : 0,
+                    .expert_id_tie = static_cast<int64_t>(tie_value),
+                };
+            };
+
+            if (tier_count == 2)
+            {
+                struct ExpertDifference
+                {
+                    int expert;
+                    ExactAssignmentCost cost;
+                };
+                std::vector<ExpertDifference> differences;
+                differences.reserve(static_cast<std::size_t>(metadata.num_experts));
+                for (int expert = 0; expert < metadata.num_experts; ++expert)
+                {
+                    const auto first = assignment_cost(expert, 0);
+                    const auto second = assignment_cost(expert, 1);
+                    differences.push_back({expert, addExactCost(first, negateExactCost(second))});
+                }
+                // Starting with every expert in tier 1 leaves a constant
+                // objective. Exactly quota[0] switches are required; the
+                // smallest exact differences therefore give the global
+                // optimum. The original incumbent and expert-id objectives
+                // remain subordinate to service time, without scalar packing.
+                std::sort(differences.begin(), differences.end(),
+                    [](const ExpertDifference &lhs, const ExpertDifference &rhs)
+                    {
+                        if (lhs.cost < rhs.cost) return true;
+                        if (rhs.cost < lhs.cost) return false;
+                        return lhs.expert < rhs.expert;
+                    });
+                RoutedExpertLayerPlacement placement;
+                placement.layer = layer;
+                placement.routed_expert_tier.assign(
+                    static_cast<std::size_t>(metadata.num_experts), 1);
+                for (int chosen = 0; chosen < quotas[0]; ++chosen)
+                    placement.routed_expert_tier[static_cast<std::size_t>(
+                        differences[static_cast<std::size_t>(chosen)].expert)] = 0;
+                return placement;
             }
 
             struct ResidualEdge
@@ -758,40 +845,8 @@ namespace llaminar2
                 add_edge(source, expert_begin + expert, 1, zero);
                 for (int tier = 0; tier < tier_count; ++tier)
                 {
-                    const auto tie_value =
-                        static_cast<__int128>(expert) *
-                        static_cast<__int128>(
-                            tier_count - 1 -
-                            priority_rank[static_cast<std::size_t>(tier)]);
-                    if (tie_value >
-                        static_cast<__int128>(
-                            std::numeric_limits<int64_t>::max()))
-                    {
-                        throw std::overflow_error(
-                            "MoE deterministic expert-id assignment tie overflowed");
-                    }
-                    add_edge(
-                        expert_begin + expert,
-                        tier_begin + tier,
-                        1,
-                        {
-                            .service_time_ns = phaseWeightedServiceTime(
-                                histogram,
-                                profile,
-                                tier,
-                                layer,
-                                expert),
-                            .moved_experts =
-                                previous &&
-                                        previous->routed_expert_tier[
-                                            static_cast<std::size_t>(expert)] !=
-                                            tier
-                                    ? 1
-                                    : 0,
-                            .expert_id_tie =
-                                static_cast<int64_t>(tie_value),
-                        },
-                        tier);
+                    add_edge(expert_begin + expert, tier_begin + tier, 1,
+                             assignment_cost(expert, tier), tier);
                 }
             }
             for (int tier = 0; tier < tier_count; ++tier)
@@ -957,7 +1012,8 @@ namespace llaminar2
         {
             std::vector<RoutedExpertLayerPlacement> placements;
             placements.reserve(static_cast<size_t>(metadata.num_layers));
-            for (int layer = 0; layer < metadata.num_layers; ++layer)
+            for (int layer = metadata.first_model_layer;
+                 layer < metadata.first_model_layer + metadata.num_layers; ++layer)
             {
                 RoutedExpertLayerPlacement placement;
                 placement.layer = layer;
@@ -967,12 +1023,12 @@ namespace llaminar2
 
             for (const auto &mask : explicit_masks)
             {
-                if (mask.layer < 0 || mask.layer >= metadata.num_layers)
+                if (!metadata.containsModelLayer(mask.layer))
                     throw std::invalid_argument("Explicit MoE expert tier mask references layer outside model metadata range: " + std::to_string(mask.layer));
                 if (mask.tier_index < 0 || mask.tier_index >= static_cast<int>(plan.routed_tiers.size()))
                     throw std::invalid_argument("Explicit MoE expert tier mask references unknown tier index: " + std::to_string(mask.tier_index));
 
-                auto &placement = placements[static_cast<size_t>(mask.layer)];
+                auto &placement = placements[metadata.storageIndexForModelLayer(mask.layer)];
                 for (const int expert_id : mask.expert_ids)
                 {
                     if (expert_id < 0 || expert_id >= metadata.num_experts)
@@ -1011,7 +1067,8 @@ namespace llaminar2
         {
             std::vector<RoutedExpertLayerPlacement> placements;
             placements.reserve(static_cast<size_t>(metadata.num_layers));
-            for (int layer = 0; layer < metadata.num_layers; ++layer)
+            for (int layer = metadata.first_model_layer;
+                 layer < metadata.first_model_layer + metadata.num_layers; ++layer)
             {
                 const auto expert_order = initialExpertOrder(
                     plan, layer, metadata.num_experts);
@@ -1035,10 +1092,11 @@ namespace llaminar2
             if (!histogram)
                 return staticByIdPlacements(plan, metadata, routed_expert_bytes_per_expert);
 
-            if (histogram.numLayers() < metadata.num_layers ||
+            if (histogram.firstModelLayer() != metadata.first_model_layer ||
+                histogram.numLayers() != metadata.num_layers ||
                 histogram.numExperts() < metadata.num_experts)
             {
-                throw std::invalid_argument("DecodeExpertHistogram shape is smaller than MoE expert planner model metadata");
+                throw std::invalid_argument("DecodeExpertHistogram interval or expert shape does not match MoE planner metadata");
             }
 
             const auto service_profile = phaseServiceProfileView(
@@ -1052,7 +1110,8 @@ namespace llaminar2
 
             std::vector<RoutedExpertLayerPlacement> placements;
             placements.reserve(static_cast<size_t>(metadata.num_layers));
-            for (int layer = 0; layer < metadata.num_layers; ++layer)
+            for (int layer = metadata.first_model_layer;
+                 layer < metadata.first_model_layer + metadata.num_layers; ++layer)
             {
                 const bool has_counts = histogramLayerHasCounts(
                     histogram, layer, metadata.num_experts);
@@ -1064,15 +1123,15 @@ namespace llaminar2
                         layer,
                         histogram,
                         service_profile,
-                        previous[static_cast<std::size_t>(layer)],
+                        previous[metadata.storageIndexForModelLayer(layer)],
                         routed_expert_bytes_per_expert));
                     continue;
                 }
                 if (!has_counts &&
-                    previous[static_cast<std::size_t>(layer)] != nullptr)
+                    previous[metadata.storageIndexForModelLayer(layer)] != nullptr)
                 {
                     placements.push_back(
-                        *previous[static_cast<std::size_t>(layer)]);
+                        *previous[metadata.storageIndexForModelLayer(layer)]);
                     continue;
                 }
                 const auto expert_order = has_counts
@@ -1239,10 +1298,11 @@ namespace llaminar2
             const auto histogram = histogramEvidence(options);
 
             if (histogram &&
-                (histogram.numLayers() < metadata.num_layers ||
+                (histogram.firstModelLayer() != metadata.first_model_layer ||
+                 histogram.numLayers() != metadata.num_layers ||
                  histogram.numExperts() < metadata.num_experts))
             {
-                throw std::invalid_argument("DecodeExpertHistogram shape is smaller than MoE expert planner model metadata");
+                throw std::invalid_argument("DecodeExpertHistogram interval or expert shape does not match MoE planner metadata");
             }
 
             const auto service_profile = phaseServiceProfileView(
@@ -1269,7 +1329,8 @@ namespace llaminar2
             float sum_cpu_fallback = 0.0f;
             float sum_gpu_coverage = 0.0f;
 
-            for (int layer = 0; layer < metadata.num_layers; ++layer)
+            for (int layer = metadata.first_model_layer;
+                 layer < metadata.first_model_layer + metadata.num_layers; ++layer)
             {
                 const bool has_counts = histogram && histogramLayerHasCounts(
                     histogram, layer, metadata.num_experts);
@@ -1282,14 +1343,14 @@ namespace llaminar2
                         layer,
                         histogram,
                         service_profile,
-                        previous[static_cast<std::size_t>(layer)],
+                        previous[metadata.storageIndexForModelLayer(layer)],
                         routed_expert_bytes_per_expert);
                 }
                 else if (!has_counts &&
-                         previous[static_cast<std::size_t>(layer)] != nullptr)
+                         previous[metadata.storageIndexForModelLayer(layer)] != nullptr)
                 {
                     placement =
-                        *previous[static_cast<std::size_t>(layer)];
+                        *previous[metadata.storageIndexForModelLayer(layer)];
                 }
                 else
                 {
@@ -1350,8 +1411,11 @@ namespace llaminar2
         }
 
         validateMetadata(metadata);
+        if (base_plan.first_model_layer != metadata.first_model_layer)
+            throw std::invalid_argument("MoE placement plan and model metadata name different stage origins");
 
-        const auto base_validation = validateMoERoutedExpertPlacementPlan(base_plan);
+        const auto base_validation = validateMoERoutedExpertPlacementPlan(base_plan,
+            {.layer_count = metadata.num_layers, .routed_expert_count = metadata.num_experts});
         if (!base_validation.ok())
             throw std::invalid_argument(formatValidationErrors(base_validation));
 
@@ -1401,6 +1465,230 @@ namespace llaminar2
         result.planned_plan = std::move(planned_plan);
         result.memory = estimateMemory(result.planned_plan, metadata, routed_expert_bytes_per_expert);
         return result;
+    }
+
+    std::vector<RoutedExpertInitialLayerOrder>
+    MoERoutedExpertPlacementPlanner::buildMultiDomainStartupLayerOrderOverrides(
+        const std::vector<MoERoutedExpertDomainSeedEvidence> &domains,
+        const MoERoutedExpertStartupSeedingOptions &options)
+    {
+        if (domains.empty())
+        {
+            throw std::invalid_argument(
+                "Multi-domain startup seeding requires at least one domain");
+        }
+        if (options.num_layers <= 0 || options.first_model_layer < 0 ||
+            options.num_layers >
+                std::numeric_limits<int>::max() - options.first_model_layer ||
+            options.num_experts <= 0)
+        {
+            throw std::invalid_argument(
+                "Multi-domain startup seeding requires valid positive layer/expert geometry");
+        }
+        const std::size_t num_layers = static_cast<std::size_t>(options.num_layers);
+        const std::size_t num_experts = static_cast<std::size_t>(options.num_experts);
+        if (num_layers > std::numeric_limits<std::size_t>::max() / num_experts)
+        {
+            throw std::invalid_argument(
+                "Multi-domain startup seeding layer*expert geometry overflows");
+        }
+        const std::size_t expected_scores = num_layers * num_experts;
+        if (options.policy ==
+            MoERoutedExpertStartupSeedingPolicy::BalancedDomainUnion)
+        {
+            if (options.hot_tier_capacity_per_layer.size() != num_layers)
+            {
+                throw std::invalid_argument(
+                    "BalancedDomainUnion startup seeding requires hot_tier_capacity_per_layer for every layer");
+            }
+            for (const int cap : options.hot_tier_capacity_per_layer)
+            {
+                if (cap < 0 || cap > options.num_experts)
+                {
+                    throw std::invalid_argument(
+                        "BalancedDomainUnion hot_tier_capacity_per_layer entry is out of range");
+                }
+            }
+        }
+
+        double total_weight = 0.0;
+        for (const auto &domain : domains)
+        {
+            if (!std::isfinite(domain.weight) || domain.weight <= 0.0)
+            {
+                throw std::invalid_argument(
+                    "Multi-domain startup seeding domain weight must be finite and positive");
+            }
+            if (domain.layer_expert_scores.size() != expected_scores)
+            {
+                throw std::invalid_argument(
+                    "Multi-domain startup seeding domain score count does not match num_layers * num_experts");
+            }
+            for (const double score : domain.layer_expert_scores)
+            {
+                if (!std::isfinite(score) || score < 0.0)
+                {
+                    throw std::invalid_argument(
+                        "Multi-domain startup seeding scores must be finite and non-negative");
+                }
+            }
+            total_weight += domain.weight;
+        }
+        if (!std::isfinite(total_weight) || total_weight <= 0.0)
+        {
+            throw std::invalid_argument(
+                "Multi-domain startup seeding total domain weight is invalid");
+        }
+
+        const std::size_t domain_count = domains.size();
+        std::vector<double> normalized_weights(domain_count, 0.0);
+        for (std::size_t d = 0u; d < domain_count; ++d)
+            normalized_weights[d] = domains[d].weight / total_weight;
+
+        std::vector<RoutedExpertInitialLayerOrder> overrides;
+        overrides.reserve(num_layers);
+
+        std::vector<double> pooled(num_experts, 0.0);
+        std::vector<std::vector<double>> domain_probs(
+            domain_count, std::vector<double>(num_experts, 0.0));
+        std::vector<int> scratch_ids(num_experts, 0);
+
+        for (std::size_t layer = 0u; layer < num_layers; ++layer)
+        {
+            std::fill(pooled.begin(), pooled.end(), 0.0);
+            const std::size_t row_base = layer * num_experts;
+            for (std::size_t d = 0u; d < domain_count; ++d)
+            {
+                double sum = 0.0;
+                for (std::size_t e = 0u; e < num_experts; ++e)
+                    sum += domains[d].layer_expert_scores[row_base + e];
+                const double inv_sum =
+                    sum > 0.0 ? (1.0 / sum) : (1.0 / static_cast<double>(num_experts));
+                for (std::size_t e = 0u; e < num_experts; ++e)
+                {
+                    const double prob =
+                        sum > 0.0
+                            ? domains[d].layer_expert_scores[row_base + e] * inv_sum
+                            : inv_sum;
+                    domain_probs[d][e] = prob;
+                    pooled[e] += normalized_weights[d] * prob;
+                }
+            }
+
+            const auto pooled_desc = [&pooled](int lhs, int rhs) noexcept
+            {
+                const double lp = pooled[static_cast<std::size_t>(lhs)];
+                const double rp = pooled[static_cast<std::size_t>(rhs)];
+                return lp != rp ? lp > rp : lhs < rhs;
+            };
+
+            std::vector<int> order;
+            order.reserve(num_experts);
+            if (options.policy ==
+                MoERoutedExpertStartupSeedingPolicy::PooledWeightedMixture)
+            {
+                order.resize(num_experts);
+                std::iota(order.begin(), order.end(), 0);
+                std::sort(order.begin(), order.end(), pooled_desc);
+            }
+            else
+            {
+                const std::size_t hot_capacity = static_cast<std::size_t>(
+                    options.hot_tier_capacity_per_layer[layer]);
+                const std::size_t per_domain_quota = hot_capacity / domain_count;
+                std::vector<std::uint8_t> in_union(num_experts, 0u);
+                if (per_domain_quota > 0u)
+                {
+                    for (std::size_t d = 0u; d < domain_count; ++d)
+                    {
+                        std::iota(scratch_ids.begin(), scratch_ids.end(), 0);
+                        const auto &probs = domain_probs[d];
+                        std::sort(
+                            scratch_ids.begin(),
+                            scratch_ids.end(),
+                            [&probs](int lhs, int rhs) noexcept
+                            {
+                                const double lp =
+                                    probs[static_cast<std::size_t>(lhs)];
+                                const double rp =
+                                    probs[static_cast<std::size_t>(rhs)];
+                                return lp != rp ? lp > rp : lhs < rhs;
+                            });
+                        for (std::size_t slot = 0u;
+                             slot < per_domain_quota;
+                             ++slot)
+                        {
+                            in_union[static_cast<std::size_t>(
+                                scratch_ids[slot])] = 1u;
+                        }
+                    }
+                }
+                std::vector<int> union_ids;
+                std::vector<int> rest_ids;
+                union_ids.reserve(hot_capacity);
+                rest_ids.reserve(num_experts);
+                for (int e = 0; e < options.num_experts; ++e)
+                {
+                    if (in_union[static_cast<std::size_t>(e)] != 0u)
+                        union_ids.push_back(e);
+                    else
+                        rest_ids.push_back(e);
+                }
+                std::sort(union_ids.begin(), union_ids.end(), pooled_desc);
+                std::sort(rest_ids.begin(), rest_ids.end(), pooled_desc);
+                order.insert(order.end(), union_ids.begin(), union_ids.end());
+                order.insert(order.end(), rest_ids.begin(), rest_ids.end());
+            }
+
+            overrides.push_back(RoutedExpertInitialLayerOrder{
+                .layer = options.first_model_layer + static_cast<int>(layer),
+                .expert_ids = std::move(order),
+            });
+        }
+        return overrides;
+    }
+
+    double MoERoutedExpertPlacementPlanner::expectedLayerHitRate(
+        std::span<const double> domain_layer_scores,
+        std::span<const int> expert_order,
+        int hot_capacity)
+    {
+        if (domain_layer_scores.empty() ||
+            domain_layer_scores.size() != expert_order.size() ||
+            hot_capacity < 0 ||
+            static_cast<std::size_t>(hot_capacity) > domain_layer_scores.size())
+        {
+            throw std::invalid_argument(
+                "expectedLayerHitRate requires matching non-empty scores/order and valid hot_capacity");
+        }
+        double total = 0.0;
+        for (const double s : domain_layer_scores)
+        {
+            if (!std::isfinite(s) || s < 0.0)
+            {
+                throw std::invalid_argument(
+                    "expectedLayerHitRate scores must be finite and non-negative");
+            }
+            total += s;
+        }
+        if (total <= 0.0 || hot_capacity == 0)
+            return 0.0;
+        std::vector<std::uint8_t> seen(domain_layer_scores.size(), 0u);
+        double hit = 0.0;
+        for (std::size_t i = 0u; i < expert_order.size(); ++i)
+        {
+            const int e = expert_order[i];
+            if (e < 0 || static_cast<std::size_t>(e) >= domain_layer_scores.size() ||
+                seen[static_cast<std::size_t>(e)] != 0u)
+            {
+                throw std::invalid_argument(
+                    "expectedLayerHitRate expert_order must be an exact permutation");
+            }
+            seen[static_cast<std::size_t>(e)] = 1u;
+            if (i < static_cast<std::size_t>(hot_capacity))
+                hit += domain_layer_scores[static_cast<std::size_t>(e)];
+        }
+        return hit / total;
     }
 
     size_t MoERoutedExpertPlacementPlanner::estimateRoutedExpertBytesPerExpert(const MoERoutedExpertModelMetadata &metadata)

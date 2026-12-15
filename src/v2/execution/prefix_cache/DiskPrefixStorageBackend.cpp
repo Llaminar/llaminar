@@ -5,18 +5,50 @@
  * The format is deliberately simple:
  *
  *   archive header
- *   [record preamble][JSON metadata][raw payload sections][commit footer]
- *   [record preamble][JSON metadata][raw payload sections][commit footer]
+ *   [record preamble][JSON metadata][commit footer]
+ *   [record preamble][JSON metadata][commit footer]
+ *
+ * Payload sections live in immutable files named by opaque storage generations
+ * in the adjacent `.blocks` directory. Their native file and directory entries
+ * become durable before the journal references them. After a replacement or
+ * eviction commits, its retired file is unlinked; existing readers retain only
+ * that exact inode. Restart removes files not named by committed live metadata.
  *
  * Metadata is parsed with nlohmann::json rather than ad-hoc string searching.
  * A record is visible only when its footer is present and its metadata
- * checksum matches. Payload sections are verified lazily during hydration.
+ * checksum matches. Payload sections are read once into their final owners;
+ * no checksum, hash or equality scan ever examines their contents.
+ * Compaction copies metadata only. Payload reclamation does not depend on the
+ * worker catching a moving append frontier, so continuous cache churn cannot
+ * accumulate obsolete multi-gigabyte payload copies in either journal inode.
+ * Bulk maintenance uses bounded O_DSYNC writes on that worker. A bounded
+ * scratch allocation alone cannot prevent a whole-archive dirty-page backlog
+ * from starving the small fsync that a live RAM-capacity receipt depends on.
+ * Range writeback is insufficient on container OverlayFS mappings, so there
+ * is no separate submit/join lifecycle or filesystem-dependent alternate path.
+ * RAM demotion authenticates its backing under the existing archive lock.
+ * Unchanged payload identity, layout and flags reuse durable bytes with a small touch.
+ * Lookup can reconcile a batch of participant hints against one committed
+ * metadata snapshot without opening payloads or changing archive recency.
+ * Each cached index retains its metadata inode until refresh replaces that
+ * generation. Native read errors preserve the journal and fail the operation;
+ * they do not authorize the incomplete-append recovery truncation.
+ * Once commit framing is verified, semantic errors preserve the journal and payloads.
+ * Old CPU encodings remain opaque records under the same index and byte budget:
+ * lookup cannot hydrate them, while compaction preserves their original metadata
+ * and ordinary eviction may retire their payload. A malformed current CPU
+ * encoding fails initialization without truncating a committed journal.
+ * Independent archive maintenance inherits the admitted CPU partition rather
+ * than the inference creator's single OpenMP place; caller placement is restored.
  */
 
 #include "execution/prefix_cache/DiskPrefixStorageBackend.h"
 
 #include "execution/prefix_cache/BlockHash.h"
 #include "execution/prefix_cache/RamPrefixStorageBackend.h"
+#include "execution/prefix_cache/PrefixArchiveMaintenanceWriter.h"
+#include "utils/PerfStatsCollector.h"
+#include "utils/ScopedOpenMPPartitionAffinity.h"
 
 #include <nlohmann/json.hpp>
 
@@ -27,9 +59,13 @@
 #include <exception>
 #include <fcntl.h>
 #include <limits>
+#include <iomanip>
 #include <sstream>
+#include <stdexcept>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <utility>
+#include <unordered_set>
 #include <unistd.h>
 
 namespace llaminar2
@@ -41,8 +77,8 @@ namespace llaminar2
         constexpr std::array<char, 8> kArchiveMagic = {'L', 'L', 'K', 'V', 'C', '0', '0', '1'};
         constexpr std::array<char, 8> kRecordMagic = {'L', 'L', 'K', 'V', 'R', '0', '0', '1'};
         constexpr std::array<char, 8> kCommitMagic = {'L', 'L', 'K', 'V', 'D', 'O', 'N', 'E'};
-        constexpr uint32_t kArchiveVersion = 1;
-        constexpr uint32_t kRecordVersion = 1;
+        constexpr uint32_t kArchiveVersion = 5;
+        constexpr uint32_t kRecordVersion = 5;
         constexpr uint32_t kPutRecord = 1;
         constexpr uint32_t kDeleteRecord = 2;
         constexpr uint32_t kTouchRecord = 3;
@@ -50,20 +86,25 @@ namespace llaminar2
         constexpr uint64_t kRecordPreambleBytes = 56;
         constexpr uint64_t kRecordFooterBytes = 16;
         constexpr uint64_t kMaximumMetadataBytes = 1024ull * 1024ull;
-        constexpr uint64_t kMaximumRecordBytes = 1ull << 40;
-        constexpr std::array<const char *, 6> kSectionNames = {
+        constexpr uint64_t kMaximumRecordBytes =
+            kRecordPreambleBytes + kMaximumMetadataBytes + kRecordFooterBytes;
+        constexpr std::array<const char *, 7> kSectionNames = {
             "kv",
             "hybrid",
             "mtp",
             "terminal_hidden",
             "terminal_logits",
+            "model_auxiliary",
             "model_runtime_state",
         };
 
+        /** @brief Move-only native descriptor; an open inode survives rename. */
         class FileDescriptor
         {
         public:
+            /** @brief Adopt one descriptor returned by a native open operation. */
             explicit FileDescriptor(int value = -1) : value_(value) {}
+            /** @brief Close exactly the owned descriptor; no pathname mutation. */
             ~FileDescriptor()
             {
                 if (value_ >= 0)
@@ -71,38 +112,71 @@ namespace llaminar2
             }
             FileDescriptor(const FileDescriptor &) = delete;
             FileDescriptor &operator=(const FileDescriptor &) = delete;
+            /** @brief Transfer ownership, leaving the old handle empty. */
             FileDescriptor(FileDescriptor &&other) noexcept : value_(other.value_)
             {
                 other.value_ = -1;
             }
+            /** @brief Retire the previous descriptor before taking ownership. */
+            FileDescriptor &operator=(FileDescriptor &&other) noexcept
+            {
+                if (this != &other)
+                {
+                    if (value_ >= 0)
+                        ::close(value_);
+                    value_ = std::exchange(other.value_, -1);
+                }
+                return *this;
+            }
+            /** @return Borrowed descriptor; ownership stays with this handle. */
             int get() const { return value_; }
+            /** @return Transfer the descriptor to an index lease or hydration ticket. */
+            int release() noexcept { return std::exchange(value_, -1); }
+            /** @return Whether a native descriptor was successfully acquired. */
             explicit operator bool() const { return value_ >= 0; }
 
         private:
             int value_ = -1;
         };
 
+        /** @brief Cross-process serialization for index publication or copying. */
         class AdvisoryLock
         {
         public:
-            explicit AdvisoryLock(const std::filesystem::path &path)
+            /** @brief A try-lock is used only for the sole compaction writer. */
+            enum class Acquisition { Exclusive, TryExclusive };
+            /** @brief Acquire without borrowing the foreground index mutex. */
+            explicit AdvisoryLock(
+                const std::filesystem::path &path,
+                Acquisition acquisition = Acquisition::Exclusive)
                 : fd_(::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
             {
-                if (fd_ && ::flock(fd_.get(), LOCK_EX) != 0)
-                    locked_ = false;
-                else
-                    locked_ = static_cast<bool>(fd_);
+                if (!fd_)
+                {
+                    error_ = errno;
+                    return;
+                }
+                const int operation = LOCK_EX |
+                    (acquisition == Acquisition::TryExclusive ? LOCK_NB : 0);
+                locked_ = ::flock(fd_.get(), operation) == 0;
+                if (!locked_)
+                    error_ = errno;
             }
+            /** @brief Release only this descriptor's native advisory lock. */
             ~AdvisoryLock()
             {
                 if (locked_)
                     (void)::flock(fd_.get(), LOCK_UN);
             }
+            /** @return Whether this scope owns the requested process lease. */
             bool locked() const { return locked_; }
+            /** @return Native acquisition error, distinct from peer ownership. */
+            int error() const noexcept { return error_; }
 
         private:
             FileDescriptor fd_;
             bool locked_ = false;
+            int error_ = 0;
         };
 
         void storeU32(uint8_t *destination, uint32_t value)
@@ -196,12 +270,9 @@ namespace llaminar2
                 });
         }
 
-        uint64_t checksumBytes(const void *bytes, size_t byte_count)
-        {
-            return byte_count == 0
-                       ? hashPrefixBytes("", 0)
-                       : hashPrefixBytes(bytes, byte_count);
-        }
+        /** @return Digest of the small serialized metadata record, never payload storage. */
+        uint64_t metadataChecksum(const std::string &metadata)
+        { return hashPrefixBytes(metadata.data(), metadata.size()); }
 
         uint64_t recordCommitChecksum(
             uint32_t type,
@@ -216,9 +287,6 @@ namespace llaminar2
                 checksum = combinePrefixHash(
                     checksum,
                     section.value("bytes", uint64_t{0}));
-                checksum = combinePrefixHash(
-                    checksum,
-                    section.value("checksum", uint64_t{0}));
             }
             return checksum;
         }
@@ -255,9 +323,29 @@ namespace llaminar2
             }
         }
 
+        /** @brief Serialize exact auxiliary shape without touching its payload. */
+        json auxiliaryLayoutToJson(const PrefixAuxiliaryPayloadLayout &layout)
+        {
+            return {{"kind", layout.kind ? static_cast<uint32_t>(*layout.kind) : 0u},
+                {"bytes_per_attention_layer", layout.bytes_per_attention_layer},
+                {"endpoint_bytes", layout.endpoint_bytes}, {"includes_endpoint", layout.includes_endpoint}};
+        }
+        /** @brief Decode an explicit versioned auxiliary descriptor; missing fields are invalid. */
+        PrefixAuxiliaryPayloadLayout auxiliaryLayoutFromJson(const json &value)
+        {
+            PrefixAuxiliaryPayloadLayout layout;
+            const auto kind = value.at("kind").get<uint32_t>();
+            if (kind != 0u) layout.kind = static_cast<CacheAuxiliaryStateKind>(kind);
+            layout.bytes_per_attention_layer = value.at("bytes_per_attention_layer").get<size_t>();
+            layout.endpoint_bytes = value.at("endpoint_bytes").get<size_t>();
+            layout.includes_endpoint = value.at("includes_endpoint").get<bool>();
+            (void)layout.blockBytes(1);
+            return layout;
+        }
+
         json layoutToJson(const PrefixPayloadLayout &layout)
         {
-            return {
+            json result{
                 {"device_type", static_cast<int>(layout.device.type)},
                 {"device_ordinal", layout.device.ordinal},
                 {"block_size", layout.block_size},
@@ -276,6 +364,7 @@ namespace llaminar2
                 {"hybrid_host_state_bytes", layout.hybrid_host_state_bytes},
                 {"hybrid_device_state_bytes", layout.hybrid_device_state_bytes},
                 {"hybrid_state_bytes", layout.hybrid_state_bytes},
+                {"mtp_origin", static_cast<uint8_t>(layout.mtp_origin)},
                 {"mtp_layers", layout.mtp_layers},
                 {"mtp_local_kv_heads", layout.mtp_local_kv_heads},
                 {"mtp_kv_head_start", layout.mtp_kv_head_start},
@@ -288,27 +377,70 @@ namespace llaminar2
                 {"mtp_kv_bytes", layout.mtp_kv_bytes},
                 {"terminal_hidden_bytes", layout.terminal_hidden_bytes},
                 {"terminal_logits_bytes", layout.terminal_logits_bytes},
+                {"main_auxiliary", auxiliaryLayoutToJson(layout.main_auxiliary)},
+                {"mtp_auxiliary", auxiliaryLayoutToJson(layout.mtp_auxiliary)},
                 {"includes_hybrid_state", layout.includes_hybrid_state},
                 {"includes_mtp_state", layout.includes_mtp_state},
                 {"includes_terminal_hidden", layout.includes_terminal_hidden},
                 {"includes_terminal_logits", layout.includes_terminal_logits},
             };
+            if (layout.device.is_cpu() && layout.gdn_layers > 0 && layout.hybrid_host_state_bytes > 0)
+                {
+                    if (layout.hybrid_host_encoding != HybridPrefixHostEncoding::CPUFixedEpochPackedV2 ||
+                        layout.hybrid_host_state_capacity_bytes == 0 ||
+                        layout.hybrid_host_state_bytes > layout.hybrid_host_state_capacity_bytes)
+                        throw std::invalid_argument("CPU durable archive rejects local/legacy host images");
+                    result["hybrid_host_encoding"] = static_cast<uint32_t>(layout.hybrid_host_encoding);
+                    result["hybrid_host_state_capacity_bytes"] = layout.hybrid_host_state_capacity_bytes;
+                }
+            if (layout.includes_hybrid_state)
+            {
+                if (layout.hybrid_host_state_bytes > 0)
+                    result["hybrid_host_recurrence_layout"] =
+                        static_cast<uint8_t>(layout.hybrid_host_recurrence_layout);
+                if (layout.hybrid_device_state_bytes > 0)
+                    result["hybrid_device_recurrence_layout"] =
+                        static_cast<uint8_t>(layout.hybrid_device_recurrence_layout);
+            }
+            return result;
         }
 
-        bool layoutFromJson(const json &value, PrefixPayloadLayout *layout)
+        /** @brief Parsed layout support, distinct from committed metadata corruption. */
+        enum class LayoutDecodeStatus { Supported, UnsupportedCPUHost, Malformed, MalformedCPUHost };
+
+        /**
+         * @brief Decode bounded geometry without treating old CPU formats as usable.
+         * @param value Original metadata retained verbatim by the journal index.
+         * @param layout Destination for common section geometry and known format fields.
+         * @return Supported, opaque CPU generation, or malformed committed metadata.
+         */
+        LayoutDecodeStatus layoutFromJson(const json &value, PrefixPayloadLayout *layout)
         {
             if (!layout || !value.is_object())
-                return false;
+                return LayoutDecodeStatus::Malformed;
+            bool cpu_host = false;
+            bool cpu_generation = false;
+            bool supported = true;
             try
             {
                 layout->device = DeviceId(
                     static_cast<DeviceType>(value.at("device_type").get<int>()),
                     value.at("device_ordinal").get<int>());
+                // Ownership precedes fallible geometry parsing. A committed
+                // CPU GDN record with an early malformed/missing field cannot
+                // become an incomplete-tail truncation merely because parsing
+                // has not reached gdn_layers yet. Known pure-attention CPU
+                // records retain their existing classification.
+                cpu_generation = layout->device.is_cpu();
+                if (cpu_generation && value.contains("gdn_layers") &&
+                    value.at("gdn_layers").is_number_integer() && value.at("gdn_layers").get<int64_t>() == 0)
+                    cpu_generation = false;
                 layout->block_size = value.at("block_size").get<int>();
                 layout->first_layer_index = value.at("first_layer_index").get<int>();
                 layout->total_layers = value.at("total_layers").get<int>();
                 layout->fa_layers = value.at("fa_layers").get<int>();
                 layout->gdn_layers = value.at("gdn_layers").get<int>();
+                cpu_generation = layout->device.is_cpu() && layout->gdn_layers > 0;
                 layout->local_kv_heads = value.at("local_kv_heads").get<int>();
                 layout->kv_head_start = value.at("kv_head_start").get<int>();
                 layout->head_dim = value.at("head_dim").get<int>();
@@ -328,6 +460,60 @@ namespace llaminar2
                     value.at("hybrid_device_state_bytes").get<size_t>();
                 layout->hybrid_state_bytes =
                     value.at("hybrid_state_bytes").get<size_t>();
+                cpu_host = layout->device.is_cpu() && layout->gdn_layers > 0 &&
+                    layout->hybrid_host_state_bytes > 0;
+                if (cpu_host)
+                {
+                    supported = false;
+                    if (value.contains("hybrid_host_encoding"))
+                    {
+                        const auto &word = value.at("hybrid_host_encoding");
+                        if (!word.is_number_integer() ||
+                            (word.is_number_integer() && !word.is_number_unsigned() && word.get<int64_t>() < 0) ||
+                            word.get<uint64_t>() > std::numeric_limits<uint32_t>::max())
+                            throw std::invalid_argument("Malformed CPU host encoding word");
+                        supported = word.get<uint64_t>() ==
+                            static_cast<uint32_t>(HybridPrefixHostEncoding::CPUFixedEpochPackedV2);
+                    }
+                    if (supported)
+                    {
+                        layout->hybrid_host_encoding = HybridPrefixHostEncoding::CPUFixedEpochPackedV2;
+                        const auto &capacity = value.at("hybrid_host_state_capacity_bytes");
+                        if (!capacity.is_number_integer() ||
+                            (!capacity.is_number_unsigned() && capacity.get<int64_t>() < 0))
+                            throw std::invalid_argument("Malformed CPU packed capacity");
+                        layout->hybrid_host_state_capacity_bytes = capacity.get<size_t>();
+                        if (layout->hybrid_host_state_capacity_bytes == 0 ||
+                            layout->hybrid_host_state_bytes > layout->hybrid_host_state_capacity_bytes)
+                            throw std::invalid_argument("Invalid CPU packed live/capacity extent");
+                    }
+                    // Unknown CPU encodings retain only their common bounded
+                    // geometry here; the exact opaque JSON stays in RecordIndex's
+                    // original committed journal extent, including unknown fields.
+                }
+                // Pure-attention and omitted state sections preserve their legacy archive identity.
+                // A real recurrent payload must authenticate its format before any hydration.
+                if (value.at("includes_hybrid_state").get<bool>())
+                {
+                    const auto read_layout = [&](const char *name)
+                    {
+                        if (!value.at(name).is_number_integer())
+                            throw std::invalid_argument(
+                                "GDN recurrence layout must be an integer word");
+                        const auto word = value.at(name).get<uint64_t>();
+                        if (word > 1)
+                            throw std::invalid_argument("Unknown archived GDN recurrence layout");
+                        return static_cast<GDNRecurrenceStateLayout>(word);
+                    };
+                    if (layout->hybrid_host_state_bytes > 0 && (!cpu_host || supported))
+                        layout->hybrid_host_recurrence_layout =
+                            read_layout("hybrid_host_recurrence_layout");
+                    if (layout->hybrid_device_state_bytes > 0)
+                        layout->hybrid_device_recurrence_layout =
+                            read_layout("hybrid_device_recurrence_layout");
+                }
+                layout->mtp_origin=static_cast<MTPShiftedCacheOrigin>(value.at("mtp_origin").get<uint8_t>());
+                if(!validMTPShiftedCacheOrigin(layout->mtp_origin))throw std::invalid_argument("Unknown archived predictor cache origin");
                 layout->mtp_layers = value.at("mtp_layers").get<int>();
                 layout->mtp_local_kv_heads =
                     value.at("mtp_local_kv_heads").get<int>();
@@ -349,6 +535,8 @@ namespace llaminar2
                     value.at("terminal_hidden_bytes").get<size_t>();
                 layout->terminal_logits_bytes =
                     value.at("terminal_logits_bytes").get<size_t>();
+                layout->main_auxiliary = auxiliaryLayoutFromJson(value.at("main_auxiliary"));
+                layout->mtp_auxiliary = auxiliaryLayoutFromJson(value.at("mtp_auxiliary"));
                 layout->includes_hybrid_state =
                     value.at("includes_hybrid_state").get<bool>();
                 layout->includes_mtp_state =
@@ -357,17 +545,26 @@ namespace llaminar2
                     value.at("includes_terminal_hidden").get<bool>();
                 layout->includes_terminal_logits =
                     value.at("includes_terminal_logits").get<bool>();
-                return layout->device.is_valid() &&
-                       layout->block_size > 0 &&
-                       layout->totalBytes() > 0;
+                if (!layout->device.is_valid() || layout->block_size <= 0 ||
+                    layout->total_layers < 0 || layout->gdn_layers < 0 ||
+                    layout->gdn_layers > layout->total_layers ||
+                    (cpu_generation && (layout->hybrid_host_state_bytes > std::numeric_limits<size_t>::max() - layout->hybrid_device_state_bytes ||
+                     layout->hybrid_state_bytes != layout->hybrid_host_state_bytes + layout->hybrid_device_state_bytes)))
+                    throw std::invalid_argument("Malformed prefix section geometry");
+                const auto common = PrefixPayloadAllocationPlan::archive(*layout);
+                if (!common.totalBytes())
+                    throw std::invalid_argument("Empty prefix record geometry");
+                if (!supported) return LayoutDecodeStatus::UnsupportedCPUHost;
+                if (!layout->totalBytes()) throw std::invalid_argument("Invalid supported prefix layout");
+                return LayoutDecodeStatus::Supported;
             }
-            catch (const json::exception &)
+            catch (const std::exception &)
             {
-                return false;
+                return cpu_generation ? LayoutDecodeStatus::MalformedCPUHost : LayoutDecodeStatus::Malformed;
             }
         }
 
-        std::array<std::pair<const void *, size_t>, 6> payloadSections(
+        std::array<std::pair<const void *, size_t>, 7> payloadSections(
             const PrefixBlockHandle &handle)
         {
             const auto runtime_bytes =
@@ -380,6 +577,7 @@ namespace llaminar2
                 {handle.mtp_payload, handle.layout.mtpKVBytes()},
                 {handle.terminal_hidden, handle.terminalHiddenBytes()},
                 {handle.terminal_logits, handle.terminalLogitsBytes()},
+                {handle.model_auxiliary_payload, handle.layout.modelAuxiliaryBytes()},
                 {runtime_bytes > 0 ? handle.model_runtime_state_storage->data() : nullptr,
                  runtime_bytes},
             }};
@@ -390,10 +588,28 @@ namespace llaminar2
             const PrefixPayloadLayout &rhs)
         {
             return lhs.compatiblePayloadShape(rhs) &&
+                   lhs.main_auxiliary == rhs.main_auxiliary && lhs.mtp_auxiliary == rhs.mtp_auxiliary &&
                    lhs.includes_hybrid_state == rhs.includes_hybrid_state &&
                    lhs.includes_terminal_hidden == rhs.includes_terminal_hidden &&
                    lhs.includes_terminal_logits == rhs.includes_terminal_logits &&
                    lhs.totalBytes() == rhs.totalBytes();
+        }
+
+        /**
+         * @brief Match a lookup schema while retaining the record's exact CPU live extent.
+         * @param record Stored layout with authenticated exact section lengths.
+         * @param runtime Stable runtime capacity schema.
+         * @return True only when all non-live geometry and section flags match.
+         */
+        bool lookupLayoutMatch(const PrefixPayloadLayout &record, PrefixPayloadLayout runtime)
+        {
+            if (record.hybrid_host_encoding == HybridPrefixHostEncoding::CPUFixedEpochPackedV2 &&
+                record.compatiblePayloadShape(runtime))
+            {
+                runtime.hybrid_host_state_bytes = record.hybrid_host_state_bytes;
+                runtime.hybrid_state_bytes = record.hybrid_state_bytes;
+            }
+            return fullLayoutMatch(record, runtime);
         }
 
         bool runtimeLayoutMatch(
@@ -413,7 +629,93 @@ namespace llaminar2
         {
             return operation + ": " + std::strerror(errno);
         }
+
+        /**
+         * @brief Serialize a payload-free touch without mutating any live index.
+         * @param sequence Authoritative recency already assigned by the archive.
+         * @param record_bytes Receives the exact appended native write extent.
+         *
+         * Compaction preserves recency with these records rather than calling a
+         * live-index mutator on an unpublished destination. This also makes a
+         * cancelled or failed rewrite incapable of corrupting live offsets.
+         */
+        bool appendTouchRecord(
+            int fd,
+            const PrefixCacheKey &key,
+            uint64_t sequence,
+            uint64_t *record_bytes,
+            std::string *error)
+        {
+            const json metadata_json = {
+                {"type", "touch"}, {"key", keyToJson(key)},
+                {"sections", json::array()},
+            };
+            const std::string metadata = metadata_json.dump();
+            const uint64_t checksum = metadataChecksum(metadata);
+            *record_bytes = kRecordPreambleBytes + metadata.size() + kRecordFooterBytes;
+            std::array<uint8_t, kRecordPreambleBytes> preamble{};
+            std::memcpy(preamble.data(), kRecordMagic.data(), kRecordMagic.size());
+            storeU32(preamble.data() + 8, kRecordVersion);
+            storeU32(preamble.data() + 12, kTouchRecord);
+            storeU64(preamble.data() + 16, *record_bytes);
+            storeU64(preamble.data() + 24, metadata.size());
+            storeU64(preamble.data() + 40, sequence);
+            storeU64(preamble.data() + 48, checksum);
+            std::array<uint8_t, kRecordFooterBytes> footer{};
+            std::memcpy(footer.data(), kCommitMagic.data(), kCommitMagic.size());
+            storeU64(footer.data() + 8, recordCommitChecksum(
+                kTouchRecord, sequence, checksum, metadata_json["sections"]));
+            if (::lseek(fd, 0, SEEK_END) < 0 ||
+                !writeAll(fd, preamble.data(), preamble.size()) ||
+                !writeAll(fd, metadata.data(), metadata.size()) ||
+                !writeAll(fd, footer.data(), footer.size()))
+            {
+                if (error)
+                    *error = errnoMessage("failed to append archive LRU touch");
+                return false;
+            }
+            return true;
+        }
+
+        /** @brief Unpublished replacement is unlinked on cancellation or error. */
+        class TemporaryArchive final
+        {
+        public:
+            /** @brief Own one exact worker pathname, never an archive directory. */
+            explicit TemporaryArchive(std::filesystem::path path)
+                : path_(std::move(path)) {}
+            TemporaryArchive(const TemporaryArchive &) = delete;
+            TemporaryArchive &operator=(const TemporaryArchive &) = delete;
+            /** @brief Rename consumes this name; unlink then harmlessly sees ENOENT. */
+            ~TemporaryArchive() { (void)::unlink(path_.c_str()); }
+            /** @return The one unpublished output pathname. */
+            const std::filesystem::path &path() const noexcept { return path_; }
+        private:
+            std::filesystem::path path_;
+        };
     } // namespace
+
+    /**
+     * @brief Immutable native inode lifetime for an index or selected payload.
+     *
+     * A metadata index pins the inode addressed by its cached offsets; a
+     * hydration cohort pins the exact payload selected before a peer retires it.
+     * Each instance owns one descriptor, independent of the number of borrowers.
+     */
+    class PrefixArchiveReadInode final
+    {
+    public:
+        /** @brief Adopt the authenticated descriptor exactly once. */
+        PrefixArchiveReadInode(int descriptor, uint64_t device, uint64_t inode)
+            : descriptor(descriptor), device(device), inode(inode) {}
+        /** @brief Close after the final metadata/read ticket retires. */
+        ~PrefixArchiveReadInode() { if (descriptor >= 0) (void)::close(descriptor); }
+        PrefixArchiveReadInode(const PrefixArchiveReadInode &) = delete;
+        PrefixArchiveReadInode &operator=(const PrefixArchiveReadInode &) = delete;
+        const int descriptor;
+        const uint64_t device;
+        const uint64_t inode;
+    };
 
     DiskPrefixStorageBackend::HydrationTicket::~HydrationTicket()
     {
@@ -424,14 +726,12 @@ namespace llaminar2
         HydrationTicket &&other) noexcept
         : backend_(std::move(other.backend_)),
           handle_(std::move(other.handle_)),
-          archive_device_(other.archive_device_),
-          archive_inode_(other.archive_inode_),
+          inode_(std::move(other.inode_)),
           sections_(other.sections_),
-          consumed_(other.consumed_)
+          phase_(std::exchange(other.phase_, Phase::Consumed)),
+          read_set_(other.read_set_),
+          hydrated_payload_bytes_(std::exchange(other.hydrated_payload_bytes_, 0u))
     {
-        other.archive_device_ = 0;
-        other.archive_inode_ = 0;
-        other.consumed_ = true;
     }
 
     DiskPrefixStorageBackend::HydrationTicket &
@@ -443,33 +743,29 @@ namespace llaminar2
         release();
         backend_ = std::move(other.backend_);
         handle_ = std::move(other.handle_);
-        archive_device_ = other.archive_device_;
-        archive_inode_ = other.archive_inode_;
+        inode_ = std::move(other.inode_);
         sections_ = other.sections_;
-        consumed_ = other.consumed_;
-        other.archive_device_ = 0;
-        other.archive_inode_ = 0;
-        other.consumed_ = true;
+        phase_ = std::exchange(other.phase_, Phase::Consumed);
+        read_set_ = other.read_set_;
+        hydrated_payload_bytes_ = std::exchange(other.hydrated_payload_bytes_, 0u);
         return *this;
     }
 
     DiskPrefixStorageBackend::HydrationTicket::HydrationTicket(
         std::shared_ptr<DiskPrefixStorageBackend> backend,
         PrefixBlockHandle handle,
-        uint64_t archive_device,
-        uint64_t archive_inode,
-        std::array<SectionSnapshot, 6> sections)
+        std::shared_ptr<PrefixArchiveReadInode> inode,
+        std::array<SectionSnapshot, 7> sections)
         : backend_(std::move(backend)),
           handle_(std::move(handle)),
-          archive_device_(archive_device),
-          archive_inode_(archive_inode),
+          inode_(std::move(inode)),
           sections_(std::move(sections))
     {
     }
 
     bool DiskPrefixStorageBackend::HydrationTicket::valid() const noexcept
     {
-        return backend_ && handle_.valid() && !consumed_;
+        return backend_ && inode_ && handle_.valid() && phase_ != Phase::Consumed;
     }
 
     size_t DiskPrefixStorageBackend::HydrationTicket::totalBytes() const noexcept
@@ -485,11 +781,9 @@ namespace llaminar2
 
     void DiskPrefixStorageBackend::HydrationTicket::release() noexcept
     {
-        if (!backend_)
-            return;
-        backend_->releaseHydrationTicket();
+        inode_.reset();
         backend_.reset();
-        consumed_ = true;
+        phase_ = Phase::Consumed;
     }
 
     DiskPrefixStorageBackend::DiskPrefixStorageBackend(
@@ -511,6 +805,7 @@ namespace llaminar2
         std::shared_ptr<PhysicalMemoryAuthority> memory_authority)
         : archive_path_(std::move(archive_path)),
           lock_path_(archive_path_.string() + ".lock"),
+          payload_directory_(archive_path_.string() + ".blocks"),
           budget_bytes_(budget_bytes),
           model_artifact_identity_(std::move(model_artifact_identity)),
           memory_authority_(std::move(memory_authority))
@@ -533,6 +828,53 @@ namespace llaminar2
         std::string error;
         ready_ = initialize(&error);
         initialization_error_ = std::move(error);
+        if (ready_)
+        {
+            {
+                // Metadata maintenance is independent of the compute owner.
+                // Restore the creator before the next service is constructed.
+                const ScopedOpenMPPartitionAffinity maintenance_affinity;
+                compaction_worker_ = std::jthread(
+                    [this](std::stop_token stop) { maintainArchive(stop); });
+            }
+            persistence_ = std::make_unique<PrefixArchivePersistence>(*this);
+        }
+    }
+
+    DiskPrefixStorageBackend::~DiskPrefixStorageBackend()
+    {
+        // Durable puts may request compaction. Finish their FIFO before closing
+        // the maintenance worker or releasing its singly admitted I/O scratch.
+        persistence_.reset();
+        compaction_worker_.request_stop();
+        compaction_changed_.notify_all();
+        if (compaction_worker_.joinable())
+            compaction_worker_.join();
+    }
+
+    PrefixArchivePersistenceTicket DiskPrefixStorageBackend::scheduleWrite(PrefixBlockHandle handle)
+    {
+        if (!persistence_)
+            throw std::runtime_error(initialization_error_);
+        return persistence_->write(std::move(handle));
+    }
+
+    PrefixArchivePersistenceTicket DiskPrefixStorageBackend::scheduleRetirement(const PrefixCacheKey &key)
+    {
+        if (!persistence_)
+            throw std::runtime_error(initialization_error_);
+        return persistence_->retire(key);
+    }
+
+    bool DiskPrefixStorageBackend::waitForPersistence(std::string *error)
+    {
+        if (!persistence_)
+        {
+            if (error)
+                *error = initialization_error_;
+            return false;
+        }
+        return persistence_->waitUntilIdle(error);
     }
 
     std::shared_ptr<DiskPrefixStorageBackend> DiskPrefixStorageBackend::openShared(
@@ -623,8 +965,9 @@ namespace llaminar2
         return ready_;
     }
 
-    const std::string &DiskPrefixStorageBackend::initializationError() const
+    std::string DiskPrefixStorageBackend::initializationError() const
     {
+        std::lock_guard<std::mutex> lock(mutex_);
         return initialization_error_;
     }
 
@@ -680,6 +1023,43 @@ namespace llaminar2
             return false;
         }
 
+        // The lock inode is stable across journal compaction and pathname
+        // aliases. A small opaque identity lets shutdown planning distinguish
+        // independent disks on different hosts while recognizing a shared
+        // filesystem. Existing empty lock files receive metadata once; no
+        // archive payload or model bytes participate in this identity.
+        FileDescriptor identity_file(::open(lock_path_.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
+        if (!identity_file)
+        {
+            if (error) *error = errnoMessage("failed to open prefix archive identity");
+            return false;
+        }
+        std::array<uint8_t, 16> identity_bytes{};
+        if (fileSize(identity_file.get()) == 0)
+        {
+            const auto identity = PrefixPayloadIdentity::fresh();
+            storeU64(identity_bytes.data(), identity.high);
+            storeU64(identity_bytes.data() + 8, identity.low);
+            if (!writeAll(identity_file.get(), identity_bytes.data(), identity_bytes.size()) ||
+                ::fsync(identity_file.get()) != 0)
+            {
+                if (error) *error = errnoMessage("failed to publish prefix archive identity");
+                return false;
+            }
+        }
+        else if (fileSize(identity_file.get()) != identity_bytes.size() ||
+                 !preadAll(identity_file.get(), identity_bytes.data(), identity_bytes.size(), 0))
+        {
+            if (error) *error = "invalid prefix archive lock identity metadata";
+            return false;
+        }
+        archive_identity_ = {loadU64(identity_bytes.data()), loadU64(identity_bytes.data() + 8)};
+        if (!archive_identity_.valid())
+        {
+            if (error) *error = "empty prefix archive identity";
+            return false;
+        }
+
         FileDescriptor archive(::open(
             archive_path_.c_str(),
             O_RDWR | O_CREAT | O_CLOEXEC,
@@ -711,7 +1091,137 @@ namespace llaminar2
             }
         }
 
-        return refreshIndexLocked(archive.get(), error);
+        if (!refreshIndexLocked(archive.get(), error))
+            return false;
+        std::filesystem::create_directory(payload_directory_, filesystem_error);
+        if (filesystem_error || std::filesystem::is_symlink(payload_directory_))
+        {
+            if (error) *error = "failed to create prefix payload directory: " + filesystem_error.message();
+            return false;
+        }
+        std::filesystem::permissions(payload_directory_, std::filesystem::perms::owner_all,
+            std::filesystem::perm_options::replace, filesystem_error);
+        if (filesystem_error)
+        {
+            if (error) *error = filesystem_error.message();
+            return false;
+        }
+        // Recovery may have discarded an incomplete journal tail. Commit that
+        // frontier before orphan reclamation so a later crash cannot resurrect
+        // a journal reference to a file which recovery already unlinked.
+        FileDescriptor parent(::open(archive_path_.parent_path().c_str(),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (::fsync(archive.get()) != 0 || !parent || ::fsync(parent.get()) != 0)
+        {
+            if (error) *error = errnoMessage("failed to commit prefix archive recovery");
+            return false;
+        }
+        return recoverPayloadFilesLocked(error);
+    }
+
+    std::filesystem::path DiskPrefixStorageBackend::payloadPath(
+        const PrefixPayloadIdentity &identity) const
+    {
+        std::ostringstream name;
+        name << std::hex << std::setfill('0') << std::setw(16) << identity.high
+             << std::setw(16) << identity.low << ".kvblock";
+        return payload_directory_ / name.str();
+    }
+
+    bool DiskPrefixStorageBackend::failMutationLocked(std::string message, std::string *error)
+    {
+        ready_ = false;
+        initialization_error_ = std::move(message);
+        if (error) *error = initialization_error_;
+        return false;
+    }
+
+    bool DiskPrefixStorageBackend::syncPayloadDirectory(std::string *error) const
+    {
+        FileDescriptor directory(::open(payload_directory_.c_str(),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        if (!directory || ::fsync(directory.get()) != 0)
+        {
+            if (error) *error = errnoMessage("failed to persist prefix payload directory");
+            return false;
+        }
+        return true;
+    }
+
+    bool DiskPrefixStorageBackend::retirePayloadsLocked(
+        std::span<const PrefixPayloadIdentity> identities, std::string *error)
+    {
+        for (const auto &identity : identities)
+        {
+            if (::unlink(payloadPath(identity).c_str()) != 0)
+            {
+                initialization_error_ = errnoMessage("failed to retire committed prefix payload");
+                ready_ = false;
+                if (error) *error = initialization_error_;
+                return false;
+            }
+        }
+        if (identities.empty()) return true;
+        if (!syncPayloadDirectory(error))
+        {
+            ready_ = false;
+            initialization_error_ = error ? *error : "failed to persist prefix payload retirement";
+            return false;
+        }
+        return true;
+    }
+
+    bool DiskPrefixStorageBackend::recoverPayloadFilesLocked(std::string *error)
+    {
+        std::unordered_set<std::string> live;
+        for (auto &[key, record] : records_)
+        {
+            (void)key;
+            if (!openPayloadLocked(record, error)) return false;
+            live.insert(payloadPath(record.storage_identity).filename().string());
+        }
+        for (const auto &entry : std::filesystem::directory_iterator(payload_directory_))
+        {
+            const auto name = entry.path().filename().string();
+            if (name.size() != 40u || name.substr(32u) != ".kvblock" ||
+                !std::all_of(name.begin(), name.begin() + 32u,
+                    [](char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); }) ||
+                !std::filesystem::is_regular_file(entry.symlink_status()))
+            {
+                if (error) *error = "unexpected entry in prefix payload directory: " + name;
+                return false;
+            }
+            // The archive lock excludes writers while this small metadata
+            // inventory is inspected. A file absent from the committed index
+            // is an interrupted put or an eviction whose unlink was interrupted.
+            if (!live.contains(name) && ::unlink(entry.path().c_str()) != 0)
+            {
+                if (error) *error = errnoMessage("failed to reclaim orphan prefix payload");
+                return false;
+            }
+        }
+        return syncPayloadDirectory(error);
+    }
+
+    std::shared_ptr<PrefixArchiveReadInode> DiskPrefixStorageBackend::openPayloadLocked(
+        RecordIndex &record, std::string *error)
+    {
+        auto retained = record.lookup_inode.lock();
+        if (retained) return retained;
+        FileDescriptor payload(::open(payloadPath(record.storage_identity).c_str(),
+            O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        struct stat state{};
+        if (!payload || ::fstat(payload.get(), &state) != 0 ||
+            !S_ISREG(state.st_mode) || state.st_size < 0 ||
+            static_cast<uint64_t>(state.st_size) != record.handle.total_bytes)
+        {
+            if (error) *error = "prefix payload file is absent or has an invalid committed extent";
+            return nullptr;
+        }
+        retained = std::make_shared<PrefixArchiveReadInode>(
+            payload.release(), static_cast<uint64_t>(state.st_dev), static_cast<uint64_t>(state.st_ino));
+        record.lookup_inode = retained;
+        return retained;
     }
 
     bool DiskPrefixStorageBackend::refreshIndexLocked(
@@ -738,7 +1248,6 @@ namespace llaminar2
         std::array<uint8_t, kArchiveHeaderBytes> header{};
         if (!preadAll(archive_fd, header.data(), header.size(), 0) ||
             !std::equal(kArchiveMagic.begin(), kArchiveMagic.end(), header.begin()) ||
-            loadU32(header.data() + 8) != kArchiveVersion ||
             loadU32(header.data() + 12) != kArchiveHeaderBytes ||
             std::string(
                 reinterpret_cast<const char *>(header.data() + 16),
@@ -749,20 +1258,42 @@ namespace llaminar2
                 *error = "prefix archive header or model artifact identity mismatch";
             return false;
         }
+        if (loadU32(header.data() + 8) != kArchiveVersion)
+        {
+            if (error) *error = "unsupported prefix archive header format version " +
+                std::to_string(loadU32(header.data() + 8)) + "; expected " +
+                std::to_string(kArchiveVersion) + "; use a fresh cache directory";
+            return false;
+        }
 
-        const bool archive_replaced =
-            archive_inode_ != 0 &&
-            (archive_device_ != static_cast<uint64_t>(state.st_dev) ||
-             archive_inode_ != static_cast<uint64_t>(state.st_ino));
+        const bool archive_replaced = archive_index_inode_ &&
+            (archive_index_inode_->device != static_cast<uint64_t>(state.st_dev) ||
+             archive_index_inode_->inode != static_cast<uint64_t>(state.st_ino));
+        auto index_inode = archive_index_inode_;
+        if (!index_inode || archive_replaced)
+        {
+            // Hold the actual generation while its index/offsets are cached.
+            // Closing every foreground fd allowed a peer's later replacement
+            // to recycle this inode number and masquerade as the old journal.
+            FileDescriptor retained(::fcntl(archive_fd, F_DUPFD_CLOEXEC, 0));
+            if (!retained)
+            {
+                if (error) *error = errnoMessage("failed to retain indexed prefix journal inode");
+                return false;
+            }
+            index_inode = std::make_shared<PrefixArchiveReadInode>(retained.get(),
+                static_cast<uint64_t>(state.st_dev), static_cast<uint64_t>(state.st_ino));
+            (void)retained.release(); // Transfer only after allocation succeeds.
+        }
         if (archive_replaced || scan_offset_ < kArchiveHeaderBytes || scan_offset_ > bytes)
         {
             records_.clear();
             active_bytes_ = 0;
+            active_record_bytes_ = 0;
             next_sequence_ = 1;
             scan_offset_ = kArchiveHeaderBytes;
         }
-        archive_device_ = static_cast<uint64_t>(state.st_dev);
-        archive_inode_ = static_cast<uint64_t>(state.st_ino);
+        archive_index_inode_ = std::move(index_inode);
 
         uint64_t valid_end = scan_offset_;
         if (!scanRecordsLocked(
@@ -787,6 +1318,7 @@ namespace llaminar2
             return false;
         }
         scan_offset_ = valid_end;
+        telemetry_->publishUsage(active_bytes_, records_.size());
         return true;
     }
 
@@ -802,7 +1334,10 @@ namespace llaminar2
         {
             std::array<uint8_t, kRecordPreambleBytes> preamble{};
             if (!preadAll(archive_fd, preamble.data(), preamble.size(), cursor))
-                break;
+            {
+                if (error) *error = "failed or short native read of stat-bounded prefix record preamble at " + std::to_string(cursor);
+                return false;
+            }
             if (!std::equal(kRecordMagic.begin(), kRecordMagic.end(), preamble.begin()))
                 break;
 
@@ -818,7 +1353,7 @@ namespace llaminar2
                 (type != kPutRecord &&
                  type != kDeleteRecord &&
                  type != kTouchRecord) ||
-                metadata_bytes == 0 ||
+                payload_bytes != 0 || metadata_bytes == 0 ||
                 metadata_bytes > kMaximumMetadataBytes ||
                 record_bytes > kMaximumRecordBytes ||
                 record_bytes != kRecordPreambleBytes + metadata_bytes +
@@ -834,11 +1369,13 @@ namespace llaminar2
                     archive_fd,
                     metadata.data(),
                     metadata.size(),
-                    cursor + kRecordPreambleBytes) ||
-                checksumBytes(metadata.data(), metadata.size()) != metadata_checksum)
+                    cursor + kRecordPreambleBytes))
             {
-                break;
+                if (error) *error = "failed or short native read of stat-bounded prefix record metadata at " + std::to_string(cursor + kRecordPreambleBytes);
+                return false;
             }
+            if (metadataChecksum(metadata) != metadata_checksum)
+                break;
 
             json parsed = json::parse(metadata, nullptr, false);
             if (parsed.is_discarded())
@@ -849,8 +1386,12 @@ namespace llaminar2
 
             std::array<uint8_t, kRecordFooterBytes> footer{};
             const uint64_t footer_offset = cursor + record_bytes - kRecordFooterBytes;
-            if (!preadAll(archive_fd, footer.data(), footer.size(), footer_offset) ||
-                !std::equal(kCommitMagic.begin(), kCommitMagic.end(), footer.begin()) ||
+            if (!preadAll(archive_fd, footer.data(), footer.size(), footer_offset))
+            {
+                if (error) *error = "failed or short native read of stat-bounded prefix record footer at " + std::to_string(footer_offset);
+                return false;
+            }
+            if (!std::equal(kCommitMagic.begin(), kCommitMagic.end(), footer.begin()) ||
                 loadU64(footer.data() + 8) != recordCommitChecksum(
                     type,
                     sequence,
@@ -869,24 +1410,59 @@ namespace llaminar2
                 if (payload_bytes != 0 ||
                     !applyTouchRecord(key, sequence))
                 {
-                    break;
+                    if (error) *error = "Invalid committed prefix touch target; archive preserved";
+                    return false;
                 }
             }
             else
             {
                 PrefixPayloadLayout layout;
                 const json sections = parsed.value("sections", json::array());
-                if (!layoutFromJson(parsed.value("layout", json::object()), &layout) ||
-                    !sections.is_array() ||
+                const auto decoded = layoutFromJson(parsed.value("layout", json::object()), &layout);
+                if (decoded == LayoutDecodeStatus::MalformedCPUHost)
+                {
+                    if (error) *error = "Malformed committed CPU prefix layout; archive preserved";
+                    return false;
+                }
+                if (decoded == LayoutDecodeStatus::Malformed || !sections.is_array() ||
                     sections.size() != kSectionNames.size())
                 {
-                    break;
+                    if (error) *error = "Malformed committed prefix layout or sections; archive preserved";
+                    return false;
                 }
 
                 RecordIndex record;
+                record.layout_support = decoded == LayoutDecodeStatus::UnsupportedCPUHost
+                    ? RecordLayoutSupport::UnsupportedCPUHost : RecordLayoutSupport::Supported;
                 record.handle.key = key;
                 record.handle.tier = PrefixStorageTier::Disk;
                 record.handle.layout = layout;
+                const auto identity = parsed.value("payload_identity", json::array());
+                if (!identity.is_array() || identity.size() != 2u ||
+                    !identity[0].is_number_unsigned() || !identity[1].is_number_unsigned())
+                {
+                    if (error) *error = "Malformed committed prefix payload identity; archive preserved";
+                    return false;
+                }
+                record.handle.payload_identity = {identity[0].get<uint64_t>(), identity[1].get<uint64_t>()};
+                if (!record.handle.payload_identity.valid())
+                {
+                    if (error) *error = "Invalid committed prefix payload identity; archive preserved";
+                    return false;
+                }
+                const auto storage = parsed.value("storage_identity", json::array());
+                if (!storage.is_array() || storage.size() != 2u ||
+                    !storage[0].is_number_unsigned() || !storage[1].is_number_unsigned())
+                {
+                    if (error) *error = "Malformed committed prefix storage identity; archive preserved";
+                    return false;
+                }
+                record.storage_identity = {storage[0].get<uint64_t>(), storage[1].get<uint64_t>()};
+                if (!record.storage_identity.valid())
+                {
+                    if (error) *error = "Invalid committed prefix storage identity; archive preserved";
+                    return false;
+                }
                 record.handle.has_hybrid_state =
                     parsed.value("has_hybrid_state", false);
                 record.handle.has_terminal_hidden =
@@ -899,8 +1475,8 @@ namespace llaminar2
                 record.record_bytes = record_bytes;
                 record.sequence = sequence;
 
-                uint64_t section_offset =
-                    cursor + kRecordPreambleBytes + metadata_bytes;
+                const uint64_t stored_payload_bytes = parsed.value("total_bytes", uint64_t{0});
+                uint64_t section_offset = 0;
                 uint64_t section_total = 0;
                 bool sections_valid = true;
                 for (size_t index = 0; index < sections.size(); ++index)
@@ -913,20 +1489,58 @@ namespace llaminar2
                     }
                     const uint64_t section_bytes =
                         sections[index].value("bytes", uint64_t{0});
+                    if (section_total > stored_payload_bytes || section_bytes > stored_payload_bytes - section_total)
+                    {
+                        sections_valid = false;
+                        break;
+                    }
                     record.sections[index] = {
                         section_offset,
                         section_bytes,
-                        sections[index].value("checksum", uint64_t{0}),
                     };
                     section_offset += section_bytes;
                     section_total += section_bytes;
                 }
                 if (!sections_valid ||
-                    section_total != payload_bytes ||
+                    section_total != stored_payload_bytes ||
                     section_total != parsed.value("total_bytes", uint64_t{0}) ||
-                    section_total < layout.totalBytes())
+                    section_total < (decoded == LayoutDecodeStatus::UnsupportedCPUHost
+                        ? PrefixPayloadAllocationPlan::archive(layout).totalBytes() : layout.totalBytes()))
                 {
-                    break;
+                    if (layout.device.is_cpu() && layout.gdn_layers > 0)
+                    {
+                        if (error) *error = "Malformed committed CPU prefix sections; archive preserved";
+                        return false;
+                    }
+                    if (error) *error = "Malformed committed prefix section extents; archive preserved";
+                    return false;
+                }
+                // Geometry authenticates section extents without examining
+                // their contents. Malformed metadata cannot invent padding or
+                // move bytes between KV, recurrent and terminal sections.
+                try
+                {
+                    const auto expected = PrefixPayloadAllocationPlan::archive(
+                        layout, record.sections[6].bytes);
+                    for (size_t index = 0; index < kSectionCount; ++index)
+                        if (record.sections[index].bytes != expected.sections()[index])
+                            sections_valid = false;
+                    if (record.handle.has_model_runtime_state != (record.sections[6].bytes != 0u))
+                        sections_valid = false;
+                }
+                catch (const std::exception &)
+                {
+                    sections_valid = false;
+                }
+                if (!sections_valid)
+                {
+                    if (layout.device.is_cpu() && layout.gdn_layers > 0)
+                    {
+                        if (error) *error = "Malformed committed CPU prefix sections; archive preserved";
+                        return false;
+                    }
+                    if (error) *error = "Malformed committed prefix section geometry; archive preserved";
+                    return false;
                 }
                 record.handle.total_bytes = static_cast<size_t>(section_total);
                 applyPutRecord(std::move(record));
@@ -948,11 +1562,13 @@ namespace llaminar2
         auto existing = records_.find(record.handle.key);
         if (existing != records_.end())
         {
+            active_record_bytes_ -= existing->second.record_bytes;
             active_bytes_ -= std::min<uint64_t>(
                 active_bytes_,
                 existing->second.handle.total_bytes);
         }
         active_bytes_ += record.handle.total_bytes;
+        active_record_bytes_ += record.record_bytes;
         records_[record.handle.key] = std::move(record);
     }
 
@@ -964,6 +1580,7 @@ namespace llaminar2
         active_bytes_ -= std::min<uint64_t>(
             active_bytes_,
             existing->second.handle.total_bytes);
+        active_record_bytes_ -= existing->second.record_bytes;
         records_.erase(existing);
     }
 
@@ -991,7 +1608,7 @@ namespace llaminar2
         };
         const std::string metadata = metadata_json.dump();
         const uint64_t metadata_checksum =
-            checksumBytes(metadata.data(), metadata.size());
+            metadataChecksum(metadata);
         const uint64_t record_bytes =
             kRecordPreambleBytes + metadata.size() + kRecordFooterBytes;
 
@@ -1042,46 +1659,9 @@ namespace llaminar2
         }
 
         const uint64_t sequence = next_sequence_++;
-        const json metadata_json = {
-            {"type", "touch"},
-            {"key", keyToJson(key)},
-            {"sections", json::array()},
-        };
-        const std::string metadata = metadata_json.dump();
-        const uint64_t metadata_checksum =
-            checksumBytes(metadata.data(), metadata.size());
-        const uint64_t record_bytes =
-            kRecordPreambleBytes + metadata.size() + kRecordFooterBytes;
-
-        std::array<uint8_t, kRecordPreambleBytes> preamble{};
-        std::memcpy(preamble.data(), kRecordMagic.data(), kRecordMagic.size());
-        storeU32(preamble.data() + 8, kRecordVersion);
-        storeU32(preamble.data() + 12, kTouchRecord);
-        storeU64(preamble.data() + 16, record_bytes);
-        storeU64(preamble.data() + 24, metadata.size());
-        storeU64(preamble.data() + 32, 0);
-        storeU64(preamble.data() + 40, sequence);
-        storeU64(preamble.data() + 48, metadata_checksum);
-
-        std::array<uint8_t, kRecordFooterBytes> footer{};
-        std::memcpy(footer.data(), kCommitMagic.data(), kCommitMagic.size());
-        storeU64(
-            footer.data() + 8,
-            recordCommitChecksum(
-                kTouchRecord,
-                sequence,
-                metadata_checksum,
-                metadata_json["sections"]));
-
-        if (::lseek(archive_fd, 0, SEEK_END) < 0 ||
-            !writeAll(archive_fd, preamble.data(), preamble.size()) ||
-            !writeAll(archive_fd, metadata.data(), metadata.size()) ||
-            !writeAll(archive_fd, footer.data(), footer.size()))
-        {
-            if (error)
-                *error = errnoMessage("failed to append archive LRU touch");
+        uint64_t record_bytes = 0;
+        if (!appendTouchRecord(archive_fd, key, sequence, &record_bytes, error))
             return false;
-        }
         if (!applyTouchRecord(key, sequence))
         {
             if (error)
@@ -1092,13 +1672,78 @@ namespace llaminar2
         return true;
     }
 
+    /** @copydoc DiskPrefixStorageBackend::flushShutdown */
+    PrefixCacheShutdownResult DiskPrefixStorageBackend::flushShutdown(
+        std::span<const PrefixBlockHandle> handles,
+        const PrefixShutdownArchivePlan &plan)
+    {
+        if (plan.archive != archive_identity_ || !plan.archive.valid() || plan.budget_bytes != budget_bytes_)
+            throw std::invalid_argument("prefix shutdown selection belongs to another archive or budget");
+        std::unordered_set<PrefixCacheKey, PrefixCacheKeyHasher> keys;
+        uint64_t selected_bytes = 0;
+        for (const auto &block : plan.retained)
+        {
+            if (!block.key.valid() || !block.payload_identity.valid() || block.bytes == 0 ||
+                !keys.insert(block.key).second ||
+                block.bytes > std::numeric_limits<uint64_t>::max() - selected_bytes)
+                throw std::invalid_argument("invalid prefix shutdown retained-block metadata");
+            selected_bytes += block.bytes;
+        }
+        if (budget_bytes_ != 0 && selected_bytes > budget_bytes_)
+            throw std::invalid_argument("prefix shutdown selection exceeds the shared archive budget");
+        keys.clear();
+        for (const auto &handle : handles)
+        {
+            const auto selected = std::find_if(plan.retained.begin(), plan.retained.end(), [&](const auto &block) {
+                return block.key == handle.key && block.payload_identity == handle.payload_identity &&
+                    block.bytes == handle.total_bytes;
+            });
+            if (selected == plan.retained.end() || !keys.insert(handle.key).second)
+                throw std::invalid_argument("prefix shutdown writer received an unselected or repeated owner");
+        }
+        std::string drain_error;
+        if (!waitForPersistence(&drain_error))
+            throw std::runtime_error("prefix shutdown could not complete its writer frontier: " + drain_error);
+        PrefixCacheShutdownResult result;
+        result.selected = handles.size();
+        // Publish oldest selected owners first so a single writer preserves
+        // its RAM retention order in the ordinary persistent LRU as well.
+        for (auto iterator = handles.rbegin(); iterator != handles.rend(); ++iterator)
+        {
+            std::string error;
+            PrefixArchiveWriteDisposition disposition;
+            if (!writeBlockImpl(*iterator, nullptr, nullptr, &error, &disposition, plan.retained))
+                throw std::runtime_error("prefix shutdown persistence failed: " + error);
+            if (disposition == PrefixArchiveWriteDisposition::Stored)
+            {
+                ++result.written;
+                result.payload_bytes_written += iterator->total_bytes;
+            }
+            else ++result.reused;
+        }
+        return result;
+    }
+
     bool DiskPrefixStorageBackend::writeBlock(
         const PrefixBlockHandle &handle,
         PrefixBlockHandle *disk_handle,
         std::vector<PrefixCacheKey> *evicted_keys,
-        std::string *error)
+        std::string *error,
+        PrefixArchiveWriteDisposition *disposition)
     {
-        if (!handle.valid() || !canStore(handle.total_bytes))
+        return writeBlockImpl(handle, disk_handle, evicted_keys, error, disposition, {});
+    }
+
+    /** @copydoc DiskPrefixStorageBackend::writeBlockImpl */
+    bool DiskPrefixStorageBackend::writeBlockImpl(
+        const PrefixBlockHandle &handle,
+        PrefixBlockHandle *disk_handle,
+        std::vector<PrefixCacheKey> *evicted_keys,
+        std::string *error,
+        PrefixArchiveWriteDisposition *disposition,
+        std::span<const PrefixShutdownBlock> protected_blocks)
+    {
+        if (!handle.valid() || !handle.payload_identity.valid() || !canStore(handle.total_bytes))
         {
             if (error)
                 *error = "invalid prefix block or block exceeds disk budget";
@@ -1128,7 +1773,6 @@ namespace llaminar2
             section_metadata.push_back({
                 {"name", kSectionNames[index]},
                 {"bytes", bytes},
-                {"checksum", checksumBytes(pointer, bytes)},
             });
         }
         if (payload_bytes != handle.total_bytes)
@@ -1157,9 +1801,56 @@ namespace llaminar2
             return false;
 
         std::vector<PrefixCacheKey> evicted;
+        std::vector<uint64_t> evicted_payload_bytes;
+        std::unordered_map<PrefixCacheKey, const PrefixShutdownBlock *, PrefixCacheKeyHasher> protection;
+        for (const auto &block : protected_blocks) protection.emplace(block.key, &block);
+        const auto protected_record = [&](const auto &entry) {
+            const auto selected = protection.find(entry.first);
+            return selected != protection.end() &&
+                entry.second.handle.payload_identity == selected->second->payload_identity &&
+                entry.second.handle.total_bytes == selected->second->bytes;
+        };
         auto same_key = records_.find(handle.key);
+        if (same_key != records_.end())
+        {
+            const auto &existing = same_key->second;
+            bool identical = existing.layout_support == RecordLayoutSupport::Supported &&
+                existing.handle.payload_identity == handle.payload_identity &&
+                fullLayoutMatch(existing.handle.layout, handle.layout) &&
+                existing.handle.total_bytes == handle.total_bytes &&
+                existing.handle.has_hybrid_state == handle.has_hybrid_state &&
+                existing.handle.has_terminal_hidden == handle.has_terminal_hidden &&
+                existing.handle.has_terminal_logits == handle.has_terminal_logits &&
+                existing.handle.has_model_runtime_state == handle.has_model_runtime_state;
+            for (size_t index = 0; index < sections.size() && identical; ++index)
+            {
+                identical = existing.sections[index].bytes == sections[index].second;
+            }
+            if (identical)
+            {
+                // A participant-local index cannot certify shared backing.
+                // The archive lock authenticates that backing; publish recency
+                // without copying a potentially large recurrent checkpoint.
+                if (!appendTouchLocked(archive.get(), handle.key, error))
+                    return failMutationLocked(error ? *error : "failed to append prefix backing reuse", error);
+                if (::fsync(archive.get()) != 0)
+                {
+                    return failMutationLocked(errnoMessage("failed to commit existing prefix backing"), error);
+                }
+                if (disk_handle)
+                    *disk_handle = records_.at(handle.key).handle;
+                if (evicted_keys)
+                    evicted_keys->clear();
+                telemetry_->record(PrefixTierEvent::BackingReuse, 0);
+                if (disposition)
+                    *disposition = PrefixArchiveWriteDisposition::Reused;
+                return compactIfNeededLocked(archive.get(), error);
+            }
+        }
         const uint64_t replace_bytes =
             same_key == records_.end() ? 0 : same_key->second.handle.total_bytes;
+        std::vector<PrefixPayloadIdentity> retirements;
+        if (same_key != records_.end()) retirements.push_back(same_key->second.storage_identity);
         while (budget_bytes_ != 0 &&
                active_bytes_ - std::min(active_bytes_, replace_bytes) +
                        handle.total_bytes >
@@ -1170,29 +1861,35 @@ namespace llaminar2
                 records_.end(),
                 [&](const auto &lhs, const auto &rhs)
                 {
-                    if (lhs.first == handle.key)
+                    if (lhs.first == handle.key || protected_record(lhs))
                         return false;
-                    if (rhs.first == handle.key)
+                    if (rhs.first == handle.key || protected_record(rhs))
                         return true;
                     return lhs.second.sequence < rhs.second.sequence;
                 });
-            if (victim == records_.end() || victim->first == handle.key)
+            if (victim == records_.end() || victim->first == handle.key || protected_record(*victim))
             {
                 if (error)
                     *error = "disk budget cannot admit prefix block";
                 return false;
             }
             const PrefixCacheKey victim_key = victim->first;
+            const uint64_t victim_bytes = victim->second.handle.total_bytes;
+            retirements.push_back(victim->second.storage_identity);
             if (!appendDeleteLocked(archive.get(), victim_key, error))
-                return false;
+                return failMutationLocked(error ? *error : "failed to append capacity retirement", error);
+            evicted_payload_bytes.push_back(victim_bytes);
             evicted.push_back(victim_key);
         }
 
         const uint64_t sequence = next_sequence_++;
+        const PrefixPayloadIdentity storage_identity = PrefixPayloadIdentity::fresh();
         const json metadata_json = {
             {"type", "put"},
             {"key", keyToJson(handle.key)},
             {"layout", layoutToJson(handle.layout)},
+            {"payload_identity", {handle.payload_identity.high, handle.payload_identity.low}},
+            {"storage_identity", {storage_identity.high, storage_identity.low}},
             {"total_bytes", payload_bytes},
             {"has_hybrid_state", handle.has_hybrid_state},
             {"has_terminal_hidden", handle.has_terminal_hidden},
@@ -1202,10 +1899,9 @@ namespace llaminar2
         };
         const std::string metadata = metadata_json.dump();
         const uint64_t metadata_checksum =
-            checksumBytes(metadata.data(), metadata.size());
+            metadataChecksum(metadata);
         const uint64_t record_bytes =
-            kRecordPreambleBytes + metadata.size() +
-            payload_bytes + kRecordFooterBytes;
+            kRecordPreambleBytes + metadata.size() + kRecordFooterBytes;
 
         std::array<uint8_t, kRecordPreambleBytes> preamble{};
         std::memcpy(preamble.data(), kRecordMagic.data(), kRecordMagic.size());
@@ -1213,7 +1909,7 @@ namespace llaminar2
         storeU32(preamble.data() + 12, kPutRecord);
         storeU64(preamble.data() + 16, record_bytes);
         storeU64(preamble.data() + 24, metadata.size());
-        storeU64(preamble.data() + 32, payload_bytes);
+        storeU64(preamble.data() + 32, 0);
         storeU64(preamble.data() + 40, sequence);
         storeU64(preamble.data() + 48, metadata_checksum);
 
@@ -1227,47 +1923,55 @@ namespace llaminar2
                 metadata_checksum,
                 section_metadata));
 
-        const off_t record_offset = ::lseek(archive.get(), 0, SEEK_END);
-        if (record_offset < 0 ||
-            !writeAll(archive.get(), preamble.data(), preamble.size()) ||
-            !writeAll(archive.get(), metadata.data(), metadata.size()))
+        // One new inode owns one durable payload generation. No compactor will
+        // ever read it. Publication ordering is file -> directory -> journal;
+        // a crash before the last edge leaves a reclaimable orphan, never a
+        // committed reference to missing bytes. O_EXCL rejects identity reuse.
+        FileDescriptor payload(::open(payloadPath(storage_identity).c_str(),
+            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+        if (!payload)
         {
-            if (error)
-                *error = errnoMessage("failed to append prefix record metadata");
-            return false;
+            return failMutationLocked(errnoMessage("failed to create immutable prefix payload"), error);
         }
         for (const auto &[pointer, bytes] : sections)
         {
-            if (bytes > 0 && !writeAll(archive.get(), pointer, bytes))
+            if (bytes > 0 && !writeAll(payload.get(), pointer, bytes))
             {
-                if (error)
-                    *error = errnoMessage("failed to append prefix payload");
-                return false;
+                return failMutationLocked(errnoMessage("failed to append prefix payload"), error);
             }
         }
-        if (!writeAll(archive.get(), footer.data(), footer.size()) ||
+        if (::fsync(payload.get()) != 0)
+            return failMutationLocked(errnoMessage("failed to commit immutable prefix payload"), error);
+        if (!syncPayloadDirectory(error))
+            return failMutationLocked(error ? *error : "failed to persist prefix payload directory", error);
+        const off_t record_offset = ::lseek(archive.get(), 0, SEEK_END);
+        if (record_offset < 0 ||
+            !writeAll(archive.get(), preamble.data(), preamble.size()) ||
+            !writeAll(archive.get(), metadata.data(), metadata.size()) ||
+            !writeAll(archive.get(), footer.data(), footer.size()) ||
             ::fsync(archive.get()) != 0)
         {
-            if (error)
-                *error = errnoMessage("failed to commit prefix archive record");
-            return false;
+            return failMutationLocked(errnoMessage("failed to commit prefix archive record"), error);
         }
 
         RecordIndex record;
         record.handle = handle;
+        record.storage_identity = storage_identity;
         record.handle.tier = PrefixStorageTier::Disk;
         record.handle.kv_payload = nullptr;
         record.handle.hybrid_payload = nullptr;
         record.handle.mtp_payload = nullptr;
         record.handle.terminal_hidden = nullptr;
         record.handle.terminal_logits = nullptr;
+        record.handle.model_auxiliary_payload = nullptr;
         record.handle.kv_storage.reset();
         record.handle.hybrid_storage.reset();
         record.handle.mtp_storage.reset();
         record.handle.terminal_hidden_storage.reset();
         record.handle.terminal_logits_storage.reset();
+        record.handle.model_auxiliary_storage.reset();
         record.handle.model_runtime_state_storage.reset();
-        record.handle.ram_payload_memory_lease.reset();
+        record.handle.ram_section_memory_leases = {};
         record.handle.ram_runtime_state_memory_lease.reset();
         record.handle.payload_readiness.reset();
         record.handle.pinned_kv_storage.reset();
@@ -1275,6 +1979,7 @@ namespace llaminar2
         record.handle.pinned_mtp_storage.reset();
         record.handle.pinned_terminal_hidden_storage.reset();
         record.handle.pinned_terminal_logits_storage.reset();
+        record.handle.pinned_model_auxiliary_storage.reset();
         record.handle.device_kv_storage.reset();
         record.handle.device_hybrid_storage.reset();
         record.handle.device_mtp_storage.reset();
@@ -1285,32 +1990,37 @@ namespace llaminar2
         record.handle.device_mtp_allocation.reset();
         record.handle.device_terminal_hidden_allocation.reset();
         record.handle.device_terminal_logits_allocation.reset();
+        record.handle.device_model_auxiliary_allocation.reset();
         record.record_offset = static_cast<uint64_t>(record_offset);
         record.record_bytes = record_bytes;
         record.sequence = sequence;
-        uint64_t section_offset =
-            record.record_offset + kRecordPreambleBytes + metadata.size();
+        uint64_t section_offset = 0;
         for (size_t index = 0; index < sections.size(); ++index)
         {
             record.sections[index] = {
                 section_offset,
                 static_cast<uint64_t>(sections[index].second),
-                section_metadata[index]["checksum"].get<uint64_t>(),
             };
             section_offset += sections[index].second;
         }
         applyPutRecord(std::move(record));
+        telemetry_->publishUsage(active_bytes_, records_.size());
+        telemetry_->record(PrefixTierEvent::Write, payload_bytes);
+        for (const auto bytes : evicted_payload_bytes) telemetry_->record(PrefixTierEvent::Eviction, bytes);
         scan_offset_ = static_cast<uint64_t>(record_offset) + record_bytes;
+        if (!retirePayloadsLocked(retirements, error)) return false;
 
         if (disk_handle)
             *disk_handle = records_.at(handle.key).handle;
         if (evicted_keys)
             *evicted_keys = std::move(evicted);
+        if (disposition)
+            *disposition = PrefixArchiveWriteDisposition::Stored;
 
         /*
-         * Compaction runs only after the new record is durable and while the
-         * cross-process lock is still held. It rewrites active records when
-         * stale append history materially exceeds the configured capacity.
+         * The record is already durable. Request background reclamation here;
+         * never make a live inference command copy the whole archive or wait
+         * for the maintenance worker to publish its replacement.
          */
         return compactIfNeededLocked(archive.get(), error);
     }
@@ -1329,9 +2039,13 @@ namespace llaminar2
             return false;
         if (records_.find(handle.key) == records_.end())
             return true;
-        if (!appendDeleteLocked(archive.get(), handle.key, &error) ||
-            ::fsync(archive.get()) != 0)
-            return false;
+        const std::array retired{records_.at(handle.key).storage_identity};
+        if (!appendDeleteLocked(archive.get(), handle.key, &error))
+            return failMutationLocked(error, nullptr);
+        if (::fsync(archive.get()) != 0)
+            return failMutationLocked(errnoMessage("failed to commit prefix retirement"), nullptr);
+        telemetry_->publishUsage(active_bytes_, records_.size());
+        if (!retirePayloadsLocked(retired, &error)) return false;
         return compactIfNeededLocked(archive.get(), &error);
     }
 
@@ -1344,7 +2058,7 @@ namespace llaminar2
         /*
          * This convenience path is only a unit-test oracle.  Production owns
          * a bounded, admitted RamPrefixStorageBackend and calls the typed
-         * direct-hydration transaction after beginVerifiedHydration().
+         * direct-hydration transaction after beginHydration().
          */
         RamPrefixStorageBackend ram(std::numeric_limits<size_t>::max());
         return readBlockIntoRamBackend(
@@ -1356,12 +2070,24 @@ namespace llaminar2
     }
 
     std::optional<DiskPrefixStorageBackend::HydrationTicket>
-    DiskPrefixStorageBackend::beginVerifiedHydration(
+    DiskPrefixStorageBackend::beginHydration(
         const PrefixCacheKey &key,
         const PrefixPayloadLayout &layout,
         std::string *error)
     {
+        auto ticket = captureLookupSource(key, layout, error);
+        if (!ticket || !selectHydrationSections(*ticket, PrefixPayloadReadSet::WholeArchive, error))
+            return std::nullopt;
+        return ticket;
+    }
+
+    std::optional<DiskPrefixStorageBackend::HydrationTicket>
+    DiskPrefixStorageBackend::captureLookupSource(
+        const PrefixCacheKey &key, const PrefixPayloadLayout &layout,
+        std::string *error)
+    {
         std::lock_guard<std::mutex> process_lock(mutex_);
+        if (error) error->clear();
         if (!ready_)
         {
             if (error)
@@ -1376,60 +2102,103 @@ namespace llaminar2
             return std::nullopt;
         }
         FileDescriptor archive(::open(archive_path_.c_str(), O_RDWR | O_CLOEXEC));
-        if (!archive || !refreshIndexLocked(archive.get(), error))
+        if (!archive)
+        {
+            if (error) *error = errnoMessage("failed to open prefix archive lookup source");
+            return std::nullopt;
+        }
+        if (!refreshIndexLocked(archive.get(), error))
             return std::nullopt;
 
         const auto record_it = records_.find(key);
         if (record_it == records_.end() ||
-            !fullLayoutMatch(record_it->second.handle.layout, layout))
-        {
-            if (error)
-                *error = "prefix archive record not found or layout mismatch";
-            return std::nullopt;
-        }
-        if (!verifyRecordPayloadLocked(
-                archive.get(), record_it->second, error))
+            record_it->second.layout_support != RecordLayoutSupport::Supported ||
+            !lookupLayoutMatch(record_it->second.handle.layout, layout))
         {
             return std::nullopt;
         }
-
         std::shared_ptr<DiskPrefixStorageBackend> self = weak_from_this().lock();
         if (!self)
         {
             if (error)
-                *error = "verified hydration requires a shared archive lifetime";
+                *error = "selected hydration requires a shared archive lifetime";
             return std::nullopt;
         }
 
-        /*
-         * Match ordinary read semantics by making the requested payload most
-         * recent before RAM pressure writes a victim.  The physical snapshot
-         * below still makes a capacity-one RAM/disk swap correct if that write
-         * must evict this logical record anyway.
-         */
-        if (!appendTouchLocked(archive.get(), key, error))
-            return std::nullopt;
-
-        const RecordIndex &touched_record = records_.at(key);
+        RecordIndex &touched_record = records_.at(key);
         std::array<HydrationTicket::SectionSnapshot, kSectionCount> sections{};
         for (size_t index = 0; index < sections.size(); ++index)
         {
             sections[index] = {
                 .offset = touched_record.sections[index].offset,
                 .bytes = touched_record.sections[index].bytes,
-                .checksum = touched_record.sections[index].checksum,
             };
         }
-        ++active_hydration_tickets_;
-        return HydrationTicket(
-            std::move(self),
-            touched_record.handle,
-            archive_device_,
-            archive_inode_,
-            std::move(sections));
+        auto inode = openPayloadLocked(touched_record, error);
+        if (!inode) return std::nullopt;
+        return HydrationTicket(std::move(self), touched_record.handle,
+            std::move(inode), std::move(sections));
     }
 
-    bool DiskPrefixStorageBackend::hydrateVerified(
+    bool DiskPrefixStorageBackend::selectHydrationSections(
+        HydrationTicket &ticket, PrefixPayloadReadSet read_set, std::string *error)
+    {
+        std::lock_guard lock(mutex_);
+        if (!ticket.valid() || ticket.backend_.get() != this ||
+            ticket.phase_ != HydrationTicket::Phase::Captured)
+        {
+            if (error) *error = "prefix read-set selection requires a fresh local snapshot";
+            return false;
+        }
+        ticket.phase_ = HydrationTicket::Phase::Consumed;
+        struct stat state{};
+        if (::fstat(ticket.inode_->descriptor, &state) != 0 || state.st_size < 0 ||
+            static_cast<uint64_t>(state.st_dev) != ticket.inode_->device ||
+            static_cast<uint64_t>(state.st_ino) != ticket.inode_->inode)
+        {
+            if (error) *error = "prefix read-set source lost its inode metadata";
+            return false;
+        }
+        const auto bytes = static_cast<uint64_t>(state.st_size);
+        for (size_t index = 0; index < ticket.sections_.size(); ++index)
+        {
+            if (read_set == PrefixPayloadReadSet::SequenceRows && index != 0u && index != 2u && index != 5u) continue;
+            const auto &section = ticket.sections_[index];
+            if (section.offset > bytes || section.bytes > bytes - section.offset)
+            {
+                if (error) *error = "prefix read-set section exceeds retained file extent";
+                return false;
+            }
+        }
+        // Selection is the use frontier: admission may immediately demote RAM
+        // victims into this archive. Publish recency before those writes choose
+        // disk victims, without reading the selected payload. A retained older
+        // version remains readable but must not touch a replacement's recency.
+        AdvisoryLock file_lock(lock_path_);
+        if (!file_lock.locked())
+        {
+            if (error) *error = errnoMessage("failed to lock selected prefix archive");
+            return false;
+        }
+        FileDescriptor current(::open(archive_path_.c_str(), O_RDWR | O_CLOEXEC));
+        if (!current)
+        {
+            if (error) *error = errnoMessage("failed to open selected prefix archive");
+            return false;
+        }
+        if (!refreshIndexLocked(current.get(), error))
+            return false;
+        const auto resident = records_.find(ticket.handle_.key);
+        if (resident != records_.end() &&
+            resident->second.handle.payload_identity == ticket.handle_.payload_identity &&
+            !appendTouchLocked(current.get(), ticket.handle_.key, error))
+            return false;
+        ticket.read_set_ = read_set;
+        ticket.phase_ = HydrationTicket::Phase::Selected;
+        return true;
+    }
+
+    bool DiskPrefixStorageBackend::hydrateSelected(
         HydrationTicket &ticket,
         RamPrefixStorageBackend &ram_backend,
         PrefixBlockHandle *ram_handle,
@@ -1443,13 +2212,14 @@ namespace llaminar2
         }
 
         std::lock_guard<std::mutex> process_lock(mutex_);
-        if (!ticket.valid() || ticket.backend_.get() != this)
+        if (!ticket.valid() || ticket.backend_.get() != this ||
+            ticket.phase_ != HydrationTicket::Phase::Selected)
         {
             if (error)
-                *error = "verified hydration ticket is invalid, foreign, or consumed";
+                *error = "selected hydration ticket is invalid, foreign, or consumed";
             return false;
         }
-        ticket.consumed_ = true;
+        ticket.phase_ = HydrationTicket::Phase::Consumed;
 
         AdvisoryLock file_lock(lock_path_);
         if (!file_lock.locked())
@@ -1458,22 +2228,23 @@ namespace llaminar2
                 *error = errnoMessage("failed to lock prefix archive");
             return false;
         }
-        FileDescriptor archive(::open(archive_path_.c_str(), O_RDWR | O_CLOEXEC));
         struct stat archive_state
         {
         };
-        if (!archive || ::fstat(archive.get(), &archive_state) != 0 ||
-            static_cast<uint64_t>(archive_state.st_dev) != ticket.archive_device_ ||
-            static_cast<uint64_t>(archive_state.st_ino) != ticket.archive_inode_)
+        if (::fstat(ticket.inode_->descriptor, &archive_state) != 0 ||
+            static_cast<uint64_t>(archive_state.st_dev) != ticket.inode_->device ||
+            static_cast<uint64_t>(archive_state.st_ino) != ticket.inode_->inode)
         {
             if (error)
-                *error = "prefix archive changed after hydration verification";
+                *error = "selected prefix archive descriptor lost its inode identity";
             return false;
         }
 
-        const PrefixBlockHandle &verified = ticket.handle_;
+        const PrefixBlockHandle &selected = ticket.handle_;
+        const bool whole = ticket.read_set_ == PrefixPayloadReadSet::WholeArchive;
+        const auto read_layout = prefixReadLayout(selected.layout, ticket.read_set_);
         PrefixBlockHandle out =
-            ram_backend.allocate(verified.key, verified.layout);
+            ram_backend.allocate(selected.key, read_layout);
         if (!out.valid())
         {
             if (error)
@@ -1482,7 +2253,7 @@ namespace llaminar2
         }
 
         const size_t runtime_bytes =
-            static_cast<size_t>(ticket.sections_[5].bytes);
+            whole ? static_cast<size_t>(ticket.sections_[6].bytes) : 0u;
         if (runtime_bytes > 0)
         {
             auto runtime_state =
@@ -1496,11 +2267,12 @@ namespace llaminar2
                 return false;
             }
         }
-        out.has_hybrid_state = verified.has_hybrid_state;
-        out.has_terminal_hidden = verified.has_terminal_hidden;
-        out.has_terminal_logits = verified.has_terminal_logits;
-        if (out.total_bytes != verified.total_bytes ||
-            out.has_model_runtime_state != verified.has_model_runtime_state)
+        out.payload_identity = selected.payload_identity;
+        out.has_hybrid_state = whole && selected.has_hybrid_state;
+        out.has_terminal_hidden = whole && selected.has_terminal_hidden;
+        out.has_terminal_logits = whole && selected.has_terminal_logits;
+        if (out.total_bytes != read_layout.totalBytes() + runtime_bytes ||
+            out.has_model_runtime_state != (whole && selected.has_model_runtime_state))
         {
             ram_backend.release(out);
             if (error)
@@ -1508,12 +2280,13 @@ namespace llaminar2
             return false;
         }
 
-        const std::array<std::pair<void *, size_t>, 6> destinations = {{
+        const std::array<std::pair<void *, size_t>, 7> destinations = {{
             {out.kv_payload, out.kvBytes()},
             {out.hybrid_payload, out.hybridBytes()},
             {out.mtp_payload, out.layout.mtpKVBytes()},
             {out.terminal_hidden, out.terminalHiddenBytes()},
             {out.terminal_logits, out.terminalLogitsBytes()},
+            {out.model_auxiliary_payload, out.layout.modelAuxiliaryBytes()},
             {runtime_bytes > 0
                  ? out.model_runtime_state_storage->data()
                  : nullptr,
@@ -1521,45 +2294,54 @@ namespace llaminar2
         }};
         for (size_t index = 0; index < destinations.size(); ++index)
         {
+            if (!whole && index != 0u && index != 2u && index != 5u)
+                continue;
             const auto &[destination, destination_bytes] = destinations[index];
             const auto &section = ticket.sections_[index];
-            if (section.bytes != destination_bytes ||
+            const bool projected_auxiliary = !whole && index == 5u;
+            const auto expected_stored = projected_auxiliary ? selected.layout.modelAuxiliaryBytes() : destination_bytes;
+            if (section.bytes != expected_stored || destination_bytes > section.bytes ||
                 (destination_bytes > 0 &&
                  (!destination ||
                   !preadAll(
-                      archive.get(),
+                      ticket.inode_->descriptor,
                       destination,
                       destination_bytes,
-                      section.offset) ||
-                  checksumBytes(destination, destination_bytes) !=
-                      section.checksum)))
+                      section.offset))))
             {
                 ram_backend.release(out);
                 if (error)
-                    *error = std::string("prefix payload checksum or size mismatch in ") +
+                    *error = std::string("prefix payload read or size mismatch in ") +
                              kSectionNames[index];
                 return false;
             }
+            ticket.hydrated_payload_bytes_ += destination_bytes;
         }
 
         /*
          * Refresh the logical index after any intervening demotion.  Touch only
-         * when the verified record remains resident on disk; an evicted record
+         * when the selected record remains resident on disk; an evicted record
          * now has RAM as its sole payload authority.
          */
-        if (!refreshIndexLocked(archive.get(), error))
+        // The payload was read from its retained inode; logical recency belongs
+        // to the current archive, which may have been compacted meanwhile.
+        FileDescriptor current(::open(archive_path_.c_str(), O_RDWR | O_CLOEXEC));
+        if (!current || !refreshIndexLocked(current.get(), error))
         {
             ram_backend.release(out);
             return false;
         }
-        if (records_.find(verified.key) != records_.end() &&
-            !appendTouchLocked(archive.get(), verified.key, error))
+        const auto resident = records_.find(selected.key);
+        if (resident != records_.end() &&
+            resident->second.handle.payload_identity == selected.payload_identity &&
+            !appendTouchLocked(current.get(), selected.key, error))
         {
             ram_backend.release(out);
             return false;
         }
 
         *ram_handle = std::move(out);
+        telemetry_->record(PrefixTierEvent::Read, ticket.hydrated_payload_bytes_);
         return true;
     }
 
@@ -1597,15 +2379,18 @@ namespace llaminar2
 
         auto record_it = records_.find(key);
         if (record_it == records_.end() ||
-            !fullLayoutMatch(record_it->second.handle.layout, layout))
+            record_it->second.layout_support != RecordLayoutSupport::Supported ||
+            !lookupLayoutMatch(record_it->second.handle.layout, layout))
         {
             if (error)
                 *error = "prefix archive record not found or layout mismatch";
             return false;
         }
-        const RecordIndex &record = record_it->second;
+        RecordIndex &record = record_it->second;
+        const auto payload = openPayloadLocked(record, error);
+        if (!payload) return false;
 
-        PrefixBlockHandle out = ram_backend.allocate(key, layout);
+        PrefixBlockHandle out = ram_backend.allocate(key, record.handle.layout);
         if (!out.valid())
         {
             if (error)
@@ -1614,7 +2399,7 @@ namespace llaminar2
         }
 
         const size_t runtime_bytes =
-            static_cast<size_t>(record.sections[5].bytes);
+            static_cast<size_t>(record.sections[6].bytes);
         if (runtime_bytes > 0)
         {
             auto runtime_state =
@@ -1628,6 +2413,7 @@ namespace llaminar2
                 return false;
             }
         }
+        out.payload_identity = record.handle.payload_identity;
         out.has_hybrid_state = record.handle.has_hybrid_state;
         out.has_terminal_hidden = record.handle.has_terminal_hidden;
         out.has_terminal_logits = record.handle.has_terminal_logits;
@@ -1641,12 +2427,13 @@ namespace llaminar2
             return false;
         }
 
-        const std::array<std::pair<void *, size_t>, 6> destinations = {{
+        const std::array<std::pair<void *, size_t>, 7> destinations = {{
             {out.kv_payload, out.kvBytes()},
             {out.hybrid_payload, out.hybridBytes()},
             {out.mtp_payload, out.layout.mtpKVBytes()},
             {out.terminal_hidden, out.terminalHiddenBytes()},
             {out.terminal_logits, out.terminalLogitsBytes()},
+            {out.model_auxiliary_payload, out.layout.modelAuxiliaryBytes()},
             {runtime_bytes > 0 ? out.model_runtime_state_storage->data() : nullptr,
              runtime_bytes},
         }};
@@ -1659,25 +2446,23 @@ namespace llaminar2
                 (destination_bytes > 0 &&
                  (!destination ||
                   !preadAll(
-                      archive.get(),
+                      payload->descriptor,
                       destination,
                       destination_bytes,
-                      section.offset) ||
-                  checksumBytes(destination, destination_bytes) !=
-                      section.checksum)))
+                      section.offset))))
             {
                 ram_backend.release(out);
                 if (error)
-                    *error = std::string("prefix payload checksum or size mismatch in ") +
+                    *error = std::string("prefix payload read or size mismatch in ") +
                              kSectionNames[index];
                 return false;
             }
         }
 
         /*
-         * Payload verification completes before recency publication. A failed
-         * checksum must never make a corrupt record look newly used. Touches
-         * are payload-free append records, so this preserves durable LRU without
+         * Complete reads precede recency publication. A short native read must
+         * never make a failed restore look newly used. Touches are metadata-only
+         * append records, preserving durable LRU without
          * rewriting a multi-megabyte KV payload on every cache hit.
          */
         if (!appendTouchLocked(archive.get(), key, error))
@@ -1689,53 +2474,31 @@ namespace llaminar2
         return compactIfNeededLocked(archive.get(), error);
     }
 
-    bool DiskPrefixStorageBackend::verifyRecordPayloadLocked(
-        int archive_fd,
-        const RecordIndex &record,
-        std::string *error)
+    /** @copydoc DiskPrefixStorageBackend::missingKeys */
+    std::vector<PrefixCacheKey> DiskPrefixStorageBackend::missingKeys(
+        std::span<const PrefixCacheKey> keys)
     {
-        if (archive_scratch_.empty())
+        if (keys.empty()) return {};
+        std::lock_guard<std::mutex> process_lock(mutex_);
+        if (!ready_)
+            throw std::runtime_error("prefix index reconciliation failed: " + initialization_error_);
+        AdvisoryLock file_lock(lock_path_);
+        if (!file_lock.locked())
+            throw std::runtime_error(errnoMessage("failed to lock prefix index reconciliation"));
+        FileDescriptor archive(::open(archive_path_.c_str(), O_RDWR | O_CLOEXEC));
+        if (!archive)
+            throw std::runtime_error(errnoMessage("failed to open prefix index reconciliation"));
+        std::string error;
+        if (!refreshIndexLocked(archive.get(), &error))
+            throw std::runtime_error("prefix index reconciliation failed: " + error);
+        std::vector<PrefixCacheKey> missing;
+        for (const auto &key : keys)
         {
-            if (error)
-                *error = "prefix archive I/O scratch is unavailable";
-            return false;
+            if (!key.valid())
+                throw std::invalid_argument("prefix index reconciliation requires valid keys");
+            if (!records_.contains(key)) missing.push_back(key);
         }
-
-        for (size_t index = 0; index < record.sections.size(); ++index)
-        {
-            const SectionIndex &section = record.sections[index];
-            uint64_t remaining = section.bytes;
-            uint64_t source_offset = section.offset;
-            uint64_t checksum = hashPrefixBytes("", 0);
-            while (remaining > 0)
-            {
-                const size_t chunk = static_cast<size_t>(
-                    std::min<uint64_t>(remaining, archive_scratch_.size()));
-                if (!preadAll(
-                        archive_fd,
-                        archive_scratch_.data(),
-                        chunk,
-                        source_offset))
-                {
-                    if (error)
-                        *error = std::string("failed to stream prefix payload section ") +
-                                 kSectionNames[index];
-                    return false;
-                }
-                checksum = hashPrefixBytes(
-                    archive_scratch_.data(), chunk, checksum);
-                source_offset += chunk;
-                remaining -= chunk;
-            }
-            if (checksum != section.checksum)
-            {
-                if (error)
-                    *error = std::string("prefix payload checksum mismatch in ") +
-                             kSectionNames[index];
-                return false;
-            }
-        }
-        return true;
+        return missing;
     }
 
     std::vector<PrefixBlockHandle> DiskPrefixStorageBackend::compatibleEntries(
@@ -1766,6 +2529,7 @@ namespace llaminar2
         for (const auto &[key, record] : records_)
         {
             if (key.fingerprint == fingerprint &&
+                record.layout_support == RecordLayoutSupport::Supported &&
                 runtimeLayoutMatch(record.handle.layout, layout))
             {
                 ordered.push_back(&record);
@@ -1784,143 +2548,325 @@ namespace llaminar2
         return entries;
     }
 
+    bool DiskPrefixStorageBackend::exceedsCompactionThresholdLocked(
+        uint64_t physical_bytes) const
+    {
+        const uint64_t threshold = std::max<uint64_t>(
+            64ull * 1024ull,
+            kArchiveHeaderBytes + active_record_bytes_ * 2);
+        return physical_bytes > threshold;
+    }
+
     bool DiskPrefixStorageBackend::compactIfNeededLocked(
         int archive_fd,
         std::string *error)
     {
-        /*
-         * A verified ticket may refer to a put record that was logically
-         * evicted during a RAM/disk swap.  Append-only mutation preserves its
-         * bytes; compaction is the sole operation that could invalidate those
-         * immutable offsets, so defer it until every in-process ticket retires.
-         */
-        if (active_hydration_tickets_ != 0u)
-            return true;
+        return !exceedsCompactionThresholdLocked(fileSize(archive_fd)) ||
+            scheduleCompactionLocked(error);
+    }
 
-        const uint64_t physical_bytes = fileSize(archive_fd);
-        const uint64_t threshold = std::max<uint64_t>(
-            64ull * 1024ull * 1024ull,
-            kArchiveHeaderBytes +
-                (budget_bytes_ == 0
-                     ? active_bytes_ * 2
-                     : static_cast<uint64_t>(budget_bytes_) * 2));
-        if (physical_bytes <= threshold ||
-            physical_bytes <= kArchiveHeaderBytes + active_bytes_ * 3 / 2)
+    bool DiskPrefixStorageBackend::scheduleCompactionLocked(std::string *error)
+    {
+        if (!ready_ || compaction_status_.state == CompactionState::Stopping)
         {
-            return true;
+            if (error)
+                *error = initialization_error_;
+            return false;
         }
-        return rewriteArchiveLocked(archive_fd, error);
+        if (compaction_status_.state == CompactionState::Idle)
+        {
+            compaction_status_.state = CompactionState::Scheduled;
+            compaction_changed_.notify_all();
+        }
+        return true;
     }
 
-    void DiskPrefixStorageBackend::releaseHydrationTicket() noexcept
+    bool DiskPrefixStorageBackend::requestCompaction(std::string *error)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (active_hydration_tickets_ == 0u)
-            std::terminate();
-        --active_hydration_tickets_;
+        std::lock_guard lock(mutex_);
+        if (!scheduleCompactionLocked(error))
+            return false;
+        // Explicit requests made during a copy require another publication.
+        // Automatic requests use the current archive's budget after publication.
+        if (compaction_status_.state == CompactionState::Copying ||
+            compaction_status_.state == CompactionState::Publishing)
+        {
+            compaction_requested_during_rewrite_ = true;
+        }
+        return true;
     }
 
-    bool DiskPrefixStorageBackend::rewriteArchiveLocked(
-        int source_fd,
-        std::string *error)
+    DiskPrefixStorageBackend::CompactionStatus
+    DiskPrefixStorageBackend::compactionStatus() const
     {
-        const std::filesystem::path temporary =
-            archive_path_.string() + ".compact." + std::to_string(::getpid());
+        std::lock_guard lock(mutex_);
+        return compaction_status_;
+    }
+
+    bool DiskPrefixStorageBackend::waitForCompaction(std::string *error)
+    {
+        std::unique_lock lock(mutex_);
+        compaction_changed_.wait(lock, [this]
+        {
+            return compaction_status_.state == CompactionState::Idle ||
+                   compaction_status_.state == CompactionState::Failed ||
+                   compaction_status_.state == CompactionState::Stopping;
+        });
+        if (!ready_ && error)
+            *error = initialization_error_;
+        return ready_ && compaction_status_.state == CompactionState::Idle;
+    }
+
+    void DiskPrefixStorageBackend::maintainArchive(std::stop_token stop) noexcept
+    {
+        std::unique_lock lock(mutex_);
+        while (compaction_changed_.wait(lock, stop, [this]
+                   { return compaction_status_.state == CompactionState::Scheduled; }))
+        {
+            compaction_status_.state = CompactionState::Copying;
+            lock.unlock();
+            std::string error;
+            CompactionOutcome outcome = CompactionOutcome::Failed;
+            try
+            {
+                outcome = rewriteArchive(stop, &error);
+            }
+            catch (const std::exception &exception)
+            {
+                error = exception.what();
+            }
+            catch (...)
+            {
+                error = "unknown exception in prefix archive maintenance";
+            }
+            lock.lock();
+            if (outcome == CompactionOutcome::Failed)
+            {
+                // A failed native operation is retained by the archive itself,
+                // not disguised as a successful append or a second cache path.
+                ready_ = false;
+                initialization_error_ = "prefix archive compaction failed: " + error;
+                compaction_status_.state = CompactionState::Failed;
+                compaction_changed_.notify_all();
+                return;
+            }
+            if (stop.stop_requested())
+                break;
+            // Only our own publication can make a repeat useful. The
+            // finite tail can leave stale history even when no writer
+            // explicitly requested another rewrite during this copy.
+            const bool rewrite_again = outcome == CompactionOutcome::Published &&
+                (compaction_requested_during_rewrite_ ||
+                 exceedsCompactionThresholdLocked(scan_offset_));
+            compaction_requested_during_rewrite_ = false;
+            compaction_status_.state =
+                rewrite_again ? CompactionState::Scheduled : CompactionState::Idle;
+            compaction_changed_.notify_all();
+        }
+        compaction_status_.state = CompactionState::Stopping;
+        compaction_changed_.notify_all();
+    }
+
+    DiskPrefixStorageBackend::CompactionOutcome
+    DiskPrefixStorageBackend::rewriteArchive(std::stop_token stop, std::string *error)
+    {
+        // Only copying needs this lease. Appends and reads use the separate,
+        // short-held archive lock and cannot queue behind a full-file rewrite.
+        AdvisoryLock copier_lock(
+            archive_path_.string() + ".compact.lock",
+            AdvisoryLock::Acquisition::TryExclusive);
+        if (!copier_lock.locked())
+        {
+            if (copier_lock.error() == EWOULDBLOCK)
+                return CompactionOutcome::PeerOwned;
+            if (error)
+                *error = "failed to acquire prefix compaction lease: " +
+                         std::string(std::strerror(copier_lock.error()));
+            return CompactionOutcome::Failed;
+        }
+
+        FileDescriptor source;
+        std::vector<RecordIndex> snapshot;
+        uint64_t copied_end = 0;
+        uint64_t source_device = 0;
+        uint64_t source_inode = 0;
+        {
+            std::lock_guard lock(mutex_);
+            AdvisoryLock archive_lock(lock_path_);
+            source = FileDescriptor(::open(archive_path_.c_str(), O_RDWR | O_CLOEXEC));
+            if (!archive_lock.locked() || !source ||
+                !refreshIndexLocked(source.get(), error))
+            {
+                if (error && error->empty())
+                    *error = errnoMessage("failed to snapshot prefix archive");
+                return CompactionOutcome::Failed;
+            }
+            snapshot.reserve(records_.size());
+            for (const auto &[key, record] : records_)
+            {
+                (void)key;
+                snapshot.push_back(record);
+            }
+            copied_end = scan_offset_;
+            source_device = archive_index_inode_->device;
+            source_inode = archive_index_inode_->inode;
+        }
+
+        TemporaryArchive temporary(
+            archive_path_.string() + ".compact." + std::to_string(::getpid()));
         FileDescriptor destination(::open(
-            temporary.c_str(),
-            O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
+            temporary.path().c_str(),
+            O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_DSYNC,
             0600));
         if (!destination)
         {
             if (error)
                 *error = errnoMessage("failed to create compact prefix archive");
-            return false;
+            return CompactionOutcome::Failed;
         }
 
+        // Validate the actual kernel write contract before producing any bulk
+        // output. This follows the filesystem's backing write path, including
+        // OverlayFS, instead of flushing its potentially empty logical mapping.
+        PrefixArchiveMaintenanceWriter maintenance_writer(destination.get());
         std::array<uint8_t, kArchiveHeaderBytes> header{};
-        if (!preadAll(source_fd, header.data(), header.size(), 0) ||
-            !writeAll(destination.get(), header.data(), header.size()))
+        if (!preadAll(source.get(), header.data(), header.size(), 0))
         {
             if (error)
                 *error = "failed to copy prefix archive header during compaction";
-            (void)::unlink(temporary.c_str());
-            return false;
+            return CompactionOutcome::Failed;
         }
 
-        std::vector<const RecordIndex *> ordered;
-        ordered.reserve(records_.size());
-        for (const auto &[key, record] : records_)
-        {
-            (void)key;
-            ordered.push_back(&record);
-        }
+        if (!maintenance_writer.write(std::as_bytes(std::span(header)), error))
+            return CompactionOutcome::Failed;
+
+        // Source offsets make the disk walk sequential. Each descriptor refers
+        // to immutable committed bytes, even when another writer evicts the key.
         std::sort(
-            ordered.begin(),
-            ordered.end(),
-            [](const RecordIndex *lhs, const RecordIndex *rhs)
+            snapshot.begin(), snapshot.end(),
+            [](const RecordIndex &lhs, const RecordIndex &rhs)
             {
-                return lhs->sequence < rhs->sequence;
+                return lhs.record_offset < rhs.record_offset;
             });
 
-        for (const RecordIndex *record : ordered)
+        // A completed range is not a published archive. Keep these outcomes
+        // separate so cancellation cannot claim the final inode transition.
+        enum class CopyOutcome { Complete, Cancelled, Failed };
+        const auto copy_range = [&](uint64_t source_offset, uint64_t remaining)
         {
-            uint64_t remaining = record->record_bytes;
-            uint64_t source_offset = record->record_offset;
+            uint8_t *const scratch = archive_scratch_.data();
             while (remaining > 0)
             {
+                if (stop.stop_requested())
+                    return CopyOutcome::Cancelled;
                 const size_t chunk = static_cast<size_t>(
-                    std::min<uint64_t>(remaining, archive_scratch_.size()));
-                if (!preadAll(
-                        source_fd,
-                        archive_scratch_.data(),
-                        chunk,
-                        source_offset) ||
-                    !writeAll(destination.get(), archive_scratch_.data(), chunk))
+                    std::min<uint64_t>(remaining,
+                        PrefixArchiveIOGeometry::compactionBytes()));
+                if (!preadAll(source.get(), scratch, chunk, source_offset))
                 {
                     if (error)
                         *error = "failed to copy active prefix record during compaction";
-                    (void)::unlink(temporary.c_str());
-                    return false;
+                    return CopyOutcome::Failed;
                 }
+                if (!maintenance_writer.write(std::as_bytes(std::span(scratch, chunk)), error))
+                    return CopyOutcome::Failed;
+                // Native O_DSYNC completion bounds this worker to one dirty
+                // chunk. Only maintenance waits; inference keeps the source
+                // inode and small capacity appends cannot inherit a bulk tail.
                 source_offset += chunk;
                 remaining -= chunk;
             }
+            return CopyOutcome::Complete;
+        };
+
+        for (const RecordIndex &record : snapshot)
+        {
+            const auto outcome = copy_range(record.record_offset, record.record_bytes);
+            if (outcome != CopyOutcome::Complete)
+                return outcome == CopyOutcome::Cancelled
+                    ? CompactionOutcome::Cancelled : CompactionOutcome::Failed;
         }
 
-        /*
-         * The copied put records retain their original sequence fields. Append
-         * compact touch records in current LRU order so a restart reconstructs
-         * the same recency ordering instead of reverting to historical put
-         * order after compaction.
-         */
-        for (const RecordIndex *record : ordered)
+        // Touches use snapshotted authoritative sequences. In particular they
+        // never advance scan_offset_/next_sequence_ in the live source index.
+        for (const RecordIndex &record : snapshot)
         {
-            if (!appendTouchLocked(
-                    destination.get(),
-                    record->handle.key,
-                    error))
+            uint64_t touch_bytes = 0;
+            if (!appendTouchRecord(destination.get(), record.handle.key,
+                    record.sequence, &touch_bytes, error))
+                return CompactionOutcome::Failed;
+        }
+
+        // Join one finite metadata tail while holding the journal writer lease.
+        // No payload bytes are in this file: copying the tail therefore cannot
+        // chase ongoing bulk demotions, pin obsolete payloads, or make foreground
+        // capacity depend on a full-cache rewrite. Reclamation already happened
+        // at each durable eviction, independently of this worker's progress.
+        {
+            if (stop.stop_requested())
+                return CompactionOutcome::Cancelled;
+            std::lock_guard lock(mutex_);
+            AdvisoryLock archive_lock(lock_path_);
+            FileDescriptor current(::open(archive_path_.c_str(), O_RDWR | O_CLOEXEC));
+            if (!archive_lock.locked() || !current ||
+                !refreshIndexLocked(current.get(), error))
+                return CompactionOutcome::Failed;
+            if (!archive_index_inode_ || archive_index_inode_->device != source_device ||
+                archive_index_inode_->inode != source_inode || scan_offset_ < copied_end)
             {
-                (void)::unlink(temporary.c_str());
-                return false;
+                if (error) *error = "prefix compaction source changed outside its writer lease";
+                return CompactionOutcome::Failed;
             }
+            const uint64_t next_end = scan_offset_;
+            const auto outcome = copy_range(copied_end, next_end - copied_end);
+            if (outcome != CopyOutcome::Complete)
+                return outcome == CopyOutcome::Cancelled
+                    ? CompactionOutcome::Cancelled : CompactionOutcome::Failed;
+            copied_end = next_end;
+            if (::fsync(destination.get()) != 0)
+            {
+                if (error) *error = errnoMessage("failed to commit compact prefix archive");
+                return CompactionOutcome::Failed;
+            }
+            compaction_status_.state = CompactionState::Publishing;
+            if (::rename(temporary.path().c_str(), archive_path_.c_str()) != 0)
+            {
+                if (error) *error = errnoMessage("failed to publish compact prefix archive");
+                return CompactionOutcome::Failed;
+            }
+            // Retain the writer lease through rename durability. Otherwise a
+            // peer could commit into the new inode and unlink an old payload
+            // while a crash can still restore the old journal's directory entry.
+            // Only small metadata is involved; payload writeback never joins
+            // this publication frontier.
+            FileDescriptor directory(::open(archive_path_.parent_path().c_str(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+            if (!directory || ::fsync(directory.get()) != 0)
+            {
+                (void)failMutationLocked(
+                    errnoMessage("failed to persist prefix archive publication"), error);
+                return CompactionOutcome::Failed;
+            }
+            if (!refreshIndexLocked(destination.get(), error))
+            {
+                (void)failMutationLocked(
+                    error ? *error : "failed to authenticate compact prefix archive", error);
+                return CompactionOutcome::Failed;
+            }
+            ++compaction_status_.publications;
+            compaction_status_.last_executor = std::this_thread::get_id();
+            compaction_status_.last_writeback = maintenance_writer.evidence();
         }
 
-        if (::fsync(destination.get()) != 0 ||
-            ::rename(temporary.c_str(), archive_path_.c_str()) != 0)
-        {
-            if (error)
-                *error = errnoMessage("failed to publish compact prefix archive");
-            (void)::unlink(temporary.c_str());
-            return false;
-        }
-
-        /*
-         * The active index points into the old inode. Mark it invalid so the
-         * next operation rescans the newly renamed archive before reading.
-         */
-        archive_device_ = 0;
-        archive_inode_ = 0;
-        scan_offset_ = 0;
-        return true;
+        // Observability is emitted after unlocking; it cannot make publication
+        // wait for profiling or turn counters into the storage authority.
+        PerfStatsCollector::addCounter(
+            "prefix_archive", "background_compactions", 1.0,
+            "maintenance", "disk",
+            {{"source_bytes", std::to_string(copied_end)},
+             {"published_bytes", std::to_string(fileSize(destination.get()))},
+             {"payload_bytes_copied", "0"},
+             {"authority", "archive_worker"}});
+        return CompactionOutcome::Published;
     }
 } // namespace llaminar2

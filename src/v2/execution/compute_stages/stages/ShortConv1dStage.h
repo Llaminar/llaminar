@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "../IComputeStage.h"
+#include "GDNPreparedQKBinding.h"
 #include "../StageParamsBase.h"
 #include "../../../memory/BufferId.h"
 #include "../../../interfaces/IWorkspaceConsumer.h"
@@ -50,6 +52,7 @@ namespace llaminar2
         struct Params
         {
             STAGE_PARAMS_COMMON_FIELDS;
+            GDNQKInputContract qk_contract=GDNRawQKInput{}; ///< Immutable raw or paired prepared program.
 
             ITensor *input = nullptr;        ///< Input [seq_len, channels] (modified in-place for decode)
             ITensor *output = nullptr;       ///< Output [seq_len, channels]
@@ -90,6 +93,7 @@ namespace llaminar2
              * reserved for the main inference graph.
              */
             std::string workspace_namespace;
+            LocalGPUExpertKernelPolicy verifier_kernel_policy=LocalGPUExpertKernelPolicy::Generic;
             int verifier_state_capture_rows = 0; ///< Compatibility spelling for speculative state slots.
             int speculative_state_slot_rows = 0; ///< Phase 13.8 temporary state slots for MTP verifier rows.
 
@@ -107,6 +111,13 @@ namespace llaminar2
         ~ShortConv1dStage() override = default;
 
         bool execute(IDeviceContext *ctx) override;
+        /** @return Added immutable activation/program identity; raw retains its original zero. */
+        uint64_t graphCaptureVariantSignature() const override
+        {
+            const auto identity=gdnQKCaptureIdentity(params_.qk_contract);
+            return params_.verifier_kernel_policy==LocalGPUExpertKernelPolicy::Generic?
+                identity:identity^0x51464e434f4e5601ULL;
+        }
         ComputeStageType type() const override { return ComputeStageType::SHORT_CONV1D; }
         size_t estimatedFlops() const override;
         size_t estimatedMemoryBytes() const override;
@@ -203,8 +214,11 @@ namespace llaminar2
          * recurrent layer only after the complete transaction validates.
          */
         CPUVerifierStateRestorePlan planCPUVerifierStateRestoreRow(int row) override;
+        /** @brief Validate every CPU request and expose exact native snapshot-copy plans before mutation. */
+        bool planCPUVerifierStateRestoreRows(const int *rows,int requests,
+            std::vector<CPUVerifierStateRestorePlan> &plans) override;
         bool restoreVerifierStateCaptureRowFromDeviceIndex(
-            const int *device_row_index,
+            std::span<const int> device_row_index_view,
             void *stream) override;
         /**
          * @brief Restore one captured short-conv state row per request.
@@ -215,7 +229,7 @@ namespace llaminar2
          * banks are implemented; it must not be replaced by a scalar loop.
          */
         bool restoreVerifierStateCaptureRowsFromDeviceIndices(
-            const int *device_row_indices,
+            std::span<const int> device_row_indices_view,
             int request_count,
             int row_index_stride,
             void *stream) override;

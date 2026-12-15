@@ -296,7 +296,14 @@ namespace llaminar2
             static_cast<DeviceMoERebalanceMovementEdge *>(bound_workspace_->getBuffer(
                 workspaceBufferName(WS_MOVEMENT_EDGES, workspaceSuffix()))),
             static_cast<uint32_t>(capacity.movementJournalWaveCapacity()),
-            static_cast<uint32_t>(capacity.movementJournalEdgeCapacity())};
+            static_cast<uint32_t>(capacity.movementJournalEdgeCapacity()),
+            hasDeviceMoERebalanceFlag(params_.config.flags, DeviceMoERebalanceFlags::CompletedDynamicDecisions) &&
+                    params_.phase == DeviceMoERebalanceStagePhase::PlanCopyApply &&
+                    params_.overlay_epoch_arena && params_.config.participant_count > 1 &&
+                    params_.config.participant_id == params_.config.root_participant
+                ? static_cast<const DeviceMoERebalanceStatus *>(bound_workspace_->getBuffer(
+                      workspaceBufferName(WS_STATUS, workspaceSuffix())))
+                : nullptr};
     }
 
     std::string MoEDeviceRebalanceStage::llepLayerPlansBufferName() const
@@ -379,6 +386,11 @@ namespace llaminar2
     {
         return localHistogramEntries() *
                static_cast<size_t>(params_.config.participant_count);
+    }
+
+    size_t MoEDeviceRebalanceStage::localHistogramWords() const
+    {
+        return workspaceCapacity().localHistogramWords();
     }
 
     size_t MoEDeviceRebalanceStage::localDirectoryEntries() const
@@ -712,6 +724,11 @@ namespace llaminar2
                           << params_.device_id.to_string());
             return false;
         }
+        if (!workspaceCapacity().matchesHistogramConfig(params_.config))
+        {
+            LOG_ERROR("[" << label << "] Histogram layout and immutable transfer family ranges must match the admitted transport");
+            return false;
+        }
         if (!validateDeviceMoERebalanceConfig(params_.config))
         {
             LOG_ERROR("[" << label << "] Invalid device rebalance config"
@@ -756,6 +773,15 @@ namespace llaminar2
             LOG_ERROR("[" << label << "] Runtime table layer/config mismatch"
                           << " runtime_layers=" << params_.moe_runtime_table->layerCount()
                           << " config_layers=" << params_.config.num_layers);
+            return false;
+        }
+        if (params_.apply_layer_idx != -1 &&
+            !params_.moe_runtime_table->containsModelLayer(params_.apply_layer_idx))
+        {
+            LOG_ERROR("[" << label << "] Apply selector is outside the runtime table's owned model-layer interval"
+                      << " layer=" << params_.apply_layer_idx
+                      << " first=" << params_.moe_runtime_table->firstModelLayer()
+                      << " end=" << params_.moe_runtime_table->endModelLayer());
             return false;
         }
         auto *device_table = dynamic_cast<DeviceMoERuntimeTable *>(params_.moe_runtime_table);
@@ -1089,9 +1115,9 @@ namespace llaminar2
                 const size_t local_histogram_entries = localHistogramEntries();
                 const size_t gathered_histogram_entries = gatheredHistogramEntries();
                 const size_t local_histogram_bytes =
-                    local_histogram_entries * sizeof(uint64_t);
+                    localHistogramWords() * sizeof(uint32_t);
                 const size_t gathered_histogram_bytes =
-                    gathered_histogram_entries * sizeof(uint64_t);
+                    local_histogram_bytes * params_.config.participant_count;
                 PerfStatsCollector::addCounter(
                     "moe_rebalance",
                     "device_rebalance_histogram_payload_bytes",
@@ -1113,7 +1139,8 @@ namespace llaminar2
         }
 
         DeviceMoELayerRuntime *runtime_layers =
-            params_.moe_runtime_table->deviceLayerState(0);
+            params_.moe_runtime_table->deviceLayerState(
+                params_.moe_runtime_table->firstModelLayer());
         if (!runtime_layers)
         {
             LOG_ERROR("[MoEDeviceRebalanceStage] Runtime table returned null device state");
@@ -1522,7 +1549,7 @@ namespace llaminar2
                     params_.local_transfer_slot_count,
                     params_.config,
                     copy_status,
-                    controller_state,
+                    borrowDeviceMoEArrivalScratch(transfer_slot_claim_index),
                     static_cast<uint32_t>(commandBufferCount())))
             {
                 LOG_ERROR("[MoEDeviceRebalanceStage] Collective rebalance payload unpack failed");
@@ -1621,7 +1648,7 @@ namespace llaminar2
                     params_.local_transfer_slot_count,
                     params_.config,
                     copy_status,
-                    controller_state,
+                    borrowDeviceMoEArrivalScratch(transfer_slot_claim_index),
                     static_cast<uint32_t>(commandBufferCount())))
             {
                 LOG_ERROR("[MoEDeviceRebalanceStage] Sideband collective rebalance payload unpack failed");
@@ -1702,7 +1729,7 @@ namespace llaminar2
             if (gathersStateInline())
             {
                 static_assert(sizeof(uint64_t) == 2 * sizeof(int32_t));
-                const size_t int32_words = localHistogramEntries() * 2u;
+                const size_t int32_words = localHistogramWords();
                 if (!params_.tp_ctx->allgatherRawOnStream(
                         local,
                         gathered,
@@ -1843,7 +1870,9 @@ namespace llaminar2
             if (!apply_published_transfer_wave(
                     compute_launch,
                     "compute-stream deferred apply",
-                    params_.apply_layer_idx))
+                    params_.apply_layer_idx == -1 ? -1 :
+                        static_cast<int>(params_.moe_runtime_table->storageIndexForModelLayer(
+                            params_.apply_layer_idx))))
             {
                 LOG_ERROR("[MoEDeviceRebalanceStage] Device rebalance ready-wave apply failed");
                 return false;
@@ -1897,19 +1926,8 @@ namespace llaminar2
 
     bool MoEDeviceRebalanceStage::isGraphCapturable() const
     {
-        if (!validateDeviceMoERebalanceConfig(params_.config))
-            return false;
-        if (!params_.device_id.is_gpu() || !params_.tp_ctx || !params_.moe_runtime_table)
-            return false;
-        if (params_.tp_ctx->degree() <= 1 ||
-            params_.tp_ctx->degree() != static_cast<int>(params_.config.participant_count))
-            return false;
-        if (params_.tp_device_idx < 0 ||
-            params_.tp_device_idx >= params_.tp_ctx->degree() ||
-            params_.tp_device_idx != static_cast<int>(params_.config.participant_id))
-            return false;
-        auto *device_table = dynamic_cast<DeviceMoERuntimeTable *>(params_.moe_runtime_table);
-        if (!device_table || !device_table->isMirroredToDevice())
+        if (!validateCommon("MoEDeviceRebalanceStage::isGraphCapturable") ||
+            params_.tp_ctx->degree() <= 1)
             return false;
 
         bool backend_supported = false;
@@ -1932,6 +1950,8 @@ namespace llaminar2
             return false;
         }
         setGPUStream(stream);
+        if (!validateCommon("MoEDeviceRebalanceStage::prepareGraphLaunch"))
+            return false;
         if (!usesTransferSlotApply())
             return true;
         auto *transfer_state = transferState();

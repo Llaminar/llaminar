@@ -195,8 +195,10 @@ def _overlay_boundary_evidence(
     One immutable plan per continuation rank must agree with its materialized
     inventory and every retired sequence. A command may contain many prefill
     chunks or device-selected generation rounds; the coordinator's existing
-    sequence identity distinguishes them without inferring another lifecycle
-    from counter multiplicities. Physical GPU executable/launch proof
+    sequence identity is retained in bounded ordered witnesses. The owner-wide
+    retirement witness reconciles every phase/depth family to the coordinator's
+    contiguous sequence span; per-request identities never become map keys.
+    Physical GPU executable/launch proof
     remains independently mandatory in ``_incomplete_graph_contexts``.
     """
     owners: dict[str, list[Mapping[str, Any]]] = {}
@@ -208,12 +210,29 @@ def _overlay_boundary_evidence(
     errors = []
     geometry_keys = ("continuation_rank", "graph_family_generation", "follower_segments",
                      "native_segments", "eager_host_segments", "native_participants")
+
+    def sequence_summary(record: Mapping[str, Any]) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+        """Read exact uint64 command/sequence extrema without float conversion."""
+        count = record.get("count")
+        minimum, maximum = record.get("sequence_minimum_words"), record.get("sequence_maximum_words")
+        if (type(count) is not int or count <= 0 or record.get("sequence_word_count") != count * 2
+                or not isinstance(minimum, list) or not isinstance(maximum, list)
+                or len(minimum) != 2 or len(maximum) != 2
+                or any(type(word) is not int or not 0 < word < 1 << 64 for word in minimum + maximum)
+                or any(low > high for low, high in zip(minimum, maximum))
+                or maximum[1] - minimum[1] + 1 < count
+                or any(type(record.get(key)) is not int or not 0 <= record[key] < 1 << 64
+                       for key in ("sequence_digest_lo", "sequence_digest_hi"))):
+            raise ValueError("missing or malformed bounded retirement identities")
+        return count, tuple(minimum), tuple(maximum)
+
     for owner, rows in owners.items():
         plans = [r for r in rows if r.get("name") == "segmented_plan_segments"]
         captures = [r for r in rows if r.get("name") == "segmented_graph_capture_segments"]
         replays = [r for r in rows if r.get("name") == "segmented_replay_segments"]
+        ledgers = [r for r in rows if r.get("name") == "segmented_retirement_sequence"]
         try:
-            if len(plans) != 1 or len(captures) != 1 or not replays:
+            if len(plans) != 1 or len(captures) != 1 or len(ledgers) != 1 or not replays:
                 raise ValueError("missing/ambiguous plan, materialization or retirement")
             tags = plans[0].get("tags") or {}
             geometry = tuple(int(tags[key]) for key in geometry_keys)
@@ -231,22 +250,39 @@ def _overlay_boundary_evidence(
                         or _numeric(record.get("count", 1)) != 1
                         or _record_value(record) != expected):
                     raise ValueError("materialized inventory differs from overlay plan")
-            phases, sequences = set(), set()
+            ledger_count, ledger_minimum, ledger_maximum = sequence_summary(ledgers[0])
+            if (ledgers[0].get("phase") != "inference"
+                    or _record_value(ledgers[0]) != ledger_count
+                    or ledger_maximum[1] - ledger_minimum[1] + 1 != ledger_count
+                    or (ledgers[0].get("tags") or {}).get("terminal") != "sparse_return_retired"):
+                raise ValueError("incomplete owner-wide retirement span")
+            phases, families = set(), set()
+            retired_count = 0
+            minima, maxima = [], []
             for record in replays:
                 evidence = record.get("tags") or {}
-                command, sequence, groups, depth = (int(evidence[key]) for key in
-                    ("command", "sequence", "graph_groups", "draft_depth"))
+                groups, depth = (int(evidence[key]) for key in ("graph_groups", "draft_depth"))
+                count, minimum, maximum = sequence_summary(record)
                 phase = record.get("phase")
+                family = (phase, groups, depth)
                 if (int(evidence["plan_segments"]) != total or groups <= 0 or depth < 0
-                        or command <= 0 or sequence <= 0 or sequence in sequences
+                        or family in families or {"command", "sequence"} & evidence.keys()
                         or evidence.get("terminal") != "sparse_return_retired"
                         or phase not in {"prefill", "decode", "mtp"}
                         or (phase != "mtp" and depth != 0)
-                        or _numeric(record.get("count", 1)) != 1
-                        or _record_value(record) != total * groups):
+                        or _record_value(record) != total * groups * count
+                        or any(low < bound for low, bound in zip(minimum, ledger_minimum))
+                        or any(high > bound for high, bound in zip(maximum, ledger_maximum))):
                     raise ValueError("incomplete or duplicate overlay transaction")
                 phases.add(phase)
-                sequences.add(sequence)
+                families.add(family)
+                retired_count += count
+                minima.append(minimum)
+                maxima.append(maximum)
+            if (retired_count != ledger_count
+                    or tuple(map(min, zip(*minima))) != ledger_minimum
+                    or tuple(map(max, zip(*maxima))) != ledger_maximum):
+                raise ValueError("retired families differ from the complete owner sequence")
             if any((r.get("tags") or {}).get("scope") != "cross_rank_expert_overlay" for r in rows):
                 raise ValueError("wrong overlay boundary scope")
             if "prefill" not in phases or not {"decode", "mtp"} & phases:
@@ -694,6 +730,55 @@ def _segmented_executable_contexts(
     return contexts, tuple(errors)
 
 
+def _materialized_decode_capture(records: Sequence[Mapping[str, Any]], *, require_replay: bool) -> bool:
+    """Join setup-only physical decode instantiation to its original submission.
+
+    Materialization deliberately emits no executed ``decode_graph_phase/capture``.
+    A replay requirement must additionally name that same rank/device/context/
+    executable family in the physical launch records and publish a completed
+    decode replay. A neighboring setup family cannot discharge this obligation.
+    Retained parents publish their setup and original/repeated submissions
+    through their own lifecycle ABI, without ``decode_graph_phase/capture``.
+    Join those records by rank/device/context as the parent lifecycle validator
+    does. Existing physical-boundary and per-context checks remain mandatory.
+    """
+    materialized, submitted, replayed = set(), set(), set()
+    parents: dict[tuple[str, str], set[str]] = {}
+    for record in records:
+        if record.get("domain") != "forward_graph":
+            continue
+        tags = record.get("tags") or {}
+        context = str(tags.get("context", ""))
+        if context not in {"main_decode", "main_verifier"}:
+            continue
+        owner = (_device_owner(record), context)
+        if (record.get("name") in _RETAINED_PARENT_METRICS
+                and math.isfinite(_record_value(record)) and _record_value(record) > 0
+                and _numeric(tags.get("child_units")) > 0):
+            parents.setdefault(owner, set()).add(_RETAINED_PARENT_METRICS[record["name"]])
+        if (record.get("name") == "decode_graph_phase" and tags.get("phase") == "replay"
+                and _record_value(record) > 0):
+            replayed.add(owner)
+        family = str(tags.get("executable_family", ""))
+        if not family.isdecimal() or int(family) <= 0:
+            continue
+        key = (*owner, family)
+        if (_is_nonempty_full_graph_executable(record)
+                and tags.get("type") == "materialized_unlaunched_executable"):
+            materialized.add(key)
+        elif (record.get("name") == "full_graph_replay_calls"
+              and tags.get("type") == "capturable" and tags.get("decode") == "true"
+              and _record_value(record) > 0):
+            submitted.add(key)
+    parent_required = {"nodes", "materialized", "initial"}
+    if require_replay:
+        parent_required.add("replay")
+    has_parent = any(parent_required <= observed for observed in parents.values())
+    if not require_replay:
+        return bool(materialized) or has_parent
+    return has_parent or any(key in submitted and key[:2] in replayed for key in materialized)
+
+
 def validate_graph_capture_policy(
     records: Sequence[Mapping[str, Any]],
     device_kinds: frozenset[str],
@@ -754,6 +839,11 @@ def validate_graph_capture_policy(
         and (r.get("tags") or {}).get("phase") == "capture"
         and _record_value(r) > 0 for r in records
     )
+
+    # Setup-only instantiation is a real capture, not an executed capture
+    # counter. REPLAY still requires its exact original physical family launch.
+    has_decode_capture |= _materialized_decode_capture(
+        records, require_replay=decode_requirement is DecodeGraphRequirement.REPLAY)
 
     error: str | None = None
     if has_segmented_execution and not heterogeneous_device_mix:

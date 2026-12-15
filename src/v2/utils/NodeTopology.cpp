@@ -16,7 +16,10 @@
 #include <sstream>
 #include <filesystem>
 #include <algorithm>
+#include <charconv>
+#include <cctype>
 #include <cstring>
+#include <iterator>
 #include <set>
 #include <thread>
 
@@ -137,6 +140,12 @@ namespace llaminar2
             LOG_INFO("[NodeTopology] Fallback: 1 socket, " << num_cpus << " CPUs");
             return topology;
         }
+
+        // Firmware package numbering need not be dense or zero-based (GB10
+        // reports package 36). Every consumer indexes sockets in
+        // [0, numSockets()), so map the sorted distinct raw packages to dense
+        // indices once and retain the raw id for diagnostics.
+        densifySocketIds(topology.numa_nodes_);
 
         // Determine number of sockets from detected nodes
         topology.num_sockets_ = detectNumSockets(topology.numa_nodes_);
@@ -343,24 +352,31 @@ namespace llaminar2
 
     std::vector<NUMANode> NodeTopology::detectNUMANodes()
     {
+        return detectNUMANodesAt(SYSFS_NODE_PATH);
+    }
+
+    std::vector<NUMANode> NodeTopology::detectNUMANodesAt(const std::string &node_root)
+    {
         std::vector<NUMANode> nodes;
 
         // Check if sysfs node path exists
-        if (!std::filesystem::exists(SYSFS_NODE_PATH))
+        if (!std::filesystem::exists(node_root))
         {
-            LOG_DEBUG("[NodeTopology] " << SYSFS_NODE_PATH << " not found");
+            LOG_DEBUG("[NodeTopology] " << node_root << " not found");
             return nodes;
         }
 
         // Iterate over node directories
         try
         {
-            for (const auto &entry : std::filesystem::directory_iterator(SYSFS_NODE_PATH))
+            for (const auto &entry : std::filesystem::directory_iterator(node_root))
             {
                 const std::string &name = entry.path().filename().string();
 
                 // Look for directories named "node0", "node1", etc.
-                if (name.substr(0, 4) != "node")
+                if (name.size() <= 4 || name.substr(0, 4) != "node" ||
+                    !std::all_of(name.begin() + 4, name.end(),
+                                 [](unsigned char ch) { return std::isdigit(ch); }))
                 {
                     continue;
                 }
@@ -402,7 +418,7 @@ namespace llaminar2
         }
         catch (const std::filesystem::filesystem_error &e)
         {
-            LOG_WARN("[NodeTopology] Error iterating " << SYSFS_NODE_PATH << ": " << e.what());
+            LOG_WARN("[NodeTopology] Error iterating " << node_root << ": " << e.what());
         }
 
         // Sort by node_id
@@ -449,6 +465,19 @@ namespace llaminar2
         return links;
     }
 
+    void NodeTopology::densifySocketIds(std::vector<NUMANode> &nodes)
+    {
+        std::set<int> packages;
+        for (const auto &node : nodes)
+            packages.insert(node.socket_id);
+        for (auto &node : nodes)
+        {
+            node.physical_package_id = node.socket_id;
+            node.socket_id = static_cast<int>(
+                std::distance(packages.begin(), packages.find(node.socket_id)));
+        }
+    }
+
     int NodeTopology::detectNumSockets(const std::vector<NUMANode> &nodes)
     {
         if (nodes.empty())
@@ -477,57 +506,38 @@ namespace llaminar2
 
     std::vector<int> NodeTopology::parseCPUListString(const std::string &cpu_list_str)
     {
+        const auto list = trim(cpu_list_str);
+        if (list.empty() || list.back() == ',') return {};
         std::vector<int> cpus;
-
-        if (cpu_list_str.empty())
-        {
-            return cpus;
-        }
-
-        // Parse comma-separated ranges like "0-7,16-23,32"
-        std::istringstream stream(cpu_list_str);
+        std::istringstream stream(list);
         std::string token;
-
+        // Never publish a valid prefix of malformed kernel metadata. Exact
+        // decimal parsing rejects negative IDs, overflow and trailing junk.
+        const auto number = [](const std::string &text, int &value) {
+            const auto digits = trim(text);
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+            return parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size() && value >= 0;
+        };
         while (std::getline(stream, token, ','))
         {
             token = trim(token);
-            if (token.empty())
+            if (token.empty()) return {};
+            const auto dash = token.find('-');
+            int first = -1, last = -1;
+            if (dash == std::string::npos)
             {
+                if (!number(token, first)) return {};
+                cpus.push_back(first);
                 continue;
             }
-
-            size_t dash = token.find('-');
-            if (dash != std::string::npos)
+            if (!number(token.substr(0, dash), first) ||
+                !number(token.substr(dash + 1), last) || last < first) return {};
+            for (int cpu = first;; ++cpu)
             {
-                // Range: "0-7"
-                try
-                {
-                    int start = std::stoi(token.substr(0, dash));
-                    int end = std::stoi(token.substr(dash + 1));
-                    for (int i = start; i <= end; ++i)
-                    {
-                        cpus.push_back(i);
-                    }
-                }
-                catch (...)
-                {
-                    LOG_WARN("[NodeTopology] Failed to parse CPU range: " << token);
-                }
-            }
-            else
-            {
-                // Single CPU: "32"
-                try
-                {
-                    cpus.push_back(std::stoi(token));
-                }
-                catch (...)
-                {
-                    LOG_WARN("[NodeTopology] Failed to parse CPU ID: " << token);
-                }
+                cpus.push_back(cpu);
+                if (cpu == last) break; // Do not increment INT_MAX.
             }
         }
-
         return cpus;
     }
 

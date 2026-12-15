@@ -17,6 +17,7 @@
 #include "MoEOverlayParticipantMigration.h"
 
 #include <array>
+#include <stdexcept>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,7 +27,9 @@
 
 namespace llaminar2
 {
+    struct MoEOverlayPhysicalLaneDemandPlan;
     struct GGUFModel;
+    class ModelLoader;
     class MoEOverlayMPIRemoteProjectionTransport;
     class MappedTransferProgressEpoch;
     class PhysicalMemoryAuthority;
@@ -48,6 +51,10 @@ namespace llaminar2
         int N = 0; ///< Logical output columns.
         int K = 0; ///< Logical reduction dimension, divisible by 32.
         ExpertWeightFormat format; ///< Exact quantized or floating provenance.
+        int first_column = 0; ///< Original K coordinate of this local root, never a compacted-view offset.
+
+        /** @return Original eight-block phase for coded GPU roots; zero for per-block storage. */
+        [[nodiscard]] std::uint8_t gpuSuperblockPhase() const noexcept;
 
         /** @return Whether role, geometry, and provenance are catalogued. */
         [[nodiscard]] bool valid() const noexcept;
@@ -62,12 +69,43 @@ namespace llaminar2
     {
         int layer_idx = -1;
         std::array<MoEOverlayProjectionWeightManifest, 3> projections;
+        /**
+         * Relative per-transaction execution frequency weight used strictly for
+         * setup-time tier capacity priority (default 1 for ordinary main-graph
+         * layers; > 1 for higher-frequency layers such as learned speculative
+         * predictor layers executed multiple times per transaction). Does not
+         * alter physical weight layout or source-contract equality.
+         */
+        int execution_frequency_weight = 1;
 
         /** @return Whether every role appears exactly once with valid metadata. */
         [[nodiscard]] bool valid() const noexcept;
 
-        /** @brief Compare layer identity and all three projection contracts. */
-        bool operator==(const MoEOverlayLayerWeightManifest &) const = default;
+        /**
+         * @brief Resolve a role independently of valid manifest array permutation.
+         * @param role Original gate/up/down projection enum.
+         * @return Its unique original geometry and format.
+         * @throws std::invalid_argument For an absent, duplicate or invalid role.
+         */
+        [[nodiscard]] const MoEOverlayProjectionWeightManifest &projectionForRole(ExpertTierWeightProjection role) const
+        {
+            const MoEOverlayProjectionWeightManifest *result = nullptr;
+            for (const auto &entry : projections)
+                if (entry.projection == role)
+                {
+                    if (result || !entry.valid()) throw std::invalid_argument("Layer manifest has an invalid or duplicate projection role");
+                    result = &entry;
+                }
+            if (!result) throw std::invalid_argument("Layer manifest omits an original projection role");
+            return *result;
+        }
+
+        /** @brief Compare layer identity and all three physical projection contracts. */
+        bool operator==(const MoEOverlayLayerWeightManifest &other) const noexcept
+        {
+            return layer_idx == other.layer_idx &&
+                   projections == other.projections;
+        }
     };
 
     /**
@@ -81,9 +119,10 @@ namespace llaminar2
      * engine against this model-owned contract.
      *
      * @param model Parsed model tensor directory.
-     * @param num_layers Exact main-transformer layer count.
+     * @param num_layers Number of owned layers, including retained routed MTP banks.
      * @param num_experts Exact routed-expert count in every layer.
-     * @return One valid gate/up/down manifest per layer in layer order.
+     * @param first_model_layer First global model layer owned by this stage.
+     * @return Compact gate/up/down manifests retaining their global layer IDs.
      * @throws std::invalid_argument For absent/non-3D/unsupported expert weights,
      *         inconsistent expert counts, or device-kernel-incompatible shapes.
      */
@@ -91,7 +130,27 @@ namespace llaminar2
     buildMoEOverlayLayerWeightManifestFromGGUF(
         const GGUFModel &model,
         int num_layers,
-        int num_experts);
+        int num_experts,
+        int first_model_layer = 0);
+
+    /**
+     * @brief Resolve expert metadata through the original model/predictor source authority.
+     *
+     * A shared predictor stays in its separate immutable artifact. Main and
+     * sidecar expert parents retain global layer IDs and native formats; this
+     * builder never merges directories, loads payloads or drops routed sidecars.
+     *
+     * @param loader Immutable source-aware loader owning main and optional predictor.
+     * @param num_layers Exact owned routed interval, including real routed sidecars.
+     * @param num_experts Exact source expert count on every owned layer.
+     * @param first_model_layer First global identity in the compact routed interval.
+     * @return The same strict native gate/up/down contract as the single-directory builder.
+     * @throws std::invalid_argument For missing, unsupported or incompatible source metadata.
+     */
+    [[nodiscard]] std::vector<MoEOverlayLayerWeightManifest>
+    buildMoEOverlayLayerWeightManifestFromLoader(
+        const ModelLoader &loader, int num_layers, int num_experts,
+        int first_model_layer = 0);
 
     /** @brief Process-local evidence for the materialized residency fabric. */
     struct MoEOverlayPhysicalResidencyFabricStats
@@ -207,7 +266,7 @@ namespace llaminar2
      * are deliberately capacity-shaped for every catalogued execution format;
      * each arrival still receives its exact decoder and arithmetic-policy
      * identities.  CPU slots retain the exact model source identity and final
-     * NativeVNNI representation.
+     * NativeQuantised representation.
      *
      * Slot and engine ownership remain process-local. When a private remote
      * projection transport is supplied, the fabric composes those local slots
@@ -240,6 +299,8 @@ namespace llaminar2
             std::shared_ptr<MoEOverlayParticipantResidencyRegistry> registry;
             /** Exact epoch and owner map installed in @ref registry. */
             std::shared_ptr<const MoEOverlayResidencySnapshot> initial_snapshot;
+            /** Same immutable original capacity declaration; mandatory for local GPU creators, unnecessary for CPU-only pools. */
+            std::shared_ptr<const MoEOverlayPhysicalLaneDemandPlan> physical_gpu_lane_demand;
             /** Typed source of the terminal durable physical inventory. */
             MoEOverlayPhysicalInventoryAuthority inventory_authority =
                 MoEOverlayPhysicalInventoryAuthority::ParticipantRegistry;
@@ -250,7 +311,8 @@ namespace llaminar2
              * derive this contract from its live initial banks.  Distributed
              * composition supplies it explicitly when a process hosts an empty
              * receiving tier/layer whose only initial sources are remote.  Any
-             * supplied entry is authenticated against every local resident.
+             * supplied manifest must cover exactly the owned global stage
+             * interval, and every entry is authenticated against local residents.
              */
             std::vector<MoEOverlayLayerWeightManifest> layer_weight_manifest;
             /**
@@ -286,11 +348,25 @@ namespace llaminar2
              */
             std::size_t maximum_execution_streams = 1;
             /**
+             * Existing layer-local cycle cap resolved by original admission.
+             * Direct callers retain their prior uncapped layer policy; production
+             * supplies the same explicit limit used by the single lane BOM.
+             */
+            std::size_t maximum_cycles_per_layer = std::numeric_limits<std::size_t>::max();
+            /**
              * Collect exact device/host timing evidence on local transfer lanes.
              * Dynamic production enables this for economy certification;
              * static residency leaves timing events unmaterialized.
              */
             bool collect_economy_measurements = false;
+            /**
+             * Control which wave purposes record device timing events when
+             * `collect_economy_measurements` is true. Production sets this to
+             * `EconomyCalibrationOnly` so placement waves avoid ROCm timing-event
+             * synchronization stalls while retaining exact calibration timing.
+             */
+            MoEOverlayMigrationMeasurementScope economy_measurement_scope =
+                MoEOverlayMigrationMeasurementScope::AllWaves;
             /** Stable topology label attached to PerfStats evidence. */
             std::string perf_device;
         };
@@ -466,8 +542,22 @@ namespace llaminar2
          * @brief Common physical implementation after either authority validates.
          *
          * Every argument is transport identity or byte/slot work. Keeping the
-         * host transaction and device command wrappers outside this method
-         * prevents the shared data plane from acquiring a second policy input.
+         * device command wrapper outside this method prevents a second policy
+         * input. The optional original transaction is a borrowed authentication
+         * witness for unpublishable cohort shadow arrivals, never reconstructed
+         * placement or an additional movement policy.
+         * @param purpose Original placement, restoration or shadow-calibration intent.
+         * @param expected_epoch Exact installed source epoch.
+         * @param candidate_epoch Exact inactive destination epoch.
+         * @param execution_fingerprint Existing authenticated physical execution identity.
+         * @param migrations Original ordered logical edges.
+         * @param migration_cycles Original closed-cycle grouping.
+         * @param shadow_requirements Original every-destination-member slot bounds.
+         * @param candidate Original host snapshot, null for device commands.
+         * @param device_batch Original device-ledger command, null for host transactions.
+         * @param original_transaction Exact host transaction, null for device commands.
+         * @param local_destination_participants Original sorted local registry participants.
+         * @return Actual owned physical operations or a fenced failure prefix.
          */
         MoEOverlayParticipantPreparedTransfers preparePhysicalTransfers(
             MoEOverlayResidencyTransactionPurpose purpose,
@@ -479,7 +569,9 @@ namespace llaminar2
             const std::vector<MoEOverlayTierMigrationCycle> &migration_cycles,
             const std::vector<MoEOverlayTierShadowRequirement> &
                 shadow_requirements,
+            const MoEOverlayResidencySnapshot *candidate,
             const MoEOverlayDevicePhysicalMovementBatch *device_batch,
+            const MoEOverlayResidencyTransaction *original_transaction,
             const std::vector<int> &local_destination_participants);
 
         /** @brief Retain a completely materialized implementation. */

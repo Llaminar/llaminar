@@ -27,8 +27,34 @@ import urllib.request
 from typing import Iterable
 
 from generation_tokens import GenerationWorkload, TokenTrace, compare_tokens, _token_ids
-from generation_movement_ledger import MovementLedgerObserver, MovementRequirement
+from generation_movement_ledger import MovementLedgerObserver, MovementRequirement, _pipeline_entries
 from production_artifacts import write_json
+
+
+class GenerationWaitPolicy(str, Enum):
+    """Explicit lifetime authority; canonical CI remains a bounded sequence.
+
+    Local diagnostics may wait for natural completion without a generation
+    deadline. Readiness, operator cancellation and owned exceptional retirement
+    remain the outer lifecycle owner's responsibility.
+    """
+
+    CI_BOUNDED = "ci_bounded"
+    LOCAL_UNBOUNDED = "local_unbounded"
+
+    def deadline(self, started: float) -> float | None:
+        """Keep the existing 600-second CI allowance or declare no deadline."""
+        return started + 600 if self is GenerationWaitPolicy.CI_BOUNDED else None
+
+
+def generation_wait_remaining(deadline: float | None) -> float | None:
+    """Return an HTTP socket allowance, rejecting an expired finite sequence."""
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("generation request sequence exceeded the exact-cell watchdog")
+    return remaining
 
 
 class MTPPolicy(str, Enum):
@@ -37,6 +63,8 @@ class MTPPolicy(str, Enum):
     DEPTH1 = "depth_1"
     DEPTH2 = "depth_2"
     DEPTH3 = "depth_3"
+    DEPTH5 = "depth_5"
+    DEPTH6 = "depth_6"
     DEPTH15 = "depth_15"
     DYNAMIC = "dynamic"
 
@@ -134,6 +162,7 @@ def serial_workload_identity(record: dict) -> dict:
     """
     profile = generation_profile(record)
     return {"control_id": profile["serial_control_id"], "model": record["model"],
+            **({"shared_predictor": record["shared_predictor"]} if "shared_predictor" in record else {}),
             "context_length": record["runtime"]["context_length"],
             "max_tokens": profile["max_tokens"],
             "minimum_completion_tokens": profile["minimum_completion_tokens"],
@@ -237,6 +266,32 @@ def admit_expected_tokens(record: dict, document: dict) -> dict[str, TokenTrace]
     return traces
 
 
+def validate_prefix_movement_epochs(prefix: dict, schema: int) -> None:
+    """Validate each independent authority; a sibling cannot cover a stale epoch."""
+    names = ("admission_epoch_earliest", "admission_epoch_latest", "completion_movement_epoch")
+    if schema == 1:
+        if "movement_epochs" in prefix:
+            raise ValueError("scoped prefix epochs require runtime summary schema 2")
+        leaves = [prefix]
+    elif schema == 2:
+        envelope = prefix.get("movement_epochs")
+        if (any(name not in prefix or prefix[name] is not None for name in names)
+                or not isinstance(envelope, dict) or set(envelope) != {"schema", "stages"}
+                or type(envelope["schema"]) is not int or envelope["schema"] != 1):
+            raise ValueError("pipeline prefix epochs require exact scoped metadata")
+        leaves = [entry["epochs"] for entry in _pipeline_entries(envelope, "epochs")]
+        if any(set(leaf) != set(names) for leaf in leaves):
+            raise ValueError("pipeline prefix epoch fields are incomplete")
+    else:
+        raise ValueError("unsupported terminal runtime summary")
+    for leaf in leaves:
+        for name in names:
+            if type(leaf.get(name)) is not int or not 0 <= leaf[name] < 2**64:
+                raise ValueError("malformed terminal prefix counter: " + name)
+        if not leaf[names[0]] <= leaf[names[1]] <= leaf[names[2]]:
+            raise ValueError("terminal prefix epoch span is reversed")
+
+
 def validate_prefix_outcome(profile: dict, request: dict, response: dict, trace: TokenTrace,
                             previous: Iterable[TokenTrace]) -> None:
     """Prove the requested restore from the runner's completed outcome.
@@ -247,7 +302,7 @@ def validate_prefix_outcome(profile: dict, request: dict, response: dict, trace:
     epoch span is retained for diagnosis, not used to waive the requirement.
     """
     summary = response.get("runtime_summary")
-    if not isinstance(summary, dict) or type(summary.get("schema")) is not int or summary["schema"] != 1:
+    if not isinstance(summary, dict) or type(summary.get("schema")) is not int or summary["schema"] not in (1, 2):
         raise ValueError("missing or unsupported terminal runtime summary")
     prefix = summary.get("prefix_cache")
     if not isinstance(prefix, dict):
@@ -256,12 +311,10 @@ def validate_prefix_outcome(profile: dict, request: dict, response: dict, trace:
                  "terminal_hidden_restored", "mtp_state_restored", "hybrid_state_restored"):
         if type(prefix.get(name)) is not bool:
             raise ValueError("malformed terminal prefix flag: " + name)
-    for name in ("requested_tokens", "matched_tokens", "matched_blocks", "admission_epoch_earliest",
-                 "admission_epoch_latest", "completion_movement_epoch"):
+    for name in ("requested_tokens", "matched_tokens", "matched_blocks"):
         if type(prefix.get(name)) is not int or prefix[name] < 0:
             raise ValueError("malformed terminal prefix counter: " + name)
-    if not prefix["admission_epoch_earliest"] <= prefix["admission_epoch_latest"] <= prefix["completion_movement_epoch"]:
-        raise ValueError("terminal prefix epoch span is reversed")
+    validate_prefix_movement_epochs(prefix, summary["schema"])
     requested, matched = prefix["requested_tokens"], prefix["matched_tokens"]
     if (prefix["enabled"] is not True or prefix["bypassed"] is not False
             or prefix.get("bypass_reason") != "" or requested != len(trace.prompt) or matched > requested):
@@ -303,7 +356,7 @@ def validate_prefix_outcome(profile: dict, request: dict, response: dict, trace:
             raise ValueError("MTP full prefix request did not restore terminal hidden state")
 
 
-def post_completion(base_url: str, body: dict, timeout: float) -> dict:
+def post_completion(base_url: str, body: dict, timeout: float | None) -> dict:
     """Send exactly one public request; never retry or extend a short completion."""
     request = urllib.request.Request(base_url.rstrip("/") + "/v1/chat/completions",
         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
@@ -347,19 +400,23 @@ def validate_mtp_outcome(profile: dict, response: dict) -> None:
         raise ValueError("terminal MTP depth policy differs from the canonical cell")
     if dynamic and mtp["depth_policy_updates"] == 0:
         raise ValueError("dynamic MTP request did not observe a completed depth-policy update")
-    fixed_depths = {MTPPolicy.DEPTH1: 1, MTPPolicy.DEPTH2: 2, MTPPolicy.DEPTH3: 3, MTPPolicy.DEPTH15: 15}
+    fixed_depths = {MTPPolicy.DEPTH1: 1, MTPPolicy.DEPTH2: 2, MTPPolicy.DEPTH3: 3,
+                    MTPPolicy.DEPTH5: 5, MTPPolicy.DEPTH6: 6, MTPPolicy.DEPTH15: 15}
     if not dynamic and any(mtp[name] != fixed_depths[policy] for name in ("min_depth", "current_depth", "max_depth")):
         raise ValueError("fixed MTP request did not execute its named draft depth")
 
 
 def run_probes(record: dict, base_url: str, output: Path, expected: dict | None = None,
-               *, expected_tokens: dict | None = None) -> dict:
-    """Collect or compare an entire ordered workload within one bounded session.
+               *, expected_tokens: dict | None = None,
+               wait_policy: GenerationWaitPolicy = GenerationWaitPolicy.CI_BOUNDED) -> dict:
+    """Collect or compare one ordered workload under its explicit lifetime policy.
 
     All observations remain diagnostic until the outer campaign authenticates
     independent numerical provenance and full path/ledger evidence. Even a
     successful serial comparison cannot issue an image certificate here.
     """
+    if not isinstance(wait_policy, GenerationWaitPolicy):
+        raise ValueError("An explicit typed generation wait policy is required")
     profile = generation_profile(record)
     if expected is not None and expected_tokens is not None:
         raise ValueError("generation requires exactly one expected-token authority")
@@ -374,14 +431,12 @@ def run_probes(record: dict, base_url: str, output: Path, expected: dict | None 
               "certification_eligible": False, "repeatability_passed": False,
               "serial_comparison_passed": False if controls else None, "requests": []}
     started = time.monotonic()
-    deadline = started + 600
+    deadline = wait_policy.deadline(started)
     repeated = {}
     traces = []
     try:
         for request in profile["requests"]:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("generation request sequence exceeded the exact-cell watchdog")
+            remaining = generation_wait_remaining(deadline)
             before = time.monotonic()
             response = post_completion(base_url, request["body"], remaining)
             row = {"id": request["id"], "body": request["body"], "response": response,
@@ -427,13 +482,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--configuration", type=Path, required=True)
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--local-unbounded-generation", action="store_true",
+                        help="Local diagnostic only: natural generation has no deadline; CI default remains600s")
     expected = parser.add_mutually_exclusive_group()
     expected.add_argument("--control", type=Path)
     expected.add_argument("--expected-tokens", type=Path)
     args = parser.parse_args(argv)
     run_probes(json.loads(args.configuration.read_text()), args.base_url, args.output,
                json.loads(args.control.read_text()) if args.control else None,
-               expected_tokens=json.loads(args.expected_tokens.read_text()) if args.expected_tokens else None)
+               expected_tokens=json.loads(args.expected_tokens.read_text()) if args.expected_tokens else None,
+               wait_policy=(GenerationWaitPolicy.LOCAL_UNBOUNDED if args.local_unbounded_generation
+                            else GenerationWaitPolicy.CI_BOUNDED))
     return 0
 
 

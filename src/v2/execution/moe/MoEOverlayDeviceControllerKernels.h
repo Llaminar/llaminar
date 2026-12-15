@@ -11,6 +11,7 @@
 #pragma once
 
 #include "DeviceMoEOverlayEpochABI.h"
+#include "MoEOverlayDynamicPolicyWorkspace.h"
 #include "MoEOverlayDeviceControllerFabricABI.h"
 
 #include <cstddef>
@@ -28,6 +29,7 @@
 
 namespace llaminar2
 {
+    static_assert(MoEOverlayDynamicPolicyWorkspaceHeader::kPhases == kMoEOverlayDeviceControllerDemandPhaseCount);
     struct DeviceMoEExpertDescriptor;
     struct DeviceMoELayerRuntime;
 
@@ -79,6 +81,8 @@ namespace llaminar2
         CompleteEmptyDynamicDecision = 24u,
         /** Author cycles back to the immutable loader-prepared owner table. */
         AuthorPreparedContextRestore = 25u,
+        /** Pack exact member residency and original-root global selected demand. */
+        CollectRuntimeSnapshot = 26u,
     };
 
     /** Exact arithmetic result of adding one phase-pure observation window. */
@@ -129,6 +133,117 @@ namespace llaminar2
             phase_delta > maximum - selected_phase_count
                 ? maximum
                 : selected_phase_count + phase_delta;
+        return {
+            .updated_phase_count = updated,
+            .combined_count =
+                retained_other_phase_count > maximum - updated
+                    ? maximum
+                    : updated + retained_other_phase_count,
+        };
+    }
+
+    /** Fixed-point fractional precision (Q8 = x256) used by EWMA demand history. */
+    inline constexpr std::uint32_t kMoEOverlayDemandHistoryEwmaFracBits = 8u;
+
+    /**
+     * @brief Update one phase demand word using Q8 fixed-point EWMA or cumulative add.
+     *
+     * When @p historical_window_weight is zero, this reduces identically to
+     * @ref moeOverlayAccumulateDeviceDemandHistory so callers/tests selecting
+     * raw cumulative windows retain exact historical semantics.
+     *
+     * When @p historical_window_weight is positive (production EWMA-LFU, e.g.
+     * `3:1`), @p selected_phase_count is stored in Q8 fixed-point (`value * 256`).
+     * The new delta is scaled to Q8 before weighted blending so small counts
+     * (`delta == 1`) never truncate to zero under integer division while stale
+     * domain demand decays exponentially every wave. Overflow-safe quotient and
+     * remainder arithmetic guarantees exact results across the full uint64 range
+     * identically on CPU, CUDA, and ROCm.
+     */
+    LLAMINAR_MOE_CONTROLLER_HD MoEOverlayDeviceDemandHistoryUpdate
+    moeOverlayUpdateDeviceDemandHistoryEwma(
+        std::uint64_t selected_phase_count,
+        std::uint64_t retained_other_phase_count,
+        std::uint64_t phase_delta,
+        std::uint32_t historical_window_weight,
+        std::uint32_t current_window_weight) noexcept
+    {
+        if (selected_phase_count == 0u && phase_delta == 0u)
+        {
+            return {
+                .updated_phase_count = 0u,
+                .combined_count = retained_other_phase_count,
+            };
+        }
+        if (historical_window_weight == 0u || current_window_weight == 0u)
+        {
+            return moeOverlayAccumulateDeviceDemandHistory(
+                selected_phase_count,
+                retained_other_phase_count,
+                phase_delta);
+        }
+        constexpr std::uint64_t maximum = ~std::uint64_t{0};
+        const std::uint64_t w_hist = historical_window_weight;
+        const std::uint64_t w_curr = current_window_weight;
+        const std::uint64_t total_w = w_hist + w_curr;
+        const std::uint64_t delta_q8 =
+            phase_delta > (maximum >> kMoEOverlayDemandHistoryEwmaFracBits)
+                ? maximum
+                : (phase_delta << kMoEOverlayDemandHistoryEwmaFracBits);
+
+        std::uint64_t updated = 0u;
+        if ((total_w & (total_w - 1u)) == 0u)
+        {
+            // Bit-identical power-of-two specialization (e.g. default 3:1 -> 4)
+            // eliminating 5 software 64-bit divisions per expert per phase.
+            std::uint32_t shift = 0u;
+#if defined(__CUDA_ARCH__)
+            shift = static_cast<std::uint32_t>(
+                __ffsll(static_cast<long long>(total_w)) - 1);
+#elif defined(__GNUC__) || defined(__clang__)
+            shift = static_cast<std::uint32_t>(__builtin_ctzll(total_w));
+#else
+            std::uint64_t tmp = total_w;
+            while (tmp > 1u)
+            {
+                tmp >>= 1u;
+                ++shift;
+            }
+#endif
+            const std::uint64_t mask = total_w - 1u;
+            const std::uint64_t q_hist = selected_phase_count >> shift;
+            const std::uint64_t r_hist = selected_phase_count & mask;
+            const std::uint64_t q_curr = delta_q8 >> shift;
+            const std::uint64_t r_curr = delta_q8 & mask;
+            const std::uint64_t base = q_hist * w_hist + q_curr * w_curr;
+            const std::uint64_t p_hist = r_hist * w_hist;
+            const std::uint64_t p_curr = r_curr * w_curr;
+            const std::uint64_t rem_q = (p_hist >> shift) + (p_curr >> shift);
+            const std::uint64_t rem_r =
+                (p_hist & mask) + (p_curr & mask) + (total_w >> 1u);
+            const std::uint64_t carry = rem_q + (rem_r >> shift);
+            updated = carry > maximum - base ? maximum : base + carry;
+        }
+        else
+        {
+            const std::uint64_t q_hist = selected_phase_count / total_w;
+            const std::uint64_t r_hist = selected_phase_count - q_hist * total_w;
+            const std::uint64_t q_curr = delta_q8 / total_w;
+            const std::uint64_t r_curr = delta_q8 - q_curr * total_w;
+
+            const std::uint64_t base = q_hist * w_hist + q_curr * w_curr;
+            // Policy validation guarantees total_w <= UINT32_MAX, so r * w < 2^64.
+            const std::uint64_t p_hist = r_hist * w_hist;
+            const std::uint64_t p_curr = r_curr * w_curr;
+            const std::uint64_t q_ph = p_hist / total_w;
+            const std::uint64_t q_pc = p_curr / total_w;
+            const std::uint64_t rem_q = q_ph + q_pc;
+            const std::uint64_t rem_r =
+                (p_hist - q_ph * total_w) + (p_curr - q_pc * total_w) +
+                (total_w >> 1u);
+            const std::uint64_t carry = rem_q + (rem_r / total_w);
+            updated = carry > maximum - base ? maximum : base + carry;
+        }
         return {
             .updated_phase_count = updated,
             .combined_count =
@@ -217,9 +332,33 @@ namespace llaminar2
                    expert_count <=
                        kMoEOverlayDeviceControllerFabricMaxExperts &&
                    domain_participant_count > 0u &&
-                   domain_participant_count <=
-                       kMoEOverlayDeviceControllerFabricMaxParticipants &&
                    domain_participant_id < domain_participant_count;
+        }
+    };
+
+    /**
+     * @brief Original runtime source and optional device-owned selected-counter baseline.
+     * Only the immutable continuation-root participant consumes the baseline.
+     * Siblings publish one residency plane; they neither sample local execution
+     * counts nor manufacture empty demand planes.
+     */
+    struct MoEOverlayDeviceSnapshotBinding
+    {
+        DeviceMoELayerRuntime *runtime_layers = nullptr;
+        std::uint64_t *previous_selected_counts = nullptr;
+        std::uint32_t layer_count = 0u;
+        std::uint32_t expert_count = 0u;
+        std::uint32_t top_k = 0u;
+        std::uint32_t domain_participant_id = 0u;
+        std::uint32_t domain_participant_count = 0u;
+        /** @param other Another captured source. @return Exact pointer, baseline and geometry identity. */
+        LLAMINAR_MOE_CONTROLLER_HD bool operator==(const MoEOverlayDeviceSnapshotBinding &other) const noexcept = default;
+        /** @return Whether the immutable local runtime geometry is addressable. */
+        LLAMINAR_MOE_CONTROLLER_HD bool valid() const noexcept
+        {
+            return runtime_layers && layer_count && expert_count &&
+                expert_count <= kMoEOverlayDeviceControllerFabricMaxExperts && top_k && top_k <= expert_count &&
+                domain_participant_count && domain_participant_id < domain_participant_count;
         }
     };
 
@@ -251,6 +390,7 @@ namespace llaminar2
         const MoEOverlayDeviceControllerParticipantMetadata *participants =
             nullptr;
         const MoEOverlayDeviceControllerFabricGroupLayout *groups = nullptr;
+        const MoEOverlayDeviceControllerLogicalTargetMetadata *logical_targets = nullptr;
         MoEOverlayDeviceControllerSharedHeader *controller = nullptr;
         /** Shared exact-epoch barrier used only by continuation-group members. */
         MoEOverlayDeviceControllerInferenceEpochRecord *inference_epoch_record =
@@ -259,7 +399,7 @@ namespace llaminar2
         MoEOverlayDeviceMovementCommand *command_entries = nullptr;
         const std::uint64_t *payload_bytes_per_layer = nullptr;
         /** Immutable setup-time target for reusable-context restoration. */
-        const std::uint32_t *initial_owner_participants = nullptr;
+        const MoEOverlayRouteTarget *initial_route_targets = nullptr;
         /** Persistent leader-authored history; no host policy can address it. */
         std::uint64_t *demand_history = nullptr;
         /** Host-measured immutable costs acquired before device policy reads. */
@@ -269,6 +409,10 @@ namespace llaminar2
             nullptr;
         /** Sole device authority's committed-movement hysteresis history. */
         std::uint64_t *economy_last_moved = nullptr;
+        /** Leader-owned `[layer][(num_experts + 3) / 4]` packed 2-bit admission filter. */
+        std::uint8_t *admission_filter = nullptr;
+        /** Leader-owned `[layer]` observed-wave counters driving filter decay. */
+        std::uint32_t *admission_wave_counters = nullptr;
         MoEOverlayDeviceControllerGroupRecord *local_group = nullptr;
         MoEOverlayDeviceControllerTransportRecord *local_transport = nullptr;
         MoEOverlayDeviceControllerParticipantRecord *group_participant_records =
@@ -287,12 +431,13 @@ namespace llaminar2
         LLAMINAR_MOE_CONTROLLER_HD bool valid() const noexcept
         {
             return mapped_base != nullptr && mapped_bytes != 0u && layout &&
-                   participants && groups && controller &&
+                   participants && groups && logical_targets && controller &&
                    inference_epoch_record && command &&
                    command_entries && payload_bytes_per_layer &&
-                   initial_owner_participants &&
+                   initial_route_targets &&
                    demand_history && economy && economy_service_costs &&
                    economy_migration_costs && economy_last_moved &&
+                   admission_filter && admission_wave_counters &&
                    local_group &&
                    local_transport &&
                    group_participant_records && local_participant_record &&
@@ -359,6 +504,7 @@ namespace llaminar2
         std::uint32_t improvement_floor_rejected_cycles = 0u;
         std::uint32_t payoff_rejected_cycles = 0u;
         std::uint32_t residency_rejected_cycles = 0u;
+        std::uint32_t economy_flags = 0u;
 
         /** @return Whether the producer published a supported exact result. */
         LLAMINAR_MOE_CONTROLLER_HD bool valid() const noexcept
@@ -401,6 +547,38 @@ namespace llaminar2
         return value ^ (value >> 31u);
     }
 
+    /**
+     * @brief Preserve policy-authored cycle identity without changing command bytes.
+     * @param axis Original movement objective.
+     * @param cycle_id One-based durable cycle, or zero for transient actions.
+     * @return Fixed command flags, or invalid zero for an unknown axis or cycle overflow.
+     */
+    LLAMINAR_MOE_CONTROLLER_HD std::uint32_t moeOverlayMovementFlags(
+        MoEOverlayDeviceMovementAxis axis, std::uint32_t cycle_id) noexcept
+    {
+        // Out-of-range identities become invalid instead of aliasing an older
+        // admitted group. The physical count itself is never truncated.
+        const auto objective = static_cast<std::uint32_t>(axis);
+        return objective < 1u || objective > 3u ||
+                   cycle_id > (UINT32_MAX >> 2u)
+            ? 0u
+            : (cycle_id << 2u) | objective;
+    }
+
+    /** @return Exact authored objective, excluding the durable cycle identity. */
+    LLAMINAR_MOE_CONTROLLER_HD MoEOverlayDeviceMovementAxis moeOverlayMovementAxis(
+        std::uint32_t flags) noexcept
+    {
+        return static_cast<MoEOverlayDeviceMovementAxis>(flags & 3u);
+    }
+
+    /** @return One-based authored durable cycle; zero denotes transient work. */
+    LLAMINAR_MOE_CONTROLLER_HD std::uint32_t moeOverlayMovementCycle(
+        std::uint32_t flags) noexcept
+    {
+        return flags >> 2u;
+    }
+
     /** @return Whether one movement entry matches its immutable transaction. */
     LLAMINAR_MOE_CONTROLLER_HD bool moeOverlayMovementCommandValid(
         const MoEOverlayDeviceMovementCommand &entry,
@@ -413,7 +591,7 @@ namespace llaminar2
         std::uint64_t candidate_epoch) noexcept
     {
         const auto movement_axis =
-            static_cast<MoEOverlayDeviceMovementAxis>(entry.flags);
+            moeOverlayMovementAxis(entry.flags);
         const bool movement_axis_valid =
             movement_axis == MoEOverlayDeviceMovementAxis::TierResidency ||
             movement_axis ==
@@ -423,8 +601,11 @@ namespace llaminar2
             entry.version != kMoEOverlayDeviceMovementCommandVersion ||
             entry.ordinal != ordinal || entry.layer >= num_layers ||
             entry.expert >= num_experts ||
-            entry.source_participant >= participant_count ||
-            entry.destination_participant >= participant_count ||
+            entry.source_target.isAbsent() || entry.destination_target.isAbsent() ||
+            (entry.source_target.isWhole() &&
+             static_cast<std::uint32_t>(entry.source_target.word()) >= participant_count) ||
+            (entry.destination_target.isWhole() &&
+             static_cast<std::uint32_t>(entry.destination_target.word()) >= participant_count) ||
             !movement_axis_valid || entry.source_epoch != base_epoch ||
             entry.candidate_epoch != candidate_epoch)
         {
@@ -437,6 +618,13 @@ namespace llaminar2
                         DynamicPlacement ||
             kind == MoEOverlayDeviceControllerTransactionKind::
                         PreparedContextRestore;
+        // Transient LLEP retains its whole-resident contract. Durable commands
+        // carry one complete logical target at either end of a movement.
+        if (!durable_placement &&
+            (!entry.source_target.isWhole() || !entry.destination_target.isWhole()))
+            return false;
+        if ((moeOverlayMovementCycle(entry.flags) != 0u) != durable_placement)
+            return false;
         const bool physical_movement =
             op == MoEOverlayDeviceMovementOp::DurableMove ||
             op == MoEOverlayDeviceMovementOp::TransientArrival;
@@ -453,8 +641,7 @@ namespace llaminar2
                 movement_axis ==
                     MoEOverlayDeviceMovementAxis::ParticipantPlacement;
             return correct_kind && correct_axis &&
-                   entry.source_participant !=
-                       entry.destination_participant &&
+                   entry.source_target.word() != entry.destination_target.word() &&
                    entry.payload_slot == ordinal &&
                    entry.payload_bytes != 0u && entry.source_epoch != 0u &&
                    ((op == MoEOverlayDeviceMovementOp::DurableMove &&
@@ -469,7 +656,7 @@ namespace llaminar2
                op == MoEOverlayDeviceMovementOp::TransientAssignment &&
                movement_axis ==
                    MoEOverlayDeviceMovementAxis::ParticipantPlacement &&
-               entry.source_participant == entry.destination_participant &&
+               entry.source_target.word() == entry.destination_target.word() &&
                entry.payload_slot == kMoEOverlayDeviceInvalidSlot &&
                entry.payload_bytes == 0u && entry.source_epoch != 0u &&
                entry.candidate_epoch == entry.source_epoch;
@@ -481,11 +668,9 @@ namespace llaminar2
         const MoEOverlayDeviceMovementCommand &previous,
         const MoEOverlayDeviceMovementCommand &current) noexcept
     {
-        if (previous.destination_participant !=
-            current.destination_participant)
+        if (previous.destination_target.word() != current.destination_target.word())
         {
-            return previous.destination_participant <
-                   current.destination_participant;
+            return previous.destination_target.word() < current.destination_target.word();
         }
         if (previous.layer != current.layer)
             return previous.layer < current.layer;
@@ -515,7 +700,10 @@ namespace llaminar2
         MoEOverlayDeviceDemandPhase demand_phase =
             MoEOverlayDeviceDemandPhase::Invalid;
         MoEOverlayDeviceControllerPolicyResult *policy_result = nullptr;
+        /** Persistent sole-authority scratch; required only by the two policy authors. */
+        MoEOverlayDynamicPolicyWorkspaceBinding policy_workspace;
         MoEOverlayDeviceRuntimePublicationBinding runtime_publication;
+        MoEOverlayDeviceSnapshotBinding snapshot;
         MoEOverlayDeviceRetirementReadinessBinding retirement_readiness;
 
         /** @return Whether the action has every statically required binding. */
@@ -526,6 +714,8 @@ namespace llaminar2
             {
                 return false;
             }
+            if (action == MoEOverlayDeviceControllerAction::CollectRuntimeSnapshot)
+                return snapshot.valid();
             if (action ==
                 MoEOverlayDeviceControllerAction::BeginTransaction)
             {
@@ -550,14 +740,14 @@ namespace llaminar2
             if (action ==
                 MoEOverlayDeviceControllerAction::AuthorDynamicPolicy)
             {
-                return binding.authorityLeader() && policy_result != nullptr &&
+                return binding.authorityLeader() && policy_result != nullptr && policy_workspace.valid() &&
                        (demand_phase == MoEOverlayDeviceDemandPhase::Prefill ||
                         demand_phase == MoEOverlayDeviceDemandPhase::Decode);
             }
             if (action == MoEOverlayDeviceControllerAction::
                               AuthorPreparedContextRestore)
             {
-                return binding.authorityLeader() && policy_result != nullptr &&
+                return binding.authorityLeader() && policy_result != nullptr && policy_workspace.valid() &&
                        demand_phase == MoEOverlayDeviceDemandPhase::Invalid;
             }
             if (action ==

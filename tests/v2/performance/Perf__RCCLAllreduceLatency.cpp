@@ -18,14 +18,17 @@
  *   3. On-stream vs dedicated-stream allreduce
  *   4. Multi-allreduce pipelining (ncclGroupStart/End batching)
  *   5. Comparison to llaminar's actual allreduce path
+ *   6. Captured P4/H2560/M1 all-gather plus canonical ascending-rank FP32 sum
  *
- * **Target hardware**: AMD MI50 (gfx906) × 2-3, PCIe gen3
+ * **Target hardware**: AMD MI50 (gfx906), explicit two/four-device controls.
+ * Device admission uses the same configured RCCL dependency as production.
  *
  * @author GitHub Copilot
  * @date February 2026
  */
 
 #include <gtest/gtest.h>
+#include "../utils/PeerPushReplayValues.h"
 
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
@@ -40,6 +43,7 @@
 #include <numeric>
 #include <algorithm>
 #include <barrier>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -55,6 +59,17 @@
 
 // We use the dynamic loader consistent with the rest of the codebase
 #include "collective/backends/RCCLDynamicLoader.h"
+#include "kernels/common/ColumnShardAssemblyKernels.h"
+#include "kernels/common/TPRankOrderedReductionKernels.h"
+#include "collective/PeerPushReduction.h"
+#ifdef LLAMINAR_RCCL_NATIVE_REPLAY_OWNER
+#include "collective/LocalTPContext.h"
+#include "planning/CollectiveMemoryEstimator.h"
+#endif
+#include "collective/backends/ROCmPeerPushResources.h"
+#ifdef LLAMINAR_RCCL_NATIVE_REPLAY_OWNER
+#include "../utils/OriginalPeerPushReplayPlacement.h"
+#endif
 namespace rccl = llaminar2::rccl_dynamic;
 
 #define HIP_CHECK(call)                                                               \
@@ -167,6 +182,9 @@ namespace
     // Test Fixture
     // ============================================================================
 
+    /** @brief Keep unchanged-dependency timing separate from candidate replay qualification. */
+    enum class RankOrderedReplayMode { Functional, MixedPrefill, Abort, PairedTiming, ControlTiming, ControlProfile, FusedProfile };
+
     class Perf__RCCLAllreduceLatency : public ::testing::Test
     {
     protected:
@@ -184,6 +202,21 @@ namespace
         std::vector<rccl::ncclComm_t> comms_;
         int num_devices_ = 0;
         bool initialized_ = false;
+        bool inactive_owner_ = false; ///< Original discovery rank with no selected native participants.
+
+        /**
+         * @brief Share retained native-operation replay without mixing profiler candidates.
+         * @param mode Functional, unprofiled timing, or one explicit profiler arm.
+         * @param profileRows Positive exact row count for profiler modes; zero otherwise.
+         * @param tinyPush Select the retained peer-push kernel with its production storage owner.
+         */
+        void runRankOrderedReplay(RankOrderedReplayMode mode, int profileRows = 0, bool tinyPush = false);
+
+#ifdef LLAMINAR_RCCL_NATIVE_REPLAY_OWNER
+        /** @brief Capture, retire and reattach the native program under two real model PMAs. */
+        void replayOwnerReplacement(llaminar2::RankOrderedQuotePolicy quote_policy);
+#endif
+        static constexpr std::size_t ownerReplacementColumns = 33;
 
         // Maximum buffer size covers Ornith's canonical prefill publication:
         // 512 rows × (top-8 routes + four shared rank banks) × 2048 FP32.
@@ -193,17 +226,23 @@ namespace
         static constexpr size_t MAX_BUFFER_BYTES = 64 * 1024 * 1024;
         static constexpr size_t MAX_BUFFER_FLOATS = MAX_BUFFER_BYTES / sizeof(float);
 
+        /** @brief Admit native resources and select one immutable dependency per process. */
         void SetUp() override
         {
             // Detect available ROCm devices
             int device_count = 0;
             hipError_t err = hipGetDeviceCount(&device_count);
+#ifdef LLAMINAR_RCCL_NATIVE_REPLAY_OWNER
+            ASSERT_EQ(err, hipSuccess);
+            ASSERT_GE(device_count, 2) << "Selected peer-push qualification requires two ROCm devices";
+#else
             if (err != hipSuccess || device_count < 2)
             {
                 GTEST_SKIP() << "Need at least 2 ROCm GPUs for allreduce benchmark (found "
                              << device_count << ")";
                 return;
             }
+#endif
 
             // Keep the historical two-device default, while allowing a focused
             // topology measurement to include every participant in a larger
@@ -221,35 +260,60 @@ namespace
                 num_devices_ = static_cast<int>(parsed);
             }
 
+            const std::string_view test_name = ::testing::UnitTest::GetInstance()->current_test_info()->name();
+            const bool ownerReplacement = test_name == "PeerPushCapturedOwnerReplacement" ||
+                                          test_name == "PeerPushAutomaticOwnerReplacement";
+            devices_.resize(num_devices_);
+#ifdef LLAMINAR_RCCL_NATIVE_REPLAY_OWNER
+            // The integration owner discovers the original MPI world. Select
+            // a real complete peer group without changing that world's ranks,
+            // CPU binding or visible physical inventory.
+            const auto selected = llaminar2::test::originalPeerPushReplayDevices(
+                std::size_t(num_devices_), llaminar2::DeviceType::ROCm,
+                test_name == "PeerPushAutomaticOwnerReplacement" ? "gfx906" : "");
+            if (selected.empty())
+            {
+                inactive_owner_ = true;
+                devices_.clear();
+                return; // Idle original ranks remain represented through MPI shutdown.
+            }
+            ASSERT_EQ(selected.size(), std::size_t(num_devices_));
+            for (int i = 0; i < num_devices_; ++i) devices_[i].ordinal = selected[i];
+#else
+            for (int i = 0; i < num_devices_; ++i) devices_[i].ordinal = i;
+#endif
+
             // Print current NCCL environment for reference
             printCurrentNCCLEnv();
 
-            // Load RCCL
-            if (!rccl::isLoaded())
-            {
-                ASSERT_TRUE(rccl::load()) << "Failed to load RCCL: " << rccl::getLastError();
-            }
+            ASSERT_TRUE(rccl::load()) << "Failed to load RCCL: " << rccl::getLastError();
 
-            // Enable P2P access between devices
-            enableP2P();
+            if (!ownerReplacement)
+                ASSERT_NO_FATAL_FAILURE(enableP2P());
 
             // Allocate per-device resources
-            devices_.resize(num_devices_);
             for (int i = 0; i < num_devices_; ++i)
             {
-                devices_[i].ordinal = i;
-                HIP_CHECK(hipSetDevice(i));
-                HIP_CHECK(hipMalloc(&devices_[i].d_buffer, MAX_BUFFER_BYTES));
+                HIP_CHECK(hipSetDevice(devices_[i].ordinal));
+                HIP_CHECK(hipMalloc(&devices_[i].d_buffer, ownerReplacement ? (num_devices_ + 2) * ownerReplacementColumns * sizeof(float) : MAX_BUFFER_BYTES));
                 HIP_CHECK(hipStreamCreateWithFlags(&devices_[i].stream, hipStreamNonBlocking));
                 HIP_CHECK(hipEventCreateWithFlags(&devices_[i].start_event, hipEventDefault));
                 HIP_CHECK(hipEventCreateWithFlags(&devices_[i].stop_event, hipEventDefault));
 
+                if (ownerReplacement) continue; // This replay seeds only its exact host fixture inputs.
                 // Initialize buffer with device index (so allreduce produces known result)
                 std::vector<float> host_data(MAX_BUFFER_FLOATS, static_cast<float>(i + 1));
                 HIP_CHECK(hipMemcpy(devices_[i].d_buffer, host_data.data(),
                                     MAX_BUFFER_BYTES, hipMemcpyHostToDevice));
             }
 
+            // The owner-replacement fixture creates its communicator only
+            // through LocalTP, using the same original hardware discovery.
+            if (ownerReplacement)
+            {
+                initialized_ = true;
+                return;
+            }
             // Initialize RCCL communicators
             initRCCL();
 
@@ -333,16 +397,21 @@ namespace
         {
             for (int i = 0; i < num_devices_; ++i)
             {
-                HIP_CHECK(hipSetDevice(i));
+                ASSERT_EQ(hipSetDevice(devices_[i].ordinal), hipSuccess);
                 for (int j = 0; j < num_devices_; ++j)
                 {
                     if (i != j)
                     {
                         int can_access = 0;
-                        (void)hipDeviceCanAccessPeer(&can_access, i, j);
+                        ASSERT_EQ(hipDeviceCanAccessPeer(&can_access, devices_[i].ordinal, devices_[j].ordinal), hipSuccess);
+#ifdef LLAMINAR_RCCL_NATIVE_REPLAY_OWNER
+                        ASSERT_TRUE(can_access) << "Original peer capability changed before fixture materialization";
+#endif
                         if (can_access)
                         {
-                            (void)hipDeviceEnablePeerAccess(j, 0); // ignore already-enabled errors
+                            const auto result = hipDeviceEnablePeerAccess(devices_[j].ordinal, 0);
+                            ASSERT_TRUE(result == hipSuccess || result == hipErrorPeerAccessAlreadyEnabled);
+                            if (result == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
                         }
                         else
                         {
@@ -356,17 +425,12 @@ namespace
         void initRCCL()
         {
             comms_.resize(num_devices_);
-
-            rccl::ncclUniqueId unique_id;
-            RCCL_CHECK(rccl::ncclGetUniqueId(&unique_id));
-
-            RCCL_CHECK(rccl::ncclGroupStart());
-            for (int i = 0; i < num_devices_; ++i)
-            {
-                HIP_CHECK(hipSetDevice(devices_[i].ordinal));
-                RCCL_CHECK(rccl::ncclCommInitRank(&comms_[i], num_devices_, unique_id, i));
-            }
-            RCCL_CHECK(rccl::ncclGroupEnd());
+            std::vector<int> ordinals;
+            for (const auto &device : devices_) ordinals.push_back(device.ordinal);
+            // Match production's completed original local clique. Native cost
+            // policies authenticated by InitAll must also apply in this probe;
+            // several individually initialized ranks cannot certify that policy.
+            RCCL_CHECK(rccl::ncclCommInitAll(comms_.data(),num_devices_,ordinals.data()));
 
             // Sync all devices after init
             for (int i = 0; i < num_devices_; ++i)
@@ -1936,6 +2000,759 @@ namespace
                   << " us (p95 " << rooted.p95_us << " us)\n"
                   << "  route-slot allreduce: " << allreduce.median_us
                   << " us (p95 " << allreduce.p95_us << " us)\n";
+    }
+
+    /**
+     * @brief Measure the native captured messages used by projection MoE prefill.
+     *
+     * Each participant retains one graph with forty identical, out-of-place
+     * collectives. Inputs remain immutable, so every replay also has an exact
+     * numerical oracle; repeated sums must not overflow into infinity. Timing
+     * brackets the complete graph on device, with host joins only after every
+     * participant has been submitted. This distinguishes actual transport cost
+     * from the per-call host synchronization in the older latency probes.
+     *
+     * This is a diagnostic performance test, not a production certificate. The
+     * two message families reproduce the existing FP32 reduction and opaque
+     * byte-allgather ABIs without changing precision or selecting a transport.
+     * The 448/512-row pairs quantify the same payload with and without the
+     * inactive suffix of a partial prefill bucket. They are separate fixed-count
+     * graphs: they do not certify a device-counted collective implementation.
+     */
+    TEST_F(Perf__RCCLAllreduceLatency, CapturedProjectionPrefillMessages)
+    {
+        ASSERT_TRUE(initialized_);
+        enum class Operation { Sum, Gather, ScatterSum, PackedColumnScatterSum };
+        struct Message
+        {
+            const char *name;
+            Operation operation;
+            size_t send_bytes;
+        };
+        constexpr int kLayers = 40;
+        constexpr int kWarmup = 8;
+        constexpr int kSamples = 40;
+        const std::vector<Message> messages{
+            {"sum_fp32_64x2048", Operation::Sum, 64u * 2048u * sizeof(float)},
+            {"sum_fp32_512x2048", Operation::Sum, 512u * 2048u * sizeof(float)},
+            {"sum_fp32_448x2048", Operation::Sum, 448u * 2048u * sizeof(float)},
+            // Quantized down consumes 512 Q8 values and sixteen FP32 scales
+            // per route. This copies that existing representation losslessly.
+            {"gather_q8_512x8x512", Operation::Gather, 512u * 8u * (512u + 16u * sizeof(float))},
+            {"gather_columns_512x2048", Operation::Gather,
+             512u * 2048u * sizeof(float) / static_cast<size_t>(num_devices_)},
+            {"gather_columns_448x2048", Operation::Gather,
+             448u * 2048u * sizeof(float) / static_cast<size_t>(num_devices_)},
+            {"scatter_sum_fp32_64x2048", Operation::ScatterSum, 64u * 2048u * sizeof(float)},
+            {"scatter_sum_fp32_512x2048", Operation::ScatterSum, 512u * 2048u * sizeof(float)},
+            {"scatter_sum_fp32_448x2048", Operation::ScatterSum, 448u * 2048u * sizeof(float)},
+            {"pack_scatter_columns_fp32_64x2048", Operation::PackedColumnScatterSum, 64u * 2048u * sizeof(float)},
+            {"pack_scatter_columns_fp32_512x2048", Operation::PackedColumnScatterSum, 512u * 2048u * sizeof(float)},
+            {"pack_scatter_columns_fp32_448x2048", Operation::PackedColumnScatterSum, 448u * 2048u * sizeof(float)},
+        };
+
+        for (const auto &message : messages)
+        {
+            ASSERT_EQ(message.send_bytes % (num_devices_ * sizeof(float)), 0u);
+            const size_t receive_bytes = message.operation == Operation::Gather
+                ? message.send_bytes * num_devices_
+                : (message.operation == Operation::ScatterSum || message.operation == Operation::PackedColumnScatterSum)
+                    ? message.send_bytes / num_devices_ : message.send_bytes;
+            ASSERT_LE(message.send_bytes, MAX_BUFFER_BYTES / 2);
+            ASSERT_LE(receive_bytes, MAX_BUFFER_BYTES / 2);
+            ASSERT_EQ(message.send_bytes % sizeof(float), 0u);
+            // Three disjoint prefixes of the existing fixture allocation hold
+            // immutable source, rank-major pack scratch and the native result.
+            // Production will borrow graph-admitted banks with these lifetimes.
+            ASSERT_LE(message.send_bytes, MAX_BUFFER_BYTES / 4);
+            ASSERT_EQ(2048 % num_devices_, 0);
+
+            /** @brief Retire native graph handles before the fixture's streams/comms. */
+            struct CapturedLane
+            {
+                int device = -1;
+                hipGraph_t graph = nullptr;
+                hipGraphExec_t executable = nullptr;
+
+                /** @brief Restore the owning device even after a test assertion fails. */
+                ~CapturedLane()
+                {
+                    if (device < 0) return;
+                    HIP_CHECK(hipSetDevice(device));
+                    if (executable) HIP_CHECK(hipGraphExecDestroy(executable));
+                    if (graph) HIP_CHECK(hipGraphDestroy(graph));
+                }
+            };
+            std::vector<CapturedLane> lanes(static_cast<size_t>(num_devices_));
+            std::vector<hipError_t> hip_status(lanes.size(), hipSuccess);
+            std::vector<rccl::ncclResult_t> rccl_status(lanes.size(), rccl::ncclSuccess);
+            std::barrier entered(num_devices_), recorded(num_devices_);
+
+            // The ordinary fixture warmup modifies d_buffer in place. Restore
+            // finite, rank-distinct inputs outside all captures and timing.
+            for (int rank = 0; rank < num_devices_; ++rank)
+            {
+                auto &device = devices_[rank];
+                lanes[rank].device = device.ordinal;
+                std::vector<float> input(message.send_bytes / sizeof(float));
+                for (size_t element = 0; element < input.size(); ++element)
+                    input[element] = float((rank + 1) * 2048 + int(element % 1021) - 510);
+                ASSERT_EQ(hipSetDevice(device.ordinal), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(device.d_buffer, input.data(), message.send_bytes,
+                    hipMemcpyHostToDevice, device.stream), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(device.stream), hipSuccess);
+            }
+
+            std::vector<std::thread> builders;
+            for (int rank = 0; rank < num_devices_; ++rank)
+            {
+                builders.emplace_back([&, rank]
+                {
+                    auto &device = devices_[rank];
+                    hip_status[rank] = hipSetDevice(device.ordinal);
+                    if (hip_status[rank] == hipSuccess)
+                        hip_status[rank] = hipStreamBeginCapture(device.stream, hipStreamCaptureModeRelaxed);
+                    entered.arrive_and_wait();
+                    const bool capturing = hip_status[rank] == hipSuccess;
+                    auto *receive = device.d_buffer + MAX_BUFFER_FLOATS / 2;
+                    if (capturing)
+                    {
+                        for (int layer = 0; layer < kLayers; ++layer)
+                        {
+                            switch (message.operation)
+                            {
+                            case Operation::Sum:
+                                rccl_status[rank] = rccl::ncclAllReduce(device.d_buffer, receive,
+                                    message.send_bytes / sizeof(float), rccl::ncclFloat,
+                                    rccl::ncclSum, comms_[rank], device.stream);
+                                break;
+                            case Operation::Gather:
+                                rccl_status[rank] = rccl::ncclAllGather(device.d_buffer, receive,
+                                    message.send_bytes, rccl::ncclInt8, comms_[rank], device.stream);
+                                break;
+                            case Operation::ScatterSum:
+                                rccl_status[rank] = rccl::ncclReduceScatter(device.d_buffer, receive,
+                                    receive_bytes / sizeof(float), rccl::ncclFloat,
+                                    rccl::ncclSum, comms_[rank], device.stream);
+                                break;
+                            case Operation::PackedColumnScatterSum:
+                            {
+                                auto *packed = device.d_buffer + MAX_BUFFER_FLOATS / 4;
+                                const int rows = static_cast<int>(message.send_bytes / (2048u * sizeof(float)));
+                                // This transpose is its own inverse after
+                                // swapping rows/participants: [row,rank,col]
+                                // becomes [rank,row,col] for native scatter.
+                                if (!llaminar2::assembleColumnShardsFP32(
+                                        llaminar2::DeviceId::rocm(device.ordinal),
+                                        device.d_buffer, packed, num_devices_, rows,
+                                        2048 / num_devices_, device.stream))
+                                {
+                                    rccl_status[rank] = rccl::ncclInvalidArgument;
+                                    break;
+                                }
+                                rccl_status[rank] = rccl::ncclReduceScatter(packed, receive,
+                                    receive_bytes / sizeof(float), rccl::ncclFloat,
+                                    rccl::ncclSum, comms_[rank], device.stream);
+                                break;
+                            }
+                            }
+                            if (rccl_status[rank] != rccl::ncclSuccess) break;
+                        }
+                    }
+                    recorded.arrive_and_wait();
+                    if (capturing)
+                        hip_status[rank] = hipStreamEndCapture(device.stream, &lanes[rank].graph);
+                    if (hip_status[rank] == hipSuccess && rccl_status[rank] == rccl::ncclSuccess)
+                        hip_status[rank] = hipGraphInstantiate(&lanes[rank].executable,
+                            lanes[rank].graph, nullptr, nullptr, 0);
+                });
+            }
+            for (auto &builder : builders) builder.join();
+            for (int rank = 0; rank < num_devices_; ++rank)
+            {
+                ASSERT_EQ(hip_status[rank], hipSuccess) << message.name << " rank=" << rank;
+                ASSERT_EQ(rccl_status[rank], rccl::ncclSuccess) << message.name << " rank=" << rank;
+                ASSERT_NE(lanes[rank].executable, nullptr);
+            }
+
+            std::vector<double> samples;
+            for (int iteration = -kWarmup; iteration < kSamples; ++iteration)
+            {
+                for (int rank = 0; rank < num_devices_; ++rank)
+                {
+                    auto &device = devices_[rank];
+                    ASSERT_EQ(hipSetDevice(device.ordinal), hipSuccess);
+                    ASSERT_EQ(hipEventRecord(device.start_event, device.stream), hipSuccess);
+                    ASSERT_EQ(hipGraphLaunch(lanes[rank].executable, device.stream), hipSuccess);
+                    ASSERT_EQ(hipEventRecord(device.stop_event, device.stream), hipSuccess);
+                }
+                double slowest_us = 0;
+                for (int rank = 0; rank < num_devices_; ++rank)
+                {
+                    auto &device = devices_[rank];
+                    ASSERT_EQ(hipSetDevice(device.ordinal), hipSuccess);
+                    ASSERT_EQ(hipEventSynchronize(device.stop_event), hipSuccess);
+                    float elapsed_ms = 0;
+                    ASSERT_EQ(hipEventElapsedTime(&elapsed_ms, device.start_event, device.stop_event), hipSuccess);
+                    slowest_us = std::max(slowest_us, double(elapsed_ms) * 1000 / kLayers);
+                }
+                if (iteration >= 0) samples.push_back(slowest_us);
+            }
+
+            // Every element, including every allgather rank segment, has an
+            // exact finite oracle. Completion on one rank alone is not proof.
+            for (int rank = 0; rank < num_devices_; ++rank)
+            {
+                ASSERT_EQ(hipSetDevice(devices_[rank].ordinal), hipSuccess);
+                std::vector<float> result(receive_bytes / sizeof(float));
+                ASSERT_EQ(hipMemcpy(result.data(), devices_[rank].d_buffer + MAX_BUFFER_FLOATS / 2,
+                    receive_bytes, hipMemcpyDeviceToHost), hipSuccess);
+                for (size_t element = 0; element < result.size(); ++element)
+                {
+                    const size_t send_elements = message.send_bytes / sizeof(float);
+                    const size_t local_columns = 2048u / num_devices_;
+                    const size_t source_element = message.operation == Operation::PackedColumnScatterSum
+                        ? (element / local_columns) * 2048u + rank * local_columns + element % local_columns
+                        : message.operation == Operation::ScatterSum
+                            ? static_cast<size_t>(rank) * result.size() + element
+                            : element % send_elements;
+                    const int source_rank = static_cast<int>(element / send_elements);
+                    const int coordinate_value = int(source_element % 1021) - 510;
+                    // Exact small integers detect shuffled rows and the wrong
+                    // receive partition without making a native reduction-tree
+                    // rounding difference into a transport benchmark failure.
+                    const float expected = message.operation != Operation::Gather
+                        ? float(2048 * num_devices_ * (num_devices_ + 1) / 2 +
+                                num_devices_ * coordinate_value)
+                        : float((source_rank + 1) * 2048 + coordinate_value);
+                    ASSERT_EQ(result[element], expected) << message.name << " rank=" << rank << " element=" << element;
+                }
+            }
+            const auto timing = computeStats(samples, message.send_bytes, message.name);
+            std::printf("CAPTURED_PREFILL_COLLECTIVE,%s,participants=%d,send_bytes=%zu,receive_bytes=%zu,"
+                        "layers=%d,samples=%d,median_us=%.3f,p5_us=%.3f,p95_us=%.3f,exact=1\n",
+                message.name, num_devices_, message.send_bytes, receive_bytes,
+                kLayers, kSamples, timing.median_us, timing.p5_us, timing.p95_us);
+        }
+    }
+
+    /**
+     * @brief Time A1's exact P4/H2560/M1 byte gather and ascending-rank FP32 fold.
+     *
+     * Immutable inputs and distinct fold outputs prevent recurrent accumulation.
+     * Each retained graph contains 97 complete transactions; native events cover
+     * device execution, not a host enqueue loop. This synthetic control has no
+     * model, optional sidebands or claim of whole-model critical-path latency.
+     * Protocol selection remains the original RCCL planner and process environment.
+     */
+#include "RCCLRankOrderedReplay.inc"
+
+#ifdef LLAMINAR_RCCL_NATIVE_REPLAY_OWNER
+/** @test Two independent model PMAs reuse the same live RCCL clique after actual graph retirement. */
+TEST_F(Perf__RCCLAllreduceLatency, PeerPushCapturedOwnerReplacement)
+{
+    replayOwnerReplacement(llaminar2::RankOrderedQuotePolicy::ExplicitOnly);
+}
+
+/** @test The measured quartet uses the direct native graph without setting a transport diagnostic. */
+TEST_F(Perf__RCCLAllreduceLatency, PeerPushAutomaticOwnerReplacement)
+{
+    ASSERT_EQ(std::getenv("LLAMINAR_RCCL_RANK_ORDERED_PUSH"), nullptr);
+    replayOwnerReplacement(llaminar2::RankOrderedQuotePolicy::MeasuredDomain);
+}
+
+void Perf__RCCLAllreduceLatency::replayOwnerReplacement(llaminar2::RankOrderedQuotePolicy quote_policy)
+{
+    using namespace llaminar2;
+    if (inactive_owner_) return;
+    ASSERT_TRUE(initialized_);
+    ASSERT_EQ(devices_.size(), static_cast<size_t>(num_devices_));
+    const auto rank = test::originalPeerPushReplayWorldRank();
+    constexpr auto owner = PhysicalMemoryOwner::LocalCollective;
+    constexpr std::size_t columns = ownerReplacementColumns;
+    const auto bom = CollectiveMemoryEstimator::localTP(1, columns, CollectiveBackendType::RCCL);
+    std::vector<GlobalDeviceAddress> addresses;
+    for (const auto &d : devices_) addresses.push_back(GlobalDeviceAddress::rocm(d.ordinal));
+    std::vector<ncclLlaminarCompletionAuthority> previous;
+    std::shared_ptr<PhysicalMemoryAuthority> prior_memory;
+    for (int generation = 0; generation < 2; ++generation)
+    {
+        if (quote_policy == RankOrderedQuotePolicy::MeasuredDomain)
+        {
+            // Even after a prior generation releases its measured native communicator,
+            // a model without an admitted peer budget gets its own original transport.
+            const auto generic = createLocalTPContext(addresses, {}, CollectiveBackendType::RCCL);
+            ASSERT_FALSE(generic->hasRankOrderedPeerPush());
+            ASSERT_TRUE(generic->rankOrderedResources().empty());
+        }
+        auto tp = createLocalTPContext(addresses, {}, CollectiveBackendType::RCCL, quote_policy);
+        ASSERT_TRUE(tp->hasRankOrderedPeerPush());
+        const auto quote = tp->rankOrderedResources();
+        ASSERT_EQ(quote.size(), addresses.size());
+        PhysicalMemoryPlanBuilder plan;
+        std::size_t host = 0;
+        for (const auto &item : quote)
+        {
+            const auto bytes = item.device_bytes + bom.perDeviceBytes()
+                + CollectiveMemoryEstimator::nativePipelineBoundaryBytes(CollectiveBackendType::RCCL);
+            plan.add({rank, item.device, bytes, bytes}, owner, bytes);
+            host += item.hostBytes();
+        }
+        plan.add({rank, DeviceId::cpu(), host, host}, owner, host);
+        auto makeMemory = [&] {
+            return std::make_shared<PhysicalMemoryAuthority>(
+                std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(plan.build()), rank);
+        };
+        auto memory = makeMemory();
+        ASSERT_NE(memory, prior_memory);
+        ASSERT_TRUE(tp->reserveCollectiveResources(bom.backend_payload_capacity_bytes,
+            bom.fp16_scratch_elements, memory));
+        EXPECT_EQ(memory->reservedBytes(DeviceId::cpu(), owner), host);
+
+        // A new authority cannot replace the original while its attachment is live.
+        if (generation == 1)
+        {
+            auto foreign = makeMemory();
+            try
+            {
+                EXPECT_FALSE(tp->reserveCollectiveResources(bom.backend_payload_capacity_bytes,
+                    bom.fp16_scratch_elements, foreign));
+            }
+            catch (const std::logic_error &) {} // Closed by the earlier native control-word guard or attachment.
+            EXPECT_EQ(foreign->reservedBytes(DeviceId::cpu(), owner), 0u);
+        }
+
+        struct Executable
+        {
+            int ordinal;
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            ~Executable()
+            {
+                (void)hipSetDevice(ordinal);
+                if (exec) (void)hipGraphExecDestroy(exec);
+                if (graph) (void)hipGraphDestroy(graph);
+            }
+        };
+        std::vector<std::unique_ptr<Executable>> graphs;
+        for (std::size_t at = 0; at < devices_.size(); ++at)
+        {
+            const auto native = tp->nativeCompletionAuthority(at);
+            ASSERT_TRUE(native.valid());
+            const auto identity = native.binding();
+            if (generation == 0) previous.push_back(identity);
+            else
+            {
+                EXPECT_EQ(identity.abortFlag, previous[at].abortFlag);
+                EXPECT_EQ(identity.deviceCommunicator, previous[at].deviceCommunicator);
+            }
+
+            const auto &d = devices_[at];
+            auto graph = std::make_unique<Executable>();
+            graph->ordinal = d.ordinal;
+            ASSERT_EQ(hipSetDevice(d.ordinal), hipSuccess);
+            ASSERT_EQ(hipStreamBeginCapture(d.stream, hipStreamCaptureModeThreadLocal), hipSuccess);
+            const bool enqueued = tp->rankOrderedFP32OnStream(d.d_buffer, d.d_buffer + columns,
+                d.d_buffer, NativeCollectiveRows(DeviceRowRange::fullyActive(1), columns),
+                static_cast<int>(at), d.stream, "peer_attachment_lifecycle");
+            ASSERT_EQ(hipStreamEndCapture(d.stream, &graph->graph), hipSuccess);
+            ASSERT_TRUE(enqueued);
+            ASSERT_EQ(hipGraphInstantiate(&graph->exec, graph->graph, nullptr, nullptr, 0), hipSuccess);
+            graphs.push_back(std::move(graph));
+        }
+        for (int repeat = 0; repeat < 2; ++repeat)
+        {
+            const float base = static_cast<float>(generation * 10 + repeat * 3);
+            for (std::size_t at = 0; at < devices_.size(); ++at)
+            {
+                const auto &d = devices_[at];
+                std::array<float, columns> input;
+                input.fill(base + static_cast<float>(at));
+                ASSERT_EQ(hipSetDevice(d.ordinal), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(d.d_buffer, input.data(), sizeof(input),
+                    hipMemcpyHostToDevice, d.stream), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(d.stream), hipSuccess); // Fixture input ownership.
+                ASSERT_EQ(hipGraphLaunch(graphs[at]->exec, d.stream), hipSuccess);
+                ASSERT_EQ(hipEventRecord(d.stop_event, d.stream), hipSuccess);
+            }
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            for (const auto &d : devices_)
+            {
+                ASSERT_EQ(hipSetDevice(d.ordinal), hipSuccess);
+                auto status = hipEventQuery(d.stop_event);
+                while (status == hipErrorNotReady && std::chrono::steady_clock::now() < deadline)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    status = hipEventQuery(d.stop_event);
+                }
+                if (status != hipSuccess) tp->requestAbort();
+                ASSERT_EQ(status, hipSuccess);
+                std::array<float, columns> output;
+                ASSERT_EQ(hipMemcpy(output.data(), d.d_buffer, sizeof(output), hipMemcpyDeviceToHost), hipSuccess);
+                float expected = 0;
+                for (std::size_t at = 0; at < devices_.size(); ++at) expected += base + static_cast<float>(at);
+                for (const auto value : output) EXPECT_EQ(value, expected);
+            }
+        }
+        graphs.clear(); // Exact terminal events retired before final captured reader release.
+        tp.reset(); // The peer attachment retires, the original RCCL coordinator is pooled.
+        EXPECT_EQ(memory->reservedBytes(DeviceId::cpu(), owner), 0u);
+        for (const auto &item : quote) EXPECT_EQ(memory->reservedBytes(item.device, owner), 0u);
+        prior_memory = std::move(memory);
+    }
+}
+#endif
+
+
+    TEST_F(Perf__RCCLAllreduceLatency, A1CanonicalRankOrderP4H2560M1)
+    {
+        if (!initialized_) GTEST_SKIP();
+        if (num_devices_ != 4) GTEST_SKIP() << "Exact A1 selector requires LLAMINAR_RCCL_PERF_DEVICE_COUNT=4";
+        constexpr int width = 2560, transactions = 97, warmups = 5, samples = 31;
+        constexpr size_t bytes = width * sizeof(float);
+        /** @brief Retire captured native work before fixture streams and communicators. */
+        struct Lane
+        {
+            int device = -1;
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t executable = nullptr;
+            /** @brief Destroy each handle under its original device after completed samples. */
+            ~Lane()
+            {
+                if (device < 0) return;
+                (void)hipSetDevice(device);
+                if (executable) (void)hipGraphExecDestroy(executable);
+                if (graph) (void)hipGraphDestroy(graph);
+            }
+        };
+        std::vector<Lane> lanes(4);
+        std::array<std::vector<float>, 4> inputs;
+        std::vector<float> expected(width, 0.0f);
+        for (int rank = 0; rank < 4; ++rank)
+        {
+            lanes[rank].device = rank;
+            inputs[rank].resize(width);
+            for (int col = 0; col < width; ++col)
+            {
+                // Cancellation distinguishes ascending rank from common alternate trees.
+                const float values[]{16777216.0f, 1.0f, -16777216.0f, float(1 + col % 7)};
+                inputs[rank][col] = values[rank];
+                volatile float rounded = expected[col] + values[rank];
+                expected[col] = rounded;
+            }
+            ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(devices_[rank].d_buffer, inputs[rank].data(), bytes,
+                hipMemcpyHostToDevice, devices_[rank].stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(devices_[rank].stream), hipSuccess);
+        }
+        std::array<hipError_t, 4> status{};
+        std::array<rccl::ncclResult_t, 4> collective{};
+        std::array<bool, 4> fold{};
+        std::barrier entered(4), recorded(4);
+        std::vector<std::thread> builders;
+        for (int rank = 0; rank < 4; ++rank)
+            builders.emplace_back([&, rank] {
+                auto &d = devices_[rank];
+                status[rank] = hipSetDevice(rank);
+                if (status[rank] == hipSuccess)
+                    status[rank] = hipStreamBeginCapture(d.stream, hipStreamCaptureModeRelaxed);
+                const bool capturing = status[rank] == hipSuccess;
+                entered.arrive_and_wait();
+                collective[rank] = rccl::ncclSuccess;
+                fold[rank] = true;
+                const llaminar2::NativeCollectiveRows rows(
+                    llaminar2::DeviceRowRange::fullyActive(1), width);
+                if (capturing)
+                    for (int n = 0; n < transactions; ++n)
+                    {
+                        collective[rank] = rccl::nativeRows(llaminar2::NativeRowCollective::AllGather,
+                            d.d_buffer, d.d_buffer + width, rows, rccl::ncclFloat, rccl::ncclSum,
+                            nullptr, comms_[rank], d.stream);
+                        if (collective[rank] != rccl::ncclSuccess) break;
+                        fold[rank] = llaminar2::launchROCmTPRankOrderedSumFP32(
+                            d.d_buffer + width, d.d_buffer + 5 * width, size_t(width), 4, rank, d.stream);
+                        if (!fold[rank]) break;
+                    }
+                recorded.arrive_and_wait();
+                if (capturing) status[rank] = hipStreamEndCapture(d.stream, &lanes[rank].graph);
+                if (status[rank] == hipSuccess && collective[rank] == rccl::ncclSuccess && fold[rank])
+                    status[rank] = hipGraphInstantiate(&lanes[rank].executable, lanes[rank].graph, nullptr, nullptr, 0);
+            });
+        for (auto &thread : builders) thread.join();
+        for (int rank = 0; rank < 4; ++rank)
+        {
+            ASSERT_EQ(status[rank], hipSuccess);
+            ASSERT_EQ(collective[rank], rccl::ncclSuccess);
+            ASSERT_TRUE(fold[rank]); ASSERT_NE(lanes[rank].executable, nullptr);
+        }
+        std::vector<double> slowest;
+        for (int sample = -warmups; sample < samples; ++sample)
+        {
+            for (int rank = 0; rank < 4; ++rank)
+            {
+                auto &d = devices_[rank];
+                ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+                ASSERT_EQ(hipEventRecord(d.start_event, d.stream), hipSuccess);
+                ASSERT_EQ(hipGraphLaunch(lanes[rank].executable, d.stream), hipSuccess);
+                ASSERT_EQ(hipEventRecord(d.stop_event, d.stream), hipSuccess);
+            }
+            double maximum = 0;
+            for (int rank = 0; rank < 4; ++rank)
+            {
+                auto &d = devices_[rank];
+                ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+                ASSERT_EQ(hipEventSynchronize(d.stop_event), hipSuccess);
+                float ms = 0;
+                ASSERT_EQ(hipEventElapsedTime(&ms, d.start_event, d.stop_event), hipSuccess);
+                ASSERT_TRUE(std::isfinite(ms)); ASSERT_GT(ms, 0);
+                const double us = double(ms) * 1000 / transactions;
+                maximum = std::max(maximum, us);
+                if (sample >= 0)
+                    std::printf("A1_CANONICAL_SAMPLE,rank=%d,sample=%d,transactions=%d,us=%.9f,send_bytes=%zu,protocol_requested=%s\n",
+                        rank, sample, transactions, us, bytes, std::getenv("NCCL_PROTO") ? std::getenv("NCCL_PROTO") : "auto");
+            }
+            if (sample >= 0) slowest.push_back(maximum);
+        }
+        for (int rank = 0; rank < 4; ++rank)
+        {
+            ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+            std::vector<float> result(width), original(width), banks(4 * width);
+            ASSERT_EQ(hipMemcpy(result.data(), devices_[rank].d_buffer + 5 * width, bytes, hipMemcpyDeviceToHost), hipSuccess);
+            ASSERT_EQ(hipMemcpy(original.data(), devices_[rank].d_buffer, bytes, hipMemcpyDeviceToHost), hipSuccess);
+            ASSERT_EQ(hipMemcpy(banks.data(), devices_[rank].d_buffer + width, 4 * bytes, hipMemcpyDeviceToHost), hipSuccess);
+            ASSERT_EQ(std::memcmp(result.data(), expected.data(), bytes), 0) << "rank=" << rank;
+            ASSERT_EQ(std::memcmp(original.data(), inputs[rank].data(), bytes), 0);
+            for (int source = 0; source < 4; ++source)
+                ASSERT_EQ(std::memcmp(banks.data() + source * width, inputs[source].data(), bytes), 0);
+        }
+        const auto summary = computeStats(slowest, bytes, "A1 canonical synthetic no-sidebands");
+        std::printf("A1_CANONICAL_SUMMARY,participants=4,H=2560,M=1,transactions=%d,samples=%d,median_us=%.9f,p5_us=%.9f,p95_us=%.9f,exact=1,scope=synthetic_no_sidebands\n",
+            transactions, samples, summary.median_us, summary.p5_us, summary.p95_us);
+    }
+
+    /** @brief Separate diagnostic work classes without changing native collective arithmetic. */
+    enum class A1CanonicalAttributionMode { Complete, GatherOnly, FoldOnly };
+
+    /**
+     * @brief Attribute fixed-row gather/fold cost and host-launch arrival bias.
+     *
+     * Each setup-selected graph uses the existing four immutable input banks,
+     * original exact streams, communicators and rank-order fold. Modes/counts
+     * are diagnostic graph identities, never production dispatch alternatives.
+     * Native-event intervals include each participant's own host enqueue gap;
+     * host launch timestamps are not a device-clock or arrival-time calibration.
+     */
+    TEST_F(Perf__RCCLAllreduceLatency, A1CanonicalRankOrderAttributionP4H2560M1)
+    {
+        if (!initialized_) GTEST_SKIP();
+        if (num_devices_ != 4) GTEST_SKIP() << "Exact A1 attribution requires LLAMINAR_RCCL_PERF_DEVICE_COUNT=4";
+        constexpr int width = 2560, ranks = 4, warmups = 5, samples = 31;
+        constexpr size_t bytes = width * sizeof(float), guard_floats = 16;
+        // Preserve the original offsets: input, four gathered rank banks, sum.
+        constexpr size_t frame_floats = 6 * width + guard_floats;
+        constexpr size_t frame_bytes = frame_floats * sizeof(float);
+        static_assert(frame_bytes < MAX_BUFFER_BYTES);
+        constexpr float poison = -12345.0f;
+        const llaminar2::NativeCollectiveRows rows(
+            llaminar2::DeviceRowRange::fullyActive(1), width);
+        ASSERT_EQ(rows.bankElements(), size_t(width));
+        ASSERT_EQ(rows.rows().capacity(), 1);
+        ASSERT_EQ(rows.rows().countOwner(), nullptr);
+        ASSERT_EQ(rows.payloadReceipt(), nullptr);
+        std::array<std::vector<float>, ranks> inputs;
+        std::vector<float> banks(ranks * width), expected(width, 0.0f);
+        for (int rank = 0; rank < ranks; ++rank)
+        {
+            ASSERT_EQ(devices_[rank].ordinal, rank);
+            ASSERT_NE(devices_[rank].stream, nullptr);
+            ASSERT_NE(comms_[rank], nullptr);
+            inputs[rank].resize(width);
+            for (int col = 0; col < width; ++col)
+            {
+                const float values[]{16777216.0f, 1.0f, -16777216.0f, float(1 + col % 7)};
+                inputs[rank][col] = values[rank];
+                banks[rank * width + col] = values[rank];
+                // Force one FP32 rounding at each original ascending-rank add.
+                volatile float rounded = expected[col] + values[rank];
+                expected[col] = rounded;
+            }
+        }
+        /** @brief Retain native graphs until all successful sampled work has completed. */
+        struct Lane
+        {
+            int device = -1;
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t executable = nullptr;
+            /** @brief Destroy original graph handles before fixture stream/communicator retirement. */
+            ~Lane()
+            {
+                if (device < 0) return;
+                (void)hipSetDevice(device);
+                if (executable) (void)hipGraphExecDestroy(executable);
+                if (graph) (void)hipGraphDestroy(graph);
+            }
+        };
+        for (int transactions : {1, 97})
+            for (const auto mode : {A1CanonicalAttributionMode::Complete,
+                                   A1CanonicalAttributionMode::GatherOnly,
+                                   A1CanonicalAttributionMode::FoldOnly})
+            {
+                const bool gather = mode != A1CanonicalAttributionMode::FoldOnly;
+                const bool fold = mode != A1CanonicalAttributionMode::GatherOnly;
+                const char *name = mode == A1CanonicalAttributionMode::Complete ? "complete" :
+                    mode == A1CanonicalAttributionMode::GatherOnly ? "gather_only" : "fold_only";
+                SCOPED_TRACE(::testing::Message() << name << " transactions=" << transactions);
+                std::vector<Lane> lanes(ranks);
+                std::array<std::vector<float>, ranks> initial, terminal;
+                for (int rank = 0; rank < ranks; ++rank)
+                {
+                    lanes[rank].device = rank;
+                    initial[rank].assign(frame_floats, poison);
+                    std::copy(inputs[rank].begin(), inputs[rank].end(), initial[rank].begin());
+                    if (!gather)
+                        std::copy(banks.begin(), banks.end(), initial[rank].begin() + width);
+                    terminal[rank] = initial[rank];
+                    std::copy(banks.begin(), banks.end(), terminal[rank].begin() + width);
+                    if (fold)
+                        std::copy(expected.begin(), expected.end(), terminal[rank].begin() + 5 * width);
+                }
+                std::array<hipError_t, ranks> status{};
+                std::array<rccl::ncclResult_t, ranks> collective{};
+                std::array<bool, ranks> folded{};
+                std::barrier entered(ranks), recorded(ranks);
+                std::vector<std::thread> builders;
+                for (int rank = 0; rank < ranks; ++rank)
+                    builders.emplace_back([&, rank] {
+                        auto &d = devices_[rank];
+                        status[rank] = hipSetDevice(rank);
+                        if (status[rank] == hipSuccess)
+                            status[rank] = hipStreamBeginCapture(d.stream, hipStreamCaptureModeRelaxed);
+                        const bool capturing = status[rank] == hipSuccess;
+                        entered.arrive_and_wait();
+                        const bool admitted = std::all_of(status.begin(), status.end(),
+                            [](hipError_t value) { return value == hipSuccess; });
+                        collective[rank] = rccl::ncclSuccess;
+                        folded[rank] = true;
+                        if (admitted)
+                            for (int transaction = 0; transaction < transactions; ++transaction)
+                            {
+                                if (gather)
+                                    collective[rank] = rccl::nativeRows(llaminar2::NativeRowCollective::AllGather,
+                                        d.d_buffer, d.d_buffer + width, rows, rccl::ncclFloat, rccl::ncclSum,
+                                        nullptr, comms_[rank], d.stream);
+                                if (collective[rank] != rccl::ncclSuccess) break;
+                                if (fold)
+                                    folded[rank] = llaminar2::launchROCmTPRankOrderedSumFP32(
+                                        d.d_buffer + width, d.d_buffer + 5 * width,
+                                        size_t(width), ranks, rank, d.stream);
+                                if (!folded[rank]) break;
+                            }
+                        recorded.arrive_and_wait();
+                        if (capturing) status[rank] = hipStreamEndCapture(d.stream, &lanes[rank].graph);
+                        if (admitted && status[rank] == hipSuccess &&
+                            collective[rank] == rccl::ncclSuccess && folded[rank])
+                            status[rank] = hipGraphInstantiate(&lanes[rank].executable, lanes[rank].graph, nullptr, nullptr, 0);
+                    });
+                for (auto &thread : builders) thread.join();
+                for (int rank = 0; rank < ranks; ++rank)
+                {
+                    ASSERT_EQ(status[rank], hipSuccess);
+                    ASSERT_EQ(collective[rank], rccl::ncclSuccess);
+                    ASSERT_TRUE(folded[rank]); ASSERT_NE(lanes[rank].executable, nullptr);
+                    ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+                    size_t node_count = 0;
+                    ASSERT_EQ(hipGraphGetNodes(lanes[rank].graph,nullptr,&node_count),hipSuccess);
+                    std::vector<hipGraphNode_t> nodes(node_count);
+                    ASSERT_EQ(hipGraphGetNodes(lanes[rank].graph,nodes.data(),&node_count),hipSuccess);
+                    size_t kernels = 0;
+                    for (const auto node : nodes) {
+                        hipGraphNodeType type{};
+                        ASSERT_EQ(hipGraphNodeGetType(node,&type),hipSuccess);
+                        ASSERT_NE(type,hipGraphNodeTypeGraph) << "Attribution requires directly inspectable retained kernels";
+                        if (type == hipGraphNodeTypeKernel) ++kernels;
+                    }
+                    ASSERT_EQ(kernels,size_t(transactions)*(size_t(gather)+size_t(fold)));
+                    std::printf("A1_CANONICAL_ATTRIBUTION_GRAPH,mode=%s,rank=%d,transactions=%d,"
+                        "nodes=%zu,kernels=%zu,rows=1,elements_per_row=2560,receipt=unavailable_fixed_native_api\n",
+                        name,rank,transactions,node_count,kernels);
+                }
+                std::vector<double> slowest;
+                for (int sample = -warmups; sample < samples; ++sample)
+                {
+                    // Poison/reset outside event intervals, finish every setup
+                    // copy before any rank starts its measured graph. No count
+                    // or mutable model state is surfaced by this component.
+                    for (int rank = 0; rank < ranks; ++rank)
+                    {
+                        ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+                        ASSERT_EQ(hipMemcpyAsync(devices_[rank].d_buffer, initial[rank].data(), frame_bytes,
+                            hipMemcpyHostToDevice, devices_[rank].stream), hipSuccess);
+                    }
+                    for (int rank = 0; rank < ranks; ++rank)
+                    {
+                        ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+                        ASSERT_EQ(hipStreamSynchronize(devices_[rank].stream), hipSuccess);
+                    }
+                    const int rotation = (sample < 0 ? sample + warmups : sample) % ranks;
+                    std::array<long long, ranks> host_start_ns{}, host_end_ns{};
+                    for (int position = 0; position < ranks; ++position)
+                    {
+                        const int rank = (rotation + position) % ranks;
+                        auto &d = devices_[rank];
+                        ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+                        ASSERT_EQ(hipEventRecord(d.start_event, d.stream), hipSuccess);
+                        host_start_ns[rank] = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        ASSERT_EQ(hipGraphLaunch(lanes[rank].executable, d.stream), hipSuccess);
+                        host_end_ns[rank] = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+                        ASSERT_EQ(hipEventRecord(d.stop_event, d.stream), hipSuccess);
+                    }
+                    double maximum = 0;
+                    std::array<double, ranks> total_us{};
+                    // Join all four measured intervals before any diagnostic
+                    // D2H copy can perturb a still-running peer's event span.
+                    for (int rank = 0; rank < ranks; ++rank)
+                    {
+                        auto &d = devices_[rank];
+                        ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+                        ASSERT_EQ(hipEventSynchronize(d.stop_event), hipSuccess);
+                        float ms = 0;
+                        ASSERT_EQ(hipEventElapsedTime(&ms, d.start_event, d.stop_event), hipSuccess);
+                        ASSERT_TRUE(std::isfinite(ms)); ASSERT_GT(ms, 0);
+                        total_us[rank] = double(ms) * 1000;
+                        maximum = std::max(maximum, total_us[rank] / transactions);
+                    }
+                    for (int rank = 0; rank < ranks; ++rank)
+                    {
+                        auto &d = devices_[rank];
+                        ASSERT_EQ(hipSetDevice(rank), hipSuccess);
+                        std::vector<float> actual(frame_floats);
+                        ASSERT_EQ(hipMemcpy(actual.data(), d.d_buffer, frame_bytes, hipMemcpyDeviceToHost), hipSuccess);
+                        ASSERT_EQ(std::memcmp(actual.data(), terminal[rank].data(), frame_bytes), 0)
+                            << "source/rank-bank/output/guard mismatch rank=" << rank;
+                        std::printf("A1_CANONICAL_ATTRIBUTION_SAMPLE,mode=%s,rank=%d,sample=%d,warmup=%d,transactions=%d,"
+                            "rotation=%d,launch_position=%d,total_us=%.9f,us=%.9f,host_launch_start_ns=%lld,"
+                            "host_launch_end_ns=%lld,logical_send_bytes=%zu,logical_receive_bytes=%zu,"
+                            "native_link_byte_receipt=unavailable,protocol_requested=%s,exact=1\n",
+                            name, rank, sample, sample < 0 ? 1 : 0, transactions, rotation,
+                            (rank - rotation + ranks) % ranks, total_us[rank], total_us[rank] / transactions,
+                            host_start_ns[rank], host_end_ns[rank], gather ? bytes : size_t(0),
+                            gather ? ranks * bytes : size_t(0),
+                            std::getenv("NCCL_PROTO") ? std::getenv("NCCL_PROTO") : "auto");
+                    }
+                    std::fflush(stdout);
+                    if (sample >= 0) slowest.push_back(maximum);
+                }
+                ASSERT_EQ(slowest.size(),size_t(samples));
+                const auto summary = computeStats(slowest, gather ? bytes : 0,
+                    std::string("A1 attribution ") + name);
+                std::printf("A1_CANONICAL_ATTRIBUTION_SUMMARY,mode=%s,participants=4,H=2560,M=1,transactions=%d,"
+                    "samples=%d,median_us=%.9f,p5_us=%.9f,p95_us=%.9f,exact=1,"
+                    "scope=synthetic_no_sidebands_arrival_inclusive,production_change=0\n",
+                    name, transactions, samples, summary.median_us, summary.p5_us, summary.p95_us);
+                std::fflush(stdout);
+            }
     }
 
     // ============================================================================

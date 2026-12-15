@@ -14,6 +14,7 @@
 #include "loaders/gpu_pipeline/PinnedRingBuffer.h"
 #include "loaders/gpu_pipeline/DeviceLoadPipeline.h"
 #include "planning/PhysicalMemoryAuthority.h"
+#include "loaders/gpu_pipeline/ReleasedWeightLoadStaging.h"
 
 #include <array>
 #include <memory>
@@ -82,6 +83,8 @@ namespace llaminar2
         struct DeviceContext
         {
             int device_id = -1;
+            size_t resolved_staging_slot_bytes = 0u; ///< Original bounded slot, retained after drain.
+            std::shared_ptr<const void> released_staging_identity; ///< Revoked by new allocation/release.
             std::unique_ptr<WeightVRAMPool> pool;
             std::unique_ptr<PinnedRingBuffer> pinned_ring;
             std::vector<WeightJob> pending_jobs;
@@ -110,8 +113,10 @@ namespace llaminar2
         void planWeight(int device_id, const std::string &name,
                         int N, int K, int payload_bytes_per_block,
                         bool is_asymmetric, bool has_emins,
+                        NativeQuantisedScalePlaneWidth scale_plane,
                         size_t raw_gguf_bytes,
-                        WeightVRAMPool::ContiguousAlias alias = {0});
+                        WeightVRAMPool::ContiguousAlias alias = {0},
+                        std::optional<WeightVRAMPool::SuperblockCodedMetadata> coded = std::nullopt);
 
         /**
          * @brief Plan one weight against an explicit physical owner line.
@@ -129,9 +134,11 @@ namespace llaminar2
             int payload_bytes_per_block,
             bool is_asymmetric,
             bool has_emins,
+            NativeQuantisedScalePlaneWidth scale_plane,
             size_t raw_gguf_bytes,
             PhysicalMemoryOwner owner,
-            WeightVRAMPool::ContiguousAlias alias = {0});
+            WeightVRAMPool::ContiguousAlias alias = {0},
+            std::optional<WeightVRAMPool::SuperblockCodedMetadata> coded = std::nullopt);
 
         /// Plan a raw (floating-point) weight for a specific device. No repack needed.
         void planRawWeight(int device_id, const std::string &name, int N, int K, size_t raw_bytes);
@@ -192,6 +199,13 @@ namespace llaminar2
 
         /// Release temporary staging regions after loading completes.
         void finalize();
+
+        /** @brief Obtain exact ordinary-loader staging geometry only after its claims drain.
+         * @param device_id Exact managed GPU ordinal.
+         * @return Immutable receipt; no allocation or capacity decision is performed.
+         * @throws std::logic_error For absent/unfinalized staging or nonproduction ownership.
+         */
+        [[nodiscard]] ReleasedWeightLoadStaging releasedWeightLoadStaging(int device_id) const;
 
         /// Release all resources.
         void release();

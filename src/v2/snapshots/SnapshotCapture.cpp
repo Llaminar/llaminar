@@ -12,23 +12,239 @@
  * prefill additionally retains each live bucket under an explicit context and
  * joins sequence-shaped values back into one full-prompt checkpoint only after
  * all chunks have published their diagnostic copies.
+ * Projection-distributed experts publish per-route output-column shards at
+ * the down producer and complete folded rows at the assembly producer; their
+ * typed publication contracts prevent the ordinary expert-sum interpretation.
+ *
+ * HC injection logits, updated trunks and next-branch normalization have exact
+ * producer/output identities. Fused normalization publishes its distinct 4H
+ * result only when that descriptor exists; H-wide residual reads stay separate.
+ *
+ * Named router outputs drive both semantic publication and singleton descriptor
+ * selection, keeping unrequested probability buffers out of retained arenas.
  *
  * Extracted from DeviceGraphOrchestrator.h (Phase 2 of DGO refactor).
  */
 
 #include "SnapshotCapture.h"
+#include "../tensors/SIMDHelpers.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 namespace llaminar2
 {
     namespace
     {
+        /**
+         * @brief Resolve the one semantic value owned by a named router output.
+         * @param name Unqualified routing producer or selected-route publisher.
+         * @param output Actual output descriptor name, including singleton views.
+         * @return Its canonical key, or an empty string for an unrelated output.
+         *
+         * Graph capture asks about each output separately before arena binding.
+         * Advertising all router values for one descriptor would retain unused
+         * probability storage whose TP row ownership changes below M512, making
+         * smaller alternatives exceed the already-captured shared arena.
+         */
+        std::string routingSnapshotOutputKey(
+            const std::string &name, const std::string_view output)
+        {
+            const auto position = name.find("_moe_routing");
+            if (position == std::string::npos)
+                return {};
+            const std::string prefix = name.substr(0, position);
+            if (output == "router_logits" || output == "logits")
+                return prefix + "_MOE_ROUTER_OUTPUT";
+            if (output == "routing_indices" || output == "indices" ||
+                output == "output_indices_tensor")
+                return prefix + "_MOE_ROUTING_INDICES";
+            if (output == "routing_weights" || output == "weights" ||
+                output == "output_weights_tensor")
+                return prefix + "_MOE_ROUTING_WEIGHTS";
+            return {};
+        }
+
+        /**
+         * @brief Resolve exact HC producers without residual/projection substring collisions.
+         * @param name Concrete unqualified graph producer, retaining layer or predictor identity.
+         * @param output Actual output name; empty enumerates possible producer outputs.
+         * @return No value for another producer, otherwise only owned semantic keys.
+         * @details Injection C is four logits, residual output is 4H, and the next
+         * FFN branch norm is 4H. A fused write may expose both latter outputs;
+         * its potential inventory never invents a missing normalized descriptor.
+         */
+        std::optional<std::vector<std::string>> hyperconnectionSnapshotOutputKeys(
+            const std::string &name,std::string_view output)
+        {
+            const auto one=[&](std::string_view suffix,std::string_view operand,
+                std::initializer_list<std::string_view> semantics)
+                ->std::optional<std::vector<std::string>> {
+                if(!name.ends_with(suffix))return std::nullopt;
+                std::vector<std::string> keys;
+                if(output.empty() || output==operand)
+                {
+                    const auto prefix=name.substr(0,name.size()-suffix.size());
+                    for(const auto semantic:semantics)keys.push_back(prefix+std::string(semantic));
+                }
+                return keys;
+            };
+            if(auto keys=one("_hc_attn_write_projection","C",{"_HC_ATTN_WRITE_LOGITS"}))return keys;
+            if(auto keys=one("_hc_ffn_write_projection","C",{"_HC_FFN_WRITE_LOGITS"}))return keys;
+            if(auto keys=one("_hc_attn_branch_norm","output",{"_GR_NORM"}))return keys;
+            if(auto keys=one("_hc_ffn_branch_norm","output",{"_HC_FFN_BRANCH_NORM"}))return keys;
+            constexpr std::string_view write="_hc_attn_write";
+            if(name.ends_with(write))
+            {
+                const auto prefix=name.substr(0,name.size()-write.size());
+                std::vector<std::string> keys;
+                if(output.empty() || output=="output")
+                {
+                    keys.push_back(prefix+"_GR_WRITE");
+                    keys.push_back(prefix+"_ATTENTION_RESIDUAL");
+                }
+                if(output.empty() || output=="normalized")keys.push_back(prefix+"_HC_FFN_BRANCH_NORM");
+                return keys;
+            }
+            return one("_hc_ffn_write","output",{"_FFN_RESIDUAL"});
+        }
+
+        /**
+         * @brief Name Flash Next values by their exact producing operation and output.
+         * @param name Unqualified graph node, retaining its layer or predictor namespace.
+         * @param output Named output; an empty name enumerates all possible semantic keys.
+         * @return No value for other operations, otherwise only this producer's keys.
+         *
+         * Indexer scratch and counters are not mathematical checkpoints. Naming
+         * its outputs separately prevents filtered capture from retaining the
+         * entire score workspace or publishing a pool as a query tensor.
+         */
+        std::optional<std::vector<std::string>> flashNextSnapshotOutputKeys(
+            const std::string &name, std::string_view output)
+        {
+            if(auto keys=hyperconnectionSnapshotOutputKeys(name,output))return keys;
+            const auto one = [&](std::string_view suffix, std::string_view operand,
+                                 std::initializer_list<std::string_view> semantics)
+                -> std::optional<std::vector<std::string>>
+            {
+                if (!name.ends_with(suffix)) return std::nullopt;
+                std::vector<std::string> keys;
+                if (output.empty() || output == operand)
+                {
+                    const auto prefix = name.substr(0, name.size() - suffix.size());
+                    for (const auto semantic : semantics)
+                        keys.push_back(prefix + std::string(semantic));
+                }
+                return keys;
+            };
+            // A prepared GDN composite retains two mathematical outputs.
+            // Ordinary separate projections expose only C, so actual-output
+            // filtering never invents a normalized payload on that program.
+            constexpr std::string_view gdn_projection="_gdn_out_proj";
+            if(name.ends_with(gdn_projection)) {
+                const auto prefix=name.substr(0,name.size()-gdn_projection.size());
+                std::vector<std::string> keys;
+                if(output.empty()||output=="C")keys.push_back(prefix+"_ATTENTION_OUTPUT");
+                if(output.empty()||output=="normalized")keys.push_back(prefix+"_GDN_NORM_GATE_OUTPUT");
+                return keys;
+            }
+            if (auto keys = one("_qsa_query_proj", "C", {"_QSA_INDEXER_RAW_QUERY"})) return keys;
+            constexpr std::string_view indexer = "_qsa_indexer";
+            if (!name.ends_with(indexer)) return std::nullopt;
+            const auto prefix = name.substr(0, name.size() - indexer.size());
+            std::vector<std::string> keys;
+            for (const auto &[operand, semantic] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+                     {"prepared_query", "_QSA_INDEXER_QUERY"},
+                     {"pooled_keys", "_QSA_INDEXER_POOLED_KEYS"},
+                     {"selected", "_QSA_SELECTED_INDICES"}})
+                if (output.empty() || output == operand)
+                    keys.push_back(prefix + std::string(semantic));
+            return keys;
+        }
+
+        /** @brief Exact graph grammar for the two residual-normalization producers. */
+        enum class NormSnapshotKind { Attention, FeedForward };
+
+        /** @brief Parsed stage identity; a model-layer index never means MTP depth. */
+        struct NormSnapshotProducer
+        {
+            NormSnapshotKind kind;
+            std::string prefix;
+            std::optional<int> layer;
+        };
+
+        /** @brief Parse an exact norm suffix and its optional main-layer index.
+         * @param name Unqualified node; transaction contexts are handled by callers.
+         * @return Producer identity, or no value for an unrelated graph node.
+         *
+         * MTP prefixes such as MTP2 name a predictor depth. Preserve that
+         * namespace, but never decrement its depth to invent another predictor.
+         */
+        std::optional<NormSnapshotProducer> normSnapshotProducer(const std::string &name)
+        {
+            constexpr std::string_view attention = "_attn_norm";
+            constexpr std::string_view ffn = "_ffn_norm";
+            const auto kind = name.ends_with(ffn) ? NormSnapshotKind::FeedForward
+                                                 : NormSnapshotKind::Attention;
+            const auto suffix = kind == NormSnapshotKind::FeedForward ? ffn : attention;
+            if (!name.ends_with(suffix)) return std::nullopt;
+            NormSnapshotProducer producer{kind, name.substr(0, name.size() - suffix.size()), {}};
+            if (producer.prefix.starts_with("layer"))
+            {
+                const auto digits = std::string_view(producer.prefix).substr(5);
+                int layer = -1;
+                const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), layer);
+                const bool decimal = !digits.empty() && std::all_of(
+                    digits.begin(), digits.end(), [](char digit) { return digit >= '0' && digit <= '9'; });
+                if (decimal && (digits.size() == 1 || digits.front() != '0') &&
+                    parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size() && layer >= 0)
+                    producer.layer = layer;
+            }
+            return producer;
+        }
+
+        /** @brief Resolve semantic keys from one actual named normalization output.
+         * @param name Unqualified graph producer name.
+         * @param output Actual name, including singleton descriptor-filtered views.
+         * @return Only keys owned by this output; no positional or shape inference.
+         */
+        std::vector<std::string> normSnapshotOutputKeys(
+            const std::string &name, const std::string_view output)
+        {
+            const auto producer = normSnapshotProducer(name);
+            if (!producer) return {};
+            const auto normalized = SnapshotCapture::convertStageNameToSnapshotKey(name);
+            if (output == "branch_read")
+            {
+                std::vector<std::string> keys{normalized};
+                if (producer->kind == NormSnapshotKind::Attention)
+                    keys.push_back(producer->prefix + "_GR_READ");
+                return keys;
+            }
+            if (output == "norm_output" || output == "output") return {normalized};
+            if (output != "residual_out") return {};
+            std::vector<std::string> keys{normalized + "_RESIDUAL_OUT"};
+            if (producer->kind == NormSnapshotKind::FeedForward)
+            {
+                // The same producer just performed this layer's attention add.
+                if (producer->layer)
+                    keys.push_back(producer->prefix + "_ATTENTION_RESIDUAL");
+            }
+            else if (producer->layer && *producer->layer > 0)
+            {
+                // The next main layer's fused attention norm materializes the
+                // preceding layer's complete FFN residual without new arithmetic.
+                keys.push_back("layer" + std::to_string(*producer->layer - 1) + "_FFN_RESIDUAL");
+            }
+            return keys;
+        }
+
         /**
          * @brief Row ownership used when rebuilding a segmented prefill snapshot.
          *
@@ -68,11 +284,14 @@ namespace llaminar2
             const StoredSnapshot &first,
             const size_t first_logical_rows) noexcept
         {
+            if(first.semantic_axis==SnapshotSemanticAxis::StatePrefixRows)
+                return PrefillSnapshotSequenceLayout::Terminal;
             constexpr std::string_view kRouteContributions =
                 "_MOE_ROUTE_CONTRIBUTIONS";
             if (hasSemanticSuffix(
                     semantic_key,
-                    kRouteContributions))
+                    kRouteContributions) || hasSemanticSuffix(semantic_key, "_MOE_LOCAL_ROUTE_CONTRIBUTIONS") ||
+                semantic_key.find("_MOE_OVERLAY_ROUTE_CONTRIBUTIONS_") != std::string::npos)
             {
                 return PrefillSnapshotSequenceLayout::PackedRouteRows;
             }
@@ -90,17 +309,13 @@ namespace llaminar2
         {
             constexpr std::string_view kRouteContributions =
                 "_MOE_ROUTE_CONTRIBUTIONS";
-            if (!hasSemanticSuffix(
-                    semantic_key,
-                    kRouteContributions))
-            {
-                return {};
-            }
-            return semantic_key.substr(
-                       0,
-                       semantic_key.size() -
-                       kRouteContributions.size()) +
-                   "_MOE_ROUTING_INDICES";
+            const auto target = semantic_key.find("_MOE_OVERLAY_ROUTE_CONTRIBUTIONS_");
+            if (target != std::string::npos)
+                return semantic_key.substr(0, target) + "_MOE_ROUTING_INDICES";
+            const std::string_view local = "_MOE_LOCAL_ROUTE_CONTRIBUTIONS";
+            const auto suffix = hasSemanticSuffix(semantic_key, local) ? local : kRouteContributions;
+            if (!hasSemanticSuffix(semantic_key, suffix)) return {};
+            return semantic_key.substr(0, semantic_key.size() - suffix.size()) + "_MOE_ROUTING_INDICES";
         }
 
         std::string snapshotContextPrefix(const std::string &context)
@@ -194,6 +409,20 @@ namespace llaminar2
                    snapshotContextPrefix(participant);
         }
 
+        /** @brief Name an exact per-target canonical route bank, never its reduced expert row. */
+        std::string overlayTicketRouteSnapshotKey(const std::string &stage_name)
+        {
+            for (const auto marker : {std::string_view("_moe_overlay_canonical_ticket_consume_"),
+                                      std::string_view("_moe_overlay_ticket_consume_")})
+            {
+                const auto position = stage_name.find(marker);
+                if (position != std::string::npos && position && position + marker.size() < stage_name.size())
+                    return stage_name.substr(0, position) + "_MOE_OVERLAY_ROUTE_CONTRIBUTIONS_" +
+                        snapshotContextPrefix(stage_name.substr(position + marker.size()));
+            }
+            return {};
+        }
+
         /**
          * @brief Resolve the model-layer prefix for a pinned route producer.
          *
@@ -201,9 +430,13 @@ namespace llaminar2
          * overlay-return ordered reducer or the mapped-sparse local reducer.
          * A single-participant continuation publishes the identical views at
          * its final mapped return join, after grouped planning has finalized
-         * the invocation-local domain assignment ledger. All three nodes are
-         * observations of the same runtime-table authority: their root-only
-         * `output` is the complete routed value in original route order.
+         * the invocation-local domain assignment ledger. Projection-distributed
+         * execution publishes the same evidence after assembling full rows on
+         * every participant. Its down producer publishes column-sharded route
+         * addends separately, before folding and scratch reuse. These nodes
+         * observe the same runtime authority;
+         * the projection output additionally declares complete-value semantics
+         * so TP diagnostic aggregation does not sum its identical replicas.
          */
         std::string pinnedRouteEvidencePrefix(
             const std::string &stage_name)
@@ -219,6 +452,12 @@ namespace llaminar2
                 marker = stage_name.find(kMappedSparseLocalTPReduce);
             if (marker == std::string::npos)
                 marker = stage_name.find(kMappedReturn);
+            if (marker == std::string::npos && stage_name.ends_with("_projection_assemble"))
+                marker = stage_name.size() - std::string_view("_projection_assemble").size();
+            if (marker == std::string::npos && stage_name.ends_with("_projection_import_down"))
+                marker = stage_name.size() - std::string_view("_projection_import_down").size();
+            if (marker == std::string::npos && stage_name.ends_with("_projection_shared_columns"))
+                marker = stage_name.size() - std::string_view("_projection_shared_columns").size();
             return marker == std::string::npos
                        ? std::string{}
                        : stage_name.substr(0, marker);
@@ -238,6 +477,12 @@ namespace llaminar2
         {
             if (output_name == "output")
                 return prefix + "_MOE_EXPERT_OUTPUT";
+            if (output_name == "routed_output")
+                return prefix + "_MOE_EXPERT_OUTPUT";
+            if (output_name == "shared_output")
+                return prefix + "_MOE_SHARED_GATE_OUTPUT";
+            if (output_name == "combined_output")
+                return prefix + "_MOE_COMBINED_OUTPUT";
             if (output_name == "canonical_route_contributions")
                 return prefix + "_MOE_ROUTE_CONTRIBUTIONS";
             if (output_name == "domain_route_participant_ids")
@@ -281,6 +526,20 @@ namespace llaminar2
 
         LOG_TRACE("[Snapshot] Callback invoked for stage: " << name
                                                             << " outputs.size=" << dump.outputs.size());
+
+        if (flashNextSnapshotOutputKeys(name, {}))
+        {
+            for (const auto &output : dump.outputs)
+            {
+                // Empty names request no actual value; only name-only inventory
+                // queries enumerate every potential producer output.
+                if(!output.name || !*output.name)continue;
+                const auto keys = flashNextSnapshotOutputKeys(name, output.name);
+                for (const auto &key : *keys)
+                    if (output.data || output.observed_header) storeOutput(key, output);
+            }
+            return;
+        }
 
         if (const auto key = finalizedEmbeddingSnapshotKey(name); !key.empty())
         {
@@ -522,7 +781,8 @@ namespace llaminar2
             return;
         }
 
-        // Handle lm_head_allgather — overwrites partial LM_HEAD with full vocab
+        // The completed gather owns the full vocabulary, including when the
+        // scoped-capture wrapper retains this publication for an older chunk.
         if (name == "lm_head_allgather")
         {
             if (!dump.outputs.empty() && dump.outputs[0].data)
@@ -531,47 +791,27 @@ namespace llaminar2
                 auto data = extractFp32FromOutput(out);
                 LOG_DEBUG("[Snapshot] lm_head_allgather handler: storing as LM_HEAD (overwriting partial), count=" << data.size());
                 if (!data.empty())
-                    storeSnapshot("LM_HEAD", std::move(data), out.rows, out.cols);
+                    storeSnapshot("LM_HEAD", std::move(data), out.rows, out.cols,
+                                  SnapshotPublication::CompleteValue);
             }
             return;
         }
 
-        // Handle FusedResidualNormStage. The normalized output keeps the long-standing
-        // semantic key, while residual_out exposes the hidden-state handoff that
-        // happens inside this fused stage. That handoff is essential for grouped
-        // verifier diagnostics because non-terminal FFN residual adds are often
-        // represented by the next layer's fused attention norm rather than by a
-        // standalone ResidualAddStage node.
-        if ((name.find("_attn_norm") != std::string::npos ||
-             name.find("_ffn_norm") != std::string::npos) &&
-            dump.outputs.size() >= 2)
+        // Each named output survives singleton descriptor filtering. Retain
+        // the legacy norm-residual key and canonical alias as one immutable
+        // publication, including explicit row ownership when present.
+        if (normSnapshotProducer(name))
         {
-            std::string key = convertStageNameToSnapshotKey(name);
-
-            if (dump.outputs[0].data)
+            for (const auto &output : dump.outputs)
             {
-                auto data = extractFp32FromOutput(dump.outputs[0]);
-                LOG_DEBUG("[Snapshot] FusedResidualNorm: storing residual_out as key="
-                          << key << "_RESIDUAL_OUT count=" << data.size());
-                if (!data.empty())
-                    storeSnapshot(
-                        key + "_RESIDUAL_OUT",
-                        std::move(data),
-                        dump.outputs[0].rows,
-                        dump.outputs[0].cols);
-            }
-
-            if (dump.outputs[1].data)
-            {
-                auto data = extractFp32FromOutput(dump.outputs[1]);
-                LOG_DEBUG("[Snapshot] FusedResidualNorm: storing norm_output as key="
-                          << key << " count=" << data.size());
-                if (!data.empty())
-                    storeSnapshot(
-                        key,
-                        std::move(data),
-                        dump.outputs[1].rows,
-                        dump.outputs[1].cols);
+                const auto keys = normSnapshotOutputKeys(name, output.name ? output.name : "");
+                if (keys.empty() || !output.data || !output.rows || !output.cols) continue;
+                storeOutput(keys.front(), output);
+                const auto stored = snapshots_.find(keys.front());
+                if (stored == snapshots_.end()) continue;
+                const auto payload = stored->second;
+                for (size_t index = 1; index < keys.size(); ++index)
+                    snapshots_[keys[index]] = payload;
             }
             return;
         }
@@ -677,7 +917,18 @@ namespace llaminar2
                 const std::string key =
                     pinnedRouteEvidenceKey(prefix, output_name);
                 if (!key.empty() && output.data)
-                    storeOutput(key, output);
+                {
+                    if ((output_name == "output" || output_name == "combined_output") && name.ends_with("_projection_assemble"))
+                        storeOutput(key, output, SnapshotPublication::CompleteValue);
+                    else if (name.ends_with("_projection_shared_columns") &&
+                             (output_name == "routed_output" || output_name == "shared_output"))
+                        storeOutput(key, output, SnapshotPublication::ColumnPartition);
+                    else if (output_name == "canonical_route_contributions" &&
+                             name.ends_with("_projection_import_down"))
+                        storeOutput(key, output, SnapshotPublication::ColumnPartition);
+                    else
+                        storeOutput(key, output);
+                }
             }
             return;
         }
@@ -701,11 +952,12 @@ namespace llaminar2
                     storeOutput(prefix + "_MOE_COMBINED_OUTPUT", output);
                     handled_named_output = true;
                 }
-                else if (output_name == "canonical_route_contributions" &&
-                         output.data)
+                else if ((output_name == "canonical_route_contributions" ||
+                          output_name == "local_canonical_route_contributions") && output.data)
                 {
                     storeOutput(
-                        prefix + "_MOE_ROUTE_CONTRIBUTIONS",
+                        prefix + (output_name == "local_canonical_route_contributions"
+                            ? "_MOE_LOCAL_ROUTE_CONTRIBUTIONS" : "_MOE_ROUTE_CONTRIBUTIONS"),
                         output);
                     handled_named_output = true;
                 }
@@ -746,70 +998,34 @@ namespace llaminar2
             return;
         }
 
-        // Handle standalone MoE routing stage. Eager snapshot builds may
-        // provide host-stashed router logits plus routing vectors, while
-        // graph-captured runs publish only the tensor-backed routing outputs
-        // after replay. Route by output name so both contracts preserve the
-        // same parity keys without forcing host mirrors into graph capture.
+        // Routing producers and selected-route publishers expose named outputs.
+        // Use the same descriptor authority as filtering: an unknown output must
+        // neither capture an unrelated value nor infer semantics from position.
         if (name.find("_moe_routing") != std::string::npos)
         {
-            size_t pos = name.find("_moe_routing");
-            std::string prefix = name.substr(0, pos);
-
-            const StageDumpInfo::OutputBuffer *router_logits = nullptr;
-            const StageDumpInfo::OutputBuffer *routing_indices = nullptr;
-            const StageDumpInfo::OutputBuffer *routing_weights = nullptr;
-
             for (const auto &output : dump.outputs)
             {
-                const std::string output_name = output.name ? output.name : "";
-                if (output_name == "router_logits" || output_name == "logits")
-                    router_logits = &output;
-                else if (output_name == "routing_indices" ||
-                         output_name == "indices" ||
-                         output_name == "output_indices_tensor")
-                    routing_indices = &output;
-                else if (output_name == "routing_weights" ||
-                         output_name == "weights" ||
-                         output_name == "output_weights_tensor")
-                    routing_weights = &output;
+                const auto key = routingSnapshotOutputKey(
+                    name, output.name ? output.name : "");
+                if (!key.empty() && output.data)
+                    storeOutput(key, output);
             }
+            return;
+        }
 
-            if (!router_logits && !routing_indices && !routing_weights &&
-                dump.outputs.size() >= 3)
-            {
-                router_logits = &dump.outputs[0];
-                routing_indices = &dump.outputs[1];
-                routing_weights = &dump.outputs[2];
-            }
-
-            if (router_logits && router_logits->data)
-                storeOutput(prefix + "_MOE_ROUTER_OUTPUT", *router_logits);
-            if (routing_indices && routing_indices->data)
-            {
-                LOG_DEBUG("[Snapshot] MoE routing indices stage=" << name
-                                                                     << " shape=["
-                                                                     << routing_indices->rows
-                                                                     << ','
-                                                                     << routing_indices->cols
-                                                                     << "] bytes="
-                                                                     << routing_indices->byte_size);
-                storeOutput(prefix + "_MOE_ROUTING_INDICES", *routing_indices);
-            }
-            if (routing_weights && routing_weights->data)
-            {
-                LOG_DEBUG("[Snapshot] MoE routing weights stage=" << name
-                                                                     << " shape=["
-                                                                     << routing_weights->rows
-                                                                     << ','
-                                                                     << routing_weights->cols
-                                                                     << "] bytes="
-                                                                     << routing_weights->byte_size);
-                storeOutput(prefix + "_MOE_ROUTING_WEIGHTS", *routing_weights);
-            }
-
-            if (router_logits || routing_indices || routing_weights)
-                return;
+        // A canonical ticket publishes unweighted route slots [M*top_k,H].
+        // Only the later ordered reducer owns the mathematical [M,H] expert
+        // output. Keep the route bank available under its exact target key.
+        if (const auto key = overlayTicketRouteSnapshotKey(name); !key.empty())
+        {
+            bool canonical = false;
+            for (const auto &output : dump.outputs)
+                if (output.name && std::string_view(output.name) == "canonical_route_contributions")
+                {
+                    canonical = true;
+                    if (output.data) storeOutput(key, output);
+                }
+            if (canonical) return;
         }
 
         /*
@@ -833,19 +1049,7 @@ namespace llaminar2
         if (!dump.outputs.empty() && dump.outputs[0].data)
         {
             const auto &out = dump.outputs[0];
-            auto data = extractFp32FromOutput(out);
-            std::string key = convertStageNameToSnapshotKey(name);
-            LOG_DEBUG("[Snapshot] Storing key=" << key << " count=" << data.size());
-
-            if (data.size() >= 8 && key == "EMBEDDING")
-            {
-                LOG_DEBUG("[Snapshot] " << key << " first 8 values: "
-                                        << data[0] << "," << data[1] << "," << data[2] << "," << data[3] << ","
-                                        << data[4] << "," << data[5] << "," << data[6] << "," << data[7]);
-            }
-
-            if (!data.empty())
-                storeSnapshot(key, std::move(data), out.rows, out.cols);
+            storeOutput(convertStageNameToSnapshotKey(name), out);
         }
     }
 
@@ -1007,7 +1211,9 @@ namespace llaminar2
             }
 
             size_t total_rows = 0;
-            std::vector<float> joined;
+            SnapshotValues joined = first.data.isInteger()
+                ? SnapshotValues(std::vector<std::int64_t>{}) : SnapshotValues{};
+            SnapshotOwnedRows joined_ownership;
             for (size_t chunk_index = 0;
                  chunk_index < chunks.size();
                  ++chunk_index)
@@ -1040,6 +1246,7 @@ namespace llaminar2
                               piece.rows % rows_per_logical_row == 0;
                 if (!row_geometry_valid ||
                     piece.publication != first.publication ||
+                    piece.data.isInteger() != first.data.isInteger() ||
                     piece.cols != first.cols ||
                     piece.rows > std::numeric_limits<size_t>::max() / piece.cols ||
                     piece.data.size() != piece.rows * piece.cols ||
@@ -1056,6 +1263,12 @@ namespace llaminar2
                                    ", elements=" + std::to_string(piece.data.size()) +
                                    ")";
                     return result;
+                }
+                if (piece.publication == SnapshotPublication::RowPartition)
+                {
+                    validateSnapshotOwnedRows(piece.row_ownership, live_rows);
+                    for (const auto &range : piece.row_ownership.intervals)
+                        joined_ownership.intervals.push_back({total_rows + range.begin, range.count});
                 }
                 total_rows += live_rows;
 
@@ -1080,11 +1293,7 @@ namespace llaminar2
                  * are row-major, so the first `logical_rows * top_k` rows are
                  * the only production contributions belonging to this chunk.
                  */
-                joined.insert(
-                    joined.end(),
-                    piece.data.begin(),
-                    piece.data.begin() +
-                        static_cast<std::ptrdiff_t>(live_elements));
+                joined.append(piece.data, live_elements);
             }
 
             storeSnapshot(
@@ -1092,7 +1301,8 @@ namespace llaminar2
                 std::move(joined),
                 total_rows,
                 first.cols,
-                first.publication);
+                first.publication,
+                std::move(joined_ownership));
             ++result.aggregated_sequence_keys;
         }
 
@@ -1192,10 +1402,7 @@ namespace llaminar2
             return data;
         }
 
-        // Unknown dtype — warn and try FP32 (may be garbage)
-        LOG_WARN("[extractFp32FromOutput] Unknown dtype '" << dtype_str << "', assuming FP32");
-        std::memcpy(data.data(), out.data, count * sizeof(float));
-        return data;
+        throw std::invalid_argument("snapshot dtype requires a supported typed extractor: " + dtype_str);
     }
 
     // =========================================================================
@@ -1204,6 +1411,9 @@ namespace llaminar2
 
     std::string SnapshotCapture::convertStageNameToSnapshotKey(const std::string &stage_name)
     {
+        // HC ownership is exact and output-specific in the shared selector.
+        // In particular a write_projection is never a completed residual write.
+        if(auto keys=hyperconnectionSnapshotOutputKeys(stage_name,{}))return keys->front();
         if (stage_name.find("_moe_expert_ffn_tier") != std::string::npos)
         {
             std::string result = stage_name;
@@ -1260,6 +1470,11 @@ namespace llaminar2
         // TPSnapshot. This prevents graph-captured collective diagnostics from
         // overwriting the semantic stage snapshot used by parity tests.
         static const std::vector<std::pair<std::string, std::string>> suffix_map = {
+            // Flash Next semantic values precede generic projection/norm suffixes.
+            {"_ple_hash", "_PLE_HASH_INDICES"},
+            {"_ple_gather", "_PLE_GATHER"},
+            {"_ple_gate", "_PLE_GATE"},
+            {"_ple_convolution", "_PLE_CONVOLUTION"},
             // MTP-prefixed embedding collectives retain the same canonical
             // post-reduction name as the unprefixed model graph.
             {"_embedding_allreduce", "_EMBEDDING_ALLREDUCED"},
@@ -1365,6 +1580,9 @@ namespace llaminar2
         if (const auto separator = stage_name.find("::"); separator != std::string::npos)
             return qualifySnapshotKeys(stage_name.substr(0, separator),
                 possibleKeysForStageName(stage_name.substr(separator + 2)));
+        if (stage_name.find("_moe_overlay_canonical_ticket_consume_") != std::string::npos)
+            return {overlayTicketRouteSnapshotKey(stage_name)};
+        if (auto keys = flashNextSnapshotOutputKeys(stage_name, {})) return *keys;
         if (const auto key = finalizedEmbeddingSnapshotKey(stage_name); !key.empty())
             return {key, key + "_ALLREDUCED"};
 
@@ -1487,11 +1705,17 @@ namespace llaminar2
         {
             return {"LM_HEAD"};
         }
-        if ((stage_name.find("_attn_norm") != std::string::npos ||
-             stage_name.find("_ffn_norm") != std::string::npos))
+        if (normSnapshotProducer(stage_name))
         {
-            const std::string key = convertStageNameToSnapshotKey(stage_name);
-            return {key, key + "_RESIDUAL_OUT"};
+            auto keys = normSnapshotOutputKeys(stage_name, "norm_output");
+            const auto residual = normSnapshotOutputKeys(stage_name, "residual_out");
+            keys.insert(keys.end(), residual.begin(), residual.end());
+            // The concrete descriptor decides whether this is a branch read;
+            // stage-name admission must also allow its additional checkpoint.
+            const auto branch = normSnapshotOutputKeys(stage_name, "branch_read");
+            for (const auto &key : branch)
+                if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+            return keys;
         }
         if (stage_name.find("_moe_ffn") != std::string::npos)
         {
@@ -1505,7 +1729,8 @@ namespace llaminar2
         {
             const std::string prefix = prefixBefore("_moe_expert_ffn");
             return {prefix + "_MOE_EXPERT_OUTPUT",
-                    prefix + "_MOE_COMBINED_OUTPUT"};
+                    prefix + "_MOE_COMBINED_OUTPUT", prefix + "_MOE_ROUTE_CONTRIBUTIONS",
+                    prefix + "_MOE_LOCAL_ROUTE_CONTRIBUTIONS"};
         }
         if (stage_name.find("_moe_canonical_publication_finalize") !=
             std::string::npos)
@@ -1520,6 +1745,8 @@ namespace llaminar2
                 pinnedRouteEvidencePrefix(stage_name);
             !prefix.empty())
         {
+            if (stage_name.ends_with("_projection_import_down"))
+                return {prefix + "_MOE_ROUTE_CONTRIBUTIONS"};
             std::vector<std::string> keys{
                 prefix + "_MOE_DOMAIN_ROUTE_PARTICIPANT_IDS",
                 prefix + "_MOE_RUNTIME_ROUTE_WEIGHTS",
@@ -1562,6 +1789,57 @@ namespace llaminar2
             return qualifySnapshotKeys(stage_name.substr(0, separator),
                 possibleKeysForStage(stage_name.substr(separator + 2), dump_info));
 
+        if (const auto route_key = overlayTicketRouteSnapshotKey(stage_name); !route_key.empty())
+        {
+            std::vector<std::string> keys;
+            for (const auto &output : dump_info.outputs)
+                if (output.name && std::string_view(output.name) == "canonical_route_contributions")
+                    keys.push_back(route_key);
+            if (!keys.empty()) return keys;
+        }
+
+        if (flashNextSnapshotOutputKeys(stage_name, {}))
+        {
+            std::vector<std::string> keys;
+            for (const auto &output : dump_info.outputs)
+            {
+                if(!output.name || !*output.name)continue;
+                const auto actual = flashNextSnapshotOutputKeys(stage_name, output.name);
+                for (const auto &key : *actual)
+                    if (std::find(keys.begin(), keys.end(), key) == keys.end()) keys.push_back(key);
+            }
+            return keys;
+        }
+
+        if (stage_name.find("_moe_routing") != std::string::npos)
+        {
+            std::vector<std::string> keys;
+            keys.reserve(dump_info.outputs.size());
+            for (const auto &output : dump_info.outputs)
+            {
+                const auto key = routingSnapshotOutputKey(
+                    stage_name, output.name ? output.name : "");
+                if (!key.empty() &&
+                    std::find(keys.begin(), keys.end(), key) == keys.end())
+                    keys.push_back(key);
+            }
+            return keys;
+        }
+
+        if (normSnapshotProducer(stage_name))
+        {
+            std::vector<std::string> keys;
+            for (const auto &output : dump_info.outputs)
+            {
+                const auto actual = normSnapshotOutputKeys(
+                    stage_name, output.name ? output.name : "");
+                for (const auto &key : actual)
+                    if (std::find(keys.begin(), keys.end(), key) == keys.end())
+                        keys.push_back(key);
+            }
+            return keys;
+        }
+
         auto prefixBefore = [&](const std::string &needle) -> std::string
         {
             const size_t pos = stage_name.find(needle);
@@ -1581,10 +1859,11 @@ namespace llaminar2
                     output.name ? output.name : "";
                 if (output_name == "combined_output")
                     keys.push_back(prefix + "_MOE_COMBINED_OUTPUT");
-                else if (output_name == "canonical_route_contributions")
+                else if (output_name == "canonical_route_contributions" ||
+                         output_name == "local_canonical_route_contributions")
                 {
-                    keys.push_back(
-                        prefix + "_MOE_ROUTE_CONTRIBUTIONS");
+                    keys.push_back(prefix + (output_name == "local_canonical_route_contributions"
+                        ? "_MOE_LOCAL_ROUTE_CONTRIBUTIONS" : "_MOE_ROUTE_CONTRIBUTIONS"));
                 }
                 else if (canonical_finalizer &&
                          output_name == "routed_output")
@@ -1683,10 +1962,13 @@ namespace llaminar2
 
     void SnapshotCapture::storeSnapshot(
         const std::string &key,
-        std::vector<float> data,
+        SnapshotValues data,
         size_t rows,
         size_t cols,
-        SnapshotPublication publication)
+        SnapshotPublication publication,
+        SnapshotOwnedRows row_ownership,
+        SnapshotSemanticAxis semantic_axis,
+        std::optional<SnapshotAuthoredTokenRowsObservation> authored_token_rows)
     {
         snapshots_[key] = std::make_shared<const StoredSnapshot>(
             StoredSnapshot{
@@ -1694,19 +1976,49 @@ namespace llaminar2
                 .rows = rows,
                 .cols = cols,
                 .publication = publication,
+                .row_ownership = std::move(row_ownership),
+                .semantic_axis = semantic_axis,
+                .authored_token_rows = std::move(authored_token_rows),
             });
     }
 
     void SnapshotCapture::storeOutput(
         const std::string &key,
-        const StageDumpInfo::OutputBuffer &out,
+        const StageDumpInfo::OutputBuffer &source,
         SnapshotPublication publication)
     {
-        if (!out.data)
+        SnapshotSemanticObservation observation(source);
+        const auto &out=observation.view();
+        const auto axis=snapshotSemanticAxis(out.semantic_extent);
+        if (!out.data && out.rows!=0)
             return;
-        auto data = extractFp32FromOutput(out);
-        if (!data.empty())
-            storeSnapshot(key, std::move(data), out.rows, out.cols, publication);
+        if (std::holds_alternative<SnapshotCompactRows>(out.row_layout))
+            throw std::logic_error("Compact snapshot rows must be observed before publication");
+        SnapshotValues data;
+        if (out.dtype && std::strcmp(out.dtype, "INT64") == 0)
+        {
+            if (out.rows != 0 && out.cols > std::numeric_limits<size_t>::max() / out.rows)
+                throw std::overflow_error("integer snapshot shape overflows scalar capacity");
+            const auto count = out.rows * out.cols;
+            if (count > std::numeric_limits<size_t>::max() / sizeof(std::int64_t) ||
+                out.element_size != sizeof(std::int64_t) || out.byte_size < count * sizeof(std::int64_t))
+                throw std::invalid_argument("INT64 snapshot requires its complete exact-width byte extent");
+            std::vector<std::int64_t> integers(count);
+            if(count) std::memcpy(integers.data(), out.data, count * sizeof(std::int64_t));
+            data = SnapshotValues(std::move(integers));
+        }
+        else data = SnapshotValues(extractFp32FromOutput(out));
+        if (!data.empty() || (axis!=SnapshotSemanticAxis::Legacy && out.rows==0 && out.cols>0))
+        {
+            if (const auto *owned = std::get_if<SnapshotOwnedRows>(&out.row_layout))
+            {
+                if (publication != SnapshotPublication::SchemaPartition)
+                    throw std::logic_error("Conflicting explicit snapshot publication policies");
+                validateSnapshotOwnedRows(*owned, out.rows);
+                storeSnapshot(key, std::move(data), out.rows, out.cols, SnapshotPublication::RowPartition, *owned, axis, observation.authoredTokenRows());
+            }
+            else storeSnapshot(key, std::move(data), out.rows, out.cols, publication, {}, axis, observation.authoredTokenRows());
+        }
     }
 
 } // namespace llaminar2

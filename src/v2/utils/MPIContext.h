@@ -28,7 +28,6 @@
 #include <exception>
 #include <variant>
 #include "../tensors/BlockStructures.h"
-#include "../tensors/SIMDHelpers.h"
 #include "../interfaces/IMPIContext.h"
 
 namespace llaminar2
@@ -60,12 +59,19 @@ namespace llaminar2
          * @param rank MPI rank (0-indexed)
          * @param world_size Total number of ranks
          * @param comm MPI communicator (default: MPI_COMM_WORLD)
+         * @details Defined after the owned topology is complete. Constructor
+         * cleanup may instantiate its unique_ptr deleter even on a normal
+         * inline construction path, so a forward declaration is insufficient.
          */
-        MPIContext(int rank, int world_size, MPI_Comm comm = MPI_COMM_WORLD)
-            : rank_(rank), world_size_(world_size), comm_(comm), local_rank_(rank) {}
+        MPIContext(int rank, int world_size, MPI_Comm comm = MPI_COMM_WORLD);
 
-        MPIContext(int rank, int world_size, int local_rank, MPI_Comm comm)
-            : rank_(rank), world_size_(world_size), comm_(comm), local_rank_(local_rank) {}
+        /**
+         * @brief Borrow a communicator with an explicit original host-local rank.
+         * @param rank Original communicator rank; @param world_size Communicator size.
+         * @param local_rank Actual host-local rank; @param comm Borrowed communicator.
+         * @details Out-of-line construction retains complete-type ownership cleanup.
+         */
+        MPIContext(int rank, int world_size, int local_rank, MPI_Comm comm);
 
         /** @brief Retire derived topology before releasing an owned communicator. */
         ~MPIContext() override;
@@ -80,6 +86,13 @@ namespace llaminar2
 
         /** @copydoc IMPIContext::clusterInventory */
         std::shared_ptr<const ClusterInventory> clusterInventory() const override;
+
+        /**
+         * @return Borrowed parent observation retained by this selected context,
+         * or null on an original context. Its lifetime is bounded by this
+         * context. This accessor performs no MPI operation.
+         */
+        const IMPIContext *originalDiscoveryContext() const noexcept { return discovery_owner_.get(); }
 
         /** @return Selected rank mapping, or null for an original borrowed context. */
         const ExecutionRankMembership *executionMembership() const noexcept { return membership_.get(); }
@@ -146,34 +159,7 @@ namespace llaminar2
          * @param data Q8_1 block buffer (input and output), size = n_blocks
          * @param n_blocks Number of Q8_1 blocks per rank
          */
-        void allreduce_q8_1_inplace(Q8_1Block *data, size_t n_blocks) const override
-        {
-            if (world_size_ == 1)
-            {
-                return; // No reduction needed for single rank
-            }
-
-            const size_t block_bytes = sizeof(Q8_1Block); // 36 bytes
-            const size_t total_bytes = n_blocks * block_bytes;
-            const size_t gathered_blocks = n_blocks * world_size_;
-
-            // Allocate buffer for all ranks' contributions
-            std::vector<Q8_1Block> gathered(gathered_blocks);
-
-            // Allgather Q8_1 blocks from all ranks
-            MPI_Allgather(data, total_bytes, MPI_BYTE,
-                          gathered.data(), total_bytes, MPI_BYTE, comm_);
-
-            // Build pointer array for q8_1_sum_n
-            std::vector<const Q8_1Block *> inputs(world_size_);
-            for (int r = 0; r < world_size_; ++r)
-            {
-                inputs[r] = gathered.data() + r * n_blocks;
-            }
-
-            // Sum all contributions using AVX512-vectorized reduction
-            simd::q8_1_sum_n(inputs.data(), world_size_, data, n_blocks);
-        }
+        void allreduce_q8_1_inplace(Q8_1Block *data, size_t n_blocks) const override;
 
         /**
          * @brief All-reduce sum operation for Q16_1 blocks (in-place)
@@ -186,34 +172,7 @@ namespace llaminar2
          * @param data Q16_1 block buffer (input and output)
          * @param n_blocks Number of Q16_1 blocks per rank
          */
-        void allreduce_q16_1_inplace(Q16_1Block *data, size_t n_blocks) const override
-        {
-            if (world_size_ == 1)
-            {
-                return; // No reduction needed for single rank
-            }
-
-            const size_t block_bytes = sizeof(Q16_1Block); // 72 bytes (32*int16 + float + int32)
-            const size_t total_bytes = n_blocks * block_bytes;
-            const size_t gathered_blocks = n_blocks * world_size_;
-
-            // Allocate buffer for all ranks' contributions
-            std::vector<Q16_1Block> gathered(gathered_blocks);
-
-            // Allgather Q16_1 blocks from all ranks
-            MPI_Allgather(data, total_bytes, MPI_BYTE,
-                          gathered.data(), total_bytes, MPI_BYTE, comm_);
-
-            // Build pointer array for q16_1_sum_n
-            std::vector<const Q16_1Block *> inputs(world_size_);
-            for (int r = 0; r < world_size_; ++r)
-            {
-                inputs[r] = gathered.data() + r * n_blocks;
-            }
-
-            // Sum all contributions using AVX512/AVX2 vectorized reduction
-            simd::q16_1_sum_n(inputs.data(), world_size_, data, n_blocks);
-        }
+        void allreduce_q16_1_inplace(Q16_1Block *data, size_t n_blocks) const override;
 
         /**
          * @brief All-reduce sum operation for variable-size Q16 blocks (in-place)
@@ -221,46 +180,12 @@ namespace llaminar2
          * Templated version that supports Q16_1Block (32), Q16_1Block_64 (64),
          * and Q16_1Block_128 (128) element blocks.
          *
-         * Uses allgather + vectorized local reduction with AVX512/AVX2 SIMD.
-         *
-         * Memory: Temporarily allocates n_blocks * world_size * sizeof(BlockType) bytes.
-         *
          * @tparam BlockType Q16 block type (Q16_1Block, Q16_1Block_64, Q16_1Block_128)
          * @param data Q16 block buffer (input and output)
          * @param n_blocks Number of Q16 blocks per rank
          */
         template <typename BlockType>
-        void allreduce_q16_inplace(BlockType *data, size_t n_blocks) const
-        {
-            if (world_size_ == 1)
-            {
-                return; // No reduction needed for single rank
-            }
-
-            const size_t block_bytes = sizeof(BlockType);
-            const size_t total_bytes = n_blocks * block_bytes;
-            const size_t gathered_blocks = n_blocks * world_size_;
-
-            // Allocate buffer for all ranks' contributions
-            std::vector<BlockType> gathered(gathered_blocks);
-
-            // Allgather Q16 blocks from all ranks
-            MPI_Allgather(data, total_bytes, MPI_BYTE,
-                          gathered.data(), total_bytes, MPI_BYTE, comm_);
-
-            // Sum all contributions using AVX512/AVX2 vectorized reduction
-            // q16_sum_n processes one block at a time, so loop over blocks
-            std::vector<const BlockType *> inputs(world_size_);
-            for (size_t b = 0; b < n_blocks; ++b)
-            {
-                // Build pointer array for this block position across all ranks
-                for (int r = 0; r < world_size_; ++r)
-                {
-                    inputs[r] = gathered.data() + r * n_blocks + b;
-                }
-                simd::q16_sum_n<BlockType>(inputs.data(), world_size_, data + b);
-            }
-        }
+        void allreduce_q16_inplace(BlockType *data, size_t n_blocks) const;
 
         /**
          * @brief All-reduce sum operation for FP16 elements (in-place)
@@ -269,39 +194,10 @@ namespace llaminar2
          * FP32 conversion overhead in communication. Uses allgather + vectorized
          * local reduction with AVX512/AVX2 F16C instructions.
          *
-         * Memory: Temporarily allocates count * world_size * sizeof(uint16_t) bytes.
-         * Bandwidth: FP16 is 2 bytes/element vs FP32's 4 bytes/element = 2x less.
-         *
          * @param data FP16 buffer (uint16_t, input and output)
          * @param count Number of FP16 elements per rank
          */
-        void allreduce_fp16_inplace(uint16_t *data, size_t count) const override
-        {
-            if (world_size_ == 1)
-            {
-                return; // No reduction needed for single rank
-            }
-
-            const size_t total_bytes = count * sizeof(uint16_t);
-            const size_t gathered_count = count * world_size_;
-
-            // Allocate buffer for all ranks' contributions
-            std::vector<uint16_t> gathered(gathered_count);
-
-            // Allgather FP16 elements from all ranks
-            MPI_Allgather(data, total_bytes, MPI_BYTE,
-                          gathered.data(), total_bytes, MPI_BYTE, comm_);
-
-            // Build pointer array for fp16_sum_n
-            std::vector<const uint16_t *> inputs(world_size_);
-            for (int r = 0; r < world_size_; ++r)
-            {
-                inputs[r] = gathered.data() + r * count;
-            }
-
-            // Sum all contributions using AVX512-vectorized reduction
-            simd::fp16_sum_n(inputs.data(), world_size_, data, count);
-        }
+        void allreduce_fp16_inplace(uint16_t *data, size_t count) const override;
 
         /**
          * @brief All-reduce sum operation for BF16 elements (in-place)
@@ -310,39 +206,10 @@ namespace llaminar2
          * FP32 conversion overhead in communication. Uses allgather + vectorized
          * local reduction with AVX512 BF16 conversion.
          *
-         * Memory: Temporarily allocates count * world_size * sizeof(uint16_t) bytes.
-         * Bandwidth: BF16 is 2 bytes/element vs FP32's 4 bytes/element = 2x less.
-         *
          * @param data BF16 buffer (uint16_t, input and output)
          * @param count Number of BF16 elements per rank
          */
-        void allreduce_bf16_inplace(uint16_t *data, size_t count) const override
-        {
-            if (world_size_ == 1)
-            {
-                return; // No reduction needed for single rank
-            }
-
-            const size_t total_bytes = count * sizeof(uint16_t);
-            const size_t gathered_count = count * world_size_;
-
-            // Allocate buffer for all ranks' contributions
-            std::vector<uint16_t> gathered(gathered_count);
-
-            // Allgather BF16 elements from all ranks
-            MPI_Allgather(data, total_bytes, MPI_BYTE,
-                          gathered.data(), total_bytes, MPI_BYTE, comm_);
-
-            // Build pointer array for bf16_sum_n
-            std::vector<const uint16_t *> inputs(world_size_);
-            for (int r = 0; r < world_size_; ++r)
-            {
-                inputs[r] = gathered.data() + r * count;
-            }
-
-            // Sum all contributions using AVX512-vectorized reduction
-            simd::bf16_sum_n(inputs.data(), world_size_, data, count);
-        }
+        void allreduce_bf16_inplace(uint16_t *data, size_t count) const override;
 
         /**
          * @brief Broadcast data from root to all ranks
@@ -430,7 +297,7 @@ namespace llaminar2
             size_t remainder = total_elements % world_size_;
 
             size_t start = rank_ * base_count + std::min(static_cast<size_t>(rank_), remainder);
-            size_t count = base_count + (rank_ < remainder ? 1 : 0);
+            size_t count = base_count + (static_cast<size_t>(rank_) < remainder ? 1 : 0);
 
             return {start, count};
         }
@@ -747,6 +614,8 @@ namespace llaminar2
             std::shared_ptr<const ClusterInventory>, std::exception_ptr> inventory_publication_;
     };
 
+    class IGlobalTPContext;
+
     /**
      * @brief Factory for creating MPI contexts
      */
@@ -766,6 +635,19 @@ namespace llaminar2
          */
         static std::variant<InactiveMPIRank, std::shared_ptr<MPIContext>> selectRanks(
             const std::shared_ptr<IMPIContext> &discovery, const std::vector<int> &ranks);
+
+        /**
+         * @brief Borrow an original CPU pipeline stage's admitted dense split for graph execution.
+         * @param parent Original executing rank namespace used to admit the stage.
+         * @param stage Same admitted CPU stage context retained by the domain registry.
+         * @return A graph context with exact stage rank/size and projected parent hardware.
+         * @throws std::invalid_argument If the stage or its current rank differs from the original parent.
+         *
+         * The view retains the original split owner. It never splits or frees
+         * the communicator and never discovers devices independently.
+         */
+        static std::shared_ptr<MPIContext> borrowOriginalCPUStage(
+            const std::shared_ptr<IMPIContext>& parent, std::shared_ptr<IGlobalTPContext> stage);
 
         /**
          * @brief Get global MPI context (MPI_COMM_WORLD)

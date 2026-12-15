@@ -5,14 +5,20 @@
  * Routed-expert placement is independent from both dense tensor parallelism
  * and the compute distribution used inside a routed domain.  A tiered overlay
  * may therefore contain whole-expert-apportioned, replicated, or
- * tensor-sharded domains without changing its topology name.
+ * tensor-sharded domains without changing its topology name. Automatic compute
+ * intent remains unresolved until hardware binding; one homogeneous native GPU
+ * tier then defaults to gate/up ownership with fixed down-column shards.
+ * Pipeline stages retain compact quota/placement rows and a model-global origin;
+ * preceding stages never contribute padding to this authority's storage.
  */
 
 #pragma once
 
 #include "config/ExecutionDomainDefinition.h"
 #include "execution/config/RuntimeConfig.h"
+#include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "execution/moe/MoEOverlayAuthorityExecution.h"
+#include "execution/moe/MoEOverlayNodeLocalRouteTransport.h"
 #include "execution/moe/MoEOverlayReplicaCacheCapacity.h"
 
 #include <algorithm>
@@ -153,10 +159,10 @@ namespace llaminar2
              * known.
              */
             result.scope = domain.scope;
-            result.routed_compute_policy =
-                domain.routed_compute_policy == RoutedExpertComputePolicy::Unspecified
-                    ? RoutedExpertComputePolicy::Apportioned
-                    : domain.routed_compute_policy;
+            // Omission inherits the global request during normalization. Do
+            // not erase it here: an explicit whole-expert choice must remain
+            // distinguishable from topology-dependent automatic intent.
+            result.routed_compute_policy = domain.routed_compute_policy;
             result.routed_phase_policy =
                 domain.routed_phase_policy == RoutedExpertPhasePolicy::Unspecified
                     ? RoutedExpertPhasePolicy::Uniform
@@ -203,9 +209,12 @@ namespace llaminar2
             return std::nullopt;
         }
 
+        /** @return Canonical original domain geometry, including CPU TP1 and rank-local GPU TP1. */
         bool supportsRoutedExpertTensorSharding() const
         {
-            return isCollectiveDomain() && hasMultipleParticipants();
+            // The public domain declaration owns this rule. Duplicating it
+            // here previously rejected GPU TP1 after its canonical admission.
+            return toExecutionDomainDefinition().supportsRoutedExpertTensorSharding();
         }
 
         bool supportsWholeExpertApportionment() const
@@ -395,6 +404,25 @@ namespace llaminar2
         MoEOverlayAuthorityExecutionKind authority_execution =
             MoEOverlayAuthorityExecutionKind::Unresolved;
 
+        /** Original-inventory-resolved local GPU route policy; absent outside a multi-GPU local continuation.
+         * This derived hardware binding is shared by BOM and Rank construction; it is not user input. */
+        std::optional<MoEOverlayNodeLocalRouteTransportPolicy> observed_route_transport;
+        /** Typed startup diagnostic consumed when the same hardware binding was produced. */
+        std::optional<MoEOverlayNodeLocalRouteTransport> observed_route_diagnostic;
+
+        /** @brief Original model and inventory-derived kernel qualification for the local cohort. */
+        LocalGPUExpertKernelPolicy local_gpu_expert_kernel_policy = LocalGPUExpertKernelPolicy::Generic;
+        /** @brief Effective source tiling, including the independent diagnostic override. */
+        GPUExpertIntermediateTiling gpu_expert_intermediate_tiling = GPUExpertIntermediateTiling::Coarse128;
+
+        /** @return Whether the complete immutable QFN MI50 TP4 domain was qualified. */
+        bool usesQFNMI50TP4() const noexcept
+        { return local_gpu_expert_kernel_policy == LocalGPUExpertKernelPolicy::QFNMI50TP4; }
+
+        /** @return Whether the continuation domain is a qualified gfx906 MI50 cohort (any valid width/tier count). */
+        bool usesGFX906MI50Kernels() const noexcept
+        { return llaminar2::usesGFX906MI50Kernels(local_gpu_expert_kernel_policy); }
+
         /** Setup-owned replica geometry; absent before admission or without a directory. */
         std::optional<MoEOverlayReplicaCacheCapacity> replica_cache_capacity;
 
@@ -429,6 +457,9 @@ namespace llaminar2
         MoEContinuationDensePolicyIntent continuation_dense_policy_intent =
             MoEContinuationDensePolicyIntent::Resolved;
 
+        /** Model-global origin of compact per-layer quotas and runtime banks. */
+        int first_model_layer = 0;
+
         bool isTieredOverlay() const
         {
             return enabled && topology == RoutedExpertPlacementTopology::TieredOverlay;
@@ -452,12 +483,12 @@ namespace llaminar2
         /**
          * @brief Return storage capacity for every declared routed layer.
          *
-         * Runtime placement banks are indexed by the model-global layer id.
+         * Runtime placement banks use model-global layer id minus stage origin.
          * Qwen NextN/MTP weights may occupy routed layers after the ordinary
          * transformer interval, so sizing a canonical authority from only the
          * main graph's layer count would make its child sidecar table depend on
          * graph-construction order. The returned capacity covers the caller's
-         * minimum and the greatest explicit placement index.
+         * minimum and the greatest stage-local placement index.
          *
          * @param minimum_layers Minimum graph-family layer capacity.
          * @return Number of addressable layer slots required by the plan.
@@ -468,30 +499,79 @@ namespace llaminar2
         [[nodiscard]] int placementLayerCapacity(
             int minimum_layers = 0) const
         {
-            if (minimum_layers < 0)
+            if (minimum_layers < 0 || first_model_layer < 0 ||
+                minimum_layers > std::numeric_limits<int>::max() - first_model_layer)
             {
                 throw std::invalid_argument(
-                    "routed expert placement layer capacity cannot use a "
-                    "negative minimum");
+                    "routed expert placement layer capacity requires a valid stage interval");
             }
 
             int capacity = minimum_layers;
             for (const auto &placement : placements)
             {
-                if (placement.layer < 0)
+                if (placement.layer < first_model_layer)
                 {
                     throw std::invalid_argument(
-                        "routed expert placement layer capacity cannot include "
-                        "a negative layer index");
+                        "routed expert placement layer capacity cannot include a layer before its stage origin");
                 }
                 if (placement.layer == std::numeric_limits<int>::max())
                 {
                     throw std::overflow_error(
                         "routed expert placement layer capacity overflows int");
                 }
-                capacity = std::max(capacity, placement.layer + 1);
+                capacity = std::max(capacity, placement.layer - first_model_layer + 1);
             }
             return capacity;
+        }
+
+        /**
+         * @brief Return whether @p tier_index can hold routed experts on @p model_layer.
+         *
+         * Per-layer resolved tier quotas are immutable across both static and
+         * dynamic ExpertOverlay execution: dynamic rebalancing preserves each
+         * tier's per-layer capacity quota and never moves an expert into a
+         * tier whose frozen quota for @p model_layer is zero. When quotas have
+         * not yet been resolved, this predicate conservatively returns true.
+         */
+        [[nodiscard]] bool tierHasFrozenResidencyForLayer(
+            std::size_t tier_index,
+            int model_layer) const noexcept
+        {
+            if (tier_index >= routed_tiers.size())
+                return false;
+            const auto &quotas =
+                routed_tiers[tier_index].resolved_live_experts_per_layer;
+            if (quotas.empty())
+                return true;
+            if (model_layer < first_model_layer)
+                return false;
+            const std::size_t offset =
+                static_cast<std::size_t>(model_layer - first_model_layer);
+            if (offset >= quotas.size())
+                return false;
+            return quotas[offset] > 0;
+        }
+
+        /**
+         * @brief Return whether any non-continuation tier holds frozen quota on @p model_layer.
+         *
+         * A layer whose experts are 100% resident in the continuation tier
+         * (frozen quota zero on every external tier) needs no remote sparse
+         * dispatch/return stages or follower graph transactions.
+         */
+        [[nodiscard]] bool layerHasExternalTierResidency(
+            int model_layer) const noexcept
+        {
+            for (std::size_t tier_index = 0;
+                 tier_index < routed_tiers.size();
+                 ++tier_index)
+            {
+                if (routed_tiers[tier_index].domain == continuation_domain)
+                    continue;
+                if (tierHasFrozenResidencyForLayer(tier_index, model_layer))
+                    return true;
+            }
+            return false;
         }
 
         /**
@@ -606,7 +686,7 @@ namespace llaminar2
 
     struct MoERoutedExpertPlacementValidationOptions
     {
-        /// When > 0 and placements are provided, require one placement per layer [0, layer_count).
+        /// When positive, require exactly this many layers from the plan's origin.
         int layer_count = 0;
 
         /// When > 0 and placements are provided, each placement must cover exactly this many experts.
@@ -767,14 +847,14 @@ namespace llaminar2
                 out << "      - " << domain.name << " devices=";
                 appendDevices(out, domain.participants);
                 out << " scope=" << executionDomainScopeToString(domain.scope)
-                    << " routed_compute="
+                    << " expert_compute="
                     << routedExpertComputePolicyToString(domain.routed_compute_policy)
-                    << " routed_phase="
+                    << " expert_phase="
                     << routedExpertPhasePolicyToString(domain.routed_phase_policy)
-                    << " routed_decode_assignment="
+                    << " expert_decode_assignment="
                     << routedExpertAssignmentPolicyToString(
                            domain.routed_decode_assignment_policy)
-                    << " routed_prefill_assignment="
+                    << " expert_prefill_assignment="
                     << routedExpertAssignmentPolicyToString(
                            domain.routed_prefill_assignment_policy)
                     << " backend=" << collectiveBackendTypeToString(domain.backend);
@@ -1011,6 +1091,13 @@ namespace llaminar2
         if (!plan.enabled)
             return result;
 
+        if (plan.first_model_layer < 0 || options.layer_count < 0 ||
+            options.layer_count > std::numeric_limits<int>::max() - plan.first_model_layer)
+        {
+            addError("routed expert plan has an invalid model-layer interval");
+            return result;
+        }
+
         std::unordered_map<std::string, const ExecutionDomainDefinition *> execution_domains_by_name;
         for (const auto &domain : plan.dense_domains)
         {
@@ -1104,7 +1191,7 @@ namespace llaminar2
             if (domain.routed_compute_policy == RoutedExpertComputePolicy::Apportioned && !domain.supportsWholeExpertApportionment())
             {
                 addError("routed expert domain '" + domain.name +
-                         "' uses routed_compute=apportioned but declares no participants");
+                         "' uses expert_compute=apportioned but declares no participants");
             }
 
             const bool apportioned_prefill_over_replicated_weights =
@@ -1122,8 +1209,8 @@ namespace llaminar2
             {
                 addError(
                     "routed expert domain '" + domain.name +
-                    "' uses routed_phase=prefill-apportioned-decode-replicated "
-                    "but routed_compute is not replicated");
+                    "' uses expert_phase=prefill-apportioned-decode-replicated "
+                    "but expert_compute is not replicated");
             }
 
             if (domain.routed_phase_policy ==
@@ -1133,7 +1220,7 @@ namespace llaminar2
             {
                 addError(
                     "routed expert domain '" + domain.name +
-                    "' uses routed_phase=prefill-apportioned-decode-replicated "
+                    "' uses expert_phase=prefill-apportioned-decode-replicated "
                     "but is not a multi-participant collective domain");
             }
 
@@ -1150,6 +1237,8 @@ namespace llaminar2
 
                 if (domain.routed_compute_policy !=
                         RoutedExpertComputePolicy::Apportioned &&
+                    domain.routed_compute_policy != RoutedExpertComputePolicy::Automatic &&
+                    domain.routed_compute_policy != RoutedExpertComputePolicy::Unspecified &&
                     !(phase_allows_replicated_apportionment &&
                       apportioned_prefill_over_replicated_weights))
                 {
@@ -1160,7 +1249,11 @@ namespace llaminar2
                         "use participant-assigned complete experts");
                 }
 
-                if (!domain.supportsLeastLoadedResidentAssignment())
+                // The ownership check above accepts unresolved request intent;
+                // only inventory binding may seal it. Validate its independent
+                // collective geometry here, not a physical mode that does not
+                // exist yet. The bound plan is validated again before admission.
+                if (!domain.toExecutionDomainDefinition().supportsLeastLoadedResidentAssignment())
                 {
                     addError(
                         "routed expert domain '" + domain.name + "' uses " +
@@ -1171,17 +1264,17 @@ namespace llaminar2
             };
             validate_assignment(
                 domain.routed_decode_assignment_policy,
-                "routed_decode_assignment",
+                "expert_decode_assignment",
                 false);
             validate_assignment(
                 domain.routed_prefill_assignment_policy,
-                "routed_prefill_assignment",
+                "expert_prefill_assignment",
                 true);
 
             if (domain.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded && !domain.supportsRoutedExpertTensorSharding())
             {
                 addError("routed expert domain '" + domain.name +
-                         "' uses routed_compute=tensor-sharded but is not a multi-participant collective domain");
+                         "' uses expert_compute=tensor-sharded but has no positive original domain-scoped TP membership");
             }
         }
 
@@ -1350,6 +1443,7 @@ namespace llaminar2
 
         if (any_resolved_quota)
         {
+            bool complete_resolved_quotas = true;
             const size_t resolved_layer_count =
                 plan.routed_tiers.empty()
                     ? 0u
@@ -1360,12 +1454,13 @@ namespace llaminar2
                 if (tier.resolved_live_experts_per_layer.size() !=
                     resolved_layer_count)
                 {
+                    complete_resolved_quotas = false;
                     addError(
                         "every routed tier must carry the same complete resolved live-quota geometry");
                     break;
                 }
             }
-            if (options.routed_expert_count > 0)
+            if (options.routed_expert_count > 0 && complete_resolved_quotas)
             {
                 for (size_t layer = 0; layer < resolved_layer_count; ++layer)
                 {
@@ -1435,15 +1530,15 @@ namespace llaminar2
             std::unordered_set<int> ordered_layers;
             for (const auto &order : plan.initial_layer_order_overrides)
             {
-                if (order.layer < 0)
+                if (order.layer < plan.first_model_layer)
                 {
                     addError(
-                        "deferred initial expert order has invalid negative "
-                        "layer index");
+                        "deferred initial expert order precedes its model-layer interval");
                     continue;
                 }
                 if (options.layer_count > 0 &&
-                    order.layer >= options.layer_count)
+                    (order.layer < plan.first_model_layer ||
+                     order.layer - plan.first_model_layer >= options.layer_count))
                 {
                     addError(
                         "deferred initial expert order references layer "
@@ -1506,13 +1601,13 @@ namespace llaminar2
             std::unordered_set<int> covered_layers;
             for (const auto &placement : plan.placements)
             {
-                if (placement.layer < 0)
+                if (placement.layer < plan.first_model_layer)
                 {
-                    addError("expert layer placement has invalid negative layer index");
+                    addError("expert layer placement precedes its model-layer interval");
                     continue;
                 }
 
-                if (options.layer_count > 0 && placement.layer >= options.layer_count)
+                if (options.layer_count > 0 && placement.layer - plan.first_model_layer >= options.layer_count)
                 {
                     addError("expert layer placement references layer outside validation range: " + std::to_string(placement.layer));
                 }
@@ -1561,11 +1656,11 @@ namespace llaminar2
                     const auto &tier = plan.routed_tiers[tier_idx];
                     if (!tier.resolved_live_experts_per_layer.empty() &&
                         placement.layer >= 0 &&
-                        static_cast<size_t>(placement.layer) <
+                        static_cast<size_t>(placement.layer - plan.first_model_layer) <
                             tier.resolved_live_experts_per_layer.size() &&
                         tier_assignment_counts[tier_idx] !=
                             tier.resolved_live_experts_per_layer[
-                                static_cast<size_t>(placement.layer)])
+                                static_cast<size_t>(placement.layer - plan.first_model_layer)])
                     {
                         addError(
                             "expert layer placement for layer " +
@@ -1576,7 +1671,7 @@ namespace llaminar2
                             "' but its resolved live quota is " +
                             std::to_string(
                                 tier.resolved_live_experts_per_layer[
-                                    static_cast<size_t>(placement.layer)]));
+                                    static_cast<size_t>(placement.layer - plan.first_model_layer)]));
                     }
                     if (tier.max_experts_per_layer > 0 &&
                         tier_assignment_counts[tier_idx] > tier.max_experts_per_layer)
@@ -1592,7 +1687,8 @@ namespace llaminar2
 
             if (options.layer_count > 0)
             {
-                for (int layer = 0; layer < options.layer_count; ++layer)
+                for (int layer = plan.first_model_layer;
+                     layer < plan.first_model_layer + options.layer_count; ++layer)
                 {
                     if (covered_layers.find(layer) == covered_layers.end())
                     {

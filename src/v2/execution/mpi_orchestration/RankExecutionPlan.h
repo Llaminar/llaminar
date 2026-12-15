@@ -262,6 +262,7 @@ namespace llaminar2
             std::vector<GlobalDeviceAddress> devices; ///< All devices for this stage
             std::vector<float> tp_weights;            ///< TP weights (empty = equal)
             CollectiveBackendType tp_backend = CollectiveBackendType::AUTO;
+            std::string domain_name; ///< Exact authored stage domain; empty only for unnamed flat PP.
         };
         std::vector<LocalPPStageTPInfo> local_pp_stage_tp_info;
 
@@ -575,6 +576,7 @@ namespace llaminar2
             ss << "    mtp.verify_mode: " << mtpVerifyModeToString(runtime.mtp.verify_mode) << "\n";
             ss << "    mtp.depth_policy: " << mtpDepthPolicyModeToString(runtime.mtp.depth_policy.mode) << "\n";
             ss << "    mtp.depth_defaults_profile: " << mtpDepthDefaultsProfileToString(runtime.mtp.depth_defaults_profile) << "\n";
+            ss << "    mtp.sidecar_dense_policy: " << mtpSidecarDensePolicyToString(runtime.mtp.sidecar_dense_policy) << "\n";
             ss << "    mtp.terminal_head_policy: " << mtpTerminalHeadPolicyToString(runtime.mtp.terminal_head_policy) << "\n";
             ss << "    mtp.depth_demote_zero_accept_effective: " << resolveMTPZeroAcceptDemotionRate(runtime.mtp) << "\n";
             ss << "}";

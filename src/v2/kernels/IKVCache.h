@@ -11,10 +11,13 @@
  */
 
 #pragma once
+#include "../execution/mtp/MTPShiftedCacheOrigin.h"
 
 #include "../execution/config/RuntimeConfig.h" // ActivationPrecision
 #include "../tensors/ITensor.h"                // Lightweight interface (no MPI)
 #include "../tensors/TensorLayout.h"
+#include "qwen4exp/QwenSparseAttention.h"
+#include "kvcache/CacheAuxiliaryState.h"
 #include "../utils/Logger.h"
 #include <cstddef>
 #include <cstdint>
@@ -63,17 +66,18 @@ namespace llaminar2
         {
             StateRole role = StateRole::Standalone;
             int mtp_depth = -1;
+            MTPShiftedCacheOrigin shifted_origin = MTPShiftedCacheOrigin::SuccessorPairsOnly; ///< Frozen model-owned cache coordinates.
 
             bool valid() const
             {
                 return role == StateRole::MTPShiftedSidecar
-                           ? mtp_depth >= 0
-                           : mtp_depth == -1;
+                           ? mtpShiftedPrefixOffset(shifted_origin,mtp_depth)>=0
+                           : mtp_depth == -1 && shifted_origin==MTPShiftedCacheOrigin::SuccessorPairsOnly;
             }
 
             bool operator==(const StateOwnership &other) const
             {
-                return role == other.role && mtp_depth == other.mtp_depth;
+                return role == other.role && mtp_depth == other.mtp_depth && shifted_origin == other.shifted_origin;
             }
         };
 
@@ -273,6 +277,66 @@ namespace llaminar2
         }
 
         /**
+         * @brief Return the canonical always-on Q8_1 Hadamard storage policy for this cache.
+         *
+         * All V and PostRotary K use FullHead (H_head for power-of-2 head_dim >= 32).
+         * PreRotary K uses SplitNoPE64 ([0..rotary_dim) unrotated, [rotary_dim..head_dim)
+         * rotated in H64 blocks) when NoPE >= 64, or None when NoPE < 64.
+         */
+        [[nodiscard]] virtual kv_hadamard::KVHadamardQ81Policy q81HadamardPolicy() const
+        {
+            const int heads = local_n_kv_heads();
+            const int head_dim = (heads > 0) ? (local_kv_dim() / heads) : 0;
+            return kv_hadamard::resolveKVHadamardPolicy(
+                k_precision() == ActivationPrecision::Q8_1,
+                v_precision() == ActivationPrecision::Q8_1,
+                q81_key_policy_.transformsOnRead(),
+                q81_key_policy_.partial_rotary_factor,
+                head_dim);
+        }
+
+        /**
+         * @brief Bind the immutable key-cache RoPE encoding used to resolve Q8_1 Hadamard K basis.
+         *
+         * Must be called during graph construction before tokens are appended. If tokens were
+         * already written to the cache (e.g., standalone preloaded converted-view fixtures),
+         * the stored basis remains immutable so dequantization never disagrees with written bytes.
+         */
+        virtual void configureQ81KeyCachePolicy(const attention::AttentionKeyCachePolicy &policy)
+        {
+            if (k_precision() != ActivationPrecision::Q8_1)
+                return;
+            const int heads = local_n_kv_heads();
+            const int head_dim = (heads > 0) ? (local_kv_dim() / heads) : 0;
+            const auto candidate = kv_hadamard::resolveKVHadamardPolicy(
+                true,
+                v_precision() == ActivationPrecision::Q8_1,
+                policy.transformsOnRead(),
+                policy.partial_rotary_factor,
+                head_dim);
+            const auto current = q81HadamardPolicy();
+            if (q81_key_policy_bound_)
+            {
+                if (current != candidate)
+                {
+                    throw std::logic_error(
+                        "IKVCache Q8_1 Hadamard key policy cannot change to a conflicting basis");
+                }
+                return;
+            }
+            if (q81_data_written_)
+                return;
+            q81_key_policy_ = policy;
+            q81_key_policy_bound_ = true;
+        }
+
+        /** @brief Record that Q8_1 bytes have been appended under the current Hadamard basis. */
+        void markQ81DataWritten() noexcept { q81_data_written_ = true; }
+
+        /** @brief Clear the written-data latch after a full cache reset when unbound. */
+        void clearQ81DataWritten() noexcept { q81_data_written_ = false; }
+
+        /**
          * @brief Descriptor for copying a logical KV block in oldest-to-newest order.
          *
          * The token range is logical within the sequence, not a physical ring row
@@ -465,6 +529,29 @@ namespace llaminar2
          */
         virtual int max_seq_len() const = 0;
 
+        /** @brief Exact admitted independent request slots for typed state attachments. */
+        virtual int request_capacity() const
+        {
+            throw std::logic_error("KV cache does not expose an admitted request capacity");
+        }
+
+        /** @brief Attach one borrowed model-state owner during setup, before request admission.
+         * @param state Exact cache-owned extension; its canonical cache identity must be this object.
+         * @param stream Exact initialization/publication stream; null for CPU.
+         */
+        void attachAuxiliaryState(std::unique_ptr<ICacheAuxiliaryState> state,void *stream)
+        {
+            if(!state || &state->cache()!=this || auxiliary_state_)
+                throw std::invalid_argument("KV auxiliary state must bind exactly once to its canonical cache owner");
+            state->initialize(stream);
+            auxiliary_state_=std::move(state);
+        }
+        /** @brief Inspect the immutable optional model extension without creating a second authority. */
+        ICacheAuxiliaryState *auxiliaryState() noexcept { return auxiliary_state_.get(); }
+        /** @brief Inspect the immutable optional model extension without observing live state. */
+        const ICacheAuxiliaryState *auxiliaryState() const noexcept { return auxiliary_state_.get(); }
+
+
         /**
          * @brief Get number of layers
          */
@@ -479,6 +566,14 @@ namespace llaminar2
          * @return First layer index (0 for non-PP caches)
          */
         virtual int first_layer_index() const { return 0; }
+
+        /** @brief Resolve a physical attention-storage row to its global model layer.
+         * Hybrid caches override this inverse mapping so lifecycle operations
+         * cannot confuse compressed FA slots with model-layer identity.
+         */
+        virtual int modelLayerForAttentionStorage(int storageLayer) const
+        { return first_layer_index()+storageLayer; }
+
 
         /**
          * @brief Remap a global layer index to a local cache index
@@ -610,6 +705,12 @@ namespace llaminar2
          * them. A zero result means device-resident checkpointing is not
          * implemented and is a hard capability failure for GPU MTP rollback.
          */
+        /** @brief Canonical head/count prefix bytes within an opaque sequence checkpoint.
+         * Model auxiliary rollback suffixes are excluded; consumers must never
+         * derive physical metadata rows from complete opaque storage capacity.
+         */
+        virtual size_t deviceSequenceStateMetadataBytes() const { return deviceSequenceStateCheckpointBytes(); }
+
         virtual size_t deviceSequenceStateCheckpointBytes() const
         {
             return 0;
@@ -757,6 +858,28 @@ namespace llaminar2
          * into CUDA/HIP cache internals.
          */
         virtual const int *deviceRingHeadPtr(int layer, int seq_idx = 0) const
+        {
+            (void)layer;
+            (void)seq_idx;
+            return nullptr;
+        }
+
+        /**
+         * @brief Mutable device pointer to the canonical live cached-token count
+         *        for fused megakernels that perform KV append and metadata advance.
+         */
+        virtual int *mutableDeviceCachedTokenCountPtr(int layer, int seq_idx = 0)
+        {
+            (void)layer;
+            (void)seq_idx;
+            return nullptr;
+        }
+
+        /**
+         * @brief Mutable device pointer to the canonical live ring head
+         *        for fused megakernels that perform KV append and metadata advance.
+         */
+        virtual int *mutableDeviceRingHeadPtr(int layer, int seq_idx = 0)
         {
             (void)layer;
             (void)seq_idx;
@@ -1315,6 +1438,27 @@ namespace llaminar2
             return false;
         }
 
+        /**
+         * @brief Borrow native selected-read banks without gathering or converting KV.
+         * @param layer Model layer; hybrid caches resolve its local FA slot exactly once.
+         * @param sequence Admitted request slot.
+         * @param rows Exact execution-owner per-query params on GPU; null on CPU.
+         * @param policy Immutable publication encoding shared with the append stage.
+         * @param stream Exact GPU consumer stream; null on CPU.
+         * @return Stable native codecs/tables and canonical ring mapping; no payload is read.
+         * @throws std::invalid_argument For unsupported geometry or incomplete state authority.
+         * @details Cache construction publishes immutable native tables before capture.
+         * The caller orders append and selected reads through its executor DAG. This
+         * accessor allocates nothing, enqueues no conversion, and never reads GPU state.
+         */
+        virtual qwen4exp::QwenSparseKV acquireSparseAttentionNativeView(
+            int layer, int sequence, const attention::AttentionDeviceParams *rows,
+            attention::AttentionKeyCachePolicy policy, void *stream)
+        {
+            (void)layer; (void)sequence; (void)rows; (void)policy; (void)stream;
+            throw std::invalid_argument("KV cache has no native selected-attention read contract");
+        }
+
         // =================================================================
         // Sharding Info (for tensor parallelism)
         // =================================================================
@@ -1495,7 +1639,11 @@ namespace llaminar2
     private:
         StateOwnership state_ownership_{};
         bool state_ownership_bound_ = false;
+        attention::AttentionKeyCachePolicy q81_key_policy_{};
+        bool q81_key_policy_bound_ = false;
+        bool q81_data_written_ = false;
         std::shared_ptr<void> physical_memory_lease_;
+        std::unique_ptr<ICacheAuxiliaryState> auxiliary_state_;
     };
 
 } // namespace llaminar2

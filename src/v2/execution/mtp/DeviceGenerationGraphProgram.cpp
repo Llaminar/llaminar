@@ -9,7 +9,10 @@
 #include "DeviceGenerationGraphProgram.h"
 
 #include "backends/IBackend.h"
+#include "backends/GPUDeviceContextPool.h"
+#include "planning/PhysicalMemoryAuthority.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "execution/local_execution/graph/IRetainedGraphStorageBoundary.h"
 
 namespace llaminar2
 {
@@ -66,6 +69,14 @@ bool DeviceGenerationGraphProgram::native(IGPUGraphCapture &destination,
         error = "Generation graph requires a complete non-empty transaction";
         return false;
     }
+    for (const auto &fragment : program.terminal)
+    {
+        if(!fragment.valid()||fragment.capture==&destination||fragment.capture->nodeCount()==0)
+        {
+            error="Generation graph terminal requires complete participant-local release fragments";
+            return false;
+        }
+    }
     for (const auto &fragment : program.entry)
     {
         if (!fragment.valid() || fragment.capture == &destination ||
@@ -79,7 +90,7 @@ bool DeviceGenerationGraphProgram::native(IGPUGraphCapture &destination,
     {
         if (!fragment.valid() || fragment.capture == &destination ||
             fragment.capture->nodeCount() == 0 ||
-            fragment.execution == DeviceControlledLoopFragmentExecution::IfDeviceSelectorAtLeast)
+            isSelectorThresholdConditional(fragment.execution))
         {
             error = "Generation graph initialization requires complete non-selector fragments";
             return false;
@@ -89,7 +100,7 @@ bool DeviceGenerationGraphProgram::native(IGPUGraphCapture &destination,
     {
         if (!fragment.valid() || fragment.capture == &destination ||
             fragment.capture->nodeCount() == 0 ||
-            (!dynamic && fragment.execution == DeviceControlledLoopFragmentExecution::IfDeviceSelectorAtLeast))
+            (!dynamic && isSelectorThresholdConditional(fragment.execution)))
         {
             error = "Generation graph contains an incomplete, self-referencing or algorithm-incompatible fragment";
             return false;
@@ -134,7 +145,10 @@ bool DeviceGenerationGraphProgram::native(IGPUGraphCapture &destination,
 bool DeviceGenerationGraphProgram::ticketPublisher(IGPUGraphCapture &destination,
     IWorkerGPUContext &context, IBackend &backend, DeviceId device,
     const DeviceGenerationGraphControl &control, const uint32_t *maintenance_due,
-    sampling_math::DeviceGenerationDispatchTicket *tickets, std::string &error)
+    sampling_math::DeviceGenerationDispatchTicket *tickets, std::string &error,
+    IRetainedGraphStorageBoundary *storage_boundary,
+    sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
+    const uint32_t *next_suffix_active)
 {
     if (!validateDestination(destination, control, error))
         return false;
@@ -149,15 +163,59 @@ bool DeviceGenerationGraphProgram::ticketPublisher(IGPUGraphCapture &destination
         error = "Generation ticket publisher requires the exact GPU backend and persistent ticket storage";
         return false;
     }
+    if(storage_boundary){
+        if(const auto original=storage_boundary->retainedParticipantSource()){
+            if(original->device()!=device || storage_boundary->device()!=device || original->worker().get()!=&context)
+                throw std::invalid_argument("Generation ticket publisher requires its original retained source worker/device");
+            const auto current=GPUDeviceContextPool::instance().retainExistingContextProvenance(device);
+            original->requireWorker(current.worker());
+            if(original->generation()!=current.generation() || original->memory()->phase()!=PhysicalMemoryAuthorityPhase::Admitted)
+                throw std::logic_error("Generation ticket publisher has a stale original source generation");
+            if(!context.ownsCurrentThread()){
+                // Move the WHOLE cold native/software capture, not only its
+                // terminal kernel. No host capture scope crosses worker queues.
+                bool compiled=false;
+                context.submitAndWait([&]{
+                    if(!context.ownsCurrentThread())
+                        throw std::logic_error("Generation ticket publisher dispatch did not enter its original worker");
+                    compiled=ticketPublisher(destination,context,backend,device,
+                        control,maintenance_due,tickets,error,storage_boundary,mapped_host_tickets,
+                        next_suffix_active);
+                });
+                return compiled;
+            }
+        }
+    }
     ScopedBackendGraphCapture recording(context, destination, "device_generation_ticket_publisher");
     if (!recording.begin())
     {
         error = "Generation ticket publisher could not begin isolated capture";
         return false;
     }
-    const bool enqueued = backend.enqueuePublishDeviceGenerationDispatchTickets(
-        control.rows, control.stride, control.requests, maintenance_due,
-        tickets, device.gpu_ordinal(), destination.executionStream());
+    const bool use_mapped =
+        mapped_host_tickets && backend.supportsMappedHostDispatchTicketPublication();
+    const bool enqueued = next_suffix_active
+        ? backend.enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
+              control.rows, control.stride, control.requests, maintenance_due,
+              next_suffix_active, tickets, use_mapped ? mapped_host_tickets : nullptr,
+              device.gpu_ordinal(), destination.executionStream())
+        : (use_mapped
+               ? backend.enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+                     control.rows, control.stride, control.requests, maintenance_due,
+                     tickets, mapped_host_tickets, device.gpu_ordinal(), destination.executionStream())
+               : backend.enqueuePublishDeviceGenerationDispatchTickets(
+                     control.rows, control.stride, control.requests, maintenance_due,
+                     tickets, device.gpu_ordinal(), destination.executionStream()));
+    if(enqueued&&storage_boundary)
+    {
+        if(storage_boundary->device()!=device)
+            throw std::logic_error("Generation ticket publisher immutable storage belongs to another participant");
+        if(control.requests!=1)
+            throw std::logic_error("One immutable storage lane requires one admitted generation controller");
+        storage_boundary->recordTerminalClose(destination.executionStream(),
+            control.rows+sampling_math::kDeviceGenerationControlOk,
+            control.rows+sampling_math::kDeviceGenerationControlRequestComplete);
+    }
     // Close exactly once even when enqueue reports failure. The scope also
     // closes on an asynchronous-backend exception, preserving its diagnostic.
     recording.finish();

@@ -2,7 +2,7 @@
  * @file Test__ExpertTierGpuBlobTransferIntegration.cpp
  * @brief Real-device CUDA/ROCm packed and floating expert relay proof.
  *
- * The test transfers a production-shaped separated NativeVNNI projection in
+ * The test transfers a production-shaped separated NativeQuantised projection in
  * CUDA-to-ROCm, ROCm-to-CUDA, and same-backend/no-P2P directions, then repeats
  * the cross-backend production lane for contiguous FP16, BF16, and FP32
  * payloads. It validates every byte, exercises the double-buffered async-DMA
@@ -10,6 +10,9 @@
  * while migration remains a background transaction.
  */
 
+#include "../../fixtures/transfer/ComponentTransferExecutionPoolFixtureAccess.h"
+#include "../../utils/CodedGpuRelayWireFixture.h"
+#include "../../fixtures/backends/OriginalRankLocalNativeReplay.h"
 #include "backends/BackendManager.h"
 #include "backends/ComputeBackend.h"
 #include "backends/GPUDeviceContextPool.h"
@@ -19,6 +22,7 @@
 #include "execution/moe/ExpertTierGpuBlobTransferLane.h"
 #include "execution/moe/MoEOverlayGpuRemoteProjectionEndpoint.h"
 #include "transfer/TransferEngine.h"
+#include "tensors/NativeQuantisedScalePlane.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmKernel.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #include "kernels/rocm/gemm/ROCmFloatingPointGemmKernel.h"
@@ -404,8 +408,7 @@ namespace llaminar2
                     .slot_capacity = 2u,
                     .execution_lane_capacity = 2u,
                     .execution_streams =
-                        TransferEngine::instance()
-                            .allocatePersistentTransferExecutionLanes(
+                        ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                 2u,
                                 source_device,
                                 "blob_progress_source:" + identity),
@@ -418,8 +421,7 @@ namespace llaminar2
                     .slot_capacity = 2u,
                     .execution_lane_capacity = 2u,
                     .execution_streams =
-                        TransferEngine::instance()
-                            .allocatePersistentTransferExecutionLanes(
+                        ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                 2u,
                                 destination_device,
                                 "blob_progress_destination:" + identity),
@@ -1203,7 +1205,7 @@ namespace llaminar2
                 .source_device = source_device,
                 .destination_device = destination_device,
             };
-            const NativeVnniSourceIdentity source_identity{
+            const NativeQuantisedSourceIdentity source_identity{
                 .codebook_id = 5,
                 .is_superblock = false,
                 .present = true,
@@ -1223,10 +1225,10 @@ namespace llaminar2
                                    .allocatePersistentTransferStagingSlices(
                                        manifest.maximum_chunk_bytes,
                                        1u,
-                                       source_device)
+                                       source_device,
+                                       HostTransferAccess::CrossProcessReadable)
                                    .front(),
-                    .execution = TransferEngine::instance()
-                                     .allocatePersistentTransferExecutionLanes(
+                    .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                          1u,
                                          source_device,
                                          "remote_blob_source:" + direction)
@@ -1243,10 +1245,10 @@ namespace llaminar2
                                    .allocatePersistentTransferStagingSlices(
                                        manifest.maximum_chunk_bytes,
                                        1u,
-                                       destination_device)
+                                       destination_device,
+                                       HostTransferAccess::CrossProcessReadable)
                                    .front(),
-                    .execution = TransferEngine::instance()
-                                     .allocatePersistentTransferExecutionLanes(
+                    .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                          1u,
                                          destination_device,
                                          "remote_blob_destination:" + direction)
@@ -1415,6 +1417,166 @@ namespace llaminar2
             source_backend->destroyEvent(
                 source_ready_event,
                 source_device.gpu_ordinal());
+        }
+
+        /**
+         * @brief Admit native MXFP4 GPU roots at the real remote-projection endpoints.
+         *
+         * MXFP4 GPU roots carry one E8M0 byte per block. The source endpoint
+         * constructor and the destination manifest admission both authenticate
+         * the live descriptor against the manifest's plane extents; a root that
+         * declares a halfword primary plane must be rejected at both seams.
+         * @param device Exact single GPU owning both endpoint lanes.
+         * @param peer Same-backend identity of the remote endpoint (not allocated).
+         */
+        void admitMXFP4RemoteGpuEndpoints(DeviceId device, DeviceId peer)
+        {
+            IBackend *backend = getBackendFor(device);
+            ASSERT_NE(backend, nullptr);
+            const int ordinal = device.gpu_ordinal();
+            // Odd block count: the one-byte plane ends inside its last storage word.
+            constexpr int n = 131;
+            constexpr int k = 96;
+            constexpr std::size_t blocks = static_cast<std::size_t>(n) * (k / 32);
+            const std::size_t scale_storage_bytes =
+                nativeQuantisedScalePlaneStorageWords(kNativeQuantisedMXFP4Codebook, blocks) * sizeof(std::uint16_t);
+            auto *payload = static_cast<std::uint8_t *>(backend->allocate(blocks * 16, ordinal));
+            auto *scales = static_cast<std::uint16_t *>(backend->allocate(scale_storage_bytes, ordinal));
+            ASSERT_NE(payload, nullptr);
+            ASSERT_NE(scales, nullptr);
+            const GpuExpertPackedDescriptor descriptor{
+                .ptrs = {.d_vnni = payload, .d_scales = scales},
+                .n = n,
+                .k = k,
+                .blocks_per_row = static_cast<std::uint32_t>(k / 32),
+                .codebook_id = kNativeQuantisedMXFP4Codebook,
+                .payload_bytes_per_block = 16,
+                .is_asymmetric = false,
+                .has_emins = false,
+                .vnni_bytes = blocks * 16,
+                .scales_bytes = blocks,
+            };
+            auto halfword = descriptor;
+            halfword.scales_bytes = blocks * sizeof(std::uint16_t);
+            const NativeQuantisedSourceIdentity source_identity{
+                .codebook_id = kNativeQuantisedMXFP4Codebook,
+                .is_superblock = false,
+                .present = true,
+            };
+            const auto identity = [&](DeviceId source, DeviceId destination)
+            {
+                return MoEOverlayRemoteProjectionIdentity{
+                    .expected_epoch = 2000u,
+                    .candidate_epoch = 2001u,
+                    .execution_fingerprint = {.low = 0x6d786670u, .high = 0x34000000u},
+                    .migration_index = 3,
+                    .layer_idx = 2,
+                    .expert_id = 7,
+                    .projection = ExpertTierWeightProjection::Down,
+                    .source_participant = 0,
+                    .destination_participant = 1,
+                    .source_world_rank = 0,
+                    .destination_world_rank = 1,
+                    .source_device = source,
+                    .destination_device = destination,
+                };
+            };
+            const auto outgoing = makeMoEOverlayRemoteGpuProjectionManifest(
+                identity(device, peer), descriptor, source_identity, /*maximum_chunk_bytes=*/1024);
+            const auto incoming = makeMoEOverlayRemoteGpuProjectionManifest(
+                identity(peer, device), descriptor, source_identity, /*maximum_chunk_bytes=*/1024);
+            std::string error;
+            ASSERT_TRUE(outgoing.valid(&error)) << error;
+            ASSERT_TRUE(incoming.valid(&error)) << error;
+            EXPECT_EQ(outgoing.region_bytes,
+                      (std::array<std::uint64_t, 4>{blocks * 16, blocks, 0u, 0u}));
+
+            const auto make_lane = [&](const char *name)
+            {
+                return std::make_shared<MoEOverlayGpuRemoteProjectionLane>(
+                    MoEOverlayGpuRemoteProjectionLane::Config{
+                        .device = device,
+                        .staging = TransferEngine::instance()
+                                       .allocatePersistentTransferStagingSlices(
+                                           outgoing.maximum_chunk_bytes, 1u, device,
+                                           HostTransferAccess::CrossProcessReadable)
+                                       .front(),
+                        .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(
+                                         TransferEngine::instance(), 1u, device, name)
+                                         .front(),
+                        .progress = BackgroundTransferProgressBinding::nativeStream(),
+                        .lane_name = name,
+                        .perf_device = device.to_string(),
+                    });
+            };
+            auto source_lane = make_lane("mxfp4_remote_source_admission");
+            auto destination_lane = make_lane("mxfp4_remote_destination_admission");
+            ASSERT_TRUE(source_lane->materialize(&error)) << error;
+            ASSERT_TRUE(destination_lane->materialize(&error)) << error;
+
+            IWorkerGPUContext &context = GPUDeviceContextPool::instance().getContext(device);
+            void *producer_stream = context.getOrCreateAuxiliaryStream("mxfp4_remote_admission_producer");
+            ASSERT_NE(producer_stream, nullptr);
+            void *ready = backend->createEvent(ordinal);
+            ASSERT_NE(ready, nullptr);
+            ASSERT_TRUE(backend->recordEvent(ready, ordinal, producer_stream));
+
+            auto lifetime = std::make_shared<int>(1);
+            {
+                EXPECT_NO_THROW((void)MoEOverlayGpuRemoteProjectionSource(
+                    outgoing, source_lane, descriptor,
+                    ExpertTierSourceReadiness::producerEvent(ready), lifetime));
+                EXPECT_THROW((void)MoEOverlayGpuRemoteProjectionSource(
+                    outgoing, source_lane, halfword,
+                    ExpertTierSourceReadiness::producerEvent(ready), lifetime),
+                    std::invalid_argument);
+            }
+
+            const auto factory_for = [&](GpuExpertPackedDescriptor bound)
+            {
+                return [=](const MoEOverlayRemoteProjectionManifest &,
+                           MoEOverlayGpuRemoteProjectionDestinationBinding *binding,
+                           std::string *factory_error) -> bool
+                {
+                    std::shared_ptr<ITensorGemm> engine;
+#ifdef HAVE_CUDA
+                    if (device.is_cuda())
+                        engine = std::make_shared<cuda::CUDAQuantisedGemmKernel>(
+                            n, k, ordinal, bound.ptrs.d_vnni,
+                            static_cast<std::uint16_t *>(bound.ptrs.d_scales), nullptr, nullptr,
+                            bound.codebook_id, bound.blocks_per_row, lifetime, source_identity);
+#endif
+#ifdef HAVE_ROCM
+                    if (device.is_rocm())
+                        engine = std::make_shared<rocm::ROCmQuantisedGemmKernel>(
+                            n, k, ordinal, bound.ptrs.d_vnni, bound.ptrs.d_scales, nullptr, nullptr,
+                            bound.codebook_id, bound.blocks_per_row, lifetime, source_identity);
+#endif
+                    if (!binding || !engine)
+                    {
+                        if (factory_error)
+                            *factory_error = "MXFP4 admission fixture has no destination engine";
+                        return false;
+                    }
+                    *binding = {.descriptor = bound, .engine = std::move(engine)};
+                    return true;
+                };
+            };
+            {
+                MoEOverlayGpuRemoteProjectionDestination accepted(
+                    identity(peer, device), destination_lane, factory_for(descriptor), lifetime);
+                EXPECT_TRUE(accepted.beginManifest(incoming, &error)) << error;
+            }
+            {
+                MoEOverlayGpuRemoteProjectionDestination rejected(
+                    identity(peer, device), destination_lane, factory_for(halfword), lifetime);
+                EXPECT_FALSE(rejected.beginManifest(incoming, &error));
+                EXPECT_NE(error.find("descriptor differs"), std::string::npos) << error;
+            }
+
+            backend->destroyEvent(ready, ordinal);
+            backend->free(scales, ordinal);
+            backend->free(payload, ordinal);
         }
 
         /**
@@ -1594,10 +1756,10 @@ namespace llaminar2
                                        .allocatePersistentTransferStagingSlices(
                                            manifest.maximum_chunk_bytes,
                                            1u,
-                                           source_device)
+                                           source_device,
+                                           HostTransferAccess::CrossProcessReadable)
                                        .front(),
-                        .execution = TransferEngine::instance()
-                                         .allocatePersistentTransferExecutionLanes(
+                        .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                              1u,
                                              source_device,
                                              "remote_float_source:" + direction)
@@ -1614,10 +1776,10 @@ namespace llaminar2
                                        .allocatePersistentTransferStagingSlices(
                                            manifest.maximum_chunk_bytes,
                                            1u,
-                                           destination_device)
+                                           destination_device,
+                                           HostTransferAccess::CrossProcessReadable)
                                        .front(),
-                        .execution = TransferEngine::instance()
-                                         .allocatePersistentTransferExecutionLanes(
+                        .execution = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(TransferEngine::instance(),
                                              1u,
                                              destination_device,
                                              "remote_float_destination:" + direction)
@@ -1741,6 +1903,193 @@ namespace llaminar2
                 source_device.gpu_ordinal());
         }
 
+        /** @brief Prepare exact coded planes on one endpoint and retire them on that backend. */
+        class CodedDeviceProjection final
+        {
+        public:
+            using Host = test::CodedGpuRelayWireFixture;
+
+            /** @brief Establish stable native root identity before publishing any commands. */
+            CodedDeviceProjection(DeviceId device, const Host &root, const std::string &identity)
+                : backend_(getBackendFor(device)), ordinal_(device.gpu_ordinal()),
+                  stream_(GPUDeviceContextPool::instance().getContext(device).getOrCreateAuxiliaryStream(identity)),
+                  payload_(plane(root.payload)), codes_(plane(root.codes)), headers_(plane(root.headers)),
+                  descriptor_(root.descriptor(payload_.get(), codes_.get(), headers_.get()))
+            {
+                if (!backend_->synchronizeStream(stream_, ordinal_))
+                    throw std::runtime_error("Could not close coded projection fixture upload");
+            }
+
+            /** @return Immutable descriptor for exact native planes on this backend. */
+            const GpuExpertPackedDescriptor &descriptor() const noexcept { return descriptor_; }
+
+            /** @return Read-only view for native packed download through a retained epoch. */
+            ExpertTierGpuConstProjectionView view() const noexcept
+            {
+                return {.payload = descriptor_.ptrs.d_vnni,
+                    .scales = static_cast<const uint16_t *>(descriptor_.ptrs.d_scales),
+                    .mins = static_cast<const uint16_t *>(descriptor_.ptrs.d_mins),
+                    .payload_bytes = descriptor_.vnni_bytes, .scales_bytes = descriptor_.scales_bytes,
+                    .mins_bytes = descriptor_.mins_bytes, .metadata_layout = descriptor_.metadata_layout};
+            }
+
+            /** @brief Compare all resident bytes, including unintersected fields and reader guards. */
+            void expectExact(const Host &expected) const
+            {
+                const auto compare = [&](const auto &pointer, const auto &bytes) {
+                    if (bytes.empty())
+                        return;
+                    std::vector<uint8_t> actual(bytes.size());
+                    ASSERT_TRUE(backend_->deviceToHostOnStream(actual.data(), pointer.get(), actual.size(), ordinal_, stream_));
+                    ASSERT_TRUE(backend_->synchronizeStream(stream_, ordinal_));
+                    EXPECT_EQ(actual, bytes);
+                };
+                compare(payload_, expected.payload);
+                compare(codes_, expected.codes);
+                compare(headers_, expected.headers);
+            }
+
+        private:
+            struct PlaneDeleter
+            {
+                IBackend *backend;
+                int ordinal;
+                void operator()(uint8_t *bytes) const { backend->free(bytes, ordinal); }
+            };
+            using Plane = std::unique_ptr<uint8_t, PlaneDeleter>;
+
+            /** @return One plane whose immutable pattern is published on the owned setup stream. */
+            Plane plane(const std::vector<uint8_t> &bytes) const
+            {
+                Plane result(nullptr, {backend_, ordinal_});
+                if (!bytes.empty())
+                {
+                    result.reset(static_cast<uint8_t *>(backend_->allocate(bytes.size(), ordinal_)));
+                    if (!result || !backend_->hostToDeviceOnStream(result.get(), bytes.data(), bytes.size(), ordinal_, stream_))
+                        throw std::runtime_error("Could not upload coded projection fixture plane");
+                }
+                return result;
+            }
+
+            IBackend *backend_;
+            int ordinal_;
+            void *stream_;
+            Plane payload_, codes_, headers_;
+            GpuExpertPackedDescriptor descriptor_;
+        };
+
+        /** @test The CUDA producer writes exactly the backend-neutral coded wire for all formats. */
+        TEST(ExpertTierGpuBlobTransferIntegration, CUDACodedCrossBackendSourceWireMatchesHost)
+        {
+#ifndef HAVE_CUDA
+            GTEST_SKIP() << "CUDA is required";
+#else
+            const auto device = DeviceId::cuda(0);
+            ASSERT_NE(getBackendFor(device), nullptr);
+            using Fixture = test::CodedGpuRelayWireFixture;
+            const auto overlap = ExpertTierWeightProjectionIntersection::between(Fixture::source_root, Fixture::destination_root);
+            constexpr auto capacity = Fixture::chunk_capacity;
+            auto staging = TransferEngine::instance().allocateMappedHostTransferSlices(capacity, 1u, device);
+            const auto epoch = MappedTransferProgressEpoch::create({.device = device, .slot_capacity = 1,
+                .execution_lane_capacity = 1, .execution_streams = test::ComponentTransferExecutionPoolFixtureAccess::allocate(
+                    TransferEngine::instance(), 1u, device, "coded_cross_backend_source"),
+                .maximum_bytes = capacity, .name = "coded_cross_backend_source"});
+            auto slot = epoch->reserveSlot(MappedTransferDirection::DeviceToHost, staging[0], "coded_cross_backend_wire");
+            unsigned covered = 0u;
+            for (const auto &source_format : native_quantised_formats::kAllSourceFormats)
+            {
+                if (!cpu::native_quantised::migrationUsesSuperblockCodes(*source_format.metadata))
+                    continue;
+                ++covered;
+                SCOPED_TRACE(source_format.quant_type);
+                Fixture source(*source_format.metadata, Fixture::source_root, 3u, 11u);
+                Fixture destination(*source_format.metadata, Fixture::destination_root, 5u, 27u);
+                CodedDeviceProjection native(device, source, "coded_cross_backend_source_fixture");
+                ExpertTierGpuBlobChunkProtocol protocol(capacity);
+                ASSERT_TRUE(protocol.begin(native.descriptor(), destination.descriptor(), overlap));
+                const auto &pack = protocol.codedLayouts()->pack;
+                while (const auto chunk = protocol.takeNext())
+                {
+                    const auto expected = source.wire(pack, chunk->first_unit, chunk->unit_count);
+                    auto *mapped = static_cast<uint8_t *>(staging[0]->mutableHostData());
+                    std::fill_n(mapped, capacity, 0xa3u);
+                    slot.publishPackedDeviceToMappedHost(native.view(), pack, chunk->first_unit, chunk->unit_count, nullptr, 0u);
+                    auto progress = MappedTransferProgress::Pending;
+                    std::string error;
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (progress == MappedTransferProgress::Pending && std::chrono::steady_clock::now() < deadline)
+                    {
+                        ASSERT_TRUE(epoch->submitOutstandingProgress());
+                        progress = slot.poll(&error);
+                        std::this_thread::yield();
+                    }
+                    ASSERT_EQ(progress, MappedTransferProgress::Ready) << error;
+                    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), mapped));
+                    EXPECT_TRUE(std::all_of(mapped + expected.size(), mapped + capacity, [](uint8_t b) { return b == 0xa3u; }));
+                }
+            }
+            EXPECT_EQ(covered, 13u);
+#endif
+        }
+
+        /** @test Both real vendor directions preserve phased layouts, live bytes and neighboring code bits. */
+        TEST(ExpertTierGpuBlobTransferIntegration, CUDAAndROCmCodedRelayPreservesAllSourcePlanes)
+        {
+#if !defined(HAVE_CUDA) || !defined(HAVE_ROCM)
+            GTEST_SKIP() << "CUDA and ROCm are both required";
+#else
+            ASSERT_NE(getBackendFor(DeviceId::cuda(0)), nullptr);
+            ASSERT_NE(getBackendFor(DeviceId::rocm(0)), nullptr);
+            using Fixture = test::CodedGpuRelayWireFixture;
+            const auto overlap = ExpertTierWeightProjectionIntersection::between(Fixture::source_root, Fixture::destination_root);
+            constexpr auto capacity = Fixture::chunk_capacity;
+            for (const auto &[src, dst] : {std::pair{DeviceId::cuda(0), DeviceId::rocm(0)},
+                                          std::pair{DeviceId::rocm(0), DeviceId::cuda(0)}})
+            {
+                const auto identity = src.to_string() + "_coded_to_" + dst.to_string();
+                auto epochs = makeRetainedRelayEpochs(src, dst, capacity, identity);
+                const auto source_staging = TransferEngine::instance().allocateMappedHostTransferSlices(capacity, 2u, src);
+                const auto dest_staging = TransferEngine::instance().allocateMappedHostTransferSlices(capacity, 2u, dst);
+                ExpertTierGpuBlobTransferLane lane({.source_device = src, .destination_device = dst,
+                    .relay_kind = ExpertTierGpuBlobRelayKind::CrossBackend, .staging_capacity_bytes = capacity,
+                    .source_mapped_staging = {source_staging[0], source_staging[1]},
+                    .destination_mapped_staging = {dest_staging[0], dest_staging[1]},
+                    .source_progress_epoch = epochs.source, .destination_progress_epoch = epochs.destination, .lane_name = identity});
+                std::string error;
+                ASSERT_TRUE(lane.materialize(&error)) << error;
+                unsigned epoch = 0u;
+                for (const auto &source_format : native_quantised_formats::kAllSourceFormats)
+                {
+                    if (!cpu::native_quantised::migrationUsesSuperblockCodes(*source_format.metadata))
+                        continue;
+                    SCOPED_TRACE(identity + ":" + std::string(source_format.quant_type));
+                    Fixture source(*source_format.metadata, Fixture::source_root, 3u, 11u);
+                    Fixture destination(*source_format.metadata, Fixture::destination_root, 5u, 27u);
+                    CodedDeviceProjection native_source(src, source, identity + ":source"),
+                        native_destination(dst, destination, identity + ":destination");
+                    ASSERT_TRUE(lane.accepts(native_source.descriptor(), native_destination.descriptor(), overlap, &error)) << error;
+                    const auto before = lane.stats().host_relay_bytes;
+                    ASSERT_TRUE(lane.start(native_source.descriptor(), native_destination.descriptor(), overlap,
+                        ExpertTierSourceReadiness::publishedResidencyBank(++epoch), &error)) << error;
+                    auto progress = ExpertTierGpuBlobTransferProgress::Pending;
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (progress == ExpertTierGpuBlobTransferProgress::Pending && std::chrono::steady_clock::now() < deadline)
+                    {
+                        ASSERT_TRUE(epochs.source->submitOutstandingProgress());
+                        ASSERT_TRUE(epochs.destination->submitOutstandingProgress());
+                        progress = lane.poll(&error);
+                        std::this_thread::yield();
+                    }
+                    ASSERT_EQ(progress, ExpertTierGpuBlobTransferProgress::Ready) << error;
+                    EXPECT_EQ(lane.stats().host_relay_bytes - before, lane.quotedPayloadBytes());
+                    destination.copyIntersectionFrom(source, overlap);
+                    native_destination.expectExact(destination);
+                }
+                EXPECT_EQ(epoch, 13u);
+            }
+#endif
+        }
+
         TEST(
             ExpertTierGpuBlobTransferIntegration,
             CUDAAndROCmRelayBothDirectionsByteExactlyWithoutInferenceWaits)
@@ -1795,71 +2144,71 @@ namespace llaminar2
 #if !defined(HAVE_CUDA)
             GTEST_SKIP() << "CUDA is required";
 #else
-            IBackend *cuda = getCUDABackend();
-            if (!cuda || cuda->deviceCount() < 2)
-                GTEST_SKIP() << "Two CUDA devices are required";
+            // Both unavailable directions are original observations, never
+            // a disabled native edge or an inferred absence. Idle discovery
+            // ranks retain the original setup/retirement consensus.
+            const auto pairFor = [](const RankInventory &rank) {
+                return test::observedNativeDirectedPeerPair(rank, DeviceType::CUDA,
+                    [](DeviceId destination, DeviceId source) -> std::optional<bool> {
+                        const auto forward = DeviceManager::instance().peerAccessAvailable(destination, source);
+                        const auto reverse = DeviceManager::instance().peerAccessAvailable(source, destination);
+                        if (!forward || !reverse)
+                            throw std::invalid_argument("No-peer relay requires both original directed observations");
+                        return !*forward && !*reverse;
+                    });
+            };
+            const std::array families{test::NativeReplayFamily{DeviceType::CUDA, 2}};
+            test::originalRankLocalReplay(std::span<const test::NativeReplayFamily>(families), [&](const auto &) {
+                const auto mpi = MPIContextFactory::global();
+                const auto pair = pairFor(mpi->clusterInventory()->getRank(mpi->rank()));
+                ASSERT_TRUE(pair.has_value());
+                ScopedHeterogeneousBlobPerfStats perf_stats;
+                runHeterogeneousBlobDirection(
+                    (*pair)[0],
+                    (*pair)[1],
+                    1009u,
+                    ExpertTierGpuBlobRelayKind::SameBackendWithoutPeerAccess);
+                runHeterogeneousBlobDirection(
+                    (*pair)[1],
+                    (*pair)[0],
+                    1013u,
+                    ExpertTierGpuBlobRelayKind::SameBackendWithoutPeerAccess);
 
-            DeviceManager &devices = DeviceManager::instance();
-            devices.initialize(-1, false);
-            const auto zero_reads_one = devices.peerAccessAvailable(
-                DeviceId::cuda(0), DeviceId::cuda(1));
-            const auto one_reads_zero = devices.peerAccessAvailable(
-                DeviceId::cuda(1), DeviceId::cuda(0));
-            ASSERT_TRUE(zero_reads_one.has_value());
-            ASSERT_TRUE(one_reads_zero.has_value());
-            if (*zero_reads_one || *one_reads_zero)
-            {
-                GTEST_SKIP()
-                    << "This certificate requires a CUDA pair with no directed "
-                       "peer access; native peer lanes are authoritative here";
-            }
-
-            ScopedHeterogeneousBlobPerfStats perf_stats;
-            runHeterogeneousBlobDirection(
-                DeviceId::cuda(0),
-                DeviceId::cuda(1),
-                1009u,
-                ExpertTierGpuBlobRelayKind::SameBackendWithoutPeerAccess);
-            runHeterogeneousBlobDirection(
-                DeviceId::cuda(1),
-                DeviceId::cuda(0),
-                1013u,
-                ExpertTierGpuBlobRelayKind::SameBackendWithoutPeerAccess);
-
-            double completed = 0.0;
-            for (const auto &record :
-                 PerfStatsCollector::snapshot({"moe_overlay_residency"}))
-            {
-                if (record.kind != PerfStatRecord::Kind::Counter ||
-                    record.name != "gpu_host_relay_transfers_completed")
+                double completed = 0.0;
+                for (const auto &record :
+                     PerfStatsCollector::snapshot({"moe_overlay_residency"}))
                 {
-                    continue;
+                    if (record.kind != PerfStatRecord::Kind::Counter ||
+                        record.name != "gpu_host_relay_transfers_completed")
+                    {
+                        continue;
+                    }
+                    const auto relay_kind = record.tags.find("relay_kind");
+                    const auto background = record.tags.find("background");
+                    const auto blocking = record.tags.find("blocking");
+                    const auto source_transport =
+                        record.tags.find("source_transport");
+                    const auto stream_class =
+                        record.tags.find("stream_class");
+                    if (relay_kind != record.tags.end() &&
+                        relay_kind->second == "same_backend_no_peer" &&
+                        background != record.tags.end() &&
+                        background->second == "true" &&
+                        blocking != record.tags.end() &&
+                        blocking->second == "false" &&
+                        source_transport != record.tags.end() &&
+                        source_transport->second ==
+                            "retained_mapped_progress_epoch" &&
+                        stream_class != record.tags.end() &&
+                        stream_class->second == "latency_critical")
+                    {
+                        completed += record.value;
+                    }
                 }
-                const auto relay_kind = record.tags.find("relay_kind");
-                const auto background = record.tags.find("background");
-                const auto blocking = record.tags.find("blocking");
-                const auto source_transport =
-                    record.tags.find("source_transport");
-                const auto stream_class =
-                    record.tags.find("stream_class");
-                if (relay_kind != record.tags.end() &&
-                    relay_kind->second == "same_backend_no_peer" &&
-                    background != record.tags.end() &&
-                    background->second == "true" &&
-                    blocking != record.tags.end() &&
-                    blocking->second == "false" &&
-                    source_transport != record.tags.end() &&
-                    source_transport->second ==
-                        "retained_mapped_progress_epoch" &&
-                    stream_class != record.tags.end() &&
-                    stream_class->second == "latency_critical")
-                {
-                    completed += record.value;
-                }
-            }
-            EXPECT_EQ(completed, 2.0)
-                << "PerfStats must prove both no-P2P CUDA movements used the "
-                   "non-blocking background host relay";
+                EXPECT_EQ(completed, 2.0)
+                    << "PerfStats must prove both no-P2P CUDA movements used the "
+                       "non-blocking background host relay";
+            }, [&](const RankInventory &rank) { return pairFor(rank).has_value(); });
 #endif
         }
 
@@ -2014,5 +2363,28 @@ namespace llaminar2
                 << "PerfStats must prove every floating precision moved both ways";
 #endif
         }
+
+        TEST(ExpertTierGpuBlobTransferIntegration, CUDAAdmitsMXFP4RemoteGpuRootsWithOneBytePrimaryPlane)
+        {
+#if !defined(HAVE_CUDA)
+            GTEST_SKIP() << "CUDA is required";
+#else
+            if (!getBackendFor(DeviceId::cuda(0)))
+                GTEST_SKIP() << "No CUDA device is available";
+            admitMXFP4RemoteGpuEndpoints(DeviceId::cuda(0), DeviceId::cuda(1));
+#endif
+        }
+
+        TEST(ExpertTierGpuBlobTransferIntegration, ROCmAdmitsMXFP4RemoteGpuRootsWithOneBytePrimaryPlane)
+        {
+#if !defined(HAVE_ROCM)
+            GTEST_SKIP() << "ROCm is required";
+#else
+            if (!getBackendFor(DeviceId::rocm(0)))
+                GTEST_SKIP() << "No ROCm device is available";
+            admitMXFP4RemoteGpuEndpoints(DeviceId::rocm(0), DeviceId::rocm(1));
+#endif
+        }
+
     } // namespace
 } // namespace llaminar2

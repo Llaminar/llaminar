@@ -2,9 +2,9 @@
  * @file ExpertTierGpuBlobTransferLane.h
  * @brief Persistent packed-expert relay through retained GPU progress epochs.
  *
- * CUDA and ROCm consume the same separated NativeVNNI expert layout, so a
- * GPU edge must preserve the packed bytes instead of decoding and repacking
- * them. Cross-runtime edges cannot portably share events or allocations, while
+ * CUDA and ROCm consume the same separated NativeQuantised expert layout, so a
+ * GPU edge must preserve the packed bytes without reconstructing scale factors.
+ * Coded edges assemble the same live-unit wire on either backend. Cross-runtime edges cannot portably share events or allocations, while
  * a same-runtime edge without driver-reported peer access must not rely on a
  * runtime's implicit `MemcpyPeerAsync` fallback. Both cases use this bounded,
  * double-buffered host relay. One retained source epoch writes into
@@ -17,9 +17,12 @@
 
 #pragma once
 
+#include "MoEOverlayRemoteProjectionProtocol.h"
+
 #include "ExpertTierSourceReadiness.h"
 #include "ExpertTierTransferMeasurement.h"
 #include "GPUExpertTransfer.h"
+#include "ExpertTierProjectionByteRange.h"
 #include "../../backends/DeviceId.h"
 #include "../../transfer/MappedTransferProgressEpoch.h"
 
@@ -33,19 +36,20 @@
 
 namespace llaminar2
 {
+    namespace test { struct ExpertTierGpuBlobRelayFixtureAccess; }
     class MappedHostTransferRegion;
 
     /** @brief Named separated-array region carried by one packed blob chunk. */
     enum class ExpertTierGpuBlobRegion : std::uint8_t
     {
-        Payload = 0, ///< Quantized NativeVNNI payload bytes.
+        Payload = 0, ///< Quantized NativeQuantised payload bytes.
         Scales = 1,  ///< FP16 per-block scale bytes.
         Mins = 2,    ///< Optional FP16 per-block minimum bytes.
         Emins = 3,   ///< Optional effective-minimum metadata bytes.
     };
 
     /**
-     * @brief One contiguous chunk that never crosses a separated-array boundary.
+     * @brief A contiguous raw range or a set of whole coded wire units.
      *
      * Keeping a chunk inside one region lets both DMA submissions use an exact
      * pointer and byte range without constructing a temporary packed envelope.
@@ -53,9 +57,13 @@ namespace llaminar2
     struct ExpertTierGpuBlobChunk
     {
         ExpertTierGpuBlobRegion region = ExpertTierGpuBlobRegion::Payload;
-        std::size_t region_offset = 0;
+        std::size_t region_offset = 0; ///< Compact wire offset, not an allocation offset.
+        std::size_t source_offset = 0; ///< Offset in the original source region.
+        std::size_t destination_offset = 0; ///< Offset in the original destination region.
         std::size_t bytes = 0;
         std::uint64_t sequence = 0;
+        std::uint32_t first_unit = 0; ///< First coded wire unit (unused for raw planes).
+        std::uint32_t unit_count = 0; ///< Complete units represented by this coded chunk.
 
         /** @brief Return whether the chunk names a non-empty bounded operation. */
         [[nodiscard]] constexpr bool valid() const noexcept
@@ -71,6 +79,9 @@ namespace llaminar2
      * It emits payload, scales, optional minima, then optional effective minima
      * in a deterministic order. A chunk never straddles two arrays, which makes
      * retry, byte accounting, and destination pointer validation unambiguous.
+     * Rectangles additionally stop at either root's noncontiguous boundary;
+     * their source and destination offsets need not equal the wire offset.
+     * Coded rectangles use whole compact units, including each touched header once.
      */
     class ExpertTierGpuBlobChunkProtocol final
     {
@@ -95,6 +106,29 @@ namespace llaminar2
             const GpuExpertPackedDescriptor &source,
             const GpuExpertPackedDescriptor &destination,
             std::string *error = nullptr) noexcept;
+
+        /**
+         * @brief Bind independent native roots to their compact original overlap.
+         * @param source Original live source representation and allocation geometry.
+         * @param destination Final receiving representation and independent geometry.
+         * @param intersection Checked original-coordinate ownership overlap.
+         * @param error Optional exact geometry or format diagnostic.
+         * @return Whether every live plane is authenticated before any submission.
+         */
+        bool begin(const GpuExpertPackedDescriptor& source,
+            const GpuExpertPackedDescriptor& destination,
+            const ExpertTierWeightProjectionIntersection& intersection,
+            std::string* error = nullptr) noexcept;
+
+        /**
+         * @brief Bind row-major floating roots without copying unrelated columns.
+         * @param intersection Checked independent source and destination rectangles.
+         * @param element_bytes FP16/BF16 (2) or FP32 (4) storage size.
+         * @param error Optional exact geometry diagnostic.
+         * @return Whether the compact live rectangle has been admitted by the cursor.
+         */
+        bool beginFloating(const ExpertTierWeightProjectionIntersection& intersection,
+            std::size_t element_bytes, std::string* error = nullptr) noexcept;
 
         /**
          * @brief Reset the cursor for one contiguous floating projection.
@@ -127,6 +161,9 @@ namespace llaminar2
             return submitted_bytes_;
         }
 
+        /** @return Authenticated pack/unpack pair when the cursor carries coded units. */
+        [[nodiscard]] const std::optional<CodedGpuProjectionRelayLayouts> &codedLayouts() const noexcept { return coded_layouts_; }
+
         /** @brief Return the immutable maximum chunk size. */
         [[nodiscard]] std::size_t chunkCapacityBytes() const noexcept
         {
@@ -134,11 +171,18 @@ namespace llaminar2
         }
 
     private:
+        /** @brief Clear a prior or rejected binding before authenticating the next one. */
+        void reset() noexcept;
         /** @brief Advance past empty or completely emitted separated regions. */
         void seekNextNonEmptyRegion() noexcept;
 
         std::size_t chunk_capacity_bytes_ = 0;
+        std::optional<CodedGpuProjectionRelayLayouts> coded_layouts_;
+        std::uint32_t next_unit_ = 0;
         std::array<std::size_t, 4> region_bytes_{};
+        std::array<std::size_t, 4> element_bytes_{};
+        std::optional<ExpertTierWeightProjectionIntersection> intersection_;
+        ExpertTierProjectionByteOrder order_ = ExpertTierProjectionByteOrder::NativeGPUBlocks;
         std::size_t region_index_ = 0;
         std::size_t region_offset_ = 0;
         std::size_t total_bytes_ = 0;
@@ -290,6 +334,34 @@ namespace llaminar2
             std::string *error = nullptr) noexcept;
 
         /**
+         * @brief Relay only the original native intersection through the retained epochs.
+         * @param source Immutable original source arrays.
+         * @param destination Preallocated final arrays with independent strides.
+         * @param intersection Exact original ownership overlap.
+         * @param source_readiness Exact producer event or installed-bank proof.
+         * @param error Optional exact start failure.
+         * @return Whether the compact transfer has started without allocation.
+         */
+        bool start(const GpuExpertPackedDescriptor& source,
+            const GpuExpertPackedDescriptor& destination,
+            const ExpertTierWeightProjectionIntersection& intersection,
+            const ExpertTierSourceReadiness& source_readiness, std::string* error = nullptr) noexcept;
+
+        /**
+         * @brief Relay a byte-identical floating intersection through the existing lane.
+         * @param source Original source allocation and precision.
+         * @param destination Original final allocation and precision.
+         * @param intersection Exact original ownership overlap.
+         * @param source_readiness Exact producer event or installed-bank proof.
+         * @param error Optional exact start failure.
+         * @return Whether the bounded retained transfer has started.
+         */
+        bool startFloating(const ContiguousFloatingPointWeightDescriptor& source,
+            const ContiguousFloatingPointWeightDescriptor& destination,
+            const ExpertTierWeightProjectionIntersection& intersection,
+            const ExpertTierSourceReadiness& source_readiness, std::string* error = nullptr) noexcept;
+
+        /**
          * @brief Start a byte-preserving heterogeneous floating projection relay.
          * @param source Immutable contiguous source device bytes.
          * @param destination Preallocated contiguous destination device bytes.
@@ -334,6 +406,22 @@ namespace llaminar2
             return !hasInFlightWork();
         }
 
+        /**
+         * @brief Check the same storage and geometry contract used by start, before reserving work.
+         * @param source Published native source projection.
+         * @param destination Inactive native destination projection.
+         * @param intersection Original ownership intersection covered by the relay.
+         * @param error Receives a format, capacity or backend diagnostic on failure.
+         * @return Whether this lane admits the native transfer protocol.
+         */
+        [[nodiscard]] bool accepts(const GpuExpertPackedDescriptor &source,
+            const GpuExpertPackedDescriptor &destination,
+            const ExpertTierWeightProjectionIntersection &intersection, std::string *error = nullptr) const noexcept;
+
+        /** @return Exact payload quote retained by the bound production protocol, independent of observed counters. */
+        [[nodiscard]] std::size_t quotedPayloadBytes() const noexcept
+        { return protocol_.totalBytes(); }
+
         /** @brief Return cumulative proof counters for integration assertions. */
         [[nodiscard]] ExpertTierGpuBlobTransferLaneStats stats() const noexcept
         {
@@ -353,6 +441,12 @@ namespace llaminar2
         }
 
     private:
+        friend struct test::ExpertTierGpuBlobRelayFixtureAccess;
+        /** @brief Fixture-only equivalent endpoints exercise the identical retained no-peer relay. */
+        ExpertTierGpuBlobTransferLane(Config config, bool fixture_same_gpu_device);
+
+
+
         /** @brief State of one reusable double-buffer slot. */
         enum class SlotPhase : std::uint8_t
         {

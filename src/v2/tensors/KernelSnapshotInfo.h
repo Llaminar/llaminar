@@ -82,6 +82,7 @@ namespace llaminar2
         IQ2_XXS,
         IQ1_S,
         IQ1_M,
+        Q2_0,
 
         // Integer types (for internal intermediates)
         INT8,
@@ -149,6 +150,8 @@ namespace llaminar2
             return "IQ1_S";
         case KernelBufferDtype::IQ1_M:
             return "IQ1_M";
+        case KernelBufferDtype::Q2_0:
+            return "Q2_0";
         case KernelBufferDtype::INT8:
             return "INT8";
         case KernelBufferDtype::INT16:

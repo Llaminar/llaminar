@@ -9,15 +9,29 @@
  * driver remains inside the admitted envelope. No memory query occurs during
  * graph replay or inference. Successful cold setup timings are diagnostics;
  * native failures and invalid accounting remain errors regardless of duration.
+ * The same owner-only completion-edge reduction as CUDA runs before native
+ * compilation; replay never walks or edits the retained dependency graph.
+ * Setup-only kernel inspection distinguishes registered host stubs from
+ * admitted module handles and retains each representation's typed resource APIs.
+ * Expected registry misses belong only to their inspection query: inspection
+ * rejects pre-existing HIP errors and consumes its own precise module probe miss
+ * before resolving resources, leaving genuine query/launch failures observable.
+ * A context-owned projection lease encloses native begin/end, including abort,
+ * so another parent cannot reuse forked streams before HIP releases membership.
  */
 
 #ifdef HAVE_ROCM
 
+#include "backends/detail/GPUFlatGraphInspection.h"
 #include "HIPGraphCapture.h"
+#include "AMDDeviceContext.h"
+#include "../GPUGraphComputeNodeBudget.h"
 #include "../NativeParallelGraphBranch.h"
+#include "../NativeGraphDependencyReduction.h"
 #include "HIPGraphTimelineKernels.h"
 #include "../../utils/Logger.h"
 #include "../../utils/VramBillOfMaterials.h"
+#include "../../planning/PhysicalMemoryAuthority.h"
 
 #include <algorithm>
 #include <array>
@@ -27,12 +41,92 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace llaminar2
 {
     namespace
     {
+        /** @brief HIP native graph adapter for the hard compute-node ceiling. */
+        struct HIPComputeNodeBudgetAPI
+        {
+            using Graph = hipGraph_t;
+            using Node = hipGraphNode_t;
+            using Error = hipError_t;
+            static constexpr Error success = hipSuccess;
+
+            static const char *errorString(Error status) { return hipGetErrorString(status); }
+
+            static Error nodes(Graph graph, Node *out, std::size_t *count)
+            {
+                return hipGraphGetNodes(graph, out, count);
+            }
+
+            static Error classify(Node node, detail::GPUGraphNodeCategory *out)
+            {
+                hipGraphNodeType type{};
+                const hipError_t status = hipGraphNodeGetType(node, &type);
+                if (status != hipSuccess)
+                    return status;
+                switch (type)
+                {
+                case hipGraphNodeTypeKernel:
+                    *out = detail::GPUGraphNodeCategory::Compute;
+                    return hipSuccess;
+                case hipGraphNodeTypeGraph:
+                    *out = detail::GPUGraphNodeCategory::ChildGraph;
+                    return hipSuccess;
+                default:
+                    *out = detail::GPUGraphNodeCategory::NonCompute;
+                    return hipSuccess;
+                }
+            }
+
+            static Error childGraph(Node node, Graph *out)
+            {
+                return hipGraphChildGraphNodeGetGraph(node, out);
+            }
+
+            static Error conditionalGraphs(Node, std::vector<Graph> &out)
+            {
+                out.clear();
+                return hipSuccess;
+            }
+        };
+
+        /** @brief HIP's ordinary completion-edge ABI for the shared setup pass. */
+        struct HIPDependencyReductionAPI
+        {
+            using Graph = hipGraph_t;
+            using Node = hipGraphNode_t;
+            /** @brief HIP's edge enumeration API exposes only default edges. */
+            struct EdgeData {};
+            static constexpr auto success = hipSuccess;
+            static constexpr auto nodes = hipGraphGetNodes;
+            static constexpr auto errorString = hipGetErrorString;
+
+            /** @brief Read the current owner graph's complete edge inventory. */
+            static hipError_t edges(Graph graph, Node *from, Node *to,
+                                    EdgeData *, std::size_t *count)
+            {
+                return hipGraphGetEdges(graph, from, to, count);
+            }
+
+            /** @brief Ordinary HIP dependencies publish complete producer work. */
+            static detail::NativeDependencyKind kind(const EdgeData &)
+            {
+                return detail::NativeDependencyKind::FullCompletion;
+            }
+
+            /** @brief Remove exactly the completion edges proved redundant. */
+            static hipError_t remove(Graph graph, const Node *from, const Node *to,
+                                     const EdgeData *, std::size_t count)
+            {
+                return hipGraphRemoveDependencies(graph, from, to, count);
+            }
+        };
+
         /**
          * @brief Result of importing one captured HIP graph into another graph.
          *
@@ -519,6 +613,97 @@ namespace llaminar2
             return true;
         }
 
+        /** @brief A registered host stub in HIP's static kernel registry. */
+        struct HIPRegisteredHostKernel { const void *address; };
+        /** @brief A module handle already admitted by a valid kernel graph node. */
+        struct HIPModuleKernel { hipFunction_t function; };
+        using HIPInspectedKernel = std::variant<HIPRegisteredHostKernel, HIPModuleKernel>;
+
+        /**
+         * @brief Resolve both admitted graph-kernel representations and their resources.
+         * @param raw Non-null function returned for a validated HIP kernel graph node.
+         * @param path Exact diagnostic node path.
+         * @param function Typed native representation on success.
+         * @param attributes Required public resource fields on success.
+         * @param error Fatal native diagnostic on failure.
+         * @return True only when all required resource queries succeed.
+         * @details The pinned runtime's GraphKernelNode::getFunc admits a module
+         * handle specifically on hipErrorInvalidSymbol from its host registry.
+         * Mirror that distinction for an already admitted node. Other errors
+         * never authorize casting a failed host lookup to a module function.
+         * The caller first proves the thread's incoming HIP error is clean.
+         * Consume only this query's exact expected registry miss immediately;
+         * successful module queries do not clear HIP's sticky last-error slot.
+         * All unexpected failures remain fatal and retain their error state.
+         */
+        bool resolveHIPGraphKernel(
+            const void *raw, const std::string &path,
+            HIPInspectedKernel &function, hipFuncAttributes &attributes,
+            std::string &error)
+        {
+            hipError_t status = hipFuncGetAttributes(&attributes, raw);
+            if (status == hipSuccess)
+            {
+                function = HIPRegisteredHostKernel{raw};
+                return true;
+            }
+            if (status != hipErrorInvalidSymbol)
+            {
+                error = "hipFuncGetAttributes failed at " + path + ": " + hipGetErrorString(status);
+                return false;
+            }
+            const hipError_t probe_error = hipPeekAtLastError();
+            if (probe_error != hipErrorInvalidSymbol)
+            {
+                error = "HIP graph module probe error ownership changed at " + path +
+                    ": " + hipGetErrorString(probe_error);
+                return false;
+            }
+            // The thread-local error belongs to this immediately preceding
+            // failed host-registry query, not to any kernel submission.
+            const hipError_t consumed_probe_error = hipGetLastError();
+            if (consumed_probe_error != hipErrorInvalidSymbol)
+            {
+                error = "HIP graph module probe consumption changed at " + path +
+                    ": " + hipGetErrorString(consumed_probe_error);
+                return false;
+            }
+            const auto module = reinterpret_cast<hipFunction_t>(const_cast<void *>(raw));
+            function = HIPModuleKernel{module};
+            int shared = 0, local = 0, registers = 0, max_threads = 0;
+            const std::array<std::pair<hipFunction_attribute, int *>, 4> queries{{
+                {HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, &shared},
+                {HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, &local},
+                {HIP_FUNC_ATTRIBUTE_NUM_REGS, &registers},
+                {HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, &max_threads}}};
+            for (const auto &[attribute, value] : queries)
+            {
+                status = hipFuncGetAttribute(value, attribute, module);
+                if (status != hipSuccess)
+                {
+                    error = "hipFuncGetAttribute(" + std::to_string(int(attribute)) +
+                        ") failed at " + path + ": " + hipGetErrorString(status);
+                    return false;
+                }
+                if (*value < 0)
+                {
+                    error = "HIP module resource attribute " + std::to_string(int(attribute)) +
+                        " is negative at " + path;
+                    return false;
+                }
+            }
+            if (max_threads == 0)
+            {
+                error = "HIP module kernel has zero maximum threads per block at " + path;
+                return false;
+            }
+            attributes.sharedSizeBytes = static_cast<size_t>(shared);
+            attributes.localSizeBytes = static_cast<size_t>(local);
+            attributes.numRegs = registers;
+            attributes.maxThreadsPerBlock = max_threads;
+            return true;
+        }
+
         /**
          * @brief Recursively append every HIP kernel node in one captured graph.
          *
@@ -582,18 +767,22 @@ namespace llaminar2
                         return false;
                     }
 
-                    const char *runtime_name =
-                        hipKernelNameRefByPtr(params.func, stream);
-                    const bool name_resolved =
-                        runtime_name != nullptr && runtime_name[0] != '\0';
+                    HIPInspectedKernel function = HIPRegisteredHostKernel{params.func};
                     hipFuncAttributes attributes{};
-                    status = hipFuncGetAttributes(&attributes, params.func);
-                    if (status != hipSuccess)
+                    if (!resolveHIPGraphKernel(params.func, node_path, function, attributes, error))
+                        return false;
+                    // Empty HIP kernels can use zero VGPRs. Preserve that
+                    // observation while rejecting malformed signed metadata.
+                    if (attributes.numRegs < 0)
                     {
-                        error = "hipFuncGetAttributes failed at " + node_path +
-                                ": " + hipGetErrorString(status);
+                        error = "HIP kernel node has a negative register count at " + node_path;
                         return false;
                     }
+                    const auto *module = std::get_if<HIPModuleKernel>(&function);
+                    const char *runtime_name = module != nullptr
+                        ? hipKernelNameRef(module->function)
+                        : hipKernelNameRefByPtr(std::get<HIPRegisteredHostKernel>(function).address, stream);
+                    const bool name_resolved = runtime_name != nullptr && runtime_name[0] != '\0';
 
                     const uint64_t captured_block_threads =
                         static_cast<uint64_t>(params.blockDim.x) *
@@ -610,16 +799,19 @@ namespace llaminar2
                         return false;
                     }
                     int max_active_blocks_per_sm = 0;
-                    status = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                        &max_active_blocks_per_sm,
-                        params.func,
-                        static_cast<int>(captured_block_threads),
-                        params.sharedMemBytes);
+                    status = module != nullptr
+                        ? hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+                            &max_active_blocks_per_sm, module->function,
+                            static_cast<int>(captured_block_threads), params.sharedMemBytes)
+                        : hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                            &max_active_blocks_per_sm, std::get<HIPRegisteredHostKernel>(function).address,
+                            static_cast<int>(captured_block_threads), params.sharedMemBytes);
                     if (status != hipSuccess ||
                         max_active_blocks_per_sm <= 0)
                     {
-                        error = "hipOccupancyMaxActiveBlocksPerMultiprocessor "
-                                "failed at " +
+                        error = std::string(module != nullptr
+                                    ? "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor "
+                                    : "hipOccupancyMaxActiveBlocksPerMultiprocessor ") + "failed at " +
                                 node_path + ": " + hipGetErrorString(status);
                         return false;
                     }
@@ -637,7 +829,7 @@ namespace llaminar2
                         .static_shared_memory_bytes = attributes.sharedSizeBytes,
                         .local_memory_bytes_per_thread = attributes.localSizeBytes,
                         .registers_per_thread = static_cast<uint32_t>(
-                            std::max(0, attributes.numRegs)),
+                            attributes.numRegs),
                         .max_threads_per_block = static_cast<uint32_t>(
                             std::max(0, attributes.maxThreadsPerBlock)),
                         .max_active_blocks_per_sm = static_cast<uint32_t>(
@@ -709,10 +901,24 @@ namespace llaminar2
 
     HIPGraphCapture::~HIPGraphCapture() { reset(); }
 
+    HIPGraphCapture::HIPGraphCapture(hipStream_t stream, int device_ordinal, AMDDeviceContext &owner)
+        : HIPGraphCapture(stream, device_ordinal)
+    {
+        if (owner.deviceOrdinal() != device_ordinal)
+            throw std::invalid_argument("HIP capture requires its exact worker device owner");
+        projection_context_lifetime_ = owner.retainProjectionContextOwner();
+        projection_owner_ = &owner;
+    }
+
     HIPGraphCapture::HIPGraphCapture(HIPGraphCapture &&other) noexcept
         : stream_(other.stream_), device_ordinal_(other.device_ordinal_),
           graph_(other.graph_), exec_(other.exec_),
+          projection_owner_(std::exchange(other.projection_owner_, nullptr)),
+          projection_context_lifetime_(std::move(other.projection_context_lifetime_)),
+          projection_submission_(std::move(other.projection_submission_)),
+          native_capture_active_(std::exchange(other.native_capture_active_, false)),
           node_count_(other.node_count_),
+          compute_node_count_(other.compute_node_count_),
           resident_memory_bytes_(other.resident_memory_bytes_),
           ordered_timeline_timing_events_(
               std::move(other.ordered_timeline_timing_events_)),
@@ -721,11 +927,15 @@ namespace llaminar2
     {
         other.stream_ = nullptr;
         other.device_ordinal_ = -1;
+        definition_scope_=std::move(other.definition_scope_);
+        fragment_frontiers_=std::move(other.fragment_frontiers_);
         other.graph_ = nullptr;
         other.exec_ = nullptr;
         other.node_count_ = 0;
+        other.compute_node_count_ = 0u;
         other.resident_memory_bytes_ = 0u;
         other.ordered_timeline_timing_pending_ = false;
+        other.projection_submission_.reset();
     }
 
     HIPGraphCapture &HIPGraphCapture::operator=(HIPGraphCapture &&other) noexcept
@@ -737,7 +947,14 @@ namespace llaminar2
             device_ordinal_ = other.device_ordinal_;
             graph_ = other.graph_;
             exec_ = other.exec_;
+            projection_owner_ = std::exchange(other.projection_owner_, nullptr);
+            projection_context_lifetime_ = std::move(other.projection_context_lifetime_);
+            if (other.projection_submission_)
+                projection_submission_.emplace(std::move(*other.projection_submission_));
+            other.projection_submission_.reset();
+            native_capture_active_ = std::exchange(other.native_capture_active_, false);
             node_count_ = other.node_count_;
+            compute_node_count_ = other.compute_node_count_;
             resident_memory_bytes_ = other.resident_memory_bytes_;
             ordered_timeline_timing_events_ =
                 std::move(other.ordered_timeline_timing_events_);
@@ -745,13 +962,33 @@ namespace llaminar2
                 other.ordered_timeline_timing_pending_;
             other.stream_ = nullptr;
             other.device_ordinal_ = -1;
+            definition_scope_=std::move(other.definition_scope_);
+            fragment_frontiers_=std::move(other.fragment_frontiers_);
             other.graph_ = nullptr;
             other.exec_ = nullptr;
             other.node_count_ = 0;
+            other.compute_node_count_ = 0u;
             other.resident_memory_bytes_ = 0u;
             other.ordered_timeline_timing_pending_ = false;
         }
         return *this;
+    }
+
+    std::size_t HIPGraphCapture::enforceComputeNodeBudgetOrReset(const char *operation)
+    {
+        try
+        {
+            const std::size_t compute_nodes =
+                detail::countAndEnforceRecordedGPUGraphComputeNodes<HIPComputeNodeBudgetAPI>(
+                    graph_, "ROCm", operation);
+            compute_node_count_ = compute_nodes;
+            return compute_nodes;
+        }
+        catch (const GPUGraphComputeNodeBudgetExceededError &)
+        {
+            reset();
+            throw;
+        }
     }
 
     bool HIPGraphCapture::activateOwner(const char *operation) const noexcept
@@ -779,6 +1016,10 @@ namespace llaminar2
 
     bool HIPGraphCapture::beginCapture()
     {
+        definition_scope_.reset();
+        fragment_frontiers_.clear();
+        if (native_capture_active_)
+            throw std::logic_error("HIP graph capture already owns a live native recording interval");
         if (!activateOwner("beginCapture"))
             return false;
         // Destroy any previous graph (but keep exec_ for tryUpdate)
@@ -797,10 +1038,68 @@ namespace llaminar2
             destroyOrderedTimelineTimingEvents();
         }
 
+        if (projection_owner_)
+            projection_submission_.emplace(projection_owner_->acquireProjectionSubmission(
+                static_cast<void *>(stream_), GPUProjectionSubmissionKind::Capture));
         hipError_t err = hipStreamBeginCapture(stream_, hipStreamCaptureModeRelaxed);
         if (err != hipSuccess)
         {
             LOG_ERROR("[HIPGraphCapture] hipStreamBeginCapture failed: " << hipGetErrorString(err));
+            projection_submission_.reset();
+            return false;
+        }
+        native_capture_active_ = true;
+        return true;
+    }
+
+    hipError_t HIPGraphCapture::endNativeCapture(hipGraph_t *captured_graph)
+    {
+        const auto error = hipStreamEndCapture(stream_, captured_graph);
+        if (error != hipSuccess)
+        {
+            hipStreamCaptureStatus status{};
+            if (hipStreamIsCapturing(stream_, &status) != hipSuccess || status != hipStreamCaptureStatusNone)
+            {
+                LOG_ERROR("[HIPGraphCapture] Native capture termination is unproved; refusing to release projection resources");
+                std::terminate();
+            }
+        }
+        native_capture_active_ = false;
+        projection_submission_.reset();
+        return error;
+    }
+
+    bool HIPGraphCapture::appendActiveCaptureChild(const IGPUGraphCapture &child)
+    {
+        const auto *recorded = dynamic_cast<const HIPGraphCapture *>(&child);
+        if (!native_capture_active_ || !recorded || recorded == this ||
+            recorded->device_ordinal_ != device_ordinal_ || recorded->projection_owner_ != projection_owner_ ||
+            recorded->native_capture_active_ || !recorded->graph_ || !recorded->node_count_ ||
+            recorded->exec_ || !activateOwner("appendActiveCaptureChild"))
+            return false;
+
+        hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+        unsigned long long capture_id = 0;
+        hipGraph_t destination = nullptr;
+        const hipGraphNode_t *dependencies = nullptr;
+        std::size_t count = 0;
+        const auto query = hipStreamGetCaptureInfo_v2(stream_, &status, &capture_id,
+            &destination, &dependencies, &count);
+        if (query != hipSuccess || status != hipStreamCaptureStatusActive || !capture_id ||
+            !destination || destination == recorded->graph_ || (graph_ && destination != graph_) ||
+            (count && !dependencies))
+        {
+            LOG_ERROR("[HIPGraphCapture] Shared child could not resolve its active stream frontier: "
+                      << hipGetErrorString(query));
+            return false;
+        }
+        hipGraphNode_t node = nullptr;
+        auto result = hipGraphAddChildGraphNode(&node, destination, dependencies, count, recorded->graph_);
+        if (result == hipSuccess && node)
+            result = hipStreamUpdateCaptureDependencies(stream_, &node, 1u, hipStreamSetCaptureDependencies);
+        if (result != hipSuccess || !node)
+        {
+            LOG_ERROR("[HIPGraphCapture] Shared child frontier import failed: " << hipGetErrorString(result));
             return false;
         }
         return true;
@@ -808,16 +1107,20 @@ namespace llaminar2
 
     bool HIPGraphCapture::endCapture()
     {
+        if (!native_capture_active_)
+            return false;
         if (!activateOwner("endCapture"))
             return false;
         const auto end_capture_begin = std::chrono::steady_clock::now();
-        hipError_t err = hipStreamEndCapture(stream_, &graph_);
+        hipError_t err = endNativeCapture(&graph_);
         const auto end_capture_elapsed =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - end_capture_begin);
         if (err != hipSuccess)
         {
             LOG_ERROR("[HIPGraphCapture] hipStreamEndCapture failed: " << hipGetErrorString(err));
+            if (graph_ && hipGraphDestroy(graph_) != hipSuccess)
+                std::terminate();
             graph_ = nullptr;
             return false;
         }
@@ -827,13 +1130,14 @@ namespace llaminar2
             return false;
         }
 
-        // Cache node count
+        // Cache node count and enforce hard compute-node ceiling before exposing graph.
         size_t count = 0;
         err = hipGraphGetNodes(graph_, nullptr, &count);
         if (err == hipSuccess)
         {
             node_count_ = count;
         }
+        (void)enforceComputeNodeBudgetOrReset("endCapture");
         const double end_capture_ms =
             static_cast<double>(end_capture_elapsed.count()) / 1000.0;
         if (end_capture_ms >= 1000.0)
@@ -853,6 +1157,24 @@ namespace llaminar2
                 << " elapsed_ms=" << end_capture_ms);
         }
         return true;
+    }
+
+    /**
+     * @brief Compile a sealed HIP graph after eliminating redundant ordering.
+     * @return False on ownership, dependency, accounting or native API failure.
+     *
+     * This setup-only transformation retains every happens-before relation;
+     * no device work or extra synchronization is introduced during inference.
+     */
+    bool HIPGraphCapture::prepareRuntimeContextStorage(
+        const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    {
+        // HIP code-object/queue admission owns scratch before recording. HIP
+        // has no CUDA-style per-thread stack limit grown by graph instantiation.
+        // Preserve the same typed pre-instantiation boundary without pretending
+        // that an unbound or foreign physical allocator has been admitted.
+        return memory && memory->contains(DeviceId::rocm(device_ordinal_)) &&
+            graph_ && !exec_ && activateOwner("prepareRuntimeContextStorage");
     }
 
     bool HIPGraphCapture::instantiate()
@@ -879,6 +1201,22 @@ namespace llaminar2
             resident_memory_bytes_ = 0u;
         }
 
+        // Enforce compute-node budget outside dependency-reduction try/catch so
+        // GPUGraphComputeNodeBudgetExceededError always propagates fatally.
+        (void)enforceComputeNodeBudgetOrReset("instantiate");
+
+        try
+        {
+            const auto reduced = detail::reduceNativeGraphDependencies<HIPDependencyReductionAPI>(graph_);
+            LOG_DEBUG("[HIPGraphCapture] Dependency reduction nodes=" << reduced.nodes
+                      << " edges=" << reduced.edges << " removed=" << reduced.removed);
+        }
+        catch (const std::exception &error)
+        {
+            LOG_ERROR("[HIPGraphCapture] Cannot compile native dependency DAG: " << error.what());
+            return false;
+        }
+
         std::size_t free_bytes_before = 0u;
         std::size_t total_bytes_before = 0u;
         const hipError_t memory_before_status = hipMemGetInfo(
@@ -893,13 +1231,52 @@ namespace llaminar2
         }
 
         const auto instantiate_begin = std::chrono::steady_clock::now();
-        hipError_t err = hipGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
+        hipGraphNode_t error_node = nullptr;
+        char instantiate_log[1024] = {};
+        hipError_t err = hipGraphInstantiate(
+            &exec_, graph_, &error_node, instantiate_log, sizeof(instantiate_log));
         const auto instantiate_elapsed =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - instantiate_begin);
         if (err != hipSuccess)
         {
-            LOG_ERROR("[HIPGraphCapture] hipGraphInstantiate failed: " << hipGetErrorString(err));
+            std::string node_diag;
+            if (error_node)
+            {
+                hipGraphNodeType err_type{};
+                if (hipGraphNodeGetType(error_node, &err_type) == hipSuccess)
+                {
+                    node_diag = " error_node_type=" + std::to_string(static_cast<int>(err_type));
+                }
+            }
+            size_t total_nodes = 0;
+            if (hipGraphGetNodes(graph_, nullptr, &total_nodes) == hipSuccess && total_nodes > 0)
+            {
+                std::vector<hipGraphNode_t> all_nodes(total_nodes);
+                if (hipGraphGetNodes(graph_, all_nodes.data(), &total_nodes) == hipSuccess)
+                {
+                    std::map<int, size_t> type_counts;
+                    for (hipGraphNode_t n : all_nodes)
+                    {
+                        hipGraphNodeType t{};
+                        if (hipGraphNodeGetType(n, &t) == hipSuccess)
+                            type_counts[static_cast<int>(t)]++;
+                    }
+                    node_diag += " total_nodes=" + std::to_string(total_nodes) + " types={";
+                    bool first = true;
+                    for (const auto &kv : type_counts)
+                    {
+                        if (!first) node_diag += ",";
+                        first = false;
+                        node_diag += std::to_string(kv.first) + ":" + std::to_string(kv.second);
+                    }
+                    node_diag += "}";
+                }
+            }
+            LOG_ERROR("[HIPGraphCapture] hipGraphInstantiate failed: " << hipGetErrorString(err)
+                      << " device=ROCm:" << device_ordinal_
+                      << node_diag
+                      << (instantiate_log[0] ? std::string(" log=") + instantiate_log : std::string()));
             exec_ = nullptr;
             return false;
         }
@@ -976,6 +1353,8 @@ namespace llaminar2
         return launchOnStream(static_cast<void *>(stream_));
     }
 
+extern "C" void rocmDebugNotifyGraphLaunch(int device_id) __attribute__((weak));
+
     bool HIPGraphCapture::launchOnStream(void *stream) const
     {
         if (!activateOwner("launchOnStream") || !exec_ || !stream)
@@ -983,6 +1362,8 @@ namespace llaminar2
             LOG_ERROR("[HIPGraphCapture] Cannot launch: executable or explicit stream is missing");
             return false;
         }
+        if (rocmDebugNotifyGraphLaunch)
+            rocmDebugNotifyGraphLaunch(device_ordinal_);
         hipError_t err = hipGraphLaunch(
             exec_,
             static_cast<hipStream_t>(stream));
@@ -1121,6 +1502,8 @@ namespace llaminar2
                     reset();
                     return false;
                 }
+                fragment_frontiers_.remember(fragments[index],fragments[index]->definitionScope(),
+                    fragments[index]->graph(),fragments[index]->nodeCount(),imported.leaves);
                 frontier = std::move(imported.leaves);
                 expected_node_count += imported.node_count;
             }
@@ -1184,6 +1567,7 @@ namespace llaminar2
         if (error != hipSuccess)
             return fail("hipGraphGetNodes", error);
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("buildOrderedTimelineTransaction");
         return !frontier.empty() && node_count_ == expected_node_count;
     }
 
@@ -1210,6 +1594,83 @@ namespace llaminar2
             /** @brief Join the bounded worker and the inference-owned Close. */
             static Error empty(Node *n, Graph g, const Node *d, std::size_t s) { return hipGraphAddEmptyNode(n, g, d, s); }
         };
+    }
+
+    bool HIPGraphCapture::appendFiniteBodyAfterCapturedFragment(
+        const IGPUGraphCapture& producer, const IGPUGraphCapture& body)
+    {
+        const std::array<const IGPUGraphCapture*, 1> producers{&producer};
+        return appendFiniteBodyAfterCapturedFragment(producers, body);
+    }
+
+    bool HIPGraphCapture::appendFiniteBodyAfterCapturedFragment(
+        std::span<const IGPUGraphCapture* const> producers, const IGPUGraphCapture& body)
+    {
+        if (!activateOwner("appendFiniteBodyAfterCapturedFragment") || !graph_ || exec_ ||
+            !node_count_ || native_capture_active_ || producers.empty()) return false;
+        const auto* auxiliary = dynamic_cast<const HIPGraphCapture*>(&body);
+        if (!auxiliary || auxiliary == this || auxiliary->deviceOrdinal() != device_ordinal_ ||
+            auxiliary->projection_owner_ != projection_owner_ || !auxiliary->graph() ||
+            auxiliary->graph() == graph_ || !auxiliary->nodeCount() || auxiliary->hasExecutable() ||
+            auxiliary->native_capture_active_ ||
+            fragment_frontiers_.alreadyAttached(auxiliary, auxiliary->definitionScope(), auxiliary->graph())) return false;
+
+        using Definition = typename decltype(fragment_frontiers_)::Definition;
+        std::vector<Definition> original_definitions;
+        for (const auto* producer : producers)
+        {
+            const auto* original = dynamic_cast<const HIPGraphCapture*>(producer);
+            if (!original || original == this || original == auxiliary ||
+                original->deviceOrdinal() != device_ordinal_ || original->projection_owner_ != projection_owner_ ||
+                !original->graph() || !original->nodeCount() || original->hasExecutable() ||
+                original->native_capture_active_) return false;
+            original_definitions.push_back({original, original->definition_scope_, original->graph(), original->nodeCount()});
+        }
+        const auto frontier = fragment_frontiers_.requireJoined(original_definitions);
+        if (frontier.empty()) return false;
+        // Only these exact original exits gate the new body. Existing later
+        // main units remain independent; normal parent completion joins every
+        // finite child. Retaining the actual child exit permits the next body
+        // to join prior local Retire with genuine accepted-history publication.
+        const auto result = detail::appendNativeFiniteBodyAfterFrontier<HIPParallelGraphAPI>(graph_, auxiliary->graph(), frontier);
+        if (result.error != hipSuccess)
+        {
+            LOG_ERROR("[HIPGraphCapture] Finite producer attachment failed operation=" << result.operation
+                      << " error=" << hipGetErrorString(result.error));
+            return false;
+        }
+        definition_scope_.reset();
+        fragment_frontiers_.attached(auxiliary, auxiliary->definitionScope(), auxiliary->graph(),
+            auxiliary->nodeCount(), result.appended_exit);
+        std::size_t count = 0;
+        if (hipGraphGetNodes(graph_, nullptr, &count) != hipSuccess) return false;
+        node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("appendFiniteBodyAfterCapturedFragment");
+        return true;
+    }
+
+    bool HIPGraphCapture::appendFiniteBodySiblings(std::span<const IGPUGraphCapture* const> originals)
+    {
+        if(!activateOwner("appendFiniteBodySiblings") || !graph_ || exec_ || !node_count_ || native_capture_active_ || originals.empty())return false;
+        hipStreamCaptureStatus status{};
+        if(hipStreamIsCapturing(stream_,&status)!=hipSuccess || status!=hipStreamCaptureStatusNone)return false;
+        std::vector<hipGraph_t> siblings;siblings.reserve(originals.size());
+        for(const auto* original:originals){
+            const auto* sibling=dynamic_cast<const HIPGraphCapture*>(original);
+            if(!sibling || sibling==this || sibling->deviceOrdinal()!=device_ordinal_ ||
+               !sibling->graph() || sibling->graph()==graph_ || !sibling->nodeCount() || sibling->hasExecutable() || sibling->native_capture_active_ ||
+               std::find(siblings.begin(),siblings.end(),sibling->graph())!=siblings.end())return false;
+            siblings.push_back(sibling->graph());
+        }
+        const auto result=detail::appendNativeFiniteBodySiblings<HIPParallelGraphAPI>(graph_,siblings);
+        if(result.error!=hipSuccess){
+            LOG_ERROR("[HIPGraphCapture] Finite sibling assembly failed operation="<<result.operation<<" error="<<hipGetErrorString(result.error));
+            return false;
+        }
+        std::size_t count=0;if(hipGraphGetNodes(graph_,nullptr,&count)!=hipSuccess)return false;
+        node_count_=count;
+        (void)enforceComputeNodeBudgetOrReset("appendFiniteBodySiblings");
+        return true;
     }
 
     bool HIPGraphCapture::appendParallelBranch(
@@ -1242,7 +1703,25 @@ namespace llaminar2
             }
             fragments[i] = source->graph();
         }
-        const auto result = detail::appendNativeParallelBranch<HIPParallelGraphAPI>(graph_, fragments);
+        // Every finite sibling is a cold original definition. Reject aliases
+        // of Open/progress/Close: a progress-as-body alias would make Close
+        // wait for the very worker whose device loop waits for Close.
+        std::vector<hipGraph_t> siblings;
+        siblings.reserve(branch.body_siblings.size());
+        for (const auto* original : branch.body_siblings)
+        {
+            const auto* sibling = dynamic_cast<const HIPGraphCapture*>(original);
+            if (!sibling || sibling == this || sibling->deviceOrdinal() != device_ordinal_ ||
+                !sibling->graph() || sibling->graph() == graph_ || !sibling->nodeCount() || sibling->hasExecutable() ||
+                std::find(fragments.begin(), fragments.end(), sibling->graph()) != fragments.end() ||
+                std::find(siblings.begin(), siblings.end(), sibling->graph()) != siblings.end())
+            {
+                LOG_ERROR("[HIPGraphCapture] Finite body sibling has incompatible original graph ownership");
+                return false;
+            }
+            siblings.push_back(sibling->graph());
+        }
+        const auto result = detail::appendNativeParallelBranch<HIPParallelGraphAPI>(graph_, fragments, siblings);
         if (result.error != hipSuccess)
         {
             LOG_ERROR("[HIPGraphCapture] Parallel graph assembly failed operation=" <<
@@ -1253,6 +1732,7 @@ namespace llaminar2
         if (hipGraphGetNodes(graph_, nullptr, &count) != hipSuccess)
             return false;
         node_count_ = count;
+        (void)enforceComputeNodeBudgetOrReset("appendParallelBranch");
         return true;
     }
 
@@ -1347,6 +1827,36 @@ namespace llaminar2
         return node_count_;
     }
 
+    bool HIPGraphCapture::inspectFlatGraphStructure(const GPUFlatGraphLimits& limits,
+        std::span<std::byte> scratch,GPUFlatGraphStructure& observed,std::string* error)const
+    {
+        observed={};if(error)error->clear();
+        if(!activateOwner("inspectFlatGraphStructure") || !graph_){
+            if(error)*error="Flat graph inspection lost its original backend owner/definition";
+            return false;
+        }
+        struct API {
+            using Node=hipGraphNode_t;
+            hipGraph_t graph;
+            bool nodes(Node* values,std::size_t* count){return hipGraphGetNodes(graph,values,count)==hipSuccess;}
+            bool edges(Node* from,Node* to,std::size_t* count){return hipGraphGetEdges(graph,from,to,count)==hipSuccess;}
+            bool kind(Node node,GPUFlatGraphNodeKind& value){
+                hipGraphNodeType native;
+                if(hipGraphNodeGetType(node,&native)!=hipSuccess)return false;
+                switch(native){
+                case hipGraphNodeTypeKernel:value=GPUFlatGraphNodeKind::Kernel;return true;
+                case hipGraphNodeTypeMemcpy:value=GPUFlatGraphNodeKind::Copy;return true;
+                case hipGraphNodeTypeMemset:value=GPUFlatGraphNodeKind::Set;return true;
+                case hipGraphNodeTypeEmpty:value=GPUFlatGraphNodeKind::Empty;return true;
+                case hipGraphNodeTypeWaitEvent:value=GPUFlatGraphNodeKind::EventWait;return true;
+                case hipGraphNodeTypeEventRecord:value=GPUFlatGraphNodeKind::EventRecord;return true;
+                default:return false;
+                }
+            }
+        } api{graph_};
+        return detail::inspectFlatGraph(api,limits,scratch,observed,error);
+    }
+
     bool HIPGraphCapture::validateFlatHelperNodeKinds(std::string *error) const
     {
         const auto fail = [&](const std::string &detail)
@@ -1388,11 +1898,21 @@ namespace llaminar2
         std::vector<GPUGraphKernelNodeInfo> &kernel_nodes,
         std::string *error) const
     {
-        if (!activateOwner("inspectKernelNodes"))
-            return false;
         kernel_nodes.clear();
         if (error)
             error->clear();
+        // A successful metadata probe must never consume an earlier launch or
+        // API error. Peek before any inspection API can replace its ownership.
+        const hipError_t incoming_error = hipPeekAtLastError();
+        if (incoming_error != hipSuccess)
+        {
+            if (error)
+                *error = std::string("HIP graph inspection rejected pre-existing error: ") +
+                    hipGetErrorString(incoming_error);
+            return false;
+        }
+        if (!activateOwner("inspectKernelNodes"))
+            return false;
         if (graph_ == nullptr)
         {
             if (error)
@@ -1417,8 +1937,23 @@ namespace llaminar2
         return true;
     }
 
+    /**
+     * @brief Destroy original native handles before clearing ownership/accounting state.
+     * @note Failed activation or native teardown is fatal: returning would let an
+     * enclosing PMA retirement owner falsely publish successful handle destruction.
+     */
     void HIPGraphCapture::reset()
     {
+        definition_scope_.reset();
+        fragment_frontiers_.clear();
+        if (native_capture_active_)
+        {
+            if (!activateOwner("abortCapture")) std::terminate();
+            hipGraph_t abandoned = nullptr;
+            (void)endNativeCapture(&abandoned);
+            if (abandoned && hipGraphDestroy(abandoned) != hipSuccess)
+                std::terminate();
+        }
         if ((exec_ || graph_) && !activateOwner("reset"))
         {
             LOG_ERROR("[HIPGraphCapture] Cannot release graph resources without their immutable ROCm owner");
@@ -1438,13 +1973,19 @@ namespace llaminar2
         }
         if (exec_)
         {
-            HIP_WARN_IF_FAIL(hipGraphExecDestroy(exec_));
+            if(hipGraphExecDestroy(exec_)!=hipSuccess) {
+                LOG_ERROR("[HIPGraphCapture] Native executable teardown failed before handle/accounting release");
+                std::terminate();
+            }
             exec_ = nullptr;
         }
         resident_memory_bytes_ = 0u;
         if (graph_)
         {
-            HIP_WARN_IF_FAIL(hipGraphDestroy(graph_));
+            if(hipGraphDestroy(graph_)!=hipSuccess) {
+                LOG_ERROR("[HIPGraphCapture] Native graph teardown failed before handle/accounting release");
+                std::terminate();
+            }
             graph_ = nullptr;
         }
         destroyOrderedTimelineTimingEvents();
@@ -1480,6 +2021,119 @@ namespace llaminar2
                     std::to_string(static_cast<int>(memory_after_status)));
         }
         node_count_ = 0;
+        compute_node_count_ = 0u;
+    }
+
+    namespace
+    {
+        /** @brief Active HIP stream-capture dependency frontier snapshot. */
+        struct HIPEarlyPacketFrontier
+        {
+            hipGraph_t graph = nullptr;
+            unsigned long long capture_id = 0;
+            std::span<const hipGraphNode_t> nodes;
+        };
+
+        /** @brief Validate exact HIP capture stream and read its current frontier. */
+        HIPEarlyPacketFrontier readHIPEarlyPacketFrontier(hipStream_t stream)
+        {
+            if (!stream || stream == hipStreamLegacy || stream == hipStreamPerThread)
+                throw std::invalid_argument("HIP early packet requires its original explicit stream");
+            hipStreamCaptureStatus status{};
+            HIPEarlyPacketFrontier result;
+            const hipGraphNode_t *nodes = nullptr;
+            std::size_t count = 0;
+            if (hipStreamGetCaptureInfo_v2(stream, &status, &result.capture_id, &result.graph,
+                                           &nodes, &count) != hipSuccess ||
+                status != hipStreamCaptureStatusActive || !result.graph || !result.capture_id ||
+                (count && !nodes))
+            {
+                throw std::logic_error("HIP early packet lost its active native capture frontier");
+            }
+            result.nodes = std::span(nodes, count);
+            return result;
+        }
+
+        /** @brief Redirect the exact HIP capture stream frontier to checked nodes. */
+        void setHIPEarlyPacketFrontier(hipStream_t stream, std::span<hipGraphNode_t> nodes, unsigned flags)
+        {
+            const hipError_t status =
+                hipStreamUpdateCaptureDependencies(stream, nodes.data(), nodes.size(), flags);
+            if (status != hipSuccess)
+            {
+                throw std::runtime_error(
+                    std::string("HIP early packet frontier update failed: ") + hipGetErrorString(status));
+            }
+        }
+    } // namespace
+
+    void HIPEarlyPacketPublication::prepare(void *stream)
+    {
+        const auto native = static_cast<hipStream_t>(stream);
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        if (!native || native == hipStreamLegacy || native == hipStreamPerThread ||
+            hipStreamIsCapturing(native, &capture) != hipSuccess ||
+            capture != hipStreamCaptureStatusNone)
+        {
+            throw std::logic_error("HIP early packet requires cold preparation on its original stream");
+        }
+        stream_ = native;
+        graph_ = nullptr;
+        capture_id_ = 0;
+        producer_frontier_.clear();
+        packet_frontier_.clear();
+    }
+
+    void HIPEarlyPacketPublication::recordCompletedProducer(void *stream)
+    {
+        const auto native = static_cast<hipStream_t>(stream);
+        const auto fork = readHIPEarlyPacketFrontier(native);
+        if (native != stream_ || fork.nodes.empty() ||
+            (graph_ == fork.graph && capture_id_ == fork.capture_id))
+        {
+            throw std::logic_error("HIP early packet requires one completed producer on its prepared capture stream");
+        }
+        graph_ = fork.graph;
+        capture_id_ = fork.capture_id;
+        producer_frontier_.assign(fork.nodes.begin(), fork.nodes.end());
+        packet_frontier_.clear();
+    }
+
+    bool HIPEarlyPacketPublication::recordConsumer(void *stream, const std::function<bool()> &record)
+    {
+        const auto native = static_cast<hipStream_t>(stream);
+        const auto primary = readHIPEarlyPacketFrontier(native);
+        if (!record || native != stream_ || primary.graph != graph_ || primary.capture_id != capture_id_ ||
+            primary.nodes.empty() || producer_frontier_.empty())
+        {
+            throw std::logic_error("HIP early packet consumer crossed its original producer's native capture unit");
+        }
+
+        auto &fork = packet_frontier_.empty() ? producer_frontier_ : packet_frontier_;
+        std::vector<hipGraphNode_t> join(primary.nodes.begin(), primary.nodes.end());
+        std::erase_if(join, [&](const hipGraphNode_t node) {
+            return std::find(fork.begin(), fork.end(), node) != fork.end();
+        });
+        if (join.empty())
+            throw std::logic_error("HIP early packet consumer lost the independent arithmetic completion");
+
+        setHIPEarlyPacketFrontier(native, fork, hipStreamSetCaptureDependencies);
+        if (!record())
+            return false;
+        const auto packet = readHIPEarlyPacketFrontier(native);
+        if (packet.graph != graph_ || packet.capture_id != capture_id_ || packet.nodes.empty() ||
+            std::equal(packet.nodes.begin(), packet.nodes.end(), fork.begin(), fork.end()))
+        {
+            throw std::logic_error("HIP early packet consumer did not record a new native completion");
+        }
+        packet_frontier_.assign(packet.nodes.begin(), packet.nodes.end());
+        setHIPEarlyPacketFrontier(native, join, hipStreamAddCaptureDependencies);
+        return true;
+    }
+
+    std::shared_ptr<IEarlyPacketPublication> makeHIPEarlyPacketPublication()
+    {
+        return std::make_shared<HIPEarlyPacketPublication>();
     }
 
 } // namespace llaminar2

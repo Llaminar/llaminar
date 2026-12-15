@@ -12,6 +12,7 @@
 #pragma once
 
 #include "execution/moe/MoEOptimizationStatus.h"
+#include "execution/moe/MoEExpertShardCohort.h"
 #include "execution/moe/MoEOptimizationMovementTopology.h"
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -28,9 +29,21 @@ namespace llaminar2::movement_json_detail
         {
         case MoEOptimizationAuthority::Host: return "host";
         case MoEOptimizationAuthority::Device: return "device";
+        case MoEOptimizationAuthority::Pipeline: return "pipeline";
         case MoEOptimizationAuthority::None: break;
         }
         throw std::invalid_argument("Completed movement has no valid authority");
+    }
+
+    /** @return Exact scope shared by status, topology and terminal transport. */
+    inline nlohmann::json stageIdentityJson(const MoEOptimizationStageIdentity &identity)
+    {
+        auto participants = nlohmann::json::array();
+        for (const auto &participant : identity.participants())
+            participants.push_back(participant.toString());
+        return {{"stage_index", identity.index()}, {"first_layer", identity.firstLayer()},
+            {"main_last_layer", identity.mainLastLayer()}, {"routed_last_layer", identity.routedLastLayer()},
+            {"participants", std::move(participants)}, {"terminal", identity.terminal()}};
     }
 
     /** @return Stable wire name for one authority lifecycle state. */
@@ -66,6 +79,7 @@ namespace llaminar2::movement_json_detail
         case MoEOptimizationActivityState::Draining: return "draining";
         case MoEOptimizationActivityState::Failed: return "failed";
         case MoEOptimizationActivityState::DeviceOwned: return "device_owned";
+        case MoEOptimizationActivityState::StageOwned: return "stage_owned";
         }
         throw std::invalid_argument("MoE optimization has an invalid activity state");
     }
@@ -123,6 +137,34 @@ namespace llaminar2::movement_json_detail
                 {"combined", counts.combined}};
     }
 
+    /** @param endpoint Canonical completed target. @return Lossless whole or complete original cohort identity.
+     * @throws std::invalid_argument For absent/incomplete endpoint metadata. */
+    inline nlohmann::json endpointRecord(const MoEOptimizationMovementEndpoint& endpoint) {
+        if(!endpoint.valid())throw std::invalid_argument("Completed movement endpoint is unbound");
+        if(endpoint.isWhole()) {
+            const auto& whole=endpoint.whole();
+            return {{"kind","whole"},{"participant",whole.participant},{"device",whole.device.toString()},
+                {"world_rank",whole.world_rank?nlohmann::json(*whole.world_rank):nlohmann::json(nullptr)}};
+        }
+        const auto& cohort=endpoint.cohort();const auto& source=*cohort.original;
+        auto members=nlohmann::json::array();
+        for(size_t index=0;index<source.participants().size();++index) {
+            const auto& member=source.participants()[index];auto projections=nlohmann::json::array();
+            for(const auto role:{ExpertTierWeightProjection::Gate,ExpertTierWeightProjection::Up,ExpertTierWeightProjection::Down}) {
+                const auto weight_role=role==ExpertTierWeightProjection::Gate?WeightRole::MoEExpertGate:
+                    role==ExpertTierWeightProjection::Up?WeightRole::MoEExpertUp:WeightRole::MoEExpertDown;
+                const auto view=source.ownership(index).projection(weight_role);
+                const auto& format=source.source().projectionForRole(role).format;
+                projections.push_back({{"projection",unsigned(role)},{"source_rows",view.source_rows},{"source_columns",view.source_columns},
+                    {"first_row",view.first_row},{"rows",view.rows},{"first_column",view.first_column},{"columns",view.columns},
+                    {"format_kind",unsigned(format.kind)},{"codebook",format.native_quantised.codebook_id},{"is_superblock",format.native_quantised.is_superblock}});
+            }
+            members.push_back({{"participant",member.participant_id},{"world_rank",member.world_rank},
+                {"address",member.address.toString()},{"numa_node",member.address.numa_node},{"projections",std::move(projections)}});
+        }
+        return {{"kind",source.participants().front().address.isCPU() ? "cpu_cohort" : "gpu_cohort"},{"tier",cohort.tier},{"layer",source.source().layer_idx},{"members",std::move(members)}};
+    }
+
     /**
      * @brief Project an existing durable edge without inventing transfer facts.
      * @param edge Immutable placement publication from the sole authority.
@@ -140,16 +182,8 @@ namespace llaminar2::movement_json_detail
                 {"layer", edge.layer}, {"expert", edge.expert},
                 {"cycle_index", edge.cycle_index}, {"cycle_size", edge.cycle_size},
                 {"direction", directionName(edge.direction)}, {"movement_axis", axisName(edge.axis)},
-                {"source_participant", edge.source_participant},
-                {"destination_participant", edge.destination_participant},
-                {"source_priority", edge.source_priority},
-                {"destination_priority", edge.destination_priority},
-                {"source_device", edge.source_device.toString()},
-                {"destination_device", edge.destination_device.toString()},
-                {"source_world_rank", edge.source_world_rank_known
-                    ? nlohmann::json(edge.source_world_rank) : nlohmann::json(nullptr)},
-                {"destination_world_rank", edge.destination_world_rank_known
-                    ? nlohmann::json(edge.destination_world_rank) : nlohmann::json(nullptr)},
+                {"source", endpointRecord(edge.source)}, {"destination", endpointRecord(edge.destination)},
+                {"source_priority", edge.source_priority}, {"destination_priority", edge.destination_priority},
                 {"estimated_weight_bytes", edge.estimated_weight_bytes},
                 {"activation_count", edge.activation_count},
                 {"blocking_inference", edge.blocking_inference}};
@@ -245,6 +279,8 @@ namespace llaminar2
     inline nlohmann::json moeOptimizationStatusJson(
         const MoEOptimizationStatus &status)
     {
+        if ((status.authority == MoEOptimizationAuthority::Pipeline) != !status.stages.empty())
+            throw std::invalid_argument("Pipeline optimization authority requires scoped stage observations");
         const bool has_authority =
             status.authority != MoEOptimizationAuthority::None;
         nlohmann::json last_decision = nullptr;
@@ -256,11 +292,13 @@ namespace llaminar2
                     "Optimization status contains an invalid decision receipt");
             last_decision = {
                 {"transaction", decision.transaction},
+                {"source_request_epoch", decision.source_request_epoch},
                 {"candidate_epoch", decision.candidate_epoch},
                 {"snapshot_observations", decision.snapshot_observations},
                 {"command_count", decision.command_count},
                 {"accepted_cycles", decision.accepted_cycles},
-                {"rejected_cycles", decision.rejected_cycles},
+                {"rejected_cycles", decision.rejected_cycles_observed ? nlohmann::json(decision.rejected_cycles) : nlohmann::json(nullptr)},
+                {"rejected_cycles_observed", decision.rejected_cycles_observed},
                 {"phase_tradeoff_candidates",
                  decision.phase_tradeoff_candidates},
                 {"improvement_floor_rejected_cycles",
@@ -287,8 +325,8 @@ namespace llaminar2
                 {"layer_scan_next", decision.layer_scan_next},
             };
         }
-        return {
-            {"schema", 1},
+        nlohmann::json result = {
+            {"schema", status.stages.empty() ? 1 : 2},
             {"scope", "model_lifetime"},
             {"authority", has_authority
                 ? movement_json_detail::authorityName(status.authority)
@@ -322,6 +360,20 @@ namespace llaminar2
             {"last_decision", std::move(last_decision)},
             {"diagnostic", status.diagnostic},
         };
+        if (!status.stages.empty())
+        {
+            if (status.authority != MoEOptimizationAuthority::Pipeline || status.last_decision ||
+                status.demand_window.valid() || status.published_progress_generation || status.reconciled_progress_generation)
+                throw std::invalid_argument("Pipeline optimization status contains unscoped authority state");
+            result["demand_window"] = nullptr;
+            result["published_progress_generation"] = nullptr;
+            result["reconciled_progress_generation"] = nullptr;
+            result["stages"] = nlohmann::json::array();
+            for (const auto &stage : status.stages.entries())
+                result["stages"].push_back({{"identity", movement_json_detail::stageIdentityJson(stage.identity)},
+                    {"status", moeOptimizationStatusJson(stage.value)}});
+        }
+        return result;
     }
 
     /**
@@ -339,10 +391,18 @@ namespace llaminar2
             axes.push_back("tier_residency");
         if (hasParticipantPlacementAxis(topology.axes))
             axes.push_back("participant_placement");
-        return {{"schema", 1}, {"scope", "model_lifetime"},
+        nlohmann::json result = {{"schema", topology.stages.empty() ? 1 : 2}, {"scope", "model_lifetime"},
             {"authority", topology.authority == MoEOptimizationAuthority::None
                 ? "none" : movement_json_detail::authorityName(topology.authority)},
             {"available_axes", std::move(axes)}};
+        if (!topology.stages.empty())
+        {
+            result["stages"] = nlohmann::json::array();
+            for (const auto &stage : topology.stages.entries())
+                result["stages"].push_back({{"identity", movement_json_detail::stageIdentityJson(stage.identity)},
+                    {"topology", moeMovementTopologyJson(stage.value)}});
+        }
+        return result;
     }
 
     /**
@@ -359,7 +419,15 @@ namespace llaminar2
     {
         if (!ledger.complete())
             throw std::invalid_argument("Completed movement ledger is truncated or has conflicting authorities");
-        nlohmann::json result = {{"schema", 2}, {"scope", "model_lifetime"},
+        if (!ledger.stages.empty())
+        {
+            auto stages = nlohmann::json::array();
+            for (const auto &stage : ledger.stages.entries())
+                stages.push_back({{"identity", movement_json_detail::stageIdentityJson(stage.identity)},
+                    {"movement", moeMovementLedgerJson(stage.value)}});
+            return {{"schema", 5}, {"scope", "model_lifetime"}, {"complete", true}, {"stages", std::move(stages)}};
+        }
+        nlohmann::json result = {{"schema", 4}, {"scope", "model_lifetime"},
             {"complete", true}, {"discarded_edges", ledger.discarded_edges},
             {"discarded_economy_records", ledger.discarded_economy_records},
             {"discarded_host_admission_records", ledger.discarded_host_admission_records},

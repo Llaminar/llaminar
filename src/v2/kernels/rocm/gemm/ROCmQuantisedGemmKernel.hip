@@ -20,11 +20,30 @@
  * Backend-specific GEMM implementations live in separate files:
  *   - ROCmQuantisedGemmKernel_INT8_VNNI.hip : INT8 VNNI prefill kernels (gfx906)
  *
+ * Prefill's canonical 32-value activation blocks use a register-only producer:
+ * eight lanes retain four values each through reduction and byte publication.
+ * No shared-memory atomic loop, input reread, or extra workspace is required.
+ * Scale words and INT8 rounding remain the serial decode contract. Tiny rows
+ * retain their independently measured decode geometry; this is not a change
+ * to a weight format, activation precision, or consuming GEMM arithmetic.
+ *
  * @author David Sanftenberg
  * @date February 2026
+ * Counted producers retain immutable DeviceRowRange metadata by value. Their
+ * compile-time specialization rejects inactive rows before source/scratch access;
+ * ordinary kernels compile out every live-count read and predicate.
+ *
+ * Projection work admission is copied independently of arithmetic dispatch.
+ * Borrowed original request intervals guard native operand/partial/output
+ * accesses; physical matrix strides and each row's reduction order stay fixed.
  */
 
+#include "kernels/common/ProjectionWorkLaunch.h"
 #include <hip/hip_runtime.h>
+#include "kernels/rocm/gemm/ROCmQuantisedActivationProducers.h"
+#include "kernels/rocm/gemm/ROCmQuantisedEpilogues.h"
+#include <limits>
+#include <stdexcept>
 #include <cstdint>
 #include <cstdio>
 #include <cfloat>
@@ -114,16 +133,33 @@ __global__ void applyScaling_full_kernel(
     }
 }
 
+/**
+ * @brief Preserve the original FP32 epilogue with compile-time row admission.
+ * @tparam CountedRows Whether a device-owned prefix is consumed before all memory access.
+ * @param d_output Persistent row-major output [M,N], unchanged for inactive rows.
+ * @param d_bias Optional original FP32 bias [N].
+ * @param M Captured physical row count.
+ * @param N Captured output width.
+ * @param alpha Original multiplier, evaluated before optional bias.
+ * @param rows Immutable launch descriptor borrowing the count on this stream.
+ */
+template<bool CountedRows, class Rows>
 __global__ void applyFp32Epilogue_kernel(
     float* __restrict__ d_output,
     const float* __restrict__ d_bias,
     int M, int N,
-    float alpha)
+    float alpha, Rows rows)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = M * N;
     if (idx >= total) return;
 
+    if constexpr (CountedRows)
+    {
+        // No barriers follow this per-element guard. A wave can cover several
+        // physical rows; all lanes borrow the same device count authority.
+        if (!llaminar2::projectionRowIsActive(rows,idx / N)) return;
+    }
     const int col = idx % N;
     float result = alpha * d_output[idx];
     if (d_bias != nullptr)
@@ -133,29 +169,38 @@ __global__ void applyFp32Epilogue_kernel(
     d_output[idx] = result;
 }
 
+/**
+ * @brief Fold alpha/beta/bias or copy only rows admitted by the original owner.
+ * @tparam Rows Original prefix or request-work descriptor, with physical strides.
+ * @tparam Counted Whether row admission is required; ordinary full work compiles it out.
+ * @param d_computed Persistent producer output [M,N].
+ * @param d_output Final row-major destination, possibly mapped memory.
+ * @param d_existing Original output values when beta is nonzero.
+ * @param d_bias Optional original column bias [N].
+ * @param M Physical row capacity.
+ * @param N Physical column count.
+ * @param alpha Original computed-result multiplier.
+ * @param beta Original existing-output multiplier.
+ * @param work Borrowed original row authority; never another live-count publication.
+ */
+template<class Rows, bool Counted>
 __global__ void applyFp32CombineEpilogue_kernel(
     const float* d_computed,
     float* d_output,
     const float* d_existing,
     const float* __restrict__ d_bias,
     int M, int N,
-    float alpha, float beta)
+    float alpha, float beta,Rows work)
 {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = M * N;
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned total = static_cast<unsigned>(M) * N;
     if (idx >= total) return;
+    if constexpr (Counted)
+        if (!llaminar2::projectionRowIsActive(work,idx/N)) return;
 
-    const int col = idx % N;
-    float result = alpha * d_computed[idx];
-    if (beta != 0.0f && d_existing != nullptr)
-    {
-        result += beta * d_existing[idx];
-    }
-    if (d_bias != nullptr)
-    {
-        result += d_bias[col];
-    }
-    d_output[idx] = result;
+    // Identity copies preserve signed zeros and subnormals on mapped output.
+    const llaminar2::rocm::ROCmFP32DestinationFold fold{d_bias, alpha, beta};
+    d_output[idx] = fold.apply(d_computed[idx], d_existing, idx, idx % N);
 }
 // ============================================================================
 // Vectorized Scaling Kernel with 1D Flat Grid (M > 1 fast path)
@@ -294,13 +339,22 @@ __global__ void fillConstantFloat_kernel(float* __restrict__ dst, int count, flo
  * Block: 64 threads (wave64 on gfx906, 32 do useful work)
  *
  * Scale output layout: d_scales[row * blocks_per_row + block_idx]
- */
-template <int BLOCK_SIZE>
+  * @tparam BLOCK_SIZE Original quantization block width.
+ * @tparam Counted Read the device row authority only in the counted specialization.
+ * @param d_A_fp32 Original producer operand or immutable physical geometry.
+ * @param d_A_int8 Original producer operand or immutable physical geometry.
+ * @param d_scales Original row-major per-block FP32 scale destination.
+ * @param M Positive retained physical row extent and sum pitch.
+ * @param K Original input width with unchanged tail admission.
+ * @param blocks_per_row Original producer operand or immutable physical geometry.
+ * @param activeRows Immutable physical/live descriptor copied into this launch.
+*/
+template <int BLOCK_SIZE, bool Counted, class Rows>
 __global__ void quantizeActivationsQ8_blockwise_kernel(
     const float *__restrict__ d_A_fp32,
     int8_t *__restrict__ d_A_int8,
     float *__restrict__ d_scales,
-    int M, int K, int blocks_per_row)
+    int M, int K, int blocks_per_row, Rows activeRows)
 {
     const int linear_block = blockIdx.x;
     const int row = linear_block / blocks_per_row;
@@ -308,6 +362,13 @@ __global__ void quantizeActivationsQ8_blockwise_kernel(
 
     if (row >= M)
         return;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
 
     const int tid = threadIdx.x;
     const int k_start = block_idx * BLOCK_SIZE;
@@ -378,14 +439,24 @@ __global__ void quantizeActivationsQ8_blockwise_kernel(
  *
  * Grid:  (ceil(total_blocks / BLOCKS_PER_WG), 1, 1)
  * Block: (256, 1, 1) = 4 wave64s
- */
-template <int BLOCKS_PER_WG = 8>
+  * @tparam BLOCKS_PER_WG Original independent32-lane groups per workgroup.
+ * @tparam Counted Read the device row authority only in the counted specialization.
+ * @param d_A_fp32 Original producer operand or immutable physical geometry.
+ * @param d_A_int8 Original producer operand or immutable physical geometry.
+ * @param d_scales Original row-major per-block FP32 scale destination.
+ * @param M Positive retained physical row extent and sum pitch.
+ * @param K Original input width with unchanged tail admission.
+ * @param blocks_per_row Original producer operand or immutable physical geometry.
+ * @param total_blocks Original producer operand or immutable physical geometry.
+ * @param activeRows Immutable physical/live descriptor copied into this launch.
+*/
+template <int BLOCKS_PER_WG, bool Counted, class Rows>
 __global__ __launch_bounds__(256, 4)
 void quantizeActivationsQ8_blockwise_v2_kernel(
     const float *__restrict__ d_A_fp32,
     int8_t *__restrict__ d_A_int8,
     float *__restrict__ d_scales,
-    int M, int K, int blocks_per_row, int total_blocks)
+    int M, int K, int blocks_per_row, int total_blocks, Rows activeRows)
 {
     constexpr int QUANT_BLOCK = 32;  // elements per quantization block
     constexpr int WG_SIZE = 256;
@@ -403,6 +474,13 @@ void quantizeActivationsQ8_blockwise_v2_kernel(
     const int block_idx = global_block % blocks_per_row;
     if (row >= M)
         return;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
 
     const int k_start = block_idx * QUANT_BLOCK;
     const int k_end = min(k_start + QUANT_BLOCK, K);
@@ -454,14 +532,14 @@ void quantizeActivationsQ8_blockwise_v2_kernel(
     }
 }
 
-template <int BLOCKS_PER_WG = 8>
+template <int BLOCKS_PER_WG, bool Counted, class Rows>
 __global__ __launch_bounds__(256, 4)
 void quantizeActivationsQ8_blockwise_v2_with_sums_kernel(
     const float *__restrict__ d_A_fp32,
     int8_t *__restrict__ d_A_int8,
     float *__restrict__ d_scales,
     int32_t *__restrict__ d_sums,
-    int M, int K, int blocks_per_row, int total_blocks)
+    int M, int K, int blocks_per_row, int total_blocks, Rows activeRows)
 {
     constexpr int QUANT_BLOCK = 32;
     const int tid = threadIdx.x;
@@ -476,6 +554,13 @@ void quantizeActivationsQ8_blockwise_v2_with_sums_kernel(
     const int block_idx = global_block % blocks_per_row;
     if (row >= M)
         return;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
 
     const int k_start = block_idx * QUANT_BLOCK;
     const int k_end = min(k_start + QUANT_BLOCK, K);
@@ -544,13 +629,22 @@ void quantizeActivationsQ8_blockwise_v2_with_sums_kernel(
  *
  * Each thread processes K/256 elements across multiple blocks, computing
  * the per-block max and quantizing in a single pass.
- */
+  * @tparam Counted Read the device row authority only in the counted specialization.
+ * @param d_A_fp32 Original producer operand or immutable physical geometry.
+ * @param d_A_int8 Original producer operand or immutable physical geometry.
+ * @param d_scales Original row-major per-block FP32 scale destination.
+ * @param M Positive retained physical row extent and sum pitch.
+ * @param K Original input width with unchanged tail admission.
+ * @param blocks_per_row Original producer operand or immutable physical geometry.
+ * @param activeRows Immutable physical/live descriptor copied into this launch.
+*/
+template<bool Counted, class Rows>
 __global__ __launch_bounds__(256, 4)
 void quantizeActivationsQ8_blockwise_v3_kernel(
     const float *__restrict__ d_A_fp32,
     int8_t *__restrict__ d_A_int8,
     float *__restrict__ d_scales,
-    int M, int K, int blocks_per_row)
+    int M, int K, int blocks_per_row, Rows activeRows)
 {
     constexpr int QUANT_BLOCK = 32;
     constexpr int WG_SIZE = 256;
@@ -558,6 +652,13 @@ void quantizeActivationsQ8_blockwise_v3_kernel(
     const int row = blockIdx.x;
     if (row >= M)
         return;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
 
     const int tid = threadIdx.x;
     const float *row_in = d_A_fp32 + static_cast<size_t>(row) * K;
@@ -643,13 +744,22 @@ void quantizeActivationsQ8_blockwise_v3_kernel(
  * Note: On gfx906 (wave64), a 32-thread workgroup still schedules a full
  * wave64 — 32 threads are masked off. This variant measures whether the
  * reduced register pressure from smaller WG size helps.
- */
+  * @tparam Counted Read the device row authority only in the counted specialization.
+ * @param d_A_fp32 Original producer operand or immutable physical geometry.
+ * @param d_A_int8 Original producer operand or immutable physical geometry.
+ * @param d_scales Original row-major per-block FP32 scale destination.
+ * @param M Positive retained physical row extent and sum pitch.
+ * @param K Original input width with unchanged tail admission.
+ * @param blocks_per_row Original producer operand or immutable physical geometry.
+ * @param activeRows Immutable physical/live descriptor copied into this launch.
+*/
+template<bool Counted, class Rows>
 __global__ __launch_bounds__(32, 8)
 void quantizeActivationsQ8_blockwise_v4_kernel(
     const float *__restrict__ d_A_fp32,
     int8_t *__restrict__ d_A_int8,
     float *__restrict__ d_scales,
-    int M, int K, int blocks_per_row)
+    int M, int K, int blocks_per_row, Rows activeRows)
 {
     constexpr int QUANT_BLOCK = 32;
     const int global_block = blockIdx.x;
@@ -658,6 +768,13 @@ void quantizeActivationsQ8_blockwise_v4_kernel(
 
     if (row >= M)
         return;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
 
     const int tid = threadIdx.x;
     const int k_start = block_idx * QUANT_BLOCK;
@@ -706,20 +823,30 @@ void quantizeActivationsQ8_blockwise_v4_kernel(
  *
  * This is the decode-equivalent grouped-verifier quantizer.  Serial ROCm
  * decode (`M=1`) uses `quantizeActivationsQ8_blockwise_v4_kernel`, then the
- * native-VNNI GEMV recomputes the activation sum from the quantized int8
+ * native-quantised GEMV recomputes the activation sum from the quantized int8
  * block when an asymmetric codebook needs it.  Grouped verifier rows need the
  * same sum, but precomputing it is cheaper than recomputing it for every
  * projection.  Keeping the max/scale/rounding sequence byte-for-byte aligned
  * with V4 prevents tiny activation-scale differences from growing through the
  * recurrent verifier graph.
- */
+  * @tparam Counted Read the device row authority only in the counted specialization.
+ * @param d_A_fp32 Original producer operand or immutable physical geometry.
+ * @param d_A_int8 Original producer operand or immutable physical geometry.
+ * @param d_scales Original row-major per-block FP32 scale destination.
+ * @param d_sums Optional original integer block-sum destination.
+ * @param M Positive retained physical row extent and sum pitch.
+ * @param K Original input width with unchanged tail admission.
+ * @param blocks_per_row Original producer operand or immutable physical geometry.
+ * @param activeRows Immutable physical/live descriptor copied into this launch.
+*/
+template<bool Counted, class Rows>
 __global__ __launch_bounds__(32, 8)
 void quantizeActivationsQ8_blockwise_v4_with_sums_kernel(
     const float *__restrict__ d_A_fp32,
     int8_t *__restrict__ d_A_int8,
     float *__restrict__ d_scales,
     int32_t *__restrict__ d_sums,
-    int M, int K, int blocks_per_row)
+    int M, int K, int blocks_per_row, Rows activeRows)
 {
     constexpr int QUANT_BLOCK = 32;
     const int global_block = blockIdx.x;
@@ -728,6 +855,13 @@ void quantizeActivationsQ8_blockwise_v4_with_sums_kernel(
 
     if (row >= M)
         return;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
 
     const int tid = threadIdx.x;
     const int k_start = block_idx * QUANT_BLOCK;
@@ -782,6 +916,120 @@ void quantizeActivationsQ8_blockwise_v4_with_sums_kernel(
 }
 
 /**
+ * @brief Full-wave64 paired-block M=1 activation quantizer (2 x 32-element blocks per wave64).
+ *
+ * Eliminates the 2-round half-wave tail on 60-CU MI50 for `K = 2,560` (`40` full-wave CTAs instead
+ * of `80` half-wave CTAs) while preserving 0-ULP bit identity with `quantizeActivationsQ8_blockwise_v4_kernel`.
+ */
+template<bool Counted, class Rows>
+__global__ __launch_bounds__(64, 8)
+void quantizeActivationsQ8_blockwise_v4_wave64_kernel(
+    const float *__restrict__ d_A_fp32,
+    int8_t *__restrict__ d_A_int8,
+    float *__restrict__ d_scales,
+    int M, int K, int blocks_per_row, int total_blocks, Rows activeRows)
+{
+    const int global_block = static_cast<int>(blockIdx.x) * 2 + static_cast<int>(threadIdx.x >> 5);
+    if (global_block >= total_blocks)
+        return;
+    const int row = global_block / blocks_per_row;
+    const int block_idx = global_block % blocks_per_row;
+    if (row >= M)
+        return;
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows, row))
+            return;
+    }
+
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int k_start = block_idx * 32;
+    const float *src = d_A_fp32 + static_cast<size_t>(row) * static_cast<size_t>(K) + k_start;
+    int8_t *dst = d_A_int8 + static_cast<size_t>(row) * static_cast<size_t>(K) + k_start;
+
+    const float val = src[lane];
+    float local_max = fabsf(val);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        local_max = fmaxf(local_max, __shfl_down(local_max, offset, 32));
+    local_max = __shfl(local_max, 0, 32);
+
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(local_max);
+    const float inv_scale = 1.0f / scale;
+    if (lane == 0)
+        d_scales[static_cast<size_t>(row) * static_cast<size_t>(blocks_per_row) + block_idx] = scale;
+    dst[lane] = static_cast<int8_t>(llaminar2::rocm::decode_equivalent::quantizeQ8(val, inv_scale));
+}
+
+/**
+ * @brief Coalesced `float4` 8-lane/block grouped verifier Q8 quantizer with exact block sums (`M = 2..16`).
+ *
+ * Packs 32 blocks per 256-thread CTA (`20` CTAs for `M=8, K=2560`, `40` CTAs for `M=16, K=2560`
+ * vs `640` / `1,280` half-wave CTAs), emitting coalesced `float4` loads and packed `uint32_t` stores
+ * with 0-ULP bit identity against `quantizeActivationsQ8_blockwise_v4_with_sums_kernel`.
+ */
+template<bool Counted, class Rows>
+__global__ __launch_bounds__(256)
+void quantizeActivationsQ8_blockwise_f4_with_sums_kernel(
+    const float *__restrict__ d_A_fp32,
+    int8_t *__restrict__ d_A_int8,
+    float *__restrict__ d_scales,
+    int32_t *__restrict__ d_sums,
+    int M, int K, int blocks_per_row, int total_blocks, Rows activeRows)
+{
+    const unsigned gtid = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned sub = gtid & 7u;
+    const int global_block = static_cast<int>(gtid >> 3);
+    if (global_block >= total_blocks)
+        return;
+    const int row = global_block / blocks_per_row;
+    const int block_idx = global_block % blocks_per_row;
+    if (row >= M)
+        return;
+    // All 8 lanes in this subgroup share the identical `row`, so row admission is subgroup-uniform.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows, row))
+            return;
+    }
+
+    const size_t elem_base = static_cast<size_t>(row) * static_cast<size_t>(K) +
+                             static_cast<size_t>(block_idx) * 32u;
+    const float4 f = reinterpret_cast<const float4 *>(d_A_fp32 + elem_base)[sub];
+    float local_max = fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w)));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 1));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 2));
+    local_max = fmaxf(local_max, __shfl_xor(local_max, 4));
+
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(local_max);
+    const float inv_scale = 1.0f / scale;
+    const int q0 = llaminar2::rocm::decode_equivalent::quantizeQ8(f.x, inv_scale);
+    const int q1 = llaminar2::rocm::decode_equivalent::quantizeQ8(f.y, inv_scale);
+    const int q2 = llaminar2::rocm::decode_equivalent::quantizeQ8(f.z, inv_scale);
+    const int q3 = llaminar2::rocm::decode_equivalent::quantizeQ8(f.w, inv_scale);
+
+    const uint32_t packed =
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0)))) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << 8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q2))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q3))) << 24);
+    reinterpret_cast<uint32_t *>(d_A_int8 + elem_base)[sub] = packed;
+
+    int q_sum = q0 + q1 + q2 + q3;
+    q_sum += __shfl_xor(q_sum, 1);
+    q_sum += __shfl_xor(q_sum, 2);
+    q_sum += __shfl_xor(q_sum, 4);
+    if (sub == 0u)
+    {
+        const size_t out_idx =
+            static_cast<size_t>(row) * static_cast<size_t>(blocks_per_row) +
+            static_cast<size_t>(block_idx);
+        d_scales[out_idx] = scale;
+        d_sums[out_idx] = q_sum;
+    }
+}
+
+/**
  * Generic blockwise quantization kernel for arbitrary block sizes (32, 64, 128).
  *
  * Uses a single wavefront (64 threads) per block. Each thread handles
@@ -792,14 +1040,23 @@ void quantizeActivationsQ8_blockwise_v4_with_sums_kernel(
  *
  * Grid:  (total_blocks, 1, 1)
  * Block: (64, 1, 1) — one wave64 on gfx906
- */
-template <int BLOCK_SIZE>
+  * @tparam BLOCK_SIZE Original quantization block width.
+ * @tparam Counted Read the device row authority only in the counted specialization.
+ * @param d_A_fp32 Original producer operand or immutable physical geometry.
+ * @param d_A_int8 Original producer operand or immutable physical geometry.
+ * @param d_scales Original row-major per-block FP32 scale destination.
+ * @param M Positive retained physical row extent and sum pitch.
+ * @param K Original input width with unchanged tail admission.
+ * @param blocks_per_row Original producer operand or immutable physical geometry.
+ * @param activeRows Immutable physical/live descriptor copied into this launch.
+*/
+template <int BLOCK_SIZE, bool Counted, class Rows>
 __global__ __launch_bounds__(64, 8)
 void quantizeActivationsQ8_blockwise_generic_kernel(
     const float *__restrict__ d_A_fp32,
     int8_t *__restrict__ d_A_int8,
     float *__restrict__ d_scales,
-    int M, int K, int blocks_per_row)
+    int M, int K, int blocks_per_row, Rows activeRows)
 {
     constexpr int ELEMS_PER_THREAD = (BLOCK_SIZE + 63) / 64;
 
@@ -807,6 +1064,13 @@ void quantizeActivationsQ8_blockwise_generic_kernel(
     const int row = global_block / blocks_per_row;
     const int block_idx = global_block % blocks_per_row;
     if (row >= M) return;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
 
     const int tid = threadIdx.x;
     const int k_start = block_idx * BLOCK_SIZE;
@@ -876,13 +1140,22 @@ void quantizeActivationsQ8_blockwise_generic_kernel(
  * Block: (256, 1, 1)
  *
  * Shared memory: blocks_per_row × sizeof(float) for per-block max values
- */
+  * @tparam Counted Read the device row authority only in the counted specialization.
+ * @param d_A_fp32 Original producer operand or immutable physical geometry.
+ * @param d_A_int8 Original producer operand or immutable physical geometry.
+ * @param d_scales Original row-major per-block FP32 scale destination.
+ * @param M Positive retained physical row extent and sum pitch.
+ * @param K Original input width with unchanged tail admission.
+ * @param blocks_per_row Original producer operand or immutable physical geometry.
+ * @param activeRows Immutable physical/live descriptor copied into this launch.
+*/
+template<bool Counted, class Rows>
 __global__ __launch_bounds__(256, 4)
 void quantizeActivationsQ8_blockwise_v5_kernel(
     const float *__restrict__ d_A_fp32,
     int8_t *__restrict__ d_A_int8,
     float *__restrict__ d_scales,
-    int M, int K, int blocks_per_row)
+    int M, int K, int blocks_per_row, Rows activeRows)
 {
     constexpr int QUANT_BLOCK = 32;
     constexpr int WG_SIZE = 256;
@@ -892,6 +1165,13 @@ void quantizeActivationsQ8_blockwise_v5_kernel(
     const int row = blockIdx.x;
     if (row >= M)
         return;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
 
     const int tid = threadIdx.x;
     const float *row_in = d_A_fp32 + static_cast<size_t>(row) * K;
@@ -999,9 +1279,202 @@ void quantizeActivationsQ8_blockwise_v5_kernel(
     }
 }
 
+/**
+ * @brief Publish Q8 blocks in one pass, without atomic maxima or shared memory.
+ *
+ * Eight neighbouring lanes own one complete 32-value block. Keeping each
+ * lane's four inputs live avoids the former prefill producer's second load.
+ * All reductions stay inside that eight-lane group, including a partial final
+ * workgroup. Every nonempty group remains converged for its shuffles. Integer
+ * sums are exact; maximum reduction does not reassociate FP32 accumulation.
+ *
+ * @tparam Aligned Rows and base addresses permit vector loads/packed stores.
+ * @tparam WithSums Also publish the existing row-major INT32 block-sum ABI.
+ * @param input Row-major finite FP32 activations, rows by width.
+ * @param output Row-major INT8 payload with no padded row bytes.
+ * @param scales One serial-equivalent FP32 scale per row/32-value block.
+ * @param sums Optional row-major INT32 sums; unused when WithSums is false.
+ * @param rows Positive physical row count, fixed by the captured launch.
+ * @param width Positive physical row pitch, including a partial final block.
+ * @param blocks_per_row Ceiling of width divided by 32.
+  * @tparam Counted Read the device row authority only in the counted specialization.
+ * @param activeRows Immutable physical/live descriptor copied into this launch.
+*/
+template<bool Aligned, bool WithSums, bool Counted, class Rows>
+__global__ __launch_bounds__(128, 4)
+void quantizeActivationsQ8_register_blocks_kernel(
+    const float *__restrict__ input, int8_t *__restrict__ output,
+    float *__restrict__ scales, int32_t *__restrict__ sums,
+    int rows, int width, int blocks_per_row, Rows activeRows)
+{
+    constexpr int lanes_per_block = 8;
+    const int group = (static_cast<int>(blockIdx.x) * 128 + threadIdx.x) / lanes_per_block;
+    if (group >= rows * blocks_per_row) return;
+    const int lane = threadIdx.x % lanes_per_block;
+    const int row = group / blocks_per_row;
+    // Whole row/quantization subgroup agrees before any load, store or barrier.
+    // Invalid interval publications trap before authored native row accesses.
+    if constexpr (Counted)
+    {
+        if (!llaminar2::projectionRowIsActive(activeRows,row))
+            return;
+    }
+
+    const int column = (group % blocks_per_row) * 32 + lane * 4;
+    const size_t index = static_cast<size_t>(row) * width + column;
+    float4 values{};
+    if constexpr (Aligned)
+    {
+        if (column < width) values = *reinterpret_cast<const float4 *>(input + index);
+    }
+    else
+    {
+        values.x = column < width ? input[index] : 0.f;
+        values.y = column + 1 < width ? input[index + 1] : 0.f;
+        values.z = column + 2 < width ? input[index + 2] : 0.f;
+        values.w = column + 3 < width ? input[index + 3] : 0.f;
+    }
+    float maximum = fmaxf(fmaxf(fabsf(values.x), fabsf(values.y)),
+                          fmaxf(fabsf(values.z), fabsf(values.w)));
+#pragma unroll
+    for (int offset = 4; offset > 0; offset /= 2)
+        maximum = fmaxf(maximum, __shfl_xor(maximum, offset, lanes_per_block));
+    const float scale = llaminar2::rocm::decode_equivalent::q8Scale(maximum);
+    const float inverse = 1.f / scale;
+    if (lane == 0) scales[group] = scale;
+    const int q0 = llaminar2::rocm::decode_equivalent::quantizeQ8(values.x, inverse);
+    const int q1 = llaminar2::rocm::decode_equivalent::quantizeQ8(values.y, inverse);
+    const int q2 = llaminar2::rocm::decode_equivalent::quantizeQ8(values.z, inverse);
+    const int q3 = llaminar2::rocm::decode_equivalent::quantizeQ8(values.w, inverse);
+    if constexpr (Aligned)
+    {
+        if (column < width)
+            *reinterpret_cast<uint32_t *>(output + index) = uint32_t(uint8_t(q0)) |
+                (uint32_t(uint8_t(q1)) << 8) | (uint32_t(uint8_t(q2)) << 16) |
+                (uint32_t(uint8_t(q3)) << 24);
+    }
+    else
+    {
+        if (column < width) output[index] = static_cast<int8_t>(q0);
+        if (column + 1 < width) output[index + 1] = static_cast<int8_t>(q1);
+        if (column + 2 < width) output[index + 2] = static_cast<int8_t>(q2);
+        if (column + 3 < width) output[index + 3] = static_cast<int8_t>(q3);
+    }
+    if constexpr (WithSums)
+    {
+        // Tail values are zero and contribute no bytes or integer sum. This
+        // preserves the original row-major sum pitch for asymmetric codebooks.
+        int sum = q0 + q1 + q2 + q3;
+#pragma unroll
+        for (int offset = 4; offset > 0; offset /= 2)
+            sum += __shfl_xor(sum, offset, lanes_per_block);
+        if (lane == 0) sums[group] = sum;
+    }
+}
+
+/**
+ * @brief Select vector versus scalar tail geometry before capture, never in it.
+ * @tparam WithSums Whether the consuming codebook requires integer block sums.
+ * @param input Borrowed row-major FP32 source, including unaligned views.
+ * @param output Borrowed INT8 destination with the same row extent.
+ * @param scales Borrowed per-row block-scale destination.
+ * @param sums Borrowed block-sum destination when WithSums is true.
+ * @param rows Positive physical rows; no host live-count readback is involved.
+ * @param width Physical row stride, which may be unaligned or partially blocked.
+ * @param stream Exact non-null producer stream inherited from the caller.
+ * @param rowRange Immutable borrowed descriptor, copied into the selected native launch.
+ */
+template<bool WithSums>
+static void launchRegisterBlockQuantization(
+    const float *input, int8_t *output, float *scales, int32_t *sums,
+    int rows, int width, hipStream_t stream, const llaminar2::DeviceRowRange* rowRange)
+{
+    return llaminar2::dispatchProjectionRows(rows,rowRange,[&](auto rowAuthority) {
+
+    const bool countedRows = (rowRange && rowRange->countOwner()) || llaminar2::currentProjectionRowWork(rowAuthority.physicalRows());
+
+    const int blocks_per_row = (width + 31) / 32;
+    const dim3 grid((rows * blocks_per_row + 15) / 16);
+    // A legal unaligned tensor view must not become an unaligned float4 read.
+    // Pointer identity and width already belong to the enclosing captured graph.
+    const bool aligned = width % 4 == 0 &&
+        reinterpret_cast<uintptr_t>(input) % alignof(float4) == 0 &&
+        reinterpret_cast<uintptr_t>(output) % alignof(uint32_t) == 0;
+    if (aligned)
+    {
+        if (countedRows) {
+            hipLaunchKernelGGL((quantizeActivationsQ8_register_blocks_kernel<true, WithSums, true, decltype(rowAuthority)>),
+                grid, dim3(128), 0, stream, input, output, scales, sums, rows, width, blocks_per_row, rowAuthority);
+        } else {
+            hipLaunchKernelGGL((quantizeActivationsQ8_register_blocks_kernel<true, WithSums, false, decltype(rowAuthority)>),
+                grid, dim3(128), 0, stream, input, output, scales, sums, rows, width, blocks_per_row, rowAuthority);
+        }
+    }
+    else
+    {
+        if (countedRows) {
+            hipLaunchKernelGGL((quantizeActivationsQ8_register_blocks_kernel<false, WithSums, true, decltype(rowAuthority)>),
+                grid, dim3(128), 0, stream, input, output, scales, sums, rows, width, blocks_per_row, rowAuthority);
+        } else {
+            hipLaunchKernelGGL((quantizeActivationsQ8_register_blocks_kernel<false, WithSums, false, decltype(rowAuthority)>),
+                grid, dim3(128), 0, stream, input, output, scales, sums, rows, width, blocks_per_row, rowAuthority);
+        }
+    }
+});
+}
+
 // ============================================================================
 // DISPATCH FUNCTIONS
 // ============================================================================
+
+/**
+ * @brief Reject invalid immutable producer admission before any runtime submit.
+ * @param m Positive retained physical row count.
+ * @param k Positive original input width.
+ * @param stream Exact ordinary stream; native legacy/per-thread sentinels reject.
+ * @param rows Optional immutable descriptor; its live count is never host-read.
+ */
+static void validateHIPActivationProducer(int m,int k,void* stream,const llaminar2::DeviceRowRange* rows)
+{
+    if (m <= 0 || k <= 0)
+        throw std::invalid_argument("Activation producer requires positive M and K");
+    const auto native = static_cast<hipStream_t>(stream);
+    if (!native || native == hipStreamLegacy || native == hipStreamPerThread)
+        throw std::invalid_argument("Activation producer requires an explicit non-default stream");
+    if (rows && rows->physicalRows() != m)
+        throw std::invalid_argument("Counted quantizer row extent differs from physical matrix");
+}
+
+/**
+ * @brief Submit one original epilogue specialization without owning storage.
+ * @tparam CountedRows Compile-time selection of device prefix admission.
+ * @param output Persistent FP32 output [m,n].
+ * @param bias Optional original FP32 bias [n].
+ * @param m Captured positive physical row count.
+ * @param n Captured positive output width; product was admitted as INT32-safe.
+ * @param alpha Original output multiplier.
+ * @param stream Exact admitted native execution stream.
+ * @param rows Validated immutable descriptor copied into native launch args.
+ * @return Whether this exact launch succeeded; failures remain visible.
+ */
+template<bool CountedRows, class Rows>
+static bool launchFp32Epilogue(float* output,const float* bias,int m,int n,float alpha,
+    hipStream_t stream,Rows rows)
+{
+    constexpr int block_size = 256;
+    const int total = m * n;
+    const int grid_size = 1 + (total - 1) / block_size;
+    hipLaunchKernelGGL(HIP_KERNEL_NAME(applyFp32Epilogue_kernel<CountedRows, Rows>),
+        dim3(grid_size),dim3(block_size),0,stream,output,bias,m,n,alpha,rows);
+    const auto error = hipGetLastError();
+    if (error != hipSuccess)
+    {
+        fprintf(stderr,"[rocmQuantGemm_applyFp32Epilogue] Kernel launch failed: %s (M=%d, N=%d)\n",
+            hipGetErrorString(error),m,n);
+        return false;
+    }
+    return true;
+}
 
 extern "C"
 {
@@ -1050,19 +1523,28 @@ extern "C"
      * For block_size=32: Variant selected by LLAMINAR_ROCM_BLOCKWISE_QUANT_VARIANT env var.
      * For block_size=64/128: Uses generic kernel (1 wave64 per block).
      */
-    bool rocmQuantGemm_quantizeActivationsBlockwise(
+    bool rocmQuantGemm_quantizeActivationsBlockwise_rows(
         const float *d_A_fp32,
         int8_t *d_A_int8,
         float *d_scales_blockwise,
         int M, int K,
         int rocm_device_id, void *stream,
-        int block_size)
+        int block_size, const llaminar2::DeviceRowRange* rowRange)
     {
+        validateHIPActivationProducer(M, K, stream, rowRange);
+        return llaminar2::dispatchProjectionRows(M,rowRange,[&](auto rowAuthority) {
+
+        const bool countedRows = (rowRange && rowRange->countOwner()) || llaminar2::currentProjectionRowWork(rowAuthority.physicalRows());
+
         if (!rocmQuantGemm_setDevice(rocm_device_id))
             return false;
 
-        if (M <= 0 || K <= 0)
-            return true;
+        if (!stream || !d_A_fp32 || !d_A_int8 || !d_scales_blockwise)
+        {
+            fprintf(stderr, "[rocmQuantGemm_quantizeActivationsBlockwise] "
+                "Nonempty quantization requires buffers and an explicit stream\n");
+            return false;
+        }
 
         hipStream_t s = static_cast<hipStream_t>(stream);
 
@@ -1076,24 +1558,38 @@ extern "C"
 
             if (block_size == 64)
             {
-                hipLaunchKernelGGL(
-                    HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_generic_kernel<64>),
-                    grid, blk, 0, s,
-                    d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row);
+                if (countedRows) {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_generic_kernel<64, true, decltype(rowAuthority)>),
+                        grid, blk, 0, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                } else {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_generic_kernel<64, false, decltype(rowAuthority)>),
+                        grid, blk, 0, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                }
             }
             else
             {
-                hipLaunchKernelGGL(
-                    HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_generic_kernel<128>),
-                    grid, blk, 0, s,
-                    d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row);
+                if (countedRows) {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_generic_kernel<128, true, decltype(rowAuthority)>),
+                        grid, blk, 0, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                } else {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_generic_kernel<128, false, decltype(rowAuthority)>),
+                        grid, blk, 0, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                }
             }
 
             hipError_t err = hipGetLastError();
             if (err != hipSuccess)
             {
                 fprintf(stderr, "[rocmQuantGemm_quantizeActivationsBlockwise] Generic kernel (block_size=%d) launch failed: %s\n",
-                        block_size, hipGetErrorString(err));
+                    block_size, hipGetErrorString(err));
                 return false;
             }
             return true;
@@ -1104,88 +1600,257 @@ extern "C"
         const int blocks_per_row = (K + QUANT_BLOCK - 1) / QUANT_BLOCK;
         const int total_blocks = M * blocks_per_row;
 
-        // variant=0 (auto): M=1 → V4 (best latency), M≤64 → V2 (multi-block), M≥128 → V5 (vec4)
+        // Keep the independently measured small-row decoder unchanged. Larger
+        // batches use one-pass register blocks. Manual variants remain explicit
+        // diagnostic comparisons; auto never tries one kernel after another.
         int variant = llaminar2::debugEnv().rocm.blockwise_quant_variant;
         if (variant == 0)
         {
             if (M <= 1)      variant = 4;  // V4: Minimal WG, best single-row latency
-            else if (M <= 64) variant = 2;  // V2: Multi-block, amortized launch overhead
-            else              variant = 5;  // V5: Two-pass vec4, bandwidth-dominated
+            else if (M <= 16) variant = 2;  // V2: Retained grouped decode geometry
+            else              variant = 6;  // Register-owned, one-pass prefill
         }
 
         switch (variant)
         {
-        case 2:
-        {
-            // V2: Multi-block per workgroup (8 blocks × 32 threads = 256)
-            constexpr int BLOCKS_PER_WG = 8;
-            dim3 grid((total_blocks + BLOCKS_PER_WG - 1) / BLOCKS_PER_WG, 1, 1);
-            dim3 block(256, 1, 1);
-            hipLaunchKernelGGL(
-                HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_v2_kernel<BLOCKS_PER_WG>),
-                grid, block, 0, s,
-                d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, total_blocks);
-            break;
-        }
-        case 3:
-        {
-            // V3: Row-coarsened, sequential blocks with vec4
-            dim3 grid(M, 1, 1);
-            dim3 block(256, 1, 1);
-            size_t shared_bytes = static_cast<size_t>(blocks_per_row) * sizeof(float);
-            hipLaunchKernelGGL(
-                quantizeActivationsQ8_blockwise_v3_kernel,
-                grid, block, shared_bytes, s,
-                d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row);
-            break;
-        }
-        case 4:
-        {
-            // V4: Minimal WG — 32 threads, 1 block/WG
-            dim3 grid(total_blocks, 1, 1);
-            dim3 block(32, 1, 1);
-            hipLaunchKernelGGL(
-                quantizeActivationsQ8_blockwise_v4_kernel,
-                grid, block, 0, s,
-                d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row);
-            break;
-        }
-        case 5:
-        {
-            // V5: Two-pass vectorized (vec4 loads, atomicCAS max, vec4 quant)
-            dim3 grid(M, 1, 1);
-            dim3 block(256, 1, 1);
-            size_t shared_bytes = static_cast<size_t>(blocks_per_row) * sizeof(float);
-            hipLaunchKernelGGL(
-                quantizeActivationsQ8_blockwise_v5_kernel,
-                grid, block, shared_bytes, s,
-                d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row);
-            break;
-        }
-        default:
-        {
-            // V1 (default): Original — 64 threads, 1 block/WG
-            dim3 grid(total_blocks, 1, 1);
-            dim3 block(64, 1, 1);
-            hipLaunchKernelGGL(
-                HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_kernel<QUANT_BLOCK>),
-                grid, block, 0, s,
-                d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row);
-            break;
-        }
+            case 6:
+            {
+                launchRegisterBlockQuantization<false>(
+                    d_A_fp32, d_A_int8, d_scales_blockwise, nullptr, M, K, s, rowRange);
+                break;
+            }
+            case 2:
+            {
+                // V2: Multi-block per workgroup (8 blocks × 32 threads = 256)
+                constexpr int BLOCKS_PER_WG = 8;
+                dim3 grid((total_blocks + BLOCKS_PER_WG - 1) / BLOCKS_PER_WG, 1, 1);
+                dim3 block(256, 1, 1);
+                if (countedRows) {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_v2_kernel<BLOCKS_PER_WG, true>),
+                        grid, block, 0, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, total_blocks, rowAuthority);
+                } else {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_v2_kernel<BLOCKS_PER_WG, false>),
+                        grid, block, 0, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, total_blocks, rowAuthority);
+                }
+                break;
+            }
+            case 3:
+            {
+                // V3: Row-coarsened, sequential blocks with vec4
+                dim3 grid(M, 1, 1);
+                dim3 block(256, 1, 1);
+                size_t shared_bytes = static_cast<size_t>(blocks_per_row) * sizeof(float);
+                if (countedRows) {
+                    hipLaunchKernelGGL(
+                        (quantizeActivationsQ8_blockwise_v3_kernel<true, decltype(rowAuthority)>),
+                        grid, block, shared_bytes, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                } else {
+                    hipLaunchKernelGGL(
+                        (quantizeActivationsQ8_blockwise_v3_kernel<false, decltype(rowAuthority)>),
+                        grid, block, shared_bytes, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                }
+                break;
+            }
+            case 4:
+            {
+                // Full-wave64 paired blocks (2 x 32-element blocks/CTA) when K%32==0 and total_blocks>=2
+                if ((K & 31) == 0 && total_blocks >= 2)
+                {
+                    dim3 grid((total_blocks + 1) / 2, 1, 1);
+                    dim3 block(64, 1, 1);
+                    if (countedRows) {
+                        hipLaunchKernelGGL(
+                            (quantizeActivationsQ8_blockwise_v4_wave64_kernel<true, decltype(rowAuthority)>),
+                            grid, block, 0, s,
+                            d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, total_blocks, rowAuthority);
+                    } else {
+                        hipLaunchKernelGGL(
+                            (quantizeActivationsQ8_blockwise_v4_wave64_kernel<false, decltype(rowAuthority)>),
+                            grid, block, 0, s,
+                            d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, total_blocks, rowAuthority);
+                    }
+                }
+                else
+                {
+                    // V4: Minimal WG — 32 threads, 1 block/WG (handles non-multiple-of-32 K tails)
+                    dim3 grid(total_blocks, 1, 1);
+                    dim3 block(32, 1, 1);
+                    if (countedRows) {
+                        hipLaunchKernelGGL(
+                            (quantizeActivationsQ8_blockwise_v4_kernel<true, decltype(rowAuthority)>),
+                            grid, block, 0, s,
+                            d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                    } else {
+                        hipLaunchKernelGGL(
+                            (quantizeActivationsQ8_blockwise_v4_kernel<false, decltype(rowAuthority)>),
+                            grid, block, 0, s,
+                            d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                    }
+                }
+                break;
+            }
+            case 5:
+            {
+                // V5: Two-pass vectorized (vec4 loads, atomicCAS max, vec4 quant)
+                dim3 grid(M, 1, 1);
+                dim3 block(256, 1, 1);
+                size_t shared_bytes = static_cast<size_t>(blocks_per_row) * sizeof(float);
+                if (countedRows) {
+                    hipLaunchKernelGGL(
+                        (quantizeActivationsQ8_blockwise_v5_kernel<true, decltype(rowAuthority)>),
+                        grid, block, shared_bytes, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                } else {
+                    hipLaunchKernelGGL(
+                        (quantizeActivationsQ8_blockwise_v5_kernel<false, decltype(rowAuthority)>),
+                        grid, block, shared_bytes, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                }
+                break;
+            }
+            default:
+            {
+                // V1 (default): Original — 64 threads, 1 block/WG
+                dim3 grid(total_blocks, 1, 1);
+                dim3 block(64, 1, 1);
+                if (countedRows) {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_kernel<QUANT_BLOCK, true, decltype(rowAuthority)>),
+                        grid, block, 0, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                } else {
+                    hipLaunchKernelGGL(
+                        HIP_KERNEL_NAME(quantizeActivationsQ8_blockwise_kernel<QUANT_BLOCK, false, decltype(rowAuthority)>),
+                        grid, block, 0, s,
+                        d_A_fp32, d_A_int8, d_scales_blockwise, M, K, blocks_per_row, rowAuthority);
+                }
+                break;
+            }
         }
 
         hipError_t err = hipGetLastError();
         if (err != hipSuccess)
         {
             fprintf(stderr, "[rocmQuantGemm_quantizeActivationsBlockwise] Kernel V%d launch failed: %s\n",
-                    variant, hipGetErrorString(err));
+                variant, hipGetErrorString(err));
             return false;
         }
 
         return true;
-    }
+    });
+}
 
+    /** @brief Preserve the ordinary producer ABI; no live-count predicate is selected. */
+    bool rocmQuantGemm_quantizeActivationsBlockwise(
+        const float *d_A_fp32,
+        int8_t *d_A_int8,
+        float *d_scales_blockwise,
+        int M, int K,
+        int rocm_device_id, void *stream,
+        int block_size)
+    {
+        return rocmQuantGemm_quantizeActivationsBlockwise_rows(d_A_fp32, d_A_int8, d_scales_blockwise, M, K, rocm_device_id, stream, block_size, nullptr);
+    }
+    bool rocmQuantGemm_quantizeActivationsBlockwiseWithSums_rows(
+        const float *d_A_fp32,
+        int8_t *d_A_int8,
+        float *d_scales_blockwise,
+        int32_t *d_sums_blockwise,
+        int M, int K,
+        int rocm_device_id, void *stream,
+        int block_size, const llaminar2::DeviceRowRange* rowRange)
+    {
+
+        if (!d_sums_blockwise)
+        {
+            return rocmQuantGemm_quantizeActivationsBlockwise_rows(
+                d_A_fp32, d_A_int8, d_scales_blockwise,
+                M, K, rocm_device_id, stream, block_size, rowRange);
+        }
+        validateHIPActivationProducer(M, K, stream, rowRange);
+        return llaminar2::dispatchProjectionRows(M,rowRange,[&](auto rowAuthority) {
+
+        const bool countedRows = (rowRange && rowRange->countOwner()) || llaminar2::currentProjectionRowWork(rowAuthority.physicalRows());
+
+        if (!rocmQuantGemm_setDevice(rocm_device_id))
+            return false;
+
+        if (!stream || !d_A_fp32 || !d_A_int8 || !d_scales_blockwise)
+        {
+            fprintf(stderr, "[rocmQuantGemm_quantizeActivationsBlockwiseWithSums] "
+                "Nonempty quantization requires buffers and an explicit stream\n");
+            return false;
+        }
+
+        if (block_size != 32)
+        {
+            fprintf(stderr,
+                "[rocmQuantGemm_quantizeActivationsBlockwiseWithSums] block_size=%d is unsupported; expected 32 (M=%d K=%d)\n",
+                block_size, M, K);
+            return false;
+        }
+
+        constexpr int QUANT_BLOCK = 32;
+        const int blocks_per_row = (K + QUANT_BLOCK - 1) / QUANT_BLOCK;
+        const int total_blocks = M * blocks_per_row;
+        if (M > 16)
+            launchRegisterBlockQuantization<true>(
+                d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
+                M, K, static_cast<hipStream_t>(stream), rowRange);
+        else if (M >= 2 && (K & 31) == 0 &&
+                 ((reinterpret_cast<std::uintptr_t>(d_A_fp32) & 15u) == 0u) &&
+                 ((reinterpret_cast<std::uintptr_t>(d_A_int8) & 3u) == 0u))
+        {
+            const dim3 grid((total_blocks + 31) / 32, 1, 1);
+            const dim3 block(256, 1, 1);
+            if (countedRows) {
+                hipLaunchKernelGGL(
+                    (quantizeActivationsQ8_blockwise_f4_with_sums_kernel<true, decltype(rowAuthority)>),
+                    grid, block, 0, static_cast<hipStream_t>(stream),
+                    d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
+                    M, K, blocks_per_row, total_blocks, rowAuthority);
+            } else {
+                hipLaunchKernelGGL(
+                    (quantizeActivationsQ8_blockwise_f4_with_sums_kernel<false, decltype(rowAuthority)>),
+                    grid, block, 0, static_cast<hipStream_t>(stream),
+                    d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
+                    M, K, blocks_per_row, total_blocks, rowAuthority);
+            }
+        }
+        else
+            if (countedRows) {
+                hipLaunchKernelGGL(
+                    (quantizeActivationsQ8_blockwise_v4_with_sums_kernel<true, decltype(rowAuthority)>),
+                    dim3(total_blocks, 1, 1), dim3(32, 1, 1), 0, static_cast<hipStream_t>(stream),
+                    d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
+                    M, K, blocks_per_row, rowAuthority);
+        } else {
+            hipLaunchKernelGGL(
+                (quantizeActivationsQ8_blockwise_v4_with_sums_kernel<false, decltype(rowAuthority)>),
+                dim3(total_blocks, 1, 1), dim3(32, 1, 1), 0, static_cast<hipStream_t>(stream),
+                d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
+                M, K, blocks_per_row, rowAuthority);
+        }
+
+        hipError_t err = hipGetLastError();
+        if (err != hipSuccess)
+        {
+            fprintf(stderr, "[rocmQuantGemm_quantizeActivationsBlockwiseWithSums] Kernel launch failed: %s\n",
+                hipGetErrorString(err));
+            return false;
+        }
+
+        return true;
+    });
+}
+
+    /** @brief Preserve the ordinary producer ABI; no live-count predicate is selected. */
     bool rocmQuantGemm_quantizeActivationsBlockwiseWithSums(
         const float *d_A_fp32,
         int8_t *d_A_int8,
@@ -1195,45 +1860,7 @@ extern "C"
         int rocm_device_id, void *stream,
         int block_size)
     {
-        if (!d_sums_blockwise)
-        {
-            return rocmQuantGemm_quantizeActivationsBlockwise(
-                d_A_fp32, d_A_int8, d_scales_blockwise,
-                M, K, rocm_device_id, stream, block_size);
-        }
-
-        if (!rocmQuantGemm_setDevice(rocm_device_id))
-            return false;
-
-        if (M <= 0 || K <= 0)
-            return true;
-
-        if (block_size != 32)
-        {
-            fprintf(stderr,
-                    "[rocmQuantGemm_quantizeActivationsBlockwiseWithSums] block_size=%d is unsupported; expected 32 (M=%d K=%d)\n",
-                    block_size, M, K);
-            return false;
-        }
-
-        constexpr int QUANT_BLOCK = 32;
-        const int blocks_per_row = (K + QUANT_BLOCK - 1) / QUANT_BLOCK;
-        const int total_blocks = M * blocks_per_row;
-        hipLaunchKernelGGL(
-            quantizeActivationsQ8_blockwise_v4_with_sums_kernel,
-            dim3(total_blocks, 1, 1), dim3(32, 1, 1), 0, static_cast<hipStream_t>(stream),
-            d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise,
-            M, K, blocks_per_row);
-
-        hipError_t err = hipGetLastError();
-        if (err != hipSuccess)
-        {
-            fprintf(stderr, "[rocmQuantGemm_quantizeActivationsBlockwiseWithSums] Kernel launch failed: %s\n",
-                    hipGetErrorString(err));
-            return false;
-        }
-
-        return true;
+        return rocmQuantGemm_quantizeActivationsBlockwiseWithSums_rows(d_A_fp32, d_A_int8, d_scales_blockwise, d_sums_blockwise, M, K, rocm_device_id, stream, block_size, nullptr);
     }
 
     // =========================================================================
@@ -1486,41 +2113,34 @@ extern "C"
     }
 
     bool rocmQuantGemm_applyFp32Epilogue(
-        float *d_output,
-        const float *d_bias,
-        int M, int N,
-        float alpha,
-        int rocm_device_id, void* stream)
+        float *d_output, const float *d_bias, int M, int N,
+        float alpha, int rocm_device_id, void *stream)
     {
-        if (!d_output)
-        {
-            fprintf(stderr, "[rocmQuantGemm_applyFp32Epilogue] Null output pointer\n");
-            return false;
-        }
+        return rocmQuantGemm_applyFp32Epilogue_rows(
+            d_output,d_bias,M,N,alpha,rocm_device_id,stream,nullptr);
+    }
 
-        if (!rocmQuantGemm_setDevice(rocm_device_id))
-            return false;
-
-        if (alpha == 1.0f && d_bias == nullptr)
-            return true;
-
-        const int block_size = 256;
-        const int total = M * N;
-        const int grid_size = (total + block_size - 1) / block_size;
-        hipLaunchKernelGGL(
-            applyFp32Epilogue_kernel,
-            dim3(grid_size), dim3(block_size), 0, static_cast<hipStream_t>(stream),
-            d_output, d_bias, M, N, alpha);
-
-        hipError_t err = hipGetLastError();
-        if (err != hipSuccess)
-        {
-            fprintf(stderr, "[rocmQuantGemm_applyFp32Epilogue] Kernel launch failed: %s (M=%d, N=%d)\n",
-                    hipGetErrorString(err), M, N);
-            return false;
-        }
-
-        return true;
+    bool rocmQuantGemm_applyFp32Epilogue_rows(
+        float *d_output, const float *d_bias, int M, int N,
+        float alpha, int rocm_device_id, void *stream,
+        const llaminar2::DeviceRowRange *rows)
+    {
+        // Immutable metadata is validated before device selection or any HIP API.
+        const auto native = static_cast<hipStream_t>(stream);
+        if (M <= 0 || N <= 0 || M > std::numeric_limits<int>::max() / N)
+            throw std::invalid_argument("FP32 epilogue requires positive, INT32-safe M and N");
+        if (!native || native == hipStreamLegacy || native == hipStreamPerThread)
+            throw std::invalid_argument("FP32 epilogue requires an explicit non-default stream");
+        if (rows && rows->physicalRows() != M)
+            throw std::invalid_argument("FP32 epilogue row extent differs from physical matrix");
+        if (!d_output) return false;
+        if (!rocmQuantGemm_setDevice(rocm_device_id)) return false;
+        if (alpha == 1.0f && d_bias == nullptr) return true;
+        return llaminar2::dispatchProjectionRows(M,rows,[&](auto authority) {
+        if ((rows && rows->countOwner()) || llaminar2::currentProjectionRowWork(M))
+            return launchFp32Epilogue<true>(d_output,d_bias,M,N,alpha,native,authority);
+        return launchFp32Epilogue<false>(d_output,d_bias,M,N,alpha,native,authority);
+        });
     }
 
     bool rocmQuantGemm_applyFp32CombineEpilogue(
@@ -1530,8 +2150,16 @@ extern "C"
         const float *d_bias,
         int M, int N,
         float alpha, float beta,
-        int rocm_device_id, void *stream)
+        int rocm_device_id, void *stream,
+        const llaminar2::DeviceRowRange *rows)
     {
+        const auto native = static_cast<hipStream_t>(stream);
+        if (M <= 0 || N <= 0 || M > std::numeric_limits<int>::max() / N)
+            throw std::invalid_argument("FP32 combine requires positive, INT32-safe M and N");
+        if (!native || native == hipStreamLegacy || native == hipStreamPerThread)
+            throw std::invalid_argument("FP32 combine requires an explicit non-default stream");
+        if (rows && rows->physicalRows() != M)
+            throw std::invalid_argument("FP32 combine row extent differs from physical matrix");
         if (!d_computed || !d_output)
         {
             fprintf(stderr, "[rocmQuantGemm_applyFp32CombineEpilogue] Null pointer: d_computed=%p d_output=%p\n",
@@ -1551,17 +2179,28 @@ extern "C"
 
         if (d_computed == d_output && beta == 0.0f)
         {
-            return rocmQuantGemm_applyFp32Epilogue(
-                d_output, d_bias, M, N, alpha, rocm_device_id, stream);
+            return rocmQuantGemm_applyFp32Epilogue_rows(
+                d_output, d_bias, M, N, alpha, rocm_device_id, stream, rows);
         }
 
         const int block_size = 256;
         const int total = M * N;
-        const int grid_size = (total + block_size - 1) / block_size;
-        hipLaunchKernelGGL(
-            applyFp32CombineEpilogue_kernel,
-            dim3(grid_size), dim3(block_size), 0, static_cast<hipStream_t>(stream),
-            d_computed, d_output, d_existing, d_bias, M, N, alpha, beta);
+        const int grid_size = 1 + (total - 1) / block_size;
+        llaminar2::dispatchProjectionRows(M,rows,[&](auto authority) {
+            auto submit = [&]<bool Counted>() {
+                hipLaunchKernelGGL(
+                    (applyFp32CombineEpilogue_kernel<decltype(authority),Counted>),
+                    dim3(grid_size), dim3(block_size), 0, native,
+                    d_computed, d_output, d_existing, d_bias, M, N, alpha, beta,authority);
+            };
+            if constexpr (std::is_same_v<decltype(authority),llaminar2::ProjectionRowWork>)
+                submit.template operator()<true>();
+            else
+            {
+                if (rows && rows->countOwner()) submit.template operator()<true>();
+                else submit.template operator()<false>();
+            }
+        });
 
         hipError_t err = hipGetLastError();
         if (err != hipSuccess)

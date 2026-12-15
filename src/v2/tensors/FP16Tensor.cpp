@@ -2,9 +2,13 @@
  * @file FP16Tensor.cpp
  * @brief FP16 tensor implementation (16-bit IEEE 754 half-precision)
  * @author David Sanftenberg
+ * Native CPU storage adoption moves the actual aligned backing, including its
+ * physical allocation lease, without initializing or copying a second payload.
+ * Exact CPU home identity and native extent are validated before publication.
  */
 
 #include "TensorClasses.h"
+#include "../utils/OpenMPUtils.h"
 #include "../kernels/KernelFactory.h"
 #include "../utils/Logger.h"
 #include "../utils/DebugEnv.h"
@@ -67,11 +71,13 @@ namespace llaminar2
 
     FP16Tensor::FP16Tensor(
         const std::vector<size_t> &shape,
-        AlignedVector<uint16_t> fp16_data)
-        : shape_(shape), device_(DeviceId::cpu()), is_view_(false),
+        AlignedVector<uint16_t> fp16_data, DeviceId device)
+        : shape_(shape), device_(device), is_view_(false),
           host_fp16_data_(std::move(fp16_data)), parent_data_ptr_(nullptr),
           view_offset_(0), parent_(nullptr), device_data_(nullptr)
     {
+        if (!device.is_valid() || !device.is_cpu())
+            throw std::invalid_argument("FP16Tensor owned CPU storage requires an exact CPU home device");
         if (shape.empty())
             throw std::invalid_argument("FP16Tensor: shape cannot be empty");
 
@@ -106,6 +112,9 @@ namespace llaminar2
 
     const float *FP16Tensor::data() const
     {
+        // A separately materialized FP32 cache remains owned; raw retirement
+        // forbids refreshing it through a retired parent vector.
+        if (is_raw_data_released()) return dequant_cache_.empty() ? nullptr : dequant_cache_.data();
         assertValid("FP16Tensor::data");
         // For views, always refresh dequantized cache because parent storage may
         // be mutated between calls (e.g., KV cache append updates underlying rows).
@@ -133,6 +142,7 @@ namespace llaminar2
 
     float *FP16Tensor::mutable_data()
     {
+        if (is_raw_data_released()) return nullptr;
         throw std::runtime_error("FP16Tensor::mutable_data: FP16 tensors are immutable (use from_fp32 to update)");
     }
 
@@ -142,6 +152,7 @@ namespace llaminar2
 
     void *FP16Tensor::raw_host_data_ptr()
     {
+        if (is_raw_data_released()) return nullptr;
         if (is_view_)
         {
             return parent_data_ptr_->data() + view_offset_;
@@ -151,6 +162,7 @@ namespace llaminar2
 
     const void *FP16Tensor::raw_host_data_ptr() const
     {
+        if (is_raw_data_released()) return nullptr;
         if (is_view_)
         {
             return parent_data_ptr_->data() + view_offset_;
@@ -291,6 +303,7 @@ namespace llaminar2
         }
 
         // Convert FP16 → FP32 using utility function with OpenMP parallelization for large tensors
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static) if (count > 10000)
         for (size_t i = 0; i < count; ++i)
         {
@@ -326,6 +339,7 @@ namespace llaminar2
 
         uint16_t *dst = is_view_ ? (parent_data_ptr_->data() + view_offset_) : host_fp16_data_.data();
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel
         {
             std::vector<float> row_buffer(static_cast<size_t>(cols));
@@ -459,6 +473,7 @@ namespace llaminar2
         const size_t chunk_size = 4096; // Large enough to amortize thread overhead
         const size_t num_chunks = (count + chunk_size - 1) / chunk_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < num_chunks; ++i)
         {
@@ -475,6 +490,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -499,6 +515,7 @@ namespace llaminar2
 
         const size_t num_blocks = (total_elements + block_size - 1) / block_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx)
         {
@@ -675,6 +692,7 @@ namespace llaminar2
 
         const uint16_t *src_data = fp16_data();
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel
         {
             // Per-thread buffer to avoid repeated allocations
@@ -819,6 +837,7 @@ namespace llaminar2
         Q8_1Block *all_blocks = reinterpret_cast<Q8_1Block *>(q8_1_buffer);
         const uint16_t *fp16_data = host_fp16_data_.data();
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel
         {
             // Parallelize over rows for large M, or collapse(2) for small M

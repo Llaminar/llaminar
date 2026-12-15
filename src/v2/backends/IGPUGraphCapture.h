@@ -11,10 +11,12 @@
 
 #pragma once
 
+#include "GPUFlatGraphStructure.h"
 #include "GPUGraphMemoryContract.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <string>
@@ -24,6 +26,8 @@ namespace llaminar2
 {
 
     class IGPUGraphCapture;
+    class RetainedParticipantGraphExecutable;
+    class PhysicalMemoryAuthority;
 
     /**
      * @brief Device-owned execution policy for one transaction fragment.
@@ -41,6 +45,8 @@ namespace llaminar2
         /** Execute when the validated transaction selector is at least the fragment threshold. */
         IfDeviceSelectorAtLeast,
         IfDeviceWordZero, ///< Execute only when the bound device word is zero.
+        /** Execute when BOTH the bound device word is non-zero AND selector >= minimum_selector. */
+        IfDeviceWordNonZeroAndSelectorAtLeast,
     };
 
     /** @return Whether a fragment reads one exact device-owned scalar. */
@@ -49,6 +55,14 @@ namespace llaminar2
     {
         return execution == DeviceControlledLoopFragmentExecution::IfDeviceWordNonZero ||
                execution == DeviceControlledLoopFragmentExecution::IfDeviceWordZero;
+    }
+
+    /** @return Whether a fragment is gated by a dynamic selector threshold. */
+    [[nodiscard]] constexpr bool isSelectorThresholdConditional(
+        DeviceControlledLoopFragmentExecution execution) noexcept
+    {
+        return execution == DeviceControlledLoopFragmentExecution::IfDeviceSelectorAtLeast ||
+               execution == DeviceControlledLoopFragmentExecution::IfDeviceWordNonZeroAndSelectorAtLeast;
     }
 
     /// Result of an in-place graph executable update
@@ -87,7 +101,7 @@ namespace llaminar2
         size_t dynamic_shared_memory_bytes = 0;   ///< Per-block dynamic shared memory.
         size_t static_shared_memory_bytes = 0;    ///< Compiler-owned shared memory per block.
         size_t local_memory_bytes_per_thread = 0; ///< Compiler-owned local memory per thread.
-        uint32_t registers_per_thread = 0;         ///< Compiler-assigned registers per thread.
+        uint32_t registers_per_thread = 0;         ///< Compiler-assigned registers; a native empty kernel can legitimately use zero.
         uint32_t max_threads_per_block = 0;        ///< Backend launch ceiling for this kernel.
         uint32_t max_active_blocks_per_sm = 0;     ///< Occupancy ceiling at captured geometry.
         size_t nesting_depth = 0;                 ///< Number of enclosing child graphs.
@@ -97,14 +111,18 @@ namespace llaminar2
          * @brief Verify that the record describes a launchable kernel node.
          *
          * @return true when function identity and every launch dimension are
-         *         present. A symbolic name is intentionally not required because
-         *         opaque library kernels must still be represented.
+         *         present, with resolved positive launch and occupancy limits.
+         *         Zero registers is a valid compiler result for an empty kernel;
+         *         it must not be confused with absent launch metadata. Native
+         *         inspectors reject failed resource queries before publication.
+         *         A symbolic name is intentionally not required because opaque
+         *         library kernels must still be represented.
          */
         [[nodiscard]] bool valid() const noexcept
         {
             return function_identity != 0 && grid_x > 0 && grid_y > 0 &&
                    grid_z > 0 && block_x > 0 && block_y > 0 && block_z > 0 &&
-                   registers_per_thread > 0 && max_threads_per_block > 0 &&
+                   max_threads_per_block > 0 &&
                    max_active_blocks_per_sm > 0;
         }
     };
@@ -233,6 +251,11 @@ namespace llaminar2
                 condition_binding_valid = condition_word_device == nullptr &&
                                           minimum_selector >= 0;
                 break;
+            case DeviceControlledLoopFragmentExecution::
+                IfDeviceWordNonZeroAndSelectorAtLeast:
+                condition_binding_valid = condition_word_device != nullptr &&
+                                          minimum_selector >= 0;
+                break;
             }
             return name != nullptr && name[0] != '\0' && capture != nullptr &&
                    condition_binding_valid;
@@ -298,6 +321,7 @@ namespace llaminar2
         std::span<const DeviceControlledLoopEntryFragment> entry;
         std::span<const DeviceControlledLoopFragment> initialization;
         std::span<const DeviceControlledLoopFragment> iteration;
+        std::span<const DeviceControlledLoopEntryFragment> terminal; ///< Unconditional once-only release after WHILE exits, including unhealthy/zero-iteration exits.
     };
 
     /**
@@ -317,6 +341,7 @@ namespace llaminar2
         bool next_iteration_admitted = false; ///< Device admission for the next body.
         bool completed_iteration_word_nonzero = false; ///< Prior body's tail predicate.
         int selector = -1; ///< Device-selected depth for the next body.
+        bool suffix_active = false; ///< Device-published H-14 prompt-suffix active flag for next body.
 
         /** @brief Identify a tail governed by the completed iteration's word. */
         template <typename Fragment>
@@ -337,6 +362,11 @@ namespace llaminar2
         [[nodiscard]] constexpr bool selects(
             const Fragment &fragment) const noexcept
         {
+            if constexpr (requires { fragment.skip_when_suffix_active; })
+            {
+                if (suffix_active && fragment.skip_when_suffix_active)
+                    return false;
+            }
             switch (fragment.execution)
             {
             case DeviceControlledLoopFragmentExecution::Always:
@@ -348,6 +378,10 @@ namespace llaminar2
             case DeviceControlledLoopFragmentExecution::
                 IfDeviceSelectorAtLeast:
                 return next_iteration_admitted && selector >= fragment.minimum_selector;
+            case DeviceControlledLoopFragmentExecution::
+                IfDeviceWordNonZeroAndSelectorAtLeast:
+                return next_iteration_admitted && !suffix_active &&
+                       selector >= fragment.minimum_selector;
             }
             return false;
         }
@@ -515,6 +549,9 @@ namespace llaminar2
         const IGPUGraphCapture &open;
         const IGPUGraphCapture &worker;
         const IGPUGraphCapture &close;
+        /** Finite body work sharing Open; all such terminals precede Close.
+         * These definitions may not depend on Close or parent completion. */
+        std::span<const IGPUGraphCapture* const> body_siblings{};
     };
 
     /// Abstract interface for GPU graph capture and replay.
@@ -558,6 +595,24 @@ namespace llaminar2
         /// Must be called after endCapture() before the first launch().
         /// @return true on success
         virtual bool instantiate() = 0;
+
+        /**
+         * @brief Prepare context-owned native storage separately from executable storage.
+         * @param memory Authority admitting this exact captured family.
+         * @return True after backend-specific context obligations are prepared.
+         *
+         * This cold boundary follows sealed recording and precedes executable
+         * instantiation. CUDA may grow context-private per-thread stack backing
+         * here under an exactly measured PMA lease. HIP has no equivalent
+         * instance-time stack-limit expansion. Unknown implementations fail;
+         * this operation never authorizes an eager replay or larger graph budget.
+         */
+        virtual bool prepareRuntimeContextStorage(
+            const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+        {
+            (void)memory;
+            return false;
+        }
 
         /// Launch (replay) the instantiated graph executable on the associated stream.
         /// @return true on success
@@ -715,6 +770,48 @@ namespace llaminar2
             (void)branch;
             return false;
         }
+
+        /**
+         * @brief Add finite native siblings without inventing a progress contribution.
+         * @param siblings Nonempty, unique graph-only definitions on this exact original device.
+         * @return True after all siblings are roots/terminals of this same parent.
+         * @note Original main nodes stay in place, including CUDA conditional handles.
+         * Native completion and outer timeline composition include ALL terminals.
+         * Empty/self/foreign/executable definitions reject before any mutation;
+         * a later native failure invalidates the parent. No operation executes here.
+         */
+        virtual bool appendFiniteBodySiblings(std::span<const IGPUGraphCapture* const> siblings)
+        {(void)siblings;return false;}
+
+        /**
+         * @brief Fork a finite body after one exact imported main fragment.
+         * @param producer Original graph-only fragment imported exactly once by this parent's ordered timeline.
+         * @param body Original same-device finite auxiliary definition, not an executable or alias.
+         * @return True after the auxiliary entry depends on that imported exit frontier.
+         * Later main units remain independent of auxiliary completion. The
+         * auxiliary becomes another parent terminal, so final native retirement
+         * joins it. No event, live counter or replay-time host work is added.
+         * Wrong-parent, reset, foreign, ambiguous and duplicate definitions
+         * reject before mutation; native failure after mutation invalidates the parent.
+         */
+        [[nodiscard]] virtual bool appendFiniteBodyAfterCapturedFragment(
+            const IGPUGraphCapture& producer, const IGPUGraphCapture& body)
+        {(void)producer;(void)body;return false;}
+
+        /**
+         * @brief Join exact imported main and previously appended finite-body exits before another body.
+         * @param producers Unique original definitions already belonging to this uninstantiated parent.
+         * @param body Same-device graph-only finite definition, not already present in this parent.
+         * @return True after the body depends on every actual original exit. Its newly appended
+         * child exit can be named by a later call using the SAME original body definition.
+         * Empty, null, stale, foreign, ambiguous and duplicate definitions reject before native mutation.
+         * Instantiated/reset parents reject. No event or live word is introduced; completion
+         * of an appended child means all terminals of its original finite body completed.
+         * Backends without native graph assembly, including CPU, explicitly return false.
+         */
+        [[nodiscard]] virtual bool appendFiniteBodyAfterCapturedFragment(
+            std::span<const IGPUGraphCapture* const> producers, const IGPUGraphCapture& body)
+        {(void)producers;(void)body;return false;}
 
         /**
          * @brief Consume completed per-step timings without waiting on the GPU.
@@ -887,6 +984,16 @@ namespace llaminar2
         virtual size_t nodeCount() const = 0;
 
         /**
+         * @brief Return the peak compute (kernel) node count across scopes in the
+         *        last captured/composed graph (0 if no capture done).
+         *
+         * Non-compute plumbing nodes (events, empty barriers, memcpy/memset) are
+         * excluded; unconditional child graphs and worst-case IF/SWITCH branches
+         * are accumulated, and independent WHILE bodies report their peak scope.
+         */
+        [[nodiscard]] virtual std::size_t computeNodeCount() const { return 0u; }
+
+        /**
          * @brief Enforce the admission class against immutable native metadata.
          * @param executable_class Shape class declared by the graph owner/BOM.
          * @param error Receives a precise mismatch diagnostic; cleared on success.
@@ -899,17 +1006,22 @@ namespace llaminar2
         {
             if (error)
                 error->clear();
-            if (!GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class))
+            const std::size_t max_nodes =
+                GPUGraphMemoryContract::maxNodeCountForClass(executable_class);
+            if (max_nodes == 0u)
                 return true;
-            if (nodeCount() == 0u ||
-                nodeCount() > GPUGraphMemoryContract::kBoundedFlatHelperMaxNodes)
+            if (nodeCount() == 0u || nodeCount() > max_nodes)
             {
                 if (error)
-                    *error = "Bounded flat helper exceeds its native-node contract: nodes=" +
+                    *error = (GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class)
+                                  ? "Bounded flat helper exceeds its native-node contract: nodes="
+                                  : "Bounded megakernel exceeds its native-node contract: nodes=") +
                              std::to_string(nodeCount()) + " limit=" +
-                             std::to_string(GPUGraphMemoryContract::kBoundedFlatHelperMaxNodes);
+                             std::to_string(max_nodes);
                 return false;
             }
+            if (!GPUGraphMemoryContract::requiresBoundedFlatShape(executable_class))
+                return true;
             return validateFlatHelperNodeKinds(error);
         }
 
@@ -946,6 +1058,20 @@ namespace llaminar2
         virtual const char *backendName() const = 0;
 
     protected:
+        friend class RetainedParticipantGraphExecutable;
+        /**
+         * @brief Import a retained graph-only child at the exact active stream frontier.
+         * @param child Same-device sealed native definition with a parent-held lifetime borrow.
+         * @return True after the native child is the stream's complete new dependency frontier.
+         * @note The retained owner authenticates the borrow before entering capture. Failure
+         * requires discarding this recording after closing the active native interval.
+         */
+        [[nodiscard]] virtual bool appendActiveCaptureChild(const IGPUGraphCapture &child)
+        {
+            (void)child;
+            return false;
+        }
+
         /**
          * @brief Require a flat native kernel/copy/memset-only graph.
          * @param error Receives the first forbidden or unreadable native node.
@@ -960,10 +1086,46 @@ namespace llaminar2
             return false;
         }
 
+    public:
+        /**
+         * @brief Inspect one sealed flat definition in original caller-owned bounded scratch.
+         * @param limits Source-authored geometry/kind envelope declared before admission.
+         * @param scratch Original CPU0/PMA storage; no per-node allocation is permitted.
+         * @param observed Receives a complete default-edge DAG census only on success.
+         * @param error Optional precise first failure, cleared on success.
+         * @return False for unsupported backends, native kinds, edge data or incomplete metadata.
+         * @note Cold setup only: no instantiate, launch, transfer, device-memory query or synchronization.
+         */
+        virtual bool inspectFlatGraphStructure(const GPUFlatGraphLimits& limits,
+            std::span<std::byte> scratch,GPUFlatGraphStructure& observed,std::string* error=nullptr)const
+        {
+            (void)limits;(void)scratch;observed={};
+            if(error)*error="GPU backend has no complete flat structural inspection";
+            return false;
+        }
+
+    protected:
         IGPUGraphCapture() = default;
         // Non-copyable
         IGPUGraphCapture(const IGPUGraphCapture &) = delete;
         IGPUGraphCapture &operator=(const IGPUGraphCapture &) = delete;
     };
 
+    /**
+     * @brief Accumulate the setup-only growth of a captured graph family.
+     * @param scope What the device's free-memory delta measures, from the
+     *        physical-memory authority's backing of that device.
+     * @param family Live members; null entries (absent optional graphs) are skipped.
+     * @return Summed bytes carrying @p scope.
+     */
+    [[nodiscard]] inline GPUGraphMemoryGrowth graphFamilyGrowth(
+        GPUGraphMemoryObservationScope scope,
+        std::initializer_list<const IGPUGraphCapture *> family)
+    {
+        GPUGraphMemoryGrowth growth;
+        for (const auto *graph : family)
+            if (graph)
+                growth.add(graph->residentMemoryBytes(), scope);
+        return growth;
+    }
 } // namespace llaminar2

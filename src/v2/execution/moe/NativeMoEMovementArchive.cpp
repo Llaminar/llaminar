@@ -50,7 +50,8 @@ namespace llaminar2
         : config_(std::move(config))
     {
         require(config_.workspace_generation && config_.layers && config_.experts &&
-            config_.layers <= INT32_MAX && config_.experts <= INT32_MAX &&
+            config_.first_model_layer <= INT32_MAX && config_.layers <= INT32_MAX - config_.first_model_layer &&
+            config_.experts <= INT32_MAX &&
             config_.wave_capacity && config_.edge_capacity >= 2 &&
             config_.wave_capacity <= config_.edge_capacity / 2 &&
             config_.participants.size() >= 2 && config_.participants.size() <= INT32_MAX,
@@ -145,10 +146,42 @@ namespace llaminar2
     std::size_t NativeMoEMovementArchive::observe(std::uint64_t session_epoch, std::uint64_t workspace_generation,
         const DeviceMoERebalanceMovementJournalState &state,
         std::span<const DeviceMoERebalanceMovementWave> waves,
-        std::span<const DeviceMoERebalanceMovementEdge> edges)
+        std::span<const DeviceMoERebalanceMovementEdge> edges,
+        const DeviceMoERebalanceCompletedDecision &decision)
     {
         validate(session_epoch, workspace_generation, state, waves, edges);
         const bool same_request = session_epoch == session_epoch_;
+        require(decision.valid(), "invalid completed policy receipt");
+        if (same_request)
+        {
+            require(decision.completed_windows >= previous_decision_.completed_windows &&
+                (decision.completed_windows != previous_decision_.completed_windows || decision == previous_decision_) &&
+                decision.candidate_epoch >= previous_decision_.candidate_epoch &&
+                decision.committed_decode_rounds >= previous_decision_.committed_decode_rounds,
+                "completed policy evidence reset or changed within its request");
+        }
+        else if (decision.completed_windows && last_decision_)
+            require(decision.candidate_epoch >= last_decision_->candidate_epoch,
+                "completed policy reused a stale model candidate after request reset");
+        const auto decision_delta = decision.completed_windows -
+            (same_request ? previous_decision_.completed_windows : 0u);
+        require(decision_delta <= UINT64_MAX - completed_decision_windows_,
+            "completed policy count overflow");
+        auto next_last_decision = last_decision_;
+        if (decision_delta)
+        {
+            require(decision.candidate_epoch >= state.last_candidate_epoch &&
+                (!last_decision_ || decision.candidate_epoch >= last_decision_->candidate_epoch),
+                "completed policy receipt predates its published movement or prior request");
+            // Preserve device-native units and the exact request-local ordinal.
+            // Economic fields stay unpopulated rather than guessing ns from load.
+            next_last_decision = MoEOptimizationDecisionReceipt{
+                .transaction = decision.completed_windows, .candidate_epoch = decision.candidate_epoch,
+                .snapshot_observations = decision.routed_observations, .command_count = decision.command_count,
+                .accepted_cycles = decision.accepted_cycles, .rejected_cycles = decision.rejected_cycles,
+                .source_request_epoch = session_epoch,
+                .rejected_cycles_observed = (decision.observation_flags & kNativeMoEPlannerRejectionsObserved) != 0};
+        }
         const std::size_t first_wave = same_request ? previous_waves_.size() : 0;
         const std::size_t first_public_edge = ledger_.edges.size();
         // Prepare complete values before mutating the accepted archive. An
@@ -172,8 +205,12 @@ namespace llaminar2
             {
                 next.discarded_edges = saturatingAdd(next.discarded_edges, wave.edge_count);
                 next.discarded_economy_records = saturatingAdd(next.discarded_economy_records, 1);
+                next.discarded_device_publications = saturatingAdd(next.discarded_device_publications, 1);
                 continue;
             }
+            next.device_publications.push_back({.transaction = wave.candidate_epoch,
+                .candidate_epoch = wave.candidate_epoch, .command_count = wave.edge_count,
+                .physical_payload_bytes = wave.physical_payload_bytes});
             next.economy.push_back({.authority = MoEOptimizationAuthority::Device,
                 .transaction = wave.candidate_epoch, .candidate_epoch = wave.candidate_epoch,
                 .command_count = wave.edge_count, .cycle_count = wave.edge_count / 2, .proof = wave.proof});
@@ -184,16 +221,16 @@ namespace llaminar2
                 const auto &destination = config_.participants[edge.destination_participant];
                 next.edges.push_back({.authority = MoEOptimizationAuthority::Device,
                     .transaction = wave.candidate_epoch, .candidate_epoch = wave.candidate_epoch,
-                    .layer = static_cast<int>(edge.layer), .expert = static_cast<int>(edge.expert),
+                    .layer = static_cast<int>(config_.first_model_layer + edge.layer), .expert = static_cast<int>(edge.expert),
                     .cycle_index = i / 2, .cycle_size = 2,
                     .direction = MoEOptimizationMovementDirection::SamePriority,
                     .axis = MoEOptimizationMovementAxis::ParticipantPlacement,
-                    .source_participant = static_cast<int>(edge.source_participant),
-                    .destination_participant = static_cast<int>(edge.destination_participant),
+                    .source = MoEOptimizationMovementEndpoint::whole(static_cast<int>(edge.source_participant), source.device, (true) ? std::optional<int>{source.world_rank} : std::nullopt),
+                    .destination = MoEOptimizationMovementEndpoint::whole(static_cast<int>(edge.destination_participant), destination.device, (true) ? std::optional<int>{destination.world_rank} : std::nullopt),
                     .source_priority = source.priority, .destination_priority = destination.priority,
-                    .source_device = source.device, .destination_device = destination.device,
-                    .source_world_rank = source.world_rank, .destination_world_rank = destination.world_rank,
-                    .source_world_rank_known = true, .destination_world_rank_known = true,
+
+
+
                     .estimated_weight_bytes = edge.estimated_weight_bytes, .activation_count = edge.activation_count});
             }
         }
@@ -201,6 +238,11 @@ namespace llaminar2
             state.discarded_edges - (same_request ? previous_state_.discarded_edges : 0));
         next.discarded_economy_records = saturatingAdd(next.discarded_economy_records,
             state.discarded_waves - (same_request ? previous_state_.discarded_waves : 0));
+        next.discarded_device_publications = saturatingAdd(next.discarded_device_publications,
+            state.discarded_waves - (same_request ? previous_state_.discarded_waves : 0));
+        completed_decision_windows_ += decision_delta;
+        last_decision_ = next_last_decision;
+        previous_decision_ = decision;
         ledger_ = std::move(next);
         totals_ = totals;
         previous_waves_ = std::move(saved_waves);

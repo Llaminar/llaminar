@@ -18,9 +18,11 @@
 #include "planning/PhysicalMemoryAuthority.h"
 
 #include <algorithm>
+#include <map>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -166,6 +168,8 @@ namespace llaminar2
                     .device = device(),
                     .total_bytes = source.resource().total_bytes,
                     .admission_available_bytes = available_bytes,
+                    .backing = source.resource().backing,
+                    .pool_available_bytes = source.resource().pool_available_bytes,
                 },
                 source);
             return MoEOverlayBoundPhysicalMemoryBudget(
@@ -212,6 +216,8 @@ namespace llaminar2
         Disabled = 0,
         DeviceTransferDirectory,
         PhysicalResidencyFabric,
+        NoPeer, ///< Dynamic is retained; singleton geometry owns no movement storage.
+        StationaryTensorShard, ///< A complete GPU cohort is the only routed placement target.
     };
 
     /** @return Stable diagnostic name for one migration storage lifecycle. */
@@ -222,6 +228,10 @@ namespace llaminar2
         {
         case MoEOverlayMigrationStorageKind::Disabled:
             return "disabled";
+        case MoEOverlayMigrationStorageKind::NoPeer:
+            return "no_peer";
+        case MoEOverlayMigrationStorageKind::StationaryTensorShard:
+            return "stationary_tensor_shard";
         case MoEOverlayMigrationStorageKind::DeviceTransferDirectory:
             return "device_transfer_directory";
         case MoEOverlayMigrationStorageKind::PhysicalResidencyFabric:
@@ -295,8 +305,7 @@ namespace llaminar2
         /** @return Whether runtime movement owns any physical storage. */
         [[nodiscard]] constexpr bool migrationEnabled() const noexcept
         {
-            return migration_storage !=
-                   MoEOverlayMigrationStorageKind::Disabled;
+            return usesDeviceTransferDirectory() || usesPhysicalResidencyFabric();
         }
 
         /** @return Whether graph-owned homogeneous GPU directories are selected. */
@@ -332,6 +341,22 @@ namespace llaminar2
             return std::min(concurrent_cycles, cycles_per_layer) *
                 kProductionShadowSlotsPerConcurrentCycle;
         }
+    };
+
+    /**
+     * @brief One stage's immutable inputs to a joint capacity transaction.
+     *
+     * References live only for the setup call. Fixed BOMs contribute distinct
+     * stage allocations; shared backing and mutually exclusive setup envelopes
+     * must be contributed once by their owner before constructing these views.
+     */
+    struct MoEOverlayStageCapacityRequest
+    {
+        const MoERoutedExpertPlacementPlan &plan; ///< Hardware-bound stage topology.
+        int num_experts; ///< Complete expert count in each owned layer.
+        const std::vector<MoEOverlayLayerWeightManifest> &layer_weight_manifest; ///< Exact owned interval.
+        const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &physical_budgets; ///< Stage's typed fixed BOM contributions.
+        const MoEOverlayCapacityAdmissionPolicy &policy; ///< Stage's explicit migration-storage lifecycle.
     };
 
     /**
@@ -376,6 +401,18 @@ namespace llaminar2
         boundParticipants(const MoERoutedExpertPlacementPlan &plan);
 
         /**
+         * @brief Declare the shared original per-GPU movement stream population.
+         * @param plan Original bound tier/participant topology; layers do not multiply pools.
+         * @param world_rank Original physical owner whose local endpoints are selected.
+         * @param maximum_execution_streams Independent streams per actual local participant.
+         * @return GPU-keyed exact pool sizes shared by fixed BOM and native materialization.
+         * @throws std::invalid_argument For invalid rank, zero width or malformed topology.
+         * @throws std::overflow_error For an unrepresentable physical stream count.
+         */
+        [[nodiscard]] static std::map<DeviceId,std::size_t> executionStreamCounts(
+            const MoERoutedExpertPlacementPlan &plan,int world_rank,std::size_t maximum_execution_streams);
+
+        /**
          * @brief Price every persistent staging allocation in the real fabric.
          *
          * Device chunks are charged to their GPU. Pinned chunks and bounded MPI
@@ -385,6 +422,8 @@ namespace llaminar2
          * @param plan Hardware-bound tier/domain topology.
          * @param world_size Exact overlay communicator size.
          * @param policy Migration materialization and chunk policy.
+         * @param original_manifest Complete original source shapes and native formats.
+         * @param original_experts Full original expert axis, never a tier quota.
          * @return Sorted nonzero rank/device staging charges.
          * @throws std::invalid_argument for inconsistent policy/topology.
          * @throws std::overflow_error when the materialized BOM overflows.
@@ -393,7 +432,9 @@ namespace llaminar2
         transferStagingBOM(
             const MoERoutedExpertPlacementPlan &plan,
             int world_size,
-            const MoEOverlayCapacityAdmissionPolicy &policy);
+            const MoEOverlayCapacityAdmissionPolicy &policy,
+            const std::vector<MoEOverlayLayerWeightManifest>& original_manifest,
+            int original_experts);
 
         /**
          * @brief Build the complete pure input consumed by the byte resolver.
@@ -435,6 +476,46 @@ namespace llaminar2
         [[nodiscard]] static MoEOverlayResolvedCapacityPlan resolveCapacity(
             const MoERoutedExpertPlacementPlan &plan,
             int num_experts,
+            const std::vector<MoEOverlayLayerWeightManifest> &layer_weight_manifest,
+            const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &physical_budgets,
+            const MoEOverlayCapacityAdmissionPolicy &policy = {});
+
+        /**
+         * @brief Admit a complete pipeline and its bounded replica caches together.
+         * @param stages Immutable stage requests in increasing global layer order.
+         * @return Stage quota/cache grants retaining one physical-memory certificate.
+         * @throws MoEOverlayCapacityExhausted if complete mandatory coverage and
+         *         each enabled cache's minimum grant cannot fit together.
+         * @throws std::invalid_argument for invalid geometry, topology or a stale
+         *         retained grant; these failures are never treated as capacity pressure.
+         *
+         * First try every requested maximum. If that complete BOM cannot fit,
+         * prove all minimum grants together before maximizing each stage's grant
+         * in authored order. Retained grants remain exact, transfer lanes stay
+         * fixed, and no storage mode is disabled. Single-stage callers use this
+         * same admission transaction, so shared resources have one authority.
+         */
+        [[nodiscard]] static std::vector<MoEOverlayResolvedCapacityPlan>
+        resolvePipelineCapacity(std::span<const MoEOverlayStageCapacityRequest> stages);
+        /**
+         * @brief Freeze replica/quota decisions without granting materialization.
+         * @param stages Complete authored requests for the higher-priority search.
+         * @return Owned draft, to be admitted once after graph rows and ngram storage are fixed.
+         * @throws MoEOverlayCapacityExhausted For higher-priority capacity pressure only.
+         */
+        static MoEOverlayCapacityDraft resolvePipelineCapacityDraft(
+            std::span<const MoEOverlayStageCapacityRequest> stages);
+        /**
+         * @brief Freeze a standalone overlay's higher-priority quotas and replica grant.
+         * @param plan Exact hardware-bound overlay topology.
+         * @param num_experts Complete model expert count.
+         * @param layer_weight_manifest Original authenticated projection manifest.
+         * @param physical_budgets Complete fixed PMA contributions.
+         * @param policy Exact migration/directory policy.
+         * @return Unadmitted draft, with no table preference participating in quota decisions.
+         */
+        static MoEOverlayCapacityDraft resolveCapacityDraft(
+            const MoERoutedExpertPlacementPlan &plan,int num_experts,
             const std::vector<MoEOverlayLayerWeightManifest> &layer_weight_manifest,
             const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &physical_budgets,
             const MoEOverlayCapacityAdmissionPolicy &policy = {});

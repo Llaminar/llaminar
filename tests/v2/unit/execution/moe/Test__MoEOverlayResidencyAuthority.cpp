@@ -9,6 +9,10 @@
  * and PerfStats evidence.
  * Request-admission regressions hold the real economy lock explicitly, proving
  * that background planning cannot stall an already-active inference request.
+ * Pipeline tests retain global model-layer identities while exercising compact
+ * ownership, observed phase costs, frozen proposals and epoch publication.
+ * Pre-cut witnesses retain isolated candidate scores separately from the
+ * admitted transaction's coherent service estimate.
  */
 
 #include "execution/moe/MoEOverlayResidencyAuthority.h"
@@ -45,6 +49,16 @@ namespace llaminar2::test
      */
     struct MoEOverlayResidencyAuthorityConcurrencyPeer
     {
+        /** @return Actual private descendant primitive, without replacing any admission state. */
+        static MoEOverlayResidencyAuthority::TicketLease borrowSequence(
+            MoEOverlayResidencyAuthority& authority,
+            const MoEOverlayResidencyAuthority::TicketLease& parent)
+        { return authority.borrowGraphSequenceSnapshot(parent); }
+
+        /** @return Weak observation of the actual published lease state, never a new owner. */
+        static std::weak_ptr<const void> publishedEpochLifetime(const MoEOverlayResidencyAuthority& authority)
+        { return authority.published_epoch_.load(std::memory_order_acquire); }
+
         /** @return A lease holding the same mutex as background proposal scoring. */
         static std::unique_lock<std::mutex> holdProposalLock(
             MoEOverlayResidencyAuthority &authority)
@@ -181,17 +195,25 @@ namespace llaminar2::test
             return plan;
         }
 
-        /** @brief Histogram authority matching the one-tier participant set. */
-        std::unique_ptr<DecodeExpertHistogram> oneTierHistogram(int top_k = 1)
+        /**
+         * @brief Histogram authority matching the one-tier participant set.
+         * @param top_k Distinct experts in each observed route row.
+         * @param num_layers Compact owned row count.
+         * @param first_model_layer Global origin of the pipeline stage.
+         * @return Device-free histogram retaining exact stage ownership.
+         */
+        std::unique_ptr<DecodeExpertHistogram> oneTierHistogram(
+            int top_k = 1, int num_layers = 1, int first_model_layer = 0)
         {
             DecodeExpertHistogramConfig config;
-            config.num_layers = 1;
+            config.num_layers = num_layers;
+            config.token_boundary_layer_idx = first_model_layer;
             config.num_experts = 6;
             config.top_k = top_k;
             config.window_size = 4;
             config.sockets = {DeviceId::cuda(0), DeviceId::cuda(1)};
             config.ownership = MoELayeredExpertOwnership::uniform(
-                1, 2, {0, 0, 0, 1, 1, 1});
+                num_layers, 2, {0, 0, 0, 1, 1, 1}, first_model_layer);
             return std::make_unique<DecodeExpertHistogram>(config);
         }
 
@@ -546,15 +568,17 @@ namespace llaminar2::test
          * @param num_experts Complete model expert geometry.
          * @param top_k Distinct routes per logical row.
          * @param generation Number of empty generations retired before recording.
-         * @return Immutable observed window with the token boundary at layer zero.
+         * @param first_model_layer Global origin of the owned stage.
+         * @return Immutable observed window with the token boundary at its first layer.
          *
          * Only this fixture constructs synthetic routes. Production receives real
-         * router output. Layer zero owns progress; summing tokens across layers
+         * router output. The first layer owns progress; summing tokens across layers
          * would incorrectly multiply the payoff horizon by the layer count.
          */
         std::shared_ptr<const DecodeExpertHistogramWindow> observedLayerBatches(
             const std::vector<std::vector<ObservedBatch>> &layers,
-            int num_experts, int top_k, uint64_t generation)
+            int num_experts, int top_k, uint64_t generation,
+            int first_model_layer = 0)
         {
             if (top_k <= 0 || num_experts < top_k || layers.empty())
                 throw std::invalid_argument("Observed fixture needs positive batch geometry");
@@ -580,6 +604,9 @@ namespace llaminar2::test
                 static_cast<uint32_t>(rows), static_cast<uint32_t>(maximum_rows),
                 static_cast<uint32_t>(top_k)};
             const int num_layers = static_cast<int>(layers.size());
+            if (first_model_layer < 0 ||
+                num_layers > std::numeric_limits<int>::max() - first_model_layer)
+                throw std::invalid_argument("Observed fixture has an invalid owned stage");
             const auto bytes = 2 * capacity.allocationBytes() * layers.size() +
                 DecodeExpertTransactionWindow::maximumAllocationBytes(capacity, num_layers, num_experts);
             PhysicalMemoryBOMBuilder bom({.world_rank = 0, .device = DeviceId::cpu(),
@@ -593,11 +620,11 @@ namespace llaminar2::test
             config.num_layers = num_layers;
             config.num_experts = num_experts;
             config.top_k = top_k;
-            config.token_boundary_layer_idx = 0;
+            config.token_boundary_layer_idx = first_model_layer;
             config.window_size = static_cast<int>(rows);
             config.sockets = {DeviceId::cpu()};
             config.ownership = MoELayeredExpertOwnership::uniform(
-                num_layers, 1, std::vector<int>(num_experts, 0));
+                num_layers, 1, std::vector<int>(num_experts, 0), first_model_layer);
             config.transaction_demand = ExpertHistogramTransactionConfig{capacity, std::move(memory)};
             DecodeExpertHistogram histogram(config);
             // Editing generation on a frozen window would invalidate its seal.
@@ -609,7 +636,7 @@ namespace llaminar2::test
                 {
                     const int batch_rows = static_cast<int>(batch.routes.size() / top_k);
                     const auto merged = histogram.mergeRoutedExpertRows(batch.routes.data(), {
-                            .source = batch.phase, .layer_idx = layer,
+                            .source = batch.phase, .layer_idx = first_model_layer + layer,
                             .real_token_count = batch_rows, .bucket_token_count = batch_rows,
                             .top_k = top_k, .route_stride = top_k,
                             .count_window_tokens = layer == 0}, scratch);
@@ -767,7 +794,7 @@ namespace llaminar2::test
                  .layer = 0,
                  .nanoseconds_per_activation = {100, 200, 300}},
             };
-            profile->participant_costs = {
+            profile->setParticipantCosts(std::vector<MoERoutedParticipantLayerPhaseServiceCost>{
                 {.participant_id = 0,
                  .layer = 0,
                  .nanoseconds_per_activation = {10, 20, 30}},
@@ -777,7 +804,7 @@ namespace llaminar2::test
                 {.participant_id = 2,
                  .layer = 0,
                  .nanoseconds_per_activation = {100, 200, 300}},
-            };
+            });
             return profile;
         }
 
@@ -828,8 +855,8 @@ namespace llaminar2::test
                                   uint64_t,
                                   kExpertHistogramProductionSourceCount>{
                                   100, 200, 300};
-                    profile->participant_costs.push_back({
-                        .participant_id = participant,
+                    profile->target_costs.push_back({
+                        .target = MoEOverlayRouteTarget::whole(participant),
                         .layer = layer,
                         .nanoseconds_per_activation = cost,
                     });
@@ -853,14 +880,14 @@ namespace llaminar2::test
                  .layer = 0,
                  .nanoseconds_per_activation = {10, 20, 30}},
             };
-            profile->participant_costs = {
+            profile->setParticipantCosts(std::vector<MoERoutedParticipantLayerPhaseServiceCost>{
                 {.participant_id = 0,
                  .layer = 0,
                  .nanoseconds_per_activation = {10, 20, 30}},
                 {.participant_id = 1,
                  .layer = 0,
                  .nanoseconds_per_activation = {10, 20, 30}},
-            };
+            });
             return profile;
         }
 
@@ -879,14 +906,14 @@ namespace llaminar2::test
                  .layer = 0,
                  .nanoseconds_per_activation = {100, 100, 100}},
             };
-            profile->participant_costs = {
+            profile->setParticipantCosts(std::vector<MoERoutedParticipantLayerPhaseServiceCost>{
                 {.participant_id = 0,
                  .layer = 0,
                  .nanoseconds_per_activation = {1, 1, 1}},
                 {.participant_id = 1,
                  .layer = 0,
                  .nanoseconds_per_activation = {100, 100, 100}},
-            };
+            });
             return profile;
         }
 
@@ -916,10 +943,7 @@ namespace llaminar2::test
                     {
                         if (source == destination)
                             continue;
-                        profile->costs.push_back({
-                            .source_participant = source,
-                            .destination_participant = destination,
-                            .layer = layer,
+                        profile->costs.push_back({.coordinate = {.source_target = MoEOverlayRouteTarget::whole(source), .destination_target = MoEOverlayRouteTarget::whole(destination), .layer = layer},
                             .transfer_and_repack_ns = transfer_and_repack_ns,
                             .inference_interference_ns =
                                 inference_interference_ns,
@@ -954,10 +978,7 @@ namespace llaminar2::test
                     {
                         if (source == destination)
                             continue;
-                        profile->costs.push_back({
-                            .source_participant = source,
-                            .destination_participant = destination,
-                            .layer = layer,
+                        profile->costs.push_back({.coordinate = {.source_target = MoEOverlayRouteTarget::whole(source), .destination_target = MoEOverlayRouteTarget::whole(destination), .layer = layer},
                             .transfer_and_repack_ns =
                                 transfer_and_repack_ns,
                             .inference_interference_ns =
@@ -976,7 +997,7 @@ namespace llaminar2::test
             auto profile =
                 std::make_shared<MoEOverlayMigrationCostProfile>();
             profile->identity = "two-participant-same-domain-v1";
-            profile->costs = {
+            profile->setWholeCosts(std::vector<MoEOverlayParticipantLayerMigrationCost>{
                 {.source_participant = 0,
                  .destination_participant = 1,
                  .layer = 0,
@@ -987,7 +1008,7 @@ namespace llaminar2::test
                  .layer = 0,
                  .transfer_and_repack_ns = 1,
                  .inference_interference_ns = 1},
-            };
+            });
             return profile;
         }
 
@@ -1799,6 +1820,57 @@ namespace llaminar2::test
         EXPECT_EQ(
             authority.stats().current_batch_llep_lease_rejections,
             1u);
+    }
+
+    /** @test Positive interference is admitted and charged by canonical typed-target payoff. */
+    TEST(Test__MoEOverlayResidencyAuthority, TypedMigrationInterferencePreservesAcceptanceAndPayoff)
+    {
+        std::array<MoEOverlayResidencyTransaction, 3> proposals;
+        const std::array<uint64_t, 3> interference{0, 1, 1'000'000};
+        for (std::size_t trial = 0; trial < interference.size(); ++trial)
+        {
+            SCOPED_TRACE(interference[trial]);
+            auto histogram = oneTierHistogram(2);
+            auto movement = std::make_shared<MoEOverlayMigrationCostProfile>(
+                *twoParticipantMigrationProfile());
+            for (auto &row : movement->costs)
+                row.inference_interference_ns = interference[trial];
+            MoEOverlayResidencyAuthority authority({
+                .initial_plan = oneTierTwoParticipantPlan(RoutedExpertResidencyPolicy::RoutedTierRebalanced),
+                .model_metadata = modelMetadata(), .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+                .histogram = histogram.get(), .phase_service_profile = oneTierServiceProfile(),
+                .migration_cost_profile = movement,
+                .migration_economy_policy = MoEOverlayMigrationEconomyPolicy{
+                    .historical_window_weight = 0, .current_window_weight = 1,
+                    .payoff_horizon_tokens = 2, .minimum_net_benefit_ns = 0,
+                    .minimum_residency_generations = 0},
+                .participant_rebalance_policy = {.enabled = true,
+                    .imbalance_threshold_per_mille = 1300, .minimum_improvement_per_mille = 50,
+                    .maximum_swaps_per_layer = 1, .maximum_plan_entries_per_wave = 2,
+                    .minimum_window_activations = 1},
+                .shadow_slots_per_endpoint_layer = 1, .max_concurrent_cycles = 1,
+            });
+            proposals[trial] = authority.proposeFromFrozenHistogramWindow(observedBatches({0, 1, 3, 4}));
+            ASSERT_TRUE(proposals[trial].valid());
+            if (trial < 2)
+            {
+                ASSERT_FALSE(proposals[trial].empty());
+                // Reciprocal rows price the SAME calibrated pair wave;
+                // preserve its max cost rather than double charging both edges.
+                EXPECT_EQ(proposals[trial].economy.projected_transfer_and_repack_ns, 1u);
+                EXPECT_EQ(proposals[trial].economy.projected_inference_interference_ns,
+                          interference[trial]);
+            }
+            else
+            {
+                EXPECT_TRUE(proposals[trial].empty());
+                EXPECT_GT(authority.stats().payoff_rejected_cycles, 0u);
+            }
+        }
+        EXPECT_EQ(proposals[0].economy.projected_service_gain_ns,
+                  proposals[1].economy.projected_service_gain_ns);
+        EXPECT_EQ(proposals[0].economy.projected_net_benefit_ns,
+                  proposals[1].economy.projected_net_benefit_ns + 1);
     }
 
     TEST(Test__MoEOverlayResidencyAuthority, BalancedMarginalsCanHideActionableDecodeBatchSkew)
@@ -3316,11 +3388,13 @@ namespace llaminar2::test
         EXPECT_EQ(observed->transaction_demand->routes(0, 1).expert_ids[1], 2);
         ASSERT_NE(next->transaction_demand, nullptr);
         EXPECT_EQ(next->transaction_demand->routes(0, 1).expert_ids[1], 5);
-        // Candidate counts are predictions, not fake observed transactions.
-        // The root's audit binds them without putting them on the wire.
+        // Candidate counts are Q16-scaled predictions (Track 101), not fake observed
+        // transactions. The root's audit binds them without putting them on the wire.
+        // Observed Gen0 = {2, 1, 1, 0, 0, 0}, Gen1 = {0, 0, 0, 1, 1, 2} with (h=3, c=1):
+        // Q16 floor EMA = {98304, 49152, 49152, 16384, 16384, 32768}.
         auto expected_forecast = *next;
         expected_forecast.transaction_demand.reset();
-        expected_forecast.expert_counts = {2, 1, 1, 0, 0, 1};
+        expected_forecast.expert_counts = {98304u, 49152u, 49152u, 16384u, 16384u, 32768u};
         std::copy(expected_forecast.expert_counts.begin(), expected_forecast.expert_counts.end(),
                   expected_forecast.source_expert_counts.begin());
         EXPECT_EQ(second.economy.forecast_fingerprint,
@@ -3398,6 +3472,8 @@ namespace llaminar2::test
         EXPECT_EQ(second.histogram_window, empty);
         auto expected_forecast = *first;
         expected_forecast.generation = empty->generation;
+        for (auto &c : expected_forecast.source_expert_counts) c = (c * 65536u) / 2u;
+        for (auto &c : expected_forecast.expert_counts) c = (c * 65536u) / 2u;
         EXPECT_EQ(second.economy.forecast_fingerprint,
                   fingerprintDecodeExpertHistogramWindow(expected_forecast));
         bool observed_second_generation = false;
@@ -4035,6 +4111,89 @@ namespace llaminar2::test
     }
 
     /**
+     * @brief Original solver exposes an isolated positive tail hidden by its tier cut.
+     *
+     * Four independently observed layers offer more positive tier exchanges
+     * than a two-tier-cycle subset admits. A larger bound exhausts that same
+     * candidate inventory; neither witness sums isolated forecasts or mutates
+     * the live placement. The production solver, not an authored counter, owns
+     * both observations.
+     */
+    TEST(Test__MoEOverlayResidencyAuthority,
+         PrecutTierWitnessRetainsIsolatedPositiveTailAndExhaustion)
+    {
+        for (const std::size_t cap : {3u, 9u})
+        {
+            SCOPED_TRACE(cap);
+            ScopedPerfStats perf;
+            constexpr int layer_count = 4;
+            auto histogram = fourParticipantHistogram(layer_count);
+            MoEOverlayResidencyAuthority authority({
+                .initial_plan = twoTierThreeCpuParticipantPlan(),
+                .model_metadata = eightExpertMetadata(layer_count),
+                .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+                .histogram = histogram.get(),
+                .phase_service_profile = twoTierServiceProfile(4, layer_count),
+                .migration_cost_profile = fourParticipantMigrationProfile(1, 1, layer_count),
+                .migration_economy_policy = MoEOverlayMigrationEconomyPolicy{
+                    .historical_window_weight = 0,
+                    .current_window_weight = 1,
+                    .payoff_horizon_tokens = 370,
+                    .minimum_net_benefit_ns = 0,
+                    .minimum_residency_generations = 0,
+                },
+                .participant_rebalance_policy = {.enabled = false},
+                .shadow_slots_per_endpoint_layer = 2,
+                .max_concurrent_cycles = cap,
+                .perf_device = "precut-tier-witness",
+            });
+            const auto window = observedPrefillLayers(1,
+                std::vector<std::vector<uint64_t>>(layer_count,
+                    {10, 9, 100, 90, 80, 70, 1, 1}));
+            const auto transaction = authority.proposeFromFrozenHistogramWindow(window);
+            ASSERT_TRUE(transaction.valid());
+            ASSERT_FALSE(transaction.empty());
+            EXPECT_EQ(authority.snapshot()->epoch, 1u);
+            const auto records = PerfStatsCollector::snapshot({"moe_overlay_residency"});
+            const auto *cut = findRecord(records, "precut_tier_candidate_cut");
+            ASSERT_NE(cut, nullptr);
+            EXPECT_EQ(cut->value, 1.0);
+            const auto count = [&](const char *name) { return std::stoull(cut->tags.at(name)); };
+            EXPECT_EQ(count("histogram_generation"), window->generation);
+            EXPECT_EQ(count("source_epoch"), 1u);
+            EXPECT_EQ(count("maximum_concurrent_cycles"), cap);
+            EXPECT_EQ(count("tier_cycle_budget"), cap - 1u);
+            EXPECT_GT(count("isolated_positive_tier_cycles"), 0u);
+            EXPECT_EQ(cut->tags.at("score_scope"), "isolated_cycle_against_observed_source_epoch");
+            EXPECT_EQ(cut->tags.at("joint_remainder_eligibility"), "not_evaluated");
+            EXPECT_EQ(count("candidate_tier_cycles"), count("selected_tier_cycles") +
+                count("shadow_rejected_before_cut") + count("cap_unvisited_tier_cycles"));
+            if (cap == 3u)
+            {
+                EXPECT_EQ(count("selected_tier_cycles"), 2u);
+                EXPECT_GT(count("isolated_positive_tier_cycles"),
+                          count("selected_isolated_positive_tier_cycles"));
+                EXPECT_GT(count("cap_unvisited_isolated_positive_tier_cycles"), 0u);
+                EXPECT_EQ(cut->tags.at("has_best_cap_unvisited_positive_cycle"), "true");
+                EXPECT_GT(count("best_cap_unvisited_isolated_projected_service_gain_ns"), 0u);
+                EXPECT_GT(count("best_cap_unvisited_isolated_projected_net_benefit_ns"), 0u);
+            }
+            else
+            {
+                EXPECT_EQ(count("cap_unvisited_tier_cycles"), 0u);
+                EXPECT_EQ(count("cap_unvisited_isolated_positive_tier_cycles"), 0u);
+                EXPECT_EQ(cut->tags.at("has_best_cap_unvisited_positive_cycle"), "false");
+                EXPECT_EQ(cut->tags.count("best_cap_unvisited_isolated_projected_service_gain_ns"), 0u);
+            }
+            // This existing record is the joint admitted-transaction estimate;
+            // the pre-cut family deliberately carries no sum of its scores.
+            const auto *joint = findRecord(records, "projected_service_gain_ns");
+            ASSERT_NE(joint, nullptr);
+            EXPECT_EQ(joint->tags.at("histogram_generation"), cut->tags.at("histogram_generation"));
+        }
+    }
+
+    /**
      * @brief A one-slot Dynamic wave must compare both independent axes.
      *
      * Tier promotion and same-tier skew repair are policy alternatives when
@@ -4307,10 +4466,7 @@ namespace llaminar2::test
                     const bool expensive_layer_zero_tier_edge =
                         layer == 0 &&
                         (source == 0 || destination == 0);
-                    migration_profile->costs.push_back({
-                        .source_participant = source,
-                        .destination_participant = destination,
-                        .layer = layer,
+                    migration_profile->costs.push_back({.coordinate = {.source_target = MoEOverlayRouteTarget::whole(source), .destination_target = MoEOverlayRouteTarget::whole(destination), .layer = layer},
                         .transfer_and_repack_ns =
                             expensive_layer_zero_tier_edge ? 100'000u : 1u,
                         .inference_interference_ns =
@@ -4454,8 +4610,8 @@ namespace llaminar2::test
                 std::uint64_t cost = participant == 0 ? 10u : 100u;
                 if (layer == 0 && participant == 3)
                     cost = 1'000u;
-                service_profile->participant_costs.push_back({
-                    .participant_id = participant,
+                service_profile->target_costs.push_back({
+                    .target = MoEOverlayRouteTarget::whole(participant),
                     .layer = layer,
                     .nanoseconds_per_activation = {cost, cost, cost},
                 });
@@ -4474,10 +4630,7 @@ namespace llaminar2::test
                 {
                     if (source == destination)
                         continue;
-                    migration_profile->costs.push_back({
-                        .source_participant = source,
-                        .destination_participant = destination,
-                        .layer = layer,
+                    migration_profile->costs.push_back({.coordinate = {.source_target = MoEOverlayRouteTarget::whole(source), .destination_target = MoEOverlayRouteTarget::whole(destination), .layer = layer},
                         .transfer_and_repack_ns = 1,
                         .inference_interference_ns = 1,
                     });
@@ -4715,10 +4868,14 @@ namespace llaminar2::test
                 return migration.crossesTier() &&
                        migration.direction !=
                            MoEOverlayTierMigrationDirection::SamePriority &&
-                       migration.axis ==
-                           MoEOptimizationMovementAxis::Combined;
-            }))
-            << "participant intent must survive when every physical edge crosses tiers";
+                       advancesTierResidency(migration.axis);
+            }));
+        EXPECT_TRUE(std::any_of(transaction.migrations.begin(), transaction.migrations.end(),
+            [](const auto &migration) { return advancesParticipantPlacement(migration.axis); }))
+            << "the complete physical cycle must retain its participant objective";
+        EXPECT_TRUE(std::any_of(transaction.migrations.begin(), transaction.migrations.end(),
+            [](const auto &migration) { return migration.axis == MoEOptimizationMovementAxis::TierResidency; }))
+            << "a tier-only command must not acquire another command's participant objective";
 
         RecordingTransport transport(&authority);
         ASSERT_EQ(
@@ -4737,15 +4894,19 @@ namespace llaminar2::test
         const auto ledger = authority.movementLedger();
         ASSERT_TRUE(ledger.complete());
         ASSERT_EQ(ledger.edges.size(), transaction.migrations.size());
-        EXPECT_TRUE(std::all_of(
-            ledger.edges.begin(),
-            ledger.edges.end(),
-            [](const auto &edge)
-            {
-                return edge.valid() &&
-                       edge.axis == MoEOptimizationMovementAxis::Combined;
-            }))
-            << "the durable authority ledger must retain both completed objectives";
+        for (const auto &migration : transaction.migrations)
+        {
+            const auto edge = std::find_if(ledger.edges.begin(), ledger.edges.end(),
+                [&](const auto &record) { return record.layer == migration.layer_idx && record.expert == migration.expert_id; });
+            ASSERT_NE(edge, ledger.edges.end());
+            EXPECT_TRUE(edge->valid());
+            EXPECT_EQ(edge->axis, migration.axis)
+                << "the durable journal must preserve each authored command objective";
+        }
+        EXPECT_TRUE(std::any_of(ledger.edges.begin(), ledger.edges.end(),
+            [](const auto &edge) { return advancesTierResidency(edge.axis); }));
+        EXPECT_TRUE(std::any_of(ledger.edges.begin(), ledger.edges.end(),
+            [](const auto &edge) { return advancesParticipantPlacement(edge.axis); }));
 
         const auto records = PerfStatsCollector::snapshot(
             {"moe_overlay_residency"});
@@ -4956,6 +5117,89 @@ namespace llaminar2::test
         auto successor_sequence = authority.tryAcquireGraphSequenceSnapshot();
         ASSERT_TRUE(successor_sequence.has_value());
         EXPECT_EQ(successor_sequence->epoch(), 2u);
+    }
+
+    /** @test Descendants remain admitted through a pending publisher; every original reader must retire. */
+    TEST(Test__MoEOverlayResidencyAuthority, GraphSequenceDescendantsDrainReservedPublication)
+    {
+        for(int replay=0;replay<20;++replay) {
+            auto histogram=histogramWithCounts({90,20,80,10,100,70});
+            MoEOverlayResidencyAuthority authority({
+                .initial_plan=threeTierPlan(RoutedExpertResidencyPolicy::RoutedTierRebalanced,RoutedExpertOwnerOrder::Ordinal),
+                .model_metadata=modelMetadata(),.maintenance_mode=MoERebalanceRuntimeMode::Dynamic,
+                .histogram=histogram.get(),.perf_device="sequence-descendant"});
+            RecordingTransport transport(&authority);
+            auto transaction=authority.proposeFromHistogram();
+            // Initial snapshot metadata intentionally remains model-owned. Observe
+            // reclamation of the actual published reader/counter state instead.
+            const auto old=MoEOverlayResidencyAuthorityConcurrencyPeer::publishedEpochLifetime(authority);
+            auto parent=authority.tryAcquireGraphSequenceSnapshot();ASSERT_TRUE(parent);
+            auto dispatch=authority.tryAcquireTicketSnapshot();ASSERT_TRUE(dispatch);
+            auto early=MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(authority,*parent);
+            ASSERT_EQ(authority.beginApply(transaction,transport).status,MoEOverlayResidencyApplyStatus::Started);
+            transaction={}; // The proposal must not itself retain the old snapshot oracle.
+            ASSERT_EQ(authority.advanceBackground().status,MoEOverlayResidencyApplyStatus::Preparing);
+            ASSERT_EQ(authority.advanceBackground().status,MoEOverlayResidencyApplyStatus::AwaitingGraphSequenceBoundary);
+            // This actual call would deadlock if it reentered current admission.
+            auto child=MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(authority,*parent);
+            EXPECT_EQ(child.epoch(),parent->epoch());EXPECT_EQ(&*child,&**parent);
+            EXPECT_EQ(child.purpose(),MoEOverlayResidencyAuthority::TicketLeasePurpose::InferenceGraphSequence);
+            EXPECT_EQ(authority.activeTicketCount(),4u);
+            bool reached_injected_failure=false;
+            try {
+                auto partial=MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(authority,child);
+                EXPECT_EQ(authority.activeTicketCount(),5u);
+                reached_injected_failure=true;
+                throw std::runtime_error("original child failure");
+            } catch(const std::runtime_error& failure) {
+                EXPECT_TRUE(reached_injected_failure);
+                EXPECT_STREQ(failure.what(),"original child failure");
+            }
+            EXPECT_TRUE(reached_injected_failure);
+            EXPECT_EQ(authority.activeTicketCount(),4u);
+            parent.reset();early={};
+            EXPECT_EQ(authority.activeTicketCount(),2u);
+            EXPECT_EQ(authority.advanceBackground().status,MoEOverlayResidencyApplyStatus::AwaitingGraphSequenceBoundary);
+            EXPECT_EQ(transport.calls,(std::vector<std::string>{"stage","prepare"}));
+            child={};
+            ASSERT_EQ(authority.advanceBackground().status,MoEOverlayResidencyApplyStatus::Publishing);
+            ASSERT_EQ(authority.advanceBackground().status,MoEOverlayResidencyApplyStatus::Published);
+            EXPECT_EQ(authority.snapshot()->epoch,2u);EXPECT_FALSE(old.expired());
+            EXPECT_EQ(authority.pendingRetirementCount(),1u);
+            EXPECT_EQ(authority.stats().old_epoch_retirements,0u);
+            dispatch.reset();
+            EXPECT_EQ(authority.advanceBackground().status,MoEOverlayResidencyApplyStatus::Idle);
+            EXPECT_EQ(authority.activeTicketCount(),0u);
+            EXPECT_EQ(authority.pendingRetirementCount(),0u);
+            EXPECT_EQ(authority.stats().old_epoch_retirements,1u);
+            EXPECT_TRUE(old.expired());
+            auto next=authority.tryAcquireGraphSequenceSnapshot();ASSERT_TRUE(next);EXPECT_EQ(next->epoch(),2u);
+        }
+    }
+
+    /** @test Empty, moved, foreign and wrong-purpose parents cannot mint a reader or alter publication. */
+    TEST(Test__MoEOverlayResidencyAuthority, GraphSequenceDescendantsRejectInvalidParents)
+    {
+        const auto config=[] {return MoEOverlayResidencyAuthority::Config{
+            .initial_plan=threeTierPlan(RoutedExpertResidencyPolicy::RoutedTierRebalanced,RoutedExpertOwnerOrder::Ordinal),
+            .model_metadata=modelMetadata()};};
+        MoEOverlayResidencyAuthority original(config()),foreign(config());
+        MoEOverlayResidencyAuthority::TicketLease empty;
+        EXPECT_THROW(MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(original,empty),std::invalid_argument);
+        auto dispatch=original.tryAcquireTicketSnapshot();ASSERT_TRUE(dispatch);
+        EXPECT_THROW(MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(original,*dispatch),std::invalid_argument);
+        auto exact=original.tryAcquireTicketSnapshot(1);ASSERT_TRUE(exact);
+        EXPECT_THROW(MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(original,*exact),std::invalid_argument);
+        auto parent=original.tryAcquireGraphSequenceSnapshot();ASSERT_TRUE(parent);
+        auto moved=std::move(*parent);
+        EXPECT_THROW(MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(original,*parent),std::invalid_argument);
+        EXPECT_THROW(MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(foreign,moved),std::invalid_argument);
+        EXPECT_EQ(original.activeTicketCount(),3u);EXPECT_EQ(foreign.activeTicketCount(),0u);
+        auto child=MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(original,moved);
+        EXPECT_EQ(original.activeTicketCount(),4u);moved={};child={};dispatch.reset();exact.reset();
+        EXPECT_EQ(original.activeTicketCount(),0u);
+        EXPECT_THROW(MoEOverlayResidencyAuthorityConcurrencyPeer::borrowSequence(original,child),std::invalid_argument);
+        EXPECT_EQ(original.snapshot()->epoch,1u);EXPECT_EQ(foreign.snapshot()->epoch,1u);
     }
 
     /**
@@ -5429,4 +5673,432 @@ namespace llaminar2::test
         EXPECT_DOUBLE_EQ(movement_record->value, 0.0);
     }
 
+    namespace
+    {
+        /** @brief Two compact rows with deliberately different certified prices. */
+        struct PipelineStageAuthorityFixture
+        {
+            std::unique_ptr<DecodeExpertHistogram> histogram;
+            MoERoutedExpertPlacementPlan plan;
+            MoERoutedExpertModelMetadata metadata;
+            std::shared_ptr<MoERoutedTierServiceProfile> service;
+            std::shared_ptr<MoEOverlayMigrationCostProfile> movement;
+
+            /**
+             * @brief Admit a two-row stage at the specified global origin.
+             * @param first First global layer owned by the fixture.
+             */
+            explicit PipelineStageAuthorityFixture(int first)
+                : histogram(oneTierHistogram(2, 2, first)),
+                  plan(oneTierTwoParticipantPlan(RoutedExpertResidencyPolicy::RoutedTierRebalanced)),
+                  metadata(modelMetadata()),
+                  service(std::make_shared<MoERoutedTierServiceProfile>()),
+                  movement(std::make_shared<MoEOverlayMigrationCostProfile>())
+            {
+                plan.first_model_layer = first;
+                metadata.num_layers = 2;
+                metadata.first_model_layer = first;
+                service->identity = "stage-service";
+                service->production_topology = ExpertHistogramProductionTopology::uniform(
+                    2, kAllExpertHistogramProductionSources, first);
+                movement->identity = "stage-movement";
+                for (int row = 0; row < 2; ++row)
+                {
+                    const int layer = first + row;
+                    const std::uint64_t price = row == 0 ? 10 : 100;
+                    service->costs.push_back({.tier_index = 0, .layer = layer,
+                        .nanoseconds_per_activation = {price, 2 * price, 3 * price}});
+                    for (int participant = 0; participant < 2; ++participant)
+                    {
+                        service->target_costs.push_back({.target = MoEOverlayRouteTarget::whole(participant),
+                            .layer = layer,
+                            .nanoseconds_per_activation = {price, 2 * price, 3 * price}});
+                        movement->costs.push_back({.coordinate = {.source_target = MoEOverlayRouteTarget::whole(participant), .destination_target = MoEOverlayRouteTarget::whole(1 - participant), .layer = layer},
+                            .transfer_and_repack_ns = 1, .inference_interference_ns = 1});
+                    }
+                }
+            }
+
+            /**
+             * @param economy Whether this authority owns certified cost evidence.
+             * @return Production inputs borrowing this fixture's histogram.
+             */
+            MoEOverlayResidencyAuthority::Config config(bool economy = true) const
+            {
+                MoEOverlayResidencyAuthority::Config result{
+                    .initial_plan = plan, .model_metadata = metadata,
+                    .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+                    .histogram = histogram.get(),
+                    .participant_rebalance_policy = {.enabled = true,
+                        .imbalance_threshold_per_mille = 1300, .minimum_improvement_per_mille = 50,
+                        .maximum_swaps_per_layer = 1, .maximum_plan_entries_per_wave = 4,
+                        .minimum_window_activations = 1},
+                    .shadow_slots_per_endpoint_layer = 1, .max_concurrent_cycles = 2,
+                };
+                if (economy)
+                {
+                    result.phase_service_profile = service;
+                    result.migration_cost_profile = movement;
+                    result.migration_economy_policy = MoEOverlayMigrationEconomyPolicy{
+                        .historical_window_weight = 3, .current_window_weight = 1,
+                        .payoff_horizon_tokens = 2, .minimum_net_benefit_ns = 0,
+                        .minimum_residency_generations = 2};
+                }
+                return result;
+            }
+
+            /**
+             * @param phase Production invocation phase represented by each batch.
+             * @param generation Number of prior histogram rotations.
+             * @return Real phase-local route transactions for both owned rows.
+             */
+            std::shared_ptr<const DecodeExpertHistogramWindow> observed(
+                ExpertHistogramSource phase, std::uint64_t generation = 0) const
+            {
+                return observedLayerBatches({{{phase, {0, 1}}, {phase, {3, 4}}},
+                                            {{phase, {0, 1}}, {phase, {3, 4}}}},
+                    6, 2, generation, metadata.first_model_layer);
+            }
+        };
+    }
+
+    /** @brief Every maintenance mode keeps exact compact ownership and stage identity. */
+    TEST(Test__MoEOverlayResidencyAuthority, PipelineStageSnapshotsAndFrozenEvidence)
+    {
+        for (int first : {0, 32, 40, std::numeric_limits<int>::max() - 2})
+        for (auto mode : {MoERebalanceRuntimeMode::Off, MoERebalanceRuntimeMode::Observe,
+                          MoERebalanceRuntimeMode::Dynamic})
+        {
+            SCOPED_TRACE(first);
+            SCOPED_TRACE(static_cast<int>(mode));
+            PipelineStageAuthorityFixture fixture(first);
+            auto config = fixture.config(false);
+            config.maintenance_mode = mode;
+            MoEOverlayResidencyAuthority authority(config);
+            const auto snapshot = authority.snapshot();
+            ASSERT_TRUE(snapshot->valid());
+            EXPECT_EQ(snapshot->layered_ownership.firstModelLayer(), first);
+            EXPECT_EQ(snapshot->layered_ownership.layerCount(), 2);
+            EXPECT_EQ(snapshot->owner_map.owners().size(), 12u);
+            EXPECT_NE(snapshot->owner_map.ownerFor(first + 1, 5), nullptr);
+            EXPECT_EQ(snapshot->owner_map.ownerFor(first + 2, 0), nullptr);
+            if (mode != MoERebalanceRuntimeMode::Dynamic) continue;
+            const auto frozen = authority.freezeAndRotateHistogramWindow();
+            EXPECT_EQ(frozen->first_model_layer, first);
+            EXPECT_EQ(frozen->expert_counts.size(), 12u);
+            const auto transaction = authority.proposeFromFrozenHistogramWindow(frozen);
+            ASSERT_TRUE(transaction.valid());
+            auto foreign = std::make_shared<DecodeExpertHistogramWindow>(*frozen);
+            foreign->first_model_layer = first == 0 ? 32 : 0;
+            ASSERT_TRUE(foreign->valid());
+            EXPECT_THROW((void)authority.proposeFromFrozenHistogramWindow(foreign), std::invalid_argument);
+            auto invalid = transaction;
+            invalid.histogram_window = foreign;
+            EXPECT_FALSE(invalid.valid());
+            auto candidate = std::make_shared<MoEOverlayResidencySnapshot>(*transaction.candidate);
+            auto plan = std::make_shared<MoERoutedExpertPlacementPlan>(*candidate->placement_plan);
+            plan->first_model_layer = foreign->first_model_layer;
+            candidate->placement_plan = plan;
+            EXPECT_FALSE(candidate->valid());
+            invalid = transaction;
+            invalid.candidate = candidate;
+            EXPECT_FALSE(invalid.valid());
+        }
+    }
+
+    /** @brief Equal-sized foreign scopes fail before snapshot or cost-table construction. */
+    TEST(Test__MoEOverlayResidencyAuthority, PipelineStageRejectsForeignSetupGeometry)
+    {
+        for (int variant = 0; variant < 8; ++variant)
+        {
+            SCOPED_TRACE(variant);
+            PipelineStageAuthorityFixture fixture(32);
+            auto config = fixture.config(false);
+            auto foreign_histogram = oneTierHistogram(2, 2, 0);
+            switch (variant)
+            {
+            case 0: config.initial_plan.first_model_layer = 0; break;
+            case 1: config.histogram = foreign_histogram.get(); break;
+            case 2: config.model_metadata.num_layers = 1; break;
+            case 3: config.model_metadata.num_experts = 5; break;
+            case 4: config.model_metadata.first_model_layer = -1; break;
+            case 5: config.model_metadata.first_model_layer = std::numeric_limits<int>::max();
+                    config.initial_plan.first_model_layer = config.model_metadata.first_model_layer; break;
+            case 6: config.model_metadata.num_layers = 0; break;
+            case 7: config.model_metadata.num_experts = 0; break;
+            }
+            EXPECT_THROW((void)MoEOverlayResidencyAuthority(config), std::invalid_argument);
+        }
+    }
+
+    /** @brief Prices, proposals and publication use compact rows but global identities. */
+    TEST(Test__MoEOverlayResidencyAuthority, PipelineStageEconomicProposalsAndAdoption)
+    {
+        for (int first : {0, 32, 40, std::numeric_limits<int>::max() - 2})
+        for (auto phase : {ExpertHistogramSource::DecodeToken, ExpertHistogramSource::PrefillChunk,
+                           ExpertHistogramSource::GroupedVerifier})
+        {
+            SCOPED_TRACE(first);
+            SCOPED_TRACE(static_cast<int>(phase));
+            PipelineStageAuthorityFixture fixture(first);
+            MoEOverlayResidencyAuthority authority(fixture.config());
+            const auto observed = fixture.observed(phase);
+            const auto transaction = authority.proposeFromFrozenHistogramWindow(observed);
+            ASSERT_TRUE(transaction.valid());
+            ASSERT_EQ(transaction.migrations.size(), 4u);
+            const std::uint64_t phase_factor = phase == ExpertHistogramSource::DecodeToken ? 1 :
+                phase == ExpertHistogramSource::PrefillChunk ? 2 : 3;
+            EXPECT_EQ(transaction.economy.projected_service_gain_ns, 220u * phase_factor);
+            // The two endpoints overlap. The critical path is each endpoint's
+            // two layer transfers, not the sum of all four movement edges.
+            EXPECT_EQ(transaction.economy.projected_transfer_and_repack_ns, 2u);
+            EXPECT_EQ(transaction.economy.projected_inference_interference_ns, 2u);
+            for (const auto &migration : transaction.migrations)
+            {
+                EXPECT_TRUE(fixture.metadata.containsModelLayer(migration.layer_idx));
+                EXPECT_EQ(migration.activation_count,
+                    observed->activationCount(migration.layer_idx, migration.expert_id));
+            }
+            const auto plan = authority.exportAuthoritativeResidencyPlan(transaction);
+            ASSERT_TRUE(plan.valid());
+            EXPECT_EQ(plan.firstModelLayer(), first);
+            EXPECT_EQ(plan.entries.size(), 12u);
+            EXPECT_EQ(plan.offset(first, 0), 0u);
+            EXPECT_EQ(plan.offset(first + 1, 5), 11u);
+            EXPECT_THROW((void)plan.offset(first - 1, 0), std::out_of_range);
+            EXPECT_THROW((void)plan.offset(first + 2, 0), std::out_of_range);
+            PipelineStageAuthorityFixture follower(first);
+            MoEOverlayResidencyAuthority peer(follower.config(false));
+            const auto adopted = peer.adoptAuthoritativeResidencyPlan(plan);
+            ASSERT_TRUE(adopted.valid());
+            EXPECT_EQ(fingerprintMoEOverlayResidencyExecutionPlan(adopted),
+                      fingerprintMoEOverlayResidencyExecutionPlan(transaction));
+            PipelineStageAuthorityFixture other(first == 0 ? 32 : 0);
+            MoEOverlayResidencyAuthority foreign(other.config(false));
+            EXPECT_THROW((void)foreign.adoptAuthoritativeResidencyPlan(plan), std::invalid_argument);
+            EXPECT_THROW((void)foreign.exportAuthoritativeResidencyPlan(transaction), std::invalid_argument);
+
+            // Advancing and retransmitting observations must not rebase their
+            // global layer identities or apply temporal smoothing twice.
+            const auto next = fixture.observed(phase, 1);
+            const auto next_transaction = authority.proposeFromFrozenHistogramWindow(next);
+            const auto repeated = authority.proposeFromFrozenHistogramWindow(next);
+            EXPECT_TRUE(next_transaction.valid());
+            EXPECT_EQ(fingerprintMoEOverlayResidencyTransaction(next_transaction),
+                      fingerprintMoEOverlayResidencyTransaction(repeated));
+            RecordingTransport transport(&authority);
+            ASSERT_EQ(authority.beginApply(next_transaction, transport).status,
+                      MoEOverlayResidencyApplyStatus::Started);
+            EXPECT_EQ(authority.advanceBackground().status, MoEOverlayResidencyApplyStatus::Preparing);
+            EXPECT_EQ(authority.advanceBackground().status, MoEOverlayResidencyApplyStatus::Publishing);
+            EXPECT_EQ(authority.advanceBackground().status, MoEOverlayResidencyApplyStatus::Published);
+            EXPECT_EQ(authority.snapshot()->layered_ownership, next_transaction.candidate->layered_ownership);
+        }
+    }
+
+    /** @brief Price tables must cover this exact stage before economy scoring starts. */
+    TEST(Test__MoEOverlayResidencyAuthority, PipelineStageRejectsForeignAndRaggedCostEvidence)
+    {
+        for (int variant = 0; variant < 8; ++variant)
+        {
+            SCOPED_TRACE(variant);
+            PipelineStageAuthorityFixture fixture(32);
+            switch (variant)
+            {
+            case 0: fixture.service->production_topology = ExpertHistogramProductionTopology::uniform(
+                        2, kAllExpertHistogramProductionSources, 0); break;
+            case 1: fixture.service->costs[0].layer = 0; break;
+            case 2: fixture.service->target_costs[0].layer = 0; break;
+            case 3: fixture.movement->costs[0].coordinate.layer = 0; break;
+            case 4: fixture.service->costs.pop_back(); break;
+            case 5: fixture.service->target_costs.pop_back(); break;
+            case 6: fixture.movement->costs.pop_back(); break;
+            case 7: fixture.movement->costs.back() = fixture.movement->costs.front(); break;
+            }
+            EXPECT_THROW((void)MoEOverlayResidencyAuthority(fixture.config()), std::invalid_argument);
+        }
+    }
+
+    /** @brief Track 101: Q16 floor EMA kills ghosts/blind spots and CUSUM resets cleanly on regime shift. */
+    TEST(Test__MoEOverlayResidencyAuthority, Q16ForecastEliminatesGhostsBlindSpotsAndResetsOnRegimeShift)
+    {
+        auto histogram = histogramWithCounts({0, 0, 0, 0, 0, 0});
+        MoEOverlayResidencyAuthority authority({
+            .initial_plan = threeTierPlan(RoutedExpertResidencyPolicy::RoutedTierRebalanced,
+                                          RoutedExpertOwnerOrder::Ordinal),
+            .model_metadata = modelMetadata(),
+            .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+            .histogram = histogram.get(),
+            .phase_service_profile = threeTierServiceProfile(),
+            .migration_cost_profile = threeParticipantMigrationProfile(1, 0),
+            .migration_economy_policy = MoEOverlayMigrationEconomyPolicy{
+                .historical_window_weight = 3,
+                .current_window_weight = 1,
+                .payoff_horizon_tokens = 256,
+                .minimum_net_benefit_ns = 0,
+                .minimum_residency_generations = 0},
+        });
+
+        // Seed Gen 0 with expert 0 having 2 hits, expert 1 having 1 hit, expert 2 having 0 hits.
+        const auto seed = observedBatches({0, 1, 0, 3}, 0);
+        const auto t0 = authority.proposeFromFrozenHistogramWindow(seed);
+        ASSERT_TRUE(t0.valid());
+
+        // Feed 20 consecutive windows where expert 0 & 1 are SILENT and expert 2 gets 1 hit/window.
+        // Under old half-up smoothCount(3,1), expert 0 remained stuck at 2 forever and expert 2 stayed 0 forever!
+        // Under Track 101 Q16 floor EMA, expert 0 decays strictly toward 0 while expert 2 climbs to ~65,533.
+        uint64_t expected_e0 = 2u * 65536u;
+        uint64_t expected_e1 = 1u * 65536u;
+        uint64_t expected_e2 = 0u;
+        uint64_t expected_e3 = 1u * 65536u;
+        uint64_t expected_tokens = seed->token_count;
+        uint64_t last_fp = 0u;
+        for (uint64_t gen = 1u; gen <= 20u; ++gen)
+        {
+            const auto win = observedRouteBatches({{2, 3}}, 2, ExpertHistogramSource::DecodeToken, gen);
+            const auto tx = authority.proposeFromFrozenHistogramWindow(win);
+            ASSERT_TRUE(tx.valid());
+            expected_e0 = (expected_e0 * 3u) / 4u;
+            expected_e1 = (expected_e1 * 3u) / 4u;
+            expected_e2 = (expected_e2 * 3u + 65536u) / 4u;
+            expected_e3 = (expected_e3 * 3u + 65536u) / 4u;
+            expected_tokens = (expected_tokens * 3u + win->token_count + 2u) / 4u;
+            last_fp = tx.economy.forecast_fingerprint;
+        }
+        EXPECT_LT(expected_e0, 500u) << "idle ghost must decay exponentially toward zero";
+        EXPECT_GT(expected_e2, 65000u) << "1-hit/window expert must climb out of dead zone";
+        EXPECT_GT(expected_e2, expected_e0) << "active 1-hit stream must strictly outrank stale 2-hit ghost";
+
+        auto expected_win = *observedRouteBatches({{2, 3}}, 2, ExpertHistogramSource::DecodeToken, 20u);
+        expected_win.transaction_demand.reset();
+        expected_win.token_count = expected_tokens;
+        expected_win.source_token_counts[0] = expected_tokens;
+        expected_win.expert_counts = {expected_e0, expected_e1, expected_e2, expected_e3, 0u, 0u};
+        std::copy(expected_win.expert_counts.begin(), expected_win.expert_counts.end(),
+                  expected_win.source_expert_counts.begin());
+        EXPECT_EQ(last_fp, fingerprintDecodeExpertHistogramWindow(expected_win));
+
+        // Now trigger a full regime shift with >= 64 activations concentrated on {4, 5}:
+        // CUSUM distance = 1.0 (65536) - delta (42726) = 22810 >= gamma (8192) -> immediate exact reset!
+        std::vector<std::vector<int>> shift_batches(32, std::vector<int>{4, 5});
+        const auto shift_win = observedRouteBatches(shift_batches, 2, ExpertHistogramSource::DecodeToken, 21u);
+        const auto shift_tx = authority.proposeFromFrozenHistogramWindow(shift_win);
+        ASSERT_TRUE(shift_tx.valid());
+        auto expected_reset = *shift_win;
+        expected_reset.transaction_demand.reset();
+        expected_reset.expert_counts = {0u, 0u, 0u, 0u, 32u * 65536u, 32u * 65536u};
+        std::copy(expected_reset.expert_counts.begin(), expected_reset.expert_counts.end(),
+                  expected_reset.source_expert_counts.begin());
+        EXPECT_EQ(shift_tx.economy.forecast_fingerprint,
+                  fingerprintDecodeExpertHistogramWindow(expected_reset))
+            << "CUSUM regime shift must immediately reset Q16 forecast to the new distribution";
+    }
+
+    /** @brief Track 98: Full residency authority escapes a 3-participant co-routing 2-swap local minimum via 3-owner rotation. */
+    TEST(Test__MoEOverlayResidencyAuthority, Rotation3EscapesThreeParticipantLocalMinimum)
+    {
+        // 1 tier with 3 apportioned participants (0, 1, 2), 6 experts:
+        // Ordinal initial ownership: P0={0, 1}, P1={2, 3}, P2={4, 5}.
+        // Anchors: e1 on P0=(0,3,2), e3 on P1=(2,0,3), e5 on P2=(3,2,0).
+        // Movable: e0 on P0=(0,0,2), e2 on P1=(2,0,0), e4 on P2=(0,2,0).
+        // Before: P0=(0,3,4), P1=(4,0,3), P2=(3,4,0) -> sum max = 12 (every 2-swap >= 12!).
+        // 3-owner rotation (e0->P2, e4->P1, e2->P0): P0=(2,3,2), P1=(2,2,3), P2=(3,2,2) -> sum max = 9 (-25%)!
+        MoERoutedExpertPlacementPlan plan;
+        plan.enabled = true;
+        plan.topology = RoutedExpertPlacementTopology::SingleDomain;
+        plan.continuation_domain = "rocm_domain";
+        plan.shared_expert_domain = "rocm_domain";
+        plan.residency_policy = RoutedExpertResidencyPolicy::RoutedTierRebalanced;
+        plan.owner_order = RoutedExpertOwnerOrder::Ordinal;
+        RoutedExpertDomain rocm_domain;
+        rocm_domain.name = "rocm_domain";
+        rocm_domain.scope = ExecutionDomainScope::RANK_LOCAL;
+        rocm_domain.backend = CollectiveBackendType::RCCL;
+        rocm_domain.participants = {
+            GlobalDeviceAddress::rocm(0, 0),
+            GlobalDeviceAddress::rocm(1, 0),
+            GlobalDeviceAddress::rocm(2, 0),
+        };
+        rocm_domain.owner_rank = 0;
+        rocm_domain.routed_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        plan.domains = {std::move(rocm_domain)};
+        plan.routed_tiers = {tier("only_tier", "rocm_domain", 0, 0, true)};
+
+        DecodeExpertHistogramConfig hcfg;
+        hcfg.num_layers = 1;
+        hcfg.num_experts = 6;
+        hcfg.top_k = 1;
+        hcfg.window_size = 16;
+        hcfg.sockets = {DeviceId::rocm(0), DeviceId::rocm(1), DeviceId::rocm(2)};
+        hcfg.ownership = MoELayeredExpertOwnership::uniform(1, 3, {0, 0, 1, 1, 2, 2});
+        DecodeExpertHistogram histogram(hcfg);
+
+        auto service = std::make_shared<MoERoutedTierServiceProfile>();
+        service->identity = "rot3-service-v1";
+        service->production_topology = ExpertHistogramProductionTopology::uniform(
+            1, kAllExpertHistogramProductionSources);
+        service->costs.push_back(MoERoutedTierLayerPhaseServiceCost{
+            .tier_index = 0,
+            .layer = 0,
+            .nanoseconds_per_activation = {1000u, 1000u, 1000u},
+        });
+        std::vector<MoERoutedParticipantLayerPhaseServiceCost> pcosts;
+        for (int p = 0; p < 3; ++p)
+        {
+            pcosts.push_back(MoERoutedParticipantLayerPhaseServiceCost{
+                .participant_id = p,
+                .layer = 0,
+                .nanoseconds_per_activation = {1000u, 1000u, 1000u},
+            });
+        }
+        service->setParticipantCosts(std::move(pcosts));
+
+        MoEOverlayResidencyAuthority authority({
+            .initial_plan = plan,
+            .model_metadata = modelMetadata(),
+            .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+            .histogram = &histogram,
+            .phase_service_profile = service,
+            .migration_cost_profile = threeParticipantMigrationProfile(100, 0),
+            .migration_economy_policy = MoEOverlayMigrationEconomyPolicy{
+                .historical_window_weight = 3,
+                .current_window_weight = 1,
+                .payoff_horizon_tokens = 256,
+                .minimum_net_benefit_ns = 1,
+                .minimum_residency_generations = 0},
+            .participant_rebalance_policy = MoEOverlayParticipantRebalancePolicy{
+                .enabled = true,
+                .imbalance_threshold_per_mille = 1001,
+                .minimum_improvement_per_mille = 100,
+                .maximum_swaps_per_layer = 2,
+                .minimum_window_activations = 1},
+        });
+
+        // Build exact 3-transaction trace (T0, T1, T2) inside one PrefillChunk histogram window:
+        // T0: e2=2, e3=2, e5=3 | T1: e4=2, e1=3, e5=2 | T2: e0=2, e1=2, e3=3.
+        const auto win = observedRouteBatches(
+            {{2, 2, 3, 3, 5, 5, 5},
+             {4, 4, 1, 1, 1, 5, 5},
+             {0, 0, 1, 1, 3, 3, 3}},
+            1, ExpertHistogramSource::PrefillChunk, 1u);
+        ASSERT_TRUE(win->valid());
+
+        const auto tx = authority.proposeFromFrozenHistogramWindow(win);
+        ASSERT_TRUE(tx.valid());
+        ASSERT_FALSE(tx.empty()) << "Track 98 3-owner rotation must escape the 2-swap local minimum";
+        EXPECT_EQ(tx.migrations.size(), 3u);
+        EXPECT_GT(tx.economy.projected_service_gain_ns, 0u);
+    }
+
 } // namespace llaminar2::test
+
+#include "CPUJointPlacementCandidateContract.inc"
+#include "CPUJointWholeGPUOwnerTransitionContract.inc"
+#include "MoEMigrationCommandAxisContract.inc"
+#include "CPUJointPlacementTransactionContract.inc"
+
+#include "CPUJointAuthoritativeTargetContract.inc"
+
+#include "CPUJointCalibrationTargetContract.inc"
+
+#include "CPUJointWholeGPUAuthorityReplay.inc"

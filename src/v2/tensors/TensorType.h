@@ -7,6 +7,9 @@
  * no platform-specific code (no SIMD intrinsics, no CUDA kernels).
  */
 
+#include <optional>
+#include <string_view>
+
 namespace llaminar2
 {
 
@@ -44,7 +47,9 @@ namespace llaminar2
         IQ1_M,   // 1-bit medium IQ
         TQ4,     // TurboQuant 4-bit (KV cache values)
         TQ8,     // TurboQuant 8-bit (KV cache values)
-        AQ8      // Cubic-companded int8 attention-key cache blocks
+        AQ8,     // Cubic-companded int8 attention-key cache blocks
+        MXFP4,   // OCP MXFP4: E8M0 block exponent + 32 FP4 E2M1 codes (GGUF type 39)
+        Q2_0     // 2-bit uniform quantization (64 elements per block, 18 bytes)
     };
 
     /**
@@ -116,21 +121,25 @@ namespace llaminar2
             return "TQ8";
         case TensorType::AQ8:
             return "AQ8";
+        case TensorType::MXFP4:
+            return "MXFP4";
+        case TensorType::Q2_0:
+            return "Q2_0";
         default:
             return "UNKNOWN";
         }
     }
 
     /**
-     * @brief Check if tensor type is a native-VNNI format (≤6-bit quantization)
+     * @brief Check if tensor type is a native-quantised format (≤6-bit quantization)
      *
-     * These formats use lossless native-VNNI decode with per-block FP16 scales.
+     * These formats use lossless native-quantised decode with per-block FP16 scales.
      * Other quantized types (Q8_1, Q8_K) use INT8-VNNI instead.
      *
      * @param type The tensor type enum value
-     * @return true if the format supports native-VNNI kernels
+     * @return true if the format supports native-quantised kernels
      */
-    inline bool isNativeVnniFormat(TensorType type)
+    inline bool isNativeQuantisedFormat(TensorType type)
     {
         switch (type)
         {
@@ -152,6 +161,8 @@ namespace llaminar2
         case TensorType::IQ2_XXS:
         case TensorType::IQ1_S:
         case TensorType::IQ1_M:
+        case TensorType::MXFP4:
+        case TensorType::Q2_0:
             return true;
         default:
             return false;
@@ -178,6 +189,20 @@ namespace llaminar2
         default:
             return false;
         }
+    }
+
+    /**
+     * @brief Decode original GGUF/profile scalar names through the canonical tensor enum.
+     * @param name Original inventory label; F32/F16 retain their GGUF aliases.
+     * @return Exact source enum, or absence for an unknown inventory label.
+     */
+    inline std::optional<TensorType> tensorTypeFromName(std::string_view name)
+    {
+        if(name=="F32")return TensorType::FP32;
+        if(name=="F16")return TensorType::FP16;
+        for(int value=0;value<=static_cast<int>(TensorType::Q2_0);++value)
+            if(name==tensorTypeName(static_cast<TensorType>(value)))return static_cast<TensorType>(value);
+        return std::nullopt;
     }
 
 } // namespace llaminar2

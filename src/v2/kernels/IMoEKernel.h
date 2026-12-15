@@ -14,6 +14,9 @@
  *
  * CPU implementation: CPUMoEKernel (src/v2/kernels/cpu/moe/)
  * GPU implementations can override for device-native execution.
+ * Grouped projection publications permit unspecified prior output bytes.
+ * Complete writers and exact consumed extents precede ordered publication;
+ * active accumulation and persistent routing metadata retain their own state.
  */
 
 #pragma once
@@ -27,13 +30,23 @@
 #include "../execution/moe/DeviceMoERebalanceController.h"
 #include "../tensors/TensorKernels.h"
 #include "common/DeviceRowRange.h"
+#include "common/NativeTileCompletion.h"
+#include "common/MoERouterOwnedRows.h"
+#include "common/MoEPrefillProjectionExecution.h"
+#include "common/MoERoutedTransactionScope.h"
+#include "../execution/moe/MoEGroupedIntermediateExchangeABI.h"
+#include "../execution/moe/MoEGroupedPlanDemand.h"
 
 #include <cstdint>
+#include <stdexcept>
 #include <memory>
 #include <vector>
 
 namespace llaminar2
 {
+    class MoEIntermediateShardDescriptorDeclaration;
+    class OriginalM1HiddenQ8Binding;
+    class OriginalM1HiddenQ8ReadView;
 
     /**
      * @brief Routing result from MoE gate computation
@@ -52,7 +65,7 @@ namespace llaminar2
      * @brief Select the sole weight-descriptor authority for one captured MoE
      *        stage.
      *
-     * Routing ids and weights may come from device runtime state in either
+     * Routing ids and weights may come from device runtime state in each
      * mode. This value controls only expert projection descriptors and is
      * immutable graph identity: setup, decode, grouped prefill, and MTP replay
      * must all carry the same selection.
@@ -67,7 +80,48 @@ namespace llaminar2
         /// the mutable runtime placement table. Use this only when captured
         /// graph replay must observe in-place expert ownership/replica changes.
         RuntimePlacementTable = 1,
+
+        /** Original local F fragments read from their authenticated mutable placement bank. */
+        IntermediateShardRuntimePlacementTable = 2,
     };
+
+    /** @brief Immutable stage responsible for publishing selected decode descriptors. */
+    enum class MoEDecodeDescriptorPublisher : uint8_t { ExpertConsumer, Router };
+
+    /**
+     * @brief Demand authority for an explicit one-row route packet.
+     *
+     * PublishDecode preserves the original standalone consumer's publication.
+     * None consumes a packet whose original router/accepted-row transaction
+     * already owns selected/local demand; projection must not publish it again.
+     * The value is immutable launch/capture policy, never a host count mirror.
+     */
+    enum class MoEExplicitRouteDemand : uint8_t { PublishDecode = 0, None = 1 };
+    /** @param demand Exact original packet publication policy. @return Whether this is a closed policy arm. */
+    inline constexpr bool validMoEExplicitRouteDemand(MoEExplicitRouteDemand demand) noexcept
+    { return demand == MoEExplicitRouteDemand::PublishDecode || demand == MoEExplicitRouteDemand::None; }
+
+    /** @param source Captured descriptor authority. @return Whether this is one of the three closed arms. */
+    inline constexpr bool validMoEDecodeDescriptorSource(MoEDecodeDescriptorSource source) noexcept
+    {
+        return source == MoEDecodeDescriptorSource::StaticDescriptorTable ||
+            source == MoEDecodeDescriptorSource::RuntimePlacementTable ||
+            source == MoEDecodeDescriptorSource::IntermediateShardRuntimePlacementTable;
+    }
+
+    /** @param source Captured descriptor authority. @return Whether descriptors come from an acquired runtime bank. */
+    inline constexpr bool moEDecodeUsesRuntimeDescriptors(MoEDecodeDescriptorSource source) noexcept
+    {
+        return source == MoEDecodeDescriptorSource::RuntimePlacementTable ||
+            source == MoEDecodeDescriptorSource::IntermediateShardRuntimePlacementTable;
+    }
+
+    /** @param source Captured descriptor authority. @return The exact movable projection family. */
+    inline constexpr DeviceMoEProjectionSet moEDecodeProjectionSet(MoEDecodeDescriptorSource source) noexcept
+    {
+        return source == MoEDecodeDescriptorSource::IntermediateShardRuntimePlacementTable
+            ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
+    }
 
     /**
      * @brief Arithmetic route selected for one prepared MoE routing graph.
@@ -127,6 +181,7 @@ namespace llaminar2
     {
         ProducerAndConsumer = 0,
         RequiredConsumer = 1,
+        ProducerAndConsumerWithExactK32Sums = 2, ///< Closed ROCm F160 verifier owns the original quantizer's sums.
     };
 
     /**
@@ -155,6 +210,56 @@ namespace llaminar2
         int blocks_per_row_capacity = 0;       ///< Scale blocks available per row.
         bool capture_recorded = false;         ///< Producer is recorded in the active capture.
 
+        /** Original M1 candidate seal; no payload bytes or allocation ledger are duplicated. */
+        std::shared_ptr<const OriginalM1HiddenQ8Binding> original_m1_binding;
+        /**
+         * @brief Require one original fully-active Decode row from this exact graph-local source.
+         * @param source Immutable original FP32 tensor declaration shared by both branches.
+         * @param width Original hidden width, divisible by32.
+         * @return False for conflicting source/geometry or a declaration after publication.
+         */
+        [[nodiscard]] bool requireOriginalM1Consumer(const TensorBase* source,int width) noexcept {
+            if(!source||source_rows||(required_original_m1_source_&&required_original_m1_source_!=source)||
+               !requireConsumerRows(1,width))return false;
+            required_original_m1_source_=source;return true;
+        }
+        /** @return Exact declared source, or null for all original unchanged modes. */
+        const TensorBase* requiredOriginalM1Source() const noexcept{return required_original_m1_source_;}
+        /** @return Exact declared M1 hidden width, excluding allocation capacity. */
+        int requiredOriginalM1Width() const noexcept{return required_original_m1_source_?required_width_:0;}
+        /**
+         * @brief Declare the exact graph-local grouped consumer before planning.
+         * @param rows Immutable physical row extent, not a device live count.
+         * @param width Original FP32 hidden width, divisible by the Q8 block size.
+         * @return False for invalid, conflicting, or post-publication declarations.
+         *
+         * The declaration survives payload revocation. It belongs to this layer
+         * graph only; binding a consumer never changes another graph's program.
+         */
+        [[nodiscard]] bool requireConsumerRows(int rows, int width) noexcept
+        {
+            if (rows <= 0 || width <= 0 || width % 32 != 0 || source_rows)
+                return false;
+            if (required_rows_ != 0)
+                return required_rows_ == rows && required_width_ == width;
+            required_rows_ = rows;
+            required_width_ = width;
+            return true;
+        }
+
+        /** @brief Whether a cold grouped consumer requires original Q8 rows. */
+        [[nodiscard]] bool hasRequiredConsumer() const noexcept
+        {
+            return required_rows_ != 0;
+        }
+
+        /** @brief Check the complete immutable producer geometry. */
+        [[nodiscard]] bool acceptsProducerRows(int rows, int width) const noexcept
+        {
+            return !hasRequiredConsumer() ||
+                   (required_rows_ == rows && required_width_ == width);
+        }
+
         /**
          * @brief Clear payload provenance while preserving the device binding.
          */
@@ -168,6 +273,11 @@ namespace llaminar2
             blocks_per_row_capacity = 0;
             capture_recorded = false;
         }
+
+    private:
+        const TensorBase* required_original_m1_source_=nullptr; ///< Optional immutable candidate declaration, never last-input caching.
+        int required_rows_ = 0; ///< Cold graph capacity; never a live-row mirror.
+        int required_width_ = 0; ///< Exact hidden width of the required consumer.
     };
 
     /**
@@ -380,6 +490,36 @@ namespace llaminar2
             const int *device_effective_seq_len);
 
         /**
+         * @brief Route complete participant-owned prefill rows into one compact packet.
+         * @param hidden Full normalized rows, still needed by each local expert owner.
+         * @param gate_weights Canonical router weights; reuse this kernel's prepared owner.
+         * @param layout Frozen row membership, physical bucket and top-k geometry.
+         * @param d_model Hidden width.
+         * @param num_experts Router output width.
+         * @param normalize_weights Original top-k normalization policy.
+         * @param packet Admitted tensor owning at least layout.packetBytes() bytes.
+         * @param selected_bytes Fabric-owned device uint64 extent, written even when empty.
+         * @param live_rows Canonical device INT32 request length, never downloaded here.
+         * @return True after packet/count publication on the exact execution stream.
+         *
+         * This does not publish complete routes or perform a collective. The graph
+         * must acquire every peer packet then explicitly publish complete selections
+         * before grouping, expert work, or history. Scalar/MTP routing is a separate
+         * arithmetic contract. Unsupported backends reject this GPU-only operation.
+         */
+        virtual bool routeOwnedRowsWithTensors(
+            ITensor *hidden, ITensor *gate_weights,
+            const MoERouterRowPacketLayout &layout, int d_model, int num_experts,
+            bool normalize_weights, ITensor *packet, std::uint64_t *selected_bytes,
+            const std::int32_t *live_rows);
+
+        /** @brief Publish complete route arrays after the explicit counted collective.
+         * @param publication Immutable local/peer packet geometry and acquired device counts.
+         * @return Whether publication was enqueued on this kernel's exact bound stream.
+         * The calling stage owns TransferEngine input acquisition and output publication. */
+        virtual bool publishOwnedRouteRows(const MoERouterRowPublication &publication);
+
+        /**
          * @brief Route MTP verifier rows with grouped serial-row-equivalent math.
          *
          * MTP verifier batches contain a runtime number of logical decode rows,
@@ -487,6 +627,18 @@ namespace llaminar2
         }
 
         /**
+         * @brief Seal the declared ordinary M1 original-hidden publication after original cold resource preparation.
+         * @param hidden Exact declared resident source shared by both branches.
+         * @param rows Fully-active physical row1; counted/grouped modes are outside this candidate.
+         * @return True only after original source/workspace leases and exact stream are authenticated.
+         */
+        virtual bool prepareOriginalM1HiddenQ8Publication(const TensorBase* hidden,DeviceRowRange rows) {
+            (void)hidden;(void)rows;throw std::logic_error("Original M1 hidden Q8 publication is absent from this backend");
+        }
+        /** @brief Validate existing candidate physical bindings; return declaration-stable identity across cold preparation. */
+        virtual std::uint64_t originalM1HiddenQ8BindingSignature() const{return 0;}
+
+        /**
          * @brief Decode one row into the device-resident runtime route table.
          *
          * `absolute_position_ids_device` is the same graph-local position row
@@ -499,6 +651,11 @@ namespace llaminar2
          * alone does not specify whether one participant or every participant
          * executes a selected row. Fully replicated local routing must preserve
          * every locally resident route and must never apply LLEP assignment.
+         *
+         * @param active_row_count_device Optional immutable-address device INT32 count
+         * for this physical row. Zero publishes invalid IDs and zero weights without
+         * histogram demand; one retains the exact installed arithmetic. Any other
+         * value is fatal. The pointer is retained in captured launch identity.
          */
         virtual bool decodeRouteSelect(
             DeviceMoELayerRuntime *runtime_layer,
@@ -509,7 +666,8 @@ namespace llaminar2
             bool write_legacy_outputs,
             bool update_runtime_histogram,
             const int32_t *absolute_position_ids_device,
-            RoutedExpertRowExecutionPolicy row_execution_policy)
+            RoutedExpertRowExecutionPolicy row_execution_policy,
+            const int32_t *active_row_count_device = nullptr)
         {
             (void)runtime_layer;
             (void)hidden;
@@ -524,13 +682,16 @@ namespace llaminar2
             (void)update_runtime_histogram;
             (void)absolute_position_ids_device;
             (void)row_execution_policy;
+            (void)active_row_count_device;
             return false;
         }
 
         /// Decode-only runtime-table routing path with graph-capturable
         /// ready-wave rebalance apply piggybacked into the existing route
         /// kernel launch. Implementations must not launch a separate apply
-        /// kernel for this method.
+        /// kernel for this method. The optional device count has the same
+        /// live/empty/fatal contract as decodeRouteSelect and remains part of
+        /// the retained launch; empty rows publish no demand.
         virtual bool decodeRouteSelectWithReadyRebalanceApply(
             DeviceMoELayerRuntime *runtime_layers,
             DeviceMoELayerRuntime *runtime_layer,
@@ -551,7 +712,8 @@ namespace llaminar2
             int rebalance_target_layer,
             uint32_t rebalance_command_buffer_count,
             const int32_t *absolute_position_ids_device,
-            RoutedExpertRowExecutionPolicy row_execution_policy)
+            RoutedExpertRowExecutionPolicy row_execution_policy,
+            const int32_t *active_row_count_device = nullptr)
         {
             (void)runtime_layers;
             (void)runtime_layer;
@@ -577,6 +739,7 @@ namespace llaminar2
             (void)rebalance_command_buffer_count;
             (void)absolute_position_ids_device;
             (void)row_execution_policy;
+            (void)active_row_count_device;
             return false;
         }
 
@@ -692,7 +855,7 @@ namespace llaminar2
          * @brief Grouped decode path for routed expert down projections.
          *
          * Implementations may consume per-active-expert gate/up scratch tensors,
-         * native-VNNI down-weight descriptors, and routing weights to produce the
+         * native-quantised down-weight descriptors, and routing weights to produce the
          * final weighted MoE output in routing order. The default returns false so
          * compute stages can fall back to the established per-expert path.
          */
@@ -701,7 +864,7 @@ namespace llaminar2
             ITensor *const *up_tensors,
             const int *expert_ids,
             const float *expert_weights,
-            const DeviceNativeVNNIMatrixDesc *down_descs,
+            const DeviceNativeQuantisedMatrixDesc *down_descs,
             int num_active,
             ITensor *output,
             int d_model,
@@ -734,21 +897,25 @@ namespace llaminar2
          * @param d_model Down-projection row count.
          * @param intermediate Down-projection reduction width.
          * @param descriptor_source Immutable graph-selected descriptor authority.
+         * @param original_family Closed original GPU fragment source; only exact Source2 tables
+         *        may use this authority to admit an all-empty initial descriptor image.
          * @return Persistent backend table id, or -1 on contract failure.
          */
         virtual int uploadGroupedExpertDownDescriptorTable(
-            const DeviceNativeVNNIMatrixDesc *down_descs,
+            const DeviceNativeQuantisedMatrixDesc *down_descs,
             int num_experts,
             int d_model,
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
-                MoEDecodeDescriptorSource::StaticDescriptorTable)
+                MoEDecodeDescriptorSource::StaticDescriptorTable,
+            const MoEIntermediateShardDescriptorDeclaration *original_family = nullptr)
         {
             (void)down_descs;
             (void)num_experts;
             (void)d_model;
             (void)intermediate;
             (void)descriptor_source;
+            (void)original_family;
             return -1;
         }
 
@@ -767,16 +934,19 @@ namespace llaminar2
          * @param d_model Gate/up reduction width.
          * @param intermediate Gate/up row count.
          * @param descriptor_source Immutable graph-selected descriptor authority.
+         * @param original_family Closed original GPU fragment source; only exact Source2 tables
+         *        may use this authority to admit an all-empty initial descriptor image.
          * @return Persistent backend table id, or -1 on contract failure.
          */
         virtual int uploadGroupedExpertGateUpDescriptorTables(
-            const DeviceNativeVNNIMatrixDesc *gate_descs,
-            const DeviceNativeVNNIMatrixDesc *up_descs,
+            const DeviceNativeQuantisedMatrixDesc *gate_descs,
+            const DeviceNativeQuantisedMatrixDesc *up_descs,
             int num_experts,
             int d_model,
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
-                MoEDecodeDescriptorSource::StaticDescriptorTable)
+                MoEDecodeDescriptorSource::StaticDescriptorTable,
+            const MoEIntermediateShardDescriptorDeclaration *original_family = nullptr)
         {
             (void)gate_descs;
             (void)up_descs;
@@ -784,6 +954,7 @@ namespace llaminar2
             (void)d_model;
             (void)intermediate;
             (void)descriptor_source;
+            (void)original_family;
             return -1;
         }
 
@@ -793,21 +964,28 @@ namespace llaminar2
          * Blank entries represent experts not resident on this participant.
          * Every non-blank entry uses @p weight_format and exact row-major
          * geometry. The returned id occupies the same typed table namespace as
-         * NativeVNNI tables so captured callers cannot accidentally combine
-         * descriptor families.
+         * NativeQuantised tables so captured callers cannot accidentally combine
+         * descriptor families. The descriptor-source arm is complete capture
+         * identity; fragment tables require their authenticated runtime bank.
+         * @param original_family Closed original GPU source proof. Only exact Source2 tables
+         * may use it to admit an all-empty image with the declared fixed source precision.
          */
         virtual int uploadGroupedExpertFloatingDownDescriptorTable(
             const DeviceMoEFloatingMatrixDesc *down_descs,
             DeviceMoEWeightFormat weight_format,
             int num_experts,
             int d_model,
-            int intermediate)
+            int intermediate,
+            MoEDecodeDescriptorSource descriptor_source = MoEDecodeDescriptorSource::StaticDescriptorTable,
+            const MoEIntermediateShardDescriptorDeclaration *original_family = nullptr)
         {
             (void)down_descs;
             (void)weight_format;
             (void)num_experts;
             (void)d_model;
             (void)intermediate;
+            (void)descriptor_source;
+            (void)original_family;
             return -1;
         }
 
@@ -815,7 +993,10 @@ namespace llaminar2
          * @brief Publish persistent contiguous-floating gate/up tables.
          *
          * Gate and up entries must be blank together or form a complete pair
-         * with the same @p weight_format and projection geometry.
+         * with the same @p weight_format and projection geometry. The captured
+         * descriptor-source arm distinguishes original local F fragments.
+         * @param original_family Closed original GPU source proof. Only exact Source2 tables
+         * may use it to admit an all-empty image with the declared fixed source precision.
          */
         virtual int uploadGroupedExpertFloatingGateUpDescriptorTables(
             const DeviceMoEFloatingMatrixDesc *gate_descs,
@@ -823,7 +1004,9 @@ namespace llaminar2
             DeviceMoEWeightFormat weight_format,
             int num_experts,
             int d_model,
-            int intermediate)
+            int intermediate,
+            MoEDecodeDescriptorSource descriptor_source = MoEDecodeDescriptorSource::StaticDescriptorTable,
+            const MoEIntermediateShardDescriptorDeclaration *original_family = nullptr)
         {
             (void)gate_descs;
             (void)up_descs;
@@ -831,6 +1014,8 @@ namespace llaminar2
             (void)num_experts;
             (void)d_model;
             (void)intermediate;
+            (void)descriptor_source;
+            (void)original_family;
             return -1;
         }
 
@@ -844,7 +1029,7 @@ namespace llaminar2
          */
         virtual bool updateGroupedExpertDownDescriptorTable(
             int descriptor_table_id,
-            const DeviceNativeVNNIMatrixDesc *down_descs,
+            const DeviceNativeQuantisedMatrixDesc *down_descs,
             int num_experts,
             int d_model,
             int intermediate)
@@ -866,8 +1051,8 @@ namespace llaminar2
          */
         virtual bool updateGroupedExpertGateUpDescriptorTables(
             int descriptor_table_id,
-            const DeviceNativeVNNIMatrixDesc *gate_descs,
-            const DeviceNativeVNNIMatrixDesc *up_descs,
+            const DeviceNativeQuantisedMatrixDesc *gate_descs,
+            const DeviceNativeQuantisedMatrixDesc *up_descs,
             int num_experts,
             int d_model,
             int intermediate)
@@ -1126,6 +1311,8 @@ namespace llaminar2
          * @param descriptor_source Select immutable setup descriptors or the
          *        mutable runtime placement bank. Runtime placement requires a
          *        non-null @p runtime_layer and forbids a host ownership mask.
+         * @param demand Selected/local demand publication policy; None is required
+         *        when the original router or accepted-row transaction already owns it.
          * @return true after the output write has been published on the exact
          *         producer stream; false on any contract or launch failure.
          */
@@ -1143,7 +1330,8 @@ namespace llaminar2
             ITensor *canonical_route_contributions = nullptr,
             DeviceMoELayerRuntime *runtime_layer = nullptr,
             MoEDecodeDescriptorSource descriptor_source =
-                MoEDecodeDescriptorSource::StaticDescriptorTable)
+                MoEDecodeDescriptorSource::StaticDescriptorTable,
+            MoEExplicitRouteDemand demand = MoEExplicitRouteDemand::PublishDecode)
         {
             (void)input;
             (void)routing_indices;
@@ -1158,6 +1346,7 @@ namespace llaminar2
             (void)canonical_route_contributions;
             (void)runtime_layer;
             (void)descriptor_source;
+            (void)demand;
             return false;
         }
 
@@ -1221,6 +1410,83 @@ namespace llaminar2
         }
 
         /**
+         * @brief Freeze the ordinary M1 gate/up publication policy on its original table owner.
+         * @param table Exact already-prepared gate/up descriptor table.
+         * @param top_k Fixed original route capacity, never a live count readback.
+         * @param policy Declared staged or nonblocking last-producer publication.
+         * @return Complete prepared physical signature; zero denotes explicit Staged policy.
+         * @throws std::logic_error If the selected backend/mode is unsupported or storage changed.
+         * @note Cold preparation alone may initialize counters. Captured work
+         * performs no allocation, transfer, host observation or clearing launch.
+         */
+        virtual std::uint64_t prepareGateUpPublication(int table,int top_k,MoEGateUpPublicationPolicy policy)
+        {
+            (void)table;(void)top_k;
+            if(policy!=MoEGateUpPublicationPolicy::Staged)
+                throw std::logic_error("Selected backend has no native last-producer gate/up implementation");
+            return 0;
+        }
+        /**
+         * @brief Validate original retained counter/table storage before a native replay.
+         * @param table Original prepared gate/up descriptor table.
+         * @param top_k Original immutable route capacity.
+         * @return Sealed physical signature; zero means this table is explicitly Staged.
+         * @throws std::logic_error For stale owner, stream, generation, pointer or geometry.
+         * @note Performs no device query, allocation or live counter readback.
+         */
+        virtual std::uint64_t gateUpPublicationSignature(int table,int top_k) const
+        {(void)table;(void)top_k;return 0;}
+
+        /**
+         * @brief Admit original native M1 down/weighted-route/slot-fold completion cold.
+         * @param table Original prepared down descriptor table, never a replacement descriptor family.
+         * @param top_k Fixed original selected route extent including invalid slot obligations.
+         * @param policy Explicit staged or two-level nonblocking publication.
+         * @return Complete retained physical signature; zero for Staged.
+         * @throws std::logic_error For unsupported backend/mode or changed storage.
+         * @note No hot allocation/readback/reset launch; setup metadata completes before capture.
+         */
+        virtual std::uint64_t prepareDownPublication(int table,int top_k,MoEDownPublicationPolicy policy)
+        {
+            (void)table;(void)top_k;
+            if(policy!=MoEDownPublicationPolicy::Staged)
+                throw std::logic_error("Selected backend has no native last-producer down/route implementation");
+            return 0;
+        }
+        /**
+         * @brief Validate original counter/descriptor/scratch ownership before retained submission.
+         * @param table Original prepared down table.
+         * @param top_k Original immutable route extent.
+         * @return Sealed signature, or zero for explicit Staged; no device query or live readback.
+         * @throws std::logic_error For changed owner/generation/stream/source/physical pointers.
+         */
+        virtual std::uint64_t downPublicationSignature(int table,int top_k) const
+        {(void)table;(void)top_k;return 0;}
+
+        /**
+         * @brief Select descriptor publication for an authenticated paired decode graph.
+         * @param runtime_layer Original device-owned placement/routing state.
+         * @param gateup_table Original prepared local-fragment gate/up table handle.
+         * @param down_table Original prepared local-fragment down table handle.
+         * @param top_k Exact selected-slot count retained in both graph stages.
+         * @return Backend's economical publication site, frozen before capture.
+         * @throws std::logic_error For an invalid or changed prepared binding.
+         *
+         * Only the local-fragment graph builder calls this after proving that
+         * its ordinary router and consumer share this kernel, runtime, stream
+         * and a directed dependency. Prepared-service packets and routers that
+         * apply rebalance commands retain their independent publication.
+         * CPU/CUDA currently retain their measured separate publication policy.
+         * No mutable placement, descriptor values or live counts are mirrored.
+         */
+        virtual MoEDecodeDescriptorPublisher preparePairedRouterDecodeDescriptors(
+            DeviceMoELayerRuntime *runtime_layer, int gateup_table, int down_table, int top_k)
+        {
+            (void)runtime_layer; (void)gateup_table; (void)down_table; (void)top_k;
+            return MoEDecodeDescriptorPublisher::ExpertConsumer;
+        }
+
+        /**
          * @brief Prepare immutable backend state for fixed-table grouped decode capture.
          *
          * Shared-expert decode uses fixed host-known expert metadata but device-
@@ -1263,8 +1529,10 @@ namespace llaminar2
          * quantization, and down projection into one graph-capturable launch
          * sequence. When @p canonical_route_contributions is supplied, it is
          * the sole publication target; @p output belongs to the later
-         * canonical reducer and may not yet have device storage. The producer
-         * must not require, allocate, read, or write that inactive target. The
+         * canonical reducer and may be absent. A declared dual-publication
+         * policy requires both destinations. When an intermediate-shard
+         * cohort owns the router multiply, each participant publishes raw
+         * expert rows and the cohort applies the original factors once. The
          * default returns false so existing backends keep the established
          * gate/up plus down path.
          */
@@ -1279,7 +1547,8 @@ namespace llaminar2
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
                 MoEDecodeDescriptorSource::RuntimePlacementTable,
-            ITensor *canonical_route_contributions = nullptr)
+            ITensor *canonical_route_contributions = nullptr,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection)
         {
             (void)runtime_layer;
             (void)input;
@@ -1291,6 +1560,7 @@ namespace llaminar2
             (void)intermediate;
             (void)descriptor_source;
             (void)canonical_route_contributions;
+            (void)weighting;
             return false;
         }
 
@@ -1650,6 +1920,23 @@ namespace llaminar2
          * heterogeneous return stages later in the captured graph.
          */
         virtual bool foldNodeLocalCanonicalRoutes(
+            const MoEKernelLaunchContext &launch,
+            const MoENodeLocalRouteConsumeLaunch &consumption)
+        {
+            (void)launch;
+            (void)consumption;
+            return false;
+        }
+
+        /**
+         * @brief Acquire, validate, directly fold, and acknowledge single-row
+         *        node-local canonical peer routes in one graph node.
+         *
+         * Preserves exact protocol validation, deterministic route order, and
+         * system-release acknowledgement while avoiding intermediate staging
+         * VRAM traffic and multi-kernel PCIe control round trips.
+         */
+        virtual bool consumeSingleRowNodeLocalCanonicalRoutes(
             const MoEKernelLaunchContext &launch,
             const MoENodeLocalRouteConsumeLaunch &consumption)
         {
@@ -2466,8 +2753,9 @@ namespace llaminar2
          * ticket. Source-side pack errors and destination-side unpack errors
          * are published as one transfer-wave status so the graph controller can
          * fail the wave before apply observes incomplete payloads. Sampling
-         * `controller_state->active_wave` here is forbidden because planning may
-         * already have advanced that cursor for the next overlapped transaction.
+         * the live controller cursor here is forbidden because planning may
+         * already have advanced it for the next overlapped transaction.
+         * @param arrival_scratch Participant-local retired claim scratch, exclusive through unpack completion.
          */
         virtual bool unpackDeviceRebalanceCollectivePayloads(
             const MoEKernelLaunchContext &launch,
@@ -2482,7 +2770,7 @@ namespace llaminar2
             uint32_t local_transfer_slot_count,
             const DeviceMoERebalanceConfig &config,
             DeviceMoERebalanceApplyStatus *status,
-            DeviceMoERebalanceGraphControllerState *controller_state = nullptr,
+            DeviceMoERebalanceArrivalScratch *arrival_scratch,
             uint32_t command_buffer_count = 1)
         {
             (void)launch;
@@ -2497,7 +2785,7 @@ namespace llaminar2
             (void)local_transfer_slot_count;
             (void)config;
             (void)status;
-            (void)controller_state;
+            (void)arrival_scratch;
             (void)command_buffer_count;
             return false;
         }
@@ -2751,6 +3039,15 @@ namespace llaminar2
          * compact descriptor materialization, and stable active-expert ids as
          * one stream-ordered transaction. Implementations may mode-shift by
          * geometry, but the method must publish every product before returning.
+         *
+         * @param demand Exact history effect: ordinary prefill, retained final
+         * assignments for accepted MTP rows, or none. Decode routing already
+         * counts its own rows; static and predictor work must not count demand.
+         * @param expected_projections Immutable payload contract authenticated by
+         * the runtime table's fixed-down binding. Both owner filtering and
+         * descriptor publication must require this exact set. A gate/up pair
+         * is never accepted implicitly as an incomplete whole expert; its down
+         * columns remain in the separate model-lifetime descriptor table.
          */
         virtual bool publishCompleteGroupedPrefillPlanFromRouter(
             DeviceMoELayerRuntime *runtime_layer,
@@ -2761,7 +3058,8 @@ namespace llaminar2
             int gateup_desc_table_id,
             int down_desc_table_id,
             bool filter_to_local_runtime_experts,
-            bool retain_routes_for_deferred_commit = false)
+            MoEGroupedPlanDemand demand = MoEGroupedPlanDemand::OrdinaryPrefill,
+            DeviceMoEProjectionSet expected_projections = DeviceMoEProjectionSet::CompleteExpert)
         {
             (void)runtime_layer;
             (void)routing_indices;
@@ -2773,7 +3071,8 @@ namespace llaminar2
             (void)gateup_desc_table_id;
             (void)down_desc_table_id;
             (void)filter_to_local_runtime_experts;
-            (void)retain_routes_for_deferred_commit;
+            (void)demand;
+            (void)expected_projections;
             return false;
         }
 
@@ -2785,6 +3084,11 @@ namespace llaminar2
          * rows, inverse map, compact descriptor tables, active ids, and optional
          * deferred verifier ledger consumed by the following grouped compute.
          * No host observation or separate descriptor side effect is permitted.
+         *
+         * @param demand Serial-visible history boundary, independent of whether
+         * the compute plan itself contains one row or multiple rows.
+         * @param expected_projections Exact movable payload selected by the
+         * fixed graph binding, never inferred from a missing down pointer.
          */
         virtual bool publishCompleteGroupedPrefillPlanFromRuntimeAssignments(
             DeviceMoELayerRuntime *runtime_layer,
@@ -2794,7 +3098,8 @@ namespace llaminar2
             int top_k,
             int gateup_desc_table_id,
             int down_desc_table_id,
-            bool retain_routes_for_deferred_commit = false)
+            MoEGroupedPlanDemand demand = MoEGroupedPlanDemand::OrdinaryPrefill,
+            DeviceMoEProjectionSet expected_projections = DeviceMoEProjectionSet::CompleteExpert)
         {
             (void)runtime_layer;
             (void)current_tokens;
@@ -2803,7 +3108,8 @@ namespace llaminar2
             (void)top_k;
             (void)gateup_desc_table_id;
             (void)down_desc_table_id;
-            (void)retain_routes_for_deferred_commit;
+            (void)demand;
+            (void)expected_projections;
             return false;
         }
 
@@ -2851,6 +3157,53 @@ namespace llaminar2
         {
             (void)launch;
             (void)runtime_layer;
+            (void)accepted_state_counts_device;
+            (void)publication_ok_flags_device;
+            (void)request_count;
+            (void)rows_per_request;
+            (void)total_rows;
+            (void)num_experts;
+            (void)top_k;
+            return false;
+        }
+
+        /**
+         * @brief Commit accepted grouped-verifier rows across a contiguous layer range in one launch.
+         *
+         * All @p layer_count entries starting at @p runtime_layers with byte stride
+         * @p layer_stride_bytes execute concurrently in a single 2D launch so
+         * accepted-state publication avoids per-layer launch serialization.
+         *
+         * @param launch Explicit producer stream and persistent workspace.
+         * @param runtime_layers First contiguous device-resident per-layer runtime.
+         * @param layer_count Number of contiguous layers to commit (>= 1).
+         * @param layer_stride_bytes Byte stride between consecutive layer runtimes.
+         * @param accepted_state_counts_device Per-request committed row counts.
+         * @param publication_ok_flags_device Per-request metadata validity flags.
+         * @param request_count Number of active request rows.
+         * @param rows_per_request Physical padded verifier rows per request.
+         * @param total_rows Total physical rows represented by routing scratch.
+         * @param num_experts Number of routed experts per layer.
+         * @param top_k Number of route slots per physical row.
+         * @return true when the batched commit kernel was enqueued successfully.
+         */
+        virtual bool commitGroupedVerifierHistogramsBatch(
+            const MoEKernelLaunchContext &launch,
+            DeviceMoELayerRuntime *runtime_layers,
+            int layer_count,
+            size_t layer_stride_bytes,
+            const int32_t *accepted_state_counts_device,
+            const int32_t *publication_ok_flags_device,
+            int request_count,
+            int rows_per_request,
+            int total_rows,
+            int num_experts,
+            int top_k)
+        {
+            (void)launch;
+            (void)runtime_layers;
+            (void)layer_count;
+            (void)layer_stride_bytes;
             (void)accepted_state_counts_device;
             (void)publication_ok_flags_device;
             (void)request_count;
@@ -3102,12 +3455,140 @@ namespace llaminar2
          * borrowed from the same controller as the surrounding verifier.
          *
          * @param rows Physical capacity with fixed or device-owned live rows.
+         * @param kind Explicit execution purpose; only counted original verifier rows qualify measured selection.
          * @return Whether the native backend published the group on its exact stream.
          */
-        virtual bool prepareSharedExpertPrefillGroup(DeviceRowRange rows)
+        virtual bool prepareSharedExpertPrefillGroup(DeviceRowRange rows,
+            MoESharedExpertGroupKind kind = MoESharedExpertGroupKind::Ordinary)
         {
             (void)rows;
+            (void)kind;
             return false;
+        }
+
+        /**
+         * @brief Publish this participant's existing SwiGLU representation for an explicit collective.
+         * @param layout Exact source encoding, intermediate width, route extent and domain width.
+         * @param route_participants Device-owned original-slot assignment in communicator coordinates.
+         * @param packet Arena-owned output covering one packetBytes() prefix.
+         * @param participant This graph's coordinate in that same communicator.
+         * @return True after packing on the bound non-default stream; false for incomplete bindings.
+         *
+         * The preceding gate/up phase and this call use the same kernel/workspace.
+         * Packing must precede any consumer regrouping, which overwrites the
+         * producer inverse map. No tensor format conversion or collective occurs.
+         */
+        virtual bool exportGroupedPrefillIntermediates(
+            const MoEGroupedIntermediateLayout &layout,
+            const std::int32_t *route_participants, ITensor *packet, int participant)
+        {
+            (void)layout; (void)route_participants; (void)packet; (void)participant;
+            return false;
+        }
+
+        /**
+         * @brief Import completed participant packets into the fixed-down consumer's grouping.
+         * @param layout The producer's identical immutable packet geometry.
+         * @param route_participants Original device-owned assignments, unchanged by local regrouping.
+         * @param packets Arena-owned participant-major native-allgather result.
+         * @return True after exact-byte materialization on the bound stream.
+         *
+         * The graph first calls prepareExpertGroupsAsync() with the ORIGINAL
+         * router tensors, not the owner-filtered runtime weights. That complete
+         * grouping reuses this kernel's scratch after export has finished. The
+         * immutable fixed-down phase then consumes it without a second workspace,
+         * quantization boundary, placement authority, or host observation.
+         */
+        virtual bool importGroupedPrefillIntermediates(
+            const MoEGroupedIntermediateLayout &layout,
+            const std::int32_t *route_participants, ITensor *packets)
+        {
+            (void)layout; (void)route_participants; (void)packets;
+            return false;
+        }
+
+        /**
+         * @brief Publish only live producer-grouped rows and their device-owned byte extent.
+         * @param layout Frozen activation encoding, width, route capacity and participant count.
+         * @param runtime Immutable addresses/geometry of the published runtime grouping, not a live host mirror.
+         * @param packet Admitted output with compactCapacityBytes() available; unused tail is untouched.
+         * @param packet_bytes Aligned device uint64 output retained by the captured transfer binding.
+         * @return True after packing on the bound stream, false for an incomplete binding.
+         *
+         * The preceding gate/up phase owns the expert offsets, counts and inverse
+         * map. This method reads those same values; it does not count routes again,
+         * synchronize, clear capacity, change precision or initiate communication.
+         * The graph must retain packet/count storage and order export before any
+         * regrouping. TransferEngine freezes the published count at acquisition.
+         */
+        virtual bool exportCompactGroupedPrefillIntermediates(
+            const MoEGroupedIntermediateLayout &layout,
+            const DeviceMoELayerRuntime &runtime, ITensor *packet,
+            std::uint64_t *packet_bytes)
+        {
+            (void)layout; (void)runtime; (void)packet; (void)packet_bytes;
+            return false;
+        }
+
+        /**
+         * @brief Import one producer's authenticated compact packet without touching capacity holes.
+         * @param layout Identical immutable producer geometry.
+         * @param route_participants Original runtime assignments, unchanged by consumer regrouping.
+         * @param packet Canonical arena storage owner of the producer packet or receive bank.
+         * @param packet_byte_offset Aligned packet start within that owner, checked against its capacity.
+         * @param packet_bytes Device extent acquired by TransferEngine (local producers use their output).
+         * @param participant The producer coordinate authenticated by that channel binding.
+         * @return True after exact-bit import into this kernel's complete grouping.
+         *
+         * Prepare the consumer grouping from the original router inputs once,
+         * then import each producer, including the local packet, before down
+         * projection. The count, route IDs and owners are validated on device.
+         * Empty publications execute the same captured path and read no payload.
+         * Offsets preserve the arena owner's capture/coherence identity; a new
+         * tensor view must not invent a second publication for the same bytes.
+         */
+        virtual bool importCompactGroupedPrefillIntermediates(
+            const MoEGroupedIntermediateLayout &layout,
+            const std::int32_t *route_participants, ITensor *packet,
+            std::size_t packet_byte_offset, const std::uint64_t *packet_bytes, int participant)
+        {
+            (void)layout; (void)route_participants; (void)packet; (void)packet_byte_offset;
+            (void)packet_bytes; (void)participant;
+            return false;
+        }
+
+        /**
+         * @brief Group and execute one original static, unmasked routed transaction.
+         * @param launch Exact stage-owned stream and persistent workspace.
+         * @param routing_indices Original route IDs, consumed only on device.
+         * @param routing_weights Original route probabilities.
+         * @param hidden Original token-row activations.
+         * @param output Ordered token output unless contributions owns publication.
+         * @param gateup_desc_table_id Original gate/up descriptor table.
+         * @param down_desc_table_id Original down descriptor table.
+         * @param seq_len Physical token extent, not a downloaded live count.
+         * @param d_model Full hidden width.
+         * @param intermediate Full expert intermediate width.
+         * @param num_experts Original expert count.
+         * @param top_k Routes per token.
+         * @param contributions Optional canonical route publication target.
+         * @return Whether both grouping and complete projection were submitted.
+         * @note Masked, runtime and separately scheduled projection phases use
+         * their own existing APIs; they cannot borrow this complete identity.
+         */
+        bool executeStaticRoutedPrefillTransaction(
+            const MoEKernelLaunchContext &launch, ITensor *routing_indices, ITensor *routing_weights,
+            ITensor *hidden, ITensor *output, int gateup_desc_table_id, int down_desc_table_id,
+            int seq_len, int d_model, int intermediate, int num_experts, int top_k,
+            ITensor *contributions = nullptr)
+        {
+            const ScopedMoERoutedTransaction original(MoERoutedTransactionBinding{
+                this, routing_indices, routing_weights, hidden, output, contributions,
+                gateup_desc_table_id, down_desc_table_id, seq_len, d_model, intermediate,
+                num_experts, top_k, launch.stream, launch.workspace});
+            return prepareExpertGroupsAsync(routing_indices, routing_weights, seq_len, num_experts, top_k) &&
+                executeGroupedPrefillPipeline(hidden, output, gateup_desc_table_id, down_desc_table_id,
+                    seq_len, d_model, intermediate, num_experts, top_k, contributions);
         }
 
         /**
@@ -3127,7 +3608,6 @@ namespace llaminar2
          *        @p canonical_route_contributions is null; otherwise it is a
          *        later reducer target that may not yet have device storage.
          * @param gate_desc_table_id  Descriptor table ID for gate weights
-         * @param up_desc_table_id    Descriptor table ID for up weights (same table)
          * @param down_desc_table_id  Descriptor table ID for down weights
          * @param seq_len        Number of tokens in the sequence
          * @param d_model        Model dimension
@@ -3140,12 +3620,112 @@ namespace llaminar2
          *        @p output.
          * @return true on success
          */
-        virtual bool executeGroupedPrefillPipeline(
+        bool executeGroupedPrefillPipeline(
             ITensor *hidden, ITensor *output,
             int gateup_desc_table_id,
             int down_desc_table_id,
             int seq_len, int d_model, int intermediate,
             int num_experts, int top_k,
+            ITensor *canonical_route_contributions = nullptr)
+        {
+            if (d_model <= 0)
+                return false;
+            return executeGroupedPrefillProjection(
+                hidden, output, gateup_desc_table_id, down_desc_table_id,
+                seq_len, d_model, intermediate, num_experts, top_k,
+                MoEPrefillProjectionExecution::complete(d_model),
+                canonical_route_contributions);
+        }
+
+        /**
+         * @brief Materialize an immutable owner gate/up launch intent during existing cold graph preparation.
+         * @param gateup_desc_table_id Original instance-owned descriptor table.
+         * @param physical_rows Frozen physical token-row count, never a live GPU count.
+         * @param expected_intent Pure declaration identity resolved before graph-cache identity.
+         * @return Exactly the validated intent, or zero for the unchanged default/unselected policy.
+         * @throws std::logic_error If an explicit intent is unsupported or cannot be bound before capture.
+         * @note Default backends perform no work and cannot silently accept a nonzero foreign intent.
+         */
+        virtual std::uint64_t prepareOwnerGateUpCaptureBinding(int gateup_desc_table_id, int physical_rows,
+                                                              std::uint64_t expected_intent)
+        {
+            (void)gateup_desc_table_id; (void)physical_rows;
+            if (expected_intent) throw std::logic_error("backend cannot materialize the explicit owner gate/up launch intent");
+            return 0;
+        }
+
+        /**
+         * @brief Inspect already-bound immutable owner capture identity without native calls or preparation.
+         * @param gateup_desc_table_id Original instance-owned descriptor table.
+         * @param physical_rows Frozen physical rows of this graph.
+         * @return Previously prepared identity, or zero for default/unselected policy.
+         * @throws std::logic_error For a stale/incomplete table binding.
+         * @note Unbound component tables return zero. Graphs must validate their
+         *       declaration with requireOwnerGateUpCaptureBinding; this is host
+         *       metadata, never a GPU/replay observation or resource ledger.
+         */
+        [[nodiscard]] virtual std::uint64_t ownerGateUpCaptureBindingSignature(int gateup_desc_table_id,
+                                                                              int physical_rows) const
+        { (void)gateup_desc_table_id; (void)physical_rows; return 0; }
+
+        /**
+         * @brief Require the graph's declared immutable owner policy before publication or execution.
+         * @param gateup_desc_table_id Original prepared table, never a substituted representative.
+         * @param physical_rows Frozen physical graph rows.
+         * @param expected_intent Graph declaration's nonzero explicit intent, or original unbound zero.
+         * @throws std::logic_error For an absent, foreign or stale declared binding.
+         * @note Pure host validation shared by real graph stages and focused no-enqueue regressions.
+         *       Zero is the original component policy, never a replacement for a declared nonzero graph intent.
+         */
+        void requireOwnerGateUpCaptureBinding(int gateup_desc_table_id, int physical_rows,
+                                              std::uint64_t expected_intent) const
+        {
+            if (ownerGateUpCaptureBindingSignature(gateup_desc_table_id, physical_rows) != expected_intent)
+                throw std::logic_error("owner gate/up binding does not match the graph's immutable declared intent");
+        }
+
+        /**
+         * @brief Enqueue one typed projection phase using the ordinary pipeline.
+         *
+         * Complete execution is the same operation used by the convenience
+         * wrapper above, not a second numerical implementation. Gate/up owns
+         * only intermediate workspace and therefore requires no output tensor.
+         * Down consumes already-published intermediate rows and requires no
+         * hidden tensor. Its descriptor N and output stride use columnCount(),
+         * while every arithmetic-policy key retains modelColumns().
+         *
+         * Grouping and intermediate storage belong to this graph-local kernel's
+         * existing workspace. An explicit graph edge must retain each producer
+         * until its consumer has completed; this call adds neither transport nor
+         * a second placement authority. Descriptor IDs describe the same source
+         * family in every phase, including phases that do not read their weights.
+         * Down output storage may contain arbitrary prior bytes. Its checked
+         * token/route extent must fit before enqueue; successful writers define
+         * every consumed slot, including absent-route zeros, before publishing
+         * the exact-stream completion event. Unused allocation capacity remains
+         * unspecified. Gate/up cannot publish or require this down output.
+         *
+         * @param hidden FP32 input [seq_len, d_model], required only for gate/up.
+         * @param output FP32 [seq_len, columnCount()] down result, unless canonical output is supplied.
+         * @param gateup_desc_table_id Prepared gate/up descriptor family and source geometry.
+         * @param down_desc_table_id Prepared down descriptor family and physical column interval.
+         * @param seq_len Captured token-row extent.
+         * @param d_model Original, unsliced model width.
+         * @param intermediate Complete expert intermediate width; never sharded over K.
+         * @param num_experts Logical expert count in both descriptor tables.
+         * @param top_k Router slots per token.
+         * @param execution Immutable phase and original/sliced column geometry.
+         * @param canonical_route_contributions Optional FP32 [seq_len, top_k, columnCount()] output;
+         *        when present, down does not inspect or write output.
+         * @return Whether the declared backend transaction was enqueued.
+         */
+        virtual bool executeGroupedPrefillProjection(
+            ITensor *hidden, ITensor *output,
+            int gateup_desc_table_id,
+            int down_desc_table_id,
+            int seq_len, int d_model, int intermediate,
+            int num_experts, int top_k,
+            const MoEPrefillProjectionExecution &execution,
             ITensor *canonical_route_contributions = nullptr)
         {
             (void)hidden;
@@ -3157,6 +3737,7 @@ namespace llaminar2
             (void)intermediate;
             (void)num_experts;
             (void)top_k;
+            (void)execution;
             (void)canonical_route_contributions;
             return false;
         }
@@ -3175,7 +3756,7 @@ namespace llaminar2
          * @p output belongs to the later canonical reducer and may not yet
          * have device storage.
          */
-        virtual bool executeGroupedPrefillPipelineFromPublishedRuntimePlan(
+        bool executeGroupedPrefillPipelineFromPublishedRuntimePlan(
             DeviceMoELayerRuntime *device_runtime_layer,
             const DeviceMoELayerRuntime &runtime_host_layer,
             ITensor *hidden, ITensor *output,
@@ -3183,6 +3764,54 @@ namespace llaminar2
             int down_desc_table_id,
             int seq_len, int d_model, int intermediate,
             int num_experts, int top_k,
+            ITensor *canonical_route_contributions = nullptr)
+        {
+            if (d_model <= 0)
+                return false;
+            return executeGroupedPrefillProjectionFromPublishedRuntimePlan(
+                device_runtime_layer, runtime_host_layer, hidden, output,
+                gateup_desc_table_id, down_desc_table_id,
+                seq_len, d_model, intermediate, num_experts, top_k,
+                MoEPrefillProjectionExecution::complete(d_model),
+                canonical_route_contributions);
+        }
+
+        /**
+         * @brief Enqueue a projection phase from the existing published route plan.
+         *
+         * Runtime descriptor banks remain the sole movable-weight authority.
+         * The host layer is a borrow of immutable scratch addresses, never a
+         * snapshot of live device counts or ownership. Publication and phase
+         * geometry follow executeGroupedPrefillProjection(); an explicit graph
+         * collective, not this compute operation, exchanges intermediates.
+         * Runtime placement owns complete down matrices, not immutable column
+         * slices. A sliced down consumer must use the static descriptor entry
+         * point and its fixed-down bank; this method rejects sliced down work.
+         *
+         * @param device_runtime_layer Exact captured device runtime address.
+         * @param runtime_host_layer Immutable borrow of its workspace addresses.
+         * @param hidden FP32 gate/up input, absent for down-only execution.
+         * @param output Down output, absent for gate/up or canonical publication.
+         * @param gateup_desc_table_id Immutable family metadata for the runtime gate/up bank.
+         * @param down_desc_table_id Immutable family metadata for the runtime down bank.
+         * @param seq_len Captured token-row extent.
+         * @param d_model Original model width.
+         * @param intermediate Complete intermediate width.
+         * @param num_experts Logical expert count.
+         * @param top_k Router slots per token.
+         * @param execution Immutable phase and original/sliced column geometry.
+         * @param canonical_route_contributions Optional sole down-publication target.
+         * @return Whether the declared backend transaction was enqueued.
+         */
+        virtual bool executeGroupedPrefillProjectionFromPublishedRuntimePlan(
+            DeviceMoELayerRuntime *device_runtime_layer,
+            const DeviceMoELayerRuntime &runtime_host_layer,
+            ITensor *hidden, ITensor *output,
+            int gateup_desc_table_id,
+            int down_desc_table_id,
+            int seq_len, int d_model, int intermediate,
+            int num_experts, int top_k,
+            const MoEPrefillProjectionExecution &execution,
             ITensor *canonical_route_contributions = nullptr)
         {
             (void)device_runtime_layer;
@@ -3196,9 +3825,37 @@ namespace llaminar2
             (void)intermediate;
             (void)num_experts;
             (void)top_k;
+            (void)execution;
             (void)canonical_route_contributions;
             return false;
         }
+
+        /** @brief Enqueue one captured lifecycle action on the original device finite parent.
+         * @param launch Exact original worker stream and device policy.
+         * @param control Original arena control carrying its immutable parent binding.
+         * @param status Persistent parent terminal status; never a host epoch mirror.
+         * @param action Arm before children or Close after every child terminal.
+         * @return True only for accepted backend submission; semantic failure is fatal in captured production.
+         */
+        virtual bool runMoEOverlayEpochParentAction(const MoEKernelLaunchContext &launch,
+            DeviceMoEOverlayEpochControl *control, DeviceMoEOverlayEpochStatus *status,
+            DeviceMoEOverlayEpochParentAction action)
+        {
+            (void)launch;(void)control;(void)status;(void)action;return false;
+        }
+
+        /** @brief Device-owned source rearm; CPU host-ordered channels never enter this GPU policy. */
+        virtual bool beginOriginalMoEOverlayInvocation(const MoEKernelLaunchContext&,
+            const MoEOverlayOriginalNativeBeginLaunch&) { return false; }
+        /** @brief Exact endpoint post-payload publication on the original stream. */
+        virtual bool retireOriginalMoEOverlayInvocation(const MoEKernelLaunchContext&,
+            const MoEOverlayOriginalNativeRetireLaunch&) { return false; }
+        /** @brief Final source batch epilogue after all single-row materializers/publications. */
+        virtual bool retireOriginalMoEOverlayInvocationBatch(const MoEKernelLaunchContext&,
+            const MoEOverlayActivationSingleRowReturnBatchLaunch&) { return false; }
+        /** @brief Final source batch epilogue after all multi-row materializers/publications. */
+        virtual bool retireOriginalMoEOverlayInvocationBatch(const MoEKernelLaunchContext&,
+            const MoEOverlayActivationMultiRowReturnBatchLaunch&) { return false; }
 
     };
 
@@ -3230,6 +3887,7 @@ namespace llaminar2
          */
         std::shared_ptr<MoERouterQ8HiddenPublication> router_q8_publication =
             std::make_shared<MoERouterQ8HiddenPublication>();
+
     };
 
 } // namespace llaminar2

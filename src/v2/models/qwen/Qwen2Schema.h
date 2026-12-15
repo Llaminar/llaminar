@@ -178,15 +178,6 @@ namespace llaminar2
             // schema.kv_cache_scale = 8.0f;  // Default, explicit for documentation
 
             // Required parameters
-            // ==============================================================
-            // TP Allreduce Precision Policy
-            // ==============================================================
-            // First 6 layers use FP32 allreduce for numerical stability in
-            // early layers; remaining layers use FP16 (halves transfer size,
-            // negligible precision loss vs Q8_0 quantization noise).
-            schema.tp_allreduce_default_precision = "fp16";
-            schema.tp_allreduce_fp32_layer_count = 6;
-
             schema.required_params = {
                 "n_layers", "d_model", "n_heads", "n_kv_heads",
                 "head_dim", "d_ff", "vocab_size",
@@ -388,7 +379,7 @@ namespace llaminar2
                 {"workspace_context", {"batch_size * local_n_heads * seq_len", "head_dim"}, "fp32", BufferSemantic::Scratch, "attn_workspace", 5, "Attention context [B*Nh*S, Hd]"},
                 {"workspace_mask", {"batch_size * seq_len", "seq_len"}, "fp32", BufferSemantic::Scratch, "attn_workspace", 5, "Attention mask [B*S, S]"},
                 {"lm_head_input_row", {"1", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Stable selected hidden row for bucketed prefill LM head"},
-                {"lm_head_input_rows", {"mtp_target_query_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Compact verifier hidden rows for row-indexed LM head"},
+                {"lm_head_input_rows", {"terminal_logit_row_capacity", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Compact ordinary or verifier hidden rows for row-indexed LM head"},
             };
 
             schema.model_buffers = {

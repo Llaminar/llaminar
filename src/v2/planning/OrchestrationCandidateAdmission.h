@@ -8,16 +8,28 @@
  * state, hardware discovery or performance ranking.
  */
 #pragma once
+#include "backends/NativeGraphObjectGeometry.h"
+#include "planning/PlanningNativeContextEvidence.h"
 #include "planning/AutomaticOrchestrationCandidates.h"
+#include "planning/PlanningHostServiceEvidence.h"
 #include "planning/PlanningModelMetadata.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "planning/MemoryPlanner.h"
+#include "planning/MoEPipelineMemoryAdmission.h"
 #include "execution/mpi_orchestration/RankExecutionPlan.h"
 #include "execution/moe/MoEOverlayCapacityResolver.h"
 #include "loaders/GPUVramPreflight.h"
 
 namespace llaminar2
 {
+    class PlanningAdmissionPreparation;
+    /** @brief Borrowed expert evidence for one exact global layer of an admitted candidate. */
+    struct AdmittedMoELayerView
+    {
+        const MoERoutedExpertPlacementPlan &placement;
+        const MoEOverlayResolvedCapacityPlan &capacity;
+    };
+
     /** @brief Complete setup capture/upload policy, frozen once for a candidate search. */
     struct OrchestrationCandidateMemoryPolicy
     {
@@ -25,6 +37,17 @@ namespace llaminar2
         int minimum_prefill_sequence_rows = 0;
         int maximum_cached_prefill_buckets = 0;
         GPUWeightLoadMemoryPolicy weight_load;
+        /** Same immutable event-program source through actual lowering; production selects installed rows. */
+        NativeOrderingEventBudgetProjection native_ordering_events=NativeOrderingEventBudgetProjection::installed();
+        /** Original discovery-rank classes; candidate membership alone renumbers consumers. */
+        PlanningHostServiceBudgets retained_host_services;
+        /** Original-rank keys; production startup requires complete selected GPU coverage. */
+        PlanningNativeContextBudgets native_context_budgets;
+        bool require_native_context_budgets=false;
+        /** Discovery-rank owner graph-adapter evidence for admissions without
+         * native declarations (recorded fixtures); production planning prices
+         * from native_context_budgets. */
+        NativeGraphObjectGeometry native_graph_objects;
 
         /** @return The production startup policy; no workload or memory estimate is invented. */
         static OrchestrationCandidateMemoryPolicy fromStartup();
@@ -46,6 +69,7 @@ namespace llaminar2
          * @param candidate Declarative proposal, consumed without altering its source request.
          * @param model One retained metadata-only GGUF owner for the entire search.
          * @param policy Exact captured-prefill and initial-upload policies.
+         * @param preparation Original per-search pure source compiler; null creates one local call-scoped owner.
          * @return Complete configuration, per-rank geometry and shared physical certificate.
          * @throws PhysicalMemoryCapacityExhausted when no allowed graph shape fits.
          * @throws std::invalid_argument for malformed topology/model/capture policy.
@@ -55,7 +79,8 @@ namespace llaminar2
         static AdmittedOrchestrationCandidate admit(
             AutomaticOrchestrationCandidate candidate,
             const PlanningModelSource &model,
-            const OrchestrationCandidateMemoryPolicy &policy);
+            const OrchestrationCandidateMemoryPolicy &policy,
+            PlanningAdmissionPreparation *preparation = nullptr);
 
         /** @return Original strategy family, independently of its lowered graph form. */
         OrchestrationStrategy strategy() const noexcept { return candidate_.strategy; }
@@ -69,15 +94,27 @@ namespace llaminar2
          * @return Exact admitted participant inputs, including TP assignments and PP ranges.
          *
          * These are compiler facts, not a new physical ledger. Overlay inputs
-         * describe the fixed zero-routed-expert BOM; overlayCapacity() remains
-         * the sole owner of final routed residency. Costs must not infer live
+         * describe the fixed zero-routed-expert BOM; expertLayer() names the
+         * final routed residency authority. Costs must not infer live
          * expert counts or invocation traffic from these allocation inputs.
          */
         const std::vector<DevicePlanConfig> &devicePlans() const noexcept { return devices_; }
         /** @return The canonical immutable aggregate behind every resource diagnostic. */
         const PhysicalMemoryPlanAdmissionCertificate &physicalAdmission() const noexcept { return *admission_; }
-        /** @return Optional quota/footprint evidence from the existing overlay resolver. */
+        /** @return Quota evidence for a model-wide overlay; pipelines use stage-local expertLayer() views. */
         const std::shared_ptr<const MoEOverlayResolvedCapacityPlan> &overlayCapacity() const noexcept { return overlay_; }
+        /** @return Complete local PP admission when experts have separate stage authorities. */
+        const std::shared_ptr<const AdmittedMoEPipelineMemory> &pipelineMemory() const noexcept { return pipeline_; }
+        /**
+         * @brief Select the admitted expert authority for a global model layer.
+         * @param model_layer Main or retained predictor layer, in model coordinates.
+         * @return Borrowed evidence, or no value for an ordinary candidate.
+         * @throws std::invalid_argument if an expert candidate does not own that layer.
+         *
+         * The returned references remain valid only while this candidate lives.
+         * Cost consumers must use this scope instead of a parent-wide expert plan.
+         */
+        std::optional<AdmittedMoELayerView> expertLayer(int model_layer) const;
 
     private:
         /** @brief Only successful complete admission may create a selectable candidate. */
@@ -85,11 +122,13 @@ namespace llaminar2
             std::vector<RankExecutionPlan> ranks,
             std::vector<DevicePlanConfig> devices,
             std::shared_ptr<const PhysicalMemoryPlanAdmissionCertificate> admission,
-            std::shared_ptr<const MoEOverlayResolvedCapacityPlan> overlay);
+            std::shared_ptr<const MoEOverlayResolvedCapacityPlan> overlay,
+            std::shared_ptr<const AdmittedMoEPipelineMemory> pipeline = {});
         AutomaticOrchestrationCandidate candidate_;
         std::vector<RankExecutionPlan> ranks_;
         std::vector<DevicePlanConfig> devices_;
         std::shared_ptr<const PhysicalMemoryPlanAdmissionCertificate> admission_;
         std::shared_ptr<const MoEOverlayResolvedCapacityPlan> overlay_;
+        std::shared_ptr<const AdmittedMoEPipelineMemory> pipeline_;
     };
 }

@@ -10,10 +10,15 @@
  * 1. ring_append_kernel - Append tokens with wrap-around
  * 2. ring_linearize_kernel - Copy wrapped data to contiguous buffer
  * 3. device-state batched gather kernels - Gather multiple request rings
+ *
+ * Each permanent entry owns only native K/V. Contiguous observation and
+ * conversion use the graph workspace's ordered K/V pair; direct floating
+ * attention reads ring metadata without making a context-sized copy.
  */
 
 #include "CUDARingKVCache.h"
 #include "CUDATurboQuantKernels.h"
+#include "../../common/KVHadamardQ81Contract.h"
 #include "../../kvcache/KVCacheWorkspaceContract.h"
 #include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "../../../execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -852,6 +857,100 @@ namespace llaminar2
         }
     }
 
+    /**
+     * @brief Gather Q8_1 device-owned rings directly into spatial FP16, applying inverse Hadamard R^T per head.
+     */
+    __global__ void ring_gather_batched_q8_1_hadamard_fp16_kernel(
+        __half *__restrict__ k_output,
+        __half *__restrict__ v_output,
+        const Q8_1Block *const *__restrict__ k_entry_table,
+        const Q8_1Block *const *__restrict__ v_entry_table,
+        const int *__restrict__ heads,
+        const int *__restrict__ counts,
+        int entry_offset,
+        int request_count,
+        int output_stride,
+        int max_seq_len,
+        int n_kv_heads,
+        int head_dim,
+        kv_hadamard::KVHadamardBasis k_basis,
+        kv_hadamard::KVHadamardBasis v_basis,
+        int rotary_dim)
+    {
+        __shared__ float s_head[256];
+        const int tid = static_cast<int>(threadIdx.x);
+        const int kv_head = static_cast<int>(blockIdx.y);
+        const int request = static_cast<int>(blockIdx.z);
+        if (request >= request_count || kv_head >= n_kv_heads || tid >= head_dim)
+            return;
+
+        const int entry = entry_offset + request;
+        const int ring_count = min(max(counts[entry], 0), max_seq_len);
+        const int visible_count = min(ring_count, output_stride);
+        const int skipped_rows = ring_count - visible_count;
+        const int tail = (heads[entry] - ring_count + max_seq_len) % max_seq_len;
+        const int bph = head_dim / static_cast<int>(Q8_1Block::BLOCK_SIZE);
+        const int bpr = n_kv_heads * bph;
+        const int logical_kv_dim = n_kv_heads * head_dim;
+        const int blk_in_head = tid >> 5;
+        const int lane = tid & 31;
+
+        for (int output_token = static_cast<int>(blockIdx.x);
+             output_token < output_stride;
+             output_token += static_cast<int>(gridDim.x))
+        {
+            const size_t output_index =
+                (static_cast<size_t>(request) * output_stride + output_token) *
+                    logical_kv_dim +
+                static_cast<size_t>(kv_head) * head_dim + tid;
+            if (output_token >= visible_count)
+            {
+                k_output[output_index] = __float2half_rn(0.0f);
+                v_output[output_index] = __float2half_rn(0.0f);
+                continue;
+            }
+            const int source_token = (tail + skipped_rows + output_token) % max_seq_len;
+            const size_t blk_idx =
+                static_cast<size_t>(source_token) * bpr +
+                static_cast<size_t>(kv_head) * bph + blk_in_head;
+            const Q8_1Block &kb = k_entry_table[entry][blk_idx];
+            const Q8_1Block &vb = v_entry_table[entry][blk_idx];
+            float kv = __half2float(__ushort_as_half(kb.d)) * static_cast<float>(kb.qs[lane]);
+            float vv = __half2float(__ushort_as_half(vb.d)) * static_cast<float>(vb.qs[lane]);
+            kv = kv_hadamard::applyInverseHadamardBlockCoop(kv, s_head, tid, head_dim, k_basis, rotary_dim);
+            vv = kv_hadamard::applyInverseHadamardBlockCoop(vv, s_head, tid, head_dim, v_basis, 0);
+            k_output[output_index] = __float2half_rn(kv);
+            v_output[output_index] = __float2half_rn(vv);
+        }
+    }
+
+    template <typename SrcT>
+    __global__ void convert_to_q8_1_hadamard_kernel(
+        const SrcT *__restrict__ src,
+        Q8_1Block *__restrict__ dst,
+        int total_heads,
+        int head_dim,
+        kv_hadamard::KVHadamardBasis basis,
+        int rotary_dim)
+    {
+        __shared__ float s_head[256];
+        const int tid = static_cast<int>(threadIdx.x);
+        if (tid >= head_dim)
+            return;
+        const int bph = head_dim / static_cast<int>(Q8_1Block::BLOCK_SIZE);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        for (int head_idx = static_cast<int>(blockIdx.x);
+             head_idx < total_heads;
+             head_idx += static_cast<int>(gridDim.x))
+        {
+            float x = to_float_device(src[static_cast<size_t>(head_idx) * head_dim + tid]);
+            x = kv_hadamard::applyForwardHadamardBlockCoop(x, s_head, tid, head_dim, basis, rotary_dim);
+            Q8_1Block *dst_blk = dst + static_cast<size_t>(head_idx) * bph + warp;
+            kv_hadamard::quantizeWarp32ToQ81Block(x, dst_blk, lane);
+        }
+    }
+
     template <typename SrcT>
     __global__ void convert_to_fp16_kernel(
         const SrcT *__restrict__ src,
@@ -1152,6 +1251,62 @@ namespace llaminar2
             return false;
         }
 
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    extern "C" bool cuda_convert_tensor_to_q8_1_hadamard(
+        const void *d_src,
+        TensorType src_type,
+        Q8_1Block *d_dst,
+        int rows,
+        int cols,
+        int head_dim,
+        std::uint8_t basis_raw,
+        int rotary_dim,
+        cudaStream_t stream)
+    {
+        if (!d_src || !d_dst || rows <= 0 || cols <= 0 || head_dim <= 0)
+            return false;
+        const auto basis = static_cast<kv_hadamard::KVHadamardBasis>(basis_raw);
+        if (src_type == TensorType::Q8_1)
+        {
+            const int blocks_per_row = (cols + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
+            cudaMemcpyAsync(d_dst, d_src,
+                            static_cast<size_t>(rows) * static_cast<size_t>(blocks_per_row) * sizeof(Q8_1Block),
+                            cudaMemcpyDeviceToDevice, stream);
+            return cudaGetLastError() == cudaSuccess;
+        }
+        if (!kv_hadamard::isValidKVHadamardBasisForGeometry(basis, head_dim, rotary_dim))
+            return false;
+        if (head_dim > 256 || (head_dim % 32) != 0 || (cols % head_dim) != 0)
+        {
+            if (basis != kv_hadamard::KVHadamardBasis::None)
+                return false;
+            return cuda_convert_tensor_to_q8_1(d_src, src_type, d_dst, rows, cols, stream);
+        }
+
+        const int heads_per_row = cols / head_dim;
+        const int total_heads = rows * heads_per_row;
+        const unsigned int grid_x = static_cast<unsigned int>(std::min(total_heads, 65535));
+        const dim3 grid(grid_x);
+        const dim3 block(static_cast<unsigned int>(head_dim));
+        switch (src_type)
+        {
+        case TensorType::FP32:
+            convert_to_q8_1_hadamard_kernel<float><<<grid, block, 0, stream>>>(
+                static_cast<const float *>(d_src), d_dst, total_heads, head_dim, basis, rotary_dim);
+            break;
+        case TensorType::FP16:
+            convert_to_q8_1_hadamard_kernel<__half><<<grid, block, 0, stream>>>(
+                static_cast<const __half *>(d_src), d_dst, total_heads, head_dim, basis, rotary_dim);
+            break;
+        case TensorType::BF16:
+            convert_to_q8_1_hadamard_kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
+                static_cast<const __nv_bfloat16 *>(d_src), d_dst, total_heads, head_dim, basis, rotary_dim);
+            break;
+        default:
+            return false;
+        }
         return cudaGetLastError() == cudaSuccess;
     }
 
@@ -1819,17 +1974,13 @@ namespace llaminar2
         // partially completed entries before propagating the fatal error.
         allocate_buffer(&entry.d_K, "K entry");
         allocate_buffer(&entry.d_V, "V entry");
-        allocate_buffer(&entry.d_K_scratch, "K linearization scratch");
-        allocate_buffer(&entry.d_V_scratch, "V linearization scratch");
     }
 
     template <ActivationPrecision Precision>
     void CUDARingKVCache<Precision>::free_entry(EntryT &entry)
     {
         auto *const backend = getCUDABackend();
-        if ((entry.d_K || entry.d_V ||
-             entry.d_K_scratch || entry.d_V_scratch) &&
-            !backend)
+        if ((entry.d_K || entry.d_V) && !backend)
         {
             LOG_ERROR("[CUDARingKVCache] CUDA backend unavailable while releasing permanent entry storage");
             std::terminate();
@@ -1839,15 +1990,9 @@ namespace llaminar2
             backend->free(entry.d_K, device_id_);
         if (entry.d_V)
             backend->free(entry.d_V, device_id_);
-        if (entry.d_K_scratch)
-            backend->free(entry.d_K_scratch, device_id_);
-        if (entry.d_V_scratch)
-            backend->free(entry.d_V_scratch, device_id_);
 
         entry.d_K = nullptr;
         entry.d_V = nullptr;
-        entry.d_K_scratch = nullptr;
-        entry.d_V_scratch = nullptr;
     }
 
     /**
@@ -1907,9 +2052,10 @@ namespace llaminar2
         }
 
         LOG_DEBUG("[CUDARingKVCache] Allocated "
-                  << (n_layers_ * batch_size_ * 4 * max_seq_len_ * kv_dim_ * sizeof(DataT)) /
+                  << (static_cast<size_t>(n_layers_) * batch_size_ * 2u *
+                      max_seq_len_ * kv_storage_dim_ * sizeof(DataT)) /
                          (1024 * 1024)
-                  << " MB total (including scratch)");
+                  << " MB native K/V (conversion workspace owned separately)");
     }
 
     /**
@@ -2287,16 +2433,22 @@ namespace llaminar2
                 if (!ensureConvScratch(std::max(q8_bytes(k_convert_rows, k_convert_cols),
                                                 q8_bytes(v_convert_rows, v_convert_cols))))
                     return false;
-                if (!cuda_convert_tensor_to_q8_1(d_k_src, K->native_type(),
-                                                 static_cast<Q8_1Block *>(conv_scratch_k_),
-                                                 k_convert_rows, k_convert_cols, stream) ||
-                    !cuda_convert_tensor_to_q8_1(d_v_src, V->native_type(),
-                                                 static_cast<Q8_1Block *>(conv_scratch_v_),
-                                                 v_convert_rows, v_convert_cols, stream))
+                const auto hpol = this->q81HadamardPolicy();
+                if (!cuda_convert_tensor_to_q8_1_hadamard(
+                        d_k_src, K->native_type(),
+                        static_cast<Q8_1Block *>(conv_scratch_k_),
+                        k_convert_rows, k_convert_cols, head_dim_,
+                        static_cast<std::uint8_t>(hpol.k_basis), hpol.rotary_dim, stream) ||
+                    !cuda_convert_tensor_to_q8_1_hadamard(
+                        d_v_src, V->native_type(),
+                        static_cast<Q8_1Block *>(conv_scratch_v_),
+                        v_convert_rows, v_convert_cols, head_dim_,
+                        static_cast<std::uint8_t>(hpol.v_basis), 0, stream))
                 {
                     LOG_ERROR("[CUDARingKVCache] Q8_1 verifier append conversion failed");
                     return false;
                 }
+                this->markQ81DataWritten();
                 typed_k = static_cast<const DataT *>(conv_scratch_k_);
                 typed_v = static_cast<const DataT *>(conv_scratch_v_);
             }
@@ -2467,8 +2619,8 @@ namespace llaminar2
         const void **d_k_out, const void **d_v_out,
         int *kv_len, cudaStream_t stream)
     {
-        const DataT *k_typed;
-        const DataT *v_typed;
+        const DataT *k_typed = nullptr;
+        const DataT *v_typed = nullptr;
         bool result = get_kv_typed(layer, seq_idx, &k_typed, &v_typed, kv_len, stream);
         *d_k_out = k_typed;
         *d_v_out = v_typed;
@@ -2514,25 +2666,40 @@ namespace llaminar2
             return true;
         }
 
-        // Buffer is wrapped - need to linearize
-        linearize_entry(entry, head, count, stream);
+        // Scalar observation requires contiguous bytes. Reuse the pre-bound
+        // workspace; production native-ring attention never enters this path.
+        if (!linearize_entry(entry, head, count, stream))
+            return false;
         ++linearization_count_;
 
-        *d_k_out = entry.d_K_scratch;
-        *d_v_out = entry.d_V_scratch;
+        *d_k_out = static_cast<DataT *>(conv_scratch_k_);
+        *d_v_out = static_cast<DataT *>(conv_scratch_v_);
         return true;
     }
 
     template <ActivationPrecision Precision>
-    void CUDARingKVCache<Precision>::linearize_entry(
+    bool CUDARingKVCache<Precision>::linearize_entry(
         EntryT &entry,
         int head,
         int count,
         cudaStream_t stream)
     {
+        // This path launches a copy, unlike an unwrapped pointer-only view.
+        // Reject the legacy default stream rather than silently publishing on
+        // an event edge that the caller cannot own or order.
+        if (!stream)
+        {
+            LOG_ERROR("[CUDARingKVCache] Wrapped scalar observation requires an explicit CUDA stream");
+            return false;
+        }
+        const size_t required_bytes = static_cast<size_t>(count) *
+                                      kv_storage_dim_ * sizeof(DataT);
+        if (!ensureConvScratch(required_bytes))
+            return false;
         launch_linearize_kernel(
-            entry, head, count,
-            entry.d_K_scratch, entry.d_V_scratch, stream);
+            entry, head, count, static_cast<DataT *>(conv_scratch_k_),
+            static_cast<DataT *>(conv_scratch_v_), stream);
+        return cudaGetLastError() == cudaSuccess;
     }
 
     template <ActivationPrecision Precision>
@@ -3174,14 +3341,6 @@ namespace llaminar2
         if (physical_capacity)
             *physical_capacity = 0;
 
-        if constexpr (Precision == ActivationPrecision::Q8_1)
-        {
-            // Quantized rows require an explicit dequantizing attention
-            // contract; exposing their block array as a floating ring would
-            // make the physical representation ambiguous.
-            return false;
-        }
-        else
         {
             if (layer < 0 || layer >= n_layers_ || seq_idx < 0 ||
                 seq_idx >= batch_size_ || max_seq_len_ <= 0 ||
@@ -3213,15 +3372,21 @@ namespace llaminar2
                     return TensorType::FP16;
                 if constexpr (Precision == ActivationPrecision::BF16)
                     return TensorType::BF16;
+                if constexpr (Precision == ActivationPrecision::Q8_1)
+                    return TensorType::Q8_1;
                 return TensorType::FP32;
             }();
+            const std::size_t view_cols =
+                (Precision == ActivationPrecision::Q8_1)
+                    ? static_cast<std::size_t>(kv_storage_dim_)
+                    : static_cast<std::size_t>(kv_dim_);
             auto &views = device_ring_views_[layer][seq_idx];
             if (!views[0])
             {
                 views[0] = std::make_unique<GpuTensorView>(
                     entry.d_K,
                     static_cast<std::size_t>(max_seq_len_),
-                    static_cast<std::size_t>(kv_dim_),
+                    view_cols,
                     tensor_type,
                     DeviceId::cuda(device_id_));
             }
@@ -3230,7 +3395,7 @@ namespace llaminar2
                 views[1] = std::make_unique<GpuTensorView>(
                     entry.d_V,
                     static_cast<std::size_t>(max_seq_len_),
-                    static_cast<std::size_t>(kv_dim_),
+                    view_cols,
                     tensor_type,
                     DeviceId::cuda(device_id_));
             }
@@ -3250,6 +3415,43 @@ namespace llaminar2
                 *physical_capacity = max_seq_len_;
             return true;
         }
+    }
+
+    template <ActivationPrecision Precision>
+    qwen4exp::QwenSparseKV CUDARingKVCache<Precision>::acquireSparseAttentionNativeView(
+        int layer, int sequence, const attention::AttentionDeviceParams *rows,
+        attention::AttentionKeyCachePolicy policy, void *stream)
+    {
+        requireGPUExecutionStream(stream,"CUDARingKVCache::acquireSparseAttentionNativeView");
+        if (layer < 0 || layer >= n_layers_ || sequence < 0 || sequence >= batch_size_ ||
+            head_dim_ != 256 || local_n_kv_heads_ < 1 || local_n_kv_heads_ > 2 || !rows)
+            throw std::invalid_argument("CUDA selected KV view requires D256 native storage and canonical per-row device params");
+        constexpr TensorType codec = [] {
+            if constexpr (Precision == ActivationPrecision::FP16) return TensorType::FP16;
+            if constexpr (Precision == ActivationPrecision::BF16) return TensorType::BF16;
+            if constexpr (Precision == ActivationPrecision::Q8_1) return TensorType::Q8_1;
+            return TensorType::FP32;
+        }();
+        const auto &entry = entries_[layer][sequence];
+        const std::size_t head_bytes = (Precision == ActivationPrecision::Q8_1 ? 8 : 256) * sizeof(DataT);
+        qwen4exp::QwenSparseNativeBank key{.data=entry.d_K,
+            .token_stride_bytes=static_cast<std::size_t>(kv_storage_dim_)*sizeof(DataT),
+            .head_stride_bytes=head_bytes,.codec=codec};
+        auto value = key;
+        value.data = entry.d_V;
+        if constexpr (Precision == ActivationPrecision::Q8_1)
+        {
+            const auto hpol = this->q81HadamardPolicy();
+            if (!kv_hadamard::isCompatibleDirectKeyReadBasis(
+                    hpol.k_basis, policy.transformsOnRead(), head_dim_, hpol.rotary_dim))
+                throw std::invalid_argument("CUDA selected Q8_1 KV view has incompatible Hadamard key basis for read policy");
+            key.q81_hadamard_basis = hpol.k_basis;
+            key.q81_hadamard_rotary_dim = hpol.rotary_dim;
+            value.q81_hadamard_basis = hpol.v_basis;
+            value.q81_hadamard_rotary_dim = 0;
+        }
+        return {.keys=key,.values=value,.addressing=qwen4exp::QwenSparseKVAddressing::RowParameters,
+                .row_parameters=rows,.key_policy=policy};
     }
 
     template <ActivationPrecision Precision>
@@ -3274,7 +3476,7 @@ namespace llaminar2
         }();
         if (request.kind == DeviceReadStorageKind::NativeRing)
         {
-            if (Precision == ActivationPrecision::Q8_1 || request.request_count != 1)
+            if (request.request_count != 1)
                 return std::nullopt;
             const auto &entry = entries_[request.layer][request.first_sequence];
             if (!entry.d_K || !entry.d_V)
@@ -3498,27 +3700,71 @@ namespace llaminar2
         auto *v_output = static_cast<__half *>(conv_scratch_v_);
         auto stream = static_cast<cudaStream_t>(read.gpu_stream);
         const int entry_offset = layer * batch_size_ + first_seq_idx;
-        const dim3 gather_block(256);
         constexpr unsigned int resident_token_blocks = 32;
-        const dim3 gather_grid(
-            std::min(
-                static_cast<unsigned int>(max_seq_len_),
-                resident_token_blocks),
-            static_cast<unsigned int>((kv_dim_ + 255) / 256),
-            static_cast<unsigned int>(request_count));
-        ring_gather_batched_device_state_fp16_kernel<DataT, true>
-            <<<gather_grid, gather_block, 0, stream>>>(
-                k_output,
-                v_output,
-                d_batched_k_entry_table_,
-                d_batched_v_entry_table_,
-                d_head_params_,
-                d_count_params_,
-                entry_offset,
-                request_count,
-                max_seq_len_,
-                max_seq_len_,
-                kv_dim_);
+        if constexpr (Precision == ActivationPrecision::Q8_1)
+        {
+            const auto hpol = this->q81HadamardPolicy();
+            if (hpol.anyRotated() && head_dim_ <= 256 && (head_dim_ % 32) == 0)
+            {
+                const dim3 gather_block(static_cast<unsigned int>(head_dim_));
+                const dim3 gather_grid(
+                    std::min(static_cast<unsigned int>(max_seq_len_), resident_token_blocks),
+                    static_cast<unsigned int>(local_n_kv_heads_),
+                    static_cast<unsigned int>(request_count));
+                ring_gather_batched_q8_1_hadamard_fp16_kernel<<<gather_grid, gather_block, 0, stream>>>(
+                    k_output,
+                    v_output,
+                    d_batched_k_entry_table_,
+                    d_batched_v_entry_table_,
+                    d_head_params_,
+                    d_count_params_,
+                    entry_offset,
+                    request_count,
+                    max_seq_len_,
+                    max_seq_len_,
+                    local_n_kv_heads_,
+                    head_dim_,
+                    hpol.k_basis,
+                    hpol.v_basis,
+                    hpol.rotary_dim);
+            }
+            else
+            {
+                const dim3 gather_block(256);
+                const dim3 gather_grid(
+                    std::min(static_cast<unsigned int>(max_seq_len_), resident_token_blocks),
+                    static_cast<unsigned int>((kv_dim_ + 255) / 256),
+                    static_cast<unsigned int>(request_count));
+                ring_gather_batched_device_state_fp16_kernel<DataT, true>
+                    <<<gather_grid, gather_block, 0, stream>>>(
+                        k_output, v_output, d_batched_k_entry_table_, d_batched_v_entry_table_,
+                        d_head_params_, d_count_params_, entry_offset, request_count,
+                        max_seq_len_, max_seq_len_, kv_dim_);
+            }
+        }
+        else
+        {
+            const dim3 gather_block(256);
+            const dim3 gather_grid(
+                std::min(
+                    static_cast<unsigned int>(max_seq_len_),
+                    resident_token_blocks),
+                static_cast<unsigned int>((kv_dim_ + 255) / 256),
+                static_cast<unsigned int>(request_count));
+            ring_gather_batched_device_state_fp16_kernel<DataT, true>
+                <<<gather_grid, gather_block, 0, stream>>>(
+                    k_output,
+                    v_output,
+                    d_batched_k_entry_table_,
+                    d_batched_v_entry_table_,
+                    d_head_params_,
+                    d_count_params_,
+                    entry_offset,
+                    request_count,
+                    max_seq_len_,
+                    max_seq_len_,
+                    kv_dim_);
+        }
         cudaError_t launch_error = cudaGetLastError();
         if (launch_error != cudaSuccess)
         {

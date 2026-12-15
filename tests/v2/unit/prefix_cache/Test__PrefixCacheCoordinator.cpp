@@ -160,6 +160,8 @@ TEST(Test__PrefixCacheCoordinator, ReusableCheckpointIsSharedAcrossMixedColdPart
     const auto nested = makePrefixLookupResult(coordinatePrefixLookups({
         makePrefixParticipantLookup(0, DeviceId::cpu(), coordinated)}), 64);
     EXPECT_EQ(nested.reusablePrefillCheckpoint(365, 0), 320);
+    EXPECT_EQ(PrefixHarvestSchedule::forPrefill(nested, 20416, 0).reusableCheckpoints(),
+              std::vector<int>({4096, 8192, 16384, 20352}));
     EXPECT_EQ(makePrefixLookupResult(coordinatePrefixLookups({attention}), 64).checkpoint_policy,
         PrefixCheckpointPolicy::TerminalOnly);
 }
@@ -307,6 +309,8 @@ TEST(Test__PrefixCacheCoordinator, RecurrentCheckpointCountsLogicalCoverage)
     terminal.layout.block_size = 4;
     terminal.layout.total_layers = terminal.layout.gdn_layers = 1;
     terminal.layout.hybrid_host_state_bytes = terminal.layout.hybrid_state_bytes = 8;
+    terminal.layout.hybrid_host_encoding = HybridPrefixHostEncoding::CPUFixedEpochPackedV2;
+    terminal.layout.hybrid_host_state_capacity_bytes = terminal.layout.hybrid_host_state_bytes;
     terminal.layout.includes_hybrid_state = terminal.has_hybrid_state = true;
     terminal.total_bytes = terminal.layout.totalBytes();
     hit.blocks.push_back(terminal);

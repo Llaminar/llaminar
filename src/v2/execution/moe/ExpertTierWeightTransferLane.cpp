@@ -11,6 +11,7 @@
  */
 
 #include "ExpertTierWeightTransferLane.h"
+#include "ExpertTierWeightStream.h"
 
 #include "../../backends/BackendManager.h"
 #include "../../backends/GPUDeviceContextPool.h"
@@ -22,9 +23,11 @@
 
 #ifdef HAVE_CUDA
 #include "../../kernels/cuda/repack/CUDAExpertTierWeightKernels.h"
+#include "../../kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #endif
 #ifdef HAVE_ROCM
 #include "../../kernels/rocm/repack/ROCmExpertTierWeightKernels.h"
+#include "../../kernels/rocm/gemm/ROCmWeightPacker.h"
 #endif
 
 #include <algorithm>
@@ -127,6 +130,17 @@ namespace llaminar2
             if (!transfer_stream_)
                 throw std::runtime_error("Could not bind the pooled auxiliary transfer stream");
 
+            // First CPU-origin IQ3 source promotion needs the same grid as a
+            // native decode. Cold materialization precedes ticket publication;
+            // the existing synchronous table authority completes all copies.
+#ifdef HAVE_CUDA
+            if (config_.device.is_cuda() && !cuda::prepareNativeIQGridTablesCUDA(device_ordinal_))
+                throw std::runtime_error("CUDA IQ grid setup failed before tier capture");
+#endif
+#ifdef HAVE_ROCM
+            if (config_.device.is_rocm() && !rocm::ensureIQGridTablesInitialized(device_ordinal_))
+                throw std::runtime_error("ROCm IQ grid setup failed before tier capture");
+#endif
             /* All allocations happen before any inference ticket can use this lane. */
             chunk_ready_event_ = backend_->createEvent(device_ordinal_);
             if (config_.collect_timing_measurements)
@@ -179,7 +193,8 @@ namespace llaminar2
         const ExpertTierGpuConstProjectionView &source,
         std::span<std::uint8_t> final_cpu_bytes,
         const ExpertTierSourceReadiness &source_readiness,
-        std::string *error) noexcept
+        std::string *error,
+        ExpertTierDeviceTimingCapture timing_capture) noexcept
     {
         if (!materialized())
         {
@@ -192,6 +207,12 @@ namespace llaminar2
             assignError(error, "GPU-to-CPU tier transfer lane is already occupied");
             return false;
         }
+        if (timing_capture == ExpertTierDeviceTimingCapture::Enabled &&
+            !config_.collect_timing_measurements)
+        {
+            assignError(error, "GPU-to-CPU tier transfer requested device timing on an unmaterialized lane");
+            return false;
+        }
         if (!layout.valid() ||
             layout.direction != ExpertTierWeightConversionDirection::GpuToCpu ||
             !source.validFor(layout))
@@ -199,12 +220,14 @@ namespace llaminar2
             assignError(error, "GPU-to-CPU tier transfer has invalid layout or source arrays");
             return false;
         }
-        const std::size_t total_bytes = layout.chunkBytes(layout.unit_count);
+        const std::size_t total_bytes = layout.cpuStorageBytes();
         if (final_cpu_bytes.size() != total_bytes ||
-            layout.chunkBytes(layout.maximum_units_per_chunk) >
+            layout.cpuStorage().maximumChunkBytes() >
                 config_.staging.sizeBytes())
         {
-            assignError(error, "GPU-to-CPU tier transfer storage does not match its manifest");
+            assignError(error, "GPU-to-CPU tier transfer storage does not match its manifest: staging_bytes=" +
+                std::to_string(config_.staging.sizeBytes()) + ", required_chunk_bytes=" +
+                std::to_string(layout.cpuStorage().maximumChunkBytes()));
             return false;
         }
         /*
@@ -236,10 +259,13 @@ namespace llaminar2
         in_flight_bytes_ = 0;
         work_may_be_in_flight_ = false;
         fail_after_in_flight_event_ = false;
+        active_timing_enabled_ =
+            config_.collect_timing_measurements &&
+            timing_capture != ExpertTierDeviceTimingCapture::Disabled;
         in_flight_timing_valid_ = false;
         transfer_device_nanoseconds_ = 0;
         transfer_host_nanoseconds_ = 0;
-        transfer_bytes_ = static_cast<std::uint64_t>(total_bytes);
+        transfer_bytes_=layout.chunkBytes(layout.unit_count);
         failure_.clear();
         progress_ = ExpertTierWeightTransferProgress::Pending;
         transfer_started_at_ = std::chrono::steady_clock::now();
@@ -251,7 +277,8 @@ namespace llaminar2
         const ExpertTierWeightDeviceLayout &layout,
         std::span<const std::uint8_t> cpu_bytes,
         const ExpertTierGpuMutableProjectionView &destination,
-        std::string *error) noexcept
+        std::string *error,
+        ExpertTierDeviceTimingCapture timing_capture) noexcept
     {
         if (!materialized())
         {
@@ -264,6 +291,12 @@ namespace llaminar2
             assignError(error, "CPU-to-GPU tier transfer lane is already occupied");
             return false;
         }
+        if (timing_capture == ExpertTierDeviceTimingCapture::Enabled &&
+            !config_.collect_timing_measurements)
+        {
+            assignError(error, "CPU-to-GPU tier transfer requested device timing on an unmaterialized lane");
+            return false;
+        }
         if (!layout.valid() ||
             layout.direction != ExpertTierWeightConversionDirection::CpuToGpu ||
             !destination.validFor(layout))
@@ -271,12 +304,14 @@ namespace llaminar2
             assignError(error, "CPU-to-GPU tier transfer has invalid layout or destination arrays");
             return false;
         }
-        const std::size_t total_bytes = layout.chunkBytes(layout.unit_count);
+        const std::size_t total_bytes = layout.cpuStorageBytes();
         if (cpu_bytes.size() != total_bytes ||
-            layout.chunkBytes(layout.maximum_units_per_chunk) >
+            layout.cpuStorage().maximumChunkBytes() >
                 config_.staging.sizeBytes())
         {
-            assignError(error, "CPU-to-GPU tier transfer storage does not match its manifest");
+            assignError(error, "CPU-to-GPU tier transfer storage does not match its manifest: staging_bytes=" +
+                std::to_string(config_.staging.sizeBytes()) + ", required_chunk_bytes=" +
+                std::to_string(layout.cpuStorage().maximumChunkBytes()));
             return false;
         }
 
@@ -295,10 +330,13 @@ namespace llaminar2
         in_flight_bytes_ = 0;
         work_may_be_in_flight_ = false;
         fail_after_in_flight_event_ = false;
+        active_timing_enabled_ =
+            config_.collect_timing_measurements &&
+            timing_capture != ExpertTierDeviceTimingCapture::Disabled;
         in_flight_timing_valid_ = false;
         transfer_device_nanoseconds_ = 0;
         transfer_host_nanoseconds_ = 0;
-        transfer_bytes_ = static_cast<std::uint64_t>(total_bytes);
+        transfer_bytes_=layout.chunkBytes(layout.unit_count);
         failure_.clear();
         progress_ = ExpertTierWeightTransferProgress::Pending;
         transfer_started_at_ = std::chrono::steady_clock::now();
@@ -307,10 +345,32 @@ namespace llaminar2
     }
 
     bool ExpertTierWeightTransferLane::startGpuToCpuContiguous(
+        const ContiguousFloatingPointWeightDescriptor& source,std::span<uint8_t> cpu,
+        const ExpertTierSourceReadiness& readiness,std::string* error,
+        ExpertTierDeviceTimingCapture timing_capture) noexcept
+    {
+        if(!source.valid()){assignError(error,"Floating source descriptor is invalid");return false;}
+        const MoEExpertProjectionOwnership::Projection whole{MoEProjectionResidence::ExpertOwner,source.n,source.k,0,source.n,0,source.k};
+        return startGpuToCpuContiguous(source,cpu,readiness,
+            ExpertTierWeightProjectionIntersection::between(whole,whole),error,timing_capture);
+    }
+    bool ExpertTierWeightTransferLane::startCpuToGpuContiguous(
+        std::span<const uint8_t> cpu,const ContiguousFloatingPointWeightDescriptor& destination,std::string* error,
+        ExpertTierDeviceTimingCapture timing_capture) noexcept
+    {
+        if(!destination.valid()){assignError(error,"Floating destination descriptor is invalid");return false;}
+        const MoEExpertProjectionOwnership::Projection whole{MoEProjectionResidence::ExpertOwner,destination.n,destination.k,0,destination.n,0,destination.k};
+        return startCpuToGpuContiguous(cpu,destination,
+            ExpertTierWeightProjectionIntersection::between(whole,whole),error,timing_capture);
+    }
+
+    bool ExpertTierWeightTransferLane::startGpuToCpuContiguous(
         const ContiguousFloatingPointWeightDescriptor &source,
         std::span<std::uint8_t> final_cpu_bytes,
         const ExpertTierSourceReadiness &source_readiness,
-        std::string *error) noexcept
+        const ExpertTierWeightProjectionIntersection& intersection,
+        std::string *error,
+        ExpertTierDeviceTimingCapture timing_capture) noexcept
     {
         if (!materialized())
         {
@@ -327,7 +387,17 @@ namespace llaminar2
                 "GPU-to-CPU contiguous tier transfer lane is already occupied");
             return false;
         }
-        if (!source.valid() || final_cpu_bytes.size() != source.bytes)
+        if (timing_capture == ExpertTierDeviceTimingCapture::Enabled &&
+            !config_.collect_timing_measurements)
+        {
+            assignError(error, "GPU-to-CPU contiguous tier transfer requested device timing on an unmaterialized lane");
+            return false;
+        }
+        const auto& gpu=intersection.source();const auto& cpu=intersection.destination();
+        const size_t element_bytes=source.type==TensorType::FP32?4:2;
+        const uint64_t cpu_size=uint64_t(cpu.rows)*cpu.columns*element_bytes;
+        if (!source.valid() || intersection.empty() || gpu.rows!=source.n || gpu.columns!=source.k ||
+            cpu_size!=final_cpu_bytes.size())
         {
             assignError(
                 error,
@@ -356,17 +426,26 @@ namespace llaminar2
         gpu_contiguous_source_ =
             static_cast<const std::uint8_t *>(source.data);
         gpu_contiguous_destination_ = nullptr;
-        contiguous_total_bytes_ = source.bytes;
+        contiguous_gpu_storage_bytes_=source.bytes;
+        contiguous_wire_row_bytes_=size_t(intersection.columns())*element_bytes;
+        contiguous_cpu_row_bytes_=size_t(cpu.columns)*element_bytes;
+        contiguous_gpu_row_bytes_=size_t(gpu.columns)*element_bytes;
+        contiguous_cpu_origin_=(size_t(intersection.destinationRowOrigin())*cpu.columns+intersection.destinationColumnOrigin())*element_bytes;
+        contiguous_gpu_origin_=(size_t(intersection.sourceRowOrigin())*gpu.columns+intersection.sourceColumnOrigin())*element_bytes;
+        contiguous_total_bytes_=size_t(intersection.rows())*contiguous_wire_row_bytes_;
         contiguous_completed_bytes_ = 0;
         completed_units_ = 0;
         in_flight_units_ = 0;
         in_flight_bytes_ = 0;
         work_may_be_in_flight_ = false;
         fail_after_in_flight_event_ = false;
+        active_timing_enabled_ =
+            config_.collect_timing_measurements &&
+            timing_capture != ExpertTierDeviceTimingCapture::Disabled;
         in_flight_timing_valid_ = false;
         transfer_device_nanoseconds_ = 0;
         transfer_host_nanoseconds_ = 0;
-        transfer_bytes_ = static_cast<std::uint64_t>(source.bytes);
+        transfer_bytes_=contiguous_total_bytes_;
         failure_.clear();
         progress_ = ExpertTierWeightTransferProgress::Pending;
         transfer_started_at_ = std::chrono::steady_clock::now();
@@ -377,7 +456,9 @@ namespace llaminar2
     bool ExpertTierWeightTransferLane::startCpuToGpuContiguous(
         std::span<const std::uint8_t> cpu_bytes,
         const ContiguousFloatingPointWeightDescriptor &destination,
-        std::string *error) noexcept
+        const ExpertTierWeightProjectionIntersection& intersection,
+        std::string *error,
+        ExpertTierDeviceTimingCapture timing_capture) noexcept
     {
         if (!materialized())
         {
@@ -394,7 +475,17 @@ namespace llaminar2
                 "CPU-to-GPU contiguous tier transfer lane is already occupied");
             return false;
         }
-        if (!destination.valid() || cpu_bytes.size() != destination.bytes)
+        if (timing_capture == ExpertTierDeviceTimingCapture::Enabled &&
+            !config_.collect_timing_measurements)
+        {
+            assignError(error, "CPU-to-GPU contiguous tier transfer requested device timing on an unmaterialized lane");
+            return false;
+        }
+        const auto& gpu=intersection.destination();const auto& cpu=intersection.source();
+        const size_t element_bytes=destination.type==TensorType::FP32?4:2;
+        const uint64_t cpu_size=uint64_t(cpu.rows)*cpu.columns*element_bytes;
+        if (!destination.valid() || intersection.empty() || gpu.rows!=destination.n || gpu.columns!=destination.k ||
+            cpu_size!=cpu_bytes.size())
         {
             assignError(
                 error,
@@ -411,17 +502,26 @@ namespace llaminar2
         gpu_contiguous_source_ = nullptr;
         gpu_contiguous_destination_ = static_cast<std::uint8_t *>(
             const_cast<void *>(destination.data));
-        contiguous_total_bytes_ = destination.bytes;
+        contiguous_gpu_storage_bytes_=destination.bytes;
+        contiguous_wire_row_bytes_=size_t(intersection.columns())*element_bytes;
+        contiguous_cpu_row_bytes_=size_t(cpu.columns)*element_bytes;
+        contiguous_gpu_row_bytes_=size_t(gpu.columns)*element_bytes;
+        contiguous_cpu_origin_=(size_t(intersection.sourceRowOrigin())*cpu.columns+intersection.sourceColumnOrigin())*element_bytes;
+        contiguous_gpu_origin_=(size_t(intersection.destinationRowOrigin())*gpu.columns+intersection.destinationColumnOrigin())*element_bytes;
+        contiguous_total_bytes_=size_t(intersection.rows())*contiguous_wire_row_bytes_;
         contiguous_completed_bytes_ = 0;
         completed_units_ = 0;
         in_flight_units_ = 0;
         in_flight_bytes_ = 0;
         work_may_be_in_flight_ = false;
         fail_after_in_flight_event_ = false;
+        active_timing_enabled_ =
+            config_.collect_timing_measurements &&
+            timing_capture != ExpertTierDeviceTimingCapture::Disabled;
         in_flight_timing_valid_ = false;
         transfer_device_nanoseconds_ = 0;
         transfer_host_nanoseconds_ = 0;
-        transfer_bytes_ = static_cast<std::uint64_t>(destination.bytes);
+        transfer_bytes_=contiguous_total_bytes_;
         failure_.clear();
         progress_ = ExpertTierWeightTransferProgress::Pending;
         transfer_started_at_ = std::chrono::steady_clock::now();
@@ -546,6 +646,8 @@ namespace llaminar2
             bytes = std::min(
                 config_.staging.sizeBytes(),
                 contiguous_total_bytes_ - contiguous_completed_bytes_);
+            if(contiguous_wire_row_bytes_!=contiguous_cpu_row_bytes_ || contiguous_wire_row_bytes_!=contiguous_gpu_row_bytes_)
+                bytes=std::min(bytes,contiguous_wire_row_bytes_-contiguous_completed_bytes_%contiguous_wire_row_bytes_);
         }
         else
         {
@@ -553,7 +655,7 @@ namespace llaminar2
                 layout_.unit_count - completed_units_;
             unit_count =
                 std::min(layout_.maximum_units_per_chunk, remaining);
-            bytes = layout_.chunkBytes(unit_count);
+            bytes = layout_.chunkBytes(unit_count,completed_units_);
             byte_offset = layout_.chunkBytes(completed_units_);
         }
         if (bytes == 0 || bytes > config_.staging.sizeBytes() ||
@@ -567,7 +669,7 @@ namespace llaminar2
             return publishServiceChunk(byte_offset, unit_count, bytes, error);
 
         bool timing_started = true;
-        if (config_.collect_timing_measurements)
+        if (active_timing_enabled_)
         {
             timing_started = backend_->recordEvent(
                 chunk_timing_start_event_,
@@ -594,10 +696,10 @@ namespace llaminar2
              * ownership edge is required.
              */
             const auto host_copy_started = std::chrono::steady_clock::now();
-            std::memcpy(
-                pinned_chunk_,
-                cpu_source_.data() + byte_offset,
-                bytes);
+            if(!gatherExpertTierCPUWeightChunk(layout_,cpu_source_,completed_units_,unit_count,
+                    {static_cast<uint8_t*>(pinned_chunk_),bytes})) {
+                fail("CPU expert native intersection gather failed",error);return false;
+            }
             recordHostCopyDuration(
                 std::chrono::steady_clock::now() - host_copy_started);
             const bool copied = submitted && TransferEngine::instance().enqueueBackgroundStagingCopy(
@@ -613,18 +715,18 @@ namespace llaminar2
             submitted = submitted && TransferEngine::instance().enqueueBackgroundStagingCopy(
                 config_.execution, MappedTransferDirection::DeviceToHost,
                 const_cast<std::uint8_t *>(gpu_contiguous_source_),
-                contiguous_total_bytes_, byte_offset, config_.staging, 0u, bytes, &failure_);
+                contiguous_gpu_storage_bytes_, floatingOffset(true), config_.staging, 0u, bytes, &failure_);
         }
         else if (direction_ == Direction::CpuToGpuContiguous)
         {
             const auto host_copy_started = std::chrono::steady_clock::now();
             std::memcpy(
-                pinned_chunk_, cpu_source_.data() + byte_offset, bytes);
+                pinned_chunk_, cpu_source_.data() + floatingOffset(false), bytes);
             recordHostCopyDuration(
                 std::chrono::steady_clock::now() - host_copy_started);
             submitted = submitted && TransferEngine::instance().enqueueBackgroundStagingCopy(
                 config_.execution, MappedTransferDirection::HostToDevice,
-                gpu_contiguous_destination_, contiguous_total_bytes_, byte_offset,
+                gpu_contiguous_destination_, contiguous_gpu_storage_bytes_, floatingOffset(true),
                 config_.staging, 0u, bytes, &failure_);
         }
         else
@@ -633,7 +735,7 @@ namespace llaminar2
         }
 
         bool timing_stopped = true;
-        if (config_.collect_timing_measurements)
+        if (active_timing_enabled_)
         {
             timing_stopped = backend_->recordEvent(
                 chunk_timing_stop_event_,
@@ -670,13 +772,19 @@ namespace llaminar2
                                ? "Tier transfer failed to submit a conversion/copy chunk"
                                : "Tier transfer failed to record exact timing events";
             if (!in_flight_timing_valid_ &&
-                config_.collect_timing_measurements)
+                active_timing_enabled_)
             {
                 ++stats_.timing_measurement_failures;
             }
         }
         recordSubmittedChunk(bytes);
         return true;
+    }
+
+    void ExpertTierWeightTransferLane::bindCPUEncodedWriteOwnership(std::shared_ptr<std::mutex> owner)
+    {
+        if (!quiescent()) throw std::logic_error("CPU encoded write ownership requires a quiescent reserved lane");
+        cpu_encoded_write_mutex_ = std::move(owner);
     }
 
     MappedTransferProgressSlot *ExpertTierWeightTransferLane::serviceCommand() noexcept
@@ -696,7 +804,7 @@ namespace llaminar2
             {
                 if (isContiguousDirection())
                     service_read_.publishDeviceToMappedHost(gpu_contiguous_source_,
-                        contiguous_total_bytes_, byte_offset, bytes, source_dependency_);
+                        contiguous_gpu_storage_bytes_, floatingOffset(true), bytes, source_dependency_);
                 else
                     service_read_.publishPackedDeviceToMappedHost(gpu_source_, layout_,
                         completed_units_, unit_count, device_chunk_, config_.staging.sizeBytes(),
@@ -705,11 +813,14 @@ namespace llaminar2
             else
             {
                 const auto started = std::chrono::steady_clock::now();
-                std::memcpy(pinned_chunk_, cpu_source_.data() + byte_offset, bytes);
+                if(isContiguousDirection())std::memcpy(pinned_chunk_,cpu_source_.data()+floatingOffset(false),bytes);
+                else if(!gatherExpertTierCPUWeightChunk(layout_,cpu_source_,completed_units_,unit_count,
+                        {static_cast<uint8_t*>(pinned_chunk_),bytes}))
+                {fail("CPU expert service intersection gather failed",error);return false;}
                 recordHostCopyDuration(std::chrono::steady_clock::now() - started);
                 if (isContiguousDirection())
                     service_write_.publishMappedHostToDevice(gpu_contiguous_destination_,
-                        contiguous_total_bytes_, byte_offset, bytes);
+                        contiguous_gpu_storage_bytes_, floatingOffset(true), bytes);
                 else
                     service_write_.publishPackedMappedHostToDevice(gpu_destination_, layout_,
                         completed_units_, unit_count, device_chunk_, config_.staging.sizeBytes());
@@ -755,7 +866,7 @@ namespace llaminar2
                 return fail(failure_, error);
             }
             ready = result == MappedTransferProgress::Ready;
-            if (ready && config_.collect_timing_measurements)
+            if (ready && active_timing_enabled_)
             {
                 const auto elapsed = command->completedDeviceNanoseconds();
                 if (!elapsed)
@@ -776,7 +887,7 @@ namespace llaminar2
         }
 
         work_may_be_in_flight_ = false;
-        if (config_.collect_timing_measurements &&
+        if (active_timing_enabled_ &&
             in_flight_timing_valid_ &&
             !collectCompletedChunkTiming(error))
         {
@@ -800,13 +911,10 @@ namespace llaminar2
         {
             /* D2H completion makes the pinned bytes safe for final CPU copy. */
             const auto host_copy_started = std::chrono::steady_clock::now();
-            std::memcpy(
-                cpu_destination_.data() +
-                    (isContiguousDirection()
-                         ? contiguous_completed_bytes_
-                         : layout_.chunkBytes(completed_units_)),
-                pinned_chunk_,
-                in_flight_bytes_);
+            if(isContiguousDirection())std::memcpy(cpu_destination_.data()+floatingOffset(false),pinned_chunk_,in_flight_bytes_);
+            else if(!scatterExpertTierCPUWeightChunk(layout_,
+                    {static_cast<const uint8_t*>(pinned_chunk_),in_flight_bytes_},completed_units_,in_flight_units_,cpu_destination_,cpu_encoded_write_mutex_.get()))
+                return fail("CPU expert native intersection scatter failed",error);
             recordHostCopyDuration(
                 std::chrono::steady_clock::now() - host_copy_started);
         }
@@ -890,7 +998,7 @@ namespace llaminar2
             {{"lane", config_.lane_name},
              {"direction", directionName(gpu_to_cpu)},
              {"device", config_.device.to_string()}});
-        if (config_.collect_timing_measurements)
+        if (active_timing_enabled_)
         {
             PerfStatsCollector::recordTimingNs(
                 "moe_overlay_residency",

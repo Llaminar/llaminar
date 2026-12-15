@@ -48,16 +48,6 @@ namespace llaminar2
 
         std::string architectureName() const override { return "qwen3"; }
 
-        SamplingParams getRecommendedSamplingParams() const override
-        {
-            SamplingParams params;
-            params.temperature = 0.6f;
-            params.top_p = 0.95f;
-            params.top_k = 20;
-            params.presence_penalty = 1.5f;
-            return params;
-        }
-
         /** @brief Return the shared Qwen continuation with its paragraph boundary. */
         std::string getStopThinkingPrompt() const override
         {
@@ -123,11 +113,6 @@ namespace llaminar2
             GraphSchema schema;
             schema.name = "qwen3";
             schema.version = "1.0";
-
-            // TP Allreduce Precision Policy — first 6 layers FP32 for
-            // numerical stability; remaining layers FP16
-            schema.tp_allreduce_default_precision = "fp16";
-            schema.tp_allreduce_fp32_layer_count = 6;
 
             schema.required_params = {
                 "n_layers", "d_model", "n_heads", "n_kv_heads",
@@ -238,7 +223,7 @@ namespace llaminar2
                 {"gate", {"seq_len", "local_d_ff"}, "fp32", BufferSemantic::Scratch, "ffn_scratch", 10, "Gate projection for SwiGLU"},
                 {"up", {"seq_len", "local_d_ff"}, "fp32", BufferSemantic::Scratch, "ffn_scratch", 10, "Up projection for SwiGLU"},
                 {"lm_head_input_row", {"1", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Stable selected hidden row for bucketed prefill LM head"},
-                {"lm_head_input_rows", {"mtp_target_query_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Compact verifier hidden rows for row-indexed LM head"},
+                {"lm_head_input_rows", {"terminal_logit_row_capacity", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Compact ordinary or verifier hidden rows for row-indexed LM head"},
             };
 
             schema.model_buffers = {

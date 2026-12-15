@@ -11,13 +11,18 @@
 #include "../qwen35/Qwen35Graph.h"
 #include "../../execution/compute_stages/stages/HiddenStateRowSelectStage.h"
 #include "../../execution/moe/DeviceMoERebalanceController.h"
+#include "../../execution/moe/ExpertHistogramSource.h"
 #include "../../execution/moe/DeviceMoEOverlayEpochArena.h"
 #include "../../execution/moe/MoERuntimeTable.h"
 #include "../../execution/moe/MoEOverlayReturnLayout.h"
+#include "../../execution/moe/MoEProjectionArenaGeometry.h"
+#include "../../execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +34,7 @@ namespace llaminar2
     class ILocalTPContext;
     class IMoERuntimeTable;
     class MappedHostTransferArena;
+    class MoEOverlayDispatchTicketStorage;
     class MoELocalExpertSerialBufferArena;
     class MoEExpertOwnerMap;
     class MoEOverlayCollectiveWorkspace;
@@ -48,15 +54,6 @@ namespace llaminar2
         NonDecode,
         SerialDecode,
         GroupedMainVerifier,
-    };
-
-    /**
-     * @brief Typed authority decision for host runtime-histogram registration.
-     */
-    enum class MoERuntimeHistogramProducerRole : std::uint8_t
-    {
-        NotProducer,
-        ProductionDecode,
     };
 
     /**
@@ -87,6 +84,16 @@ namespace llaminar2
         }
     }
 
+    /** @brief Frozen continuation descriptor, never live placement/residency state. */
+    struct QwenRoutedContinuationTopology
+    {
+        int tier_index = -1;
+        const RoutedExpertDomain *domain = nullptr;
+        int graph_local_participant = -1;
+        bool captured_continuation_device = false;
+        bool captured_local_tp = false;
+    };
+
     /**
      * @brief Qwen 3.5 MoE graph builder
      *
@@ -96,13 +103,103 @@ namespace llaminar2
      */
     class Qwen35MoEGraph : public Qwen35Graph
     {
+        /**
+         * @brief Original immutable routed source used by all layer/family expansions.
+         * @details Equal canonical setup maps alias the existing admitted residency
+         * metadata owner. If initial preferred placement differs, retain the one
+         * canonical map the old graph path required, replacing its former per-stage
+         * copies under the same graph metadata lifetime. This is never a live map.
+         */
+        struct RoutedForwardRecipe
+        {
+            DeviceId source_device;
+            DeviceId effective_device;
+            std::shared_ptr<const MoEExpertOverlayRuntimePlan> runtime;
+            std::shared_ptr<const MoERoutedExpertPlacementPlan> source;
+            std::shared_ptr<const MoEExpertOwnerMap> owners;
+            QwenRoutedContinuationTopology continuation;
+            bool reused_original_owners = false;
+        };
+        PreparedGraphTemplate<RoutedForwardRecipe> routed_forward_template_;
+        std::uint64_t canonical_owner_map_build_attempts_ = 0;
+        std::uint64_t continuation_resolution_attempts_ = 0;
+        std::uint64_t original_owner_map_reuses_ = 0;
+        std::uint64_t routed_layer_specialization_attempts_ = 0;
+        /** @brief Prepare routed metadata independently of later weight/store publication. */
+        const RoutedForwardRecipe &prepareRoutedForwardRecipe(DeviceId device);
+        /** @brief Borrow the original routed recipe, preparing it once on cold entry. */
+        const RoutedForwardRecipe &routedForwardRecipe(DeviceId device);
+        /** @brief Const queries may only borrow a previously published routed recipe. */
+        const RoutedForwardRecipe &routedForwardRecipe(DeviceId device) const;
+
+        /**
+         * @brief Resolve whether the canonical local GPU fold must consume external expert results.
+         * @param plan Original admitted routed topology and frozen per-layer quotas.
+         * @param owners Actual complete expert ownership used by this captured graph.
+         * @param layer Model-global routed layer.
+         * @param mode Existing residency policy; mutable zero tiers require frozen zero quotas.
+         * @param completed_return Exact root return node, or absent on a non-root graph.
+         * @return True only when this layer has an external contribution; no dummy frontier is created.
+         * @throws std::logic_error For absent/incompatible ownership or unresolved mutable zero capacity.
+         */
+        static bool requiresCapturedSparseReturn(const MoERoutedExpertPlacementPlan& plan,
+            const MoEExpertOwnerMap& owners, int layer, MoERebalanceRuntimeMode mode,
+            std::optional<std::string_view> completed_return = std::nullopt);
+
+        /** Metadata-sealed arena replacement, present only for the explicit projection mode. */
+        std::optional<MoEProjectionArenaGeometry> projection_arena_;
+        std::optional<MoEIntermediateShardArenaGeometry> intermediate_shard_arena_; ///< Original source-only local-F activation BOM.
+
+        /** @brief Bind source-derived geometry at the existing model-context injection boundary. */
+        void bindProjectionArena();
+        /** @return The admitted projection layout, or null for whole-expert modes; throws before binding. */
+        const MoEProjectionArenaGeometry *projectionArena() const;
+        /** @return The original GPU F-shard layout, or null for another physical policy. */
+        const MoEIntermediateShardArenaGeometry *intermediateShardArena() const;
+        /**
+         * @brief Declare the static original homogeneous GPU FFN using reusable local/collective builders.
+         * @param layer Actual source-bound model or predictor layer weights.
+         * @param buffers Existing admitted per-device activation roles.
+         * @param identity Original source layer and immutable workload identity.
+         * @param rows Exact physical query rows; the optional count owns the live prefix.
+         * @param device Original native participant, preserving its global/cohort coordinates.
+         * @param stream Exact cold publication stream.
+         * @param count Sole device-owned live prefix, or null for a fully active declaration.
+         * @param positions Original absolute positions used by the router contract.
+         * @param predictor Existing QFN HC/residual owner for a shared predictor, when present.
+         * @param phase Explicit arithmetic/service phase, independent of row count.
+         * @return Participant-local norm/routed/shared/sum/residual graph with one FFN sum.
+         * @throws std::invalid_argument For unsupported scope/phase, missing original source or foreign arena/TP.
+         */
+        ComputeGraph buildIntermediateShardFFNGraphForLayer(const LayerWeights &layer, ActivationBuffers &buffers,
+            const LayerGraphSourceIdentity &identity, int rows, DeviceId device, void *stream,
+            const int32_t *count, const int32_t *positions, const Qwen4ExpPredictorResidualBinding *predictor,
+            MoEOverlayServicePhaseHint phase);
+        /**
+         * @brief Declare the static original homogeneous multi-socket CPU F-shard FFN.
+         * @param layer Actual source-bound model or predictor layer weights.
+         * @param buffers Existing admitted per-device activation roles.
+         * @param identity Original source layer and immutable workload identity.
+         * @param rows Exact physical query rows.
+         * @param device Original native CPU participant.
+         * @param predictor Existing QFN HC/residual owner for a shared predictor, when present.
+         * @param phase Explicit arithmetic/service phase, independent of row count.
+         * @return Participant-local norm/router/shared/routed/gate/sum/residual graph with one FFN AllReduce.
+         * @throws std::invalid_argument For unsupported scope/phase, foreign source/domain, or missing shard triplets.
+         * @throws std::logic_error For expired initial construction bank or incomplete expert shard ownership.
+         */
+        ComputeGraph buildCPUIntermediateShardFFNGraphForLayer(const LayerWeights &layer, ActivationBuffers &buffers,
+            const LayerGraphSourceIdentity &identity, int rows, DeviceId device,
+            const Qwen4ExpPredictorResidualBinding *predictor, MoEOverlayServicePhaseHint phase);
+
+
     public:
         /// Construct with full model context
         Qwen35MoEGraph(std::shared_ptr<ModelContext> model_ctx,
                        std::shared_ptr<IMPIContext> mpi_ctx,
                        const GraphConfig &config);
 
-        /// Construct for layer-level operations only
+        /** @brief Construct a declaration; the production factory injects its model context next. */
         Qwen35MoEGraph(const GraphConfig &config,
                        std::shared_ptr<IMPIContext> mpi_ctx = nullptr);
 
@@ -113,6 +210,20 @@ namespace llaminar2
         // =====================================================================
 
         std::string architectureName() const override { return "qwen35moe"; }
+
+        /** @copydoc QwenGraphBase::prepareForwardGraphTemplate */
+        void prepareForwardGraphTemplate(DeviceId device) override;
+        /** @copydoc QwenGraphBase::forwardGraphTemplateStats */
+        [[nodiscard]] PreparedGraphTemplateStats forwardGraphTemplateStats() const override;
+
+
+        /**
+         * @brief Inject the source context before schema resolution or graph construction.
+         * @param model_ctx Model lifetime owning GGUF metadata and prepared weights.
+         * @throws std::invalid_argument If projection mode lacks native-domain/source metadata.
+         * @throws std::logic_error If a bound projection graph is rebound to another model.
+         */
+        void setModelContext(std::shared_ptr<IModelContext> model_ctx) override;
 
         GraphSchema getSchema() const override;
 
@@ -127,6 +238,20 @@ namespace llaminar2
             void *device_state_publication_stream,
             const int32_t *sequence_lengths_device = nullptr,
             const int32_t *absolute_position_ids_device = nullptr) override;
+
+        /**
+         * @brief Compose the existing routed body with immutable source/workload and HC destinations.
+         * @param identity Exact frozen source and predictor depth, independent of cache ordinal.
+         * @param predictor QFN predictor HC/rows/write targets, or nullptr for unchanged main/inline behavior.
+         * @return Existing routed graph using one canonical implementation.
+         * @throws std::invalid_argument For a mismatched source, participant, count or predictor policy.
+         */
+        ComputeGraph buildFFNGraphForLayer(
+            const LayerWeights &layer, ActivationBuffers &buffers,
+            const LayerGraphSourceIdentity &identity, int seq_len, int batch_size,
+            DeviceId device, void *device_state_publication_stream,
+            const int32_t *sequence_lengths_device, const int32_t *absolute_position_ids_device,
+            const Qwen4ExpPredictorResidualBinding *predictor);
 
         ComputeGraph buildDeviceMoERebalanceMaintenanceGraph(
             DeviceId device) override;
@@ -180,9 +305,11 @@ namespace llaminar2
         /// Append active MoE runtime placement state to prefix-cache fingerprints.
         void appendPrefixCacheFingerprintMaterial(PrefixFingerprintMaterial &material) const override;
 
+        /** @copydoc IGraphBuilder::prefixCacheRuntimeStateCapacity */
+        size_t prefixCacheRuntimeStateCapacity() const override;
         bool capturePrefixCacheRuntimeState(std::vector<uint8_t> &state, void *stream) override;
         PrefixCacheRuntimeRestoreResult restorePrefixCacheRuntimeState(
-            const std::vector<uint8_t> &state,
+            std::span<const uint8_t> state,
             void *stream) override;
         bool prefixCacheRuntimeStateRequiresDeviceRehydration() const override
         {
@@ -240,6 +367,28 @@ namespace llaminar2
         mirroredLayerCheckpoints() const;
 
     protected:
+        /**
+         * @brief Declare original epoch storage before prepared-weight publication.
+         * @param device Exact allocator owned by the admitted model context.
+         * @return Existing epoch/bank/slot declaration with the original WeightManager PMA.
+         * @throws std::logic_error For absent model admission, an unowned device,
+         *         or a bound prepared store carrying a different authority.
+         * @note This resolves the same immutable model owner injected by the
+         *       runner factory; it allocates nothing and creates no new authority.
+         */
+        DeviceMoEOverlayEpochArena::Config moeOverlayEpochArenaConfig(DeviceId device) const;
+
+        /**
+         * @brief Require the original model-bound prepared store before Batch construction.
+         * @param device Exact Batch allocator already owned by the model admission.
+         * @return Same shared model/PMA identity carried by the prepared store.
+         * @throws std::logic_error For missing prepared binding, missing model admission,
+         *         an unowned device or a foreign prepared-store authority.
+         * @note Early epoch declaration remains legal before store publication; an
+         *       actual Batch must consume the store installed by the runner factory.
+         */
+        std::shared_ptr<PhysicalMemoryAuthority> moeActivationBatchMemoryAuthority(DeviceId device) const;
+
         /**
          * @brief Retain every grouped-verifier embedding row on device.
          *
@@ -406,9 +555,42 @@ namespace llaminar2
             bool state_sideband_enabled = false;
         };
 
-        static std::string moeRuntimeTableKey(
+        /**
+         * @brief Name one immutable device, stage interval and runtime role.
+         * @param device Exact participant whose graph owns the table.
+         * @param identity Durable, transient-prefill or depth-scoped role.
+         * @return Stage-bound identity shared by construction and prefix metadata.
+         * @throws std::invalid_argument If the role carries an invalid depth.
+         */
+        std::string moeRuntimeTableKey(
             DeviceId device,
-            const MoERuntimeTableIdentity &identity);
+            const MoERuntimeTableIdentity &identity) const;
+        /**
+         * @brief Resolve compact runtime storage before any device allocation.
+         * @param device Exact participant that will own the mirrored table.
+         * @param identity Runtime role, including canonical-parent ownership.
+         * @param num_layers_override Requested compact row count, or -1 for main rows.
+         * @param bind_overlay_epoch Whether the stage's placement manifest owns banks.
+         * @return Base table configuration with checked global origin and local count.
+         * @throws std::invalid_argument If geometry is invalid or the placement belongs to another stage.
+         * @throws std::logic_error If an overlay table has no placement authority.
+         */
+        DeviceMoERuntimeTable::Config moeRuntimeTableConfig(
+            DeviceId device,
+            const MoERuntimeTableIdentity &identity,
+            int num_layers_override,
+            bool bind_overlay_epoch) const;
+        /**
+         * @brief Construct or reuse a graph-owned runtime with immutable stage geometry.
+         * @param device Exact participant that owns all mirrored banks.
+         * @param identity Runtime role and optional sidecar depth.
+         * @param prefill_token_capacity Live graph's required persistent route capacity.
+         * @param num_layers_override Compact row count, or -1 for the main stage.
+         * @param histogram_producer_role Whether this graph publishes decode evidence.
+         * @param bind_overlay_epoch Whether banks consume the canonical placement ticket.
+         * @return Retained table, or null for a non-GPU participant.
+         * @throws std::logic_error If a retained resource or placement identity changes.
+         */
         IMoERuntimeTable *moeRuntimeTableForDevice(
             DeviceId device,
             const MoERuntimeTableIdentity &identity,
@@ -507,6 +689,26 @@ namespace llaminar2
             MoERuntimeHistogramProducerRole histogram_producer_role);
 
     private:
+        /** Device-free archive tests install real tables without admitting GPU work. */
+        friend struct Qwen35MoEPrefixRuntimeTestPeer;
+
+        /**
+         * @brief Create this exact forward invocation's original dispatch ticket.
+         *
+         * WorkspaceDeclaration retains only checked geometry; no persistent
+         * mapped arena is requested. Executable construction retains the same
+         * per-device arena, native binding and original epoch pointer.
+         * @param layer_idx Original source layer.
+         * @param rows Exact physical forward row capacity.
+         * @param device Original GPU publisher.
+         * @param epoch Original request epoch pointer borrowed by executable graphs.
+         * @return Ticket with the immutable original forward construction purpose.
+         * @throws std::invalid_argument For invalid original purpose or geometry.
+         */
+        std::shared_ptr<MoEOverlayDispatchTicketStorage> dispatchTicketForForward(
+            int layer_idx, int rows, DeviceId device,
+            const DeviceMoEOverlayEpochTicket *epoch);
+
         /**
          * @brief Return model-lifetime mapped ticket storage for one GPU.
          *
@@ -587,6 +789,12 @@ namespace llaminar2
          * graph executes all layer-local rehydration transactions.
          */
         bool prefix_runtime_device_rehydration_pending_ = false;
+
+        struct FFNBuildContext;
+        /** @brief Lower the heterogeneous/tiered ExpertOverlay branch of buildFFNGraphForLayer. */
+        void buildFFNExpertOverlayBranch(FFNBuildContext &ctx);
+        /** @brief Lower shared-expert FFN, combine, residual, and diagnostics for buildFFNGraphForLayer. */
+        void buildFFNSharedAndFinalizeSection(FFNBuildContext &ctx);
 
         /**
          * @brief Persistent one-row buffers populated by optional graph diagnostics.

@@ -11,7 +11,7 @@
 #include "backends/CPUExecutionGeometry.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
-#include "CPUNativeVNNIPreparedFootprint.h"
+#include "CPUNativeQuantisedPreparedFootprint.h"
 #include "tensors/TensorType.h"
 #include <string_view>
 
@@ -32,7 +32,7 @@ namespace llaminar2
     {
     public:
         /**
-         * @brief Declare a source-native, unrotated projection without loading weights.
+         * @brief Declare a source-native projection without loading weights.
          * @param format Canonical source format, including F32/F16/BF16.
          * @param geometry Participant and physical matrix geometry.
          * @return Exact named Q8/partial envelope; floating projections require neither.
@@ -51,13 +51,13 @@ namespace llaminar2
             const CPUProjectionWorkspaceGeometry &geometry);
         /**
          * @brief Declare the same bank from an actually prepared encoding.
-         * @param footprint Live prepared encoding, including optional rotated encoding.
+         * @param footprint Live prepared encoding.
          * @param codebook Arithmetic source identity retained by the prepared engine.
          * @param geometry Exact dimensions and participant policy observation.
          * @return Checked named Q8 and ordered-partial envelope.
          * @throws std::invalid_argument For incomplete matrix, cache, ISA or worker geometry.
          */
-        static WorkspaceRequirements prepared(const cpu::native_vnni::NativeVNNIPreparedFootprint &footprint,
+        static WorkspaceRequirements prepared(const cpu::native_quantised::NativeQuantisedPreparedFootprint &footprint,
             std::uint8_t codebook, const CPUProjectionWorkspaceGeometry &geometry);
     };
 }

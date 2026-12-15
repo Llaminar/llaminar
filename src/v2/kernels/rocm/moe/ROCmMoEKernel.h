@@ -1,5 +1,8 @@
 /**
  * @file ROCmMoEKernel.h
+ * @details Prepared model weight types own router operand precision. FP16 gates
+ * consume half-RNE hidden values while expert Q8 still reads original hidden;
+ * no graph-local half-weight cache may duplicate the prepared-weight authority.
  * @brief ROCm/HIP implementation of MoE kernel operations
  *
  * Implements IMoEKernel for ROCm GPU execution using HIP kernels.
@@ -13,13 +16,25 @@
  * - SwiGLU: silu(gate) * up activation
  *
  * All operations are dispatched on the kernel's bound HIP stream.
+ * Complete local HC/router/FFN preparation extends the same retained source,
+ * table and workspace authority; the original HC stage keeps its physical
+ * leases and no parallel weight owner or default execution policy is added.
  */
 
 #pragma once
+#include "execution/moe/GPUExpertIntermediateTiling.h"
+#include "kernels/common/OriginalM1HiddenQ8Publication.h"
+#include "execution/moe/MoEIntermediateShardDescriptorDeclaration.h"
 
 #include "../../IMoEKernel.h"
+#include "../../../config/MoERouterArithmeticPolicy.h"
 #include "../../common/DeviceResidentRouterGateCache.h"
+#include "../../common/MoEDecodeDescriptorPublication.h"
+#include "../../common/ResidentMoEFFN.h"
 #include "../ROCmKernelBase.h"
+#include "../gemm/ROCmMoERouteOwnedTuning.h"
+#include "../gemm/ROCmGateUpLastProducer.h"
+#include "../gemm/ROCmDownLastProducer.h"
 #include "../../../tensors/TensorType.h"
 #include "../../../execution/moe/MoERuntimePointerWorkspaceOwners.h"
 
@@ -27,16 +42,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 namespace llaminar2
 {
     class PersistentWorkspaceSlotLease;
+    namespace rocm::grouped_ffn { struct LocalPublication; }
 
     namespace rocm
     {
         class HipBLASGemmKernel;
+        struct MoEGroupedPopulationKey;
+        enum class MoEGroupedDirectorySource;
+        struct FullNativeHCFFNPrefixArgs;
     }
 
     /**
@@ -48,9 +68,39 @@ namespace llaminar2
      * Constructor requires a device ordinal. The kernel obtains its
      * HIP stream from GPUDeviceContextPool.
      */
-    class ROCmMoEKernel : public IMoEKernel, public ROCmKernelBase
+    class ROCmMoEKernel : public IMoEKernel, public ROCmKernelBase, public IResidentMoEFFNPreparation
     {
     public:
+        /** @copydoc IResidentMoEFFNPreparation::prepareResidentMoEFFN */
+        std::unique_ptr<PreparedResidentMoEFFN> prepareResidentMoEFFN(
+            const ResidentMoEFFNRequest& request,void* stream) override;
+
+        /** @brief Prepare one explicit original-router/native-layout FFN program.
+         * @param request Existing original source and output declaration.
+         * @param router_weights Original prepared FP16 router matrix.
+         * @param indices Original public routing IDs. @param weights Original public probabilities.
+         * @param normalize Original topK normalization policy. @param stream Exact preparation stream.
+         * @return Existing sealed local program owner with router incorporated.
+         */
+        std::unique_ptr<PreparedResidentMoEFFN> prepareNativeLayoutRouterFFN(
+            const ResidentMoEFFNRequest& request,TensorBase* router_weights,TensorBase* indices,
+            TensorBase* weights,bool normalize,void* stream);
+
+        /**
+         * @brief Prepare the complete original HC prefix and router/FFN in the existing resident owner.
+         * @param request Original source/table/output declaration resolved by the same FFN preparation authority.
+         * @param router_weights Original prepared FP16 router matrix.
+         * @param indices Original public routing IDs. @param weights Original public probabilities.
+         * @param normalize Original topK normalization policy.
+         * @param prefix Borrowed original HC binding; its stage retains and validates all tensor/source/count leases.
+         * Its barrier_state must be null because this owner binds the complete instance-owned barrier slot.
+         * @param stream Exact original non-default preparation stream.
+         * @return The existing prepared resident interface, admitted once for the actual complete function.
+         */
+        std::unique_ptr<PreparedResidentMoEFFN> prepareFullNativeHCFFN(
+            const ResidentMoEFFNRequest& request,TensorBase* router_weights,TensorBase* indices,
+            TensorBase* weights,bool normalize,const rocm::FullNativeHCFFNPrefixArgs& prefix,void* stream);
+
         /**
          * @brief Construct a ROCm MoE kernel for the given device
          * @param device_ordinal ROCm GPU ordinal (0-based)
@@ -72,6 +122,15 @@ namespace llaminar2
         void resetDynamicState() override;
 
         /** @copydoc IMoEKernel::packMoEOverlayActivationDispatch */
+        /** @copydoc IMoEKernel::beginOriginalMoEOverlayInvocation */
+        bool beginOriginalMoEOverlayInvocation(const MoEKernelLaunchContext&,const MoEOverlayOriginalNativeBeginLaunch&) override;
+        /** @copydoc IMoEKernel::retireOriginalMoEOverlayInvocation */
+        bool retireOriginalMoEOverlayInvocation(const MoEKernelLaunchContext&,const MoEOverlayOriginalNativeRetireLaunch&) override;
+        /** @copydoc IMoEKernel::retireOriginalMoEOverlayInvocationBatch */
+        bool retireOriginalMoEOverlayInvocationBatch(const MoEKernelLaunchContext&,const MoEOverlayActivationSingleRowReturnBatchLaunch&) override;
+        /** @copydoc IMoEKernel::retireOriginalMoEOverlayInvocationBatch */
+        bool retireOriginalMoEOverlayInvocationBatch(const MoEKernelLaunchContext&,const MoEOverlayActivationMultiRowReturnBatchLaunch&) override;
+
         bool packMoEOverlayActivationDispatch(
             const MoEKernelLaunchContext &launch,
             const MoEOverlayActivationDispatchPackLaunch &packet) override;
@@ -150,6 +209,11 @@ namespace llaminar2
             const MoEKernelLaunchContext &launch,
             const MoENodeLocalRouteConsumeLaunch &consumption) override;
 
+        /** @copydoc IMoEKernel::consumeSingleRowNodeLocalCanonicalRoutes */
+        bool consumeSingleRowNodeLocalCanonicalRoutes(
+            const MoEKernelLaunchContext &launch,
+            const MoENodeLocalRouteConsumeLaunch &consumption) override;
+
         /** @copydoc IMoEKernel::beginNodeLocalDensePublication */
         bool beginNodeLocalDensePublication(
             const MoEKernelLaunchContext &launch,
@@ -202,6 +266,11 @@ namespace llaminar2
             override;
 
         /** @copydoc IMoEKernel::acquireMoEOverlayEpoch */
+        /** @brief Execute the original arena's captured finite parent Arm/Close action. */
+        bool runMoEOverlayEpochParentAction(const MoEKernelLaunchContext &launch,
+            DeviceMoEOverlayEpochControl *control, DeviceMoEOverlayEpochStatus *status,
+            DeviceMoEOverlayEpochParentAction action) override;
+
         bool acquireMoEOverlayEpoch(
             const MoEKernelLaunchContext &launch,
             DeviceMoEOverlayEpochControl *control,
@@ -318,6 +387,16 @@ namespace llaminar2
             MoERoutingResult &host_result,
             const int *device_effective_seq_len) override;
 
+        /** @copydoc IMoEKernel::publishOwnedRouteRows */
+        bool publishOwnedRouteRows(const MoERouterRowPublication &publication) override;
+
+        /** @copydoc IMoEKernel::routeOwnedRowsWithTensors */
+        bool routeOwnedRowsWithTensors(
+            ITensor *hidden, ITensor *gate_weights,
+            const MoERouterRowPacketLayout &layout, int d_model, int num_experts,
+            bool normalize_weights, ITensor *packet, std::uint64_t *selected_bytes,
+            const std::int32_t *live_rows) override;
+
         bool routeVerifierRowsDecodeEquivalent(
             ITensor *hidden, ITensor *gate_weights,
             int seq_len, int d_model, int num_experts, int top_k,
@@ -325,6 +404,13 @@ namespace llaminar2
             ITensor *output_indices, ITensor *output_weights,
             const int *device_effective_seq_len = nullptr,
             DeviceMoELayerRuntime *deferred_selected_route_ledger = nullptr) override;
+
+        /** @brief Route counted verifier rows with the original graph's immutable topology policy. */
+        bool routeGroupedVerifierWithPolicy(LocalGPUExpertKernelPolicy policy,
+            ITensor *hidden, ITensor *gate_weights,
+            int seq_len, int d_model, int num_experts, int top_k, bool normalize_weights,
+            ITensor *output_indices, ITensor *output_weights,
+            const int *device_effective_seq_len, DeviceMoELayerRuntime *deferred_selected_route_ledger);
 
         /**
          * @brief Bind HIP router scratch and immutable gate caches before capture.
@@ -337,6 +423,7 @@ namespace llaminar2
             ITensor *gate_weights,
             const MoERouteLaunchPlan &plan) override;
 
+        /** @copydoc IMoEKernel::decodeRouteSelect */
         bool decodeRouteSelect(
             DeviceMoELayerRuntime *runtime_layer,
             ITensor *hidden, ITensor *gate_weights,
@@ -346,8 +433,10 @@ namespace llaminar2
             bool write_legacy_outputs,
             bool update_runtime_histogram,
             const int32_t *absolute_position_ids_device,
-            RoutedExpertRowExecutionPolicy row_execution_policy) override;
+            RoutedExpertRowExecutionPolicy row_execution_policy,
+            const int32_t *active_row_count_device = nullptr) override;
 
+        /** @copydoc IMoEKernel::decodeRouteSelectWithReadyRebalanceApply */
         bool decodeRouteSelectWithReadyRebalanceApply(
             DeviceMoELayerRuntime *runtime_layers,
             DeviceMoELayerRuntime *runtime_layer,
@@ -368,7 +457,8 @@ namespace llaminar2
             int rebalance_target_layer,
             uint32_t rebalance_command_buffer_count,
             const int32_t *absolute_position_ids_device,
-            RoutedExpertRowExecutionPolicy row_execution_policy) override;
+            RoutedExpertRowExecutionPolicy row_execution_policy,
+            const int32_t *active_row_count_device = nullptr) override;
 
         void zeroBuffer(ITensor *tensor, size_t bytes) override;
 
@@ -419,28 +509,30 @@ namespace llaminar2
             ITensor *const *up_tensors,
             const int *expert_ids,
             const float *expert_weights,
-            const DeviceNativeVNNIMatrixDesc *down_descs,
+            const DeviceNativeQuantisedMatrixDesc *down_descs,
             int num_active,
             ITensor *output,
             int d_model,
             int intermediate) override;
 
         int uploadGroupedExpertDownDescriptorTable(
-            const DeviceNativeVNNIMatrixDesc *down_descs,
+            const DeviceNativeQuantisedMatrixDesc *down_descs,
             int num_experts,
             int d_model,
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
-                MoEDecodeDescriptorSource::StaticDescriptorTable) override;
+                MoEDecodeDescriptorSource::StaticDescriptorTable,
+            const MoEIntermediateShardDescriptorDeclaration *original_family = nullptr) override;
 
         int uploadGroupedExpertGateUpDescriptorTables(
-            const DeviceNativeVNNIMatrixDesc *gate_descs,
-            const DeviceNativeVNNIMatrixDesc *up_descs,
+            const DeviceNativeQuantisedMatrixDesc *gate_descs,
+            const DeviceNativeQuantisedMatrixDesc *up_descs,
             int num_experts,
             int d_model,
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
-                MoEDecodeDescriptorSource::StaticDescriptorTable) override;
+                MoEDecodeDescriptorSource::StaticDescriptorTable,
+            const MoEIntermediateShardDescriptorDeclaration *original_family = nullptr) override;
 
         /** @copydoc IMoEKernel::uploadGroupedExpertFloatingDownDescriptorTable */
         int uploadGroupedExpertFloatingDownDescriptorTable(
@@ -448,7 +540,9 @@ namespace llaminar2
             DeviceMoEWeightFormat weight_format,
             int num_experts,
             int d_model,
-            int intermediate) override;
+            int intermediate,
+            MoEDecodeDescriptorSource descriptor_source = MoEDecodeDescriptorSource::StaticDescriptorTable,
+            const MoEIntermediateShardDescriptorDeclaration *original_family = nullptr) override;
 
         /** @copydoc IMoEKernel::uploadGroupedExpertFloatingGateUpDescriptorTables */
         int uploadGroupedExpertFloatingGateUpDescriptorTables(
@@ -457,19 +551,21 @@ namespace llaminar2
             DeviceMoEWeightFormat weight_format,
             int num_experts,
             int d_model,
-            int intermediate) override;
+            int intermediate,
+            MoEDecodeDescriptorSource descriptor_source = MoEDecodeDescriptorSource::StaticDescriptorTable,
+            const MoEIntermediateShardDescriptorDeclaration *original_family = nullptr) override;
 
         bool updateGroupedExpertDownDescriptorTable(
             int descriptor_table_id,
-            const DeviceNativeVNNIMatrixDesc *down_descs,
+            const DeviceNativeQuantisedMatrixDesc *down_descs,
             int num_experts,
             int d_model,
             int intermediate) override;
 
         bool updateGroupedExpertGateUpDescriptorTables(
             int descriptor_table_id,
-            const DeviceNativeVNNIMatrixDesc *gate_descs,
-            const DeviceNativeVNNIMatrixDesc *up_descs,
+            const DeviceNativeQuantisedMatrixDesc *gate_descs,
+            const DeviceNativeQuantisedMatrixDesc *up_descs,
             int num_experts,
             int d_model,
             int intermediate) override;
@@ -524,6 +620,10 @@ namespace llaminar2
             int d_model,
             int intermediate) override;
 
+        /** @copydoc IMoEKernel::preparePairedRouterDecodeDescriptors */
+        MoEDecodeDescriptorPublisher preparePairedRouterDecodeDescriptors(
+            DeviceMoELayerRuntime *runtime_layer, int gateup_table, int down_table, int top_k) override;
+
         /** @copydoc IMoEKernel::prepareGroupedRuntimeDecodeLaunchState */
         bool prepareGroupedRuntimeDecodeLaunchState(
             int gateup_descriptor_table_id,
@@ -532,6 +632,16 @@ namespace llaminar2
             int d_model,
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source) override;
+
+        /** @copydoc IMoEKernel::prepareGateUpPublication */
+        std::uint64_t prepareGateUpPublication(int table,int top_k,MoEGateUpPublicationPolicy policy) override;
+        /** @copydoc IMoEKernel::gateUpPublicationSignature */
+        std::uint64_t gateUpPublicationSignature(int table,int top_k) const override;
+
+        /** @copydoc IMoEKernel::prepareDownPublication */
+        std::uint64_t prepareDownPublication(int table,int top_k,MoEDownPublicationPolicy policy) override;
+        /** @copydoc IMoEKernel::downPublicationSignature */
+        std::uint64_t downPublicationSignature(int table,int top_k) const override;
 
         /** @copydoc IMoEKernel::prepareGroupedTableDecodeLaunchState */
         bool prepareGroupedTableDecodeLaunchState(
@@ -565,7 +675,8 @@ namespace llaminar2
             int intermediate,
             MoEDecodeDescriptorSource descriptor_source =
                 MoEDecodeDescriptorSource::RuntimePlacementTable,
-            ITensor *canonical_route_contributions = nullptr) override;
+            ITensor *canonical_route_contributions = nullptr,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection) override;
 
         /**
          * @brief Execute fused workspace-native decode from device routing tensors.
@@ -587,7 +698,8 @@ namespace llaminar2
             ITensor *canonical_route_contributions = nullptr,
             DeviceMoELayerRuntime *runtime_layer = nullptr,
             MoEDecodeDescriptorSource descriptor_source =
-                MoEDecodeDescriptorSource::StaticDescriptorTable) override;
+                MoEDecodeDescriptorSource::StaticDescriptorTable,
+            MoEExplicitRouteDemand demand = MoEExplicitRouteDemand::PublishDecode) override;
 
         bool reduceCanonicalRouteContributions(
             ITensor *canonical_route_contributions,
@@ -800,7 +912,7 @@ namespace llaminar2
             uint32_t local_transfer_slot_count,
             const DeviceMoERebalanceConfig &config,
             DeviceMoERebalanceApplyStatus *status,
-            DeviceMoERebalanceGraphControllerState *controller_state = nullptr,
+            DeviceMoERebalanceArrivalScratch *arrival_scratch,
             uint32_t command_buffer_count = 1) override;
 
         bool initializeDeviceRebalanceGraphController(
@@ -896,6 +1008,7 @@ namespace llaminar2
             int top_k,
             bool retain_routes_for_deferred_commit = false);
 
+        /** @copydoc IMoEKernel::publishCompleteGroupedPrefillPlanFromRouter */
         bool publishCompleteGroupedPrefillPlanFromRouter(
             DeviceMoELayerRuntime *runtime_layer,
             ITensor *routing_indices,
@@ -907,8 +1020,10 @@ namespace llaminar2
             int gateup_desc_table_id,
             int down_desc_table_id,
             bool filter_to_local_runtime_experts,
-            bool retain_routes_for_deferred_commit = false) override;
+            MoEGroupedPlanDemand demand = MoEGroupedPlanDemand::OrdinaryPrefill,
+            DeviceMoEProjectionSet expected_projections = DeviceMoEProjectionSet::CompleteExpert) override;
 
+        /** @copydoc IMoEKernel::publishCompleteGroupedPrefillPlanFromRuntimeAssignments */
         bool publishCompleteGroupedPrefillPlanFromRuntimeAssignments(
             DeviceMoELayerRuntime *runtime_layer,
             int current_tokens,
@@ -917,11 +1032,25 @@ namespace llaminar2
             int top_k,
             int gateup_desc_table_id,
             int down_desc_table_id,
-            bool retain_routes_for_deferred_commit = false) override;
+            MoEGroupedPlanDemand demand = MoEGroupedPlanDemand::OrdinaryPrefill,
+            DeviceMoEProjectionSet expected_projections = DeviceMoEProjectionSet::CompleteExpert) override;
 
         bool commitGroupedVerifierHistograms(
             const MoEKernelLaunchContext &launch,
             DeviceMoELayerRuntime *runtime_layer,
+            const int32_t *accepted_state_counts_device,
+            const int32_t *publication_ok_flags_device,
+            int request_count,
+            int rows_per_request,
+            int total_rows,
+            int num_experts,
+            int top_k) override;
+
+        bool commitGroupedVerifierHistogramsBatch(
+            const MoEKernelLaunchContext &launch,
+            DeviceMoELayerRuntime *runtime_layers,
+            int layer_count,
+            size_t layer_stride_bytes,
             const int32_t *accepted_state_counts_device,
             const int32_t *publication_ok_flags_device,
             int request_count,
@@ -986,22 +1115,57 @@ namespace llaminar2
             int num_experts) override;
 
         /** @copydoc IMoEKernel::prepareSharedExpertPrefillGroup */
-        bool prepareSharedExpertPrefillGroup(DeviceRowRange rows) override;
+        bool prepareSharedExpertPrefillGroup(DeviceRowRange rows,
+            MoESharedExpertGroupKind kind = MoESharedExpertGroupKind::Ordinary) override;
 
+        /** @copydoc IMoEKernel::prepareOriginalM1HiddenQ8Publication */
+        bool prepareOriginalM1HiddenQ8Publication(const TensorBase*,DeviceRowRange) override;
+        /** @copydoc IMoEKernel::originalM1HiddenQ8BindingSignature */
+        std::uint64_t originalM1HiddenQ8BindingSignature() const override;
         /** @copydoc IMoEKernel::bindRouterQ8HiddenPublication */
         bool bindRouterQ8HiddenPublication(
             std::shared_ptr<MoERouterQ8HiddenPublication> publication,
             MoERouterQ8PublicationAccess access) override;
 
-        bool executeGroupedPrefillPipeline(
+        /** @copydoc IMoEKernel::exportGroupedPrefillIntermediates */
+        bool exportGroupedPrefillIntermediates(
+            const MoEGroupedIntermediateLayout &layout,
+            const std::int32_t *route_participants, ITensor *packet, int participant) override;
+
+        /** @copydoc IMoEKernel::importGroupedPrefillIntermediates */
+        bool importGroupedPrefillIntermediates(
+            const MoEGroupedIntermediateLayout &layout,
+            const std::int32_t *route_participants, ITensor *packets) override;
+
+        /** @copydoc IMoEKernel::exportCompactGroupedPrefillIntermediates */
+        bool exportCompactGroupedPrefillIntermediates(
+            const MoEGroupedIntermediateLayout &layout,
+            const DeviceMoELayerRuntime &runtime, ITensor *packet,
+            std::uint64_t *packet_bytes) override;
+
+        /** @copydoc IMoEKernel::importCompactGroupedPrefillIntermediates */
+        bool importCompactGroupedPrefillIntermediates(
+            const MoEGroupedIntermediateLayout &layout,
+            const std::int32_t *route_participants, ITensor *packet,
+            std::size_t packet_byte_offset, const std::uint64_t *packet_bytes, int participant) override;
+
+        /** @copydoc IMoEKernel::prepareOwnerGateUpCaptureBinding */
+        std::uint64_t prepareOwnerGateUpCaptureBinding(int table, int rows, std::uint64_t expected_intent) override;
+        /** @copydoc IMoEKernel::ownerGateUpCaptureBindingSignature */
+        [[nodiscard]] std::uint64_t ownerGateUpCaptureBindingSignature(int table, int rows) const override;
+
+        /** @copydoc IMoEKernel::executeGroupedPrefillProjection */
+        bool executeGroupedPrefillProjection(
             ITensor *hidden, ITensor *output,
             int gateup_desc_table_id,
             int down_desc_table_id,
             int seq_len, int d_model, int intermediate,
             int num_experts, int top_k,
+            const MoEPrefillProjectionExecution &execution,
             ITensor *canonical_route_contributions = nullptr) override;
 
-        bool executeGroupedPrefillPipelineFromPublishedRuntimePlan(
+        /** @copydoc IMoEKernel::executeGroupedPrefillProjectionFromPublishedRuntimePlan */
+        bool executeGroupedPrefillProjectionFromPublishedRuntimePlan(
             DeviceMoELayerRuntime *device_runtime_layer,
             const DeviceMoELayerRuntime &runtime_host_layer,
             ITensor *hidden, ITensor *output,
@@ -1009,7 +1173,24 @@ namespace llaminar2
             int down_desc_table_id,
             int seq_len, int d_model, int intermediate,
             int num_experts, int top_k,
+            const MoEPrefillProjectionExecution &execution,
             ITensor *canonical_route_contributions = nullptr) override;
+
+        /**
+         * @brief Consume the already published grouped IntermediateShard plan and shared model source in two native nodes.
+         * The original routed count/descriptor owner remains this kernel instance.
+         * @param device_runtime_layer Original captured runtime layer record.
+         * @param runtime_host_layer Immutable metadata for its original workspace addresses.
+         * @param hidden Exact original mixed input and router Q8 source.
+         * @param gate_id Original grouped gate/up descriptor slot.
+         * @param down_id Original grouped down descriptor slot.
+         * @param route_partials Exact original canonical router-slot accumulator bank.
+         * @param publication Original shared prepared roles and participant-local accumulator destinations.
+         * @return Whether the exact two native nodes were submitted.
+         */
+        bool executeGroupedFFNFrontierFromPublishedRuntimePlan(DeviceMoELayerRuntime* device_runtime_layer,
+            const DeviceMoELayerRuntime& runtime_host_layer,ITensor* hidden,int gate_id,int down_id,
+            ITensor* route_partials,const rocm::grouped_ffn::LocalPublication& publication);
 
         bool hasGroupedPrefillScratchCapacity(int total_slots, int d_model, int intermediate) const
         {
@@ -1075,10 +1256,11 @@ namespace llaminar2
             int intermediate,
             const int *device_expert_ids,
             const float *device_weights,
-            bool use_runtime_descriptors,
+            MoEDecodeDescriptorSource descriptor_source,
             bool allow_router_q8_reuse,
             const char *counter_source,
-            ITensor *canonical_route_contributions);
+            ITensor *canonical_route_contributions,
+            MoEExpertRouteWeighting weighting = MoEExpertRouteWeighting::LocalProjection);
 
         static constexpr std::size_t kRuntimePointerArrayMaxTopK = 16;
         static constexpr std::size_t kRuntimePointerArrayTableSlots = 1024;
@@ -1100,6 +1282,13 @@ namespace llaminar2
             RuntimeTwoStep = 1,
             RuntimeFused = 2,
         };
+
+        /** @brief Share the original descriptor/count/scratch binding with the qualified local FFN publication. */
+        bool executeGroupedRuntimeProjection(DeviceMoELayerRuntime *device_runtime_layer,
+            const DeviceMoELayerRuntime &runtime_host_layer, ITensor *hidden, ITensor *output,
+            int gateup_desc_table_id,int down_desc_table_id,int seq_len,int d_model,int intermediate,
+            int num_experts,int top_k,const MoEPrefillProjectionExecution &execution,
+            ITensor *canonical_route_contributions,const rocm::grouped_ffn::LocalPublication* frontier);
 
         void syncBlasStream();
         bool ensureStagingCapacity(int count);
@@ -1207,6 +1396,25 @@ namespace llaminar2
         void invalidateRouterQ8HiddenPublication() noexcept;
 
         /**
+         * @brief Bind required original-Q8 scratch before capture, rejecting geometry drift.
+         * @param rows Immutable physical rows. @param width Original hidden width.
+         * @param top_k Admitted route width used by the existing CUDA scratch owner.
+         * @return Whether the explicit grouped-consumer contract is satisfied.
+         */
+        bool prepareRequiredRouterQ8Hidden(int rows, int width, int top_k);
+
+        /**
+         * @brief Record original-FP32 quantization only for a declared consumer.
+         * @param source Original FP32 hidden. @param rows Physical row capacity.
+         * @param width Hidden width. @param top_k Admitted route width.
+         * @param live_rows Device-owned live prefix, never downloaded.
+         * @return Whether preparation and publication succeeded.
+         */
+        bool publishRequiredRouterQ8Hidden(const float *source, int rows,
+            int width, int top_k, const int *live_rows);
+
+
+        /**
          * @brief Publish Q8 hidden rows produced by the immediately preceding router.
          *
          * @param source FP32 device row base that was quantized by the router.
@@ -1214,11 +1422,13 @@ namespace llaminar2
          * @param recorded_during_capture True when the producer launch was
          *        recorded into the currently active HIP graph rather than run
          *        eagerly.
+         * @param router_basis Actual router transformation; Original for hidden-only publication.
          */
         void publishRouterQ8Hidden(
             const float *source,
             int rows,
-            bool recorded_during_capture) noexcept;
+            bool recorded_during_capture,
+            RouterQ8Basis router_basis) noexcept;
 
         /**
          * @brief Test whether grouped gate/up may consume the router Q8 rows.
@@ -1231,7 +1441,7 @@ namespace llaminar2
         bool canReuseRouterQ8Hidden(
             const float *source,
             int rows,
-            int d_model) const noexcept;
+            int d_model) const;
         bool bindWorkspaceBuffer(void **ptr, const char *name, size_t bytes, const char *context);
 
         /**
@@ -1256,17 +1466,13 @@ namespace llaminar2
             const char *buffer_name,
             std::size_t slot,
             int num_experts,
-            DeviceNativeVNNIMatrixDesc **device_descs,
+            DeviceNativeQuantisedMatrixDesc **device_descs,
             const char *context);
 
         void clearWorkspaceScratchBindings() noexcept;
         bool rebindGroupedDescriptorTablesToWorkspace(const char *context);
         struct RouterQ8GateCacheEntry;
         const RouterQ8GateCacheEntry *getOrCreateQ8RouterGateCache(
-            const float *gate_device_ptr,
-            int d_model,
-            int num_experts);
-        const void *getOrCreateFP16RouterGateCache(
             const float *gate_device_ptr,
             int d_model,
             int num_experts);
@@ -1291,13 +1497,15 @@ namespace llaminar2
          * @param output_indices Caller-owned FP32 expert IDs.
          * @param output_weights Caller-owned FP32 selected weights.
          * @param device_effective_seq_len Optional device scalar masking padded rows.
+         * @param owned Optional compact row destination; complete outputs are then unused.
          * @return True when both router kernels were enqueued successfully.
          */
         bool routeCore(const float *hidden, const void *gate_weights, TensorType gate_type,
                        int seq_len, int d_model, int num_experts, int top_k,
                        bool normalize_weights,
                        float *output_indices, float *output_weights,
-                       const int *device_effective_seq_len = nullptr);
+                       const int *device_effective_seq_len = nullptr,
+                       const MoERouterOwnedRowOutputs *owned = nullptr);
         bool routeWithTensorsImpl(
             ITensor *hidden, ITensor *gate_weights,
             int seq_len, int d_model, int num_experts, int top_k,
@@ -1322,13 +1530,23 @@ namespace llaminar2
             std::size_t workspace_slot = 0;
         };
 
+        struct GateUpLastProducerBinding;
+        std::unordered_map<int,std::shared_ptr<GateUpLastProducerBinding>> gate_up_last_producer_;
+        /** @brief Borrow only a fully validated prepared M1 counter view for this original table. */
+        const NativeTileCompletionView* gateUpCompletionForCall(int table,int top_k) const;
+        /** @brief Immutable original down/route counter lease and source/table seals. */
+        struct DownLastProducerBinding;
+        std::unordered_map<int,std::shared_ptr<DownLastProducerBinding>> down_last_producer_;
+        /** @return Validated original two-level publication view, or null for explicit Staged. */
+        const NativeDownCompletionView* downCompletionForCall(int table,int top_k) const;
+
         struct GroupedDownDescriptorTable
         {
-            DeviceNativeVNNIMatrixDesc *device_descs = nullptr;
+            DeviceNativeQuantisedMatrixDesc *device_descs = nullptr;
             DeviceMoEFloatingMatrixDesc *device_floating_descs = nullptr;
             std::shared_ptr<GroupedDescriptorWorkspacePublication>
                 workspace_publication;
-            std::vector<DeviceNativeVNNIMatrixDesc> host_descs;
+            std::vector<DeviceNativeQuantisedMatrixDesc> host_descs;
             std::vector<DeviceMoEFloatingMatrixDesc> host_floating_descs;
             int num_experts = 0;
             int d_model = 0;
@@ -1338,14 +1556,16 @@ namespace llaminar2
             uint32_t policy_codebook_mask = 0;
             MoEDecodeDescriptorSource descriptor_source =
                 MoEDecodeDescriptorSource::StaticDescriptorTable;
-            DeviceMoEWeightFormat weight_format = DeviceMoEWeightFormat::NativeVNNI;
+            DeviceMoEWeightFormat weight_format = DeviceMoEWeightFormat::NativeQuantised;
             std::size_t workspace_slot = 0;
+            /** Original source authority is metadata only; no engines or placement reader is retained. */
+            MoEIntermediateShardDescriptorDeclaration original_family;
             bool valid = false;
 
             /** @return Whether the selected descriptor family has device storage. */
             [[nodiscard]] bool deviceReady() const noexcept
             {
-                return weight_format == DeviceMoEWeightFormat::NativeVNNI
+                return weight_format == DeviceMoEWeightFormat::NativeQuantised
                            ? device_descs != nullptr
                            : deviceMoEWeightFormatIsFloating(weight_format) &&
                                  device_floating_descs != nullptr;
@@ -1354,14 +1574,14 @@ namespace llaminar2
 
         struct GroupedGateUpDescriptorTable
         {
-            DeviceNativeVNNIMatrixDesc *device_gate_descs = nullptr;
-            DeviceNativeVNNIMatrixDesc *device_up_descs = nullptr;
+            DeviceNativeQuantisedMatrixDesc *device_gate_descs = nullptr;
+            DeviceNativeQuantisedMatrixDesc *device_up_descs = nullptr;
             DeviceMoEFloatingMatrixDesc *device_floating_gate_descs = nullptr;
             DeviceMoEFloatingMatrixDesc *device_floating_up_descs = nullptr;
             std::shared_ptr<GroupedDescriptorWorkspacePublication>
                 workspace_publication;
-            std::vector<DeviceNativeVNNIMatrixDesc> host_gate_descs;
-            std::vector<DeviceNativeVNNIMatrixDesc> host_up_descs;
+            std::vector<DeviceNativeQuantisedMatrixDesc> host_gate_descs;
+            std::vector<DeviceNativeQuantisedMatrixDesc> host_up_descs;
             std::vector<DeviceMoEFloatingMatrixDesc> host_floating_gate_descs;
             std::vector<DeviceMoEFloatingMatrixDesc> host_floating_up_descs;
             int num_experts = 0;
@@ -1372,20 +1592,46 @@ namespace llaminar2
             uint32_t policy_codebook_mask = 0;
             MoEDecodeDescriptorSource descriptor_source =
                 MoEDecodeDescriptorSource::StaticDescriptorTable;
-            DeviceMoEWeightFormat weight_format = DeviceMoEWeightFormat::NativeVNNI;
+            DeviceMoEWeightFormat weight_format = DeviceMoEWeightFormat::NativeQuantised;
             std::size_t workspace_slot = 0;
+            /** Original source authority is metadata only; no engines or placement reader is retained. */
+            MoEIntermediateShardDescriptorDeclaration original_family;
             bool valid = false;
+
+            std::optional<rocm::MoERouteOwnedGateUpAdmission> owner_m1_admission;
+                ///< Cold graph-local capability; no device state or separate allocation ownership.
+            std::uint64_t owner_m1_intent = 0; ///< Exact immutable declaration signature; zero retains ordinary dispatch.
 
             /** @return Whether both selected descriptor tables are resident. */
             [[nodiscard]] bool deviceReady() const noexcept
             {
-                return weight_format == DeviceMoEWeightFormat::NativeVNNI
+                return weight_format == DeviceMoEWeightFormat::NativeQuantised
                            ? device_gate_descs != nullptr && device_up_descs != nullptr
                            : deviceMoEWeightFormatIsFloating(weight_format) &&
                                  device_floating_gate_descs != nullptr &&
                                  device_floating_up_descs != nullptr;
             }
         };
+
+        /**
+         * @brief Borrow the already-prepared owner-only M1 capability before any public GPU work.
+         * @param table Original table handle; no representative/foreign table is substituted.
+         * @param rows Physical row count for this invocation.
+         * @param execution Actual projection phase; complete/down operations retain their own policy.
+         * @param shape Actual named gate/up axes checked against frozen table/capability identity.
+         * @return Explicit immutable capability for the declared model operation, otherwise null.
+         * @throws std::logic_error For a missing/stale/mismatched required model binding.
+         */
+        [[nodiscard]] const rocm::MoERouteOwnedGateUpAdmission *ownerGateUpAdmissionForCall(
+            int table, int rows, const MoEPrefillProjectionExecution &execution,
+            rocm::MoERouteOwnedProjectionShape shape) const;
+        /**
+         * @brief Publish accepted model host-submission evidence after the complete raw call succeeds.
+         * @param completed Caller-owned completed launch set, never a live device/replay ledger.
+         * @param intent Exact immutable table intent included in model capture identity.
+         */
+        void recordOwnerGateUpCaptureSubmissions(const rocm::MoERouteOwnedGateUpLaunchSet &completed,
+                                               std::uint64_t intent) const;
 
         /**
          * @brief Publish or adopt one exact down-descriptor table.
@@ -1414,15 +1660,6 @@ namespace llaminar2
             void *ready_event = nullptr;
             void *primary_weights = nullptr;
             void *scales = nullptr;
-            std::size_t workspace_slot = 0;
-        };
-
-        struct RouterFP16GateCacheEntry
-        {
-            DeviceResidentRouterGateCacheKey key{};
-            size_t element_count = 0;
-            void *d_gate_weights_fp16 = nullptr;
-            std::shared_ptr<RouterGateWorkspacePublication> workspace_publication;
             std::size_t workspace_slot = 0;
         };
 
@@ -1492,12 +1729,12 @@ namespace llaminar2
         float *d_staging_weights_ = nullptr; ///< [staging_capacity_] floats on device
         int staging_capacity_ = 0;
 
-        // Grouped decode staging for ROCm native-VNNI MoE down path.
+        // Grouped decode staging for ROCm native-quantised MoE down path.
         const float **d_grouped_gate_ptrs_ = nullptr;
         const float **d_grouped_up_ptrs_ = nullptr;
         int *d_grouped_expert_ids_ = nullptr;
         float *d_grouped_decode_weights_ = nullptr;
-        DeviceNativeVNNIMatrixDesc *d_grouped_down_descs_ = nullptr;
+        DeviceNativeQuantisedMatrixDesc *d_grouped_down_descs_ = nullptr;
         int8_t *d_grouped_swiglu_int8_ = nullptr;
         float *d_grouped_swiglu_scales_ = nullptr;
         /** `[KB][route][N]` ordered split-K scratch; KB plane zero is reusable route output. */
@@ -1507,7 +1744,7 @@ namespace llaminar2
         int grouped_decode_d_model_cap_ = 0;
         std::vector<GroupedDownDescriptorTable> grouped_down_desc_tables_;
 
-        // Grouped decode staging for ROCm native-VNNI MoE gate/up path.
+        // Grouped decode staging for ROCm native-quantised MoE gate/up path.
         float **d_grouped_gate_output_ptrs_ = nullptr;
         float **d_grouped_up_output_ptrs_ = nullptr;
         int *d_grouped_gateup_expert_ids_ = nullptr;
@@ -1529,12 +1766,53 @@ namespace llaminar2
         float *d_shared_gate_scratch_ = nullptr; ///< [shared_gate_scratch_capacity_] floats on device
         int shared_gate_scratch_capacity_ = 0;
 
+        /**
+         * @brief Cold paired-stage identity; descriptor values remain in the arena on device.
+         *
+         * The original graph edge owns producer ordering. This record never
+         * tracks whether a replay ran or which experts/epoch it selected.
+         */
+        /** @brief Backend-private sealed resident program with original table owner access. */
+        class PreparedResidentFFN;
+        /**
+         * @brief Resolve original sources/tables once for either the standalone or complete local program.
+         * @param request Original source/output declaration. @param stream Exact prepared stream.
+         * @param router Original FP16 router, absent for the existing router-external program.
+         * @param indices Original selected-ID tensor. @param weights Original selected-weight tensor.
+         * @param normalize Original router normalization policy.
+         * @param prefix Optional original HC phase binding, never an alternate descriptor owner.
+         * @return Existing prepared owner with one actual-function admission.
+         */
+        std::unique_ptr<PreparedResidentMoEFFN> prepareResidentMoEFFNImpl(
+            const ResidentMoEFFNRequest& request,void* stream,TensorBase* router,TensorBase* indices,
+            TensorBase* weights,bool normalize,const rocm::FullNativeHCFFNPrefixArgs* prefix=nullptr);
+
+        struct PairedRouterDescriptors
+        {
+            DeviceMoELayerRuntime *runtime;
+            DeviceWorkspaceManager *workspace;
+            uint64_t workspace_id;
+            void *stream;
+            int gateup_table;
+            int down_table;
+            int top_k;
+            MoEDecodeDescriptorPublication outputs;
+        };
+        std::optional<PairedRouterDescriptors> paired_router_descriptors_;
+
+        /** @brief Reject a foreign arena/stream/runtime before either paired stage records work. */
+        const PairedRouterDescriptors &requirePairedRouterDescriptors(
+            DeviceMoELayerRuntime *runtime, int num_experts, int top_k) const;
+
         // Reusable private logits scratch for routeCore().
         float *d_route_logits_ = nullptr;            ///< [route_logits_capacity_] floats on device
         float *d_route_logits_partials_ = nullptr;   ///< [route_logits_partials_capacity_] floats on device
         int8_t *d_router_q8_hidden_ = nullptr;       ///< [router_q8_hidden_rows_cap_, router_q8_hidden_d_model_cap_] device rows
         float *d_router_q8_hidden_scales_ = nullptr; ///< [router_q8_hidden_rows_cap_, router_q8_hidden_blocks_cap_] device scales
         /** Capture-time publication metadata; payload remains entirely on device. */
+        /** Consumer-only original M1 checked view; separate mutable scratch remains private. */
+        std::shared_ptr<const OriginalM1HiddenQ8ReadView> original_m1_hidden_q8_read_;
+        OriginalM1HiddenQ8ReadLifecycle original_m1_hidden_q8_read_lifecycle_=OriginalM1HiddenQ8ReadLifecycle::Cold;
         std::shared_ptr<MoERouterQ8HiddenPublication>
             router_q8_hidden_publication_ =
                 std::make_shared<MoERouterQ8HiddenPublication>();
@@ -1546,7 +1824,6 @@ namespace llaminar2
         int router_q8_hidden_rows_cap_ = 0;
         int router_q8_hidden_d_model_cap_ = 0;
         int router_q8_hidden_blocks_cap_ = 0;
-        std::vector<RouterFP16GateCacheEntry> router_fp16_gate_cache_;
         std::vector<RouterQ8GateCacheEntry> router_q8_gate_cache_;
         /** Capture-time resident-set contract for one-token routing. */
         RoutedExpertResidentSetPolicy prepared_decode_resident_set_policy_ =
@@ -1561,6 +1838,8 @@ namespace llaminar2
         float *d_group_weights_ = nullptr;     ///< [total_slots] grouped routing weights
         int *d_group_active_expert_ids_ = nullptr; ///< [min(total_slots,num_experts)] compact active expert ids
         int group_active_expert_slots_ = 0;    ///< Fixed active-expert launch slots from the last small grouping pass
+        MoEPrefillGroupingProvenance grouped_prefill_grouping_;
+            ///< Instance-owned static producer origin; no host copy of live route counts.
         int group_slots_cap_ = 0;              ///< capacity for total_slots buffers
         int group_experts_cap_ = 0;            ///< capacity for num_experts buffers
 
@@ -1577,6 +1856,7 @@ namespace llaminar2
         float *d_prefill_swiglu_scales_ = nullptr; ///< [prefill_slots_cap_, intermediate / 32]
         float *d_prefill_gate_ = nullptr;          ///< [prefill_slots_cap_, max(d_model,intermediate)]
         float *d_prefill_up_ = nullptr;            ///< [prefill_slots_cap_, intermediate]
+        uint32_t *d_grouped_population_selection_ = nullptr; ///< Arena-owned replay decision; no host mirror.
         uint32_t *d_prefill_work_directory_ = nullptr; ///< Device-authored adaptive TM12/TM16 spans.
         int prefill_slots_cap_ = 0;           ///< Current capacity (total_slots)
         int prefill_d_model_cap_ = 0;         ///< Current d_model capacity
@@ -1586,6 +1866,26 @@ namespace llaminar2
         uint64_t bound_workspace_id_ = 0;
 
         bool ensureGroupedPrefillScratchCapacity(int total_slots, int d_model, int intermediate);
+        /** @brief Enqueue original count/scan/scatter under the caller's grouping preparation.
+         * @param d_routing_indices Original route IDs. @param d_routing_weights Original probabilities.
+         * @param seq_len Physical token rows. @param num_experts Expert extent. @param top_k Route multiplicity.
+         * @param d_expert_offsets Exclusive offsets. @param d_expert_counts Counts.
+         * @param d_grouped_token_indices Grouped row map. @param d_grouped_weights Grouped probabilities.
+         * @param packed Optional unpublished original binding for combined directory publication.
+         * @return Whether every grouping launch succeeded; only the outer preparation may publish. */
+        bool enqueueExpertGrouping(const int *d_routing_indices, const float *d_routing_weights,
+            int seq_len, int num_experts, int top_k, int *d_expert_offsets, int *d_expert_counts,
+            int *d_grouped_token_indices, float *d_grouped_weights,
+            const MoEGroupingPackedDirectory *packed);
+        /** @brief Authenticate the currently bound named work bank without reading device counts.
+         * @param rows Original physical token rows. @param top_k Original route multiplicity.
+         * @param experts Original expert extent. @param source Resolved producer layout.
+         * @return Immutable current workspace binding. */
+        MoEGroupingPackedDirectory groupingDirectoryBinding(int rows, int top_k, int experts,
+            rocm::MoEGroupedDirectorySource source) const;
+        /** @return Pure original-operation key after authenticating scope, static descriptors and Q8 publication.
+         * @throws std::logic_error If an enclosing operation names another owner, stream or workspace. */
+        rocm::MoEGroupedPopulationKey originalRoutedPopulationKey() const;
         /**
          * @brief Bind and validate the persistent adaptive prefill directory.
          * @param total_slots Number of routed rows that bound directory work.

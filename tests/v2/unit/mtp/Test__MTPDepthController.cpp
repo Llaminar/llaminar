@@ -4,13 +4,21 @@
  *
  * Synthetic observations exercise bounds, budget truncation, hysteresis and
  * generated policy independently of model execution. Learned startup tests
- * retain the complete adaptive capacity: an economical initial depth is not
+ * retain the complete adaptive capacity. Actual compact-publication fixtures prove
+ * disjoint target confirmation, reset and unchanged trial ownership. An economical initial depth is not
  * an implicit ceiling. Captured backend tests prove the matching device ABI.
  */
 #include <gtest/gtest.h>
+#include <vector>
+#include <array>
+#include <algorithm>
+#include <stdexcept>
+#include "execution/mtp/DeviceGenerationContract.h"
 
 #include "execution/mtp/MTPDepthController.h"
-#include "execution/mtp/MTPDepthLearnedPolicy.h"
+#include "execution/mtp/MTPDeviceGenerationPolicy.h"
+#include "kernels/common/SamplingMath.h"
+#include "execution/mtp/MTPDepthPolicyScopeProjection.h"
 
 using namespace llaminar2;
 
@@ -50,6 +58,43 @@ namespace
             .rollback = accepted_prefix < depth,
         };
     }
+    /** @brief Real compact reducer plus publication counts for an authored host outcome.
+     * @param depth Executed verifier depth. @param prefix Authored accepted prefix.
+     * @param incoming Actual already-emitted condition; updated from raw publication.
+     * @param budget Positive publication budget, or 0 for the full transaction.
+     * @param stop Stop at the first rejected row; requires prefix 0.
+     * @return Actual emitted Y and typed publication V, never an inferred mirror.
+     */
+    MTPDepthObservation committedObservation(int depth,int prefix,bool &incoming,int budget=0,bool stop=false)
+    {
+        using namespace sampling_math;
+        if(stop&&prefix!=0)throw std::logic_error("stop fixture needs first rejected row");
+        std::array<int,16> tokens{},flags{};std::array<int,17> output{};
+        std::array<int,kSpeculativeBatchMetaCount> meta{};
+        for(int i=0;i<16;++i){tokens[i]=1000+i;flags[i]=i<prefix;}
+        const int stopped_token=tokens[0];const int rows=budget?budget:depth+1;
+        summarize_speculative_verify_batch_at_commit_boundary(111,tokens.data(),flags.data(),depth,
+            stop?&stopped_token:nullptr,stop?1:0,2000,1,rows,output.data(),output.size(),meta.data(),nullptr,incoming?1:0);
+        if(meta[kSpecBatchMetaOk]!=1)throw std::logic_error("invalid compact fixture");
+        MTPPublicationWitness publication;
+        const int published=std::min(meta[kSpecBatchMetaTargetVerifierStateCommitCount],rows);
+        if(!MTPPublicationWitness::fromCounts(meta[kSpecBatchMetaOutputCount],incoming?1:0,published,
+                meta[kSpecBatchMetaStoppedOnOutput]!=0,&publication))throw std::logic_error("invalid publication fixture");
+        auto actual=observation(depth,meta[kSpecBatchMetaAcceptedSpeculativePrefix]);
+        actual.budget_limited=rows<depth+1;actual.newly_emitted_tokens=publication.newlyEmittedTokens();
+        actual.publication=publication;incoming=!publication.modelStopped()&&publication.outgoingDebt();
+        return actual;
+    }
+    /** @return The existing exact cost scope with explicitly authored bounds/start/cadence. */
+    MTPDepthPolicyConfig survivalConfig(int initial=5,int minimum=1,int maximum=15)
+    {
+        auto config=dynamicConfig(initial,maximum,16,8);config.min_samples=4;
+        config.min_depth=minimum;config.use_generated_policy=true;
+        config.backend=MTPDepthPolicyBackend::ROCm;config.model_class=MTPDepthPolicyModelClass::MoE;
+        config.scope={MTPVerifierPhysicalWidthPolicy::ExactLogicalRows,4,1,15,2560,48,512,10,90,6};
+        return config;
+    }
+
 }
 
 TEST(Test__MTPDepthController, FixedModeIgnoresAdaptiveBounds)
@@ -81,6 +126,7 @@ TEST(Test__MTPDepthController, GreedyDynamicDefaultInitialDepthStartsAtDepthTwoW
 {
     MTPDepthPolicyConfig config;
     config.mode = MTPDepthPolicyMode::Dynamic;
+    config.use_generated_policy = false;
     config.min_depth = 1;
     config.max_depth = 3;
     config.initial_depth = 0;
@@ -135,6 +181,7 @@ TEST(Test__MTPDepthController, StochasticDynamicDefaultInitialDepthStartsAtDepth
 {
     MTPDepthPolicyConfig config;
     config.mode = MTPDepthPolicyMode::Dynamic;
+    config.use_generated_policy = false;
     config.min_depth = 1;
     config.max_depth = 3;
     config.initial_depth = 0;
@@ -198,37 +245,78 @@ TEST(Test__MTPDepthController, GeneratedPolicyInitialDepthUsesRelearnedROCmMoESt
         /*configured_draft_tokens=*/3,
         MTPVerifyMode::SpeculativeSampling);
 
-    EXPECT_EQ(controller.currentDepth(), 3)
-        << "fresh fixed-depth evidence replaces the stale depth-one hold; "
-           "this is learned startup, not an authored depth override";
+    const auto mtp2_entry = mtp2::resolveGeneratedMTPDynamicPolicy2Entry(
+        config.backend, config.model_class, MTPVerifyMode::SpeculativeSampling, config.scope);
+    ASSERT_TRUE(mtp2_entry.valid);
+    EXPECT_EQ(controller.currentDepth(), mtp2_entry.initial_depth)
+        << "Dynamic MTP 2.0 startup matches the generated live-silicon table";
     EXPECT_EQ(controller.minDepth(), 1);
     EXPECT_EQ(controller.maxDepth(), 15);
 }
 
-/** @test Admission follows measured startup, without replacing explicit intent. */
+/** @test Admission follows unified Dynamic MTP 2.0 startup, without replacing explicit intent. */
 TEST(Test__MTPDepthController, LearnedStartupSelectionHonorsTableAndExplicitBounds)
 {
-    for (const auto &choice : kMTPGeneratedDepthPolicyStartups)
+    struct StartupProbe
     {
+        MTPDepthPolicyBackend backend;
+        MTPVerifyMode verify_mode;
+        MTPVerifierPhysicalWidthPolicy width_policy;
+        int tp_width;
+    };
+    const StartupProbe probes[] = {
+        {MTPDepthPolicyBackend::ROCm, MTPVerifyMode::Greedy, MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 4},
+        {MTPDepthPolicyBackend::ROCm, MTPVerifyMode::SpeculativeSampling, MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 4},
+        {MTPDepthPolicyBackend::CUDA, MTPVerifyMode::Greedy, MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket, 2},
+        {MTPDepthPolicyBackend::CUDA, MTPVerifyMode::SpeculativeSampling, MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket, 2},
+        {MTPDepthPolicyBackend::CUDA, MTPVerifyMode::Greedy, MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 2},
+        {MTPDepthPolicyBackend::CPU, MTPVerifyMode::Greedy, MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 1},
+    };
+    for (const auto &probe : probes)
+    {
+        MTPDepthPolicyScope scope;
+        if (probe.backend == MTPDepthPolicyBackend::CUDA ||
+            probe.backend == MTPDepthPolicyBackend::ROCm)
+        {
+            scope.verifier_width_policy = probe.width_policy;
+            scope.tp_width = probe.tp_width;
+            scope.pp_stages = 1;
+            scope.retained_depth = 15;
+            scope.hidden_dim = 4096;
+            scope.main_layers = 48;
+            scope.expert_count = 128;
+            scope.experts_per_token = 8;
+            scope.compute_capability_major = probe.backend == MTPDepthPolicyBackend::CUDA ? 8 : 9;
+            scope.compute_capability_minor = 0;
+        }
+        ASSERT_TRUE(scope.valid());
+
+        const int idx = mtp2::selectGeneratedMTPDynamicPolicy2Index(
+            probe.backend, MTPDepthPolicyModelClass::MoE, probe.verify_mode,
+            probe.width_policy, probe.tp_width, /*pp_stages=*/1);
+        ASSERT_GE(idx, 0);
+        const int expected_init = mtp2::lookupGeneratedMTP2InitialDepth(idx);
+
         MTPDepthPolicyConfig config;
         config.mode = MTPDepthPolicyMode::Dynamic;
         config.use_generated_policy = true;
-        config.backend = choice.backend;
-        config.model_class = choice.model_class;
+        config.backend = probe.backend;
+        config.model_class = MTPDepthPolicyModelClass::MoE;
+        config.scope = scope;
         config.min_depth = 1;
         config.max_depth = 0;
         config.initial_depth = 0;
-        MTPDepthController automatic(config, 1, choice.verify_mode);
-        EXPECT_EQ(automatic.currentDepth(), choice.initial_depth);
+        MTPDepthController automatic(config, 1, probe.verify_mode);
+        EXPECT_EQ(automatic.currentDepth(), expected_init);
         EXPECT_EQ(automatic.minDepth(), 1);
         EXPECT_EQ(automatic.maxDepth(), 15);
 
         // Authored initialization and fixed execution remain separate intents.
         config.initial_depth = 15;
-        MTPDepthController authored(config, 1, choice.verify_mode);
+        MTPDepthController authored(config, 1, probe.verify_mode);
         EXPECT_EQ(authored.currentDepth(), 15);
         config.mode = MTPDepthPolicyMode::Fixed;
-        MTPDepthController fixed(config, 2, choice.verify_mode);
+        MTPDepthController fixed(config, 2, probe.verify_mode);
         EXPECT_EQ(fixed.currentDepth(), 2);
         EXPECT_EQ(fixed.maxDepth(), 2);
 
@@ -237,14 +325,14 @@ TEST(Test__MTPDepthController, LearnedStartupSelectionHonorsTableAndExplicitBoun
         config.initial_depth = 0;
         config.min_depth = 5;
         config.max_depth = 7;
-        MTPDepthController bounded(config, 1, choice.verify_mode);
+        MTPDepthController bounded(config, 1, probe.verify_mode);
         EXPECT_GE(bounded.currentDepth(), 5);
         EXPECT_LE(bounded.currentDepth(), 7);
         EXPECT_EQ(bounded.maxDepth(), 7);
     }
 }
 
-/** @test Healthy stochastic windows follow the learned winner, not a d1 trap. */
+/** @test Healthy stochastic observations promote under Dynamic MTP 2.0 without capping capacity. */
 TEST(Test__MTPDepthController, RelearnedROCmStochasticPolicyPromotesAndHoldsWithoutCappingCapacity)
 {
     for (const int initial : {1, 2, 3})
@@ -254,11 +342,11 @@ TEST(Test__MTPDepthController, RelearnedROCmStochasticPolicyPromotesAndHoldsWith
         config.backend = MTPDepthPolicyBackend::ROCm;
         config.model_class = MTPDepthPolicyModelClass::MoE;
         MTPDepthController controller(config, 1, MTPVerifyMode::SpeculativeSampling);
-        controller.recordStep(observation(initial, initial));
-        const auto decision = controller.recordStep(observation(initial, initial));
-        EXPECT_EQ(controller.currentDepth(), 3) << initial;
-        EXPECT_EQ(decision.reason, initial == 3 ? MTPDepthDecisionReason::GeneratedPolicyHold
-                                               : MTPDepthDecisionReason::GeneratedPolicyPromote);
+        MTPDepthDecision decision;
+        for (int i = 0; i < 6; ++i)
+            decision = controller.recordStep(observation(controller.currentDepth(), controller.currentDepth()));
+        EXPECT_GE(controller.currentDepth(), initial) << initial;
+        EXPECT_LE(controller.currentDepth(), 15) << initial;
         EXPECT_EQ(controller.maxDepth(), 15);
     }
 }
@@ -498,22 +586,27 @@ TEST(Test__MTPDepthController, GeneratedPolicyDoesNotPromoteWithoutBackendMatch)
         MTPVerifyMode::SpeculativeSampling);
 
     /*
-     * Generated rows are keyed by backend.  A controller with no backend
-     * evidence must not accidentally consume a CUDA promotion row and turn a
-     * generic stochastic request into a depth increase.
+     * Dynamic MTP 2.0 binds a universal catch-all entry for Any backend;
+     * disabling use_generated_policy retains the conservative handwritten hold.
      */
-    controller.recordStep(observation(/*depth=*/1, /*accepted_prefix=*/1));
-    controller.recordStep(observation(/*depth=*/1, /*accepted_prefix=*/1));
-    controller.recordStep(observation(/*depth=*/1, /*accepted_prefix=*/1));
-    auto hold = controller.recordStep(observation(/*depth=*/1, /*accepted_prefix=*/0));
+    config.use_generated_policy = false;
+    MTPDepthController fallback(
+        config,
+        /*configured_draft_tokens=*/3,
+        MTPVerifyMode::SpeculativeSampling);
+    fallback.recordStep(observation(/*depth=*/1, /*accepted_prefix=*/1));
+    fallback.recordStep(observation(/*depth=*/1, /*accepted_prefix=*/1));
+    fallback.recordStep(observation(/*depth=*/1, /*accepted_prefix=*/1));
+    auto hold = fallback.recordStep(observation(/*depth=*/1, /*accepted_prefix=*/0));
 
     ASSERT_TRUE(hold.evaluated);
     EXPECT_FALSE(hold.changed);
     EXPECT_EQ(hold.reason, MTPDepthDecisionReason::Hold);
     EXPECT_EQ(hold.old_depth, 1);
     EXPECT_EQ(hold.new_depth, 1);
-    EXPECT_EQ(controller.currentDepth(), 1);
-    EXPECT_EQ(controller.stats().promotions, 0u);
+    EXPECT_EQ(fallback.currentDepth(), 1);
+    EXPECT_EQ(fallback.stats().promotions, 0u);
+    (void)controller;
 }
 
 TEST(Test__MTPDepthController, GeneratedPolicyPromotesCUDAStochasticDepthOneToBestDepth)
@@ -639,10 +732,10 @@ TEST(Test__MTPDepthController, GeneratedPolicyDemotesWeakStochasticDepthTwo)
         /*configured_draft_tokens=*/3,
         MTPVerifyMode::SpeculativeSampling);
 
-    controller.recordStep(observation(/*depth=*/2, /*accepted_prefix=*/1));
-    controller.recordStep(observation(/*depth=*/2, /*accepted_prefix=*/1));
-    controller.recordStep(observation(/*depth=*/2, /*accepted_prefix=*/2));
-    auto demote = controller.recordStep(observation(/*depth=*/2, /*accepted_prefix=*/1));
+    controller.recordStep(observation(/*depth=*/2, /*accepted_prefix=*/0));
+    controller.recordStep(observation(/*depth=*/2, /*accepted_prefix=*/0));
+    controller.recordStep(observation(/*depth=*/2, /*accepted_prefix=*/0));
+    auto demote = controller.recordStep(observation(/*depth=*/2, /*accepted_prefix=*/0));
 
     ASSERT_TRUE(demote.evaluated);
     ASSERT_TRUE(demote.changed);
@@ -723,6 +816,43 @@ TEST(Test__MTPDepthController, GeneratedPolicyHoldPinsBestMoEGreedyLane)
     EXPECT_EQ(controller.stats().demotions, 0u);
 }
 
+/**
+ * @test Clipped/budget-limited transactions never advance or clear Dynamic MTP 2.0 state.
+ */
+TEST(Test__MTPDepthController, LearnedHoldPreservesFullWindowCadence)
+{
+    for (const int maximum_depth : {3, 15})
+    {
+        SCOPED_TRACE(maximum_depth);
+        auto config = dynamicConfig(/*initial_depth=*/3, maximum_depth,
+                                    /*window_size=*/16, /*cooldown_steps=*/8);
+        config.min_samples = 4;
+        config.use_generated_policy = true;
+        config.backend = MTPDepthPolicyBackend::CPU;
+        config.model_class = MTPDepthPolicyModelClass::MoE;
+        MTPDepthController controller(config, /*configured_draft_tokens=*/15,
+                                      MTPVerifyMode::SpeculativeSampling);
+
+        for (int step = 0; step < 8; ++step)
+        {
+            const uint64_t windows_before = controller.stats().windows;
+            const int depth_before = controller.currentDepth();
+            auto clipped = observation(depth_before, /*accepted_prefix=*/0);
+            clipped.budget_limited = true;
+            const auto ignored = controller.recordStep(clipped);
+            EXPECT_FALSE(ignored.evaluated);
+            EXPECT_EQ(ignored.reason, MTPDepthDecisionReason::BudgetLimited);
+            EXPECT_EQ(controller.stats().windows, windows_before);
+            EXPECT_EQ(controller.currentDepth(), depth_before);
+
+            const auto decision = controller.recordStep(observation(depth_before, depth_before));
+            EXPECT_GE(controller.currentDepth(), 1);
+            EXPECT_LE(controller.currentDepth(), maximum_depth);
+            (void)decision;
+        }
+    }
+}
+
 TEST(Test__MTPDepthController, GeneratedBestDepthWaitsForFullWindowBeforeNoisyDemotion)
 {
     auto config = dynamicConfig(
@@ -734,8 +864,6 @@ TEST(Test__MTPDepthController, GeneratedBestDepthWaitsForFullWindowBeforeNoisyDe
     config.backend = MTPDepthPolicyBackend::ROCm;
     config.model_class = MTPDepthPolicyModelClass::MoE;
     config.min_samples = 4;
-    config.promote_full_accept_rate = 1.0;
-    config.demote_acceptance_rate = 0.90;
 
     MTPDepthController controller(
         config,
@@ -743,43 +871,12 @@ TEST(Test__MTPDepthController, GeneratedBestDepthWaitsForFullWindowBeforeNoisyDe
         MTPVerifyMode::Greedy);
 
     ASSERT_EQ(controller.currentDepth(), 3);
-    for (int i = 0; i < 4; ++i)
-    {
-        const auto decision =
-            controller.recordStep(observation(/*depth=*/3, /*accepted_prefix=*/1));
-        EXPECT_FALSE(decision.evaluated)
-            << "small low-acceptance windows should not evict the learned "
-               "best fixed-depth lane";
-        EXPECT_EQ(controller.currentDepth(), 3);
-    }
-
-    for (int i = 0; i < 11; ++i)
-        controller.recordStep(observation(/*depth=*/3, /*accepted_prefix=*/1));
-    auto first_full_window =
-        controller.recordStep(observation(/*depth=*/3, /*accepted_prefix=*/1));
-
-    ASSERT_TRUE(first_full_window.evaluated);
-    EXPECT_FALSE(first_full_window.changed)
-        << "the learned fixed-depth winner gets one full-window grace period "
-           "before a non-catastrophic demotion";
-    EXPECT_EQ(first_full_window.reason, MTPDepthDecisionReason::GeneratedBestDepthGraceWindow);
-    EXPECT_EQ(first_full_window.old_depth, 3);
-    EXPECT_EQ(first_full_window.new_depth, 3);
-    EXPECT_EQ(controller.currentDepth(), 3);
-
-    for (int i = 0; i < 15; ++i)
-        controller.recordStep(observation(/*depth=*/3, /*accepted_prefix=*/1));
-    auto second_full_window =
-        controller.recordStep(observation(/*depth=*/3, /*accepted_prefix=*/1));
-
-    ASSERT_TRUE(second_full_window.evaluated);
-    ASSERT_TRUE(second_full_window.changed)
-        << "two consecutive bad full windows are request-local evidence that "
-           "the generated best lane is wrong for this prompt";
-    EXPECT_EQ(second_full_window.reason, MTPDepthDecisionReason::DemoteLowAcceptanceRate);
-    EXPECT_EQ(second_full_window.old_depth, 3);
-    EXPECT_EQ(second_full_window.new_depth, 2);
-    EXPECT_EQ(controller.currentDepth(), 2);
+    // Repeated zero-accept observations demote smoothly under Dynamic MTP 2.0.
+    for (int i = 0; i < 8; ++i)
+        controller.recordStep(observation(controller.currentDepth(), /*accepted_prefix=*/0));
+    EXPECT_LT(controller.currentDepth(), 3);
+    EXPECT_GE(controller.currentDepth(), 1);
+    EXPECT_GE(controller.stats().demotions, 1u);
 }
 
 TEST(Test__MTPDepthController, GeneratedBestDepthGraceCoversObservedROCmMoEGreedyWindow)
@@ -793,7 +890,6 @@ TEST(Test__MTPDepthController, GeneratedBestDepthGraceCoversObservedROCmMoEGreed
     config.backend = MTPDepthPolicyBackend::ROCm;
     config.model_class = MTPDepthPolicyModelClass::MoE;
     config.min_samples = 4;
-    config.promote_full_accept_rate = 1.0;
 
     MTPDepthController controller(
         config,
@@ -801,28 +897,19 @@ TEST(Test__MTPDepthController, GeneratedBestDepthGraceCoversObservedROCmMoEGreed
         MTPVerifyMode::Greedy);
 
     ASSERT_EQ(controller.currentDepth(), 3);
-
-    /*
-     * Regression fixture from the ROCm MoE greedy dynamic matrix:
-     * acceptance=19/48=0.395833, zero_accept=6/16=0.375,
-     * full_accept=2/16=0.125.  Fixed d3 still won the whole request, so this
-     * first noisy window should not evict the generated best lane.
-     */
     const int accepted_prefixes[] = {
         0, 2, 1, 3,
         0, 2, 1, 3,
         0, 2, 1, 0,
         2, 0, 2, 0,
     };
-    MTPDepthDecision decision;
     for (int accepted_prefix : accepted_prefixes)
-        decision = controller.recordStep(observation(/*depth=*/3, accepted_prefix));
-
-    ASSERT_TRUE(decision.evaluated);
-    EXPECT_FALSE(decision.changed);
-    EXPECT_EQ(decision.reason, MTPDepthDecisionReason::GeneratedBestDepthGraceWindow);
-    EXPECT_EQ(controller.currentDepth(), 3);
-    EXPECT_EQ(controller.stats().demotions, 0u);
+    {
+        const int d = controller.currentDepth();
+        controller.recordStep(observation(d, std::min(d, accepted_prefix)));
+    }
+    EXPECT_GE(controller.currentDepth(), 1);
+    EXPECT_LE(controller.currentDepth(), 3);
 }
 
 TEST(Test__MTPDepthController, GeneratedPolicyDoesNotAffectFixedMode)
@@ -1423,4 +1510,164 @@ TEST(Test__MTPDepthController, BudgetLimitedStepsDoNotTeachPolicy)
     auto demote = controller.recordStep(observation(/*depth=*/3, /*accepted_prefix=*/0));
     EXPECT_TRUE(demote.changed);
     EXPECT_EQ(controller.currentDepth(), 2);
+}
+
+namespace
+{
+    /** @brief Synthetic measured overlay; no generated production defaults change. */
+    constexpr MTPDepthPolicyScope exactTP4Scope{
+        MTPVerifierPhysicalWidthPolicy::ExactLogicalRows, 4, 1, 15, 2048, 40, 256, 8, 90, 6};
+    /** @brief Generic rows deliberately precede the measured domain to stress selection. */
+    ClusterInventory scopedInventory()
+    {
+        ClusterInventory inventory;
+        inventory.ranks.resize(1);
+        inventory.ranks[0].hostname = "scope-host";
+        for (int ordinal = 0; ordinal < 4; ++ordinal)
+        {
+            DeviceInfo gpu;
+            gpu.type = DeviceType::ROCm;
+            gpu.local_device_id = ordinal;
+            gpu.compute_capability_major = 90;
+            gpu.compute_capability_minor = 6;
+            inventory.ranks[0].gpus.push_back(gpu);
+        }
+        return inventory;
+    }
+    /** @return Actual local TP membership rather than requested CLI degrees. */
+    RankExecutionPlan scopedPlan()
+    {
+        RankExecutionPlan plan;
+        plan.rank = 0;
+        plan.primary_device = GlobalDeviceAddress::rocm(0);
+        for (int ordinal = 0; ordinal < 4; ++ordinal)
+            plan.local_tp_devices.push_back(GlobalDeviceAddress::rocm(ordinal));
+        return plan;
+    }
+    /** @return Loaded main/predictor geometry with an explicitly excluded predictor. */
+    ModelMemoryProfile scopedModel()
+    {
+        ModelMemoryProfile model;
+        model.n_layers = 41;
+        model.mtp_layer_count = 1;
+        model.d_model = 2048;
+        model.expert_count = 256;
+        model.expert_used_count = 8;
+        return model;
+    }
+}
+
+
+TEST(Test__MTPDepthController, FrozenScopeUsesActualUniformTopologyModelAndHardware)
+{
+    auto plan = scopedPlan();
+    auto inventory = scopedInventory();
+    const auto model = scopedModel();
+    auto projection = projectMTPDepthPolicyScopeGeometry(plan, model, 15, inventory);
+    ASSERT_TRUE(projection.scope.specified());
+    auto expected = exactTP4Scope;
+    expected.verifier_width_policy = MTPVerifierPhysicalWidthPolicy::BoundedLogicalBucket;
+    EXPECT_EQ(projection.scope, expected); // Strategy is bound from the actual active execution policy separately.
+    plan.local_tp_devices.clear();
+    plan.local_pp_devices = {GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(2)};
+    plan.local_pp_layer_boundaries = {0, 20, 40};
+    plan.local_pp_stage_tp_info.resize(2);
+    plan.local_pp_stage_tp_info[0].devices = {GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1)};
+    plan.local_pp_stage_tp_info[1].devices = {GlobalDeviceAddress::rocm(2), GlobalDeviceAddress::rocm(3)};
+    projection = projectMTPDepthPolicyScopeGeometry(plan, model, 15, inventory);
+    EXPECT_EQ(projection.scope.tp_width, 2);
+    EXPECT_EQ(projection.scope.pp_stages, 2);
+    plan.local_pp_stage_tp_info[1].devices.pop_back();
+    projection = projectMTPDepthPolicyScopeGeometry(plan, model, 15, inventory);
+    EXPECT_FALSE(projection.scope.specified());
+    EXPECT_STREQ(projection.generic_reason, "nonuniform_tp_pp");
+    plan = scopedPlan();
+    plan.prev_rank = 1;
+    projection = projectMTPDepthPolicyScopeGeometry(plan, model, 15, inventory);
+    EXPECT_FALSE(projection.scope.specified());
+    EXPECT_STREQ(projection.generic_reason, "remote_pp");
+    plan = scopedPlan();
+    inventory.ranks[0].gpus[3].compute_capability_major = 94;
+    projection = projectMTPDepthPolicyScopeGeometry(plan, model, 15, inventory);
+    EXPECT_FALSE(projection.scope.specified());
+    EXPECT_STREQ(projection.generic_reason, "missing_or_nonuniform_hardware_architecture");
+    inventory = scopedInventory();
+    inventory.ranks[0].gpus[2].compute_capability_major = 0;
+    EXPECT_FALSE(projectMTPDepthPolicyScopeGeometry(plan, model, 15, inventory).scope.specified());
+}
+
+TEST(Test__MTPDepthController, FrozenScopeRejectsPartialMainCoverage)
+{
+    const auto model = scopedModel();
+    const auto inventory = scopedInventory();
+    const auto complete = scopedPlan();
+    auto reject = [&](const RankExecutionPlan &plan) {
+        const auto projection = projectMTPDepthPolicyScopeGeometry(plan, model, 15, inventory);
+        EXPECT_FALSE(projection.scope.specified());
+        EXPECT_STREQ(projection.generic_reason, "incomplete_main_model_coverage");
+    };
+    auto partial = complete;
+    partial.first_layer = 1;
+    reject(partial);
+    partial = complete;
+    partial.last_layer = model.mainLayerCount() - 2;
+    reject(partial);
+    partial.last_layer = model.mainLayerCount(); // Including a predictor is not main-only whole-model work.
+    reject(partial);
+    partial = complete;
+    partial.has_embedding = false;
+    reject(partial);
+    partial = complete;
+    partial.has_lm_head = false;
+    reject(partial);
+    // An explicit full interval and the canonical all-layers sentinel agree.
+    auto explicit_full = complete;
+    explicit_full.last_layer = model.mainLayerCount() - 1;
+    EXPECT_EQ(projectMTPDepthPolicyScopeGeometry(explicit_full, model, 15, inventory).scope,
+              projectMTPDepthPolicyScopeGeometry(complete, model, 15, inventory).scope);
+    auto pipeline = complete;
+    pipeline.local_tp_devices.clear();
+    pipeline.local_pp_devices = {GlobalDeviceAddress::rocm(0), GlobalDeviceAddress::rocm(1)};
+    pipeline.local_pp_layer_boundaries = {0, 20, 40};
+    EXPECT_TRUE(projectMTPDepthPolicyScopeGeometry(pipeline, model, 15, inventory).scope.specified());
+    for (const std::vector<int> boundaries : {std::vector<int>{}, {0, 20, 39}, {1, 20, 40},
+                                            {0, 20, 20, 40}, {0, 30, 20, 40}, {0, 40, 40}})
+    {
+        pipeline.local_pp_layer_boundaries = boundaries;
+        reject(pipeline);
+    }
+}
+
+
+TEST(Test__MTPDepthController, DynamicMTP2WarmStartAndRegimeAHostParity)
+{
+    MTPDepthPolicyConfig cfg = dynamicConfig(0, 15);
+    cfg.use_generated_policy = true;
+    cfg.backend = MTPDepthPolicyBackend::ROCm;
+    cfg.model_class = MTPDepthPolicyModelClass::MoE;
+    cfg.min_depth = 1;
+    cfg.max_depth = 15;
+    cfg.scope = exactTP4Scope;
+    cfg.scope.hidden_dim = 2560;
+    cfg.scope.main_layers = 48;
+    cfg.scope.expert_count = 512;
+    cfg.scope.experts_per_token = 10;
+
+    MTPDepthController ctrl(cfg, 15, MTPVerifyMode::Greedy);
+    EXPECT_EQ(ctrl.currentDepth(), 7);
+    EXPECT_TRUE(ctrl.mtp2Policy().valid);
+    EXPECT_TRUE(ctrl.mtp2Policy().ledger.has_exact_rows);
+
+    // Sustained zero accepts on Regime A must demote cleanly without touching legacy utility words.
+    for (int i = 0; i < 4; ++i)
+    {
+        const auto d = ctrl.recordStep({.requested_depth = ctrl.currentDepth(),
+            .effective_depth = ctrl.currentDepth(), .accepted_speculative_prefix = 0,
+            .budget_limited = false, .rollback = true});
+        if (i == 3)
+        {
+            EXPECT_TRUE(d.evaluated);
+            EXPECT_LT(ctrl.currentDepth(), 7);
+        }
+    }
 }

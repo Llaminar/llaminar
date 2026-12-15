@@ -16,8 +16,11 @@
  *   - Q16_1 attention VNNI dot products over native separate cache rows
  *
  * All tests run on AVX512 hardware, calling both paths explicitly and comparing.
+ * GDN Q/K reference normalization adds epsilon to the squared norm, matching
+ * Qwen/FLA even when testing the combined query-scale helper independently.
  */
 
+#include "../../fixtures/CPUGDNStateTestUtils.h"
 #include <gtest/gtest.h>
 #include <immintrin.h>
 #include <cstdint>
@@ -219,7 +222,7 @@ TEST(AVX2HelperParityTest, L2NormScale)
     float nsq = 0.0f;
     for (int i = 0; i < 128; ++i)
         nsq += src[i] * src[i];
-    float inv = 2.0f / std::max(std::sqrt(nsq), 1e-6f);
+    float inv = 2.0f / std::sqrt(nsq + 1e-6f);
     for (int i = 0; i < 128; ++i)
         dst_ref[i] = src[i] * inv;
 
@@ -491,6 +494,7 @@ TEST(AVX2GDNParity, RecurrentStep_MatchesReference)
     // Two copies of state for comparison
     std::vector<float> state1(n_heads * d_k * d_v, 0.01f);
     auto state2 = state1;
+    state1 = llaminar2::encodeCPUGDNTestState(state1,n_heads,d_k,d_v);
 
     std::vector<float> output1(n_heads * d_v, 0.0f);
     std::vector<float> output2(n_heads * d_v, 0.0f);
@@ -503,12 +507,12 @@ TEST(AVX2GDNParity, RecurrentStep_MatchesReference)
         float nq = 0.0f;
         for (int d = 0; d < d_k; ++d)
             nq += q[h * d_k + d] * q[h * d_k + d];
-        float inv_q = scale_val / std::max(std::sqrt(nq), 1e-6f);
+        float inv_q = scale_val / std::sqrt(nq + 1e-6f);
 
         float nk = 0.0f;
         for (int d = 0; d < d_k; ++d)
             nk += k[h * d_k + d] * k[h * d_k + d];
-        float inv_k = 1.0f / std::max(std::sqrt(nk), 1e-6f);
+        float inv_k = 1.0f / std::sqrt(nk + 1e-6f);
 
         float q_local[64], k_local[64];
         for (int d = 0; d < d_k; ++d)
@@ -569,7 +573,8 @@ TEST(AVX2GDNParity, RecurrentStep_MatchesReference)
     EXPECT_LT(max_diff, 0.05f) << "GDN recurrent_step output diverged";
 
     // Compare state
-    float state_diff = max_abs_diff(state1.data(), state2.data(), n_heads * d_k * d_v);
+    const auto dense_state = llaminar2::materializeCPUGDNTestState(state1,n_heads,d_k,d_v);
+    float state_diff = max_abs_diff(dense_state.data(), state2.data(), n_heads * d_k * d_v);
     EXPECT_LT(state_diff, 0.05f) << "GDN recurrent_step state diverged";
 }
 

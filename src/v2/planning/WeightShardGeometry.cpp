@@ -5,14 +5,18 @@
  * GQA replication and modulo-linked GDN ownership use the same model dimensions
  * and DeviceShardingAssignment as production loading. An input shard keeps N
  * intact and reduces K; an output shard does the converse. Expert apportionment
- * changes only the number of complete matrices. Physical packing remains owned
- * by its existing format contracts and PhysicalMemoryAuthority admission.
+ * changes only the number of complete matrices. An explicit projection-ownership
+ * contract may instead retain every expert's exact output or compact input
+ * slice; that is never inferred from an ordinary TP fraction. Physical packing remains
+ * owned by its existing format contracts and PhysicalMemoryAuthority admission.
  */
 #include "planning/WeightShardGeometry.h"
 #include "planning/ModelMemoryProfile.h"
+#include "planning/PlanningModelMetadata.h"
 #include "config/GDNHeadAssignment.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "loaders/WeightIdentity.h"
+#include "execution/moe/MoEExpertProjectionOwnership.h"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -72,7 +76,8 @@ namespace llaminar2
             WeightDimensionType dimension,
             const ModelMemoryProfile &profile,
             const DeviceShardingAssignment &assignment,
-            const std::string &tensor_name)
+            const std::string &tensor_name,
+            std::optional<int> source_ffn = std::nullopt)
         {
             const auto checked = [&tensor_name](
                                      int start,
@@ -115,7 +120,7 @@ namespace llaminar2
                 return checked(
                     assignment.d_ff_start,
                     assignment.d_ff_count,
-                    profile.d_ff,
+                    source_ffn.value_or(profile.d_ff),
                     "FFN");
             case WeightDimensionType::Vocab:
                 return checked(
@@ -268,6 +273,19 @@ namespace llaminar2
         }
     }
 
+    std::optional<int> originalSharedFFNWidth(WeightRole role, size_t rows, size_t columns,
+        std::optional<int> native_shared_ffn_width)
+    {
+        if (!native_shared_ffn_width ||
+            (role != WeightRole::SharedExpertGate && role != WeightRole::SharedExpertUp &&
+             role != WeightRole::SharedExpertDown))
+            return std::nullopt;
+        const size_t width = role == WeightRole::SharedExpertDown ? columns : rows;
+        if (*native_shared_ffn_width <= 0 || width != static_cast<size_t>(*native_shared_ffn_width))
+            throw std::invalid_argument("Native shared FFN assignment changed its original source axis");
+        return native_shared_ffn_width;
+    }
+
     WeightShardGeometryResolver::WeightShardGeometryResolver(
         const ModelMemoryProfile &profile, DeviceId device, int shard_index, int total_shards,
         const std::optional<DeviceShardingAssignment> &assignment)
@@ -281,13 +299,64 @@ namespace llaminar2
             sharding_ = SchemaFactoryRegistry::getWeightShardingConfig(profile.architecture);
     }
 
+    WeightSourceStorageView WeightShardGeometryResolver::sourceStorageView(const TensorSizeInfo &tensor) const
+    {
+        return total_shards_ == 1 || sharding_->getModeAndDimension(tensor.name).first == WeightShardingMode::Replicate
+            ? WeightSourceStorageView::WholeOriginal : WeightSourceStorageView::DeclaredSlice;
+    }
+
+    WeightShardGeometry WeightShardGeometryResolver::resolve(
+        const TensorSizeInfo &tensor,
+        const MoEExpertProjectionOwnership &ownership, size_t owned_experts) const
+    {
+        return resolveProjectionClassified(tensor,inferWeightRole(tensor.name),ownership,owned_experts);
+    }
+
+    WeightShardGeometry WeightShardGeometryResolver::resolve(const PlanningClassifiedTensor &tensor,
+        const MoEExpertProjectionOwnership &ownership,size_t owned_experts) const
+    {
+        if(&tensor.profile()!=&profile_)throw std::invalid_argument("Preclassified tensor belongs to another original metadata source");
+        return resolveProjectionClassified(tensor.tensor(),tensor.role(),ownership,owned_experts);
+    }
+
+    WeightShardGeometry WeightShardGeometryResolver::resolveProjectionClassified(const TensorSizeInfo &tensor,WeightRole role,
+        const MoEExpertProjectionOwnership &ownership,size_t owned_experts) const
+    {
+        const auto projection = ownership.projection(role);
+        if (ownership.geometry().experts != profile_.expert_count)
+            throw std::invalid_argument("Projection ownership expert axis disagrees with model metadata");
+        // Explicit physical residency bypasses the schema's ordinary TP share.
+        // Then apply the same exact N/K rectangle that preparation materializes.
+        // This pure geometry value grants no runtime or movement support.
+        auto local = resolveClassified(tensor,role,ownership.residentExperts(role, owned_experts));
+        if (!local.matrix() || local.matrix()->rows != static_cast<size_t>(projection.source_rows) ||
+            local.matrix()->columns != static_cast<size_t>(projection.source_columns))
+            throw std::invalid_argument("Projection ownership source matrix disagrees with " + tensor.name);
+        auto matrix = *local.matrix();
+        matrix.rows = static_cast<size_t>(projection.rows);
+        matrix.columns = static_cast<size_t>(projection.columns);
+        return {checkedProduct(checkedProduct(matrix.rows, matrix.columns), matrix.instances), matrix};
+    }
+
     WeightShardGeometry WeightShardGeometryResolver::resolve(
         const TensorSizeInfo &tensor, std::optional<size_t> resident_experts) const
+    {
+        return resolveClassified(tensor,inferWeightRole(tensor.name),resident_experts);
+    }
+
+    WeightShardGeometry WeightShardGeometryResolver::resolve(
+        const PlanningClassifiedTensor &tensor,std::optional<size_t> resident_experts) const
+    {
+        if(&tensor.profile()!=&profile_)throw std::invalid_argument("Preclassified tensor belongs to another original metadata source");
+        return resolveClassified(tensor.tensor(),tensor.role(),resident_experts);
+    }
+
+    WeightShardGeometry WeightShardGeometryResolver::resolveClassified(
+        const TensorSizeInfo &tensor,WeightRole role,std::optional<size_t> resident_experts) const
     {
         const auto &profile = profile_;
         const auto &assignment = assignment_;
         const int shard_index = shard_index_, total_shards = total_shards_;
-        const WeightRole role = inferWeightRole(tensor.name);
         const bool expert = isRoutedExpertRole(role);
         if (resident_experts && (!expert || profile.expert_count <= 0 ||
                 *resident_experts > static_cast<size_t>(profile.expert_count)))
@@ -344,8 +413,11 @@ namespace llaminar2
         if (expert)
             throw std::invalid_argument("Whole expert ownership cannot be replaced by N/K sharding");
 
+        const auto source_ffn = assignment && dimension == WeightDimensionType::FFNHidden && matrix
+            ? originalSharedFFNWidth(role, matrix->rows, matrix->columns, assignment->native_shared_ffn_width)
+            : std::nullopt;
         const auto interval = assignment
-            ? logicalShardInterval(dimension, profile, *assignment, tensor.name)
+            ? logicalShardInterval(dimension, profile, *assignment, tensor.name, source_ffn)
             : equalSchemaInterval(dimension, profile, shard_index, total_shards, tensor.name);
         if (dimension == WeightDimensionType::FusedQKVHeads)
         {

@@ -7,11 +7,16 @@
  * Setup may wait for initialization. A fixture-owned transfer event represents
  * completion of synthetic physical weights, not a second descriptor upload;
  * captured candidate kernels read the mapped descriptors after that receipt.
+ * Terminal evidence methods record their setup-owned observation event after
+ * every diagnostic copy on the same exact transfer stream, then observe it
+ * before returning host data. The prepared-arrival event retains its original
+ * recording; pageable-copy behavior is never an implicit completion authority.
  */
 
 #pragma once
 
 #include "backends/IBackend.h"
+#include "../../utils/DeviceEpochArenaTestMemory.h"
 #include "execution/moe/DeviceMoEOverlayEpochArena.h"
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "execution/moe/MoEOverlayDeviceControllerKernels.h"
@@ -27,6 +32,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -47,7 +53,19 @@ namespace llaminar2::test
     class MoEOverlayDeviceRuntimePublicationFixture final
     {
     public:
-        /** Construct and publish one exact participant view of the base epoch. */
+        /**
+         * @brief Construct and publish one exact participant view of the base epoch.
+         * @param backend Native backend owning the participant's persistent buffers.
+         * @param participant Exact immutable endpoint and device identity.
+         * @param topology Complete participant catalogue retained by the caller.
+         * @param input Compact stage rows, placement and command capacity.
+         * @param external_admission_epoch Optional shared device admission word.
+         * @param external_admission_lifetime Owner retaining that word.
+         * @param demand_source Production histogram plane to initialize.
+         * @param first_model_layer Global layer represented by compact row zero.
+         * @throws std::invalid_argument for incomplete topology or stage geometry.
+         * @throws std::runtime_error if native setup cannot materialize its resources.
+         */
         MoEOverlayDeviceRuntimePublicationFixture(
             IBackend *backend,
             const MoEExpertOwnerParticipant &participant,
@@ -56,7 +74,8 @@ namespace llaminar2::test
             const std::uint64_t *external_admission_epoch = nullptr,
             std::shared_ptr<const void> external_admission_lifetime = {},
             moe_runtime_abi::HistogramSource demand_source =
-                moe_runtime_abi::HistogramSource::Decode)
+                moe_runtime_abi::HistogramSource::Decode,
+            int first_model_layer = 0)
             : backend_(backend),
               participant_(participant),
               topology_(&topology),
@@ -66,6 +85,9 @@ namespace llaminar2::test
                 participant.participant_id);
             if (!backend_ || !participant.device.is_gpu() || !group ||
                 input.num_layers == 0u || input.num_experts == 0u ||
+                first_model_layer < 0 ||
+                input.num_layers > static_cast<std::uint32_t>(
+                    std::numeric_limits<int>::max() - first_model_layer) ||
                 input.command_capacity == 0u || input.base_epoch == 0u ||
                 participant.domain_participant_index < 0)
             {
@@ -100,8 +122,9 @@ namespace llaminar2::test
                     mapped_arrivals_->mutableHostData());
                 transfer_stream_ = backend_->createStream(ordinal);
                 transfer_event_ = backend_->createEvent(ordinal);
+                observation_event_ = backend_->createEvent(ordinal);
                 epoch_arena_ = std::make_shared<DeviceMoEOverlayEpochArena>(
-                    DeviceMoEOverlayEpochArena::Config{
+                    llaminar2::test::admitEpochArenaForTest(DeviceMoEOverlayEpochArena::Config{
                         .device_id = participant.device,
                         .initial_epoch = input.base_epoch,
                         .initial_bank = 0u,
@@ -112,11 +135,11 @@ namespace llaminar2::test
                         .external_admission_epoch = external_admission_epoch,
                         .external_admission_lifetime =
                             std::move(external_admission_lifetime),
-                    });
+                    }));
                 if (!dummy_payload_ || !dummy_scales_ || !runtime_layers_ ||
                     !prepared_arrivals_ || !apply_status_ ||
                     !arrival_staging_ || !transfer_stream_ ||
-                    !transfer_event_ || !epoch_arena_)
+                    !transfer_event_ || !observation_event_ || !epoch_arena_)
                 {
                     throw std::runtime_error(
                         "publication runtime fixture allocation failed");
@@ -135,24 +158,26 @@ namespace llaminar2::test
                     for (std::uint32_t expert = 0u; expert < input.num_experts; ++expert)
                     {
                         auto &runtime = host_layers[layer];
-                        const auto count = runtime.decode_histogram[expert];
+                        const auto count = input.selected_demand.at(static_cast<std::size_t>(layer) * input.num_experts + expert);
+                        const auto local = runtime.decode_local_histogram[expert];
+                        runtime.decode_histogram[expert] = runtime.prefill_histogram[expert] = runtime.grouped_verifier_histogram[expert] = 0u;
+                        runtime.decode_local_histogram[expert] = runtime.prefill_local_histogram[expert] = runtime.grouped_verifier_local_histogram[expert] = 0u;
                         if (demand_source == moe_runtime_abi::HistogramSource::GroupedVerifier)
                         {
                             runtime.grouped_verifier_histogram[expert] = count;
-                            runtime.grouped_verifier_local_histogram[expert] = count;
+                            runtime.grouped_verifier_local_histogram[expert] = local;
                         }
                         else if (demand_source == moe_runtime_abi::HistogramSource::Prefill)
                         {
                             runtime.prefill_histogram[expert] = count;
-                            runtime.prefill_local_histogram[expert] = count;
+                            runtime.prefill_local_histogram[expert] = local;
                         }
-                        else if (demand_source != moe_runtime_abi::HistogramSource::Decode)
-                            throw std::invalid_argument("Unknown synthetic histogram source");
-                        if (demand_source != moe_runtime_abi::HistogramSource::Decode)
+                        else if (demand_source == moe_runtime_abi::HistogramSource::Decode)
                         {
-                            runtime.decode_histogram[expert] = 0u;
-                            runtime.decode_local_histogram[expert] = 0u;
+                            runtime.decode_histogram[expert] = count;
+                            runtime.decode_local_histogram[expert] = local;
                         }
+                        else throw std::invalid_argument("Unknown recorded histogram source");
                     }
                 }
 
@@ -190,6 +215,7 @@ namespace llaminar2::test
                     .epoch_control = epoch_arena_->control(),
                     .maintenance_epoch = epoch_arena_->maintenanceEpoch(),
                     .maintenance_status = epoch_arena_->maintenanceStatus(),
+                    .first_model_layer = first_model_layer,
                 };
                 if (!runtime_binding_.publicationValid())
                 {
@@ -274,12 +300,13 @@ namespace llaminar2::test
         {
             if (!status)
                 return false;
-            return backend_->deviceToHost(
+            const bool submitted = backend_->deviceToHost(
                 status,
                 epoch_arena_->requestStatus(slot),
                 sizeof(*status),
                 participant_.device.ordinal,
                 transfer_stream_);
+            return completeObservation(submitted);
         }
 
         /** Copy terminal RCU control evidence after an exact event is complete. */
@@ -288,12 +315,13 @@ namespace llaminar2::test
         {
             if (!control)
                 return false;
-            return backend_->deviceToHost(
+            const bool submitted = backend_->deviceToHost(
                 control,
                 epoch_arena_->control(),
                 sizeof(*control),
                 participant_.device.ordinal,
                 transfer_stream_);
+            return completeObservation(submitted);
         }
 
         /** Copy terminal maintenance status after its exact event is complete. */
@@ -302,12 +330,13 @@ namespace llaminar2::test
         {
             if (!status)
                 return false;
-            return backend_->deviceToHost(
+            const bool submitted = backend_->deviceToHost(
                 status,
                 epoch_arena_->maintenanceStatus(),
                 sizeof(*status),
                 participant_.device.ordinal,
                 transfer_stream_);
+            return completeObservation(submitted);
         }
 
         /**
@@ -373,7 +402,13 @@ namespace llaminar2::test
                 DeviceMoEExpertDescriptor{});
             for (const auto &entry : batch.entries)
             {
-                if (entry.destination_participant !=
+                if (!entry.destination_target.isWhole())
+                {
+                    if (error)
+                        *error = "whole-only publication fixture received a cohort target";
+                    return false;
+                }
+                if (entry.destination_target.word() !=
                     static_cast<std::uint32_t>(participant_.participant_id))
                 {
                     continue;
@@ -489,7 +524,7 @@ namespace llaminar2::test
                     ordinal,
                     transfer_stream_);
             }
-            return copied;
+            return completeObservation(copied);
         }
 
         /** @return Global immutable identity of this local fixture. */
@@ -499,16 +534,38 @@ namespace llaminar2::test
         }
 
     private:
-        /** Poll the fixture's exact event without blocking its transfer stream. */
-        [[nodiscard]] bool awaitTransfer(
-            std::chrono::steady_clock::duration timeout) const
+        /**
+         * @brief Complete this diagnostic copy batch on its original transfer stream.
+         * @param submitted Whether every requested native copy was accepted.
+         * @return Fresh completion for this batch, including any accepted prefix on failure.
+         */
+        [[nodiscard]] bool completeObservation(bool submitted) const
+        {
+            const bool recorded = backend_->recordEvent(observation_event_, participant_.device.ordinal, transfer_stream_);
+            const bool completed = recorded && awaitEvent(observation_event_, std::chrono::seconds(5));
+            return submitted && completed;
+        }
+
+        /** Poll the original physical-arrival receipt without retagging its generation. */
+        [[nodiscard]] bool awaitTransfer(std::chrono::steady_clock::duration timeout) const
+        {
+            return awaitEvent(transfer_event_, timeout);
+        }
+
+        /**
+         * @brief Observe one explicit fixture event without synchronizing its stream.
+         * @param event Original physical receipt or separate diagnostic terminal.
+         * @param timeout Existing finite component observation budget.
+         * @return True only for this event's current successful recording.
+         */
+        [[nodiscard]] bool awaitEvent(void *event, std::chrono::steady_clock::duration timeout) const
         {
             const auto deadline = std::chrono::steady_clock::now() + timeout;
             while (std::chrono::steady_clock::now() < deadline)
             {
                 bool ready = false;
                 if (!backend_->queryEvent(
-                        transfer_event_, participant_.device.ordinal, &ready))
+                        event, participant_.device.ordinal, &ready))
                 {
                     return false;
                 }
@@ -526,9 +583,9 @@ namespace llaminar2::test
             std::uint32_t expert)
         {
             std::uint32_t owner =
-                static_cast<std::uint32_t>(input.participants.size());
+                static_cast<std::uint32_t>(input.targets.size());
             for (std::uint32_t participant = 0u;
-                 participant < input.participants.size();
+                 participant < input.targets.size();
                  ++participant)
             {
                 const std::size_t index =
@@ -539,7 +596,7 @@ namespace llaminar2::test
                 if (moe_rebalance_policy::collectedStateAuthoritativeOwner(
                         input.collected_state.at(index)))
                 {
-                    if (owner != input.participants.size())
+                    if (owner != input.targets.size())
                     {
                         throw std::logic_error(
                             "snapshot has multiple authoritative owners");
@@ -547,9 +604,11 @@ namespace llaminar2::test
                     owner = participant;
                 }
             }
-            if (owner == input.participants.size())
+            if (owner == input.targets.size())
                 throw std::logic_error("snapshot has no authoritative owner");
-            return owner;
+            if (!input.targets[owner].target.isWhole())
+                throw std::logic_error("Whole runtime fixture requires an original whole target, not a cohort representative");
+            return static_cast<std::uint32_t>(input.targets[owner].target.word());
         }
 
         /** Initialize one layer without inventing a participant-local owner map. */
@@ -624,11 +683,9 @@ namespace llaminar2::test
                      layer) *
                         input.num_experts +
                     expert;
-                runtime.decode_histogram[expert] =
-                    moe_rebalance_policy::collectedStateActivationCount(
-                        input.collected_state.at(state_index));
-                runtime.decode_local_histogram[expert] =
-                    runtime.decode_histogram[expert];
+                runtime.decode_local_histogram[expert] = moe_rebalance_policy::collectedStateActivationCount(
+                    input.collected_state.at(state_index));
+
             }
         }
 
@@ -645,7 +702,7 @@ namespace llaminar2::test
             std::int32_t local_slot) const
         {
             DeviceMoEExpertDescriptor descriptor;
-            const DeviceNativeVNNIMatrixDesc gate_up{
+            const DeviceNativeQuantisedMatrixDesc gate_up{
                 .payload =
                     static_cast<const std::uint8_t *>(dummy_payload_),
                 .scales = dummy_scales_,
@@ -653,7 +710,7 @@ namespace llaminar2::test
                 .k = 32,
                 .blocks_per_row = 1u,
             };
-            const DeviceNativeVNNIMatrixDesc down{
+            const DeviceNativeQuantisedMatrixDesc down{
                 .payload =
                     static_cast<const std::uint8_t *>(dummy_payload_),
                 .scales = dummy_scales_,
@@ -680,6 +737,8 @@ namespace llaminar2::test
             if (!backend_)
                 return;
             const int ordinal = participant_.device.ordinal;
+            if (observation_event_)
+                backend_->destroyEvent(observation_event_, ordinal);
             if (transfer_event_)
                 backend_->destroyEvent(transfer_event_, ordinal);
             if (transfer_stream_)
@@ -693,6 +752,7 @@ namespace llaminar2::test
                 backend_->free(dummy_scales_, ordinal);
             if (dummy_payload_)
                 backend_->free(dummy_payload_, ordinal);
+            observation_event_ = nullptr;
             transfer_event_ = nullptr;
             transfer_stream_ = nullptr;
             arrival_staging_ = nullptr;
@@ -716,6 +776,7 @@ namespace llaminar2::test
         DeviceMoEExpertDescriptor *arrival_staging_ = nullptr;
         void *transfer_stream_ = nullptr;
         void *transfer_event_ = nullptr;
+        void *observation_event_ = nullptr; ///< Diagnostic-only completion; never a physical arrival receipt.
         bool arrival_in_flight_ = false;
         std::shared_ptr<DeviceMoEOverlayEpochArena> epoch_arena_;
         MoEOverlayDeviceControllerRuntimeBinding runtime_binding_;

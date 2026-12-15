@@ -38,7 +38,7 @@ namespace llaminar2
     namespace
     {
         constexpr uint32_t kInventoryMagic = 0x4c494e56u; ///< LINV, not an unversioned rank id.
-        constexpr uint32_t kInventoryVersion = 3u; ///< Distinguishes CPU execution workers from physical cores.
+        constexpr uint32_t kInventoryVersion = 7u; ///< Carries original PCI ancestry, native CPU projection ABI/ISA and typed accelerator physical-memory backing.
         /** @brief Lend a checked communicator to a standalone topology constructor. */
         MPIContext standaloneTopologyContext(MPI_Comm comm)
         {
@@ -158,8 +158,9 @@ namespace llaminar2
             writeValue(buffer, info.memory_bandwidth_gbps);
             writeString(buffer, info.name);
             writeString(buffer, info.uuid);
+            writeString(buffer, info.native_isa);
             writeValue(buffer, static_cast<uint8_t>(info.supports_p2p ? 1 : 0));
-            writeValue(buffer, static_cast<int32_t>(info.pcie_bus_id));
+            writeString(buffer, info.pci_bus_address);
             writeValue(buffer, static_cast<int32_t>(info.numa_node));
             // PCIe link info
             writeValue(buffer, static_cast<int32_t>(info.pcie_gen));
@@ -169,7 +170,10 @@ namespace llaminar2
             writeValue(buffer, info.pcie_max_speed_gts);
             writeValue(buffer, static_cast<uint8_t>(info.pcie_degraded ? 1 : 0));
             writeString(buffer, info.pcie_bottleneck_bdf);
+            writeValue(buffer, static_cast<uint32_t>(info.pcie_upstream_bdfs.size()));
+            for (const auto &bridge : info.pcie_upstream_bdfs) writeString(buffer, bridge);
             writeValue(buffer, static_cast<uint64_t>(info.last_level_cache_bytes));
+            writeValue(buffer, static_cast<uint8_t>(info.memory_backing));
         }
 
         // Deserialize a single DeviceInfo
@@ -188,8 +192,9 @@ namespace llaminar2
             info.memory_bandwidth_gbps = readValue<float>(ptr, end);
             info.name = readString(ptr, end);
             info.uuid = readString(ptr, end);
+            info.native_isa = readString(ptr, end);
             info.supports_p2p = (readValue<uint8_t>(ptr, end) != 0);
-            info.pcie_bus_id = readValue<int32_t>(ptr, end);
+            info.pci_bus_address = readString(ptr, end);
             info.numa_node = readValue<int32_t>(ptr, end);
             // PCIe link info
             info.pcie_gen = readValue<int32_t>(ptr, end);
@@ -199,7 +204,15 @@ namespace llaminar2
             info.pcie_max_speed_gts = readValue<double>(ptr, end);
             info.pcie_degraded = (readValue<uint8_t>(ptr, end) != 0);
             info.pcie_bottleneck_bdf = readString(ptr, end);
+            const auto bridge_count = readValue<uint32_t>(ptr, end);
+            if (bridge_count > static_cast<std::size_t>(end - ptr) / sizeof(uint32_t))
+                throw std::runtime_error("Truncated original PCI ancestry");
+            for (uint32_t index = 0; index < bridge_count; ++index)
+                info.pcie_upstream_bdfs.push_back(readString(ptr, end));
             info.last_level_cache_bytes = readValue<uint64_t>(ptr, end);
+            info.memory_backing = physicalMemoryBackingFromWire(readValue<uint8_t>(ptr, end));
+            if (info.memory_backing == PhysicalMemoryBacking::RankHostPool && !info.isGPU())
+                throw std::invalid_argument("Rank host pool backing requires a GPU device record");
             return info;
         }
     } // anonymous namespace
@@ -238,6 +251,9 @@ namespace llaminar2
         writeValue(buffer, inventory.cpu_execution.cache.private_l2_ways);
         writeValue(buffer, inventory.cpu_execution.cache.shared_l3_ways);
         writeValue(buffer, inventory.cpu_execution.maximum_native_row_tile);
+        writeValue(buffer, static_cast<uint32_t>(inventory.cpu_execution.projection_abi));
+        writeValue(buffer, static_cast<uint32_t>(inventory.cpu_execution.compiled_isa));
+        writeValue(buffer, static_cast<uint32_t>(inventory.cpu_execution.active_isa));
 
         // Write GPU count and GPU device infos
         writeValue(buffer, static_cast<int32_t>(inventory.gpus.size()));
@@ -301,6 +317,15 @@ namespace llaminar2
         inventory.cpu_execution.cache.private_l2_ways = readValue<uint32_t>(ptr, end);
         inventory.cpu_execution.cache.shared_l3_ways = readValue<uint32_t>(ptr, end);
         inventory.cpu_execution.maximum_native_row_tile = readValue<uint32_t>(ptr, end);
+        const auto projection_abi = readValue<uint32_t>(ptr, end);
+        const auto compiled_isa = readValue<uint32_t>(ptr, end);
+        const auto active_isa = readValue<uint32_t>(ptr, end);
+        if (projection_abi > uint32_t(CPUProjectionScheduleABI::ARMRegisterK) ||
+            compiled_isa > uint32_t(ISALevel::NEONDotProd) || active_isa > uint32_t(ISALevel::NEONDotProd))
+            throw std::invalid_argument("MPI inventory contains an unknown native CPU projection/ISA identity");
+        inventory.cpu_execution.projection_abi = static_cast<CPUProjectionScheduleABI>(projection_abi);
+        inventory.cpu_execution.compiled_isa = static_cast<ISALevel>(compiled_isa);
+        inventory.cpu_execution.active_isa = static_cast<ISALevel>(active_isa);
 
         // Read GPU count and GPU device infos
         int32_t gpu_count = readValue<int32_t>(ptr, end);

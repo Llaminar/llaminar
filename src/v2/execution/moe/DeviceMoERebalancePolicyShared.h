@@ -28,48 +28,84 @@ namespace llaminar2::moe_rebalance_policy
     /** Mathematical floor of a max/min ratio expressed per mille (1.0). */
     constexpr uint32_t kMinimumDynamicImbalanceThresholdPerMille = 1000u;
     constexpr uint32_t kDefaultDynamicImbalanceThresholdPerMille = 1300u;
-    constexpr uint32_t kDefaultDynamicMinImprovementPerMille = 50u;
+    /**
+     * Legacy layer-wide relative makespan reduction floor per mille.
+     *
+     * In large MoE models (e.g. 512 experts, top-k 10), a single capacity-
+     * preserving swap improves the complete layer makespan by ~1-3%, so a 5%
+     * (50 per mille) single-cycle floor rejected nearly all profitable moves.
+     * Calibrated Track 66 economics replaces the blanket layer-wide floor with
+     * the per-cycle pair score margin (@ref kDefaultDynamicScoreMarginPerMille)
+     * plus the measured token payoff test; callers may still configure a
+     * positive layer-wide floor explicitly.
+     */
+    constexpr uint32_t kDefaultDynamicMinImprovementPerMille = 0u;
+    /**
+     * Minimum promoted/demoted demand ratio per mille for cross-tier cycles.
+     *
+     * 1250 per mille (1.25x) suppresses marginal swap churn while admitting
+     * genuine hot/cold exchanges whose layer-wide delta is 1-3%.
+     */
+    constexpr uint32_t kDefaultDynamicScoreMarginPerMille = 1250u;
+    /** Default 2-hit admission filter: minimum hits in the current window. */
+    constexpr uint32_t kDefaultAdmissionMinHits = 2u;
+    /** Default 2-hit admission filter: minimum saturating seen-window count. */
+    constexpr uint32_t kDefaultAdmissionMinSeen = 2u;
+    /** Default wave interval for 2-bit seen-window right-shift decay (`>>= 1`). */
+    constexpr uint32_t kDefaultAdmissionDecayWavePeriod = 4u;
+    /**
+     * Default per-layer cycle cap during Prefill shadow priming waves.
+     *
+     * Capping each PrefillPrime wave to 2 cycles per layer spans 8 routed
+     * layers per wave across the default 16-slot migration pool (covering all
+     * 48 layers in 6 bounded waves on 64K prompts with zero additional VRAM
+     * reservation in staging or shadow arenas).
+     */
+    constexpr uint32_t kDefaultPrefillPrimeMaxCyclesPerLayer = 2u;
+    /** Token stride triggering bounded multi-wave prefill priming on long (20K/32K/64K+) prompts. */
+    constexpr uint64_t kDefaultPrefillPrimeMultiWaveStrideTokens = 10000u;
+    /** Hard upper bound on consecutive PrefillPrime waves emitted from one long prompt boundary. */
+    constexpr uint32_t kDefaultPrefillPrimeMaxMultiWaves = 6u;
+    /** Default initial decode maintenance cadence window in completed tokens. */
+    constexpr uint32_t kDefaultMaintenanceWindowTokens = 16u;
+    /** Default interactive adaptive cadence ceiling in completed tokens. */
+    constexpr uint32_t kDefaultMaintenanceMaxWindowTokens = 128u;
     /**
      * Maximum paired ownership swaps considered for one routed layer.
      *
-     * Four gives the device authority enough candidates to address both tier
-     * residency and participant skew without letting one layer monopolize a
-     * five-cycle physical wave. Keep this policy default independent of the
-     * separately tunable physical transfer-slot capacity.
+     * Four swaps per layer paired with the default 16-slot migration pool
+     * spans 4 routed layers per decode wave (2x baseline layer breadth with
+     * zero extra VRAM overhead) while keeping single-layer shift convergence
+     * responsive.
      */
     constexpr uint32_t kDefaultDynamicMaxSwapsPerLayer = 4u;
     /**
      * Maximum device-authored command records retained for one wave.
      *
-     * A paired ownership swap can publish two records. Sixteen therefore
-     * leaves room for the ordinary four-swap search plus cross-tier arrival
-     * and ownership records while keeping the captured command bank bounded.
+     * Each paired swap publishes two durable commands; 32 records match the
+     * default 16-slot shared migration shadow pool without extra VRAM reservation.
      */
-    constexpr uint32_t kDefaultDynamicMaxPlanEntriesPerWave = 16u;
+    constexpr uint32_t kDefaultDynamicMaxPlanEntriesPerWave = 32u;
     constexpr uint64_t kDefaultDynamicMinWindowActivations = 64u;
     /**
-     * Expected routed-token lifetime used by the migration payoff test.
+     * Expected interactive routed-token horizon used by the payoff test.
      *
-     * This is a service-residency lifetime, not the length of one request or
-     * histogram window: accepted ownership remains useful across requests.
-     * A measured mixed-vendor Qwen-122B placement needed roughly 46K routed
-     * tokens to repay its first complete promotion/demotion wave, so the old
-     * 2K default rejected movement that was profitable within an ordinary
-     * long-lived service. Keep the default finite so marginal cycles cannot
-     * claim an unbounded future, and retain the runtime override for shorter-
-     * lived or rapidly changing deployments.
+     * Calibrated for interactive and multi-domain serving (Track 66): hot
+     * domain experts clear transfer cost easily over 256 tokens while noisy
+     * low-frequency tail experts are rejected instead of polluting residency.
+     * Deployments may still override the value explicitly via CLI/config.
      */
-    constexpr uint64_t kDefaultMigrationPayoffHorizonTokens = 65'536u;
+    constexpr uint64_t kDefaultMigrationPayoffHorizonTokens = 256u;
     /**
      * Portable physical migration-cycle capacity retained by default.
      *
-     * Exact-geometry shadow arenas are shared across routed layers, so this is
-     * a participant-wide concurrency ceiling rather than a per-layer memory
-     * multiplier. Five lanes preserved useful four-cycle waves on the
-     * Qwen-122B ROCm/CPU production topology while avoiding the residency loss
-     * of wider arenas. Deployments may still override the value explicitly.
+     * Sixteen slots keep per-GPU staging and shadow arena reservations tight so
+     * hot-tier expert capacity is never displaced; multi-layer breadth comes
+     * from per-layer wave caps (@ref kDefaultPrefillPrimeMaxCyclesPerLayer and
+     * @ref kDefaultDynamicMaxSwapsPerLayer) and bounded multi-wave prefill
+     * priming (@ref kDefaultPrefillPrimeMaxMultiWaves).
      */
-    constexpr uint32_t kDefaultMigrationTransferSlots = 5u;
+    constexpr uint32_t kDefaultMigrationTransferSlots = 16u;
     /**
      * Portable default for the per-GPU background migration stream pool.
      *
@@ -163,22 +199,38 @@ namespace llaminar2::moe_rebalance_policy
          * @param found_preferred Whether this layer exposed a matching cycle.
          * @param layer_offset Zero-based position in the current cursor scan.
          * @param layer_count Total number of layers in the scan.
+         * @param remaining_cycles Remaining cycle slots in the current wave.
+         * @param has_multi_participant_tier Whether any priority tier has >= 2
+         *        logical targets (without which ParticipantPlacement is impossible).
          * @return True when ordinary economy fallback must remain deferred.
          *
-         * Axis reservation is wave-wide rather than layer-local.  Spending a
-         * reserved slot on the first layer's fallback before inspecting later
-         * layers can permanently starve a profitable independent objective.
-         * The final layer may use its ordinary fallback when the complete scan
-         * proves that no later layer can satisfy the reservation.
+         * Axis reservation only needs to protect the *last* remaining slot in
+         * the wave (`remaining_cycles <= 1u`). Deferring fallback while
+         * multiple slots remain starved TierResidency across Layers 1..N-2
+         * whenever no layer had same-tier skew. Keeping the reservation on the
+         * final slot (when a multi-participant tier actually exists) guarantees
+         * independent axis coverage in 2-cycle waves while letting 16-cycle
+         * shift waves fill every layer continuously.
          */
         LLAMINAR_MOE_REBALANCE_HD static bool searchesLaterLayerBeforeFallback(
             DynamicPlacementAxisObjective objective,
             bool found_preferred,
             uint32_t layer_offset,
-            uint32_t layer_count) noexcept
+            uint32_t layer_count,
+            uint32_t remaining_cycles = 1u,
+            bool has_multi_participant_tier = true) noexcept
         {
-            return objective != DynamicPlacementAxisObjective::Any &&
-                   !found_preferred && layer_offset + 1u < layer_count;
+            if (objective == DynamicPlacementAxisObjective::Any ||
+                found_preferred || layer_offset + 1u >= layer_count)
+            {
+                return false;
+            }
+            if (objective == DynamicPlacementAxisObjective::ParticipantPlacement &&
+                !has_multi_participant_tier)
+            {
+                return false;
+            }
+            return remaining_cycles <= 1u;
         }
 
         /**
@@ -195,6 +247,122 @@ namespace llaminar2::moe_rebalance_policy
                 participant_placement || advances_participant;
         }
     };
+
+    /**
+     * @brief Packed 2-bit saturating seen-window byte count for one layer.
+     *
+     * Four experts share one byte (2 bits each, saturating counter 0..3). For
+     * 512 experts this occupies exactly 128 B/layer (6,144 B across 48 layers).
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr uint32_t
+    moeOverlayAdmissionFilterLayerBytes(uint32_t expert_count) noexcept
+    {
+        return (expert_count + 3u) / 4u;
+    }
+
+    /** @brief Extract one expert's 2-bit saturating seen-window count (0..3). */
+    LLAMINAR_MOE_REBALANCE_HD constexpr uint32_t
+    moeOverlayAdmissionFilterGetSeen(
+        uint8_t packed_byte,
+        uint32_t lane) noexcept
+    {
+        return (static_cast<uint32_t>(packed_byte) >> ((lane & 3u) * 2u)) & 0x3u;
+    }
+
+    /**
+     * @brief Decay all four 2-bit saturating seen counters in one byte (`>>= 1`).
+     *
+     * Maps `3 -> 1`, `2 -> 1`, `1 -> 0`, `0 -> 0` lane-wise without carry.
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr uint8_t
+    moeOverlayAdmissionFilterDecayByte(uint8_t packed_byte) noexcept
+    {
+        return static_cast<uint8_t>((packed_byte >> 1u) & 0x55u);
+    }
+
+    /**
+     * @brief Increment one 2-bit saturating lane when an expert was observed.
+     * @param packed_byte Current packed 4-lane byte (after any scheduled decay).
+     * @param lane Expert index mod 4 (`0..3`).
+     * @param observed_hit True when the expert had `delta > 0` in this window.
+     * @return Updated packed byte with saturating counter capped at 3.
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr uint8_t
+    moeOverlayAdmissionFilterUpdateLane(
+        uint8_t packed_byte,
+        uint32_t lane,
+        bool observed_hit) noexcept
+    {
+        if (!observed_hit)
+            return packed_byte;
+        const uint32_t shift = (lane & 3u) * 2u;
+        const uint32_t current = (static_cast<uint32_t>(packed_byte) >> shift) & 0x3u;
+        const uint32_t next = current < 3u ? current + 1u : 3u;
+        const uint32_t cleared =
+            static_cast<uint32_t>(packed_byte) & ~(0x3u << shift);
+        return static_cast<uint8_t>(cleared | (next << shift));
+    }
+
+    /**
+     * @brief Decide whether an expert clears the 2-hit admission filter.
+     *
+     * When `min_hits <= 1` and `min_seen <= 1`, filtering is disabled and every
+     * expert is admission-eligible (preserving legacy single-wave tests).
+     * Otherwise an expert must either be hit `>= min_hits` times in the current
+     * window OR have accumulated `>= min_seen` saturating seen windows.
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr bool moeOverlayAdmissionEligible(
+        uint64_t window_delta,
+        uint32_t seen_windows,
+        uint32_t min_hits,
+        uint32_t min_seen) noexcept
+    {
+        if (min_hits <= 1u && min_seen <= 1u)
+            return true;
+        const bool hits_ok = min_hits > 0u && window_delta >= min_hits;
+        const bool seen_ok = min_seen > 0u && seen_windows >= min_seen;
+        return hits_ok || seen_ok;
+    }
+
+    /**
+     * @brief Exact overflow-safe 64x32 -> 96-bit unsigned product.
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr void moeOverlayMul64x32(
+        uint64_t a,
+        uint32_t b,
+        uint64_t &hi,
+        uint64_t &lo) noexcept
+    {
+        const uint64_t a_lo = a & 0xffffffffULL;
+        const uint64_t a_hi = a >> 32u;
+        const uint64_t p_lo = a_lo * b;
+        const uint64_t p_hi = a_hi * b + (p_lo >> 32u);
+        hi = p_hi >> 32u;
+        lo = (p_hi << 32u) | (p_lo & 0xffffffffULL);
+    }
+
+    /**
+     * @brief Test whether cross-tier promoted demand beats demoted demand by margin.
+     *
+     * Checks `promoted_mass * 1000 >= demoted_mass * score_margin_permille`
+     * with exact overflow-free arithmetic. When `score_margin_permille <= 1000`,
+     * requires only strict improvement (`promoted_mass > demoted_mass`).
+     */
+    LLAMINAR_MOE_REBALANCE_HD constexpr bool crossTierScoreMarginMetPerMille(
+        uint64_t promoted_mass,
+        uint64_t demoted_mass,
+        uint32_t score_margin_permille) noexcept
+    {
+        if (promoted_mass <= demoted_mass)
+            return false;
+        if (score_margin_permille <= 1000u)
+            return true;
+        uint64_t lhs_hi = 0u, lhs_lo = 0u;
+        uint64_t rhs_hi = 0u, rhs_lo = 0u;
+        moeOverlayMul64x32(promoted_mass, 1000u, lhs_hi, lhs_lo);
+        moeOverlayMul64x32(demoted_mass, score_margin_permille, rhs_hi, rhs_lo);
+        return lhs_hi > rhs_hi || (lhs_hi == rhs_hi && lhs_lo >= rhs_lo);
+    }
 
     /**
      * @brief Bit layout for one all-gathered rebalance-state word.
@@ -648,6 +816,60 @@ namespace llaminar2::moe_rebalance_policy
         const uint32_t bit_index =
             source_participant * participant_stride + destination_participant;
         return bit_index < 64u ? (1ULL << bit_index) : 0ULL;
+    }
+
+    /**
+     * @brief Scalar wave demand and exact directed payload ownership masks.
+     *
+     * A wave pays the maximum source slot extent, rather than their sum. Keeping
+     * only that maximum avoids an addressable per-thread participant array in
+     * native controller kernels. Masks retain all syntactically valid owners,
+     * including inactive sources; only active sources contribute paid slots.
+     */
+    struct PayloadPlanDemand
+    {
+        uint32_t requested_slots = 0u; ///< Maximum active-source payload extent.
+        uint32_t source_mask = 0u; ///< Valid source owners, including inactive ones.
+        uint32_t destination_mask = 0u; ///< Valid active destination owners.
+        uint64_t edge_mask = 0ULL; ///< Directed source/destination ownership edges.
+    };
+
+    /**
+     * @brief Accumulate one controller plan without private participant storage.
+     * @param demand In/out scalar maximum and ownership masks for this wave.
+     * @param op Canonical plan opcode; only arrivals and transfers carry payload.
+     * @param source Source participant encoded by the immutable plan.
+     * @param destination Destination participant encoded by the immutable plan.
+     * @param payload_slot Source-local payload slot; UINT32_MAX denotes no slot.
+     * @param participant_count Active participant count for this controller.
+     *
+     * The former two-step reduction first took each source's maximum and then
+     * reduced only active sources. Max associativity permits the direct scalar
+     * reduction below, provided the active-source filter applies only to slots.
+     * Moving it into the validity predicate would change the ownership masks.
+     */
+    LLAMINAR_MOE_REBALANCE_HD void accumulatePayloadPlanDemand(
+        PayloadPlanDemand &demand,
+        uint32_t op,
+        uint32_t source,
+        uint32_t destination,
+        uint32_t payload_slot,
+        uint32_t participant_count) noexcept
+    {
+        if ((op != kPlanExpertPayloadArrival && op != kPlanOwnershipTransfer) ||
+            source >= kMaxPolicyParticipants ||
+            destination >= participant_count ||
+            destination >= kMaxPolicyParticipants ||
+            payload_slot == ~uint32_t{0})
+            return;
+
+        const uint32_t requested = payload_slot + 1u;
+        if (source < participant_count && demand.requested_slots < requested)
+            demand.requested_slots = requested;
+        demand.source_mask |= participantBit(source);
+        demand.destination_mask |= participantBit(destination);
+        demand.edge_mask |= directedParticipantEdgeBit(
+            source, destination, kMaxPolicyParticipants);
     }
 
     LLAMINAR_MOE_REBALANCE_HD uint32_t validParticipantMask(uint32_t participant_count) noexcept
@@ -2565,6 +2787,221 @@ namespace llaminar2::moe_rebalance_policy
                    config.participant_count,
                    desc.owner_participant,
                    -1) >= 0;
+    }
+
+    /** Command-header economy flag bit indicating Track 100 asynchronous wall-time pricing. */
+    constexpr uint32_t kEconomyFlagAsyncWallPricing = 1u << 0u;
+
+    /** Exact Track 100 asynchronous pricing quote shared by CPU oracle and CUDA/HIP kernels. */
+    struct AsyncPayoffQuote
+    {
+        uint64_t effective_horizon_tokens = 0u;
+        uint64_t projected_service_gain_ns = 0u;
+        uint64_t exposed_cost_ns = 0u;
+        uint64_t projected_net_benefit_ns = 0u;
+    };
+
+    /** Saturating unsigned 64-bit addition for shared host/device policy math. */
+    LLAMINAR_MOE_REBALANCE_HD uint64_t saturatingAddU64(uint64_t lhs, uint64_t rhs) noexcept
+    {
+        constexpr uint64_t kMax = ~uint64_t{0};
+        return rhs > kMax - lhs ? kMax : lhs + rhs;
+    }
+
+    /** Saturating unsigned 64-bit multiplication for shared host/device policy math. */
+    LLAMINAR_MOE_REBALANCE_HD uint64_t saturatingMulU64(uint64_t lhs, uint64_t rhs) noexcept
+    {
+        constexpr uint64_t kMax = ~uint64_t{0};
+        if (lhs == 0u || rhs == 0u)
+            return 0u;
+        return lhs > kMax / rhs ? kMax : lhs * rhs;
+    }
+
+    /**
+     * @brief Scale a single-window service gain to an integer token horizon via exact floor.
+     */
+    LLAMINAR_MOE_REBALANCE_HD uint64_t projectServiceGainShared(
+        uint64_t gain,
+        uint64_t horizon_tokens,
+        uint32_t routed_experts_per_token,
+        uint64_t observed_activations) noexcept
+    {
+        if (gain == 0u || horizon_tokens == 0u ||
+            routed_experts_per_token == 0u || observed_activations == 0u)
+        {
+            return 0u;
+        }
+        const uint64_t scale = saturatingMulU64(horizon_tokens, routed_experts_per_token);
+        const uint64_t whole = saturatingMulU64(gain / observed_activations, scale);
+        const uint64_t rem = saturatingMulU64(gain % observed_activations, scale) / observed_activations;
+        return saturatingAddU64(whole, rem);
+    }
+
+    /**
+     * @brief Track 100 asynchronous wall-time pricing with exact legacy fallback (`token_period_ns == 0`).
+     *
+     * When `token_period_ns > 0`, inference continues on the old epoch during background
+     * staging (`transfer_and_repack_ns + extra_async_delay_ns`). The earning horizon is
+     * shortened by `lag = ceil(activation_time / token_period_ns)` tokens, and only the
+     * exposed slowdown (`inference_interference_ns + publish_fence_ns`) is deducted from
+     * the realizable gain. When `token_period_ns == 0`, legacy blocking pricing deducts
+     * `transfer_and_repack_ns + inference_interference_ns` over the full horizon.
+     */
+    LLAMINAR_MOE_REBALANCE_HD AsyncPayoffQuote evaluateAsyncPayoff(
+        uint64_t window_service_gain_ns,
+        uint64_t payoff_horizon_tokens,
+        uint32_t routed_experts_per_token,
+        uint64_t observed_activations,
+        uint64_t transfer_and_repack_ns,
+        uint64_t inference_interference_ns,
+        uint64_t token_period_ns,
+        uint64_t extra_async_delay_ns,
+        uint64_t publish_fence_ns) noexcept
+    {
+        AsyncPayoffQuote q{};
+        if (token_period_ns > 0u)
+        {
+            const uint64_t activation_ns =
+                saturatingAddU64(transfer_and_repack_ns, extra_async_delay_ns);
+            const uint64_t lag_tokens =
+                activation_ns / token_period_ns +
+                ((activation_ns % token_period_ns) != 0u ? 1u : 0u);
+            q.effective_horizon_tokens =
+                lag_tokens < payoff_horizon_tokens
+                    ? (payoff_horizon_tokens - lag_tokens)
+                    : 0u;
+            q.projected_service_gain_ns = projectServiceGainShared(
+                window_service_gain_ns,
+                q.effective_horizon_tokens,
+                routed_experts_per_token,
+                observed_activations);
+            q.exposed_cost_ns =
+                saturatingAddU64(inference_interference_ns, publish_fence_ns);
+        }
+        else
+        {
+            q.effective_horizon_tokens = payoff_horizon_tokens;
+            q.projected_service_gain_ns = projectServiceGainShared(
+                window_service_gain_ns,
+                payoff_horizon_tokens,
+                routed_experts_per_token,
+                observed_activations);
+            q.exposed_cost_ns =
+                saturatingAddU64(transfer_and_repack_ns, inference_interference_ns);
+        }
+        if (q.projected_service_gain_ns > q.exposed_cost_ns)
+        {
+            q.projected_net_benefit_ns =
+                q.projected_service_gain_ns - q.exposed_cost_ns;
+        }
+        return q;
+    }
+
+    /** Maximum mutually-exclusive prefix options per layer in Track 103 MCKP (idle + 1..4 cycles). */
+    constexpr uint32_t kMaxKnapsackMenuOptions = 5u;
+    /** Maximum wave slot capacity handled by fixed-array Track 103 MCKP. */
+    constexpr uint32_t kMaxKnapsackSlots = 16u;
+    /** Maximum layers handled by fixed-array Track 103 MCKP. */
+    constexpr uint32_t kMaxKnapsackLayers = 64u;
+
+    /** Compact per-layer prefix menu for Track 103 exact multi-layer wave selection. */
+    struct alignas(8) MultiLayerKnapsackMenu
+    {
+        uint8_t option_count = 1u;                              ///< 1..kMaxKnapsackMenuOptions (index 0 is idle)
+        uint8_t cycles[kMaxKnapsackMenuOptions] = {};           ///< Cycle slots consumed by prefix k
+        uint8_t commands[kMaxKnapsackMenuOptions] = {};         ///< Movement commands consumed by prefix k
+        uint8_t pad[5] = {};
+        uint64_t net_benefit_ns[kMaxKnapsackMenuOptions] = {};  ///< Cumulative net benefit of prefix k
+    };
+
+    /** Scratch workspace for Track 103 MCKP (placed in `__shared__` on GPU for 0B spills). */
+    struct alignas(8) MultiLayerKnapsackScratch
+    {
+        uint64_t dp[2][kMaxKnapsackSlots + 1u] = {};
+        uint8_t choice[kMaxKnapsackLayers][kMaxKnapsackSlots + 1u] = {};
+    };
+
+    /**
+     * @brief Exact Track 103 1D Multiple-Choice Knapsack DP (`O(L * S * K)`).
+     *
+     * Selects exactly one prefix option `picked_option[ord]` per layer `ord in [0, layer_count)`
+     * in canonical scan order maximizing sum of `net_benefit_ns` subject to `sum(cycles) <= max_slots`.
+     * Strict `>` tie-breaking preserves earlier scan-order layers (including `layer_start_cursor`)
+     * on equal-value ties. Caller validates `layer_count <= kMaxKnapsackLayers` and
+     * `max_slots <= kMaxKnapsackSlots` and provides `scratch` (in `__shared__` on GPU).
+     */
+    LLAMINAR_MOE_REBALANCE_HD uint64_t solveMultiLayerKnapsack1D(
+        const MultiLayerKnapsackMenu *menus,
+        uint32_t layer_count,
+        uint32_t max_slots,
+        uint8_t *picked_option,
+        MultiLayerKnapsackScratch &scratch) noexcept
+    {
+        if (!menus || !picked_option || layer_count == 0u ||
+            layer_count > kMaxKnapsackLayers || max_slots == 0u ||
+            max_slots > kMaxKnapsackSlots)
+        {
+            if (picked_option)
+            {
+                for (uint32_t l = 0u; l < layer_count; ++l)
+                    picked_option[l] = 0u;
+            }
+            return 0u;
+        }
+        for (uint32_t s = 0u; s <= max_slots; ++s)
+        {
+            scratch.dp[0][s] = 0u;
+            scratch.dp[1][s] = 0u;
+        }
+        for (uint32_t l = 0u; l < layer_count; ++l)
+        {
+            const uint64_t *prev = scratch.dp[l & 1u];
+            uint64_t *cur = scratch.dp[(l + 1u) & 1u];
+            const auto &menu = menus[l];
+            const uint32_t n_opt = menu.option_count > kMaxKnapsackMenuOptions
+                                       ? kMaxKnapsackMenuOptions
+                                       : menu.option_count;
+            for (uint32_t s = 0u; s <= max_slots; ++s)
+            {
+                uint64_t best = prev[s];
+                uint8_t best_k = 0u;
+                for (uint32_t k = 1u; k < n_opt; ++k)
+                {
+                    const uint32_t w = menu.cycles[k];
+                    if (w > s || w == 0u)
+                        continue;
+                    const uint64_t cand = saturatingAddU64(prev[s - w], menu.net_benefit_ns[k]);
+                    if (cand > best)
+                    {
+                        best = cand;
+                        best_k = static_cast<uint8_t>(k);
+                    }
+                }
+                cur[s] = best;
+                scratch.choice[l][s] = best_k;
+            }
+        }
+        const uint64_t *final_row = scratch.dp[layer_count & 1u];
+        uint32_t best_s = 0u;
+        uint64_t best_val = 0u;
+        for (uint32_t s = 0u; s <= max_slots; ++s)
+        {
+            if (final_row[s] > best_val)
+            {
+                best_val = final_row[s];
+                best_s = s;
+            }
+        }
+        uint32_t rem = best_s;
+        for (uint32_t idx = layer_count; idx > 0u; --idx)
+        {
+            const uint32_t l = idx - 1u;
+            const uint8_t k = scratch.choice[l][rem];
+            picked_option[l] = k;
+            const uint32_t w = menus[l].cycles[k];
+            rem = rem >= w ? (rem - w) : 0u;
+        }
+        return best_val;
     }
 } // namespace llaminar2::moe_rebalance_policy
 

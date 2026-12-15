@@ -14,6 +14,8 @@
  * Graph ownership lives on the device context worker. Concurrency regressions
  * additionally use explicit device-bound host submitters to exercise the same
  * HTTP/archive versus maintenance-worker ordering as production.
+ * Native dependency reduction is proved through actual fork/join capture,
+ * instantiation, parent composition and changing-input replay.
  */
 
 #include <gtest/gtest.h>
@@ -21,11 +23,16 @@
 #include "backends/IWorkerGPUContext.h"
 #include "backends/IGPUGraphCapture.h"
 #include "backends/cuda/CUDAGraphCapture.h"
+#include "execution/moe/DeviceMoERebalanceCadenceRecipe.h"
+#include "execution/mtp/DeviceGenerationGraphProgram.h"
+#include "kernels/cuda/moe/CUDAMoEKernel.h"
 #include "backends/BackendManager.h"
 #include "MTPTerminalScratchCaptureProof.h"
 #include "MTPMainForwardReadRetirementProof.h"
 #include "GPUGraphMemoryContractProof.h"
 #include "NativeTimelineImportProof.h"
+#include "NativeDependencyReductionProof.h"
+#include "NativeCaptureStreamReentryProof.h"
 #include "kernels/cuda/kvcache/CUDARingKVCache.h"
 
 #include <cuda_runtime.h>
@@ -64,12 +71,233 @@ protected:
     }
 };
 
+/** @test A legal non-origin stream reentry survives native membership-cycle retirement. */
+TEST_F(Test__CUDAGraphCapture, StreamMembershipCycleRetiresAcyclicCapture)
+{
+    auto* backend=getCUDABackend();
+    ASSERT_NE(backend,nullptr);
+    ctx().submitAndWait([&]{test::proveNativeCaptureStreamReentry(ctx(),*backend,DeviceId::cuda(0));});
+}
+
+/** @brief Record the native test kernels compiled with the pinned CUDA toolchain. */
+cudaError_t recordCUDALiveLaunchProof(cudaStream_t, const unsigned *, unsigned *, unsigned *, unsigned *coverage = nullptr);
+
+/** @test The original cadence sources compose directly inside the follower WHILE, not as a nested conditional child. */
+TEST_F(Test__CUDAGraphCapture, FollowerCadenceUsesOriginalSourcesInNativeWhile)
+{
+    ctx().submitAndWait([&] {
+        auto stream = static_cast<cudaStream_t>(ctx().defaultStream());
+        uint32_t *words = nullptr;
+        ASSERT_EQ(cudaMalloc(&words, 9u * sizeof(uint32_t)), cudaSuccess);
+        std::unique_ptr<uint32_t, decltype(&cudaFree)> storage(words, cudaFree);
+        auto publish = ctx().createGraphCapture(stream);
+        auto maintenance = ctx().createGraphCapture(stream);
+        auto ack = ctx().createGraphCapture(stream);
+        auto complete = ctx().createGraphCapture(stream);
+        const auto record = [&](IGPUGraphCapture &source, const auto &operations) {
+            ASSERT_TRUE(source.beginCapture());
+            operations();
+            ASSERT_TRUE(source.endCapture());
+        };
+        ASSERT_NO_FATAL_FAILURE(record(*publish, [&] {
+            ASSERT_EQ(cudaMemsetAsync(words + 3, 0x12, sizeof(uint32_t), stream), cudaSuccess);
+        }));
+        ASSERT_NO_FATAL_FAILURE(record(*maintenance, [&] {
+            ASSERT_EQ(cudaMemcpyAsync(words + 4, words + 3, sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream), cudaSuccess);
+            ASSERT_EQ(recordCUDALiveLaunchProof(stream, words + 6, words + 7, words + 8), cudaSuccess);
+        }));
+        ASSERT_NO_FATAL_FAILURE(record(*ack, [&] {
+            ASSERT_EQ(cudaMemcpyAsync(words + 5, words + 4, sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream), cudaSuccess);
+        }));
+        ASSERT_NO_FATAL_FAILURE(record(*complete, [&] {
+            ASSERT_EQ(cudaMemcpyAsync(words + 1, words + 3, sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream), cudaSuccess);
+        }));
+        const DeviceMoERebalanceCadenceRecipe recipe(*publish, *maintenance, *ack, words + 2);
+        const DeviceControlledLoopPredicate predicate{reinterpret_cast<int *>(words), 3, 1, 0, 1};
+        auto legacy = ctx().createGraphCapture(stream);
+        ASSERT_TRUE(legacy->buildDeviceControlledTransaction(recipe.fragments()));
+        ASSERT_TRUE(legacy->instantiate());
+        auto follower = ctx().createGraphCapture(stream);
+        const std::array rejected{DeviceControlledLoopFragment{.name = "legacy cadence child", .capture = legacy.get()}};
+        EXPECT_FALSE(follower->buildDeviceControlledWhileLoop({.iteration = rejected}, predicate));
+
+        std::vector body(recipe.fragments().begin(), recipe.fragments().end());
+        body.push_back({.name = "terminal pipeline command", .capture = complete.get()});
+        ASSERT_TRUE(follower->buildDeviceControlledWhileLoop({.iteration = body}, predicate));
+        ASSERT_TRUE(follower->instantiate());
+        EXPECT_EQ(dynamic_cast<CUDAGraphCapture &>(*follower).graph(), nullptr)
+            << "A lowered native conditional owner does not export a cloneable definition";
+        for (const auto [due, live] : {std::pair{1u, 7u}, {1u, 0u}, {1u, 3u}, {0u, 7u}, {1u, 7u}, {1u, 0u}})
+        {
+            std::array<uint32_t, 9> observed{1u, 0u, due, 0u, 0u, 0u, live, 0u, 99u};
+            ASSERT_EQ(cudaMemcpyAsync(words, observed.data(), sizeof(observed), cudaMemcpyHostToDevice, stream), cudaSuccess);
+            ASSERT_TRUE(follower->launch());
+            ASSERT_EQ(cudaMemcpyAsync(observed.data(), words, sizeof(observed), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            EXPECT_EQ(observed[1], 0x12121212u);
+            EXPECT_EQ(observed[3], 0x12121212u);
+            EXPECT_EQ(observed[4], due ? 0x12121212u : 0u);
+            EXPECT_EQ(observed[5], observed[4]);
+            EXPECT_EQ(observed[7], due ? live : 0u);
+            EXPECT_EQ(observed[8], due ? 0u : 99u);
+        }
+    });
+}
+
+/** @test Each final import of a reusable source receives an independent grid update handle. */
+TEST_F(Test__CUDAGraphCapture, FinalImportsDoNotAliasLiveLaunchBindings)
+{
+    ctx().submitAndWait([&] {
+        auto stream = static_cast<cudaStream_t>(ctx().defaultStream());
+        uint32_t *words = nullptr;
+        ASSERT_EQ(cudaMalloc(&words, 3u * sizeof(uint32_t)), cudaSuccess);
+        std::unique_ptr<uint32_t, decltype(&cudaFree)> storage(words, cudaFree);
+        auto source = ctx().createGraphCapture(stream);
+        ASSERT_TRUE(source->beginCapture());
+        ASSERT_EQ(recordCUDALiveLaunchProof(stream, words, words + 1, words + 2), cudaSuccess);
+        ASSERT_TRUE(source->endCapture());
+        ASSERT_TRUE(source->instantiate());
+        auto nested = ctx().createGraphCapture(stream);
+        const std::array steps{GPUOrderedTimelineStep{.name = "import nested live launch", .capture = source.get()}};
+        ASSERT_TRUE(nested->buildOrderedTimelineTransaction(steps));
+        auto parent = ctx().createGraphCapture(stream);
+        const std::array body{
+            DeviceControlledLoopFragment{.name = "first import", .capture = nested.get()},
+            DeviceControlledLoopFragment{.name = "second import", .capture = nested.get()},
+        };
+        ASSERT_TRUE(parent->buildDeviceControlledTransaction(body));
+        ASSERT_TRUE(parent->instantiate());
+        EXPECT_FALSE(parent->supportsExecutableUpdate());
+        for (auto live : {7u, 0u, 3u, 7u, 0u, 3u})
+        {
+            std::array<uint32_t, 3> actual{live, 0u, 99u};
+            ASSERT_EQ(cudaMemcpyAsync(words, actual.data(), sizeof(actual), cudaMemcpyHostToDevice, stream), cudaSuccess);
+            ASSERT_TRUE(parent->launch());
+            ASSERT_EQ(cudaMemcpyAsync(actual.data(), words, sizeof(actual), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            EXPECT_EQ(actual[1], 2u * live);
+            EXPECT_EQ(actual[2], 0u);
+        }
+    });
+}
+
+/** @test A real request reset changes the first submitted grid, not the retained executable. */
+TEST_F(Test__CUDAGraphCapture, FirstArrivalReplayAfterRequestResetUsesNewGrid)
+{
+    using namespace sampling_math;
+    ctx().submitAndWait([&] {
+        auto stream = static_cast<cudaStream_t>(ctx().defaultStream());
+        struct State
+        {
+            DeviceMoERebalanceGraphControllerState controller;
+            DeviceMoERebalanceCommandBufferHeader header;
+            DeviceMoERebalanceWaveState wave;
+            unsigned live;
+            int generation[kDeviceGenerationControlCount];
+            unsigned due, count, coverage, error;
+        };
+        State *state = nullptr;
+        ASSERT_EQ(cudaMalloc(&state, sizeof(State)), cudaSuccess);
+        std::unique_ptr<State, decltype(&cudaFree)> storage(state, cudaFree);
+        ASSERT_EQ(cudaMemsetAsync(state, 0, sizeof(State), stream), cudaSuccess);
+        CUDAMoEKernel kernel(0);
+        DeviceMoERebalanceConfig config;
+        config.num_layers = config.num_experts = config.top_k = config.window_size_tokens = 1;
+        const auto record = [&](IGPUGraphCapture &capture, const auto &enqueue) {
+            ScopedBackendGraphCapture transaction(ctx(), capture, "first arrival after reset fixture");
+            ASSERT_TRUE(transaction.begin());
+            const auto status = enqueue();
+            transaction.finish();
+            ASSERT_EQ(status, cudaSuccess);
+        };
+        auto publish = ctx().createGraphCapture(stream);
+        ASSERT_NO_FATAL_FAILURE(record(*publish, [&] { return cudaMemsetAsync(&state->due, 1, sizeof(unsigned), stream); }));
+        auto work = ctx().createGraphCapture(stream);
+        ASSERT_NO_FATAL_FAILURE(record(*work, [&] {
+            return recordCUDALiveLaunchProof(stream, &state->live, &state->count, &state->error, &state->coverage);
+        }));
+        auto acknowledge = ctx().createGraphCapture(stream);
+        ASSERT_NO_FATAL_FAILURE(record(*acknowledge, [&] { return cudaMemsetAsync(&state->due, 0, sizeof(unsigned), stream); }));
+        auto terminal = ctx().createGraphCapture(stream);
+        ASSERT_NO_FATAL_FAILURE(record(*terminal, [&] {
+            return cudaMemsetAsync(state->generation + kDeviceGenerationControlRequestComplete, 1, sizeof(int), stream);
+        }));
+        const DeviceMoERebalanceCadenceRecipe recipe(*publish, *work, *acknowledge, &state->due);
+        std::vector body(recipe.fragments().begin(), recipe.fragments().end());
+        body.push_back({.name = "complete generation iteration", .capture = terminal.get()});
+        const DeviceControlledLoopProgram program{.iteration = body};
+        for (bool follower : {false, true})
+        {
+            SCOPED_TRACE(follower ? "pipeline follower cadence" : "ordinary generation");
+            auto parent = ctx().createGraphCapture(stream);
+            std::string error;
+            if (follower)
+            {
+                ASSERT_TRUE(parent->buildDeviceControlledWhileLoop(program,
+                    {state->generation, kDeviceGenerationControlCount, 1,
+                        kDeviceGenerationControlOk, kDeviceGenerationControlRequestComplete}));
+                ASSERT_TRUE(parent->instantiate());
+            }
+            else
+            {
+                ASSERT_TRUE(DeviceGenerationGraphProgram::native(*parent,
+                    {DeviceGenerationPolicy::ordinary(), state->generation, kDeviceGenerationControlCount, 1},
+                    program, error)) << error;
+            }
+            const auto executable = dynamic_cast<CUDAGraphCapture &>(*parent).executable();
+            for (unsigned live : {23u, 0u, 17u, 3u, 0u, 7u})
+            {
+                SCOPED_TRACE(live);
+                // The production reset retires the previous plan count. A zero-work
+                // request intentionally leaves that count untouched after reset.
+                ASSERT_TRUE(kernel.resetDeviceRebalanceGraphTransactionForRequest({.stream = stream},
+                    &state->controller, &state->header, &state->wave, &state->live, 1u, config));
+                if (live)
+                    ASSERT_EQ(cudaMemcpyAsync(&state->live, &live, sizeof(live), cudaMemcpyHostToDevice, stream), cudaSuccess);
+                std::array<int, kDeviceGenerationControlCount> generation{};
+                generation[kDeviceGenerationControlOk] = 1;
+                ASSERT_EQ(cudaMemcpyAsync(state->generation, generation.data(), sizeof(generation), cudaMemcpyHostToDevice, stream), cudaSuccess);
+                ASSERT_EQ(cudaMemsetAsync(&state->count, 0, 2u * sizeof(unsigned), stream), cudaSuccess);
+                ASSERT_EQ(cudaMemsetAsync(&state->error, 0xff, sizeof(unsigned), stream), cudaSuccess);
+                ASSERT_TRUE(parent->launch());
+                State observed{};
+                ASSERT_EQ(cudaMemcpyAsync(&observed, state, sizeof(observed), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+                ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+                EXPECT_EQ(dynamic_cast<CUDAGraphCapture &>(*parent).executable(), executable);
+                EXPECT_EQ(observed.live, live);
+                EXPECT_EQ(observed.due, 0u);
+                EXPECT_EQ(observed.count, live);
+                EXPECT_EQ(observed.coverage, (1u << live) - 1u);
+                EXPECT_EQ(observed.error, 0u);
+            }
+        }
+    });
+}
+
 /** @test Complete retained imports coexist with in-place local recording fragments. */
 TEST_F(Test__CUDAGraphCapture, OrderedTimelineImportsRetainedNativeWork)
 {
     auto *backend = getCUDABackend();
     ASSERT_NE(backend, nullptr);
     ctx().submitAndWait([&] { test::proveNativeTimelineImports(ctx(), *backend); });
+}
+
+/** @test Shared dependency simplification retains concurrent producer publication. */
+TEST_F(Test__CUDAGraphCapture, DependencyReductionPreservesCapturedForkJoin)
+{
+    auto *backend = getCUDABackend();
+    ASSERT_NE(backend, nullptr);
+    ctx().submitAndWait([&] {
+        const auto count = [](IGPUGraphCapture &owner) {
+            auto graph = dynamic_cast<CUDAGraphCapture &>(owner).graph();
+            std::size_t edges = 0;
+            test::requireNativeDependencyProof(
+                cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &edges) == cudaSuccess,
+                "CUDA reduction proof edge count");
+            return edges;
+        };
+        test::proveNativeDependencyReduction(ctx(), *backend, count);
+    });
 }
 
 /** @test Scratch invalidation preserves in-flight readers and accepted bytes. */
@@ -103,6 +331,14 @@ TEST_F(Test__CUDAGraphCapture, MTPForcedTokenWaitsForCurrentForward)
     auto *backend = getCUDABackend();
     ASSERT_NE(backend, nullptr);
     ctx().submitAndWait([&] { test::proveMTPForcedTokenForwardBoundary(ctx(), *backend, DeviceId::cuda(0)); });
+}
+
+/** @test Cached-prefix admission reaches the retained follower verifier's exact stream. */
+TEST_F(Test__CUDAGraphCapture, PipelineVerifierWaitsForAdmissionOnExecutionStream)
+{
+    auto *backend = getCUDABackend();
+    ASSERT_NE(backend, nullptr);
+    ctx().submitAndWait([&] { test::provePipelineVerifierAdmissionStream(ctx(), *backend, DeviceId::cuda(0)); });
 }
 
 /** @test General control metadata must not receive a bounded helper charge. */
@@ -321,6 +557,7 @@ void proveArchiveControllerProgress(IWorkerGPUContext &context, bool conditional
             cudaGraphNode_t branch = nullptr;
             ASSERT_EQ(cudaGraphAddNode(&branch, graph, nullptr, nullptr,
                 0u, &params), cudaSuccess);
+            registerCUDAConditionalGraphNode(graph, branch, params.conditional);
             ASSERT_EQ(cudaStreamBeginCaptureToGraph(streams[3],
                 params.conditional.phGraph_out[0], nullptr, nullptr, 0u,
                 cudaStreamCaptureModeRelaxed), cudaSuccess);
@@ -611,6 +848,7 @@ TEST_F(Test__CUDAGraphCapture, OrderedTimelineOwnsConditionalFragments)
                 cudaGraphNode_t branch = nullptr;
                 ASSERT_EQ(cudaGraphAddNode(&branch, graph, dependencies,
                     nullptr, count, &params), cudaSuccess);
+                registerCUDAConditionalGraphNode(graph, branch, params.conditional);
                 cudaMemsetParams fill{};
                 fill.dst = bytes;
                 fill.value = value;
@@ -790,5 +1028,91 @@ TEST_F(Test__CUDAGraphCapture, OwnershipTransferViaMove)
             << "Moved-to unique_ptr should own the executable";
         EXPECT_TRUE(dest->launch());
         EXPECT_STREQ(dest->backendName(), "CUDA");
+    });
+}
+
+/** @test Context resources span two separated fork/joins and repeated native replay. */
+TEST_F(Test__CUDAGraphCapture, ProjectionResourcesRetainWholeNativeCapture)
+{
+    ctx().submitAndWait([&] {
+        struct PersistentBytes
+        {
+            unsigned char *value = nullptr;
+            ~PersistentBytes() { if (value && cudaFree(value) != cudaSuccess) std::terminate(); }
+        } bytes;
+        ASSERT_EQ(cudaMalloc(reinterpret_cast<void **>(&bytes.value), 64), cudaSuccess);
+        ctx().prepareProjectionResources();
+        void *root = ctx().defaultStream();
+        const auto expected_resources = [&] {
+            auto submission = ctx().acquireProjectionSubmission(root, GPUProjectionSubmissionKind::Eager);
+            return submission.resources();
+        }();
+        auto capture = ctx().createGraphCapture(root);
+        ASSERT_TRUE(capture->beginCapture());
+        for (int stage = 0; stage < 2; ++stage)
+        {
+            auto submission = ctx().acquireProjectionSubmission(
+                root, GPUProjectionSubmissionKind::Eager, true);
+            const auto &resources = submission.resources();
+            ASSERT_EQ(cudaEventRecord(static_cast<cudaEvent_t>(resources.quant_ready),
+                static_cast<cudaStream_t>(root)), cudaSuccess);
+            for (int i = 0; i < resources.count; ++i)
+            {
+                ASSERT_EQ(cudaStreamWaitEvent(static_cast<cudaStream_t>(resources.streams[i]),
+                    static_cast<cudaEvent_t>(resources.quant_ready), 0), cudaSuccess);
+                ASSERT_EQ(cudaMemsetAsync(bytes.value + stage * 32 + i * 4,
+                    (stage + 1) * 0x11 + i, 4,
+                    static_cast<cudaStream_t>(resources.streams[i])), cudaSuccess);
+                ASSERT_EQ(cudaEventRecord(static_cast<cudaEvent_t>(resources.completion[i]),
+                    static_cast<cudaStream_t>(resources.streams[i])), cudaSuccess);
+                ASSERT_EQ(cudaStreamWaitEvent(static_cast<cudaStream_t>(root),
+                    static_cast<cudaEvent_t>(resources.completion[i]), 0), cudaSuccess);
+            }
+        }
+        // Projection scopes have ended, but shared streams still belong to capture.
+        EXPECT_THROW(ctx().assertProjectionResourcesRetirable(), std::logic_error);
+        EXPECT_THROW(ctx().resetAuxiliaryStreams(), std::logic_error);
+        ASSERT_TRUE(capture->endCapture());
+        ctx().assertProjectionResourcesRetirable();
+        ASSERT_TRUE(capture->instantiate());
+        for (int replay = 0; replay < 4; ++replay)
+        {
+            if (replay == 2)
+            {
+                // A completed graph remains alive: named reset cannot recycle
+                // its context-lifetime projection resource identity.
+                ASSERT_NO_THROW(ctx().resetAuxiliaryStreams());
+                auto submission = ctx().acquireProjectionSubmission(root, GPUProjectionSubmissionKind::Eager);
+                EXPECT_EQ(submission.resources().count, expected_resources.count);
+                EXPECT_EQ(submission.resources().streams, expected_resources.streams);
+                EXPECT_EQ(submission.resources().completion, expected_resources.completion);
+                EXPECT_EQ(submission.resources().quant_ready, expected_resources.quant_ready);
+            }
+            ASSERT_EQ(cudaMemsetAsync(bytes.value, 0xa5, 64,
+                static_cast<cudaStream_t>(root)), cudaSuccess);
+            ASSERT_TRUE(capture->launch());
+            std::array<unsigned char, 64> actual{};
+            ASSERT_EQ(cudaMemcpyAsync(actual.data(), bytes.value, actual.size(),
+                cudaMemcpyDeviceToHost, static_cast<cudaStream_t>(root)), cudaSuccess);
+            // One terminal test observation; production submission adds no sync.
+            ASSERT_TRUE(ctx().synchronizeStreamChecked(root));
+            for (int stage = 0; stage < 2; ++stage)
+                for (int slot = 0; slot < 8; ++slot)
+                    for (int byte = 0; byte < 4; ++byte)
+                        EXPECT_EQ(actual[stage * 32 + slot * 4 + byte],
+                            (stage + 1) * 0x11 + slot);
+        }
+        capture.reset();
+        // Explicit standalone capture cannot silently use the worker's shared set.
+        CUDAGraphCapture standalone(static_cast<cudaStream_t>(root), 0);
+        ASSERT_TRUE(standalone.beginCapture());
+        EXPECT_THROW(ctx().acquireProjectionSubmission(
+            root, GPUProjectionSubmissionKind::Eager, true), std::logic_error);
+        standalone.reset();
+        ctx().assertProjectionResourcesRetirable();
+        auto aborted = ctx().createGraphCapture(root);
+        ASSERT_TRUE(aborted->beginCapture());
+        aborted->reset();
+        ctx().assertProjectionResourcesRetirable();
     });
 }

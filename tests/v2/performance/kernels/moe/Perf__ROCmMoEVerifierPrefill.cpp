@@ -1,3 +1,22 @@
+/**
+ * @file Perf__ROCmMoEVerifierPrefill.cpp
+ * @brief Captured routed/shared MoE economy and arithmetic evidence on ROCm.
+ *
+ * Persistent prepared experts, explicit streams and fixed workspaces mirror
+ * production. Correctness is compared with serial diagnostic rows outside
+ * timing; captured timing never includes weight preparation or host transfers.
+ * The shard probe retains global route capacity while filtering ownership,
+ * separating apportioned-expert compute scaling from transport and route skew.
+ * The adaptive-verifier capacity probe holds live routes and prepared weight
+ * identities constant while varying retained graph capacity; spare storage
+ * must not be mistaken for additional expert computation in that comparison.
+ * Benchmark geometry admission is shared with CUDA and rejects malformed
+ * explicit selectors instead of silently substituting or dropping shapes.
+ * The shared verifier transaction additionally captures router Q8 publication,
+ * the production FFN stage and final gate/add with a device-owned live count.
+ * Explicit promoted-source diagnostics share the established transfer helper
+ * and real prepared-engine publication, retaining compact sources as oracle.
+ */
 #include <gtest/gtest.h>
 #include "transfer/TransferEngine.h"
 
@@ -12,21 +31,40 @@
 #include "utils/PerfStatsCollector.h"
 
 #include "../../../mocks/MockComputeStage.h"
+#include "../../../utils/BenchmarkGeometrySelection.h"
 #include "../../../utils/GpuPreparedGemmHarness.h"
-#include "../../../utils/NativeVNNITrainerEvidence.h"
+#include "../../../utils/NativeQuantisedTrainerEvidence.h"
 #include "../../../utils/QuantizedVerifierFormats.h"
+#ifdef HAVE_ROCM
+#include "../../../integration/kernels/moe/NativeQuantisedExpertTransferParityTest.h"
+#include "execution/moe/MoEOverlayParticipantMigration.h"
+#endif
 #include "../../../utils/TestTensorFactory.h"
-#include "../native_vnni_dispatch/NativeVNNIMoEPrefillManifest.h"
-#include "../native_vnni_dispatch/NativeVNNIMoERoutingProfiles.h"
-#include "../native_vnni_dispatch/NativeVNNIProfilerControl.h"
+#include "../native_quantised_dispatch/NativeQuantisedMoEPrefillManifest.h"
+#include "../native_quantised_dispatch/NativeQuantisedMoERoutingProfiles.h"
+#include "../native_quantised_dispatch/NativeQuantisedProfilerControl.h"
+#include "../native_quantised_dispatch/NativeQuantisedMoEProjectionDiagnostic.h"
+#include "../native_quantised_dispatch/NativeQuantisedGeometryTimingOrder.h"
 
 #ifdef HAVE_ROCM
 #include "backends/rocm/HIPGraphCapture.h"
+#include "backends/BackendManager.h"
+#include "backends/GPUDeviceContextPool.h"
+#include "backends/rocm/ROCmHardwareMetadata.h"
+#include "kernels/rocm/gemm/ROCmMoEGroupedWmma.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include <hip/hip_runtime.h>
 #include <rocprofiler-sdk-roctx/roctx.h>
 #include "kernels/rocm/moe/ROCmMoEKernel.h"
-#include "../native_vnni_dispatch/GPUTrainerVerification.h"
+#include "../native_quantised_dispatch/GPUTrainerVerification.h"
+#include "kernels/rocm/gemm/ROCmMoERouteOwnedTuning.h"
+#include "execution/moe/MoEProjectionRuntimeBinding.h"
+#include "execution/moe/MoEOverlayFixedDownProjectionBank.h"
+#include "execution/moe/DeviceMoEExpertDescriptorBuilder.h"
+#include "loaders/ExpertGemmRegistry.h"
+#include "backends/HardwareInventory.h"
+#include "utils/MPIContext.h"
+#include <omp.h>
 
 extern "C" bool rocmMoE_grouped_prefill_query_tile_config(
     uint8_t codebook_id,
@@ -71,6 +109,8 @@ extern "C" bool rocmMoE_grouped_prefill_query_kernel_resources(
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#include <cstring>
+#include <exception>
 
 /**
  * @file Perf__ROCmMoEVerifierPrefill.cpp
@@ -88,6 +128,7 @@ namespace
 {
     using KernelFactory = llaminar::v2::kernels::KernelFactory;
     using llaminar2::TransferEngine;
+    using llaminar2::test::benchmarkGeometryIntegers;
 
     struct CloseMetrics
     {
@@ -156,6 +197,9 @@ namespace
              { return TestTensorFactory::createIQ4_NLRandom(shape, seed); }},
             {"IQ4_XS", [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<llaminar2::TensorBase>
              { return TestTensorFactory::createIQ4_XSRandom(shape, seed); }},
+            // MXFP4: own physical decoder (25) under IQ4_NL's installed policy.
+            {"MXFP4", [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<llaminar2::TensorBase>
+             { return TestTensorFactory::createMXFP4Random(shape, seed); }},
             {"IQ3_S", [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<llaminar2::TensorBase>
              { return TestTensorFactory::createIQ3_SRandom(shape, seed); }},
             {"IQ3_XXS", [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<llaminar2::TensorBase>
@@ -226,19 +270,19 @@ namespace
      * Shared-expert verifier performance is meaningful only when its input is
      * the exact Q8 row publication produced by the routed router stage.  This
      * scope keeps that production contract independent of test order while
-     * restoring every mutable debug-policy field when a case finishes.
+     * restoring the Q8 publication and reuse controls when a case finishes.
+     * Floating router operands are now immutable prepared-tensor identity,
+     * so this Q8 benchmark never rewrites a half-weight cache policy.
      */
     class ScopedROCmBatchInvariantRouterPolicy
     {
     public:
         ScopedROCmBatchInvariantRouterPolicy()
             : old_q8_(llaminar2::mutableDebugEnv().rocm.moe_router_q8),
-              old_fp16_(llaminar2::mutableDebugEnv().rocm.moe_router_fp16),
               old_reuse_(llaminar2::mutableDebugEnv().rocm.moe_reuse_router_q8_hidden)
         {
             auto &config = llaminar2::mutableDebugEnv().rocm;
             config.moe_router_q8 = true;
-            config.moe_router_fp16 = false;
             config.moe_reuse_router_q8_hidden = true;
         }
 
@@ -246,7 +290,6 @@ namespace
         {
             auto &config = llaminar2::mutableDebugEnv().rocm;
             config.moe_router_q8 = old_q8_;
-            config.moe_router_fp16 = old_fp16_;
             config.moe_reuse_router_q8_hidden = old_reuse_;
         }
 
@@ -257,7 +300,6 @@ namespace
 
     private:
         bool old_q8_ = true;
-        bool old_fp16_ = false;
         bool old_reuse_ = true;
     };
 
@@ -315,26 +357,6 @@ namespace
             start = comma + 1;
         }
         return false;
-    }
-
-    std::vector<int> envCsvInts(
-        const char *name,
-        std::initializer_list<int> defaults)
-    {
-        const char *value = std::getenv(name);
-        if (!value || !*value)
-            return std::vector<int>(defaults);
-
-        std::vector<int> parsed;
-        std::stringstream stream(value);
-        std::string token;
-        while (std::getline(stream, token, ','))
-        {
-            const int number = std::atoi(token.c_str());
-            if (number > 0)
-                parsed.push_back(number);
-        }
-        return parsed.empty() ? std::vector<int>(defaults) : parsed;
     }
 
     std::shared_ptr<llaminar2::FP32Tensor> makeTensor(
@@ -876,15 +898,15 @@ namespace
     {
         std::vector<std::unique_ptr<llaminar2::TensorBase>> weights;
         std::vector<llaminar2::test::GpuPreparedGemm> prepared;
-        std::vector<llaminar2::DeviceNativeVNNIMatrixDesc> gate_descs;
-        std::vector<llaminar2::DeviceNativeVNNIMatrixDesc> up_descs;
-        std::vector<llaminar2::DeviceNativeVNNIMatrixDesc> down_descs;
+        std::vector<llaminar2::DeviceNativeQuantisedMatrixDesc> gate_descs;
+        std::vector<llaminar2::DeviceNativeQuantisedMatrixDesc> up_descs;
+        std::vector<llaminar2::DeviceNativeQuantisedMatrixDesc> down_descs;
         int gateup_table_id = -1;
         int down_table_id = -1;
     };
 
     /**
-     * @brief Prepare production-style native-VNNI expert descriptors.
+     * @brief Prepare production-style native-quantised expert descriptors.
      *
      * The returned owner must stay alive because every descriptor points into
      * VRAM owned by the corresponding prepared GEMM handle.
@@ -929,8 +951,8 @@ namespace
                     role + "." + std::to_string(seed),
                 llaminar2::ModelContextId{280000 + static_cast<uint64_t>(seed)}));
 
-            llaminar2::DeviceNativeVNNIMatrixDesc desc{};
-            EXPECT_TRUE(tables.prepared.back().kernel->exportNativeVNNIMatrixDesc(desc));
+            llaminar2::DeviceNativeQuantisedMatrixDesc desc{};
+            EXPECT_TRUE(tables.prepared.back().kernel->exportNativeQuantisedMatrixDesc(desc));
             EXPECT_EQ(desc.n, rows);
             EXPECT_EQ(desc.k, cols);
             EXPECT_EQ(desc.codebook_id, format.device_execution_codebook_id);
@@ -1036,10 +1058,10 @@ namespace
             : graph_(stream, device_ordinal),
               transaction_(graph_, std::move(operation))
         {
-            if (!stream || !transaction_.begin())
+            if (!stream || graph_.hasExecutable() || graph_.nodeCount() != 0 || !transaction_.begin())
             {
                 throw std::runtime_error(
-                    "ScopedHipPerfGraph failed to begin HIP graph capture");
+                    "ScopedHipPerfGraph requires a fresh empty HIP capture owner");
             }
         }
 
@@ -1057,6 +1079,12 @@ namespace
         bool launch()
         {
             return graph_.launch();
+        }
+
+        /** @brief Inspect the real retained native nodes after capture, outside timing. */
+        bool inspectKernelNodes(std::vector<llaminar2::GPUGraphKernelNodeInfo> &nodes, std::string *error) const
+        {
+            return graph_.inspectKernelNodes(nodes, error);
         }
 
     private:
@@ -1198,7 +1226,8 @@ namespace
         const llaminar2::test::QuantizedVerifierFormatCase *down_format = nullptr,
         bool canonical_route_split = false,
         const std::vector<float> *routing_indices_override = nullptr,
-        const std::vector<float> *routing_weights_override = nullptr)
+        const std::vector<float> *routing_weights_override = nullptr,
+        std::vector<double> *captured_samples_ms = nullptr)
     {
         /*
          * Keep this harness aligned with the Qwen3.6 MoE model shape.  The
@@ -1393,7 +1422,7 @@ namespace
         for (int i = 0; i < warmups; ++i)
             requireHipBenchBody(graph.launch(), "graph warmup replay");
         EXPECT_EQ(hipStreamSynchronize(stream), hipSuccess);
-        const double graph_ms = timeHipEvents(
+        double graph_ms = timeHipEvents(
             stream,
             iterations,
             [&]()
@@ -1401,6 +1430,20 @@ namespace
                 return graph.launch();
             });
         EXPECT_EQ(hipStreamSynchronize(stream), hipSuccess);
+
+        if (captured_samples_ms)
+        {
+            // A scaling probe needs repeat evidence, not one best observation.
+            // Reuse the same weights/graph so setup cannot contaminate samples.
+            captured_samples_ms->clear();
+            captured_samples_ms->push_back(graph_ms);
+            for (int sample = 1; sample < 7; ++sample)
+                captured_samples_ms->push_back(timeHipEvents(
+                    stream, iterations, [&]() { return graph.launch(); }));
+            auto sorted = *captured_samples_ms;
+            std::sort(sorted.begin(), sorted.end());
+            graph_ms = sorted[sorted.size() / 2];
+        }
 
         TransferEngine::publishDeviceWrite(grouped_output, device, stream);
         std::vector<float> grouped(
@@ -1827,12 +1870,12 @@ namespace
             router_weights.get()));
         EXPECT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
-        llaminar2::DeviceNativeVNNIMatrixDesc gate_desc{};
-        llaminar2::DeviceNativeVNNIMatrixDesc up_desc{};
-        llaminar2::DeviceNativeVNNIMatrixDesc down_desc{};
-        EXPECT_TRUE(prepared.gate_kernel->exportNativeVNNIMatrixDesc(gate_desc));
-        EXPECT_TRUE(prepared.up_kernel->exportNativeVNNIMatrixDesc(up_desc));
-        EXPECT_TRUE(prepared.down_kernel->exportNativeVNNIMatrixDesc(down_desc));
+        llaminar2::DeviceNativeQuantisedMatrixDesc gate_desc{};
+        llaminar2::DeviceNativeQuantisedMatrixDesc up_desc{};
+        llaminar2::DeviceNativeQuantisedMatrixDesc down_desc{};
+        EXPECT_TRUE(prepared.gate_kernel->exportNativeQuantisedMatrixDesc(gate_desc));
+        EXPECT_TRUE(prepared.up_kernel->exportNativeQuantisedMatrixDesc(up_desc));
+        EXPECT_TRUE(prepared.down_kernel->exportNativeQuantisedMatrixDesc(down_desc));
         const int gateup_table =
             moe ? moe->uploadGroupedExpertGateUpDescriptorTables(
                       &gate_desc, &up_desc, /*num_experts=*/1, d_model, intermediate)
@@ -1968,6 +2011,8 @@ namespace
             serial_ms,
             metrics};
     }
+
+    #include "ROCmSharedVerifierTransaction.h"
 
     BenchResult runROCmSharedExpertStageSerialOnlyCase(int rows, const QuantFormatCase &format)
     {
@@ -2253,7 +2298,7 @@ namespace
     /**
      * @brief Benchmark captured batch-invariant Q8 routing against serial M=1.
      *
-     * The grouped kernel owns one expert and one fixed four-row tile. Increasing
+     * The grouped kernel owns one expert and one fixed sixteen-row tile. Increasing
      * M adds independent tiles while preserving each row's serial K traversal
      * and reduction tree. The perfstats assertion prevents a batch-shaped GEMM
      * or hidden row-replay substitution from passing on coincidental equality.
@@ -2909,9 +2954,9 @@ namespace
      */
     void writeMoEProductionPairEvidence(
         std::FILE *csv,
-        const llaminar2::test::native_vnni_dispatch::MoERoutedPrefillCase &routed_case,
-        llaminar2::test::native_vnni_dispatch::MoERoutingProfile route_profile,
-        const llaminar2::test::native_vnni_dispatch::MoERoutingProfileStats &route_stats,
+        const llaminar2::test::native_quantised_dispatch::MoERoutedPrefillCase &routed_case,
+        llaminar2::test::native_quantised_dispatch::MoERoutingProfile route_profile,
+        const llaminar2::test::native_quantised_dispatch::MoERoutingProfileStats &route_stats,
         int rows,
         const MoEProductionPairEvidence &evidence)
     {
@@ -2934,7 +2979,7 @@ namespace
         row << std::setprecision(17)
             << "rocm,moe_production_prefill,"
             << routed_case.evidenceId() << ','
-            << llaminar2::test::native_vnni_dispatch::moeRoutingProfileName(
+            << llaminar2::test::native_quantised_dispatch::moeRoutingProfileName(
                    route_profile) << ','
             << routed_case.routed.gate << ','
             << routed_case.routed.up << ','
@@ -2995,8 +3040,8 @@ namespace
      */
     void writeMoEProductionPairTimingEvidence(
         std::FILE *timing_csv,
-        const llaminar2::test::native_vnni_dispatch::MoERoutedPrefillCase &routed_case,
-        llaminar2::test::native_vnni_dispatch::MoERoutingProfile route_profile,
+        const llaminar2::test::native_quantised_dispatch::MoERoutedPrefillCase &routed_case,
+        llaminar2::test::native_quantised_dispatch::MoERoutingProfile route_profile,
         int rows,
         const MoEProductionPairEvidence &evidence)
     {
@@ -3014,7 +3059,7 @@ namespace
                     "rocm,moe_production_prefill,%s,%s,%d,%s,%s,%zu,%d,%.9f,%a\n",
                     routed_case.evidenceId().c_str(),
                     std::string(
-                        llaminar2::test::native_vnni_dispatch::
+                        llaminar2::test::native_quantised_dispatch::
                             moeRoutingProfileName(route_profile)).c_str(),
                     rows,
                     evidence.candidate.id().c_str(),
@@ -3123,6 +3168,8 @@ namespace
         llaminar2::IWorkspaceConsumer *consumer_ = nullptr;
     };
 
+    #include "NativeQuantisedROCmMoEProjectionDiagnostic.inc"
+
     /**
      * @brief Train one real routed-MoE source tuple at one prefill bucket.
      *
@@ -3142,9 +3189,9 @@ namespace
      * @param timing_csv Optional raw event-sample sidecar.
      */
     void runROCmProductionMoERoutedCase(
-        const llaminar2::test::native_vnni_dispatch::MoERoutedPrefillCase &routed_case,
+        const llaminar2::test::native_quantised_dispatch::MoERoutedPrefillCase &routed_case,
         int rows,
-        llaminar2::test::native_vnni_dispatch::MoERoutingProfile route_profile,
+        llaminar2::test::native_quantised_dispatch::MoERoutingProfile route_profile,
         int device_ordinal,
         const MoEProductionSweepSettings &settings,
         std::FILE *csv,
@@ -3259,13 +3306,13 @@ namespace
         const std::vector<float> hidden_values =
             makeHiddenValues(rows, routed_case.hidden_size);
         const std::vector<float> routing_indices =
-            llaminar2::test::native_vnni_dispatch::makeMoERoutingIndices(
+            llaminar2::test::native_quantised_dispatch::makeMoERoutingIndices(
             route_profile,
             rows,
             routed_case.experts_per_token,
             routed_case.expert_count);
         const auto route_stats =
-            llaminar2::test::native_vnni_dispatch::summarizeMoERoutingProfile(
+            llaminar2::test::native_quantised_dispatch::summarizeMoERoutingProfile(
                 routing_indices,
                 routed_case.expert_count);
         const std::vector<float> routing_weights = makeRoutingWeights(
@@ -3538,7 +3585,7 @@ namespace
                         "failed to settle ROCm preconditioning before profiling");
                 }
                 const std::string profiler_range =
-                    "NativeVNNIProfile::" + settings.profiler_request_id;
+                    "NativeQuantisedProfile::" + settings.profiler_request_id;
                 if (roctxRangePushA(profiler_range.c_str()) < 0)
                 {
                     throw std::runtime_error(
@@ -3562,7 +3609,7 @@ namespace
                 }
                 std::fprintf(
                     stderr,
-                    "[NativeVNNIProfiler][ROCm-MoE-Prefill] request=%s "
+                    "[NativeQuantisedProfiler][ROCm-MoE-Prefill] request=%s "
                     "candidate=%s M=%d launches=1\n",
                     settings.profiler_request_id.c_str(),
                     candidate.id().c_str(),
@@ -4117,7 +4164,7 @@ namespace
                      * Grouped MoE publication contains one hidden vector per
                      * routed row. The former d_model count inspected only the
                      * first vector; use the complete downloaded tensor for both
-                     * diagnostics and the hard NativeVNNI byte certificate.
+                     * diagnostics and the hard NativeQuantised byte certificate.
                      */
                     const CloseMetrics metrics = compareVectors(
                         actual,
@@ -4323,15 +4370,15 @@ TEST(Perf__MoEVerifierPrefill, ROCm_DeviceByteCertificateIsExact)
 
 TEST(Perf__MoEVerifierPrefill, ROCm_ProductionMoEMixtureManifestIsCanonical)
 {
-    using llaminar2::test::native_vnni_dispatch::
-        nativeVnniMoEPrefillMixtureManifest;
-    using llaminar2::test::native_vnni_dispatch::
-        nativeVnniMoERoutedPrefillCases;
+    using llaminar2::test::native_quantised_dispatch::
+        nativeQuantisedMoEPrefillMixtureManifest;
+    using llaminar2::test::native_quantised_dispatch::
+        nativeQuantisedMoERoutedPrefillCases;
 
-    const auto &mixtures = nativeVnniMoEPrefillMixtureManifest();
+    const auto &mixtures = nativeQuantisedMoEPrefillMixtureManifest();
     ASSERT_FALSE(mixtures.empty());
     std::set<std::string> identities;
-    size_t native_vnni_count = 0;
+    size_t native_quantised_count = 0;
     const auto &format_cases = llaminar2::test::quantizedVerifierFormats();
     const auto has_format = [&format_cases](const std::string &label)
     {
@@ -4355,19 +4402,19 @@ TEST(Perf__MoEVerifierPrefill, ROCm_ProductionMoEMixtureManifestIsCanonical)
         ASSERT_GT(mixture.experts_per_token, 0);
         ASSERT_LE(mixture.experts_per_token, mixture.expert_count);
         ASSERT_FALSE(mixture.uses.empty());
-        if (!mixture.native_vnni_sweepable)
+        if (!mixture.native_quantised_sweepable)
             continue;
-        ++native_vnni_count;
+        ++native_quantised_count;
         for (const auto &format : mixture.routed.ordered())
             EXPECT_TRUE(has_format(format)) << mixture.evidenceId() << ' ' << format;
         for (const auto &format : mixture.shared.ordered())
             EXPECT_TRUE(has_format(format)) << mixture.evidenceId() << ' ' << format;
     }
-    EXPECT_GT(native_vnni_count, 0u);
-    EXPECT_LT(native_vnni_count, mixtures.size())
+    EXPECT_GT(native_quantised_count, 0u);
+    EXPECT_LT(native_quantised_count, mixtures.size())
         << "all-format inventory unexpectedly lost floating/MXFP4 cases";
 
-    const auto &routed_cases = nativeVnniMoERoutedPrefillCases();
+    const auto &routed_cases = nativeQuantisedMoERoutedPrefillCases();
     EXPECT_EQ(routed_cases.size(), 49u)
         << "the pinned GGUF manifest's routed source-key inventory changed";
     for (const auto &routed_case : routed_cases)
@@ -4388,9 +4435,9 @@ TEST(Perf__MoEVerifierPrefill, ROCm_Qwen36_35B_IQ3SProductionMixtureM64)
     if (!hasROCmDevice())
         GTEST_SKIP() << "No ROCm device available";
 
-    using llaminar2::test::native_vnni_dispatch::
-        nativeVnniMoEPrefillMixtureManifest;
-    const auto &manifest = nativeVnniMoEPrefillMixtureManifest();
+    using llaminar2::test::native_quantised_dispatch::
+        nativeQuantisedMoEPrefillMixtureManifest;
+    const auto &manifest = nativeQuantisedMoEPrefillMixtureManifest();
     const auto mixture = std::find_if(
         manifest.begin(),
         manifest.end(),
@@ -4413,7 +4460,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_Qwen36_35B_IQ3SProductionMixtureM64)
                 });
         });
     ASSERT_NE(mixture, manifest.end());
-    ASSERT_TRUE(mixture->native_vnni_sweepable);
+    ASSERT_TRUE(mixture->native_quantised_sweepable);
     ASSERT_EQ(mixture->expert_count, 256);
     ASSERT_EQ(mixture->experts_per_token, 8);
 
@@ -4453,6 +4500,13 @@ TEST(Perf__MoEVerifierPrefill, ROCm_ProductionGGUFMixtureCandidatePairTrainer)
 #ifndef HAVE_ROCM
     GTEST_SKIP() << "ROCm support not compiled";
 #else
+    if (const char *request = std::getenv("LLAMINAR_ROCM_MOE_PRODUCTION_SWEEP_OPERATION_REQUEST"); request && *request)
+    {
+        if (envInt("LLAMINAR_ROCM_MOE_PRODUCTION_SWEEP", 0) != 1)
+            throw std::invalid_argument("explicit MoE operation diagnostics require the canonical sweep enable");
+        route87::run(llaminar2::test::native_quantised_dispatch::loadMoEProjectionDiagnostic(request));
+        return;
+    }
     if (!hasROCmDevice())
         GTEST_SKIP() << "No ROCm device available";
     if (envInt("LLAMINAR_ROCM_MOE_PRODUCTION_SWEEP", 0) == 0)
@@ -4481,7 +4535,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_ProductionGGUFMixtureCandidatePairTrainer)
         "LLAMINAR_ROCM_MOE_PRODUCTION_SWEEP_MAX_FINALISTS", 24);
     settings.finalist_margin = envPositiveDouble(
         "LLAMINAR_ROCM_MOE_PRODUCTION_SWEEP_FINALIST_MARGIN", 0.05);
-    const std::vector<int> m_values = envCsvInts(
+    const std::vector<int> m_values = benchmarkGeometryIntegers(
         "LLAMINAR_ROCM_MOE_PRODUCTION_SWEEP_M",
         {64, 256, 1024, 2048, 4096, 8192, 16384});
     const int maximum_cells = envInt(
@@ -4497,13 +4551,13 @@ TEST(Perf__MoEVerifierPrefill, ROCm_ProductionGGUFMixtureCandidatePairTrainer)
             "ROCm production MoE sweep requires one explicit route profile");
     }
     const auto route_profile =
-        llaminar2::test::native_vnni_dispatch::parseMoERoutingProfile(
+        llaminar2::test::native_quantised_dispatch::parseMoERoutingProfile(
             route_profile_environment);
 
     settings.profiler_request_id =
-        llaminar2::test::native_vnni_dispatch::profilerRequestId();
+        llaminar2::test::native_quantised_dispatch::profilerRequestId();
     const std::string profiler_candidate_id =
-        llaminar2::test::native_vnni_dispatch::profilerEnvironment(
+        llaminar2::test::native_quantised_dispatch::profilerEnvironment(
             "LLAMINAR_ROCM_MOE_PRODUCTION_PROFILE_CANDIDATE");
     if (settings.profiling() != !profiler_candidate_id.empty())
     {
@@ -4522,7 +4576,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_ProductionGGUFMixtureCandidatePairTrainer)
                 profiler_candidate_id);
         }
         const std::string selected_cases =
-            llaminar2::test::native_vnni_dispatch::profilerEnvironment(
+            llaminar2::test::native_quantised_dispatch::profilerEnvironment(
                 "LLAMINAR_ROCM_MOE_PRODUCTION_SWEEP_CASES");
         if (selected_cases.empty() ||
             selected_cases.find(',') != std::string::npos ||
@@ -4586,7 +4640,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_ProductionGGUFMixtureCandidatePairTrainer)
 
     int executed_cells = 0;
     for (const auto &routed_case :
-         llaminar2::test::native_vnni_dispatch::nativeVnniMoERoutedPrefillCases())
+         llaminar2::test::native_quantised_dispatch::nativeQuantisedMoERoutedPrefillCases())
     {
         if (!envCsvContainsOrUnset(
                 "LLAMINAR_ROCM_MOE_PRODUCTION_SWEEP_CASES",
@@ -4607,7 +4661,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_ProductionGGUFMixtureCandidatePairTrainer)
             SCOPED_TRACE(
                 routed_case.evidenceId() + "/route=" +
                 std::string(
-                    llaminar2::test::native_vnni_dispatch::
+                    llaminar2::test::native_quantised_dispatch::
                         moeRoutingProfileName(route_profile)) +
                 "/M" + std::to_string(rows));
             std::fprintf(
@@ -4616,7 +4670,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_ProductionGGUFMixtureCandidatePairTrainer)
                 "down=%s hidden=%d expert_width=%d experts=%d top_k=%d\n",
                 routed_case.evidenceId().c_str(),
                 std::string(
-                    llaminar2::test::native_vnni_dispatch::
+                    llaminar2::test::native_quantised_dispatch::
                         moeRoutingProfileName(route_profile)).c_str(),
                 rows,
                 routed_case.routed.gate.c_str(),
@@ -4668,6 +4722,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_M1234_RoutedExpertFFNDecodeEquivalent)
 #endif
 }
 
+/** @test Grouped economy reports actual submitted families and tile rosters across the sparse boundary. */
 TEST(Perf__MoEVerifierPrefill, ROCm_M832256_RoutedExpertBatchInvariantEconomy)
 {
 #ifndef HAVE_ROCM
@@ -4686,10 +4741,10 @@ TEST(Perf__MoEVerifierPrefill, ROCm_M832256_RoutedExpertBatchInvariantEconomy)
         expectGraphReplayFasterThanReference(routed);
         expectGfx906LongPrefillThroughput(routed);
 
-        int expected_gateup_tile_m = 1;
-        int expected_gateup_tile_n = 64;
-        int expected_down_tile_m = 1;
-        int expected_down_tile_n = 64;
+        int expected_gateup_tile_m = 0;
+        int expected_gateup_tile_n = 0;
+        int expected_down_tile_m = 0;
+        int expected_down_tile_n = 0;
         if (rows > 8)
         {
             ASSERT_TRUE(rocmMoE_grouped_prefill_query_tile_config(
@@ -4710,17 +4765,29 @@ TEST(Perf__MoEVerifierPrefill, ROCm_M832256_RoutedExpertBatchInvariantEconomy)
                 &expected_down_tile_n));
         }
         const std::string expected_gateup_tile_m_text =
-            std::to_string(expected_gateup_tile_m);
+            rows > 8 ? std::to_string(expected_gateup_tile_m) : "route_owned";
         const std::string expected_gateup_tile_n_text =
-            std::to_string(expected_gateup_tile_n);
+            rows > 8 ? std::to_string(expected_gateup_tile_n) : "route_owned";
         const std::string expected_down_tile_m_text =
-            std::to_string(expected_down_tile_m);
+            rows > 8 ? std::to_string(expected_down_tile_m) : "route_owned";
         const std::string expected_down_tile_n_text =
-            std::to_string(expected_down_tile_n);
+            rows > 8 ? std::to_string(expected_down_tile_n) : "route_owned";
         const std::string expected_common_row_tile =
             expected_gateup_tile_m == expected_down_tile_m
                 ? expected_gateup_tile_m_text
                 : "mixed";
+        // Route-owned kernels have their own geometry authority; they are not
+        // synthetic 1x64 tiled leaves. Long captures retain both guarded routes.
+        const auto expected_roster = [rows](int tile_m, int tile_n) {
+            return rows <= 8 ? std::string("none") :
+                "dot4:" + std::to_string(tile_m) + "x" + std::to_string(tile_n) +
+                "/threads=" + std::to_string(tile_n) +
+                "/ordered_rows=0/ordered_columns=0/floor=0/leaves=1";
+        };
+        const auto expected_gateup_roster = expected_roster(expected_gateup_tile_m,expected_gateup_tile_n);
+        const auto expected_down_roster = expected_roster(expected_down_tile_m,expected_down_tile_n);
+        const char *expected_route = rows > 8 ? "device_route_owned_or_expert_tiled" : "route_owned";
+        const char *expected_leaves = rows > 8 ? "1" : "0";
 
         const auto records = llaminar2::PerfStatsCollector::snapshot(
             {"kernel.rocm_moe_grouped_prefill_batch_invariant_calls"});
@@ -4737,16 +4804,17 @@ TEST(Perf__MoEVerifierPrefill, ROCm_M832256_RoutedExpertBatchInvariantEconomy)
                 };
                 return record.name == "rocm_moe_grouped_prefill_batch_invariant_calls" &&
                        tag_equals("seq_len", expected_rows.c_str()) &&
-                       tag_equals(
-                           "gateup_route",
-                           rows > 8
-                               ? "expert_tiled_original_row_quant"
-                               : "route_owned_original_row_quant") &&
-                       tag_equals(
-                           "down_route",
-                           rows > 8
-                               ? "expert_tiled_partials_ordered_publish"
-                               : "direct_ordered_publish") &&
+                       tag_equals("gateup_route", expected_route) &&
+                       tag_equals("down_route", expected_route) &&
+                       tag_equals("hidden_preparation", "original_row_quant") &&
+                       tag_equals("counter_semantics", "host_submissions") &&
+                       tag_equals("geometry_role", "physical_capacity") &&
+                       tag_equals("route_admission", "device_group_plan") &&
+                       tag_equals("dot_policy", "dot4") &&
+                       tag_equals("gateup_submitted_tiles", expected_gateup_roster.c_str()) &&
+                       tag_equals("down_submitted_tiles", expected_down_roster.c_str()) &&
+                       tag_equals("gateup_submitted_tiled_leaves", expected_leaves) &&
+                       tag_equals("down_submitted_tiled_leaves", expected_leaves) &&
                        tag_equals("gateup_tile_m", expected_gateup_tile_m_text.c_str()) &&
                        tag_equals("gateup_tile_n", expected_gateup_tile_n_text.c_str()) &&
                        tag_equals("down_tile_m", expected_down_tile_m_text.c_str()) &&
@@ -5040,8 +5108,15 @@ TEST(Perf__MoEVerifierPrefill, ROCm_M24832256_BatchInvariantRouterEconomy)
     ScopedEnvOverride stats_env("LLAMINAR_PERF_STATS_JSON", "1");
     std::cout << "backend,case,m,graph_ms,router_int8_gops,rowwise_ms,speedup,index_bit_mismatches,"
                  "weight_bit_mismatches\n";
-    for (int rows : {2, 4, 8, 32, 256})
+    int measured_shapes = 0;
+    for (int rows : {2, 4, 8, 32, 256, 448, 512})
     {
+        // Isolate one physical M for profiler attachment, without introducing
+        // a different launch path or including other shapes in its evidence.
+        if (!envCsvContainsOrUnset("LLAMINAR_ROCM_MOE_BATCH_INVARIANT_ROUTER_ROWS",
+                                  std::to_string(rows).c_str()))
+            continue;
+        ++measured_shapes;
         SCOPED_TRACE(rows);
         const RouterBenchResult result = runROCmBatchInvariantRouterCase(rows);
         EXPECT_EQ(result.index_bit_mismatches, 0u);
@@ -5068,6 +5143,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_M24832256_BatchInvariantRouterEconomy)
                   << result.index_bit_mismatches << ','
                   << result.weight_bit_mismatches << '\n';
     }
+    ASSERT_GT(measured_shapes, 0) << "Router row selector matched no supported benchmark shape";
 #endif
 }
 
@@ -5260,6 +5336,211 @@ TEST(Perf__MoEVerifierPrefill, ROCm_M4_CanonicalRouteSplitUpperBound)
 #endif
 }
 
+/**
+ * @brief Measure the captured long-prefill canonical-route publication surface.
+ *
+ * The fixture owns real prepared expert descriptors and compares every result
+ * byte with serial decode. One declared geometry per invocation keeps profiler
+ * attribution separate from the timing sweep. No transport or reduced wire
+ * precision is substituted for the participant-local production pipeline.
+ */
+TEST(Perf__MoEVerifierPrefill, ROCm_LongPrefillCanonicalRoutes)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "ROCm support not compiled";
+#else
+    if (!hasROCmDevice())
+        GTEST_SKIP() << "No ROCm device available";
+    const int rows = envInt("LLAMINAR_ROCM_MOE_CANONICAL_PREFILL_ROWS", 512);
+    const auto &gateup = llaminar2::test::quantizedVerifierFormat("IQ2_S");
+    const auto &down = llaminar2::test::quantizedVerifierFormat("IQ4_XS");
+    const auto result = runROCmCase(
+        /*shared=*/false, rows,
+        /*routed_top_k=*/8, /*routed_num_experts=*/256,
+        /*case_name_override=*/"long_prefill_canonical_routes",
+        /*unique_routes=*/false, /*include_terminal_expert=*/true,
+        /*d_model=*/2048, /*intermediate=*/512,
+        &gateup, &down, /*canonical_route_split=*/true);
+    expectClose(result.metrics);
+    printResult(result);
+#endif
+}
+
+/**
+ * @brief Isolate balanced 1/2/4-participant expert compute with fixed routing.
+ *
+ * Experts are whole matrices, not TP-sharded N/K dimensions. Every token
+ * retains eight global slots and the same router weights; non-owned experts
+ * become inactive slots. The 512-capacity main graph contains 448 live rows,
+ * followed by a 64-row tail, matching the prefix-harvest benchmark workload.
+ * This measures a balanced compute bound, not multi-card transport or an
+ * assertion that real-model routing is balanced.
+ */
+TEST(Perf__MoEVerifierPrefill, ROCm_CapturedExpertShardScaling)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "ROCm support not compiled";
+#else
+    if (!hasROCmDevice()) GTEST_SKIP() << "No ROCm device available";
+    constexpr int experts = 256, top_k = 8;
+    const auto &gateup = llaminar2::test::quantizedVerifierFormat("IQ2_S");
+    const auto &down = llaminar2::test::quantizedVerifierFormat("IQ4_XS");
+    // An exact subset lets rocprof attach to one physical candidate without
+    // mixing another TP degree or row bucket into its dispatch evidence.
+    const auto degrees = benchmarkGeometryIntegers("LLAMINAR_ROCM_MOE_SCALING_DEGREES", {1, 2, 4});
+    const auto capacities = benchmarkGeometryIntegers("LLAMINAR_ROCM_MOE_SCALING_ROWS", {64, 512});
+    for (const int degree : degrees)
+        ASSERT_TRUE(degree == 1 || degree == 2 || degree == 4);
+    for (const int capacity : capacities)
+        ASSERT_TRUE(capacity == 64 || capacity == 512);
+    std::cout << "case,degree,capacity,live_rows,active_routes,sample_index,latency_us,max_abs_error\n";
+    for (const int degree : degrees)
+        for (const int rows : capacities)
+        {
+            const int live = rows == 512 ? 448 : rows;
+            auto routes = makeUniqueRoutingIndices(rows, top_k, experts);
+            auto weights = makeRoutingWeights(rows, top_k);
+            int active = 0;
+            for (int row = 0; row < rows; ++row)
+                for (int slot = 0; slot < top_k; ++slot)
+                {
+                    const int index = row * top_k + slot;
+                    if (row >= live || static_cast<int>(routes[index]) % degree != 0)
+                    {
+                        routes[index] = -1.0f;
+                        weights[index] = 0.0f;
+                    }
+                    else ++active;
+                }
+            ASSERT_EQ(active, live * top_k / degree);
+            std::vector<double> samples;
+            const auto result = runROCmCase(false, rows, top_k, experts,
+                "captured_expert_shard", false, false, 2048, 512,
+                &gateup, &down, degree > 1, &routes, &weights, &samples);
+            expectClose(result.metrics);
+            for (size_t index = 0; index < samples.size(); ++index)
+                std::cout << "moe_captured_shard," << degree << ',' << rows << ',' << live
+                          << ',' << active << ',' << index << ',' << std::setprecision(12)
+                          << samples[index] * 1000.0 << ',' << result.metrics.max_abs << '\n';
+        }
+#endif
+}
+
+/**
+ * @brief Isolate retained-verifier capacity overhead with identical live work.
+ *
+ * Fixed depth three admits four verifier rows, whereas unconstrained adaptive
+ * MTP retains sixteen. Both may execute the same four rows. Every inactive
+ * tail route is published with the real -1/zero-weight contract before capture;
+ * no host readback, production policy override, or different kernel is used.
+ * The shared registry supplies every quantized source format and strengthens
+ * otherwise degenerate IQ3_S/IQ4_XS witnesses. Reused and uniform expert routes
+ * distinguish dispatch overhead from expert-weight reuse.
+ *
+ * This opt-in speedometer is not a preflight timing gate or an image certificate.
+ * Format/profile/live-row/capacity selectors isolate one exact candidate per
+ * invocation; profiler attribution must exclude preparation and serial-oracle
+ * dispatches. Canonical timings use unprofiled captured HIP events.
+ * An explicit down-format selector admits a GGUF-derived mixed-format pair
+ * without sweeping an unnecessary Cartesian product or changing model weights.
+ */
+TEST(Perf__MoEVerifierPrefill, ROCm_AdaptiveVerifierCapacityTax)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "ROCm support not compiled";
+#else
+    if (!hasROCmDevice())
+        GTEST_SKIP() << "No ROCm device available";
+    if (envInt("LLAMINAR_ROCM_MOE_MTP_CAPACITY_PROBE", 0) == 0)
+        GTEST_SKIP() << "Set LLAMINAR_ROCM_MOE_MTP_CAPACITY_PROBE=1 for the capacity probe";
+
+    constexpr int hidden_size = 2048;
+    constexpr int expert_width = 512;
+    constexpr int expert_count = 256;
+    constexpr int top_k = 8;
+    const auto live_rows = benchmarkGeometryIntegers("LLAMINAR_ROCM_MOE_MTP_LIVE_ROWS", {4});
+    const auto capacities = benchmarkGeometryIntegers("LLAMINAR_ROCM_MOE_MTP_CAPACITIES", {4, 16});
+    const char *down_format = std::getenv("LLAMINAR_ROCM_MOE_MTP_DOWN_FORMAT");
+    ScopedEnvOverride stats_env("LLAMINAR_PERF_STATS_JSON", "1");
+    ScopedEnvOverride rowwise_env("LLAMINAR_MOE_VERIFIER_PREFILL_ROWWISE_ITERS", "1");
+    std::size_t observed_cases = 0;
+    std::cout
+        << "gateup_format,down_format,gateup_codebook,down_codebook,route_profile,"
+           "hidden_size,expert_width,expert_count,top_k,live_rows,capacity,"
+           "sample_index,graph_us,prepare_us,pipeline_us,bit_mismatches,"
+           "nonfinite_count\n";
+
+    for (const auto &format : llaminar2::test::quantizedMoEVerifierFormats())
+    {
+        if (!envCsvContainsOrUnset("LLAMINAR_MOE_VERIFIER_PREFILL_FORMATS", format.label))
+            continue;
+        const auto &down = down_format && *down_format
+            ? llaminar2::test::quantizedMoEVerifierFormat(down_format) : format;
+        for (const auto &[profile, unique_routes] : {
+                 std::pair{"reused", false}, std::pair{"uniform", true}})
+        {
+            if (!envCsvContainsOrUnset("LLAMINAR_ROCM_MOE_MTP_ROUTE_PROFILES", profile))
+                continue;
+            for (const int live : live_rows)
+                for (const int capacity : capacities)
+                {
+                    // Admission cannot replay more live rows than the retained
+                    // graph owns. The full standard comparison remains 4/16;
+                    // selectors may choose other supported verifier geometries.
+                    if (live > capacity)
+                        continue;
+                    SCOPED_TRACE(std::string(format.label) + '/' + down.label + '/' + profile +
+                                 "/live=" + std::to_string(live) +
+                                 "/capacity=" + std::to_string(capacity));
+                    auto routes = unique_routes
+                        ? makeUniqueRoutingIndices(capacity, top_k, expert_count)
+                        : makeRoutingIndices(capacity, top_k, expert_count);
+                    auto weights = makeRoutingWeights(capacity, top_k);
+                    // The first live rows, hidden inputs, owner IDs, routing
+                    // weights and expert seeds are identical at both capacities.
+                    // Tail rows remain allocated but consume no expert weights.
+                    for (int row = live; row < capacity; ++row)
+                        for (int slot = 0; slot < top_k; ++slot)
+                        {
+                            const auto index = static_cast<std::size_t>(row * top_k + slot);
+                            routes[index] = -1.0f;
+                            weights[index] = 0.0f;
+                        }
+                    ASSERT_EQ(std::count_if(routes.begin(), routes.end(),
+                        [](float expert) { return expert >= 0.0f; }), live * top_k);
+                    std::vector<double> samples;
+                    const auto result = runROCmCase(
+                        /*shared=*/false, capacity, top_k, expert_count,
+                        "adaptive_verifier_capacity_tax",
+                        /*unique_routes=*/false, /*include_terminal_expert=*/false,
+                        hidden_size, expert_width, &format, &down,
+                        /*canonical_route_split=*/false, &routes, &weights, &samples);
+                    expectClose(result.metrics);
+                    ASSERT_FALSE(samples.empty());
+                    // Compare only captured GPU intervals across capacities.
+                    // The serial oracle visits inactive rows for byte proof;
+                    // its host time is deliberately not a speedup denominator.
+                    for (std::size_t sample = 0; sample < samples.size(); ++sample)
+                        std::cout << format.label << ',' << down.label << ','
+                                  << static_cast<unsigned>(format.device_execution_codebook_id)
+                                  << ',' << static_cast<unsigned>(down.device_execution_codebook_id)
+                                  << ',' << profile << ',' << hidden_size << ','
+                                  << expert_width << ',' << expert_count << ',' << top_k
+                                  << ',' << live << ',' << capacity
+                                  << ',' << sample << ',' << std::setprecision(12)
+                                  << samples[sample] * 1000.0 << ','
+                                  << result.prepare_ms * 1000.0 << ','
+                                  << result.pipeline_ms * 1000.0 << ','
+                                  << result.metrics.bit_mismatch_count << ','
+                                  << result.metrics.nonfinite_count << '\n';
+                    ++observed_cases;
+                }
+        }
+    }
+    ASSERT_GT(observed_cases, 0u) << "capacity-probe selectors admitted no case";
+#endif
+}
+
 TEST(Perf__MoEVerifierPrefill, ROCm_M4M9M31_CombinedTop9AllFormatsDecodeEquivalent)
 {
 #ifndef HAVE_ROCM
@@ -5319,7 +5600,7 @@ TEST(Perf__MoEVerifierPrefill, ROCm_AllFormatAspectRatioMGroupedPrefillDispatchT
             << "Set LLAMINAR_ROCM_MOE_PREFILL_SWEEP=1 to run the exhaustive trainer";
     }
 
-    const std::vector<int> m_values = envCsvInts(
+    const std::vector<int> m_values = benchmarkGeometryIntegers(
         "LLAMINAR_ROCM_MOE_PREFILL_SWEEP_M",
         {12, 16, 24, 32, 64, 128, 256});
     const int warmups = envInt(
@@ -5422,3 +5703,24 @@ TEST(Perf__MoEVerifierPrefill, ROCm_AllFormatAspectRatioMGroupedPrefillDispatchT
         << "grouped-prefill trainer filters selected no format/shape cases";
 #endif
 }
+
+#ifdef HAVE_ROCM
+/** @test Replay all source formats, every live row count and physical topology boundaries. */
+TEST_P(ROCmSharedVerifierTransaction, CapturedReplay)
+{ runROCmSharedVerifierTransaction(GetParam(), SharedVerifierEvidence::Replay); }
+/** @test Opt-in paired complete-operation timing for the same retained transaction. */
+TEST_P(ROCmSharedVerifierTransaction, DISABLED_Paired)
+{ runROCmSharedVerifierTransaction(GetParam(), SharedVerifierEvidence::Timing); }
+/** @test Profile one selected N32 source/capacity producer independently of timing. */
+TEST_P(ROCmSharedVerifierTransaction, DISABLED_ProfileN32)
+{ runROCmSharedVerifierTransaction(GetParam(), SharedVerifierEvidence::ProfileN32); }
+/** @test Profile one selected N64 source/capacity producer independently of timing. */
+TEST_P(ROCmSharedVerifierTransaction, DISABLED_ProfileN64)
+{ runROCmSharedVerifierTransaction(GetParam(), SharedVerifierEvidence::ProfileN64); }
+/** @test Profile one actual Automatic source/capacity producer separately from timing. */
+TEST_P(ROCmSharedVerifierTransaction, DISABLED_ProfileAutomatic)
+{ runROCmSharedVerifierTransaction(GetParam(), SharedVerifierEvidence::ProfileAutomatic); }
+INSTANTIATE_TEST_SUITE_P(NativeGfx1100, ROCmSharedVerifierTransaction,
+    ::testing::ValuesIn(sharedVerifierTransactionCases()),
+    [](const ::testing::TestParamInfo<SharedVerifierCase> &info) { return info.param.name; });
+#endif

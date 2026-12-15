@@ -1,24 +1,30 @@
-name: Master release — promote PR-certified images
+name: Master release — publish vetted release tag
 
-# Master accepts only a develop PR whose published-image E2E and benchmark
-# checks passed. The merge is normally squashed, so the release validates the
-# resulting tree against the tested develop image rather than equating SHAs.
+# Full releases are vetted tags on a certified master commit. The publisher
+# independently proves the tagged commit is on protected master history,
+# revalidates its exact release-certification.yml artifacts, aliases the exact
+# runtime bytes to the release tags, publishes the GitHub release, deploys
+# public documentation, and persists upward-only high-water marks on master.
 on:
-  # A squash message can contain GitHub's CI-skip marker in quoted prose.
-  # The trusted post-merge event still fires in that case; publish only the
-  # already-merged, same-repository develop PR's master commit.
-  pull_request_target:
-    types: [closed]
-    branches: [master]
-  # Recovery for a missed merge event. The publisher independently proves the
-  # current master commit, its exact develop PR, both image IDs and artifacts.
+  push:
+    tags:
+      - 'v*'
+      - '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].*'
   workflow_dispatch:
+    inputs:
+      master_sha:
+        description: Full 40-hex certified master commit SHA (blank uses HEAD of master)
+        required: false
+        type: string
+      release_tag:
+        description: Optional explicit release tag (blank assigns the next UTC YYYY-MM-DD.N tag)
+        required: false
+        type: string
 
 permissions:
   contents: write
   packages: write
   actions: read
-  pull-requests: read
 
 concurrency:
   group: llaminar-master-release
@@ -26,21 +32,20 @@ concurrency:
 
 jobs:
   promote:
-    name: Promote exact images and publish dated GitHub release
+    name: Promote exact images and publish vetted GitHub release
     if: >-
       ${{
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') ||
-        (github.event_name == 'pull_request_target' &&
-         github.event.pull_request.merged == true &&
-         github.event.pull_request.head.ref == 'develop' &&
-         github.event.pull_request.head.repo.full_name == github.repository)
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
       }}
     runs-on: [llaminar-xeon-host]
     timeout-minutes: 90
     concurrency:
-      group: llaminar-develop-image-gate
+      group: llaminar-xeon-gpu-gate
       cancel-in-progress: false
       queue: max
+    outputs:
+      master_sha: ${{ steps.target.outputs.master_sha }}
     steps:
       - uses: docker/login-action@v4
         with:
@@ -55,16 +60,30 @@ jobs:
           if [[ -d "$legacy" ]]; then
             docker run --rm --user 0:0 --entrypoint /bin/rm \
               --mount "type=bind,src=$legacy,dst=/legacy" \
-              "ghcr.io/${GITHUB_REPOSITORY,,}:develop-avx2" \
+              "ghcr.io/${GITHUB_REPOSITORY,,}:master-avx2" \
               -rf /legacy/published-e2e /legacy/published-benchmarks
           fi
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
+          ref: ${{ inputs.master_sha || github.sha }}
           fetch-depth: 0
           fetch-tags: true
           submodules: false
           lfs: false
+      - name: Resolve the exact release target commit and optional tag
+        id: target
+        shell: bash
+        env:
+          INPUT_SHA: ${{ inputs.master_sha }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          master_sha="${INPUT_SHA:-$GITHUB_SHA}"
+          release_tag="$INPUT_TAG"
+          if [[ -z "$release_tag" && "$GITHUB_REF" == refs/tags/* ]]; then
+            release_tag="${GITHUB_REF#refs/tags/}"
+          fi
+          printf 'master_sha=%s\nrelease_tag=%s\n' "$master_sha" "$release_tag" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4
         with:
           driver: docker-container
@@ -82,22 +101,26 @@ jobs:
             sudo apt-get install --yes --no-install-recommends gh
           fi
           gh --version
-      - name: Authenticate PR evidence and promote the exact runtime bytes
+      - name: Authenticate certification evidence and promote the exact runtime bytes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MASTER_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
+          MASTER_SHA: ${{ steps.target.outputs.master_sha }}
+          RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/ci/publish_master_release.py \
-            --repository "$REPOSITORY" --master-sha "$MASTER_SHA" \
-            --output "$RUNNER_TEMP/llaminar-master-release-$GITHUB_RUN_ID"
+          args=(--repository "$REPOSITORY" --master-sha "$MASTER_SHA"
+                --output "$RUNNER_TEMP/llaminar-master-release-$GITHUB_RUN_ID")
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args+=(--tag "$RELEASE_TAG")
+          fi
+          python3 scripts/ci/publish_master_release.py "${args[@]}"
       - name: Retain master release receipt and notes
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: master-release-${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
+          name: master-release-${{ steps.target.outputs.master_sha }}
           path: |
             ${{ runner.temp }}/llaminar-master-release-${{ github.run_id }}/master-release.json
             ${{ runner.temp }}/llaminar-master-release-${{ github.run_id }}/release-notes.md
@@ -114,18 +137,17 @@ jobs:
     uses: ./.github/workflows/docs.yml
 
   high_water:
-    name: Persist PR-certified high water on develop
+    name: Persist certified high water on master
     needs: promote
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
       actions: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
+          ref: ${{ needs.promote.outputs.master_sha }}
           fetch-depth: 0
           submodules: false
           lfs: false
@@ -137,11 +159,11 @@ jobs:
             sudo apt-get update
             sudo apt-get install --yes --no-install-recommends gh
           fi
-      - name: Commit upward-only benchmark marks and numbers after merge
+      - name: Commit upward-only benchmark marks and numbers on master
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_DEPLOY_KEY: ${{ secrets.RELEASE_DEVELOP_DEPLOY_KEY }}
-          MASTER_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
+          MASTER_SHA: ${{ needs.promote.outputs.master_sha }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
@@ -173,12 +195,12 @@ jobs:
           python3 scripts/ci/publish_pr_high_water.py \
             --repository "$REPOSITORY" --master-sha "$MASTER_SHA" \
             --push-url "git@github.com:${REPOSITORY}.git" \
-            --output "$RUNNER_TEMP/llaminar-pr-high-water-$GITHUB_RUN_ID"
+            --output "$RUNNER_TEMP/llaminar-high-water-$GITHUB_RUN_ID"
       - name: Retain high-water publication receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-high-water-${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
-          path: ${{ runner.temp }}/llaminar-pr-high-water-${{ github.run_id }}/high-water-publication.json
+          name: high-water-${{ needs.promote.outputs.master_sha }}
+          path: ${{ runner.temp }}/llaminar-high-water-${{ github.run_id }}/high-water-publication.json
           if-no-files-found: warn
           retention-days: 90

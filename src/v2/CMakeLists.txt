@@ -1,4 +1,9 @@
-# Llaminar v2 - Clean greenfield implementation
+# @file CMakeLists.txt
+# @brief Llaminar V2 build, native toolchain and public target contracts.
+# Backend dependencies, generated model resources, and public header usage
+# requirements are owned here so serving tools compile independently of tests.
+# Dependency phase owners distinguish resumable configured work from a proven
+# installation; incomplete builds never authorize a different serving route.
 cmake_minimum_required(VERSION 3.18)
 
 # Define custom build types BEFORE project() so they're recognized.
@@ -38,6 +43,18 @@ endif()
 # The build type flags are picked up by the compiler setup during project()
 project(llaminar2 LANGUAGES C CXX)
 
+# Always export the complete compilation database so build-contract and SDK-binding
+# tests audit every C/CXX/CUDA/HIP and secondary-envelope command reliably.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Repository checkout root: the single authority for repository-relative paths
+# (external/ dependencies and test sources) in this directory and tests/v2, in
+# every backend configuration.
+get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+
+# Compile the same small semantic source identity into capture and offline replay.
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/MTPDepthReplayIdentity.cmake")
+
 # =============================================================================
 # Enable ccache if available
 find_program(CCACHE_PROGRAM ccache)
@@ -66,34 +83,10 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     endif()
 endif()
 
-# CPU ISA selection. Keep this explicit so the binary can be built for either
-# AVX512-capable hosts or an AVX2-only baseline without inheriting the builder's
-# full native ISA by accident.
-set(LLAMINAR_CPU_ISA "AVX512" CACHE STRING "Maximum x86 SIMD ISA to compile for: AVX512 or AVX2")
-set_property(CACHE LLAMINAR_CPU_ISA PROPERTY STRINGS AVX512 AVX2)
-string(TOUPPER "${LLAMINAR_CPU_ISA}" LLAMINAR_CPU_ISA_UPPER)
-
-set(LLAMINAR_CPU_AVX2_FLAGS "-msse4.1 -mavx -mavx2 -mfma -mf16c -mbmi -mbmi2 -mpopcnt")
-set(LLAMINAR_CPU_AVX512_FLAGS
-    "${LLAMINAR_CPU_AVX2_FLAGS} -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni")
-
-if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AVX512")
-    set(LLAMINAR_CPU_COMPILE_FLAGS "${LLAMINAR_CPU_AVX512_FLAGS}")
-    add_compile_definitions(
-        LLAMINAR_COMPILED_WITH_AVX2=1
-        LLAMINAR_COMPILED_WITH_AVX512=1)
-elseif(LLAMINAR_CPU_ISA_UPPER STREQUAL "AVX2")
-    set(LLAMINAR_CPU_COMPILE_FLAGS "${LLAMINAR_CPU_AVX2_FLAGS}")
-    add_compile_definitions(
-        LLAMINAR_COMPILED_WITH_AVX2=1
-        LLAMINAR_COMPILED_WITH_AVX512=0)
-else()
-    message(FATAL_ERROR "Unsupported LLAMINAR_CPU_ISA='${LLAMINAR_CPU_ISA}'. Use AVX512 or AVX2.")
-endif()
-
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${LLAMINAR_CPU_COMPILE_FLAGS}")
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${LLAMINAR_CPU_COMPILE_FLAGS}")
-message(STATUS "V2: CPU ISA target: ${LLAMINAR_CPU_ISA_UPPER} (${LLAMINAR_CPU_COMPILE_FLAGS})")
+# The target toolchain selects the compiler envelope; never inject x86 flags
+# into an ARM compiler or silently reuse an incompatible cached ISA selection.
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CPUInstructionSet.cmake")
+llaminar_configure_cpu_instruction_set()
 
 # Backend options (Phase 6: Heterogeneous Multi-GPU)
 # CUDA and ROCm CAN coexist - compiled in separate translation units
@@ -103,6 +96,26 @@ option(HAVE_CUDA "Enable CUDA backend" ON)
 option(HAVE_ROCM "Enable ROCm backend" ON)
 option(HAVE_VULKAN "Enable Vulkan backend" OFF)
 option(LLAMINAR_BUILD_TESTS "Configure and build Llaminar V2 tests" ON)
+if(LLAMINAR_BUILD_TESTS AND CMAKE_VERSION VERSION_LESS 4.0)
+    # Earlier CTest versions execute timeout signals but omit their actual
+    # retirement properties from JSON. The mandatory ownership inventory must
+    # observe those fields; do not build a test image that cannot certify them.
+    message(FATAL_ERROR
+        "Llaminar test builds require CMake/CTest >=4.0 for timeout-owner JSON metadata. "
+        "Install the repository-pinned build tools; do not weaken MPI ownership checks.")
+endif()
+
+# Source-bound model policy: Automatic selects only the measured native owner
+# operation. Explicit Serial/Four remain first-class; no serving/env override.
+set(LLAMINAR_ROCM_MOE_M1_OWNER_PARTITIONS "automatic" CACHE STRING
+    "Physical-M1 owner gate/up policy: automatic|serial|four_worker_planes")
+set_property(CACHE LLAMINAR_ROCM_MOE_M1_OWNER_PARTITIONS PROPERTY STRINGS automatic serial four_worker_planes)
+if(NOT LLAMINAR_ROCM_MOE_M1_OWNER_PARTITIONS MATCHES "^(automatic|serial|four_worker_planes)$")
+    message(FATAL_ERROR "Invalid LLAMINAR_ROCM_MOE_M1_OWNER_PARTITIONS; use automatic, serial or four_worker_planes")
+endif()
+if(LLAMINAR_ROCM_MOE_M1_OWNER_PARTITIONS STREQUAL "four_worker_planes" AND NOT HAVE_ROCM)
+    message(FATAL_ERROR "Explicit owner partition planes require the ROCm backend")
+endif()
 
 set(LLAMINAR_SHARED_CORE_DEFAULT OFF)
 if(HAVE_CUDA OR HAVE_ROCM)
@@ -136,7 +149,14 @@ option(DUMP_ATTENTION_INPUTS "Dump attention kernel inputs to disk for debugging
 # Required Platform Dependencies
 # =============================================================================
 find_package(MPI REQUIRED COMPONENTS CXX)
+# OpenMPI CPU-set arguments name hwloc logical cores, not Linux OS CPU IDs.
+# Canonical cold CPU discovery publishes that conversion once; this explicit
+# dependency does not enable the older optional HAVE_HWLOC NUMA detector.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LLAMINAR_CPU_PLACEMENT_HWLOC REQUIRED IMPORTED_TARGET hwloc>=2.1)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/OpenMPRuntimeBinding.cmake")
+llaminar_openmp_runtime_soname(LLAMINAR_OPENMP_RUNTIME_SONAME)
 
 if(NOT MPIEXEC_EXECUTABLE)
     message(FATAL_ERROR "Llaminar requires OpenMPI, but CMake did not find an MPI launcher")
@@ -163,6 +183,12 @@ message(STATUS "V2: ${LLAMINAR_OPENMPI_VERSION_LINE}")
 find_path(NUMA_INCLUDE_DIR NAMES numa.h)
 find_library(NUMA_LIBRARY NAMES numa)
 if(NOT NUMA_INCLUDE_DIR OR NOT NUMA_LIBRARY)
+    if(APPLE)
+        message(FATAL_ERROR
+            "Native macOS inference is not implemented: the CPU memory/placement backend requires Linux libnuma. "
+            "Do not substitute a NUMA stub. Focused native ARM primitive tests can be configured with "
+            "cmake -S tests/v2/portability -B build_arm_portability -G Ninja.")
+    endif()
     message(FATAL_ERROR
         "Llaminar requires libnuma headers and library. Install libnuma-dev/numactl-devel.")
 endif()
@@ -231,7 +257,7 @@ if(HAVE_CUDA)
         endif()
     endif()
     
-    # CUDA compile flags. NativeVNNI prefill uses Ampere+ ldmatrix/mma.sync
+    # CUDA compile flags. NativeQuantised prefill uses Ampere+ ldmatrix/mma.sync
     # instructions guarded by __CUDA_ARCH__ >= 800, so a CUDA build must include
     # at least one SM80+ target. A stale pre-Ampere-only cache compiles the kernel
     # body to no-ops and returns all-zero GEMM outputs.
@@ -254,54 +280,71 @@ if(HAVE_CUDA)
     endforeach()
     if(NOT LLAMINAR_HAS_AMPERE_CUDA_ARCH)
         message(FATAL_ERROR
-            "V2: CUDA NativeVNNI requires compiling at least one SM80+ architecture. "
+            "V2: CUDA NativeQuantised requires compiling at least one SM80+ architecture. "
             "Current CMAKE_CUDA_ARCHITECTURES='${CMAKE_CUDA_ARCHITECTURES}'. "
             "Reconfigure with a local SM80+ value such as "
             "-DCMAKE_CUDA_ARCHITECTURES=86.")
     endif()
     message(STATUS "V2: CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
     
-    # Enable nvcc multi-threaded compilation (auto-detect optimal thread count)
-    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -t 0")
+    set(LLAMINAR_NVCC_THREADS 0)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        include(ProcessorCount)
+        include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CUDABuildParallelism.cmake")
+        ProcessorCount(_build_processors)
+        cmake_host_system_information(RESULT _build_memory_mib QUERY TOTAL_PHYSICAL_MEMORY)
+        if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND EXISTS "/sys/fs/cgroup/memory.max")
+            file(STRINGS "/sys/fs/cgroup/memory.max" _cgroup_memory_bytes LIMIT_COUNT 1)
+            if(_cgroup_memory_bytes MATCHES "^[0-9]+$")
+                math(EXPR _cgroup_memory_mib "${_cgroup_memory_bytes} / 1048576")
+                if(_cgroup_memory_mib LESS _build_memory_mib)
+                    set(_build_memory_mib "${_cgroup_memory_mib}")
+                endif()
+            endif()
+        endif()
+        llaminar_configure_cuda_ninja_pools("${_build_memory_mib}" "${_build_processors}")
+    endif()
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -t ${LLAMINAR_NVCC_THREADS}")
     
     # CUDA optimization flags for Release builds
     # --use_fast_math: Enable fast math intrinsics (~10-30% speedup, slight precision loss)
-    # --ftz=true: Flush denormals to zero (faster, no denormals in LLM inference anyway)
+    # --ftz=true: Flush ordinary CUDA arithmetic; shared explicit cross-backend
+    # FP32 primitives opt out where their byte contract preserves subnormals.
     # --prec-div=false: Fast division (slightly less accurate, negligible for inference)
     # --prec-sqrt=false: Fast sqrt (slightly less accurate)
     set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --use_fast_math --ftz=true --prec-div=false --prec-sqrt=false")
-    
-    # NOTE: CUDA_SEPARABLE_COMPILATION is set on cuda_backend rather than
-    # globally. Combined with CUDA_RESOLVE_DEVICE_SYMBOLS,
-    # this resolves device symbols at library build time. Without this, every downstream
-    # executable (580+ test binaries) gets its own nvcc device-link step, adding ~19MB
-    # per executable and massive link time. With per-library resolution, only the GPU
-    # libraries need device linking — executables link normally.
-    #
-    # The nvlink_pool job limit is no longer needed (library device links vs 580+
-    # executable device links), but we keep a small pool as a safety net.
-    if(CMAKE_GENERATOR MATCHES "Ninja")
-        set_property(GLOBAL APPEND PROPERTY JOB_POOLS nvlink_pool=8)
-        # Limit concurrent host linking — each ld.lld uses 1-2 GB RSS.
-        # Without this, 500+ test executables link simultaneously causing
-        # severe I/O wait and memory pressure.
-        set_property(GLOBAL APPEND PROPERTY JOB_POOLS link_pool=24)
-        set(CMAKE_JOB_POOL_LINK link_pool)
-    endif()
 endif()
 
 # =============================================================================
 # ROCm Backend Configuration
 # =============================================================================
 if(HAVE_ROCM)
-    # Set ROCm path (standard install location)
+    # All image roles expose the SDK selected by the shared installer. Honour
+    # an explicit staged SDK for qualification; do not mix its headers/compiler
+    # with libraries discovered independently from the legacy /opt/rocm tree.
     if(NOT DEFINED ROCM_PATH)
-        set(ROCM_PATH "/opt/rocm" CACHE PATH "ROCm installation path")
+        if(DEFINED ENV{ROCM_PATH})
+            set(ROCM_PATH "$ENV{ROCM_PATH}" CACHE PATH "ROCm installation path")
+        else()
+            set(ROCM_PATH "/opt/rocm-sdk" CACHE PATH "ROCm installation path")
+        endif()
     endif()
     
-    # Enable HIP language for ROCm compilation
+    # Resolve targets before HIP compiler discovery; never overwrite caller intent.
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/ROCmArchitectures.cmake")
     enable_language(HIP)
-    # ROCm clang 20 supports C++20 throughout host and device compilation.
+    # Compiler relocation discovers device bitcode relative to its executable,
+    # but its implicit HIP header search may still name the legacy /opt/rocm.
+    # CMake can then suppress the selected SDK's include as supposedly implicit.
+    # Bind both compiler roots for every HIP target, including native fixtures,
+    # and its link step. A staged qualification must not be a mixed-SDK build.
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:HIP>:--hip-path=${ROCM_PATH}>"
+        "$<$<COMPILE_LANGUAGE:HIP>:--rocm-path=${ROCM_PATH}>")
+    add_link_options(
+        "$<$<LINK_LANGUAGE:HIP>:--hip-path=${ROCM_PATH}>"
+        "$<$<LINK_LANGUAGE:HIP>:--rocm-path=${ROCM_PATH}>")
+    # The pinned ROCm compiler supports C++20 in host and device compilation.
     # Individual targets may opt into C++23, but no HIP translation unit may
     # inherit the legacy C++17 default.
     set(CMAKE_HIP_STANDARD 20)
@@ -318,11 +361,6 @@ if(HAVE_ROCM)
     message(STATUS "V2: HIP Version: ${hip_VERSION}")
     message(STATUS "V2: hipcc: ${HIP_HIPCC_EXECUTABLE}")
     
-    # ROCm compile flags - only architectures supporting DL (Deep Learning) instructions
-    # CK requires specific arch macros: gfx906, gfx908, gfx90a (MI50/MI100/MI200)
-    # NOT supported: gfx900 (no DL), gfx940 (CK expects gfx942), gfx1030/gfx1100 (RDNA)
-    # Currently targeting only gfx906 (MI50) for faster compilation
-    set(CMAKE_HIP_ARCHITECTURES "gfx906")
     # Note: hipcc's -parallel-jobs conflicts with CMake's --parallel, so we rely
     # on CMake's build parallelism instead (multiple hipcc processes in parallel)
 endif()
@@ -338,6 +376,7 @@ message(STATUS "V2: Found Python3: ${Python3_EXECUTABLE}")
 # Register allocation is a build invariant, including standalone test kernels.
 # Install the policy before targets inherit their compiler launchers/options.
 include(${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/GpuSpillGuard.cmake)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/CanonicalCollective.cmake")
 
 # CUDA backend (separate .cu compilation unit)
 if(HAVE_CUDA)
@@ -353,22 +392,48 @@ if(HAVE_CUDA)
     set(CUDA_KERNEL_SOURCES
         kernels/cuda/gemm/CuBLASGemmKernel.cu              # cuBLAS wrapper for FP32/FP16/BF16 dense GEMM
         kernels/cuda/gemm/CUDAQuantisedGemmKernel_CUTLASS.cu  # CUTLASS INT8 GEMM + TC weight repacking
-        kernels/cuda/gemm/CUDANativeVNNIIQTables.cu    # shared IQ lookup table symbol definitions for native-vnni decode
-        # NativeVNNI decode/grouped GEMV is physically sharded by codebook pair.
+        kernels/cuda/gemm/CUDANativeQuantisedIQTables.cu    # shared IQ lookup table symbol definitions for native-quantised decode
+        # NativeQuantised decode/grouped GEMV is physically sharded by codebook pair.
         # Eight independent objects expose real Ninja parallelism; the dispatch
         # TU preserves the single public ABI and contains no device templates.
-        kernels/cuda/gemm/CUDANativeVNNIGemvDispatch.cu
-        kernels/cuda/gemm/CUDANativeVNNIGemvShard0.cu
-        kernels/cuda/gemm/CUDANativeVNNIGemvShard1.cu
-        kernels/cuda/gemm/CUDANativeVNNIGemvShard2.cu
-        kernels/cuda/gemm/CUDANativeVNNIGemvShard3.cu
-        kernels/cuda/gemm/CUDANativeVNNIGemvShard4.cu
-        kernels/cuda/gemm/CUDANativeVNNIGemvShard5.cu
-        kernels/cuda/gemm/CUDANativeVNNIGemvShard6.cu
-        kernels/cuda/gemm/CUDANativeVNNIGemvShard7.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvDispatch.cu
+        kernels/cuda/gemm/CUDALMHeadShadowScreen.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvDispatchHeuristic.cpp
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard0.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard1.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard2.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard3.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard4.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard5.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard6.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard7.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard8.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard9.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard10.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard11.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard12.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard13.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard14.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard15.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard16.cu
+        kernels/cuda/gemm/CUDANativeQuantisedGemvShard17.cu
         kernels/cuda/gemm/CUDATinyFP32ProjectionKernels.cu  # deterministic tiny FP32 M<=4 verifier projections
-        kernels/cuda/gemm/CUDANativeVNNIPrefillKernels.cu  # custom native-vnni prefill GEMM family (Q4_0 first)
+        kernels/cuda/gemm/CUDAFixedKHalfProjection.cu  # fixed-K chunk-invariant half-RNE prefill projections
+        kernels/cuda/gemm/CUDAFixedKScalarProjection.cu  # fixed-K chunk-invariant strict-FP32 prefill projections
+        # NativeQuantised prefill is physically sharded by codebook pair, like
+        # decode: eight complete, deterministic modules behind one host-only
+        # dispatcher that owns the public ABI and the launch-policy state.
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillDispatch.cu
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillShard0.cu
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillShard1.cu
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillShard2.cu
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillShard3.cu
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillShard4.cu
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillShard5.cu
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillShard6.cu
+        kernels/cuda/gemm/CUDANativeQuantisedPrefillShard7.cu
         kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.cu   # device-planned byte-exact grouped MoE IMMA prefill
+        kernels/cuda/moe/CUDAMoEGroupedIntermediateExchange.cu # lossless SwiGLU/scales exchange boundary
         # Ops kernels (split from monolithic CUDAOpsKernels.cu)
         kernels/cuda/ops/CUDARMSNormKernels.cu        # RMSNorm kernels (FP32, BF16, FP16)
         kernels/cuda/ops/CUDAResidualAddKernels.cu    # Residual Add kernels (FP32, BF16, FP16)
@@ -379,20 +444,110 @@ if(HAVE_CUDA)
         kernels/cuda/ops/CUDARowSelectKernels.cu      # Graph-capturable one-row hidden-state selection
         kernels/cuda/ops/CUDAVectorAddKernels.cu      # Vector add kernels (for collective reductions)
         kernels/cuda/ops/CUDATPRankOrderedReductionKernels.cu # Batch-invariant rank-ordered TP sums
-        kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K kernels for GPU-side sampling
+        kernels/cuda/ops/CUDAPeerPushReductionKernels.cu # Register-resident CUDA direct P2P reductions & streaming broadcasts
+        kernels/cuda/ops/CUDAPeerPushRowShardedKernels.cu # Row-sharded CUDA PeerPush RS/AG/LastRow for Sequence-Parallel HC
+        kernels/cuda/ops/CUDAVocabDirectAllGatherKernels.cu # Track 25B direct row-major PeerPush vocabulary AllGather
+        kernels/cuda/ops/CUDADistributedStochasticSamplerKernels.cu # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
+        kernels/cuda/ops/CUDASamplingKernels.cu        # Argmax + Top-K + Logit penalty kernels for GPU-side sampling
+        kernels/cuda/ops/CUDASamplingSpeculativeKernels.cu # Speculative verify + processed-logit sampling kernels
+        kernels/cuda/ops/CUDASamplingGenerationControlKernels.cu # Device generation control, commit boundary, MTP penalties
+        kernels/cuda/ops/CUDAPromptSuffixKernels.cu    # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/cuda/ops/CUDACastKernels.cu            # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/cuda/ops/CUDATPKVStateKernels.cu       # TP-local K/V state deinterleave for phase-split decode caches
-        kernels/cuda/attention/CUDAFlashAttentionKernels.cu  # Flash Attention 2 and Flash Decoding kernels
+        # Flash Attention 2 and Flash Decoding are physically sharded by family
+        # and native KV type: seven complete, deterministic modules.
+        kernels/cuda/attention/CUDAFlashAttentionShard0.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard0_HighPVW.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard1.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard1_HighPVW.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard2.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard2_HighPVW.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard3.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard3_PVW1.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard3_PVW2.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard3_PVW4.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard4.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard4_PVW1.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard4_PVW2.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard4_PVW4.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard5.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard5_PVW1.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard5_PVW2.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard5_PVW4.cu
+        kernels/cuda/attention/CUDAFlashAttentionShard6.cu
+        kernels/cuda/attention/CUDAQwenSparseAttention.cu # Flash Next selected-index attention
         kernels/cuda/kvcache/CUDARingKVCache.cu       # Ring buffer KV cache with O(1) eviction
         kernels/cuda/kvcache/CUDAAttentionKeyQ8Kernels.cu # Quadratic-companded attention-key cache codec
         kernels/cuda/kvcache/CUDATurboQuantKernels.cu  # TurboQuant quantize/dequant/RoPE GPU kernels
         kernels/cuda/kvcache/CUDARingKVCacheTQ.cu     # TurboQuant KV cache (TQ8-K/TQ4-V split)
         # GDN (Gated Delta Net) kernels for Qwen 3.5
         kernels/cuda/gdn/CUDAGatedDeltaNetKernels.cu  # GDN recurrence, conv1d, GatedRMSNorm, OutputGate
+        kernels/cuda/gemm/CUDAQ8ResidualCorrection.cu # Explicit two-term native Q8 activation projection
+        kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
+        kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
+        kernels/cuda/qwen4exp/CUDARetainedQSA.cu     # Cooperative CUDA QSA Pre/Post Attention megakernels
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillGDNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSA.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillQSAShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFN.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillSPHC.cu
+        kernels/cuda/qwen4exp/CUDARetainedPrefillSPHCShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAMappedOverlayReturnFoldGate.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDN.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierGDNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSA.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierQSAShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCHead.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierMTPInputMix.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFN.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAGroupedVerifierHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFN.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard1.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard2.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard3.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard4.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard5.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShard6.cu
+        kernels/cuda/qwen4exp/CUDAMappedGroupedVerifierHCFFNShardCompat.cu
+        kernels/cuda/qwen4exp/CUDADiagnosticSnapshotCopy.cu
+        kernels/cuda/qwen4exp/CUDAImmutableLookupKernels.cu
+        kernels/cuda/qwen4exp/CUDAImmutableFixedHeadLookupKernels.cu
+        kernels/cuda/attention/CUDAQwenSparseReplay.cu
+        kernels/cuda/attention/CUDAQwen4ExpStateIO.cu
+        kernels/cuda/attention/CUDAQwen4ExpPLERetained.cu
+        kernels/cuda/attention/CUDAQwen4ExpBranchConcat.cu
         # MoE (Mixture of Experts) kernels
-        kernels/cuda/moe/CUDAMoEKernels.cu            # MoE routing, gather, scatter, gate, swiglu
+        kernels/cuda/moe/CUDAMoEKernels.cu            # MoE grouped decode, floating MoE, rank bank, retained HC/FFN
+        kernels/cuda/moe/CUDAMappedFollowerMoEShard0.cu      # Resident CUDA mapped follower megakernel (K-quants/legacy/Q8_0/bridge)
+        kernels/cuda/moe/CUDAMappedFollowerMoEShard1.cu      # Resident CUDA mapped follower megakernel (IQ1/IQ2/IQ3/IQ4/mixed)
+        kernels/cuda/moe/CUDAMappedFollowerMoEShardCompat.cu # Resident CUDA mapped follower megakernel (19-codebook compat)
+        kernels/cuda/moe/CUDARetainedHCFFNSuffixShard0.cu # Sharded CUDA retained FFN suffix (K/legacy/ExpandedInt8Min)
+        kernels/cuda/moe/CUDARetainedHCFFNSuffixShard1.cu # Sharded CUDA retained FFN suffix (IQ codebooks)
+        kernels/cuda/moe/CUDAMoEGroupedPrefillLaunchKernels.cu # MoE grouped prefill launch kernels
+        kernels/cuda/moe/CUDAMoERouterAndGatherKernels.cu # MoE router logits, softmax/top-k, gather/scatter, shared gate, swiglu
+        kernels/cuda/moe/CUDAMoEGroupingKernels.cu    # MoE token grouping, compaction, prefill LLEP assignment
+        kernels/cuda/moe/CUDAMoERebalancePlannerKernels.cu # MoE overlay rebalance planner & dynamic ownership controller
+        kernels/cuda/moe/CUDAMoERebalanceProjectionKernels.cu # MoE overlay rebalance command projection & LLEP materialization
+        kernels/cuda/moe/CUDAMoERebalanceApplyKernels.cu # MoE overlay rebalance payload pack/unpack & wave apply
+        kernels/cuda/moe/CUDARouterQ8Prefill.cu       # Exact block32 INT8 tensor-core router prefill
         kernels/cuda/moe/CUDAMoEOverlayActivationPacketKernels.cu # Device-owned node-local sparse activation packets
         kernels/cuda/moe/CUDAMoEOverlayDeviceControllerKernels.cu # Node-local sole-controller lifecycle
+        backends/cuda/PlanningGPUClockMarker.cu # Bounded startup fixed-clock timing
         kernels/cuda/moe/CUDAMoEOverlayEpochKernels.cu # Captured ExpertOverlay placement-epoch RCU
         # GPU repack kernels (GGUF → VNNI layout on device)
         kernels/cuda/repack/CUDAVnniRepackKernels.cu   # VNNI repack for all 18 quantization formats
@@ -402,16 +557,6 @@ if(HAVE_CUDA)
         utils/CUDAKernelProfiler.cu                   # CUDA event-based kernel profiling
     )
 
-    # Prefill still owns hundreds of independent device-template instantiations
-    # in one TU, so ask nvcc to split its internal optimization work. Decode is
-    # physically sharded above: keeping compiler-internal split work there would
-    # oversubscribe eight already independent Ninja jobs.
-    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "11.3")
-        set_source_files_properties(
-            kernels/cuda/gemm/CUDANativeVNNIPrefillKernels.cu
-            PROPERTIES COMPILE_OPTIONS "--split-compile=8"
-        )
-    endif()
     
     # NOTE: CUDA kernel ITensorGemm adapters (CUDAFloatingPointGemmKernel.cpp, CUDAQuantisedGemmKernel.cpp)
     # are added to llaminar2_core with target_sources() below, compiled with regular C++ compiler (NOT nvcc)
@@ -432,11 +577,15 @@ if(HAVE_CUDA)
     # Note: CUDAWorkerImpl.cu provides cuda_worker::initializeContext/cleanupContext for GPUDeviceWorker
     add_library(cuda_backend STATIC 
         backends/cuda/CUDADriverApi.cpp
+        backends/cuda/CUDADiscoveryAdmission.cpp
         backends/cuda/CUDABackend.cu
+        backends/cuda/CUDABackendSampling.cu
+        backends/cuda/CUDAHardwareMetadata.cu
         backends/cuda/CUDATensorValidation.cu
         backends/cuda/NvidiaDeviceContext.cu
         backends/cuda/NvidiaContextFactory.cu
         backends/cuda/CUDAWorkerImpl.cu
+        backends/cuda/CUDAGraphObjectGeometry.cpp
         backends/cuda/CUDAGraphCapture.cu
         backends/CUDAEnumeration.cu
         collective/backends/NCCLBackendCUDA.cu
@@ -446,6 +595,25 @@ if(HAVE_CUDA)
         kernels/cuda/kvcache/CUDARingKVCacheBase.cpp
         ${CUDA_KERNEL_SOURCES}
     )
+    # Pure tensor prefill exports only host native-function handles. It has
+    # no cross-TU device calls, so compile its complete numerical code object.
+    # Graph/conditional controllers still use cuda_backend's device link. The
+    # directory-wide fatal spill guard and shipped architecture set apply to
+    # this target exactly as to every other project-owned CUDA kernel.
+    add_library(cuda_tensor_prefill OBJECT
+        kernels/cuda/attention/CUDATensorPrefillKernels.cu)
+    set_target_properties(cuda_tensor_prefill PROPERTIES
+        CUDA_SEPARABLE_COMPILATION OFF
+        CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+        CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+        CUDA_STANDARD 20
+        CUDA_STANDARD_REQUIRED ON
+        CUDA_EXTENSIONS ON
+        POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(cuda_tensor_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(cuda_tensor_prefill PRIVATE CUDA::cudart)
+    target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_tensor_prefill>)
+
     # Resolve CUDA device symbols at library build time so downstream executables
     # (500+ test binaries) don't each need their own nvcc device-link step.
     set_target_properties(cuda_backend PROPERTIES
@@ -457,7 +625,7 @@ if(HAVE_CUDA)
         CUDA_EXTENSIONS ON
     )
     if(CMAKE_GENERATOR MATCHES "Ninja")
-        set_property(TARGET cuda_backend PROPERTY JOB_POOL_LINK nvlink_pool)
+        set_property(TARGET cuda_backend PROPERTY JOB_POOL_LINK "${LLAMINAR_CUDA_DEVICE_LINK_POOL}")
     endif()
     target_include_directories(cuda_backend PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     
@@ -467,11 +635,13 @@ if(HAVE_CUDA)
     target_sources(cuda_backend PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/NCCLBackend.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/NCCLDynamicLoader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/CUDAPeerPushResources.cpp
     )
     # Set NCCLBackend source files to be compiled with C++ compiler, not nvcc
     set_source_files_properties(
         ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/NCCLBackend.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/NCCLDynamicLoader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/collective/backends/CUDAPeerPushResources.cpp
         PROPERTIES LANGUAGE CXX
     )
     
@@ -528,16 +698,17 @@ if(HAVE_CUDA)
         set(CUTLASS_DIR "/opt/cutlass")
     endif()
     
+    # Host adapters use the project's C++23 dialect whether or not CUTLASS is
+    # present. CUDA translation units use the explicit C++20 device dialect
+    # above, the common fully-supported level across the pinned CUDA and ROCm
+    # toolchains.
+    target_compile_features(cuda_backend PUBLIC cxx_std_23)
+
     if(EXISTS "${CUTLASS_DIR}/include")
         message(STATUS "V2: Found CUTLASS at ${CUTLASS_DIR}")
         set(LLAMINAR_HAVE_CUTLASS ON)
         target_include_directories(cuda_backend PUBLIC "${CUTLASS_DIR}/include")
         target_compile_definitions(cuda_backend PUBLIC HAVE_CUTLASS)
-        
-        # Host adapters use the project's C++23 dialect. CUDA translation units
-        # use the explicit C++20 device dialect above, which is the common
-        # fully-supported level across the pinned CUDA and ROCm toolchains.
-        target_compile_features(cuda_backend PUBLIC cxx_std_23)
         
         message(STATUS "V2: CUTLASS Tensor Core support enabled (Phase 2)")
     else()
@@ -554,22 +725,29 @@ if(HAVE_CUDA)
     # =========================================================================
     # NCCL provides optimized multi-GPU and multi-node collective operations.
     # Used by NCCLBackend for AllReduce, AllGather, etc. in tensor parallelism.
-    find_library(LLAMINAR_NCCL_LIBRARY llaminar_nccl
-        HINTS
-            ${CUDAToolkit_LIBRARY_DIR}
-            ${CUDA_TOOLKIT_ROOT_DIR}/lib64
-            ${CUDA_TOOLKIT_ROOT_DIR}/lib
-        PATHS
-            /usr/lib/x86_64-linux-gnu
-            /usr/lib64
-            /usr/local/lib
-            /opt/nccl/lib
-            /usr/local/cuda/lib64
-    )
-    
+    # The canonical installer publishes a private SONAME. An explicitly
+    # relocated installation must supply the same producer evidence.
+    find_library(LLAMINAR_NCCL_LIBRARY llaminar_nccl PATHS /usr/local/lib NO_DEFAULT_PATH)
+
     if(LLAMINAR_NCCL_LIBRARY)
         set(NCCL_LIBRARY "${LLAMINAR_NCCL_LIBRARY}")
         set(HAVE_NCCL ON CACHE BOOL "NCCL library found")
+        # Resolve the configured DSO before locating its own build/install header;
+        # a relocated lib-only symlink must not select an unrelated system ABI.
+        get_filename_component(_nccl_abi_dso "${NCCL_LIBRARY}" REALPATH)
+        get_filename_component(_nccl_abi_libdir "${_nccl_abi_dso}" DIRECTORY)
+        llaminar_verify_collective(nccl "${NCCL_LIBRARY}"
+            "${_nccl_abi_libdir}/../share/llaminar-nccl/gin-selection.json"
+            "${_nccl_abi_libdir}/llaminar-nccl-build.txt")
+        find_file(_nccl_abi_header NAMES llaminar-nccl/nccl.h nccl.h
+            HINTS "${_nccl_abi_libdir}/../include" "${_nccl_abi_libdir}/include"
+            NO_DEFAULT_PATH NO_CACHE)
+        if(NOT _nccl_abi_header)
+            message(FATAL_ERROR "Configured NCCL dependency has no associated nccl.h: ${_nccl_abi_dso}")
+        endif()
+        target_sources(cuda_backend PRIVATE collective/backends/NCCLHeaderABIContract.cpp)
+        set_property(SOURCE collective/backends/NCCLHeaderABIContract.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS "LLAMINAR_NCCL_ABI_HEADER=\"${_nccl_abi_header}\"")
         add_compile_definitions(HAVE_NCCL)
         message(STATUS "V2: NCCL found")
         message(STATUS "V2:   Library: ${NCCL_LIBRARY}")
@@ -577,9 +755,14 @@ if(HAVE_CUDA)
         # CRITICAL: NCCL is now loaded dynamically via dlopen() in NCCLDynamicLoader.cpp
         # to avoid symbol conflicts with RCCL, which exports identical symbol names.
         # NCCLDynamicLoader owns the isolated ABI declarations and loads NCCL
-        # with RTLD_LOCAL. No consumer includes nccl.h; exporting the vendor's
+        # with RTLD_LOCAL. Only the isolated ABI contract TU includes nccl.h;
+        # exporting the vendor's
         # include directory would leak its conflicting global names to RCCL.
         target_compile_definitions(cuda_backend PUBLIC HAVE_NCCL)
+        # The runtime must consume the exact library authenticated by dependency
+        # admission; a second SONAME search could select an older installation.
+        set_property(SOURCE collective/backends/NCCLDynamicLoader.cpp APPEND
+            PROPERTY COMPILE_DEFINITIONS "LLAMINAR_NCCL_LIBRARY_PATH=\"${NCCL_LIBRARY}\"")
         # Link dl for dlopen/dlsym
         target_link_libraries(cuda_backend PUBLIC ${CMAKE_DL_LIBS})
         message(STATUS "V2: NCCL will be loaded dynamically (dlopen) from cuda_backend for symbol isolation")
@@ -607,22 +790,48 @@ if(HAVE_ROCM)
         kernels/rocm/gemm/ROCmQuantisedGemmKernel.hip           # Common INT8 GEMM utilities (quantization, scaling, memory)
         kernels/rocm/gemm/ROCmQuantisedGemmKernel_INT8_VNNI.hip # INT8 VNNI wide-tile V3+V7 kernels (gfx906)
         kernels/rocm/gemm/ROCmGemvKernel.hip               # GEMV kernel suite documentation index (split into files below)
-        kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI.hip    # INT8 VNNI GEMV/GEMM kernels for decode + prefill (gfx906)
-        kernels/rocm/gemm/ROCmGemvKernel_native_VNNI.hip  # Native-VNNI 4-bit (Q4_0/IQ4_NL) GEMV kernels (gfx906)
-        # NativeVNNI prefill is physically sharded by codebook pair so LLVM can
+        kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI.hip    # INT8 VNNI direct/blockwise/LDS/prefill GEMV/GEMM kernels (gfx906)
+        kernels/rocm/gemm/ROCmGemvKernel_INT8_VNNI_fused.hip # INT8 VNNI fused/scatter/self-reduce/batched GEMV kernels (gfx906)
+        kernels/rocm/gemm/ROCmGemvKernel_native_quantised.hip         # NativeQuantised M=1 GEMV + policy/IQ fanout
+        kernels/rocm/gemm/ROCmLMHeadShadowScreen.hip                  # Track 70 Certified Q4_0_L2opt M=1 LMHead shadow screen (0-ULP)
+        kernels/rocm/gemm/ROCmGemvKernel_native_quantised_small_m.hip # NativeQuantised small-M & batched verifier GEMV
+        kernels/rocm/gemm/ROCmMoEGroupedDecodeKernels.hip             # NativeQuantised grouped MoE decode kernels
+        kernels/rocm/gemm/ROCmResidentMoEFFNShard0.hip                # Resident MoE FFN shard 0 (groups 1..8)
+        kernels/rocm/gemm/ROCmResidentMoEFFNShard1.hip                # Resident MoE FFN shard 1 (groups 9..15)
+        kernels/rocm/gemm/ROCmPersistentHCRead.hip                    # PersistentHCRead & CTA-owned HC read
+        kernels/rocm/gemm/ROCmNativeLayoutRouterFFNShard0.hip         # Native-layout router FFN shard 0 (groups 1..5)
+        kernels/rocm/gemm/ROCmNativeLayoutRouterFFNShard1.hip         # Native-layout router FFN shard 1 (groups 6..10)
+        kernels/rocm/gemm/ROCmNativeLayoutRouterFFNShard2.hip         # Native-layout router FFN shard 2 (groups 11..15)
+        kernels/rocm/gemm/ROCmFullNativeHCFFNShard0.hip               # Full native HC/FFN shard 0 (groups 1..5)
+        kernels/rocm/gemm/ROCmFullNativeHCFFNShard1.hip               # Full native HC/FFN shard 1 (groups 6..10)
+        kernels/rocm/gemm/ROCmFullNativeHCFFNShard2.hip               # Full native HC/FFN shard 2 (groups 11..15)
+        # NativeQuantised prefill is physically sharded by codebook pair so LLVM can
         # optimize all format families concurrently instead of serializing one
         # multi-minute translation unit.
-        kernels/rocm/gemm/ROCmNativeVNNIGemmShard0.hip
-        kernels/rocm/gemm/ROCmNativeVNNIGemmShard1.hip
-        kernels/rocm/gemm/ROCmNativeVNNIGemmShard2.hip
-        kernels/rocm/gemm/ROCmNativeVNNIGemmShard3.hip
-        kernels/rocm/gemm/ROCmNativeVNNIGemmShard4.hip
-        kernels/rocm/gemm/ROCmNativeVNNIGemmShard5.hip
-        kernels/rocm/gemm/ROCmNativeVNNIGemmShard6.hip
-        kernels/rocm/gemm/ROCmNativeVNNIGemmShard7.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmShard0.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmShard1.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmShard2.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmShard3.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmShard4.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmShard5.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmShard6.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmShard7.hip
+        kernels/rocm/gemm/ROCmMoEGroupedPopulationProjection.hip
+        kernels/rocm/gemm/ROCmMoEGroupedWmma.hip # Source-exact grouped gfx1100 matrix leaves
+        kernels/rocm/gemm/ROCmNativeQuantisedVerifierWmma.hip # Native grouped verifier
+        kernels/rocm/gemm/ROCmNativeQuantisedWmma.hip # Independent native gfx1100 WMMA compilation
         kernels/rocm/gemm/ROCmSmallNFP32ProjectionKernels.hip # Graph-capturable FP32 small-output projection kernels
-        kernels/rocm/gemm/ROCmMoEGroupedPrefillKernels.hip    # Grouped MoE prefill pipeline (graph-capturable, all experts single launch)
+        kernels/rocm/gemm/ROCmFixedKProjection.hip # fixed-K chunk-invariant explicit-operand prefill (gfx1100 WMMA, scalar FMA)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillKernels.hip    # Grouped MoE prefill pipeline coordinator
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard0.hip     # Grouped MoE prefill shard 0 (Q4_0, IQ4_NL, IQ4_XS)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard1.hip     # Grouped MoE prefill shard 1 (Q4_1, Q5_0, Q5_1)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard2.hip     # Grouped MoE prefill shard 2 (Q6_K, Q3_K, Q2_K)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard3.hip     # Grouped MoE prefill shard 3 (IQ3_S, IQ3_XXS, IQ2_S)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard4.hip     # Grouped MoE prefill shard 4 (IQ2_XS, IQ2_XXS, IQ1_S)
+        kernels/rocm/gemm/ROCmMoEGroupedPrefillShard5.hip     # Grouped MoE prefill shard 5 (IQ1_M, Q8_0, MXFP4, Q2_0)
+        kernels/rocm/moe/ROCmMoEGroupedIntermediateExchange.hip # lossless SwiGLU/scales exchange boundary
         kernels/rocm/attention/ROCmFlashAttentionKernels.hip  # Flash Attention 2 + Flash Decoding for MI50
+        kernels/rocm/attention/ROCmQwenSparseAttention.hip # Flash Next selected-index attention
         kernels/rocm/kvcache/ROCmRingKVCacheKernels.hip       # Ring buffer KV cache kernels
         kernels/rocm/kvcache/ROCmAttentionKeyQ8Kernels.hip    # Quadratic-companded attention-key cache codec
         kernels/rocm/kvcache/ROCmTurboQuantKernels.hip        # TurboQuant quantize/dequant/RoPE GPU kernels
@@ -634,17 +843,109 @@ if(HAVE_ROCM)
         kernels/rocm/ops/ROCmRowSelectKernels.hip            # Graph-capturable one-row hidden-state selection
         kernels/rocm/ops/ROCmResidualAddKernels.hip          # Residual Add kernels (FP32, BF16, FP16)
         kernels/rocm/ops/ROCmArgmaxKernels.hip               # Argmax kernel for GPU-side greedy sampling
-        kernels/rocm/ops/ROCmSamplingKernels.hip              # Top-K kernel for GPU-side top-k/top-p sampling
+        kernels/rocm/ops/ROCmSamplingKernels.hip              # Top-K + Logit penalty kernels for GPU-side sampling
+        kernels/rocm/ops/ROCmSamplingSpeculativeKernels.hip   # Speculative verify + processed-logit sampling kernels
+        kernels/rocm/ops/ROCmSamplingGenerationControlKernels.hip # Device generation control, commit boundary, rebalance tickets
+        kernels/rocm/ops/ROCmPromptSuffixKernels.hip          # Device-resident H-14 prompt-suffix automaton & profitability gate
         kernels/rocm/ops/ROCmFusedOpsKernels.hip              # Fused Residual+RMSNorm, Fused SwiGLU+Quant kernels
         kernels/rocm/ops/ROCmCastKernels.hip                  # FP32↔FP16 cast kernels for mixed-precision allreduce
         kernels/rocm/ops/ROCmTPKVStateKernels.hip             # TP-local K/V state deinterleave for phase-split decode caches
         # GDN (Gated Delta Net) kernels for Qwen 3.5
         kernels/rocm/gdn/ROCmGatedDeltaNetKernels.hip        # GDN recurrence, conv1d, GatedRMSNorm, OutputGate
+        kernels/rocm/gemm/ROCmQ8ResidualCorrection.hip # Explicit two-term native Q8 activation projection
+        kernels/rocm/qwen4exp/ROCmQwen4ExpKernels.hip # Flash Next residual and PLE primitives
+        kernels/rocm/qwen4exp/ROCmDiagnosticSnapshotCopy.hip
+        kernels/rocm/qwen4exp/ROCmImmutableLookupKernels.hip
+        kernels/rocm/qwen4exp/ROCmImmutableFixedHeadLookupKernels.hip
+        kernels/rocm/attention/ROCmQwenSparseReplay.hip
+        kernels/rocm/attention/ROCmQwen4ExpStateIO.hip
+        kernels/rocm/attention/ROCmQwen4ExpPLERetained.hip
+        kernels/rocm/attention/ROCmQwen4ExpBranchConcat.hip
+        kernels/rocm/ops/ROCmPeerPushReductionKernels.hip # Lossless small-payload direct peer reduction
+        kernels/rocm/ops/ROCmPeerPushRowShardedKernels.hip # Row-sharded ROCm PeerPush RS/AG/LastRow for Sequence-Parallel HC
+        kernels/rocm/ops/ROCmVocabDirectAllGatherKernels.hip # Track 25B direct row-major PeerPush vocabulary AllGather
+        kernels/rocm/ops/ROCmDistributedStochasticSamplerKernels.hip # Track 14A+11/14B Zero-AllGather distributed stochastic sampler & MTP reject
         kernels/rocm/ops/ROCmTPRankOrderedReductionKernels.hip # Batch-invariant rank-ordered TP sums
         # MoE (Mixture of Experts) kernels
-        kernels/rocm/moe/ROCmMoEKernels.hip                  # MoE routing, gather, scatter, gate, swiglu
+        kernels/rocm/moe/ROCmRouterQ8Prefill.hip             # Native gfx1100 exact router tiles
+        kernels/rocm/moe/ROCmMoEKernels.hip                  # MoE token grouping, prefill LLEP, floating MoE, pointer staging
+        kernels/rocm/moe/ROCmMoERouterAndGatherKernels.hip   # MoE router logits, softmax/top-k, gather/scatter, shared gate, swiglu
+        kernels/rocm/moe/ROCmMoERebalancePlannerKernels.hip  # MoE overlay rebalance planner & dynamic ownership controller
+        kernels/rocm/moe/ROCmMoERebalanceProjectionKernels.hip # MoE overlay rebalance command projection & LLEP materialization
+        kernels/rocm/moe/ROCmMoERebalanceApplyKernels.hip    # MoE overlay rebalance payload pack/unpack & wave apply
+        kernels/rocm/gemm/retained_hc_ffn/RetainedPreAttentionDevice.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDN.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ6Out.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ65.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillGDNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierGDNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSA.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardFast.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierQSAShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ40.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45a.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQa.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQb.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierHCHead.hip
+        kernels/rocm/qwen4exp/ROCmGroupedVerifierMTPInputMix.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSA.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ8.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ5.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardQ4.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillQSAShardGen.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFN.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45a.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ45b.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQa.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQb.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQc.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardQ6.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQd.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomA1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomA2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardHomB2.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardIQ1.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillHCFFNShardGen.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHC.hip
+        kernels/rocm/qwen4exp/ROCmRetainedPrefillSPHCShardGen.hip
+        kernels/rocm/qwen4exp/ROCmRetainedQSA.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard0.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1a.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard1b.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQa.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQb.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShardIQc.hip
+        kernels/rocm/gemm/ROCmFastFullNativeHCFFNShard2.hip
+        kernels/rocm/gemm/ROCmFastMappedHCFFNPrefix.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard0.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard1.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2a.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard2b.hip
+        kernels/rocm/gemm/ROCmMappedGroupedVerifierHCFFNShard3.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEShard0.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEShard1.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard0.hip
+        kernels/rocm/moe/ROCmMappedFollowerMoEGroupedShard1.hip
+        kernels/rocm/moe/ROCmMappedOverlayReturnFoldGate.hip
         kernels/rocm/moe/ROCmMoEOverlayActivationPacketKernels.hip # Device-owned node-local sparse activation packets
         kernels/rocm/moe/ROCmMoEOverlayDeviceControllerKernels.hip # Node-local sole-controller lifecycle
+        backends/rocm/PlanningGPUClockMarker.hip # Bounded startup fixed-clock timing
         kernels/rocm/moe/ROCmMoEOverlayEpochKernels.hip       # Captured ExpertOverlay placement-epoch RCU
         # GPU weight loading pipeline repack kernels
         kernels/rocm/repack/VnniRepackKernels.hip            # VNNI repack: Q4_0, IQ4_NL, Q4_K on-device
@@ -667,20 +968,25 @@ if(HAVE_ROCM)
     # Note: ROCmWorkerImpl.cpp provides rocm_worker::initializeContext/cleanupContext for GPUDeviceWorker
     add_library(rocm_backend STATIC 
         backends/rocm/ROCmRuntimeStartup.cpp
+        backends/rocm/ROCmHardwareMetadata.cpp
         backends/rocm/ROCmBackend.cpp
+        backends/rocm/ROCmBackendSampling.cpp
         backends/rocm/ROCmTensorValidation.cpp
         backends/rocm/AMDDeviceContext.cpp
         backends/rocm/AMDContextFactory.cpp
         backends/rocm/ROCmWorkerImpl.cpp
         backends/rocm/HipDeviceGuard.cpp
+        backends/rocm/HIPGraphObjectGeometry.cpp
         backends/rocm/HIPGraphCapture.cpp
         backends/ROCmEnumeration.cpp
         collective/backends/HostBackendROCm.cpp              # HIP-specific host memory registration
+        collective/backends/ROCmPeerPushResources.cpp        # PMA-owned small direct-peer collective storage
         collective/backends/RCCLBackend.cpp                  # RCCL backend (MUST be here, not in llaminar2_core)
         collective/backends/RCCLDynamicLoader.cpp            # Dynamic loader for RCCL (dlopen/dlsym)
         collective/backends/RCCLBackendHIP.cpp               # HIP runtime wrappers for RCCL backend
         collective/coordinators/RCCLCoordinator.cpp          # RCCL collective coordinator
-        kernels/rocm/gemm/ROCmNativeVNNIGemmDispatch.cpp     # Host-only public dispatcher for sharded NativeVNNI GEMM
+        kernels/rocm/gemm/ROCmNativeQuantisedGemmDispatch.cpp     # Host-only public dispatcher for sharded NativeQuantised GEMM
+        kernels/rocm/gemm/ROCmDenseProductionPrefillOverlay.cpp # Typed common-generated exact prefill policy
         ${ROCM_KERNEL_SOURCES}
     )
     # Resolve HIP device symbols at library build time (same rationale as cuda_backend).
@@ -704,6 +1010,13 @@ if(HAVE_ROCM)
         ${ROCM_PATH}/lib/libhipblaslt.so         # hipBLASLt for fused GEMM+bias
     )
     
+    # HSA interop shares the selected HIP SDK's physical runtime. Resolve once
+    # during configuration, not through ldconfig/LD_LIBRARY_PATH at execution.
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/ROCmHSARuntime.cmake")
+    llaminar_find_rocm_hsa_runtime(ROCM_HSA_RUNTIME_LIBRARY)
+    set_property(SOURCE backends/rocm/ROCmBackend.cpp APPEND
+        PROPERTY COMPILE_DEFINITIONS "LLAMINAR_HSA_RUNTIME_LIBRARY_PATH=\"${ROCM_HSA_RUNTIME_LIBRARY}\"")
+
     # RCCLBackend.cpp needs MPI for MPIContext
     target_link_libraries(rocm_backend PUBLIC MPI::MPI_CXX)
     
@@ -732,6 +1045,7 @@ if(HAVE_ROCM)
     #   is compiled with HIP to access hip/hip_runtime.h
     set_source_files_properties(
         backends/rocm/ROCmBackend.cpp
+        backends/rocm/ROCmBackendSampling.cpp
         backends/rocm/ROCmTensorValidation.cpp
         backends/ROCmEnumeration.cpp
         collective/backends/HostBackendROCm.cpp
@@ -767,6 +1081,16 @@ if(HAVE_ROCM)
         ${ROCM_KERNEL_SOURCES}
         PROPERTIES COMPILE_FLAGS "-O3 -DNDEBUG"
     )
+    # WMMA owns an explicit wave64 fragment layout on gfx1100. Source options follow the
+    # ordered backend's wave64 default; gfx906 retains its only native wave64
+    # mode and emits no WMMA entry. Both targets retain the same spill guard.
+    set_property(SOURCE kernels/rocm/gemm/ROCmNativeQuantisedWmma.hip
+        kernels/rocm/gemm/ROCmNativeQuantisedVerifierWmma.hip
+        kernels/rocm/moe/ROCmRouterQ8Prefill.hip
+        kernels/rocm/gemm/ROCmMoEGroupedPopulationProjection.hip
+        kernels/rocm/gemm/ROCmMoEGroupedWmma.hip
+        kernels/rocm/attention/ROCmFlashAttentionKernels.hip
+        APPEND PROPERTY COMPILE_OPTIONS "-mwavefrontsize64")
     
     # NOTE: ROCm kernel ITensorGemm adapters (ROCmFloatingPointGemmKernel.cpp)
     # are added to llaminar2_core with target_sources() below, compiled with regular C++ compiler (NOT hipcc)
@@ -780,61 +1104,47 @@ if(HAVE_ROCM)
     # =========================================================================
     # RCCL Auto-Clone and Build for ROCm Multi-GPU Support
     # =========================================================================
-    # The Ubuntu-packaged RCCL has no usable gfx906 (MI50/MI60) kernel binaries.
-    # When using multi-GPU on these architectures,
-    # the library crashes with SIGSEGV in ihipLaunchKernel() because the GPU
-    # kernels fail to load (hipErrorNoBinaryForGpu).
-    #
-    # Workaround: Build RCCL from source with explicit GPU_TARGETS for gfx906.
-    # See: https://github.com/ROCm/rocm-systems/issues/2805
-    #
-    # This is OPT-IN for local source builds because building RCCL from source
-    # takes 30-60+ minutes and requires hipcc (so it can't share the C++23
-    # compiler we use for llaminar). The Docker release image enables it by
-    # default so releasable ROCm multi-GPU containers do not fall back to the
-    # broken packaged gfx906 binaries.
-    option(LLAMINAR_BUILD_RCCL_FROM_SOURCE
-           "Clone and build RCCL from source (workaround for broken gfx906 binaries in packaged RCCL)"
-           OFF)
+    # Developer builds may produce the same patched dependency as the shipping
+    # image or consume its completed installation. ROCm always requires it.
+    option(LLAMINAR_BUILD_RCCL_FROM_SOURCE "Build the canonical Llaminar RCCL dependency" OFF)
 
     # Discovery must know the local dependency location even when it is
     # already built and nested dependency compilation is disabled. Runtime
     # loading now honors this CMake selection exactly.
-    get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
     set(RCCL_EXTERNAL_DIR "${REPO_ROOT}/external/rccl")
     set(RCCL_BUILD_DIR "${RCCL_EXTERNAL_DIR}/build")
+
+    # Shared proof authority is published by the dependency owner, before any
+    # test module/Release selection. Preserve explicit nonempty source builds.
+    if(NOT DEFINED RCCL_PROTOCOL_BUILD_DIR OR RCCL_PROTOCOL_BUILD_DIR STREQUAL "")
+        set(RCCL_PROTOCOL_BUILD_DIR "${RCCL_BUILD_DIR}" CACHE PATH
+            "Completed canonical RCCL source build for source/DSO-bound proofs" FORCE)
+    endif()
+    # End shared RCCL proof authority.
 
     if(LLAMINAR_BUILD_RCCL_FROM_SOURCE)
         find_package(Git REQUIRED)
     
     set(RCCL_SOURCE_REF_FILE "${RCCL_EXTERNAL_DIR}/.llaminar-rccl-source-ref")
     set(RCCL_GIT_URL "https://github.com/ROCm/rccl.git")
-    set(RCCL_GIT_REF "rocm-7.2.4")  # Match our ROCm version
+    # Our collective source ABI includes live-row and host-storage extensions.
+    # It is pinned independently, but always rebuilt against the active SDK.
+    file(STRINGS "${REPO_ROOT}/scripts/docker/rocm-release.env" _rccl_pin_lines
+        REGEX "^LLAMINAR_RCCL_GIT_(REF|COMMIT)=")
+    foreach(_pin IN LISTS _rccl_pin_lines)
+        if(_pin MATCHES "^LLAMINAR_RCCL_GIT_(REF|COMMIT)=([A-Za-z0-9.-]+)$")
+            set(RCCL_GIT_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+        endif()
+    endforeach()
+    if(NOT RCCL_GIT_REF OR NOT RCCL_GIT_COMMIT)
+        message(FATAL_ERROR "The canonical RCCL upstream revision is missing")
+    endif()
     set(RCCL_C_COMPILER "${ROCM_PATH}/bin/amdclang" CACHE FILEPATH
         "C compiler used for the nested RCCL source build")
     set(RCCL_CXX_COMPILER "${ROCM_PATH}/bin/hipcc" CACHE FILEPATH
         "C++ compiler used for the nested RCCL source build")
-    set(RCCL_ONLY_FUNCS "" CACHE STRING
-        "Optional RCCL ONLY_FUNCS generator pattern for nested source builds")
-    
-    # Auto-detect GPU architecture for RCCL build
-    # Default to gfx906 (MI50/MI60) which is known to be broken in packaged RCCL
-    if(NOT DEFINED RCCL_GPU_TARGETS)
-        # Try to detect from rocminfo
-        execute_process(
-            COMMAND bash -c "rocminfo 2>/dev/null | grep -oP 'gfx[0-9a-z]+' | head -1"
-            OUTPUT_VARIABLE DETECTED_GPU_TARGET
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET
-        )
-        if(DETECTED_GPU_TARGET)
-            set(RCCL_GPU_TARGETS "${DETECTED_GPU_TARGET}")
-            message(STATUS "V2: Auto-detected GPU target for RCCL: ${RCCL_GPU_TARGETS}")
-        else()
-            set(RCCL_GPU_TARGETS "gfx906")
-            message(STATUS "V2: Using default GPU target for RCCL: ${RCCL_GPU_TARGETS}")
-        endif()
-    endif()
+    file(READ "${REPO_ROOT}/scripts/docker/rccl-functions.txt" _rccl_shipping_functions)
+    string(STRIP "${_rccl_shipping_functions}" _rccl_shipping_functions)
     
     if(NOT EXISTS "${REPO_ROOT}/external")
         file(MAKE_DIRECTORY "${REPO_ROOT}/external")
@@ -883,8 +1193,10 @@ if(HAVE_ROCM)
         file(READ "${RCCL_SOURCE_REF_FILE}" RCCL_COMMIT_RAW)
         string(STRIP "${RCCL_COMMIT_RAW}" RCCL_COMMIT)
     else()
-        set(RCCL_COMMIT "${RCCL_GIT_REF}")
-        message(STATUS "V2: RCCL source is not a git checkout and has no ref marker; using ${RCCL_COMMIT} for cache validation")
+        message(FATAL_ERROR "RCCL source has no pinned checkout or archive identity")
+    endif()
+    if(NOT RCCL_COMMIT STREQUAL RCCL_GIT_COMMIT)
+        message(FATAL_ERROR "RCCL checkout ${RCCL_COMMIT} differs from the pinned ${RCCL_GIT_COMMIT}")
     endif()
 
     # A pinned upstream ref alone is not a complete runtime identity: the HIP
@@ -903,8 +1215,50 @@ if(HAVE_ROCM)
             "V2: RCCL capture patch failed: ${RCCL_CAPTURE_PATCH_ERROR}")
     endif()
     file(SHA256 "${RCCL_CAPTURE_PATCH_FILE}" RCCL_CAPTURE_PATCH_HASH)
-    set(RCCL_BUILD_ID "${RCCL_COMMIT}-capture-${RCCL_CAPTURE_PATCH_HASH}")
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-device-live-rows.patch" RCCL_ROWS_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-native-host-storage.patch" RCCL_HOST_STORAGE_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-partial-file-cleanup.patch" RCCL_SHM_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-created-thread-lifetime.patch" RCCL_THREAD_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-communicator-protocol-defaults.patch" RCCL_PROTOCOL_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-collective-selector-taxonomy.patch" RCCL_SELECTOR_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-small-allgather-ll-policy.patch" RCCL_SMALL_ALLGATHER_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-device-completed-broadcast.patch" RCCL_COMPLETED_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-sdk-legacy-smi.patch" RCCL_SMI_PATCH_HASH)
+    file(SHA256 "${REPO_ROOT}/scripts/docker/patches/rccl-user-p2p-override.patch" RCCL_USER_P2P_PATCH_HASH)
+    # This is a nested dependency/compiler contract, not an inference admission
+    # policy. The fixed builder-owned linker preserves full parallel LTO and
+    # emits final physical allocation records for every native partition.
+    set(RCCL_LTO_ARTIFACT_SCRIPT "${REPO_ROOT}/scripts/docker/llvm-lto-linker/artifact.py")
+    set(RCCL_LTO_CACHE "${RCCL_BUILD_DIR}/llaminar-final-link.cmake")
+    set(RCCL_LTO_LINKER_PREFIX "" CACHE PATH
+        "Explicit proved linker prefix; empty selects the canonical ROCm pin")
+    set(RCCL_LTO_PREFIX_ARGS)
+    if(RCCL_LTO_LINKER_PREFIX)
+        list(APPEND RCCL_LTO_PREFIX_ARGS --linker-prefix "${RCCL_LTO_LINKER_PREFIX}")
+    endif()
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} "${RCCL_LTO_ARTIFACT_SCRIPT}" configure
+            --sdk "${ROCM_PATH}" --pins "${REPO_ROOT}/scripts/docker/rocm-release.env"
+            --spill-guard "${REPO_ROOT}/scripts/build/gpu_spill_guard.py"
+            --library "${RCCL_BUILD_DIR}/librccl.so.1.0"
+            --architectures "${RCCL_GPU_TARGETS}" --write-cache "${RCCL_LTO_CACHE}"
+            ${RCCL_LTO_PREFIX_ARGS}
+        RESULT_VARIABLE RCCL_LTO_CONFIG_RESULT ERROR_VARIABLE RCCL_LTO_CONFIG_ERROR)
+    if(NOT RCCL_LTO_CONFIG_RESULT EQUAL 0)
+        message(FATAL_ERROR "RCCL final-link compiler contract failed: ${RCCL_LTO_CONFIG_ERROR}")
+    endif()
+    file(READ "${RCCL_BUILD_DIR}/llaminar-final-allocation/configuration.json" RCCL_LTO_CONFIGURATION)
+    string(JSON RCCL_LTO_RECEIPT_HASH GET "${RCCL_LTO_CONFIGURATION}" linker_receipt_sha256)
+    file(SHA256 "${RCCL_LTO_ARTIFACT_SCRIPT}" RCCL_LTO_PRODUCER_HASH)
+    set(RCCL_BUILD_ID "${RCCL_COMMIT}-smi-${RCCL_SMI_PATCH_HASH}-completed-${RCCL_COMPLETED_PATCH_HASH}-capture-${RCCL_CAPTURE_PATCH_HASH}-rows-${RCCL_ROWS_PATCH_HASH}-storage-${RCCL_HOST_STORAGE_PATCH_HASH}-shm-${RCCL_SHM_PATCH_HASH}-selector-${RCCL_SELECTOR_PATCH_HASH}-thread-${RCCL_THREAD_PATCH_HASH}-protocol-${RCCL_PROTOCOL_PATCH_HASH}-smallag-${RCCL_SMALL_ALLGATHER_PATCH_HASH}")
     
+    # The same patched source can generate different collective kernels. Bind
+    # the effective generation inputs when the library leaves its build tree.
+    string(SHA256 RCCL_TARGET_POLICY_HASH "${RCCL_GPU_TARGETS}\nOFF\n${_rccl_shipping_functions}")
+    # Compiler metadata precedes the strict thread/protocol/smallAG repair suffix.
+    string(PREPEND RCCL_BUILD_ID "targets-${RCCL_TARGET_POLICY_HASH}-llvm-lto-${RCCL_LTO_RECEIPT_HASH}-producer-${RCCL_LTO_PRODUCER_HASH}-")
+    string(PREPEND RCCL_BUILD_ID "p2p-${RCCL_USER_P2P_PATCH_HASH}-")
+
     # Check if RCCL build is up-to-date
     set(RCCL_VERSION_FILE "${RCCL_BUILD_DIR}/.llaminar-rccl-commit")
     
@@ -914,34 +1268,50 @@ if(HAVE_ROCM)
         string(STRIP "${RCCL_BUILD_COMMIT_RAW}" RCCL_BUILD_COMMIT)
     endif()
     
-    if(EXISTS "${RCCL_BUILD_DIR}" AND NOT RCCL_BUILD_COMMIT STREQUAL RCCL_BUILD_ID)
-        message(STATUS "V2: RCCL build cache (${RCCL_BUILD_COMMIT}) is stale vs ${RCCL_BUILD_ID}, rebuilding...")
-        file(REMOVE_RECURSE "${RCCL_BUILD_DIR}")
+    # A receipt mismatch requires a completed native build, not deletion of
+    # every unchanged generated kernel object. Reconfigure the existing Ninja
+    # graph; its source/header/command dependencies are the rebuild authority.
+    set(RCCL_REBUILD_REQUIRED OFF)
+    if(NOT RCCL_BUILD_COMMIT STREQUAL RCCL_BUILD_ID)
+        message(STATUS "V2: RCCL receipt changed; reconfigure and rebuild incrementally")
+        set(RCCL_REBUILD_REQUIRED ON)
     endif()
     
+    if(EXISTS "${RCCL_BUILD_DIR}/CMakeCache.txt")
+        load_cache("${RCCL_BUILD_DIR}" READ_WITH_PREFIX _built_rccl_ ONLY_FUNCS ENABLE_MSCCL_KERNEL)
+        if(NOT _built_rccl_ONLY_FUNCS STREQUAL _rccl_shipping_functions OR
+           NOT DEFINED _built_rccl_ENABLE_MSCCL_KERNEL OR _built_rccl_ENABLE_MSCCL_KERNEL)
+            set(RCCL_REBUILD_REQUIRED ON)
+        endif()
+    endif()
+
     # Build RCCL if needed
-    if(NOT EXISTS "${RCCL_BUILD_DIR}/librccl.so")
+    if(NOT EXISTS "${RCCL_BUILD_DIR}/librccl.so" OR RCCL_REBUILD_REQUIRED)
         message(STATUS "V2: Building RCCL (${RCCL_GIT_URL}@${RCCL_GIT_REF} @ ${RCCL_COMMIT}) from source...")
         message(STATUS "V2: RCCL GPU targets: ${RCCL_GPU_TARGETS}")
-        if(RCCL_ONLY_FUNCS)
-            message(STATUS "V2: RCCL ONLY_FUNCS: ${RCCL_ONLY_FUNCS}")
-        endif()
         message(STATUS "V2: NOTE: This may take 30-60+ minutes on first build")
 
+        # Preserve the entire target list as one subprocess argument. HIP's
+        # derived GPU_BUILD_TARGETS cache must change with GPU_TARGETS on reuse.
+        string(REPLACE ";" "\\;" RCCL_GPU_TARGETS_ARGUMENT "${RCCL_GPU_TARGETS}")
         set(RCCL_CONFIG_ARGS
             -B "${RCCL_BUILD_DIR}"
             -S "${RCCL_EXTERNAL_DIR}"
+            -G Ninja
+            -C "${RCCL_LTO_CACHE}"
+            -DCMAKE_MAKE_PROGRAM:FILEPATH=${CMAKE_MAKE_PROGRAM}
             -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
             -DCMAKE_C_COMPILER=${RCCL_C_COMPILER}
             -DCMAKE_CXX_COMPILER=${RCCL_CXX_COMPILER}
-            -DCMAKE_PREFIX_PATH=/opt/rocm
+            -DCMAKE_PREFIX_PATH=${ROCM_PATH}
             -DROCM_PATH=${ROCM_PATH}
-            -DGPU_TARGETS=${RCCL_GPU_TARGETS}
+            "-DGPU_TARGETS=${RCCL_GPU_TARGETS_ARGUMENT}"
+            "-DGPU_BUILD_TARGETS=${RCCL_GPU_TARGETS_ARGUMENT}"
             -DBUILD_TESTS=OFF
+            -DENABLE_MSCCL_KERNEL=OFF
+            "-DONLY_FUNCS=${_rccl_shipping_functions}"
         )
-        if(RCCL_ONLY_FUNCS)
-            list(APPEND RCCL_CONFIG_ARGS "-DONLY_FUNCS=${RCCL_ONLY_FUNCS}")
-        endif()
         
         # Configure RCCL
         execute_process(
@@ -968,48 +1338,80 @@ if(HAVE_ROCM)
         endif()
         
         # Write version file for cache validation
-        file(WRITE "${RCCL_VERSION_FILE}" "${RCCL_BUILD_ID}\n")
+        # The final receipt denotes a fully audited artifact, not merely a
+        # completed native linker process. Preserve any prior receipt on failure.
+        file(WRITE "${RCCL_VERSION_FILE}.pending" "${RCCL_BUILD_ID}\n")
+        execute_process(
+            COMMAND ${Python3_EXECUTABLE} "${RCCL_LTO_ARTIFACT_SCRIPT}" compile
+                --sdk "${ROCM_PATH}" --spec "${RCCL_BUILD_DIR}/llaminar-final-allocation/configuration.json"
+                --report "${RCCL_BUILD_DIR}/llaminar-final-allocation.json" --receipt "${RCCL_VERSION_FILE}.pending"
+            RESULT_VARIABLE RCCL_LTO_AUDIT_RESULT ERROR_VARIABLE RCCL_LTO_AUDIT_ERROR)
+        if(NOT RCCL_LTO_AUDIT_RESULT EQUAL 0)
+            message(FATAL_ERROR "RCCL final physical resource evidence failed: ${RCCL_LTO_AUDIT_ERROR}")
+        endif()
+        file(RENAME "${RCCL_VERSION_FILE}.pending" "${RCCL_VERSION_FILE}")
         
         message(STATUS "V2: RCCL built successfully in ${RCCL_BUILD_DIR}")
     else()
         message(STATUS "V2: RCCL already built in ${RCCL_BUILD_DIR}")
     endif()
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} "${RCCL_LTO_ARTIFACT_SCRIPT}" verify
+            --report "${RCCL_BUILD_DIR}/llaminar-final-allocation.json"
+            --library "${RCCL_BUILD_DIR}/librccl.so.1.0" --receipt "${RCCL_VERSION_FILE}"
+            --spill-guard "${REPO_ROOT}/scripts/build/gpu_spill_guard.py"
+            --architectures "${RCCL_GPU_TARGETS}"
+        RESULT_VARIABLE RCCL_LTO_VERIFY_RESULT ERROR_VARIABLE RCCL_LTO_VERIFY_ERROR)
+    if(NOT RCCL_LTO_VERIFY_RESULT EQUAL 0)
+        message(FATAL_ERROR "RCCL build artifact has no current complete resource evidence: ${RCCL_LTO_VERIFY_ERROR}")
+    endif()
+    # A source-mode reconfigure owns all of these outputs. A discovery cache
+    # from a previous SDK or installation must not displace the build just verified.
+    set(RCCL_LIBRARY "${RCCL_BUILD_DIR}/librccl.so.1" CACHE FILEPATH "Canonical RCCL library" FORCE)
+    set(RCCL_INCLUDE_DIR "${RCCL_BUILD_DIR}/include" CACHE PATH "Canonical RCCL headers" FORCE)
+    set(RCCL_PROTOCOL_BUILD_DIR "${RCCL_BUILD_DIR}" CACHE PATH "Canonical RCCL protocol source build" FORCE)
+    set(RCCL_FINAL_ALLOCATION_REPORT "${RCCL_BUILD_DIR}/llaminar-final-allocation.json"
+        CACHE FILEPATH "Canonical RCCL build proof" FORCE)
+    set(RCCL_FINAL_ALLOCATION_RECEIPT "${RCCL_VERSION_FILE}" CACHE FILEPATH "Canonical RCCL build receipt" FORCE)
     endif() # LLAMINAR_BUILD_RCCL_FROM_SOURCE
     
     # =========================================================================
     # RCCL Detection (ROCm Collective Communications Library)
     # =========================================================================
-    # Search for RCCL - prioritize our local build over system packages
-    # (system packages may have broken GPU binaries for certain architectures)
-    find_path(RCCL_INCLUDE_DIR rccl/rccl.h rccl.h
-        HINTS
-            ${RCCL_BUILD_DIR}/include        # Our local build (highest priority)
-            ${RCCL_EXTERNAL_DIR}/src/include # RCCL source headers
-            ${ROCM_PATH}/include
-            ${ROCM_PATH}/rccl/include
-        PATHS
-            /opt/rocm/include
-            /opt/rocm/rccl/include
-            /usr/include
-            /usr/local/include
-        NO_DEFAULT_PATH
-    )
-    find_library(RCCL_LIBRARY rccl
-        HINTS
-            ${RCCL_BUILD_DIR}                # Our local build (highest priority)
-            ${ROCM_PATH}/lib
-            ${ROCM_PATH}/rccl/lib
-        PATHS
-            /opt/rocm/lib
-            /opt/rocm/rccl/lib
-            /usr/lib/x86_64-linux-gnu
-            /usr/lib64
-            /usr/local/lib
-        NO_DEFAULT_PATH
-    )
-    
+    # The stock ROCm SDK exports the same SONAME but lacks Llaminar's ABI.
+    # Select only the two canonical installation layouts. Relocated builds
+    # are accepted via an explicit path after authenticating the artifact.
+    find_library(RCCL_LIBRARY rccl PATHS "${RCCL_BUILD_DIR}" /usr/local/lib NO_DEFAULT_PATH)
+    if(RCCL_LIBRARY)
+        get_filename_component(_rccl_abi_dso "${RCCL_LIBRARY}" REALPATH)
+        get_filename_component(_rccl_abi_libdir "${_rccl_abi_dso}" DIRECTORY)
+        find_path(RCCL_INCLUDE_DIR NAMES rccl/rccl.h rccl.h
+            PATHS "${_rccl_abi_libdir}/include" "${_rccl_abi_libdir}/../include" NO_DEFAULT_PATH)
+    endif()
     if(RCCL_INCLUDE_DIR AND RCCL_LIBRARY)
-        set(HAVE_RCCL ON CACHE BOOL "RCCL library found")
+        set(HAVE_RCCL ON CACHE BOOL "Canonical RCCL library found" FORCE)
+        if(NOT RCCL_FINAL_ALLOCATION_REPORT)
+            if(EXISTS "${_rccl_abi_libdir}/llaminar-final-allocation.json")
+                set(_rccl_proof_dir "${_rccl_abi_libdir}")
+                set(RCCL_FINAL_ALLOCATION_REPORT "${_rccl_proof_dir}/llaminar-final-allocation.json")
+                set(RCCL_FINAL_ALLOCATION_RECEIPT "${_rccl_proof_dir}/.llaminar-rccl-commit")
+            else()
+                set(_rccl_proof_dir "${_rccl_abi_libdir}/../share/llaminar-rccl")
+                set(RCCL_FINAL_ALLOCATION_REPORT "${_rccl_proof_dir}/final-allocation.json")
+                set(RCCL_FINAL_ALLOCATION_RECEIPT "${_rccl_proof_dir}/build.txt")
+            endif()
+        endif()
+        llaminar_verify_collective(rccl "${RCCL_LIBRARY}"
+            "${RCCL_FINAL_ALLOCATION_REPORT}" "${RCCL_FINAL_ALLOCATION_RECEIPT}")
+        # This is the actual configured RCCL compilation header, not a runtime search.
+        find_file(_rccl_abi_header NAMES rccl/rccl.h rccl.h
+            HINTS "${RCCL_INCLUDE_DIR}" NO_DEFAULT_PATH NO_CACHE)
+        if(NOT _rccl_abi_header)
+            message(FATAL_ERROR "Configured RCCL dependency has no selected rccl.h: ${RCCL_INCLUDE_DIR}")
+        endif()
+        target_sources(rocm_backend PRIVATE collective/backends/RCCLHeaderABIContract.cpp)
+        set_property(SOURCE collective/backends/RCCLHeaderABIContract.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS "LLAMINAR_RCCL_ABI_HEADER=\"${_rccl_abi_header}\"" "__HIP_PLATFORM_AMD__=1")
         add_compile_definitions(HAVE_RCCL)
 
         # Dynamic loading isolates RCCL's NCCL-named symbols, but must not
@@ -1019,25 +1421,10 @@ if(HAVE_ROCM)
         set_property(SOURCE collective/backends/RCCLDynamicLoader.cpp APPEND
             PROPERTY COMPILE_DEFINITIONS "LLAMINAR_RCCL_LIBRARY_PATH=\"${RCCL_LIBRARY}\"")
         
-        # Check if we're using our local build or system RCCL
-        string(FIND "${RCCL_LIBRARY}" "${RCCL_BUILD_DIR}" RCCL_IS_LOCAL)
-        if(NOT RCCL_IS_LOCAL EQUAL -1)
-            message(STATUS "V2: RCCL found (locally built for ${RCCL_GPU_TARGETS})")
-        else()
-            message(STATUS "V2: RCCL found (system)")
-            message(WARNING "V2: Using system RCCL - may have broken GPU binaries for gfx906")
-        endif()
-        message(STATUS "V2:   Include: ${RCCL_INCLUDE_DIR}")
-        message(STATUS "V2:   Library: ${RCCL_LIBRARY}")
+        message(STATUS "V2: Canonical RCCL: ${RCCL_LIBRARY} (headers: ${RCCL_INCLUDE_DIR})")
     else()
-        set(HAVE_RCCL OFF CACHE BOOL "RCCL library not found")
-        message(WARNING "V2: RCCL not found - RCCLBackend will be disabled")
-        if(NOT RCCL_INCLUDE_DIR)
-            message(WARNING "V2:   rccl.h not found in standard paths")
-        endif()
-        if(NOT RCCL_LIBRARY)
-            message(WARNING "V2:   librccl.so not found in standard paths")
-        endif()
+        message(FATAL_ERROR "ROCm requires the canonical patched RCCL library and its headers. "
+            "Set LLAMINAR_BUILD_RCCL_FROM_SOURCE=ON or select a completed canonical installation.")
     endif()
 endif()
 
@@ -1061,8 +1448,6 @@ if(USE_ONEDNN)
     find_package(Git REQUIRED)
 
     # First, ensure OneDNN exists in external/ and is on the expected revision
-    # Note: Repository root is two levels up from src/v2
-    get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
     set(ONEDNN_EXTERNAL_DIR "${REPO_ROOT}/external/onednn")
     set(ONEDNN_SOURCE_REF_FILE "${ONEDNN_EXTERNAL_DIR}/.llaminar-onednn-source-ref")
     set(ONEDNN_GIT_URL "https://github.com/uxlfoundation/oneDNN.git")
@@ -1077,19 +1462,12 @@ if(USE_ONEDNN)
         file(MAKE_DIRECTORY ${REPO_ROOT}/external)
     endif()
 
-    # If an existing checkout points at the wrong remote (e.g. the old
-    # dbsanfte/oneDNN fork), wipe it so we re-clone the pinned upstream tag.
+    include("${REPO_ROOT}/cmake/OneDNNBuild.cmake")
+    # A failed Git probe is not evidence of a different origin. Neither case
+    # authorizes deleting an existing checkout (and its resumable build work).
     if(EXISTS "${ONEDNN_EXTERNAL_DIR}/.git")
-        execute_process(
-            COMMAND ${GIT_EXECUTABLE} -C ${ONEDNN_EXTERNAL_DIR} remote get-url origin
-            OUTPUT_VARIABLE _ONEDNN_EXISTING_URL
-            ERROR_QUIET
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-        )
-        if(NOT _ONEDNN_EXISTING_URL STREQUAL ONEDNN_GIT_URL)
-            message(STATUS "V2: OneDNN at ${ONEDNN_EXTERNAL_DIR} points at '${_ONEDNN_EXISTING_URL}', expected '${ONEDNN_GIT_URL}'; re-cloning")
-            file(REMOVE_RECURSE "${ONEDNN_EXTERNAL_DIR}")
-        endif()
+        llaminar_require_onednn_origin("${GIT_EXECUTABLE}"
+            "${ONEDNN_EXTERNAL_DIR}" "${ONEDNN_GIT_URL}")
     endif()
 
     if(NOT EXISTS "${ONEDNN_EXTERNAL_DIR}")
@@ -1134,120 +1512,21 @@ if(USE_ONEDNN)
         file(READ "${ONEDNN_SOURCE_REF_FILE}" ONEDNN_COMMIT_RAW)
         string(STRIP "${ONEDNN_COMMIT_RAW}" ONEDNN_COMMIT)
     else()
-        set(ONEDNN_COMMIT "${ONEDNN_GIT_REF}")
-        message(STATUS "V2: OneDNN source is not a git checkout and has no ref marker; using ${ONEDNN_COMMIT} for cache validation")
+        message(FATAL_ERROR "V2: OneDNN source has neither Git identity nor the required archive ref marker: ${ONEDNN_EXTERNAL_DIR}")
     endif()
 
-    # Keep one installed oneDNN tree per compiled ISA. AVX512 binaries are
-    # intentionally also exercised with AVX2 runtime dispatch by the CPU
-    # NativeVNNI trainer, while AVX2-only release artifacts remain separately
-    # runnable. A shared `build/` directory made configuring either tree erase
-    # and relink the other, invalidating both evidence provenance and Docker's
-    # dual-runtime image build.
-    string(TOLOWER "${LLAMINAR_CPU_ISA_UPPER}" ONEDNN_ISA_SUFFIX)
-    set(ONEDNN_BUILD_DIR "${ONEDNN_EXTERNAL_DIR}/build-${ONEDNN_ISA_SUFFIX}")
-    set(ONEDNN_VERSION_FILE "${ONEDNN_BUILD_DIR}/.llaminar-onednn-commit")
-    set(ONEDNN_CACHE_KEY "${ONEDNN_COMMIT};isa=${LLAMINAR_CPU_ISA_UPPER}")
-
-    set(ONEDNN_BUILD_COMMIT "missing")
-    if(EXISTS "${ONEDNN_VERSION_FILE}")
-        file(READ "${ONEDNN_VERSION_FILE}" ONEDNN_BUILD_COMMIT_RAW)
-        string(STRIP "${ONEDNN_BUILD_COMMIT_RAW}" ONEDNN_BUILD_COMMIT)
-    endif()
-
-    if(EXISTS "${ONEDNN_BUILD_DIR}" AND NOT ONEDNN_BUILD_COMMIT STREQUAL ONEDNN_CACHE_KEY)
-        message(STATUS
-            "V2: OneDNN build cache (${ONEDNN_BUILD_COMMIT}) is stale vs ${ONEDNN_CACHE_KEY}, rebuilding...")
-        file(REMOVE_RECURSE "${ONEDNN_BUILD_DIR}")
-    endif()
-
-    if(NOT EXISTS "${ONEDNN_BUILD_DIR}/include/oneapi/dnnl/dnnl.hpp")
-        message(STATUS "V2: Building OneDNN (${ONEDNN_GIT_URL}@${ONEDNN_GIT_REF} @ ${ONEDNN_COMMIT}) from source...")
-
-        # Configure OneDNN
-        execute_process(
-            COMMAND ${CMAKE_COMMAND} -B ${ONEDNN_BUILD_DIR} -S ${ONEDNN_EXTERNAL_DIR}
-                    -DCMAKE_BUILD_TYPE=Release
-                    -DCMAKE_INSTALL_PREFIX=${ONEDNN_BUILD_DIR}
-                    -DDNNL_CPU_RUNTIME=OMP
-                    -DDNNL_BUILD_TESTS=OFF
-                    -DDNNL_BUILD_EXAMPLES=OFF
-                    -DDNNL_EXPERIMENTAL_UKERNEL=ON
-                    "-DCMAKE_CXX_FLAGS=${LLAMINAR_CPU_COMPILE_FLAGS}"
-                    "-DCMAKE_C_FLAGS=${LLAMINAR_CPU_COMPILE_FLAGS}"
-            RESULT_VARIABLE ONEDNN_CONFIG_RESULT
-            OUTPUT_VARIABLE ONEDNN_CONFIG_OUTPUT
-            ERROR_VARIABLE ONEDNN_CONFIG_ERROR
-        )
-
-        if(NOT ONEDNN_CONFIG_RESULT EQUAL 0)
-            message(FATAL_ERROR "V2: Failed to configure OneDNN: ${ONEDNN_CONFIG_ERROR}")
-        endif()
-
-        # Build OneDNN
-        execute_process(
-            COMMAND ${CMAKE_COMMAND} --build ${ONEDNN_BUILD_DIR} --parallel --target install
-            RESULT_VARIABLE ONEDNN_BUILD_RESULT
-            OUTPUT_VARIABLE ONEDNN_BUILD_OUTPUT
-            ERROR_VARIABLE ONEDNN_BUILD_ERROR
-        )
-
-        if(NOT ONEDNN_BUILD_RESULT EQUAL 0)
-            message(FATAL_ERROR "V2: Failed to build OneDNN: ${ONEDNN_BUILD_ERROR}")
-        endif()
-
-        file(WRITE "${ONEDNN_VERSION_FILE}" "${ONEDNN_CACHE_KEY}\n")
-
-        message(STATUS "V2: OneDNN built and installed to ${ONEDNN_BUILD_DIR}")
-    else()
-        message(STATUS "V2: OneDNN already built in ${ONEDNN_BUILD_DIR}")
-    endif()
-    
-    # Look for OneDNN in standard locations + our build dir
-    set(ONEDNN_SEARCH_PATHS
-        "${ONEDNN_BUILD_DIR}"           # Our freshly built version (highest priority)
-        "/opt/onednn"
-        "/usr/local"
-        "/usr"
-        "$ENV{HOME}/onednn"
-    )
-    
-    set(ONEDNN_FOUND FALSE)
-    # find_library() stores results in the CMake cache. Clear the previous ISA
-    # tree before searching so an existing build directory cannot retain a
-    # link to the mutable legacy external/onednn/build installation.
-    unset(ONEDNN_LIB CACHE)
-    unset(ONEDNN_LIB)
-    foreach(SEARCH_PATH ${ONEDNN_SEARCH_PATHS})
-        if(EXISTS "${SEARCH_PATH}/include/oneapi/dnnl/dnnl.hpp")
-            set(ONEDNN_ROOT "${SEARCH_PATH}")
-            set(ONEDNN_INCLUDE_DIR "${SEARCH_PATH}/include")
-            set(ONEDNN_FOUND TRUE)
-            
-            # Look for library
-            find_library(ONEDNN_LIB
-                NAMES dnnl
-                PATHS "${SEARCH_PATH}/lib" "${SEARCH_PATH}/lib64"
-                NO_DEFAULT_PATH
-            )
-            
-            if(ONEDNN_LIB)
-                message(STATUS "V2: OneDNN found at ${ONEDNN_ROOT}")
-                message(STATUS "V2: OneDNN include: ${ONEDNN_INCLUDE_DIR}")
-                message(STATUS "V2: OneDNN library: ${ONEDNN_LIB}")
-                message(STATUS "V2: OneDNN provides: INT8 s8s8s32, BF16 bf16bf16f32 matmul")
-                add_compile_definitions(HAVE_ONEDNN)
-                break()
-            endif()
-        endif()
-    endforeach()
-    
-    if(NOT ONEDNN_FOUND)
-        message(WARNING "V2: OneDNN build failed or library not found - INT8/BF16 GEMM will use fallback paths")
-        message(WARNING "V2: INT8: Falls back to AVX512-VNNI or scalar")
-        message(WARNING "V2: BF16: Falls back to FP32 expansion")
-        set(USE_ONEDNN OFF)
-    endif()
+    # One owner separates configured-object reuse from completed installation.
+    # Failed builds retain their authenticated objects; they never publish an
+    # install receipt or silently substitute a system library/another route.
+    llaminar_prepare_onednn("${ONEDNN_EXTERNAL_DIR}" "${ONEDNN_COMMIT}"
+        ONEDNN_BUILD_DIR ONEDNN_LIB)
+    set(ONEDNN_ROOT "${ONEDNN_BUILD_DIR}")
+    set(ONEDNN_INCLUDE_DIR "${ONEDNN_BUILD_DIR}/include")
+    # The owner returns an exact manifested library. A second name-based
+    # search could otherwise select an unlisted lib/ shadow over lib64/.
+    set(ONEDNN_FOUND TRUE)
+    add_compile_definitions(HAVE_ONEDNN)
+    message(STATUS "V2: Authenticated OneDNN library: ${ONEDNN_LIB}")
 endif()
 
 # Find Python3 for code generation scripts
@@ -1279,6 +1558,50 @@ message(STATUS "V2: BLAS backend: OneDNN")
 # FTXUI Integration (for interactive chat UI)
 # =============================================================================
 include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+# Pinned Unicode regex support for model-declared byte-BPE boundaries. Keep the
+# dependency static and private to this small target: serving needs no new DSO,
+# and PCRE2 headers/options must not leak into the inference core's compile ABI.
+FetchContent_Declare(pcre2
+    URL https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.gz
+    URL_HASH SHA256=929f0b20e62879252a15886b06c89f1edef61a363cbd5826fb041080a5e557ae
+)
+FetchContent_Declare(utf8proc
+    URL https://github.com/JuliaStrings/utf8proc/archive/refs/tags/v2.11.3.tar.gz
+    URL_HASH SHA256=abfed50b6d4da51345713661370290f4f4747263ee73dc90356299dfc7990c78
+)
+function(llaminar_configure_pre_tokenizer)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_STATIC_LIBS ON)
+    set(PCRE2_BUILD_PCRE2_8 ON)
+    set(PCRE2_BUILD_PCRE2_16 OFF)
+    set(PCRE2_BUILD_PCRE2_32 OFF)
+    set(PCRE2_STATIC_PIC ON)
+    set(PCRE2_SUPPORT_UNICODE ON)
+    set(PCRE2_SUPPORT_JIT OFF)
+    set(PCRE2_BUILD_PCRE2GREP OFF)
+    set(PCRE2_BUILD_TESTS OFF)
+    # pcre2 10.49 probes the compiler's __CET__ default (INTEL_CET_ENABLED) and
+    # then appends -mshstk to its C flags. -mshstk only enables shadow-stack
+    # intrinsics, which only its sljit JIT uses, and the JIT is disabled above.
+    # Pre-answering the probe keeps pcre2 inside the canonical CPU envelope
+    # (V2_Integration_CPUHostCompileContract). The compiler's own CET
+    # instrumentation (-fcf-protection, __CET__) is unchanged.
+    set(INTEL_CET_ENABLED OFF)
+    FetchContent_MakeAvailable(pcre2)
+    set(UTF8PROC_ENABLE_TESTING OFF CACHE BOOL "Disable utf8proc upstream test downloads" FORCE)
+    set(UTF8PROC_INSTALL OFF CACHE BOOL "Keep utf8proc private to the tokenizer" FORCE)
+    FetchContent_MakeAvailable(utf8proc)
+    set_target_properties(utf8proc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_library(llaminar2_text_pre_tokenizer STATIC utils/TextPreTokenizer.cpp)
+    set_target_properties(llaminar2_text_pre_tokenizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_features(llaminar2_text_pre_tokenizer PRIVATE cxx_std_23)
+    target_link_libraries(llaminar2_text_pre_tokenizer PRIVATE pcre2-8-static utf8proc)
+endfunction()
+llaminar_configure_pre_tokenizer()
+
 FetchContent_Declare(ftxui
     GIT_REPOSITORY https://github.com/ArthurSonzogni/ftxui
     GIT_TAG v5.0.0
@@ -1335,6 +1658,11 @@ set(LLAMINAR2_CORE_LIBRARY_TYPE STATIC)
 if(LLAMINAR_SHARED_CORE)
     set(LLAMINAR2_CORE_LIBRARY_TYPE SHARED)
 endif()
+# The ordered-partition plan reporters are one object shared by the core and
+# every core-free consumer of their header. Created here, beside the core, it
+# inherits the core's complete compile flags; the core links it below.
+set(LLAMINAR_NATIVE_PARTITION_PLAN_FLAGS_TARGET llaminar2_core)
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/NativePartitionPlan.cmake")
 add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Interfaces
     interfaces/IMPIContext.cpp
@@ -1343,13 +1671,25 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     backends/HardwareInventory.cpp
     backends/CPUCacheInventory.cpp
     backends/CPUExecutionGeometry.cpp
+    backends/NativeGraphDependencyReduction.cpp
     kernels/cpu/gemm/CPUProjectionWorkspaceContract.cpp
+    kernels/cpu/gemm/CPUNativeX86PackedPrefill.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedDecodePolicyLookup.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedVerifierPolicyLookup.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedStandaloneMoE.cpp
+    kernels/cpu/gemm/CPUNativeQuantisedGroupedMoE.cpp
     backends/InventoryPrinter.cpp
     backends/PCIeEnumeration.cpp
     backends/BackendManager.cpp
     backends/CPUBackend.cpp
     # GPUDeviceContextPool is backend-agnostic (uses factory functions registered by cuda_backend/rocm_backend)
     backends/GPUDeviceContextPool.cpp
+    backends/PreparedGPUWorkerThread.cpp
+    backends/NativeContextOpaqueContract.cpp
+    backends/NativeContextPreparation.cpp
+    backends/NativeContextRetirement.cpp
+    backends/GPUDeviceProcessLifetime.cpp
     # GPUDeviceWorker is backend-agnostic (uses forward-declared cuda_worker/rocm_worker namespaces)
     backends/GPUDeviceWorker.cpp
     # Execution framework (hierarchical work distribution)
@@ -1359,6 +1699,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/ComputeStageBase.cpp
     execution/compute_stages/ComputeStageFactory.cpp
     # Individual stages in compute_stages/stages/
+    execution/compute_stages/ProjectionRowWorkBinding.cpp
     execution/compute_stages/stages/GEMMStage.cpp
     execution/compute_stages/stages/FusedQKVGEMMStage.cpp
     execution/compute_stages/stages/FusedGateUpGEMMStage.cpp
@@ -1374,6 +1715,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/SendActivationsStage.cpp
     execution/compute_stages/stages/ReceiveActivationsStage.cpp
     execution/compute_stages/stages/MoEExpertComputeStage.cpp
+    execution/compute_stages/stages/MoEExpertComputeStagePrefill.cpp
+    execution/compute_stages/stages/MoEExpertComputeStageOverlay.cpp
+    execution/compute_stages/stages/MoEIntermediateShardPipeline.cpp
+    execution/compute_stages/stages/MoECPUExpertShardRouteStage.cpp
     execution/compute_stages/stages/MoEOverlayPinnedRouteEvidenceViews.cpp
     execution/compute_stages/stages/MoEExpertDispatchStage.cpp
     execution/compute_stages/stages/MoEOverlayTicketPublishStage.cpp
@@ -1391,10 +1736,43 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/AttentionOutputGateStage.cpp
     execution/compute_stages/stages/GatedRMSNormStage.cpp
     execution/compute_stages/stages/GDNProjectionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedGDNPreAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierHCHeadStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmGroupedVerifierMTPInputMixStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmPrefillQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCPUMegakernelStages.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAQSAAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAPrefillQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierGDNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierQSAStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierHCHeadStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAGroupedVerifierMTPInputMixStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedCUDAMappedGroupedVerifierHCFFNStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedROCmQSAAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCStage.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCROCmBridge.cpp
+    execution/compute_stages/stages/qwen4exp/RetainedPrefillSPHCCUDABridge.cpp
+    execution/compute_stages/stages/qwen4exp/TPSequenceParallelHCCollectiveStages.cpp
     execution/compute_stages/stages/ShortConv1dStage.cpp
     execution/compute_stages/stages/GDNRecurrenceStage.cpp
     execution/compute_stages/stages/GDNLiveStateAllGatherStage.cpp
     execution/compute_stages/stages/TPKVCacheStateAllGatherStage.cpp
+    execution/compute_stages/stages/NativeAllGatherStage.cpp
+    execution/compute_stages/stages/NativeVocabularyAllGatherStage.cpp
+    execution/compute_stages/stages/ShardLocalArgmaxStage.cpp
+    execution/compute_stages/stages/TPColumnReduceScatterStage.cpp
+    execution/compute_stages/stages/MoEProjectionPipeline.cpp
+    execution/compute_stages/stages/MoERoutingPipeline.cpp
+    kernels/common/CapturedVerifierExtent.cpp
+    kernels/common/VerifierProjectionBundle.cpp
+    kernels/common/VerifierGDNBundle.cpp
+    kernels/common/ColumnShardAssemblyKernels.cpp
+    kernels/common/SharedExpertColumnGateKernels.cpp
     execution/compute_stages/stages/QGateSplitStage.cpp
     execution/compute_stages/stages/MTPConcatStage.cpp
     execution/compute_stages/stages/MTPDraftTokenPublicationStage.cpp
@@ -1403,7 +1781,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/MTPVerifierPreparationStage.cpp
     execution/compute_stages/stages/PrefillChunkMaterializationStage.cpp
     execution/compute_stages/stages/MTPVerifierOutcomeStage.cpp
-    execution/compute_stages/stages/MTPStochasticSerialOutcomeStage.cpp
+    execution/compute_stages/stages/MTPStochasticOutcomeStage.cpp
     execution/compute_stages/stages/MTPStochasticTargetDistributionStage.cpp
     execution/compute_stages/stages/OrdinaryGenerationSamplingStage.cpp
     execution/compute_stages/stages/DecodePositionSnapshotStage.cpp
@@ -1419,6 +1797,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/DecodeExpertHistogram.cpp
     execution/moe/NativeMoEMovementArchive.cpp
     execution/moe/MoERoutedExpertPlacementPlanner.cpp
+    execution/moe/MoERoutedExpertStartupSeeding.cpp
     execution/moe/MoEOverlayEconomyProfileComposer.cpp
     execution/moe/MoEOverlayEconomyCalibrationPlanner.cpp
     execution/moe/MoEOverlayCPUServiceMeasurement.cpp
@@ -1430,12 +1809,16 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayMigrationMeasurementLedger.cpp
     execution/moe/MoEOverlayMigrationMeasurementExchange.cpp
     execution/moe/MoEOverlayCapacityResolver.cpp
+    execution/moe/MoEProjectionArenaGeometry.cpp
+    execution/moe/MoEProjectionRuntimeBinding.cpp
     execution/moe/MoEOverlayCapacityAdmission.cpp
     execution/moe/MoEOverlayActivationChannelPlan.cpp
     execution/moe/MoEOverlayLocalCapacityPlanner.cpp
     execution/moe/MoEOverlayHostDemandMemoryPlan.cpp
     execution/moe/MoEExpertOverlayAuthorityPlan.cpp
+    execution/moe/MoEOptimizationMovementEndpoint.cpp
     execution/moe/MoEOptimizationMovementTopology.cpp
+    execution/moe/MoEOptimizationPipeline.cpp
     execution/moe/MoEExpertOwnerMap.cpp
     execution/moe/MoEOverlayDevicePlacementPolicy.cpp
     execution/moe/MoEOverlayDeviceControllerProtocol.cpp
@@ -1450,6 +1833,12 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayHostAuthorityDeviceBankPublisher.cpp
     execution/moe/MoEOverlayDeviceControllerGraphService.cpp
     execution/moe/MoEOverlayResidencyAuthority.cpp
+    execution/moe/MoEOverlayResidencyAuthorityPlanning.cpp
+    execution/moe/MoEOverlayCPUHostMaintenance.cpp
+    execution/moe/MoEOverlayResidencySetup.cpp
+    execution/moe/MoEPipelinePreparedPlan.cpp
+    execution/runner/PreparedWeightAuthorityIdentity.cpp
+    execution/moe/MoEOverlayPipelineStageBinding.cpp
     execution/moe/DeviceMoEOverlayEpochArena.cpp
     execution/moe/MoEOverlayDeviceEpochProtocol.cpp
     execution/moe/MoEOverlayDistributedResidencyProtocol.cpp
@@ -1463,6 +1852,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayTierMigrationTransport.cpp
     execution/moe/MoEOverlayParticipantMigration.cpp
     execution/moe/MoEOverlayPhysicalResidencyFabric.cpp
+    execution/moe/MoEOverlayPhysicalResidencyFabricOperations.cpp
     execution/moe/CpuExpertSlotPool.cpp
     execution/moe/MoEOverlayPreparedWeightSource.cpp
     execution/moe/ExpertTierWeightStream.cpp
@@ -1474,15 +1864,20 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEExpertOverlayExecutionPlan.cpp
     execution/moe/MoEGraphRoleRunner.cpp
     execution/moe/MoEOverlayParticipantGraphRunner.cpp
+    execution/moe/MoEOverlayParticipantGraphRunnerExecution.cpp
     execution/moe/MoEExpertOverlayPreparationPlan.cpp
+    execution/moe/ExpertShardSourceSelection.cpp
+    execution/moe/MoEOverlayNoPeerResidency.cpp
     execution/moe/MoEExpertOverlayProfiler.cpp
     execution/moe/MoEExpertOverlayRuntimePlan.cpp
     execution/moe/MoEOverlayInferenceTransaction.cpp
     execution/moe/MoEOverlayInferenceTransactionService.cpp
     execution/moe/MoEOverlayActivationEpochProtocol.cpp
+    execution/moe/CPUExpertShardRouteCompletion.cpp
     execution/moe/MoEOverlayRetainedActivationTransaction.cpp
     execution/moe/MoEOverlayRetainedParentComposer.cpp
     execution/moe/MoEOverlayRankBatchTransport.cpp
+    execution/moe/MoEOverlayRankBatchPreparation.cpp
     execution/moe/MoEOverlayNodeLocalRankBatchTransport.cpp
     execution/moe/MoEOverlayNodeLocalRouteExchange.cpp
     execution/moe/MoEOverlaySparseCollective.cpp
@@ -1490,6 +1885,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/SocketAwareRebalancer.cpp
     execution/moe/MoERebalanceController.cpp
     execution/moe/MoERuntimeTable.cpp
+    execution/moe/MoEIntermediateShardArenaGeometry.cpp
+    execution/moe/MoEIntermediateShardRuntimeBinding.cpp
     execution/moe/DeviceMoERebalanceWorkspaceContract.cpp
     execution/moe/DeviceMoETransferSlotDirectory.cpp
     execution/moe/GpuExpertSlotPool.cpp
@@ -1503,14 +1900,18 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/BlockHash.cpp
     execution/prefix_cache/DeviceHotPrefixStorageBackend.cpp
     execution/prefix_cache/DiskPrefixStorageBackend.cpp
+    execution/prefix_cache/PrefixArchivePersistence.cpp
     execution/prefix_cache/PrefixCacheCoordinator.cpp
+    execution/prefix_cache/PrefixRestoreMetadata.cpp
     execution/prefix_cache/PrefixCacheFingerprint.cpp
     execution/prefix_cache/PrefixCacheKey.cpp
     execution/prefix_cache/PrefixPayloadLayout.cpp
     execution/prefix_cache/PrefixCacheStateProbe.cpp
     execution/prefix_cache/PrefixStateSnapshot.cpp
     execution/prefix_cache/PrefixStateCache.cpp
+    execution/prefix_cache/PrefixCacheShutdown.cpp
     execution/prefix_cache/PrefixStorageBackend.cpp
+    execution/prefix_cache/PrefixHostArena.cpp
     execution/prefix_cache/RamPrefixStorageBackend.cpp
     execution/mtp/MTPDecodeCatchup.cpp
     execution/mtp/MTPDepthController.cpp
@@ -1523,6 +1924,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/mtp/MTPSpecStatePublisher.cpp
     execution/mtp/MTPSpecTransactionDriver.cpp
     execution/mtp/MTPSpecDecodeTransaction.cpp
+    execution/mtp/MTPPromptSuffixAutomaton.cpp
     execution/mtp/MTPRejectionSampler.cpp
     execution/mtp/MTPWeightManifest.cpp
     execution/runner/MTPVerifierForwardExecutor.cpp
@@ -1535,12 +1937,19 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/compute_stages/stages/HiddenStateRowsSelectStage.cpp
     execution/compute_stages/stages/LMHeadStage.cpp
     execution/local_execution/graph/DeviceGraphCaptureController.cpp
+    execution/local_execution/graph/DeviceGraphCaptureControllerPhases.cpp
     execution/local_execution/graph/ComputeGraph.cpp
+    execution/local_execution/graph/GraphComposer.cpp
+    execution/local_execution/graph/HeterogeneousOverlaySection.cpp
+    execution/local_execution/graph/LocalMegakernelLowering.cpp
     execution/local_execution/graph/DeviceExecutionTimeline.cpp
     execution/local_execution/graph/StageVerifier.cpp
     execution/local_execution/graph/DeviceGraphExecutor.cpp
     execution/local_execution/graph/DeviceGraphExecutor_GraphCapture.cpp
     execution/local_execution/graph/RetainedParentTicketServiceWorker.cpp
+    execution/local_execution/graph/RetainedHostServiceProgram.cpp
+    execution/local_execution/graph/RetainedHostServiceDeclarations.cpp
+    execution/moe/MoEOverlayHostServiceContract.cpp
     execution/local_execution/graph/StageTimeline.cpp
     execution/local_execution/device/DomainAwareBufferManager.cpp
     execution/local_execution/graph/GraphResolver.cpp
@@ -1549,26 +1958,54 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/model/LayerExecutor.cpp
     execution/local_execution/model/ModelExecutor.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPCommit.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorLiveState.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixCache.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorPrefixRestore.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDiagnostics.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorOverlay.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorRuntime.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorPLE.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMovement.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorGeneration.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorServingGraphFamily.cpp
+    execution/local_execution/orchestrators/MTPGraphPolicyScopes.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPPublication.cpp
     execution/local_execution/orchestrators/PipelineDeviceGeneration.cpp
     execution/local_execution/orchestrators/PipelineMTPDeviceGeneration.cpp
     execution/local_execution/orchestrators/PipelineForwardGraphEdges.cpp
     execution/local_execution/orchestrators/PipelineActivationExchange.cpp
+    execution/local_execution/orchestrators/PipelineNativeByteChannel.cpp
+    execution/local_execution/orchestrators/Qwen4ExpFixedHeadPipelinePort.cpp
+    execution/local_execution/orchestrators/PipelineMaintenanceAdmission.cpp
     execution/local_execution/orchestrators/PipelineMetadataExchange.cpp
     execution/local_execution/orchestrators/MultiDomainOrchestrator.cpp
     execution/local_execution/orchestrators/LogitsGatherer.cpp
     execution/local_execution/orchestrators/DeviceSampler.cpp
+    execution/sampling/DistributedStochasticSampler.cpp
     execution/local_execution/orchestrators/RankOrchestrator.cpp
+    execution/local_execution/orchestrators/RankOrchestratorForward.cpp
+    execution/local_execution/orchestrators/RankOrchestratorMTP.cpp
+    execution/local_execution/orchestrators/RankOrchestratorOverlay.cpp
+    execution/local_execution/orchestrators/RankOrchestratorMovement.cpp
+    execution/local_execution/orchestrators/RankOrchestratorConfig.cpp
     execution/local_execution/model/HeterogeneousLayerExecutor.cpp
     execution/local_execution/coherence/CrossDomainTransfer.cpp
     execution/config/HybridPrecisionConfig.cpp
     execution/config/InferenceMode.cpp
     execution/local_execution/device/DeviceWorkspaceManager.cpp
+    execution/local_execution/device/WorkspaceDescriptor.cpp
     execution/local_execution/device/WorkspaceAllocator.cpp
     # Unified transfer engine (explicit coherence state machine + centralized data movement)
     transfer/TransferEngine.cpp
+    transfer/PreparedDevicePeerCopy.cpp
+    transfer/ImmutableNativeDeviceStorage.cpp
     transfer/CapturedTransferChannel.cpp
     transfer/MappedTransferProgressEpoch.cpp
     # Tensor parallelism configuration (proportional sharding for heterogeneous TP)
@@ -1615,22 +2052,41 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Memory planning (pre-flight VRAM/RAM budget estimation)
     planning/ClusterInventoryGatherer.cpp
     planning/ModelMemoryProfile.cpp
+    planning/PreparedWeightPhysicalUses.cpp
     planning/WeightMemoryEstimator.cpp
     planning/WeightShardGeometry.cpp
     planning/PlanningForwardWeightWork.cpp
+    planning/PlanningImmutableLookupWork.cpp
     planning/PlanningForwardStateWork.cpp
     planning/KVCacheMemoryEstimator.cpp
     planning/PersistentStateMemoryEstimator.cpp
     planning/ActivationMemoryEstimator.cpp
     planning/WorkspaceMemoryEstimator.cpp
+    backends/NativeAuxiliaryResourceCatalog.cpp
+    backends/NativeOrderingEventBudgetProjection.cpp
+    backends/NativeOrderingEventGroup.cpp
+    backends/ReadAheadNativeResourceFamily.cpp
+    backends/ReadAheadNativeParentTerminal.cpp
+    backends/PooledRemoteGraphProgram.cpp
+    backends/GPUFlatGraphStructure.cpp
+    backends/RetainedParticipantGraphExecutable.cpp
     planning/PhysicalMemoryAuthority.cpp
     planning/MemoryPlanner.cpp
+    planning/ImmutableRowTablePlacementPlanner.cpp
+    planning/ImmutableRowTableAdmissionWire.cpp
     planning/PipelineTransferMemory.cpp
     planning/RankMemoryPlanInputs.cpp
     planning/MoEOverlayPlanningInputs.cpp
     planning/MoEOverlayMemoryPlanInputs.cpp
+    planning/MoEPipelineMemoryAdmission.cpp
+    planning/OriginalRankCapacityExchange.cpp
     planning/PlanningModelMetadata.cpp
+    planning/PlanningAdmissionPreparation.cpp
+    planning/PlanningMemoryQuoteReuse.cpp
     planning/PlanningPublication.cpp
+    collective/backends/CollectiveProviderPreload.cpp
+    planning/PlanningHostServiceEvidence.cpp
+    planning/PlanningNativeContextEvidence.cpp
     planning/ResolvedRankOrchestration.cpp
     planning/AutomaticOrchestrationCandidates.cpp
     planning/OrchestrationCandidateAdmission.cpp
@@ -1638,11 +2094,15 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/AutomaticPlanningStartup.cpp
     planning/OrchestrationPerformanceEvidence.cpp
     planning/PlanningExecutionMeasurement.cpp
+    planning/PlanningGPUClockBuffer.cpp
     planning/PlanningMemoryBandwidthMeasurement.cpp
     planning/PlanningProjectionMeasurement.cpp
     planning/PlanningLocalTPMeasurement.cpp
+    planning/PlanningInterconnectCostMatrix.cpp
+    planning/PlanningPCIeCommunicationCost.cpp
     planning/PlanningCPUExpertMeasurement.cpp
     planning/PlanningGPUExpertMeasurement.cpp
+    planning/PlanningGPUCohortServiceMeasurement.cpp
     planning/PlanningModelSample.cpp
     planning/PlanningExpertSample.cpp
     planning/PlanningMatrixSample.cpp
@@ -1653,6 +2113,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     planning/PlanningWeightServiceModel.cpp
     planning/PlanningRequestCostModel.cpp
     kernels/cpu/gemm/CPUWeightPreparationMemory.cpp
+    kernels/cpu/gemm/CPUWeightPreparationGeometry.cpp
+    kernels/cpu/gemm/CPUPreparedWeightWriter.cpp
     planning/PlanningMPITransferMeasurement.cpp
     planning/ExecutionRankMembership.cpp
     utils/MPIContext.cpp
@@ -1672,6 +2134,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/ChatTemplateResolver.cpp
     app/MPIBootstrapPhase.cpp
     app/MPIShutdown.cpp
+    collective/NativeCPUCollectiveProgram.cpp
     app/MPIProcessSession.cpp
     app/RuntimeInitPhase.cpp
     # Subcommands
@@ -1688,17 +2151,31 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     app/modes/BenchmarkMode.cpp
     app/modes/ServerMode.cpp
     app/modes/ChatCompletionHandler.cpp
+    app/modes/HttpRuntimeStats.cpp
+    app/modes/HttpProcessStats.cpp
+    app/modes/HttpPrefixCacheStats.cpp
     app/modes/CompletionMode.cpp
     loaders/ModelLoader.cpp
+    loaders/ImmutableRowTable.cpp
+    loaders/CpuAdaptiveImmutableRowCache.cpp
+    loaders/HostImmutableRowProvider.cpp
+    loaders/ImmutableRowTablePolicy.cpp
+    loaders/ImmutableRowTableExtent.cpp
+    loaders/ImmutableRowTableLayoutGeometry.cpp
+    loaders/ResolvedImmutableRowTablePlacement.cpp
+    loaders/ResidentImmutableRowTable.cpp
     loaders/ModelContext.cpp
+    models/ModelGenerationPolicy.cpp
     loaders/ModelContextConfig.cpp
     loaders/WeightManager.cpp
+    loaders/WeightManagerPreloadAndShard.cpp
     loaders/PreparedOverlaySourceRetirement.cpp
     loaders/WeightSlicer.cpp
     loaders/WeightPlacementMap.cpp
     loaders/DeviceOrchestrator.cpp
     loaders/LayerWeightStreamer.cpp
     loaders/WeightStreamerFactory.cpp
+    loaders/PreparedWeightIdentityContract.cpp
     loaders/PreparedWeightStore.cpp
     loaders/WeightLoadProgressAggregator.cpp
     loaders/WeightLifecycleTrace.cpp
@@ -1718,6 +2195,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Qwen2 model and graph configuration
     models/ModelRegistrations.cpp
     models/qwen/QwenGraphBase.cpp
+    models/qwen/QwenGraphBaseResidual.cpp
     models/qwen/QwenStandardGraph.cpp
     models/qwen/QwenStandardGraphConfigBuilder.cpp
     models/qwen/Qwen2BufferSpec.cpp
@@ -1726,9 +2204,54 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/qwen35/Qwen35GraphConfigBuilder.cpp
     # Qwen3.5 MoE (hybrid GDN + Full Attention + Mixture of Experts)
     models/qwen35moe/Qwen35MoEGraph.cpp
+    models/qwen35moe/Qwen35MoEGraphFFN.cpp
+    models/qwen35moe/Qwen35MoEGraphOverlay.cpp
     models/qwen35moe/Qwen35MoEGraphConfigBuilder.cpp
+    # Qwen3.8 Flash Next: authenticated geometry and native residual/PLE primitives.
+    models/qwen4exp/Qwen4ExpConfig.cpp
+    models/qwen4exp/Qwen4ExpSidecarManifest.cpp
+    models/qwen4exp/Qwen4ExpGraph.cpp
+    models/qwen4exp/Qwen4ExpFixedHeadShards.cpp
+    models/qwen4exp/Qwen4ExpReplicatedPLECohort.cpp
+    models/qwen4exp/Qwen4ExpReplicatedPLEPrefixOrigin.cpp
+    models/qwen4exp/Qwen4ExpPredictorGraph.cpp
+    models/qwen4exp/Qwen4ExpGraphConfigBuilder.cpp
+    models/qwen4exp/Qwen4ExpBufferLayout.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpHyperconnectionBuilder.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpPLEBuilder.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpFixedHeadLookupStage.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpPLERetainedStage.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpBranchConcatStage.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorResidualBinding.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorProjectionLayout.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorGlobalBindings.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpPredictorBuilder.cpp
+    execution/compute_stages/stages/qwen4exp/QwenSparseAttentionStage.cpp
+    execution/compute_stages/stages/qwen4exp/ImmutableLookupStage.cpp
+    execution/compute_stages/stages/qwen4exp/Qwen4ExpSparseAttentionBuilder.cpp
+    execution/qwen4exp/ImmutableLookupProtocol.cpp
+    execution/qwen4exp/ImmutableLookupService.cpp
+    execution/qwen4exp/ImmutableLookupExecutionBoundary.cpp
+    execution/qwen4exp/Qwen4ExpAuxiliaryState.cpp
+    execution/qwen4exp/ImmutableVerifierPrior.cpp
+    execution/prefix_cache/PrefixAuxiliaryStateIO.cpp
+    kernels/qwen4exp/QwenSparseReplay.cpp
+    kernels/qwen4exp/Qwen4ExpStateIO.cpp
+    kernels/qwen4exp/Qwen4ExpPLERetained.cpp
+    kernels/qwen4exp/Qwen4ExpBranchConcat.cpp
+    kernels/qwen4exp/Qwen4ExpPLERetainedDispatch.cpp
+    kernels/qwen4exp/Qwen4ExpKernels.cpp
+    kernels/common/DiagnosticSnapshotCopy.cpp
+    kernels/cpu/qwen4exp/CPUQwen4ExpKernels.cpp
+    kernels/cpu/qwen4exp/CPUImmutableLookupKernels.cpp
+    kernels/qwen4exp/ImmutableFixedHeadLookupKernels.cpp
+    kernels/qwen4exp/QwenSparseAttention.cpp
+    kernels/cpu/attention/CPUQwenSparseAttention.cpp
+    tensors/PreparedCPUWeightTensor.cpp
     tensors/TensorBase.cpp
     tensors/FP32Tensor.cpp
+    tensors/FP32ArenaReshape.cpp
     tensors/FP16Tensor.cpp
     tensors/BF16Tensor.cpp
     tensors/INT32Tensor.cpp
@@ -1736,11 +2259,13 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     tensors/TensorFactory.cpp
     tensors/GPUTensorVerification.cpp
     tensors/IQ4_NLTensor.cpp
+    tensors/MXFP4Tensor.cpp
     # Simple quantization formats (Q8_0, Q8_1, Q16_1, Q4_0, Q4_1, Q5_0, Q5_1)
     tensors/Q8_0Tensor.cpp
     tensors/Q8_1Tensor.cpp
     tensors/Q16_1Tensor.cpp
     tensors/Q4_0Tensor.cpp
+    tensors/Q2_0Tensor.cpp
     tensors/Q4_1Tensor.cpp
     tensors/Q5_0Tensor.cpp
     tensors/Q5_1Tensor.cpp
@@ -1768,6 +2293,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/cpu/CPURingKVCache.cpp
     # Vectorized primitives (ported from V1)
     kernels/cpu/primitives/RoPEPrimitives.cpp
+    kernels/cpu/primitives/RoPEPrimitivesQ16.cpp
     kernels/cpu/primitives/RMSNormPrimitives.cpp
     kernels/cpu/primitives/SwiGLUPrimitives.cpp
     kernels/cpu/primitives/VectorPrimitives.cpp
@@ -1789,6 +2315,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # MoE kernel implementations (routing, gather/scatter, SwiGLU fallback)
     kernels/IMoEKernel.cpp
     kernels/cpu/moe/CPUCanonicalRouteReducer.cpp
+    kernels/cpu/moe/CPUCanonicalShardRouteRecords.cpp
     kernels/cpu/moe/CPUMoEKernel.cpp
     # Kernel dispatch factory (centralized device-aware kernel creation)
     kernels/KernelFactory.cpp
@@ -1814,6 +2341,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     utils/ToolCallParser.cpp
     utils/PerfStatsCollector.cpp
     utils/BenchmarkRunner.cpp
+    utils/BenchmarkCampaign.cpp
     # Collective communication infrastructure
     collective/DeviceGroup.cpp
     collective/BackendRouter.cpp
@@ -1832,9 +2360,13 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     memory/NUMAAllocator.cpp
     # Buffer harmonization (Phase 1: BufferArena + CoherenceTracker)
     memory/BufferArena.cpp
+    memory/CPUTensorStorageDeclaration.cpp
+    memory/CPUGroupedMoEStorageBacking.cpp
+    memory/GraphArenaStorageLayout.cpp
     memory/CoherenceTracker.cpp
     # LOCAL tensor parallelism (Phase 4: multi-device within single MPI rank)
     collective/LocalTPContext.cpp
+    collective/DeviceCountedAllGather.cpp
     collective/LocalPPContext.cpp
     # GLOBAL tensor parallelism (cross-MPI-rank TP)
     collective/GlobalTPContext.cpp
@@ -1844,6 +2376,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     loaders/LocalTPWeightSharder.cpp
     # TP allreduce stage (Phase 4: supports both LOCAL and GLOBAL TP)
     execution/compute_stages/stages/TPAllreduceStage.cpp
+    execution/compute_stages/stages/TPLocalReduceOverlap.cpp
     execution/compute_stages/stages/LocalPPTransferStage.cpp
     execution/compute_stages/stages/GlobalPPTransferStage.cpp
     # Global Pipeline Parallelism topology and planning
@@ -1865,7 +2398,13 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Orchestration runner (Phase 5: end-to-end integration)
     execution/runner/RankInitializationLifecycle.cpp
     execution/runner/ModelContextRetirement.cpp
+    execution/runner/ContinuationRequestGroup.cpp
     execution/runner/OrchestrationRunner.cpp
+    execution/runner/OrchestrationRunnerPrefillAndBatch.cpp
+    execution/runner/OrchestrationRunnerMTP.cpp
+    execution/runner/OrchestrationRunnerMTPHelpers.cpp
+    execution/runner/OrchestrationRunnerOverlay.cpp
+    execution/runner/OrchestrationRunnerRuntime.cpp
     execution/runner/MTPStochasticVerificationOwner.cpp
     execution/runner/OrchestrationRunnerFactory.cpp
     execution/global/NamedDomainGraphBuilder.cpp
@@ -1873,6 +2412,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     snapshots/SnapshotCapture.cpp
     # Forward execution engine (Phase 3: extracted from DeviceGraphOrchestrator)
     execution/local_execution/engine/ForwardExecutionEngine.cpp
+    execution/local_execution/engine/ForwardExecutionEngineDecodeCache.cpp
     execution/local_execution/engine/PrefillBucketUtils.cpp
     # Prefill graph cache (Phase 4: persistent prefill graph capture/replay)
     execution/local_execution/engine/PrefillGraphCache.cpp
@@ -1946,16 +2486,22 @@ target_include_directories(llaminar2_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/..
 )
 
-# cpp-httplib and nlohmann/json for ServerMode
+# Public request/statistics headers expose nlohmann::json. Consumers, including
+# the image-bound native evidence decoder, inherit that header dependency from
+# the core; test-directory include paths must not supply it accidentally.
+target_include_directories(llaminar2_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor
+)
+# The HTTP listener implementation alone uses cpp-httplib.
 target_include_directories(llaminar2_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor/cpp-httplib
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../external/vendor
 )
 
 # Enable pipeline snapshot capture (for parity testing and debugging)
 # - Debug builds: Always enabled (development/debugging)
 # - Integration builds: Always enabled (Release + debug symbols + snapshots)
 # - Release builds: Disabled by default (performance), enable with -DENABLE_SNAPSHOTS=ON
+# GPU opaque allowances use typed runtime/geometry classes, not application source fingerprints.
 if(CMAKE_BUILD_TYPE MATCHES "Debug")
     target_compile_definitions(llaminar2_core PUBLIC ENABLE_PIPELINE_SNAPSHOTS)
     message(STATUS "V2: Pipeline snapshot capture enabled (Debug build)")
@@ -2005,6 +2551,8 @@ endif()
 
 # Required dependencies
 target_include_directories(llaminar2_core PUBLIC ${NUMA_INCLUDE_DIR})
+target_link_libraries(llaminar2_core PRIVATE llaminar2_text_pre_tokenizer PkgConfig::LLAMINAR_CPU_PLACEMENT_HWLOC
+    llaminar2_native_partition_plan)
 
 target_link_libraries(llaminar2_core PUBLIC
     MPI::MPI_CXX
@@ -2048,7 +2596,9 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDAQuantisedGemmKernel.cpp
         kernels/cuda/ops/CUDAOpsKernels.cpp           # RMSNorm, SwiGLU, RoPE, Embedding ITensor implementations
         kernels/cuda/attention/CUDAFlashAttentionKernelT.cpp  # Flash Attention ITensor implementation
-        kernels/cuda/moe/CUDAMoEKernel.cpp            # MoE kernel adapter (routing, gather, scatter, gate, swiglu)
+        kernels/cuda/moe/CUDAMoEKernel.cpp            # MoE kernel adapter (lifecycle, IQ tables, router gate cache)
+        kernels/cuda/moe/CUDAMoEKernelRouting.cpp     # MoE kernel adapter (routing, rebalance, grouping, descriptors)
+        kernels/cuda/moe/CUDAMoEKernelExecution.cpp   # MoE kernel adapter (grouped decode/prefill, floating, retained HC/FFN)
     )
     
     message(STATUS "V2: Linked CUDA backend library")
@@ -2066,9 +2616,10 @@ if(HAVE_ROCM)
     # Add ROCm kernel C++ adapter files (compiled with C++ compiler, NOT hipcc)
     # These implement ITensorGemm interface and can include MPI headers
     target_sources(llaminar2_core PRIVATE
-        kernels/rocm/gemm/ROCmWeightPacker.cpp               # Weight packing utilities (native-VNNI + INT8 conversion)
+        kernels/rocm/gemm/ROCmWeightPacker.cpp               # Weight packing utilities (native-quantised + INT8 conversion)
         kernels/rocm/gemm/ROCmFloatingPointGemmKernel.cpp
-        kernels/rocm/gemm/ROCmQuantisedGemmKernel.cpp  # INT8 GEMM adapter (uses CK via extern "C")
+        kernels/rocm/gemm/ROCmQuantisedGemmKernel.cpp  # INT8/NativeQuantised GEMM lifecycle, conversion, verifier dispatch
+        kernels/rocm/gemm/ROCmQuantisedGemmKernelDispatch.cpp # INT8/NativeQuantised GEMM single & fused-tensor dispatch
         kernels/rocm/gemm/HipBLASGemmKernel.cpp        # hipBLAS GEMM for FP32/FP16 (compiled with g++, linked with hipBLAS)
         kernels/rocm/attention/ROCmFlashAttentionKernelT.cpp  # Flash Attention ITensor implementation
         kernels/rocm/kvcache/ROCmRingKVCache.cpp              # Ring buffer KV cache implementation
@@ -2079,8 +2630,23 @@ if(HAVE_ROCM)
         kernels/rocm/ops/ROCmRoPEKernelT.cpp                  # RoPE ITensor implementation
         kernels/rocm/ops/ROCmRMSNormKernelT.cpp               # RMSNorm ITensor implementation
         kernels/rocm/ops/ROCmEmbeddingKernelT.cpp             # Embedding ITensor implementation
-        kernels/rocm/moe/ROCmMoEKernel.cpp                    # MoE kernel (routing, gather, scatter, gate, swiglu)
+        kernels/rocm/moe/ROCmMoEKernel.cpp                    # MoE kernel (core, policy, dispatch)
+        kernels/rocm/moe/ROCmMoEKernelRouting.cpp             # MoE kernel (routing, topk, grouping, rebalance)
+        kernels/rocm/moe/ROCmMoEKernelExecution.cpp           # MoE kernel (prefill/decode execution & overlay)
     )
+    # Only this bridge consumes the compiled choice. Other stages call its
+    # immutable function; flipping modes must not rebuild unrelated core TUs.
+    if(LLAMINAR_ROCM_MOE_M1_OWNER_PARTITIONS STREQUAL "four_worker_planes")
+        set_property(SOURCE kernels/rocm/moe/ROCmMoEKernel.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS LLAMINAR_ROCM_MOE_M1_OWNER_PARTITION_PLANES=1)
+    elseif(LLAMINAR_ROCM_MOE_M1_OWNER_PARTITIONS STREQUAL "serial")
+        set_property(SOURCE kernels/rocm/moe/ROCmMoEKernel.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS LLAMINAR_ROCM_MOE_M1_OWNER_PARTITION_PLANES=0)
+    else()
+        set_property(SOURCE kernels/rocm/moe/ROCmMoEKernel.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS LLAMINAR_ROCM_MOE_M1_OWNER_PARTITION_PLANES=2)
+    endif()
+    message(STATUS "V2: Compiled ROCm M1 owner partition policy: ${LLAMINAR_ROCM_MOE_M1_OWNER_PARTITIONS}")
 
     if(LLAMINAR_SHARED_CORE)
         target_include_directories(llaminar2_core PUBLIC
@@ -2160,9 +2726,89 @@ if(USE_ONEDNN AND ONEDNN_FOUND)
     message(STATUS "V2: Linked OneDNN for INT8/BF16 GEMM acceleration")
 endif()
 
+# MPI launch ownership is deliberately independent of model and device startup.
+# The same small implementation owns production launcher and CTest lifetimes;
+# its standalone frontend must never link the accelerator-bearing core.
+find_package(Threads REQUIRED)
+# The module extends the selected native MPI launch hook. Resolve both native
+# libraries from that MPI closure, never an unrelated SDK or generic PATH.
+set(LLAMINAR_NATIVE_MPI_LIBRARY_DIRS "")
+foreach(LLAMINAR_MPI_LIBRARY IN LISTS MPI_CXX_LIBRARIES)
+    if(IS_ABSOLUTE "${LLAMINAR_MPI_LIBRARY}")
+        get_filename_component(LLAMINAR_MPI_LIBRARY_DIR "${LLAMINAR_MPI_LIBRARY}" DIRECTORY)
+        get_filename_component(LLAMINAR_MPI_REAL_LIBRARY "${LLAMINAR_MPI_LIBRARY}" REALPATH)
+        get_filename_component(LLAMINAR_MPI_REAL_LIBRARY_DIR "${LLAMINAR_MPI_REAL_LIBRARY}" DIRECTORY)
+        list(APPEND LLAMINAR_NATIVE_MPI_LIBRARY_DIRS
+            "${LLAMINAR_MPI_LIBRARY_DIR}" "${LLAMINAR_MPI_REAL_LIBRARY_DIR}")
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES LLAMINAR_NATIVE_MPI_LIBRARY_DIRS)
+find_library(LLAMINAR_MPI_ORTE_LIBRARY NAMES open-rte
+    PATHS ${LLAMINAR_NATIVE_MPI_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+find_library(LLAMINAR_MPI_OPAL_LIBRARY NAMES open-pal
+    PATHS ${LLAMINAR_NATIVE_MPI_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+# ORTE internal atomics belong to the genuine C adapter; C++ retains the
+# single typed owned-environment policy through a narrow C ABI.
+add_library(llaminar_mpi_schizo MODULE
+    utils/NativeMPISessionSchizo.cpp utils/NativeMPISessionSchizoAdapter.c)
+target_compile_features(llaminar_mpi_schizo PRIVATE c_std_11 cxx_std_17)
+target_include_directories(llaminar_mpi_schizo PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS})
+target_link_libraries(llaminar_mpi_schizo PRIVATE
+    "${LLAMINAR_MPI_ORTE_LIBRARY}" "${LLAMINAR_MPI_OPAL_LIBRARY}")
+set_target_properties(llaminar_mpi_schizo PROPERTIES
+    PREFIX "" OUTPUT_NAME mca_schizo_llaminar
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/llaminar_mpi_components")
+add_library(llaminar_mpi_session_owner STATIC
+    utils/MPISessionOwner.cpp utils/NativeCPUPlacement.cpp)
+target_compile_features(llaminar_mpi_session_owner PRIVATE cxx_std_20)
+set_target_properties(llaminar_mpi_session_owner PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(llaminar_mpi_session_owner PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# Process children inherit the configured OpenMP partition even when libgomp
+# binds the frontend before main(). Keep the same runtime ABI as the core.
+target_link_libraries(llaminar_mpi_session_owner PUBLIC
+    Threads::Threads OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS})
+target_link_libraries(llaminar2_core PRIVATE llaminar_mpi_session_owner)
+add_executable(llaminar_mpi_session tools/MPISessionLauncher.cpp)
+target_link_libraries(llaminar_mpi_session PRIVATE llaminar_mpi_session_owner)
+add_dependencies(llaminar_mpi_session llaminar_mpi_schizo)
+add_dependencies(llaminar2_core llaminar_mpi_session)
+if(LLAMINAR_BUILD_TESTS)
+    # Standalone test frontends enter the same owner before MPI initialization.
+    # Keep the exact built helper beside those executables too; no PATH lookup
+    # or copied implementation may select a different ownership policy.
+    add_custom_command(TARGET llaminar_mpi_session POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/tests/v2"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:llaminar_mpi_session>"
+            "${CMAKE_BINARY_DIR}/tests/v2/llaminar_mpi_session"
+        BYPRODUCTS "${CMAKE_BINARY_DIR}/tests/v2/llaminar_mpi_session"
+        VERBATIM)
+    add_custom_command(TARGET llaminar_mpi_schizo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+            "${CMAKE_BINARY_DIR}/tests/v2/llaminar_mpi_components"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:llaminar_mpi_schizo>"
+            "${CMAKE_BINARY_DIR}/tests/v2/llaminar_mpi_components/$<TARGET_FILE_NAME:llaminar_mpi_schizo>"
+        BYPRODUCTS "${CMAKE_BINARY_DIR}/tests/v2/llaminar_mpi_components/mca_schizo_llaminar.so"
+        VERBATIM)
+endif()
+
 # Main executable
 add_executable(llaminar2 Main.cpp)
 target_link_libraries(llaminar2 llaminar2_core)
+add_dependencies(llaminar2 llaminar_mpi_session)
+
+# Metadata-only decoding belongs to the same runtime image as the server under
+# test. It authenticates OpenCode output without model execution or another
+# independently linked parser implementation.
+add_executable(llaminar_native_tool_evidence_decoder tools/NativeToolEvidenceDecoder.cpp)
+target_link_libraries(llaminar_native_tool_evidence_decoder PRIVATE llaminar2_core)
+add_executable(llaminar_model_kld_canary tools/ModelKLDCanary.cpp)
+target_link_libraries(llaminar_model_kld_canary PRIVATE llaminar2_core)
+# The numerical observer must use the same shipped core as serving; no SDK or
+# local rebuild is needed in the master PR model gate.
+add_dependencies(llaminar2 llaminar_native_tool_evidence_decoder llaminar_model_kld_canary)
 
 # GEMM tile-config sweep benchmark (CUDA only, optional)
 if(HAVE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../benchmarks/v2/gemm_sweep_main.cu")
@@ -2196,7 +2842,8 @@ endif()
 # TODO: Intel MKL backend - not yet implemented
 
 # Install targets
-install(TARGETS llaminar2 llaminar2_core
+install(TARGETS llaminar_mpi_schizo LIBRARY DESTINATION bin/llaminar_mpi_components)
+install(TARGETS llaminar2 llaminar2_core llaminar_mpi_session llaminar_native_tool_evidence_decoder llaminar_model_kld_canary
     RUNTIME DESTINATION bin
     LIBRARY DESTINATION lib
     ARCHIVE DESTINATION lib
@@ -2235,3 +2882,82 @@ if(HAVE_CUDA AND USE_ONNX_HEURISTIC)
         message(WARNING "CUDA GEMM Pipeline file not found: ${PIPELINE_FILE}")
     endif()
 endif()
+
+# Source-owned pooled physical protocol only; no runtime mode or transport capability.
+target_sources(llaminar2_core PRIVATE kernels/qwen4exp/PooledImmutablePhysicalOwnerGeometry.cpp)
+
+# One source-owned shared policy/coalescing protocol; no serving selector or native transport.
+target_sources(llaminar2_core PRIVATE kernels/qwen4exp/PooledImmutableCoordinatorGeometry.cpp)
+target_sources(llaminar2_core PRIVATE kernels/qwen4exp/PooledImmutableLocalHotGeometry.cpp)
+
+# Original-source local hot roots and checked stateless native phase adapters.
+target_sources(llaminar2_core PRIVATE
+    kernels/qwen4exp/PooledImmutableLocalHotNativePlan.cpp
+    kernels/qwen4exp/PooledImmutableLocalHotPreparedStorage.cpp
+    kernels/qwen4exp/PooledImmutableLocalHotOperands.cpp
+    kernels/qwen4exp/PooledImmutableLocalHotKernels.cpp)
+if(TARGET cuda_backend)
+    target_sources(cuda_backend PRIVATE kernels/cuda/qwen4exp/CUDAPooledImmutableLocalHotKernels.cu)
+endif()
+if(TARGET rocm_backend)
+    set_source_files_properties(kernels/rocm/qwen4exp/ROCmPooledImmutableLocalHotKernels.hip PROPERTIES LANGUAGE HIP)
+    target_sources(rocm_backend PRIVATE kernels/rocm/qwen4exp/ROCmPooledImmutableLocalHotKernels.hip)
+endif()
+
+
+# Native pooled phases remain participant-local prerequisites; this adds no serving mode.
+target_sources(llaminar2_core PRIVATE
+    kernels/qwen4exp/PooledImmutableNativePlan.cpp
+    kernels/qwen4exp/PooledImmutableNativeStorage.cpp
+    kernels/qwen4exp/PooledImmutableNativeOperands.cpp
+    kernels/qwen4exp/PooledImmutableNativeKernels.cpp
+    execution/compute_stages/stages/qwen4exp/PooledImmutableNativePhaseStage.cpp)
+target_sources(llaminar2_core PRIVATE
+    execution/compute_stages/stages/qwen4exp/PooledImmutableLocalHotPhaseStage.cpp)
+if(HAVE_CUDA)
+    target_sources(cuda_backend PRIVATE kernels/cuda/qwen4exp/CUDAPooledImmutableNativeKernels.cu)
+endif()
+if(HAVE_ROCM)
+    set_source_files_properties(kernels/rocm/qwen4exp/ROCmPooledImmutableNativeKernels.hip PROPERTIES LANGUAGE HIP)
+    target_sources(rocm_backend PRIVATE kernels/rocm/qwen4exp/ROCmPooledImmutableNativeKernels.hip)
+endif()
+
+# Real pooled source storage stays in the existing retained service/boundary ownership.
+target_sources(llaminar2_core PRIVATE
+    kernels/qwen4exp/PooledImmutableSourceGeometry.cpp
+    kernels/qwen4exp/PooledImmutableLocalHotReadyRoot.cpp
+    kernels/qwen4exp/PooledImmutableSourcePreparedStorage.cpp
+    kernels/qwen4exp/PooledImmutableSourceKernels.cpp
+    execution/compute_stages/stages/qwen4exp/PooledImmutableSourcePhaseStage.cpp
+    execution/qwen4exp/PooledImmutableLocalLookupGraph.cpp
+    execution/qwen4exp/PooledImmutableLocalHotGraph.cpp
+    execution/qwen4exp/PooledImmutableParticipantPinGraph.cpp
+    execution/qwen4exp/PooledImmutableDirectedTransport.cpp
+    execution/qwen4exp/PooledImmutableNativeTransfer.cpp
+    execution/qwen4exp/PooledImmutableTransferBinding.cpp
+    execution/qwen4exp/PooledImmutableParticipantFreeGraph.cpp
+    execution/qwen4exp/PooledImmutableParticipantVictimGraph.cpp
+    execution/qwen4exp/PooledImmutableParticipantLocalGraph.cpp
+    execution/qwen4exp/PooledImmutableParticipantSourceGraph.cpp
+    execution/qwen4exp/PooledImmutableParticipantPublicationGraph.cpp
+    execution/qwen4exp/PooledImmutableParticipantReadGraph.cpp
+    execution/qwen4exp/PooledImmutableParticipantRetirementGraph.cpp)
+if(HAVE_CUDA)
+    target_sources(cuda_backend PRIVATE kernels/cuda/qwen4exp/CUDAPooledImmutableSourceKernels.cu)
+endif()
+if(HAVE_ROCM)
+    set_source_files_properties(kernels/rocm/qwen4exp/ROCmPooledImmutableSourceKernels.hip PROPERTIES LANGUAGE HIP)
+    target_sources(rocm_backend PRIVATE kernels/rocm/qwen4exp/ROCmPooledImmutableSourceKernels.hip)
+endif()
+
+# Startup-only original shared-file publication; the process owner library stays MPI-free.
+target_sources(llaminar2_core PRIVATE
+    utils/MPISessionSharedDirectory.cpp
+    execution/moe/MoEOverlaySharedBackingStartup.cpp)
+
+# Closed source-authored remote plans and the actual participant-local builder.
+target_sources(llaminar2_core PRIVATE
+    execution/qwen4exp/PooledImmutableDirectedOwnerProgram.cpp
+    execution/qwen4exp/PooledImmutableDirectedLookupGraph.cpp
+    execution/qwen4exp/PooledImmutableReplicatedReaderGraph.cpp
+    execution/qwen4exp/PooledImmutableRetainedParticipants.cpp)

@@ -2,12 +2,16 @@
  * @file Q6_KTensor.cpp
  * @brief Q6_K quantized tensor implementation (6-bit K-quant, 256-element super-blocks)
  * @author David Sanftenberg
+ * Aligned final storage keeps its original CPU allocator identity and lease;
+ * row views inherit that endpoint without copying native blocks.
  */
 
 #include "TensorClasses.h"
+#include "../utils/OpenMPUtils.h"
 #include "FP16Utils.h"
 
 #include "VnniPackContext.h"
+#include "NativeQuantisedQ6Scale.h"
 #include "../kernels/KernelFactory.h"
 #include "SIMDHelpers.h"
 #include "../utils/DebugEnv.h"
@@ -38,16 +42,18 @@ namespace llaminar2
 
     Q6_KTensor::Q6_KTensor(
         const std::vector<size_t> &shape,
-        AlignedVector<uint8_t> raw_data)
+        AlignedVector<uint8_t> raw_data, DeviceId device)
         : shape_(shape),
           is_view_(false),
           raw_data_(std::move(raw_data)),
           raw_data_ptr_(nullptr),
           view_byte_offset_(0),
           parent_(nullptr),
-          device_(DeviceId::cpu()),
+          device_(device),
           device_blocks_(nullptr)
     {
+        if (!device.is_valid() || !device.is_cpu())
+            throw std::invalid_argument("Q6_KTensor owned native storage requires its exact CPU allocator");
         if (shape.empty())
         {
             throw std::invalid_argument("Q6_KTensor: shape cannot be empty");
@@ -79,7 +85,7 @@ namespace llaminar2
           raw_data_ptr_(parent_raw_data),
           view_byte_offset_(byte_offset),
           parent_(parent),
-          device_(DeviceId::cpu()),
+          device_(parent ? parent->home_device() : DeviceId::cpu()),
           device_blocks_(nullptr)
     {
     }
@@ -366,6 +372,7 @@ namespace llaminar2
             const uint8_t *data_ptr = is_view_ ? (raw_data_ptr_ + view_byte_offset_) : raw_data_.data();
             const Q6_KBlock *blocks = reinterpret_cast<const Q6_KBlock *>(data_ptr);
             size_t blocks_per_row = (shape_[1] + Q6_KBlock::BLOCK_SIZE - 1) / Q6_KBlock::BLOCK_SIZE;
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for schedule(static) if (total_elements > 10000)
             for (size_t r = 0; r < shape_[0]; ++r)
             {
@@ -419,6 +426,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -433,6 +441,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -449,6 +458,7 @@ namespace llaminar2
 
         const size_t num_blocks = (total_elements + block_size - 1) / block_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx)
         {
@@ -666,12 +676,20 @@ namespace llaminar2
 
         std::memcpy(vnniPayloadDst(ctx, linear), payload, 24);
 
-        const float d = fp16_to_fp32(blk->d);
         const int8_t *sc = blk->scales;
         const int sc_lo_idx = half * 8 + sub_in_half * 2;
         const int sc_hi_idx = sc_lo_idx + 1;
-        ctx.scales_array[linear] = fp32_to_fp16(d * static_cast<float>(sc[sc_lo_idx]));
-        ctx.mins_array[linear] = fp32_to_fp16(d * static_cast<float>(sc[sc_hi_idx]));
+        if (vnniCoded(ctx))
+        {
+            vnniStoreCoded(ctx, linear, destination_n, b,
+                           native_quantised_q6_scale::pack(sc[sc_lo_idx], sc[sc_hi_idx]), blk->d);
+            return;
+        }
+        // Keep the original factors, not rounded half products. Both metadata
+        // planes retain their existing byte extent across CPU/GPU migration.
+        ctx.scales_array[linear] = blk->d;
+        ctx.mins_array[linear] = native_quantised_q6_scale::pack(
+            sc[sc_lo_idx], sc[sc_hi_idx]);
     }
 
 } // namespace llaminar2

@@ -30,7 +30,7 @@
  *
  * **CRITICAL**: Not all activation types work with all weight types!
  *
- * The NativeVNNI kernel uses INT8 VNNI instructions (vpdpbusd) which require:
+ * The NativeQuantised kernel uses INT8 VNNI instructions (vpdpbusd) which require:
  * - Activations quantized to Q8_1 format (8-bit with scale+sum)
  * - Weights in quantized format (Q8_0, Q4_0, IQ4_NL, etc.)
  *
@@ -65,11 +65,15 @@
  * DeviceType dev = KernelFactory::getDeviceType(device_idx_);
  * return KernelFactory::createGemm<IQ4_NLTensor>(this, dev);
  * ```
+ * CPU prepared handles accept immutable final-storage placement and allocation
+ * authority so packing materializes exactly one admitted owner before publication.
  */
 
 #pragma once
 
 #include "memory/CPUWeightStoragePlacement.h"
+#include "loaders/GPUPreparedWeightPoolLayout.h"
+#include "FloatingActivationOperandPrecision.h"
 
 #include "../backends/DeviceType.h"            // Shared DeviceType enum
 #include "../backends/DeviceId.h"              // Type-safe device identification
@@ -84,6 +88,7 @@
 // Forward declarations
 namespace llaminar2
 {
+    namespace qwen4exp { class IQwen4ExpKernels; class IQwenSparseAttentionKernels; }
     // KVCache types
     class IKVCache;
     class ICPUKVCache;
@@ -92,6 +97,7 @@ namespace llaminar2
     enum class KVCacheLayoutMode : uint8_t;
     class ITensor;
     class TensorBase;
+    class PinnedHostTransferBuffer;
     class IPackedWeights;
     class ITensorGemm;
     class ITensorRoPE;
@@ -120,6 +126,7 @@ namespace llaminar2
     class Q8_KTensor;
     class Q16_1Tensor;
     class IQ1_MTensor;
+    class MXFP4Tensor;
     class IQ1_STensor;
     class IQ2_STensor;
     class IQ2_XSTensor;
@@ -134,13 +141,6 @@ namespace llaminar2
     class PhysicalMemoryAuthority;
     class LoadOrchestrator;
     struct HybridKVCacheConfig;
-
-    /** @brief Physical pool stride, distinct from the initial execution codebook. */
-    enum class GPUPreparedWeightPoolLayout
-    {
-        SourceNative, ///< Pool contains the initial source's prepared representation.
-        MigrationReusable, ///< Each slot reserves the canonical initial/migrated union.
-    };
 
     enum class TensorType; // Forward declare from Tensors.h
 
@@ -298,6 +298,12 @@ namespace llaminar
                 /// KV entries for full-attention layers and manages GDN state for GDN layers.
                 const ::llaminar2::HybridKVCacheConfig *hybrid_config = nullptr;
 
+                /// When true on GPU with Q8_1 precision, construct native linear Hadamard Q8_1
+                /// ring storage (`CUDARingKVCache<Q8_1>` / `ROCmRingKVCache<Q8_1>`) rather than
+                /// `AQ8-K/Q8_1-V` TurboQuant storage. Used by hybrid-model MTP shifted sidecars
+                /// (`blk.48`) so their storage codec and PMA BOM match the primary hybrid KV cache.
+                bool prefer_native_q8_1_ring = false;
+
                 /**
                  * @brief Check if this config requests a hybrid (FA+GDN) cache
                  * @return true if hybrid_config is non-null
@@ -435,7 +441,7 @@ namespace llaminar
                  * @brief Check if an activation type is compatible with a weight type for GEMM
                  *
                  * **Design Rationale**:
-                 * The NativeVNNI kernel uses INT8 VNNI instructions which require:
+                 * The NativeQuantised kernel uses INT8 VNNI instructions which require:
                  * - Activations in Q8_1 format (8-bit with scale+sum per block)
                  * - Weights in quantized format (Q8_0, Q4_0, IQ4_NL, etc.)
                  *
@@ -596,6 +602,12 @@ namespace llaminar
                  */
                 static std::unique_ptr<llaminar2::ITensorGemm> createGemm(
                     const llaminar2::IQ1_MTensor *tensor, DeviceType dev_type, int device_ordinal = -1);
+
+                /**
+                 * @brief Create GEMM kernel for an MXFP4 tensor (CPU NativeQuantised; GPUs use the load pipeline).
+                 */
+                static std::unique_ptr<llaminar2::ITensorGemm> createGemm(
+                    const llaminar2::MXFP4Tensor *tensor, DeviceType dev_type, int device_ordinal = -1);
 
                 /**
                  * @brief Create GEMM kernel for IQ1_S tensor
@@ -870,6 +882,23 @@ namespace llaminar
                     DeviceType dev_type, int device_ordinal = -1);
 
                 /**
+                 * @brief Construct Flash Next residual/PLE primitives for one explicit device.
+                 * @param device Participant selected by the model graph's placement policy.
+                 * @return Stateless native implementation; never substitutes another backend.
+                 * @throws std::invalid_argument For an invalid or uncompiled device backend.
+                 */
+                static std::unique_ptr<llaminar2::qwen4exp::IQwen4ExpKernels>
+                createQwen4Exp(::llaminar2::DeviceId device);
+
+                /**
+                 * @brief Bind sparse indexer/attention kernels to one graph participant.
+                 * @param device Exact CPU, CUDA or ROCm execution participant.
+                 * @return Native implementation; unsupported backends fail immediately.
+                 */
+                static std::unique_ptr<llaminar2::qwen4exp::IQwenSparseAttentionKernels>
+                createQwenSparseAttention(::llaminar2::DeviceId device);
+
+                /**
                  * @brief Create GatedDeltaNet kernel for GDN layers
                  *
                  * GDN's delta-rule linear attention recurrence (FP32-only).
@@ -903,16 +932,6 @@ namespace llaminar
                 // ==========================================================================
                 // Device-scoped cached non-GEMM kernels
                 // ==========================================================================
-
-                /**
-                 * @brief Get or create a device-scoped RoPE kernel
-                 *
-                 * Cache key is (target_device, tensor native_type). This ensures
-                 * a single RoPE kernel instance per device+precision variant.
-                 */
-                static llaminar2::ITensorRoPE *getOrCreateRoPE(
-                    const llaminar2::TensorBase *tensor,
-                    llaminar2::DeviceId target_device);
 
                 /**
                  * @brief Get or create a device-scoped RMSNorm kernel
@@ -1350,19 +1369,34 @@ namespace llaminar
                  * The returned handle is owned by the caller. This is the model-context
                  * path used by PreparedWeightStore; TensorBase destructors and global
                  * KernelFactory cleanup do not participate in its lifetime.
+                 * @param tensor Original or model-owned prepared weight tensor.
+                 * @param target_device Exact execution endpoint.
+                 * @param prep_kind Explicit preparation family or source-derived AUTO.
+                 * @param operand_precision Immutable floating input rounding contract.
+                 * @return Model-owned prepared engine and source identity.
+                 * @throws std::invalid_argument For incompatible operand/storage choices.
                  */
                 static std::shared_ptr<PreparedGemmHandle> prepareGemmHandleLocal(
                     const llaminar2::TensorBase *tensor,
                     llaminar2::DeviceId target_device,
-                    GemmPreparationKind prep_kind = GemmPreparationKind::AUTO);
+                    GemmPreparationKind prep_kind = GemmPreparationKind::AUTO,
+                    llaminar2::FloatingActivationOperandPrecision operand_precision =
+                        llaminar2::FloatingActivationOperandPrecision::Native,
+                    llaminar2::CPUWeightStoragePlacement placement = llaminar2::CPUWeightStoragePlacement::local());
 
                 /**
-                 * @brief Create a sliced CPU GEMM kernel without using the global sliced cache.
+                 * @brief Create an independently owned CPU row slice without a global cache.
+                 * @param tensor Original CPU matrix with live native source bytes.
+                 * @param row_start Inclusive output-row offset.
+                 * @param row_end Exclusive output-row limit.
+                 * @param placement Exact final-storage allocator and admission owner.
+                 * @return Prepared slice retaining its own physical allocation lease.
                  */
                 static std::unique_ptr<llaminar2::ITensorGemm> createGemmSlicedLocal(
                     const llaminar2::TensorBase *tensor,
                     size_t row_start,
-                    size_t row_end);
+                    size_t row_end,
+                    llaminar2::CPUWeightStoragePlacement placement = llaminar2::CPUWeightStoragePlacement::local());
 
                 /**
                  * @brief Create a fused Gate/Up adapter from prepared handles without global cache insertion.
@@ -1373,14 +1407,40 @@ namespace llaminar
                     llaminar2::DeviceId target_device);
 
                 /**
-                 * @brief Prepare embedding weights without inserting into KernelFactory global registries.
+                 * @brief Copy unchanged native embedding blocks into a model-owned allocation.
+                 * @param tensor Live original quantized source table or vocabulary view.
+                 * @param d_model Logical source row width.
+                 * @param target_device Exact preparation endpoint; GPU setup uses its explicit stream.
+                 * @param upload_staging Required bound, exact-device pinned source for GPU setup; CPU accepts null.
+                 * @param vocab_offset First owned global vocabulary row.
+                 * @param total_vocab Full vocabulary extent, or zero for an unsharded table.
+                 * @return Owned source-native handle, or null for floating/unsupported sources or backend failure.
+                 * @throws std::invalid_argument For incompatible source bytes, shape or vocabulary extent.
+                 * @throws std::overflow_error For source-native geometry overflow.
+                 * @throws std::runtime_error For missing source/setup stream or failed codebook publication.
                  */
                 static std::shared_ptr<llaminar2::PreparedEmbeddingHandle> prepareEmbeddingHandleLocal(
                     const llaminar2::TensorBase *tensor,
                     int d_model,
                     llaminar2::DeviceId target_device,
+                    const llaminar2::PinnedHostTransferBuffer *upload_staging,
                     size_t vocab_offset = 0,
                     size_t total_vocab = 0);
+
+                /**
+                 * @brief Retain an already-final native CPU embedding without a second storage root.
+                 * @param final_tensor Owning quantized CPU table, populated through the native reader.
+                 * @param d_model Logical width matching the native row layout.
+                 * @param vocab_offset First global vocabulary row in this final shard.
+                 * @param total_vocab Full vocabulary extent; zero means this unsharded table.
+                 * @return Handle retaining the same tensor, native bytes and original allocation lease.
+                 * @throws std::invalid_argument For absent, non-CPU, non-native or inconsistent storage.
+                 * @details Floating embeddings retain their existing direct tensor path.
+                 * No backend allocation, transfer or new admission claim occurs here.
+                 */
+                static std::shared_ptr<llaminar2::PreparedEmbeddingHandle> prepareEmbeddingHandleFromFinalCPUStorage(
+                    std::shared_ptr<const llaminar2::TensorBase> final_tensor,
+                    int d_model, size_t vocab_offset = 0, size_t total_vocab = 0);
 
                 /**
                  * @brief Bind a GPU GEMM to a range in the canonical prepared-weight pool.
@@ -1390,6 +1450,7 @@ namespace llaminar
                  * @param slot_name Existing physical slot, including coalesced expert slabs.
                  * @param row_offset First matrix row within that slot's physical layout.
                  * @param layout Initial-only or migration-reusable allocation stride.
+                 * @param operand_precision Immutable floating arithmetic; Native preserves existing callers.
                  * @return Backend engine with unbound execution stream/workspace.
                  * @throws std::invalid_argument for unsupported metadata, device or layout.
                  * @throws std::out_of_range for a matrix that exceeds any pool region.
@@ -1404,7 +1465,9 @@ namespace llaminar
                     std::shared_ptr<llaminar2::LoadOrchestrator> owner,
                     const std::string &slot_name, size_t row_offset = 0,
                     llaminar2::GPUPreparedWeightPoolLayout layout =
-                        llaminar2::GPUPreparedWeightPoolLayout::SourceNative);
+                        llaminar2::GPUPreparedWeightPoolLayout::SourceNative,
+                    llaminar2::FloatingActivationOperandPrecision operand_precision =
+                        llaminar2::FloatingActivationOperandPrecision::Native);
 
                 /**
                  * @brief Prepare repacked GEMM weights for a borrowed expert view.
@@ -1449,7 +1512,7 @@ namespace llaminar
                 /**
                  * @brief Create a GEMM engine from a transferred (pre-packed) weight blob.
                  *
-                 * Deserializes the blob and constructs a CPUNativeVNNIGemmKernel directly
+                 * Deserializes the blob and constructs a CPUNativeQuantisedGemmKernel directly
                  * from the pre-packed representation. This avoids the expensive VNNI repack
                  * that prepareExpertGemmLocal() performs from raw tensor data.
                  *
@@ -1485,7 +1548,7 @@ namespace llaminar
                  * allocations owned by `packed_weights`; this factory moves those
                  * allocations into the kernel without a serialization round trip.
                  *
-                 * @param packed_weights Complete eager CPU NativeVNNI weights.
+                 * @param packed_weights Complete eager CPU NativeQuantised weights.
                  * @return Shared prepared engine, or `nullptr` for an incompatible
                  *         or incomplete packed representation.
                  */
@@ -1501,7 +1564,7 @@ namespace llaminar
                  * therefore receive a new execution handle over the identical
                  * immutable allocation, retained by the original engine. CPU
                  * kernels declare invocation-owned workspace: neither a shared
-                 * NativeVNNI engine nor a floating execution view can retain a
+                 * NativeQuantised engine nor a floating execution view can retain a
                  * mutable workspace binding. Each CPU stage supplies its own
                  * transform storage. No weights are copied, repacked,
                  * registered in a global cache, or admitted a second time.
@@ -1561,27 +1624,6 @@ namespace llaminar
                 };
 
                 static std::unordered_map<FusedGateUpCacheKey, std::unique_ptr<llaminar2::ITensorFusedGateUpGemm>, FusedGateUpKeyHash> fused_gate_up_cache_;
-
-                struct RoPECacheKey
-                {
-                    llaminar2::DeviceId device_id;
-                    int tensor_type{0};
-
-                    bool operator==(const RoPECacheKey &other) const
-                    {
-                        return device_id == other.device_id && tensor_type == other.tensor_type;
-                    }
-                };
-
-                struct RoPECacheKeyHash
-                {
-                    size_t operator()(const RoPECacheKey &k) const
-                    {
-                        return std::hash<int>()(static_cast<int>(k.device_id.type)) ^
-                               (std::hash<int>()(k.device_id.ordinal) << 1) ^
-                               (std::hash<int>()(k.tensor_type) << 2);
-                    }
-                };
 
                 struct RMSNormCacheKey
                 {
@@ -1709,7 +1751,6 @@ namespace llaminar
                     }
                 };
 
-                static std::unordered_map<RoPECacheKey, std::unique_ptr<llaminar2::ITensorRoPE>, RoPECacheKeyHash> rope_cache_;
                 static std::unordered_map<RMSNormCacheKey, std::unique_ptr<llaminar2::ITensorRMSNorm>, RMSNormCacheKeyHash> rmsnorm_cache_;
                 static std::unordered_map<SwiGLUCacheKey, std::unique_ptr<llaminar2::ITensorSwiGLU>, SwiGLUCacheKeyHash> swiglu_cache_;
                 static std::unordered_map<SoftmaxCacheKey, std::unique_ptr<llaminar2::ITensorSoftmax>, SoftmaxCacheKeyHash> softmax_cache_;

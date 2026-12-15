@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+## @file run_production_pipeline.py
+# @brief Source-bound production image gates and exact owned companion lifetimes.
 """Build, certify and optionally publish AVX512 and AVX2 full runtime images.
 
 Local and GitHub runs execute the same ordered pipeline. Unit and production
@@ -28,6 +30,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -39,8 +42,9 @@ import time
 import uuid
 
 import docker_paths
+import toolchain_cache
 from azure_cross_host_resources import DEFAULT_TUNNEL_SUBNET
-from model_parity_inventory import InventoryScope, cross_host_scenarios
+from model_parity_inventory import InventoryScope, cross_host_scenarios, model_source_fields, map_predictor_source
 from generation_corpus import ApprovedGenerationCorpus
 from run_model_parity_generation import validate_regression_report
 from production_artifacts import digest, image_identity, model_identities, ratchet, validate_image_e2e, validate_manifest, validate_prerequisites, write_json
@@ -55,6 +59,10 @@ SHIPPING_ISAS = ("AVX512", "AVX2")
 # persistent named BuildKit worker's cache mount (cache mounts cannot be
 # exported).
 DOCKER_BUILD_CACHE_ROOT_ENV = "LLAMINAR_DOCKER_BUILD_CACHE_ROOT"
+# Ephemeral cloud builders retain immutable layers in a separate registry tag;
+# they never pretend to own the ARC host's persistent directories.
+DOCKER_BUILD_CACHE_IMAGE_ENV = "LLAMINAR_DOCKER_BUILD_CACHE_IMAGE"
+DOCKER_BUILD_CACHE_ACCESS_ENV = "LLAMINAR_DOCKER_BUILD_CACHE_ACCESS"
 # Docker build input must not include diagnostic parity CSVs.  Docker itself
 # already excludes this generated directory through .dockerignore; excluding it
 # during the preceding Git archive avoids materializing almost 0.9 GB per ISA
@@ -86,16 +94,23 @@ class ImageRole(str, Enum):
     RUNTIME = "runtime"
 
 
+class RegistryBuildCacheAccess(str, Enum):
+    """PRs import trusted layers; only publication jobs export registry caches."""
+    IMPORT_ONLY = "import-only"
+    READ_WRITE = "read-write"
+
+
 class TestRunnerInventory(str, Enum):
     """Explicit compiled-test inventories for otherwise identical test runners.
 
     The full production pipeline needs the typed matrix executables for
-    generation and HTTP E2E discovery. The develop image gate instead builds
-    and runs its complete model-free Unit/preflight contract without compiling
-    diagnostic mathematical-parity matrices that it cannot run.
+    generation and HTTP E2E discovery. The image gate instead builds
+    and runs either device-free Unit tests or the complete model-free
+    Unit/preflight contract without compiling diagnostic parity matrices.
     """
     FULL_MATRIX = "full-matrix"
     MODEL_FREE = "model-free"
+    UNIT_ONLY = "unit-only"
 
     @property
     def docker_matrix_argument(self) -> str:
@@ -122,15 +137,17 @@ def run(command: list[str], log: Path, **kwargs) -> None:
     if handle_signals:
         signal.signal(signal.SIGTERM, interrupt_for_cancellation)
     try:
-        with log.open("a") as stream:
+        # Concurrent ranks can interleave bytes within a UTF-8 character. The
+        # artifact retains original output, and only console messages need decoding.
+        with log.open("ab") as stream:
             with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, start_new_session=True, **kwargs) as process:
+                                  start_new_session=True, **kwargs) as process:
                 try:
                     for line in process.stdout:
                         stream.write(line)
                         stream.flush()
-                        if line.startswith(("[production-", "[model-parity-")):
-                            print(line, end="", flush=True)
+                        if line.startswith((b"[production-", b"[model-parity-")):
+                            print(line.decode("utf-8", errors="replace"), end="", flush=True)
                     code = process.wait()
                     if code:
                         raise subprocess.CalledProcessError(code, command)
@@ -232,6 +249,7 @@ def device_lease():
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError("another production pipeline owns this node's device lease") from error
+        docker_paths.require_no_active_coding_owners()
         yield
 
 
@@ -296,13 +314,30 @@ def persistent_build_cache_arguments(cpu_isa: str, role: ImageRole,
     The Dockerfile names that ccache mount separately and the persistent
     BuildKit worker hosted by the one host Docker daemon retains it. This
     external cache complements it by retaining layer hits across runner-pod
-    lifecycle transitions.
+    lifecycle transitions. Cloud PRs select import-only registry access to
+    reuse published SDK layers without credentials or cache mutation.
     """
     if cpu_isa not in SHIPPING_ISAS:
         raise ValueError("persistent Buildx cache requires an explicit shipping CPU ISA")
     if not isinstance(role, ImageRole) or not isinstance(external_cache_owner, ImageRole):
         raise TypeError("persistent Buildx cache requires typed image roles")
     raw_root = os.environ.get(DOCKER_BUILD_CACHE_ROOT_ENV)
+    registry = os.environ.get(DOCKER_BUILD_CACHE_IMAGE_ENV)
+    raw_access = os.environ.get(DOCKER_BUILD_CACHE_ACCESS_ENV)
+    if raw_access is not None and registry is None:
+        raise ValueError(f"{DOCKER_BUILD_CACHE_ACCESS_ENV} requires a registry cache")
+    access = RegistryBuildCacheAccess(
+        raw_access if raw_access is not None else RegistryBuildCacheAccess.READ_WRITE.value)
+    if registry is not None:
+        if raw_root is not None:
+            raise ValueError("select exactly one local or registry Buildx cache authority")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.:-]*/[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,110}", registry):
+            raise ValueError(f"{DOCKER_BUILD_CACHE_IMAGE_ENV} requires a tagged registry image")
+        reference = f"{registry}-{cpu_isa.lower()}"
+        arguments = ["--cache-from", f"type=registry,ref={reference}"]
+        if access is RegistryBuildCacheAccess.READ_WRITE and role is external_cache_owner:
+            arguments.extend(["--cache-to", f"type=registry,ref={reference},mode=max,image-manifest=true,oci-mediatypes=true"])
+        return arguments
     if raw_root is None:
         return []
     if not raw_root:
@@ -361,7 +396,8 @@ def build(args, source: dict, directory: Path, *,
           roles: tuple[ImageRole, ...] = tuple(ImageRole)) -> dict:
     """Build test/runtime siblings and journal each target's wall-clock cost.
 
-    A published-image workflow can request only the metadata/test companion;
+    Runtime-only publication omits Integration compilation entirely. A
+    published-image workflow can request only the metadata/test companion;
     it must not rebuild or substitute the runtime that is being tested.
     Full certification still requires both siblings through require_image_pair.
     The full Buildx log remains one file per target.  The accompanying
@@ -374,6 +410,7 @@ def build(args, source: dict, directory: Path, *,
     if (not roles or len(set(roles)) != len(roles)
             or any(not isinstance(role, ImageRole) for role in roles)):
         raise ValueError("image build requires distinct typed image roles")
+    toolchain_arguments = toolchain_cache.build_context_arguments(args.cpu_isa, source["tree"])
     context = directory / "source"
     if not context.exists():
         snapshot(source["tree"], context)
@@ -389,6 +426,7 @@ def build(args, source: dict, directory: Path, *,
         command = ["docker", "buildx", "build", "--load", "--network=host", "--progress=plain",
                    "--target", target, "-t", tag, "--build-arg", f"VCS_REF={source['revision']}",
                    "--build-arg", f"LLAMINAR_SOURCE_TREE={source['tree']}",
+                   "--build-arg", f"LLAMINAR_SKIP_INTEGRATION={int(ImageRole.TEST_RUNNER not in roles)}",
                    "--build-arg", "LLAMINAR_BUILD_MODEL_PARITY_MATRICES="
                    f"{test_inventory.docker_matrix_argument}",
                    "--build-arg", "LLAMINAR_TEST_RUNNER_INVENTORY="
@@ -396,6 +434,7 @@ def build(args, source: dict, directory: Path, *,
                    "--build-arg", f"LLAMINAR_TEST_UID={os.getuid()}",
                    "--build-arg", f"LLAMINAR_TEST_GID={os.getgid()}",
                    "--build-arg", f"LLAMINAR_CPU_ISA={args.cpu_isa}",
+                   *toolchain_arguments,
                    *persistent_build_cache_arguments(args.cpu_isa, role,
                                                      external_cache_owner), str(context)]
         started = time.monotonic()
@@ -446,6 +485,8 @@ def run_test_runner(images: dict, command: list[str], args, directory: Path, log
     ctest_scratch = directory / "ctest-temporary"
     ctest_scratch.mkdir(exist_ok=True)
     launch = ["docker", "run", "--rm", "--name", name,
+              # Cancellation must retire this companion with its exact outer owner.
+              *docker_paths.coding_owner_arguments(),
               *docker_paths.device_args(image, "CPU+CUDA+ROCm", user=f"{os.getuid()}:{os.getgid()}"),
               *(part for group in os.getgroups() for part in ("--group-add", str(group))),
               *docker_paths.mounts([(args.models, "/src/models", False),
@@ -491,6 +532,7 @@ def remap_manifest(document: dict, models: Path) -> dict:
         # prevents this join from escaping the caller's admitted model mount.
         return str(models / relative)
     for row in result["cells"]:
+        row["configuration"] = map_predictor_source(row["configuration"], translate)
         row["configuration"]["model"] = translate(row["configuration"]["model"])
         row["model_files"] = [translate(path) for path in row["model_files"]]
     return result
@@ -523,9 +565,11 @@ def e2e_projection(inventory: dict, revision: str) -> dict:
                 or config["model_parity_schema"] != 1 or not isinstance(config.get("id"), str)
                 or not config["id"] or not isinstance(files, list) or not files
                 or any(not isinstance(path, str) or not path for path in files)
-                or len(set(files)) != len(files) or config.get("model") not in files):
+                or len(set(files)) != len(files) or any(path not in files
+                    for path in model_source_fields(config).values())):
             raise ValueError("full inventory omitted a valid configuration or model-file declaration")
-        InventoryScope.ALL.accepts(config)
+        if not InventoryScope.ALL.accepts(config):
+            raise ValueError("full inventory contains a cell outside canonical inventory authority")
         if row["case"] in cases or config["id"] in identities:
             raise ValueError("the full canonical inventory contains duplicate cell identities")
         cases.add(row["case"])
@@ -568,6 +612,7 @@ def validate_parity(report: dict, cells: list[dict]) -> None:
     for field in ("correctness_passed", "performance_requirements_met", "artifact_contract_passed"):
         if report.get(field) is not True:
             raise ValueError(f"production parity gate is red: {field}")
+    validate_prerequisites(report)
     prerequisites = report.get("preflight_tests", [])
     if (report.get("preflight_return_code") != 0 or report.get("preflight_test_count") != len(prerequisites)
             or not any(name.startswith("V2_Unit_") for name in prerequisites)
@@ -913,7 +958,7 @@ def publish(source: dict, directory: Path, finals: dict) -> None:
     branch = os.environ.get("GITHUB_REF", "")
     if (source["dirty"] or os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch")
-            or branch not in ("refs/heads/develop", "refs/heads/master")
+            or branch != "refs/heads/master"
             or os.environ.get("GITHUB_SHA") != source["revision"]):
         raise ValueError("result commit/publication requires an official clean protected-branch CI run")
     remote_head = subprocess.check_output(["git", "ls-remote", "origin", branch], cwd=ROOT, text=True).split()[0]

@@ -13,9 +13,11 @@
 #include "DeviceMoERebalanceABI.h"
 #include "DeviceMoERebalancePublication.h"
 #include "DeviceMoERebalanceMovementJournal.h"
+#include "DeviceMoERebalanceCompletedDecision.h"
 #include "DeviceMoERebalancePolicyShared.h"
 #include "DeviceMoELLEPPlannerScratch.h"
 #include "MoERuntimeTable.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -34,7 +36,7 @@ namespace llaminar2
         kDeviceMoELLEPPlannerMaxParticipants ==
         kDeviceMoEMaxParticipants);
 
-    inline constexpr uint32_t kDeviceMoERebalanceMagic = 0x4d4f4552u; // "MOER"
+    inline constexpr uint32_t kDeviceMoERebalanceMagic = moe_rebalance_abi::kMagic; // "MOER"
     inline constexpr uint32_t kDeviceMoERebalanceVersion =
         moe_rebalance_abi::kVersion;
     inline constexpr uint32_t kDeviceMoERebalanceAssignmentStaticOwner = 0;
@@ -48,6 +50,8 @@ namespace llaminar2
         PlanMissingArrivals = 1u << 2,
         DeferRuntimeApply = 1u << 3,
         CollectLoadStats = 1u << 4,
+        /** Authored Dynamic durable maintenance; never current-batch/cache assignment. */
+        CompletedDynamicDecisions = 1u << 5,
     };
 
     enum class DeviceMoERebalancePlanOp : uint32_t
@@ -290,6 +294,8 @@ namespace llaminar2
          * but its native conditional graph never copies this record to the host.
          */
         DeviceMoERebalanceDispatchTicket dispatch_ticket;
+        /** Successful native policy completions; reset with the request after archival. */
+        DeviceMoERebalanceCompletedDecision completed_decision;
     };
 
     /**
@@ -331,6 +337,8 @@ namespace llaminar2
         uint32_t destination_previous_layer = kDeviceMoEInvalidSlot;
         uint32_t destination_previous_expert = kDeviceMoEInvalidSlot;
         uint32_t destination_generation = 0;
+        /** Must publish zero: explicit authority for the former four-byte ABI gap. */
+        uint32_t reserved = 0;
         /** Demand sealed by the planner before histogram scratch is reused. */
         uint64_t activation_count = 0;
     };
@@ -454,8 +462,8 @@ namespace llaminar2
 
     enum class DeviceMoERebalanceStatusCode : uint32_t
     {
-        Ok = 0,
-        WindowNotReady = 1,
+        Ok = moe_rebalance_abi::kStatusOk,
+        WindowNotReady = moe_rebalance_abi::kStatusWindowNotReady,
         InvalidConfig = 2,
         InvalidRuntime = 3,
         MissingHistogram = 4,
@@ -558,7 +566,12 @@ namespace llaminar2
         uint32_t initial_maintenance_period_tokens = 1;
         /** Recurring serial-visible decode period after the first boundary. */
         uint32_t maintenance_period_tokens = 1;
+        /// Collective stride and metadata tail shared with the workspace contract.
+        moe_rebalance_abi::HistogramLayout histogram_layout = moe_rebalance_abi::HistogramLayout::ResidentOnly;
+        /// Immutable layer-indexed transfer family ranges; required for the transfer family layout.
+        const DeviceMoETransferSlotRange *transfer_slot_layer_ranges = nullptr;
     };
+    static_assert(offsetof(DeviceMoERebalanceConfig, histogram_layout) == moe_rebalance_abi::kConfigHistogramLayoutOffset);
 
     /**
      * @brief Identify the evidence lifecycle of a prefill payload transfer.
@@ -814,7 +827,15 @@ namespace llaminar2
     static_assert(sizeof(DeviceMoERebalanceWaveProgress) == moe_rebalance_abi::kWaveProgressBytes);
     static_assert(std::is_trivially_copyable_v<DeviceMoERebalanceGraphControllerState>);
     static_assert(sizeof(DeviceMoERebalanceGraphControllerState) == moe_rebalance_abi::kGraphControllerBytes);
+    static_assert(offsetof(DeviceMoERebalanceGraphControllerState, completed_decision) == moe_rebalance_abi::kCompletedDecisionOffset);
     static_assert(std::is_trivially_copyable_v<DeviceMoERebalancePlanEntry>);
+    static_assert(std::is_standard_layout_v<DeviceMoERebalancePlanEntry>);
+    static_assert(std::has_unique_object_representations_v<DeviceMoERebalancePlanEntry>,
+                  "every command byte must have one typed field authority");
+    static_assert(offsetof(DeviceMoERebalancePlanEntry, reserved) ==
+                  moe_rebalance_abi::kPlanEntryReservedOffset);
+    static_assert(offsetof(DeviceMoERebalancePlanEntry, activation_count) ==
+                  moe_rebalance_abi::kPlanEntryActivationCountOffset);
     static_assert(
         sizeof(DeviceMoERebalancePlanEntry) ==
             moe_rebalance_abi::kPlanEntryBytes,
@@ -1142,6 +1163,15 @@ namespace llaminar2
                deviceMoERebalanceModeMovesFixedPayloadCapacity(mode);
     }
 
+    /** @return Exact histogram wire layout for the admitted transport, without needing device addresses. */
+    inline moe_rebalance_abi::HistogramLayout deviceMoERebalanceHistogramLayout(
+        DeviceMoERebalanceTransferMode mode) noexcept
+    {
+        return deviceMoERebalanceModeUsesTransferSlots(mode)
+            ? moe_rebalance_abi::HistogramLayout::TransferFamilyOccupancy
+            : moe_rebalance_abi::HistogramLayout::ResidentOnly;
+    }
+
     inline bool deviceMoERebalanceModePlansMissingArrivals(
         DeviceMoERebalanceTransferMode mode) noexcept
     {
@@ -1390,6 +1420,7 @@ namespace llaminar2
     {
         return config.magic == kDeviceMoERebalanceMagic &&
                config.version == kDeviceMoERebalanceVersion &&
+               moe_rebalance_abi::histogramLayoutMatchesRanges(config.histogram_layout, config.transfer_slot_layer_ranges) &&
                config.num_layers > 0 &&
                config.num_experts > 0 &&
                config.num_experts <= kDeviceMoEMaxExperts &&
@@ -1473,18 +1504,27 @@ namespace llaminar2
                static_cast<uint64_t>(expert);
     }
 
+    /** @return Whether a logical expert publishes its complete movable payload. */
     inline bool deviceMoEDescriptorReady(const DeviceMoEExpertDescriptor &desc) noexcept
     {
         return desc.logical_expert_id >= 0 &&
-               desc.weightsReady();
+               desc.movableWeightsReady();
     }
 
+    /** @return Whether unoccupied arrival storage has the declared projection family. */
     inline bool deviceMoETransferDescriptorReady(const DeviceMoEExpertDescriptor &desc) noexcept
     {
-        return desc.weightsReady();
+        return desc.movableWeightsReady();
     }
 
-    inline bool deviceMoENativeVnniFormatForCodebook(
+    /** @brief Resolve physical decoder storage for immutable transfer descriptors.
+     * @param codebook_id Physical execution codebook, not original source identity.
+     * @param payload_bytes_per_block Receives compact payload width per 32 values.
+     * @param is_asymmetric Receives physical secondary-plane presence, including raw source coefficients.
+     * @param has_emins Receives extended-minimum-plane presence.
+     * @return Whether this physical format has a complete storage contract.
+     */
+    inline bool deviceMoENativeQuantisedFormatForCodebook(
         uint8_t codebook_id,
         uint8_t &payload_bytes_per_block,
         uint8_t &is_asymmetric,
@@ -1497,7 +1537,16 @@ namespace llaminar2
         {
         case 0:
         case 4:
+        case kNativeQuantisedMXFP4Codebook:
             payload_bytes_per_block = 16;
+            return true;
+        case kNativeQuantisedQ2_0Codebook:
+            payload_bytes_per_block = 8;
+            return true;
+        case kNativeQuantisedIQ4XSSourceScaleCodebook:
+            // Physical secondary presence: raw source coefficient, not a minimum.
+            payload_bytes_per_block = 16;
+            is_asymmetric = 1;
             return true;
         case 5:
             payload_bytes_per_block = 16;
@@ -1525,6 +1574,7 @@ namespace llaminar2
             return true;
         case 11:
             payload_bytes_per_block = 13;
+            is_asymmetric = 1; // Physical raw source nibble; no additive minimum.
             return true;
         case 12:
             payload_bytes_per_block = 12;
@@ -1552,12 +1602,12 @@ namespace llaminar2
     }
 
     inline bool deviceMoEProjectionFormat(
-        const DeviceNativeVNNIMatrixDesc &desc,
+        const DeviceNativeQuantisedMatrixDesc &desc,
         uint8_t &payload_bytes_per_block,
         uint8_t &is_asymmetric,
         uint8_t &has_emins) noexcept
     {
-        return deviceMoENativeVnniFormatForCodebook(
+        return deviceMoENativeQuantisedFormatForCodebook(
             desc.codebook_id,
             payload_bytes_per_block,
             is_asymmetric,
@@ -1565,7 +1615,7 @@ namespace llaminar2
     }
 
     /**
-     * @brief Resolve immutable allocation capacity for a NativeVNNI descriptor.
+     * @brief Resolve immutable allocation capacity for a NativeQuantised descriptor.
      *
      * Model weights have an exact-format allocation and therefore leave the
      * explicit capacity fields at zero. Transfer slots carry non-zero capacity
@@ -1573,7 +1623,7 @@ namespace llaminar2
      * changing any graph-captured pointer.
      */
     inline bool deviceMoEProjectionAllocationCapacity(
-        const DeviceNativeVNNIMatrixDesc &desc,
+        const DeviceNativeQuantisedMatrixDesc &desc,
         uint8_t &payload_bytes_per_block,
         uint8_t &has_mins,
         uint8_t &has_emins) noexcept
@@ -1603,15 +1653,17 @@ namespace llaminar2
      * @brief Test whether one formatted matrix fits a stable transfer allocation.
      */
     inline bool deviceMoEMatrixFitsTransferCapacity(
-        const DeviceNativeVNNIMatrixDesc &src,
-        const DeviceNativeVNNIMatrixDesc &dst) noexcept
+        const DeviceNativeQuantisedMatrixDesc &src,
+        const DeviceNativeQuantisedMatrixDesc &dst) noexcept
     {
-        if (src.n != dst.n ||
-            src.k != dst.k ||
-            src.blocks_per_row != dst.blocks_per_row)
-        {
+        if (src.n != dst.n || src.k != dst.k || src.blocks_per_row != dst.blocks_per_row)
             return false;
-        }
+        if (src.metadata_layout || dst.metadata_layout)
+            return src.metadata_layout && dst.metadata_layout && src.codebook_id == dst.codebook_id &&
+                nativeQuantisedLayoutValid(src.codebook_id, src.metadata_layout) &&
+                nativeQuantisedLayoutValid(dst.codebook_id, dst.metadata_layout) &&
+                nativeQuantisedLayoutPhase(src.metadata_layout) == nativeQuantisedLayoutPhase(dst.metadata_layout) &&
+                src.valid() && dst.valid() && src.mins && dst.mins && !src.emins && !dst.emins;
 
         uint8_t src_payload_bytes = 0;
         uint8_t src_is_asymmetric = 0;
@@ -1642,8 +1694,8 @@ namespace llaminar2
      * kernels are updated.
      */
     inline void deviceMoERetargetTransferMatrixFormat(
-        DeviceNativeVNNIMatrixDesc &dst,
-        const DeviceNativeVNNIMatrixDesc &src) noexcept
+        DeviceNativeQuantisedMatrixDesc &dst,
+        const DeviceNativeQuantisedMatrixDesc &src) noexcept
     {
         dst.n = src.n;
         dst.k = src.k;
@@ -1652,15 +1704,16 @@ namespace llaminar2
         dst.source_codebook_id = src.source_codebook_id;
         dst.source_is_superblock = src.source_is_superblock;
         dst.source_identity_present = src.source_identity_present;
+        // Representation and phase already agree; the destination owns its code bit offset.
     }
 
-    inline uint64_t deviceMoEMatrixBlockCount(const DeviceNativeVNNIMatrixDesc &desc) noexcept
+    inline uint64_t deviceMoEMatrixBlockCount(const DeviceNativeQuantisedMatrixDesc &desc) noexcept
     {
         return static_cast<uint64_t>(desc.blocks_per_row) * static_cast<uint64_t>(desc.n);
     }
 
     inline uint64_t deviceMoEMatrixPayloadBytes(
-        const DeviceNativeVNNIMatrixDesc &desc,
+        const DeviceNativeQuantisedMatrixDesc &desc,
         const DeviceMoEExpertDirectoryEntry &entry) noexcept
     {
         (void)entry;
@@ -1678,13 +1731,13 @@ namespace llaminar2
         return deviceMoEMatrixBlockCount(desc) * static_cast<uint64_t>(payload_bytes_per_block);
     }
 
-    inline uint64_t deviceMoEMatrixScalesBytes(const DeviceNativeVNNIMatrixDesc &desc) noexcept
+    inline uint64_t deviceMoEMatrixScalesBytes(const DeviceNativeQuantisedMatrixDesc &desc) noexcept
     {
         return deviceMoEMatrixBlockCount(desc) * sizeof(uint16_t);
     }
 
     inline uint64_t deviceMoEMatrixMinsBytes(
-        const DeviceNativeVNNIMatrixDesc &desc,
+        const DeviceNativeQuantisedMatrixDesc &desc,
         const DeviceMoEExpertDirectoryEntry &entry) noexcept
     {
         (void)entry;
@@ -1703,7 +1756,7 @@ namespace llaminar2
     }
 
     inline uint64_t deviceMoEMatrixEminsBytes(
-        const DeviceNativeVNNIMatrixDesc &desc,
+        const DeviceNativeQuantisedMatrixDesc &desc,
         const DeviceMoEExpertDirectoryEntry &entry) noexcept
     {
         (void)entry;
@@ -1724,9 +1777,15 @@ namespace llaminar2
     }
 
     inline bool deviceMoEMatrixCopyReady(
-        const DeviceNativeVNNIMatrixDesc &desc,
+        const DeviceNativeQuantisedMatrixDesc &desc,
         const DeviceMoEExpertDirectoryEntry &entry) noexcept
     {
+        if (desc.metadata_layout)
+        {
+            // Coded Q2_K owns original superblock headers, not per-block emins.
+            return desc.valid() && nativeQuantisedLayoutValid(desc.codebook_id, desc.metadata_layout) &&
+                desc.mins && !desc.emins;
+        }
         (void)entry;
         uint8_t payload_bytes_per_block = 0;
         uint8_t is_asymmetric = 0;
@@ -1748,12 +1807,15 @@ namespace llaminar2
 
     inline bool deviceMoEDirectoryCopyReady(const DeviceMoEExpertDirectoryEntry &entry) noexcept
     {
+        if (!deviceMoEProjectionPayloadValid(entry.descriptor))
+            return false;
         if (deviceMoEWeightFormatIsFloating(entry.descriptor.weight_format))
             return deviceMoEFloatingExpertCopyReady(entry.descriptor);
-        return entry.descriptor.weight_format == DeviceMoEWeightFormat::NativeVNNI &&
+        return entry.descriptor.weight_format == DeviceMoEWeightFormat::NativeQuantised &&
                deviceMoEMatrixCopyReady(entry.descriptor.gate, entry) &&
                deviceMoEMatrixCopyReady(entry.descriptor.up, entry) &&
-               deviceMoEMatrixCopyReady(entry.descriptor.down, entry);
+               (entry.descriptor.projection_set == DeviceMoEProjectionSet::GateUp ||
+                deviceMoEMatrixCopyReady(entry.descriptor.down, entry));
     }
 
     inline bool deviceMoEDirectoryEntryReady(
@@ -1808,9 +1870,13 @@ namespace llaminar2
         const DeviceMoEExpertDirectoryEntry &src,
         const DeviceMoEExpertDirectoryEntry &dst) noexcept
     {
+        if (src.descriptor.projection_set != dst.descriptor.projection_set ||
+            !deviceMoEProjectionPayloadValid(src.descriptor) ||
+            !deviceMoEProjectionPayloadValid(dst.descriptor))
+            return false;
         if (deviceMoEWeightFormatIsFloating(src.descriptor.weight_format))
             return deviceMoEFloatingExpertFitsTransferCapacity(src.descriptor, dst.descriptor);
-        if (src.descriptor.weight_format != DeviceMoEWeightFormat::NativeVNNI)
+        if (src.descriptor.weight_format != DeviceMoEWeightFormat::NativeQuantised)
             return false;
         return deviceMoEMatrixFitsTransferCapacity(
                    src.descriptor.gate,
@@ -1818,9 +1884,10 @@ namespace llaminar2
                deviceMoEMatrixFitsTransferCapacity(
                    src.descriptor.up,
                    dst.descriptor.up) &&
-               deviceMoEMatrixFitsTransferCapacity(
+               (src.descriptor.projection_set == DeviceMoEProjectionSet::GateUp ||
+                deviceMoEMatrixFitsTransferCapacity(
                    src.descriptor.down,
-                   dst.descriptor.down);
+                   dst.descriptor.down));
     }
 
     /**
@@ -1841,9 +1908,10 @@ namespace llaminar2
         deviceMoERetargetTransferMatrixFormat(
             dst.descriptor.up,
             src.descriptor.up);
-        deviceMoERetargetTransferMatrixFormat(
-            dst.descriptor.down,
-            src.descriptor.down);
+        if (deviceMoEProjectionSetHasDown(src.descriptor.projection_set))
+            deviceMoERetargetTransferMatrixFormat(
+                dst.descriptor.down,
+                src.descriptor.down);
     }
 
     inline int32_t deviceMoEFirstResidentParticipant(
@@ -1924,6 +1992,8 @@ namespace llaminar2
             return false;
         }
         plan_entries[*plan_count] = entry;
+        // Reserved transport bytes are canonical, never inherited allocator contents.
+        plan_entries[*plan_count].reserved = 0u;
         ++(*plan_count);
         if (status)
             ++status->planned_arrivals;

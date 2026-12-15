@@ -10,6 +10,10 @@
  * - Wraps CuBLASGemmKernel for actual computation
  * - Handles tensor type dispatch (FP32, FP16, BF16)
  * - All tensor data must be on GPU before calling
+ * - Explicit GDN operand modes retain FP32 C and evaluate ordinary multi-row
+ *   prefill with the fixed-K contract (scalar FMA for FP32, tensor-core MMA
+ *   for FP16RNE after one exact half cast into named workspace), so prompt
+ *   rows are independent of chunking and bucket size.
  *
  * **Usage**:
  * ```cpp
@@ -24,6 +28,8 @@
 #pragma once
 
 #include "kernels/common/FloatingOutputPartitionScope.h"
+#include "kernels/FloatingActivationOperandPrecision.h"
+#include "kernels/common/FixedHalfProjectionGroup.h"
 
 #include "tensors/TensorKernels.h"
 #include <memory>
@@ -60,7 +66,7 @@ namespace llaminar2
          *
          * **Thread Safety**:
          * - Single kernel instance should be used from one thread
-         * - cuBLAS handle is per-kernel (not shared)
+         * - Context-owned cuBLAS submissions serialize handle configuration
          */
         class CUDAFloatingPointGemmKernel : public ITensorGemm, public IWorkspaceConsumer
         {
@@ -80,14 +86,16 @@ namespace llaminar2
              *
              * @param weights FP32/FP16/BF16 tensor (must be on GPU)
              * @param cuda_device_id CUDA device ID (from cudaGetDevice, NOT global index)
-             * @param precision Precision mode (default: auto-detect from tensor)
+             * @param precision Prepared weight encoding.
+             * @param operand_precision Immutable activation/compute policy; Native preserves existing dispatch.
              *
              * @throws std::runtime_error if weight type not supported or not on GPU
              */
             CUDAFloatingPointGemmKernel(
                 const TensorBase *weights,
                 int cuda_device_id,
-                Precision precision = Precision::FP32);
+                Precision precision = Precision::FP32,
+                FloatingActivationOperandPrecision operand_precision = FloatingActivationOperandPrecision::Native);
 
             /**
              * @brief Construct kernel from raw device pointer (GPU pipeline path)
@@ -101,13 +109,15 @@ namespace llaminar2
              * @param cuda_device_id CUDA device ID
              * @param precision Precision mode
              * @param lifetime_owner Shared pointer that keeps the VRAM pool alive
+             * @param operand_precision Immutable policy; FP16RNE requires FP16 weights and FP32 C.
              */
             CUDAFloatingPointGemmKernel(
                 const void *d_weights,
                 int N, int K,
                 int cuda_device_id,
                 Precision precision,
-                std::shared_ptr<void> lifetime_owner);
+                std::shared_ptr<void> lifetime_owner,
+                FloatingActivationOperandPrecision operand_precision = FloatingActivationOperandPrecision::Native);
 
             ~CUDAFloatingPointGemmKernel() override;
 
@@ -165,6 +175,21 @@ namespace llaminar2
                 return FloatingOutputPartitionScope::begin(*this, actual_columns, serial_columns);
             }
 
+            /** @return Immutable operand arithmetic used by preparation/fusion identity. */
+            FloatingActivationOperandPrecision floatingActivationOperandPrecision() const noexcept override
+            { return operand_precision_; }
+
+            /**
+             * @brief Select the same fixed-order arithmetic for serial and live verifier rows.
+             * @param rows Optional controller-owned verifier geometry.
+             * @return Scope carrying device-owned active rows to cast and projection.
+             */
+            std::unique_ptr<VerifierKernelModeScope> beginVerifierDecodeEquivalentScope(
+                std::optional<DeviceRowRange> rows = std::nullopt) override
+            {
+                return ITensorGemm::beginVerifierDecodeEquivalentScope(rows);
+            }
+
             /** @return Prepared physical output width used by admission and equivalence checks. */
             int get_n() const override { return static_cast<int>(N_); }
 
@@ -172,6 +197,14 @@ namespace llaminar2
             int get_k() const override { return static_cast<int>(K_); }
 
             bool supports_fused_projection() const override { return true; }
+
+            /** @brief Bind independent live request rows only to native floating fixed-order kernels. */
+            std::unique_ptr<VerifierKernelModeScope> beginFloatingRequestRowsScope(DeviceRequestRowRanges rows) override
+            {
+                if(operand_precision_!=FloatingActivationOperandPrecision::Native)
+                    throw std::invalid_argument("Counted floating requests require native activation operands");
+                return makeFloatingRequestRowsScope(rows);
+            }
 
             bool multiply_fused_tensor(
                 const TensorBase *input,
@@ -283,6 +316,7 @@ namespace llaminar2
             const void *d_weights_;     // Device pointer to weight data
             int cuda_device_id_;
             Precision precision_;
+            FloatingActivationOperandPrecision operand_precision_; ///< Immutable prepared arithmetic identity.
             size_t N_; // Output features (weight rows)
             size_t K_; // Input features (weight cols)
 
@@ -292,10 +326,70 @@ namespace llaminar2
             // Lifetime owner: keeps VRAM pool alive when constructed from raw pointer
             std::shared_ptr<void> lifetime_owner_;
 
-            // GPU stream for graph capture (nullptr = default stream)
+            // Exact borrowed stream for capture; null means unbound and is rejected.
             void *gpu_stream_ = nullptr;
 
             DeviceWorkspaceManager *bound_workspace_ = nullptr;
+
+
+            /**
+             * @brief Publish live FP32 rows as FP16RNE on the consumer stream.
+             * @param source Stable FP32 [m,k] source with all physical rows defined.
+             * @param m Physical capacity; the verifier scope supplies the device-owned live range.
+             * @param k Prepared reduction width.
+             * @param workspace PMA-owned FULL_A_FP16 bank, retained through replay.
+             * @return Borrowed half operand; no allocation or synchronization.
+             * @throws std::invalid_argument Missing/mismatched complete-row storage.
+             * @throws std::runtime_error The exact-stream cast cannot enqueue.
+             */
+            const void *prepareFP16Operand(const float *source, int m, int k,
+                DeviceWorkspaceManager *workspace);
+
+            /**
+             * @brief Submit actual typed A/B through the fixed 256-part FP32 reduction.
+             * @param input FP32 or FP16RNE [m,k], according to immutable operand mode.
+             * @param output FP32 [m,n], with no hidden half result bank.
+             * @param m Physical capacity with an optional device-owned live range.
+             * @param n Prepared output width.
+             * @param k Prepared reduction width.
+             * @param workspace Persistent library scratch on the exact stream.
+             * @return Enqueue success; emits source-owned arithmetic evidence.
+             */
+            bool submitFixedOperandProjection(const void *input, float *output, int m, int n, int k,
+                DeviceWorkspaceManager *workspace);
+
+            /**
+             * @brief Submit ordinary fully-active multi-row explicit-operand projection.
+             * @param input FP32/half A [m,k], selected by immutable policy.
+             * @param output FP32 C [m,n]. @param m Fully-active rows.
+             * @param n Prepared output width. @param k Prepared reduction width.
+             * @param workspace Retained scratch. @return Submission success.
+             * @details Half operands use submitFixedKHalfGroup(), FP32 submitFixedKFP32Group().
+             */
+            bool submitOperandProjection(const void *input, float *output, int m, int n, int k,
+                DeviceWorkspaceManager *workspace);
+
+            /**
+             * @brief Submit one ordinary half-RNE group through the fixed-K contract.
+             * @param group Published half bank, persistent half weights and FP32 outputs.
+             * @param m Physical rows. @param k Prepared reduction width.
+             * @param workspace Admitted scratch holding the bounded partition-chain bank.
+             * @return Submission success; emits the schedule as PerfStats evidence.
+             * @throws std::invalid_argument For a missing stream, workspace or bank.
+             */
+            bool submitFixedKHalfGroup(const FixedHalfProjectionGroup &group, int m, int k,
+                DeviceWorkspaceManager *workspace);
+
+            /**
+             * @brief Submit one ordinary strict-FP32 group through the fixed-K scalar contract.
+             * @param group FP32 source rows, persistent FP32 weights and FP32 outputs.
+             * @param m Physical rows. @param k Prepared reduction width.
+             * @param workspace Admitted scratch holding the bounded partition-chain bank.
+             * @return Submission success; emits the schedule as PerfStats evidence.
+             * @throws std::invalid_argument For a missing stream, workspace or bank.
+             */
+            bool submitFixedKFP32Group(const FixedStrictFP32ProjectionGroup &group, int m, int k,
+                DeviceWorkspaceManager *workspace);
 
             bool run_fixed_order_swiglu_down(
                 const TensorBase *gate,

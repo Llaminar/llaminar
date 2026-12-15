@@ -8,7 +8,7 @@
  *
  * Protocol:
  *   1. Each rank copies its data to its shared-memory staging buffer
- *   2. Signals "ready" via atomic epoch counter (store-release)
+ *   2. Signals "ready" via abort-absorbing release publication
  *   3. Spins on all peers' epoch counters (load-acquire + _mm_pause)
  *   4. AVX-512 reduces all N buffers into caller's output
  *   5. Signals "consumed" before any rank may reuse its staging buffer
@@ -22,10 +22,15 @@
  */
 
 #pragma once
+#include "../RootedFloatRecordRange.h"
 
 #include "../ICollectiveBackend.h"
 #include "UPIBackend.h"
+#include "utils/MPISessionOwner.h"
+#include "planning/PhysicalMemoryAuthority.h"
+#include "tensors/AlignedVector.h"
 #include <atomic>
+#include <limits>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -33,11 +38,12 @@
 
 namespace llaminar2
 {
+    namespace test { struct CPURootedPublicationTransportReplayAccess; }
 
     /**
      * @brief Shared-memory layout for N-rank spin-wait allreduce
      *
-     * Dynamically sized based on rank count. Mapped via POSIX shared memory.
+     * Dynamically sized based on rank count. Mapped from an exact file inside the original process-owned shared directory.
      * Layout (all cache-line aligned):
      *   [0, 64)                          → Header (num_ranks)
      *   [64, 64 + N*64)                  → N × EpochSlot (one per rank)
@@ -58,6 +64,16 @@ namespace llaminar2
          * 434-by-2048 prefill payload in one epoch.
          */
         static constexpr size_t CHUNK_CAPACITY = 1u << 20;
+        /**
+         * @brief Half-arena alternating slot capacity for single-barrier double-buffered allreduce.
+         *
+         * Splits each participant's existing 4 MiB chunk region into two disjoint
+         * 2 MiB slots (`slot & 1`). Because a peer cannot publish epoch `E+1`
+         * (writing the alternate slot) until it has completed all reads of the
+         * previous slot from epoch `E`, consecutive allreduce calls require only
+         * one cross-socket barrier per chunk instead of two, with zero extra RAM.
+         */
+        static constexpr size_t DOUBLE_BUFFER_SLOT_CAPACITY = CHUNK_CAPACITY / 2u;
 
         /// Per-rank epoch counters (each on its own cache line)
         struct alignas(CACHE_LINE) EpochSlot
@@ -103,10 +119,31 @@ namespace llaminar2
             return reinterpret_cast<const float *>(base) +
                    static_cast<size_t>(rank) * CHUNK_CAPACITY;
         }
+        float *double_buffer_slot_at(int rank, uint64_t slot)
+        {
+            return buffer_at(rank) + (slot & 1u) * DOUBLE_BUFFER_SLOT_CAPACITY;
+        }
+        const float *double_buffer_slot_at(int rank, uint64_t slot) const
+        {
+            return buffer_at(rank) + (slot & 1u) * DOUBLE_BUFFER_SLOT_CAPACITY;
+        }
 
+        /** @brief Exact original file extent and page-mapped physical span, one creator only. */
+        struct AllocationGeometry { size_t logical_bytes; size_t mapped_bytes; };
+        /** @return The same allocation-owner rounding used by native host mappings. */
+        static AllocationGeometry allocationGeometry(int ranks) {
+            if(ranks<=0)throw std::invalid_argument("Shared CPU expert arena requires positive original membership");
+            const auto logical=compute_size(ranks);
+            using Bytes=AlignedVector<std::byte>;
+            return {logical,Bytes::requiredAllocationBytes(logical,64,Bytes::StorageKind::AnonymousPageMapping)};
+        }
         /// Total arena size in bytes for a given rank count
         static size_t compute_size(int num_ranks)
         {
+            const auto maximum=std::numeric_limits<size_t>::max();
+            const auto per_rank=sizeof(EpochSlot)+CHUNK_CAPACITY*sizeof(float);
+            if(num_ranks<=0 || static_cast<size_t>(num_ranks)>(maximum-sizeof(ShmemSpinArena))/per_rank)
+                throw std::overflow_error("Shared CPU expert arena original membership byte extent overflows");
             return sizeof(ShmemSpinArena) // header (one cache line)
                    + static_cast<size_t>(num_ranks) * sizeof(EpochSlot)
                    + static_cast<size_t>(num_ranks) * CHUNK_CAPACITY * sizeof(float);
@@ -138,7 +175,8 @@ namespace llaminar2
          *                        the native shared-memory SUM contract
          */
         ShmemSpinBackend(int domain_id, int my_rank,
-                         std::unique_ptr<UPICollectiveBackend> general_backend);
+                         std::unique_ptr<UPICollectiveBackend> general_backend,
+                         std::shared_ptr<PhysicalMemoryAuthority> original_memory = {});
 
         ~ShmemSpinBackend() override;
 
@@ -223,6 +261,11 @@ namespace llaminar2
             int root_rank,
             size_t &gathered_record_count);
 
+        /** @brief Same original gather with root-only authenticated compact source ranges. */
+        bool gatherVariableFloatRecordsToRoot(
+            const float *, size_t, float *, size_t, size_t, int, size_t &,
+            std::span<RootedFloatRecordRange>);
+
         bool synchronize() override;
 
         // =====================================================================
@@ -241,8 +284,8 @@ namespace llaminar2
         /// Get this rank's epoch counter value
         uint64_t currentEpoch() const { return my_epoch_; }
 
-        /// Get the POSIX shared-memory name used by this initialized backend.
-        const std::string &shmName() const { return shm_name_; }
+        /// Return the exact diagnostic path of this original root-contained backing.
+        const std::string &backingPath() const { return shared_file_.descriptor()>=0 ? shared_file_.path() : shm_name_; }
 
         /**
          * @brief Return whether an allreduce uses the native shared-memory path.
@@ -273,6 +316,11 @@ namespace llaminar2
                                 size_t count);
         static void reduce_avx512(float *out, const float *a, const float *b,
                                   size_t count);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        /// Four-lane NEON add; byte-identical to reduce_scalar (one rounding per element).
+        static void reduce_neon(float *out, const float *a, const float *b,
+                                size_t count);
+#endif
 
         /// FP16 reduce: convert to FP32, add, convert back
         static void reduce_fp16(uint16_t *out, const uint16_t *a,
@@ -295,6 +343,12 @@ namespace llaminar2
                                        const uint16_t *b, size_t count);
 
     private:
+        friend class GlobalTPContext;
+        friend struct test::CPURootedPublicationTransportReplayAccess;
+        /** @return True only after successful local unmap; original creator backing remains retained. */
+        bool closeOriginalExpertMapping() noexcept;
+        /** @brief Release creator backing only after the original domain's all-member unmap acknowledgement. */
+        void retireOriginalExpertBacking();
         /**
          * @brief Construct, map, first-touch, and anonymize one shared arena.
          *
@@ -318,22 +372,53 @@ namespace llaminar2
          */
         void teardownSharedMemory();
 
+        /**
+         * @brief Publish the next native epoch without replacing an abort witness.
+         * @return True only if the expected prior epoch was advanced and no local
+         *         abort was observed. Failure publishes the absorbing abort state.
+         *
+         * Only the original protocol caller/master advances my_epoch_. Concurrent
+         * abort may replace the shared slot, so normal publication uses one CAS;
+         * neither a precheck/store race nor a retry may resurrect that slot.
+         */
+        bool publishNextEpoch();
+
         /// Wait for a peer epoch in the shared-memory protocol, with abort/timeout handling.
         bool waitForPeerEpoch(int peer_rank, uint64_t target_epoch, const char *phase, size_t count = 0);
+
+        /**
+         * @brief Complete any deferred double-buffered allreduce slot release before a full-arena collective.
+         *
+         * Consecutive allreduce calls alternate between two disjoint half-arena
+         * slots and skip the trailing barrier. Any native collective that uses
+         * the full `CHUNK_CAPACITY` region (`broadcast`, `allgather`, rooted
+         * `gatherVariableFloatRecordsToRoot`, or native `synchronize`) calls
+         * this rank-symmetric barrier first so all peers have finished reading
+         * the last allreduce slot.
+         */
+        bool drainDeferredSlotBarrier(const char *phase);
 
         int domain_id_;
         int my_rank_;
         int num_ranks_ = 0;                  ///< Total ranks (set during initialize)
         uint64_t my_epoch_ = 0;
+        bool has_deferred_slot_barrier_ = false;
+        uint64_t next_double_buffer_slot_ = 0;
 
-        std::string shm_name_;               ///< POSIX shm name generated per initialize() call
-        int shm_fd_ = -1;                    ///< File descriptor for shared memory
+        std::string shm_name_;               ///< Exact root-relative basename published during setup
+        MPISessionOwner::SharedFile shared_file_;
+        std::optional<MPISessionOwner::SharedDirectory> shared_directory_;
+        bool original_expert_mapping_closed_=false;
+        bool original_expert_backing_retired_=false;
+        size_t arena_mapping_bytes_ = 0; ///< Page-rounded mapping span; file and protocol keep logical extent.
+        std::shared_ptr<PhysicalMemoryAuthority> original_memory_; ///< Same admitted domain PMA, never a second ledger.
+        PhysicalMemoryAllocationLease arena_creator_claim_; ///< Only native rank0 owns physical arena pages.
         size_t arena_size_ = 0;              ///< Mapped size in bytes (for munmap)
         ShmemSpinArena *arena_ = nullptr;     ///< Mapped shared-memory arena
-        bool shm_unlinked_ = false;           ///< Whether rank 0 has unlinked shm_name_
 
         std::unique_ptr<UPICollectiveBackend> general_backend_; ///< UPI implementation for other collective semantics
         std::atomic<bool> abort_requested_{false};       ///< Local abort requested for this backend
+        std::atomic<bool> in_team_allgather_ok_{true};   ///< Shared protocol status for collective in-team allgather
         /** Persistent per-rank element counts for rooted publication. */
         std::vector<size_t> rooted_publication_element_counts_;
         /** Persistent root destination offsets in FP32 elements. */

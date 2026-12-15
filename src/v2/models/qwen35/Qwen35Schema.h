@@ -59,16 +59,6 @@ namespace llaminar2
 
         std::string architectureName() const override { return "qwen35"; }
 
-        SamplingParams getRecommendedSamplingParams() const override
-        {
-            SamplingParams params;
-            params.temperature = 0.6f;
-            params.top_p = 0.95f;
-            params.top_k = 20;
-            params.presence_penalty = 1.5f;
-            return params;
-        }
-
         /** @brief Return the shared Qwen continuation with its paragraph boundary. */
         std::string getStopThinkingPrompt() const override
         {
@@ -163,9 +153,6 @@ namespace llaminar2
             GraphSchema schema;
             schema.name = "qwen35";
             schema.version = "1.0";
-
-            schema.tp_allreduce_default_precision = "fp16";
-            schema.tp_allreduce_fp32_layer_count = 6;
 
             schema.required_params = {
                 "n_layers", "d_model", "n_heads", "n_kv_heads",
@@ -368,7 +355,7 @@ namespace llaminar2
                 {"workspace_context", {"batch_size * local_n_heads * seq_len", "head_dim"}, "fp32", BufferSemantic::Scratch, "attn_workspace", 5, "Attention context"},
                 {"workspace_mask", {"batch_size * seq_len", "seq_len"}, "fp32", BufferSemantic::Scratch, "attn_workspace", 5, "Attention mask"},
                 {"lm_head_input_row", {"1", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Stable selected hidden row for bucketed prefill LM head"},
-                {"lm_head_input_rows", {"mtp_target_query_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Compact verifier hidden rows for row-indexed LM head"},
+                {"lm_head_input_rows", {"terminal_logit_row_capacity", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "Compact ordinary or verifier hidden rows for row-indexed LM head"},
 
                 // Every sidecar tensor owns the complete configured flattened
                 // verifier capacity. Runtime execution still supplies the
@@ -393,7 +380,7 @@ namespace llaminar2
                 {"mtp_up", {"mtp_target_query_rows", "mtp_d_ff"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP FFN up projection"},
                 {"mtp_ffn_output", {"mtp_target_query_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP FFN output"},
                 {"mtp_logits", {"mtp_target_query_rows", "mtp_vocab"}, "fp32", BufferSemantic::Scratch, "", 0, "Participant MTP logits: explicit vocabulary shard or mirrored full vocabulary at any TP scope"},
-                {"mtp_logits_gathered", {"mtp_global_gather_rows", "mtp_global_gather_vocab"}, "fp32", BufferSemantic::Scratch, "", 0, "Full-vocabulary explicit-sharded GlobalTP MTP rows; conditionally 1x1 when no gather is owned"},
+                {"mtp_logits_gathered", {"mtp_gather_rows", "mtp_gather_vocab"}, "fp32", BufferSemantic::Scratch, "", 0, "Full-vocabulary sharded MTP condition/verifier rows at any TP scope; 1x1 for mirrored output"},
             };
 
             schema.model_buffers = {

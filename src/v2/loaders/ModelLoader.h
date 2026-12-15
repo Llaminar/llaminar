@@ -8,6 +8,7 @@
  *  - Core quantization formats (F32, F16, Q4_0, Q6_K, Q8_0, IQ4_NL)
  *  - Simple tensor loading API for pipeline integration
  *  - Device-aware tensor creation (CPU, CUDA, ROCm)
+ *  - Exact native 3D expert K-block/N-row projection into retained compact storage
  *  - INT8 dequantization mode (for AVX512-VNNI / CUDA INT8 GEMM)
  *
  * Simplified from V1 ModelLoader (3870 lines) to focus on:
@@ -27,15 +28,19 @@
 #include "IModelLoader.h" // Interface
 #include "MmapRegion.h"   // RAII mmap wrapper for zero-copy loading
 #include "ModelPayloadAccessPattern.h"
+#include "SharedPredictorGGUFSource.h"
 #include "../backends/DeviceId.h"
 #include "../execution/config/RuntimeConfig.h" // for WeightPrecision
 #include "../tensors/TensorFactory.h"          // for owned_factory_
+#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llaminar2
@@ -44,6 +49,7 @@ namespace llaminar2
     // Forward declarations
     class TensorBase;
     class IMPIContext;
+    class Qwen4ExpSidecarManifest;
 
     // =============================================================================
     // GGUF TYPE DEFINITIONS
@@ -108,7 +114,9 @@ namespace llaminar2
         IQ3_S = 21,
         IQ2_S = 22,
         IQ4_XS = 23,
-        IQ1_M = 29
+        IQ1_M = 29,
+        MXFP4 = 39, ///< OCP MXFP4: E8M0 exponent + 32 FP4 E2M1 codes (17 bytes / 32 values).
+        Q2_0 = 42
     };
 
     /**
@@ -120,12 +128,21 @@ namespace llaminar2
         std::vector<uint8_t> data;
         uint64_t array_length = 0; // For ARRAY type, stores number of elements
 
+        /// Exact on-disk element subtype; absent for scalar values.
+        std::optional<GGUFValueType> array_element_type;
+
         // String array storage (for tokenizer vocabulary, merges, etc.)
         std::vector<std::string> string_array_value;
 
         // Typed accessors
         uint32_t asUInt32() const;
         uint64_t asUInt64() const;
+        /** @brief Read an integer scalar exactly; reject negative, malformed, or non-integer values. */
+        uint64_t asUInt64Checked() const;
+        /** @brief Widen an integer array exactly; reject negative elements and malformed payloads. */
+        std::vector<uint64_t> asUInt64Array() const;
+        /** @brief Read signed integer elements exactly; reject unsigned values above INT64_MAX. */
+        std::vector<int64_t> asInt64Array() const;
         float asFloat32() const;
         std::string asString() const;
         uint64_t asArrayLength() const { return array_length; }
@@ -182,6 +199,7 @@ namespace llaminar2
 
         std::map<std::string, GGUFValue> metadata;
         std::vector<GGUFTensorInfo> tensors;
+        std::unordered_map<std::string, size_t> tensor_index;
 
         uint64_t data_offset = 0; // Byte offset to tensor data region
 
@@ -192,10 +210,28 @@ namespace llaminar2
         std::vector<uint64_t> split_data_offsets; // Data offset for each split
 
         // Helper methods
+        void rebuildTensorIndex();
         bool hasMetadata(const std::string &key) const;
         GGUFTensorInfo *findTensor(const std::string &name);
         const GGUFTensorInfo *findTensor(const std::string &name) const;
     };
+
+    /**
+     * @brief Resolve the dense FFN width shared by graph construction and memory planning.
+     *
+     * This is the single authority for `d_ff`: graph configuration
+     * (`IModelLoader::feedForwardLength`) and `ModelMemoryProfile` both call it,
+     * so admitted and registered arena roots always use one width. Precedence:
+     * `<arch>.feed_forward_length`, then the MoE shared-expert width, then the
+     * routed-expert width, then the dense `blk.N.ffn_gate.weight` /
+     * `blk.N.ffn_up.weight` row count. Router (`ffn_gate_inp`), shared-expert
+     * and packed-expert tensors are deliberately not dense FFN evidence: the
+     * router's expert axis once masqueraded as `d_ff` and under-admitted the
+     * Qwen3.6-35B-A3B CPU arena.
+     * @param model Parsed GGUF metadata and tensor directory.
+     * @return Dense FFN width, or 0 when the source declares none.
+     */
+    uint64_t ggufFeedForwardLength(const GGUFModel &model);
 
     // =============================================================================
     // GGUF LOADER
@@ -220,7 +256,8 @@ namespace llaminar2
          * @param factory TensorFactory for NUMA-aware tensor creation (optional)
          */
         explicit ModelLoader(TensorFactory *factory = nullptr);
-        ~ModelLoader() override = default;
+        /** @brief Retire predictor/target file resources before their shared tensor factory. */
+        ~ModelLoader() override;
 
         /**
          * @brief Enable or disable mmap-based file loading
@@ -290,6 +327,8 @@ namespace llaminar2
          */
         std::shared_ptr<MmapRegion> getMmapRegion(const GGUFTensorInfo *info) const
         {
+            if (predictor_loader_ && info && predictor_loader_->hasTensor(info->name))
+                return predictor_loader_->getMmapRegion(info);
             if (!mmap_region_)
                 return nullptr;
             if (model_.split_count > 1 && info->split_idx > 0)
@@ -306,6 +345,48 @@ namespace llaminar2
          * @return true if successful, false on error
          */
         bool loadModel(const std::string &file_path);
+
+        /**
+         * @brief Authenticate and bind one explicit shared predictor before any tensor materialization.
+         * @param source User-selected GGUF path; its original directory remains separate.
+         * @param materialization Explicit active or metadata-only source usage, sealed with the identity.
+         * @throws std::logic_error If already bound, unloaded, or payload loading has begun.
+         * @throws std::invalid_argument If exact source metadata/roles are incompatible.
+         */
+        void bindSharedPredictor(const SharedPredictorGGUFSource &source,
+            SharedPredictorMaterialization materialization,
+            bool repack_q4_0 = false);
+
+        /** @brief Permanently seal metadata-time source selection before weight admission/preparation. */
+        void sealTensorSources() override;
+
+        /** @return Ordered complete main shard set followed by the explicitly selected predictor shards. */
+        std::vector<std::string> artifactPaths() const;
+
+        /** @return Exact separate predictor directory, or nullptr for a main-only model. */
+        const GGUFModel *ggufPredictorDirectory() const noexcept override;
+
+        /** @return Sealed active/inactive preparation policy for the admitted source. */
+        SharedPredictorMaterialization predictorMaterialization() const noexcept { return predictor_materialization_; }
+        /** @return True iff external shared predictor Q8_0 matrices are repacked to Q4_0 at load (Track 77 Lever C). */
+        bool predictorRepackQ4_0() const noexcept { return predictor_repack_q4_0_; }
+        /**
+         * @brief Authenticate the retained original predictor before a runner borrows the model.
+         * @param requested Exact authored source, or absence for a main-only model.
+         * @param materialization Active/inactive preparation required by the original MTP capacity.
+         * @param repack_q4_0 Required Track 77 Lever C Q8_0->Q4_0 repack policy.
+         * @throws std::invalid_argument For changed source presence/path or preparation policy.
+         * @note Uses the child loader's original file path; split directories describe shards,
+         *       and are legitimately empty for an unsplit predictor. No file is reopened.
+         */
+        void requireSharedPredictorSource(const std::optional<SharedPredictorGGUFSource>& requested,
+            SharedPredictorMaterialization materialization,
+            bool repack_q4_0 = false) const;
+
+
+        /** @return Authenticated predictor policies/native source manifest, or nullptr. */
+        const Qwen4ExpSidecarManifest *predictorManifest() const noexcept override;
+
 
         /**
          * @brief Initialize a minimal valid model structure for testing
@@ -331,6 +412,17 @@ namespace llaminar2
          */
         bool hasTensor(const std::string &tensor_name) const override;
 
+        /** @copydoc IModelLoader::nativeWeightSourcePlacement */
+        CPUStoragePlacement nativeWeightSourcePlacement() const override;
+
+        /** @copydoc IModelLoader::nativeWeightSourceGeometry */
+        NativeWeightSourceGeometry nativeWeightSourceGeometry(const std::string &name) override;
+
+        /** @copydoc IModelLoader::readNativeWeightSourceWindow */
+        void readNativeWeightSourceWindow(
+            const std::string &name, const NativeWeightSourceWindow &window,
+            std::span<std::byte> destination) override;
+
         /**
          * @brief Get tensor shape without loading the full tensor
          * @param name Tensor name
@@ -342,6 +434,12 @@ namespace llaminar2
          * @brief Get parsed model metadata
          */
         const GGUFModel &getModel() const { return model_; }
+
+        /** @return Original immutable tensor descriptor from its physical artifact, or nullptr. */
+        const GGUFTensorInfo *tensorInfo(const std::string &name) const;
+
+        /** @brief Return the exact immutable source directory without materialization. */
+        const GGUFModel *ggufDirectory() const noexcept override { return &model_; }
 
         /**
          * @brief Load tensor from GGUF file with new weight precision API
@@ -439,13 +537,21 @@ namespace llaminar2
             DeviceId device = DeviceId::cpu(),
             WeightPrecision weight_precision = WeightPrecision::NATIVE) override;
 
+        /** @copydoc IModelLoader::loadTensorExpertProjectionSlice */
+        std::shared_ptr<TensorBase> loadTensorExpertProjectionSlice(
+            const std::string &tensor_name, const WeightSliceSpec &slice,
+            DeviceId device = DeviceId::cpu(),
+            WeightPrecision weight_precision = WeightPrecision::NATIVE) override;
+
         // =========================================================================
         // IModelLoader - Metadata Accessors
         // =========================================================================
 
         std::vector<std::string> tensorNames() const override;
+        /** @return Main inventory plus consumed predictor roles; dense exported indexers remain discoverable only. */
+        std::vector<std::string> materializationNames() const override;
         std::string architecture() const override { return model_.architecture; }
-        size_t tensorCount() const override { return model_.tensors.size(); }
+        size_t tensorCount() const override;
         size_t totalBytes() const override;
 
         int getInt(const std::string &key, int default_val = 0) const override;
@@ -460,26 +566,14 @@ namespace llaminar2
         uint64_t headCountKV() const override { return model_.head_count_kv; }
         uint64_t vocabSize() const override { return model_.vocab_size; }
         uint64_t contextLength() const override { return model_.context_length; }
-        uint64_t feedForwardLength() const override
-        {
-            uint64_t d_ff = getUInt64("feed_forward_length", 0);
-            if (d_ff == 0)
-            {
-                // MoE models may not have feed_forward_length; fall back to shared expert or per-expert FFN
-                d_ff = getUInt64("expert_shared_feed_forward_length", 0);
-            }
-            if (d_ff == 0)
-            {
-                d_ff = getUInt64("expert_feed_forward_length", 0);
-            }
-            return d_ff;
-        }
+        uint64_t feedForwardLength() const override { return ggufFeedForwardLength(model_); }
         uint64_t keyLength() const override { return model_.key_length; }
         float ropeTheta() const override { return model_.rope_theta; }
         float rmsNormEps() const override { return model_.rms_norm_eps; }
 
         void releaseMmapRegions() override
         {
+            if (predictor_loader_) predictor_loader_->releaseMmapRegions();
             if (mmap_region_)
             {
                 LOG_DEBUG("[ModelLoader] Releasing mmap region ("
@@ -500,7 +594,7 @@ namespace llaminar2
 
         size_t adviseMmapDontneed() override
         {
-            size_t total = 0;
+            size_t total = predictor_loader_ ? predictor_loader_->adviseMmapDontneed() : 0;
             if (mmap_region_)
             {
                 total += mmap_region_->adviseDontneed();
@@ -519,6 +613,19 @@ namespace llaminar2
         }
 
     private:
+        /**
+         * @brief Share original expert selection storage and copying with exact projection slices.
+         * @param tensor_name Original sealed source tensor.
+         * @param expert_ids Sorted unique original expert slots, never participant ownership.
+         * @param projection Null only for the existing complete-expert API; otherwise explicit full-source coordinates.
+         * @param device Existing target placement.
+         * @param weight_precision Original caller precision; projection slices require NATIVE.
+         * @return The sole final owned native storage, with no hidden parent materialization.
+         */
+        std::shared_ptr<TensorBase> loadTensorExpertSelectionImpl(
+            const std::string &tensor_name, const std::vector<size_t> &expert_ids,
+            const WeightSliceSpec *projection, DeviceId device, WeightPrecision weight_precision);
+
         // Tensor factory (created internally if not provided)
         TensorFactory *factory_;
         std::unique_ptr<TensorFactory> owned_factory_; // Owned factory if created internally
@@ -570,13 +677,40 @@ namespace llaminar2
         bool readString(std::string &str);
         bool readArray(GGUFValue &value);
 
+        /**
+         * @brief Seal the source set and select the original owner for a native tensor operation.
+         * @return Predictor loader only for its authenticated original names; nullptr means main.
+         *
+         * Binding and sealing share one lock, so a materialization cannot race source replacement.
+         */
+        ModelLoader *sealAndSelectTensorSource(const std::string &name);
+
+        // Source binding is a metadata-only startup transaction. Both loaders share factory_.
+        mutable std::mutex source_mutex_;
+        std::atomic<bool> tensor_sources_sealed_{false};
+        SharedPredictorMaterialization predictor_materialization_ = SharedPredictorMaterialization::Inactive;
+        bool predictor_repack_q4_0_ = false;
+        std::unordered_map<std::string, GGUFTensorInfo> repacked_q4_0_tensor_infos_;
+        std::unique_ptr<ModelLoader> predictor_loader_;
+        std::unique_ptr<Qwen4ExpSidecarManifest> predictor_manifest_;
+
+        /** @brief Transcode a loaded Q8_0 tensor into a genuine Q4_0Tensor for Track 77 Lever C. */
+        std::shared_ptr<TensorBase> maybeRepackQ8ToQ4_0(
+            const std::string &tensor_name,
+            std::shared_ptr<TensorBase> loaded,
+            WeightPrecision requested_precision);
+
         // State
         bool loaded_ = false;
         std::string file_path_;
         std::ifstream file_stream_;
         std::vector<std::ifstream> split_streams_; // Additional file streams for multi-part GGUF
+        std::vector<int> read_fds_;                // Lock-free POSIX pread() descriptors per split (0 = main file)
         GGUFModel model_;
         mutable std::mutex file_mutex_; // Protects file_stream_ and split_streams_ for thread-safety
+
+        /** @brief Close all owned POSIX read descriptors without throwing. */
+        void closeReadFds() noexcept;
 
         // mmap state (when use_mmap_ is true)
         bool use_mmap_ = true;

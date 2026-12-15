@@ -18,6 +18,7 @@
 #include "../IComputeStage.h"
 #include "../StageParamsBase.h"
 #include "../../../memory/BufferId.h"
+#include "../../../kernels/common/GatedNormActivation.h"
 
 #include <optional>
 
@@ -53,9 +54,9 @@ namespace llaminar2
             /// normalizes over the full model dimension (d_model).
             int norm_dim = 0;
 
-            /// Apply SiLU activation to gate before multiplying.
-            /// Required for GDN layers: output = RMSNorm(input) * SiLU(gate).
-            bool gate_silu = false;
+            /// Model-declared activation applied after normalization and gain.
+            /// Ordinary GDN uses SiLU; Flash Next uses sigmoid.
+            GatedNormActivation gate_activation = GatedNormActivation::Identity;
 
             // Optional BufferIds for contract-based coherence
             std::optional<BufferId> input_buffer_id;
@@ -81,5 +82,16 @@ namespace llaminar2
     private:
         Params params_;
     };
+
+    /**
+     * @brief Apply one CPU Gated RMSNorm group using the active runtime ISA (AVX-512/AVX2/Scalar).
+     * @details Shared by @ref GatedRMSNormStage and single-OMP CPU megakernel stages to guarantee
+     *          bitwise-identical arithmetic with zero duplicate polynomial code.
+     */
+    void applyCPUGatedRMSNormGroup(
+        const float *input_data, const float *gate_data,
+        const float *gamma_data, float *output_data,
+        size_t offset, size_t norm_dim, size_t gamma_period,
+        float eps, bool subtract_one, GatedNormActivation gate_activation);
 
 } // namespace llaminar2

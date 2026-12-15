@@ -32,8 +32,11 @@
 #include "CollectiveBackendType.h"
 #include "ExecutionDomainDefinition.h"
 #include "OrchestrationPlanningPolicy.h"
+#include "loaders/SharedPredictorGGUFSource.h"
 #include "execution/config/RuntimeConfig.h" // For FusedAttentionBackend
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
+#include "execution/moe/MoERoutedExpertStartupSeedingConfig.h"
+#include "execution/mtp/MTPDraftDietConfig.h"
 #include "execution/parallelism_tree/ParallelismTree.h"
 #include <string>
 #include <vector>
@@ -44,6 +47,14 @@
 
 namespace llaminar2
 {
+
+    /** @brief Authoring intent, resolved against the GGUF before physical admission. */
+    enum class MTPActivationPolicy
+    {
+        Automatic, ///< Enable complete learned heads; models without heads use ordinary decode.
+        Enabled,   ///< Require learned heads and fail if they are missing or incomplete.
+        Disabled,  ///< Ordinary decode, retaining capacity only when explicitly requested.
+    };
 
     // =========================================================================
     // Enums
@@ -361,6 +372,8 @@ namespace llaminar2
         // =========================================================================
 
         std::string model_path; ///< Path to GGUF model file
+        /** Explicit optional shared predictor artifact; main metadata and globals remain authoritative. */
+        std::optional<SharedPredictorGGUFSource> shared_predictor;
         int max_seq_len = 4096; ///< Maximum sequence length
         /**
          * Explicit captured-prefill cap, distinct from KV context capacity.
@@ -404,6 +417,8 @@ namespace llaminar2
         // =========================================================================
 
         bool benchmark_mode = false;            ///< Run benchmark.
+        std::string benchmark_campaign_path; ///< Strict ordered request campaign over one admitted runtime.
+        bool benchmark_campaign_was_provided = false; ///< Rejects an explicitly empty campaign path.
         std::string benchmark_json_output_path; ///< Optional machine-readable benchmark JSON output path.
         std::string benchmark_prompt_file_path; ///< Exact benchmark prompt bytes loaded from this text file.
         bool benchmark_prompt_file_was_provided = false; ///< Distinguishes omission from `--prompt-file ""`.
@@ -466,8 +481,8 @@ namespace llaminar2
         bool moe_shared_experts_gpu = true; ///< Place shared experts on GPU
         bool moe_sparse_experts_cpu = true; ///< Place sparse experts on CPU
 
-        /// Physical routed-expert compute distribution for the standard path.
-        RoutedExpertComputePolicy routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;
+        /// Request intent; inventory binding seals the concrete physical mode.
+        RoutedExpertComputePolicy routed_expert_compute_policy = RoutedExpertComputePolicy::Automatic;
 
         /// Static whole-expert ownership ordering for apportioned domains.
         RoutedExpertOwnerOrder routed_expert_owner_order =
@@ -482,6 +497,9 @@ namespace llaminar2
         /// Durable expert-residency observation and maintenance policy.
         MoERebalanceRuntimeConfig moe_rebalance;
 
+        /// Optional Track 72B multi-domain startup seeding and prior export policy.
+        std::optional<MoERoutedExpertStartupSeedingConfig> moe_startup_seeding;
+
         /// Optional same-layer routed-expert placement plan.
         std::shared_ptr<MoERoutedExpertPlacementPlan> moe_routed_expert_plan;
 
@@ -491,21 +509,28 @@ namespace llaminar2
 
         std::string activation_precision = "fp32"; ///< Only FP32 is implemented for production model activations.
         std::string kv_cache_precision = "auto";   ///< "auto" (q16_1 on CPU, fp16 on GPU), "fp32", "fp16", "q8_1", "q16_1"
-        std::string tp_allreduce_precision_override; ///< "", "auto"/"schema", "fp32", "fp16", or "bf16"
+        std::string tp_allreduce_precision_override; ///< Empty/auto/schema selects global FP16; fp32/fp16/bf16 are explicit.
 
         // =========================================================================
         // Prefix Cache and MTP
         // =========================================================================
 
         PrefixCacheRuntimeConfig prefix_cache; ///< Enabled bounded tiered prefix-state cache settings
+        ImmutableRowTablePolicy ngram_table_policy; ///< Requested native PLE storage preference and bounded mmap windows; resolved only by final PMA admission.
         /**
-         * @brief Disabled-by-default MTP with topology-selected terminal weights.
+         * @brief GGUF-selected dynamic MTP with an explicit serial opt-out.
          *
          * Authoring preserves automatic versus explicit intent. Rank compilation
-         * replaces Automatic with one concrete policy before physical admission;
+         * seals activation and terminal placement before physical admission;
          * low-level runtime and graph objects must never consume this sentinel.
          */
-        MTPRuntimeConfig mtp{.terminal_head_policy = MTPTerminalHeadPolicy::Automatic};
+        MTPActivationPolicy mtp_activation_policy = MTPActivationPolicy::Automatic;
+        MTPRuntimeConfig mtp{
+            .sidecar_dense_policy = MTPSidecarDensePolicy::Automatic,
+            .terminal_head_policy = MTPTerminalHeadPolicy::Automatic,
+            .depth_policy = {.mode = MTPDepthPolicyMode::Dynamic}};
+        /// Optional Track 77 Diet MTP Drafting policy (decoupled from RuntimeConfig.h).
+        std::optional<MTPDraftDietConfig> mtp_draft_diet;
 
         // =========================================================================
         // Weight Sharding
@@ -564,6 +589,17 @@ namespace llaminar2
          */
         static OrchestrationConfig defaults();
     };
+
+    /**
+     * @brief Determine whether the MTP predictor (`blk.48`) executes exclusively on CUDA devices.
+     *
+     * Used by Track 77 `MTPDraftDietMode::Auto` to enable routed-only `blk.48 Q4_0` repacking
+     * (`ShardHomA1`, `W = 0`, `-1.172 GiB/GPU`) automatically on CUDA-hosted predictors (`2x3090`,
+     * `TieredOverlay` with CUDA `continuation_domain`) while keeping ROCm-hosted predictors on
+     * native `Q8_0` in `Auto` until `ROCmGroupedVerifierHCFFN` installs a specialized `Q4_0` shard.
+     */
+    [[nodiscard]] bool mtpDraftDietPredictorExecutesOnCUDA(
+        const OrchestrationConfig &config) noexcept;
 
     /**
      * @brief Validate the routed-expert placement portion of a configuration.

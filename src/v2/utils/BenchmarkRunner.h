@@ -20,6 +20,7 @@
 
 #include "Tokenizer.h"
 #include "Sampler.h"
+#include "PerfStatsCollector.h"
 #include "../execution/local_execution/orchestrators/IInferenceRunner.h"
 #include "../config/OrchestrationConfig.h"
 #include <cstddef>
@@ -29,6 +30,8 @@
 #include <vector>
 #include <chrono>
 #include <functional>
+#include <optional>
+#include <utility>
 
 namespace llaminar2
 {
@@ -85,6 +88,28 @@ namespace llaminar2
     ResolvedBenchmarkPrompt resolveBenchmarkPrompt(const OrchestrationConfig &config);
 
     /**
+     * @brief Immutable prompt bytes and their one canonical tokenizer result.
+     * Benchmark campaigns prepare each natural prompt once before their first
+     * request. Only BenchmarkRunner may construct this value; replay never
+     * rereads an input file or substitutes another tokenization.
+     */
+    class PreparedBenchmarkInput final
+    {
+    public:
+        /** @return Exact immutable prompt origin, bytes and SHA-256. */
+        const ResolvedBenchmarkPrompt &prompt() const noexcept { return prompt_; }
+        /** @return Exact natural token IDs, including their original order. */
+        const std::vector<int> &tokenIds() const noexcept { return tokens_; }
+    private:
+        friend class BenchmarkRunner;
+        /** @brief Seal an already validated tokenizer result with its source. */
+        PreparedBenchmarkInput(ResolvedBenchmarkPrompt prompt, std::vector<int> tokens)
+            : prompt_(std::move(prompt)), tokens_(std::move(tokens)) {}
+        ResolvedBenchmarkPrompt prompt_;
+        std::vector<int> tokens_;
+    };
+
+    /**
      * @brief Inter-step overhead profiling data from the decode loop.
      *
      * Tracks time spent BETWEEN forward() calls: sampling, token broadcast,
@@ -101,6 +126,24 @@ namespace llaminar2
     };
 
     /**
+     * @brief Summary statistics for one latency distribution in milliseconds.
+     *
+     * Used to report time-to-next-visible-emission (ITL) separately from
+     * per-request amortized time per output token (TPOT) so multi-token
+     * speculative bursts and request-batched steps never smear visible wait
+     * times across co-emitted tokens.
+     */
+    struct BenchmarkLatencySummary
+    {
+        double mean_ms = 0.0;    ///< Arithmetic mean of observed samples (ms).
+        double p50_ms = 0.0;     ///< 50th percentile (ms).
+        double p90_ms = 0.0;     ///< 90th percentile (ms).
+        double p99_ms = 0.0;     ///< 99th percentile (ms).
+        double max_ms = 0.0;     ///< Maximum observed sample (ms).
+        std::size_t samples = 0; ///< Number of observed samples.
+    };
+
+    /**
      * @brief One contiguous decode interval aligned to the maintenance cadence.
      *
      * Latencies are partitioned after inference from samples the benchmark
@@ -114,6 +157,19 @@ namespace llaminar2
         int token_count = 0; ///< Samples in this interval.
         double time_ms = 0.0; ///< Sum of emitted-token wall latencies.
         double tokens_per_sec = 0.0; ///< Interval-local generation rate.
+    };
+
+    /**
+     * @brief Completed terminal records observed at one measured request's host boundaries.
+     * These are immutable collector snapshots, not device reads or a new ledger.
+     * Native storage/controller/service windows and reset semantics remain in
+     * their original tags/sequence fields; no cross-window delta is inferred.
+     */
+    struct BenchmarkLookupTerminalBracket
+    {
+        bool collection_enabled = false;
+        std::vector<PerfStatRecord> before_request;
+        std::vector<PerfStatRecord> after_request;
     };
 
     /**
@@ -145,15 +201,25 @@ namespace llaminar2
         double decode_after_prefill_tokens_per_sec = 0.0;
 
         /**
-         * Exact tokens emitted by this measured production request.
+         * Exact tokens emitted by request slot 0 of this measured production request.
          *
-         * Repeated benchmarks previously retained tokens only for the final
-         * request.  That made an adaptive runtime failure impossible to align
-         * with the request/epoch that introduced it.  This is generic output
-         * evidence captured after inference; it neither controls nor probes an
-         * ExpertOverlay authority.
+         * Preserved for compact single-request consumers; multi-request runs
+         * retain every active request slot in `generated_token_ids_by_request`.
          */
         std::vector<int32_t> generated_token_ids;
+
+        /**
+         * Exact emitted token sequence for every active request slot (0..B-1)
+         * in this measured production request.
+         */
+        std::vector<std::vector<int32_t>> generated_token_ids_by_request;
+
+        /** Time-to-next-visible-emission (ITL) distribution for this iteration (ms). */
+        BenchmarkLatencySummary inter_token_latency_ms;
+        /** Per-request amortized time per output token (TPOT) for this iteration (ms). */
+        BenchmarkLatencySummary tpot_ms;
+        /** Mean TPOT (ms/token) for each active request slot (0..B-1) in this iteration. */
+        std::vector<double> tpot_by_request_ms;
 
         /** Completed movement epoch immediately before this request's prefill. */
         std::uint64_t moe_runtime_movement_epoch_start = 0;
@@ -186,6 +252,24 @@ namespace llaminar2
 
         /** Decode trajectory partitioned by the configured maintenance window. */
         std::vector<BenchmarkDecodeWindowResult> decode_windows;
+        BenchmarkLookupTerminalBracket lookup_terminal; ///< Raw completed observations; never synthesized per-tier totals.
+    };
+
+    /**
+     * @brief Result-owned passive arithmetic observations at the pre-measurement boundary.
+     *
+     * Retained graph recording can emit host metadata only during setup/warmup.
+     * Copying those exact records before the measured reset preserves the
+     * observed route and prepared operands without retaining warmup work in the
+     * measured counters. Counts describe host recording/submission observations;
+     * they are neither native graph replay counts nor token counts. Missing
+     * records do not prove that an arithmetic path was absent.
+     */
+    struct BenchmarkSetupArithmeticObservation
+    {
+        bool observed_before_measurement = false; ///< False when the run never reached the measurement boundary.
+        bool collection_enabled = false; ///< Collector policy at that boundary; this snapshot never enables it.
+        std::vector<PerfStatRecord> records; ///< Independent copies of exact tagged arithmetic families, not collector aliases.
     };
 
     /**
@@ -195,12 +279,14 @@ namespace llaminar2
     {
         int measurement_iterations = 3; ///< Number of measured benchmark iterations averaged.
         int warmup_iterations = 1;      ///< Number of pre-measurement warmup iterations.
+        BenchmarkSetupArithmeticObservation setup_warmup_arithmetic; ///< Independent setup/warmup evidence, unaffected by collector resets.
 
         // Exact benchmark input identity (the prompt text itself is deliberately omitted).
         BenchmarkPromptSource prompt_source = BenchmarkPromptSource::BuiltIn;
         std::string prompt_file_path; ///< Source path when `prompt_source == File`.
         size_t prompt_bytes = 0;      ///< Exact byte count before tokenization.
         std::string prompt_sha256;    ///< SHA-256 of the exact pre-tokenization bytes.
+        std::vector<int> prompt_token_ids; ///< Exact once-tokenized natural input; never inferred from output tokens.
 
         // Prefill phase
         int prefill_tokens = 0;              ///< Number of tokens in prefill
@@ -220,10 +306,22 @@ namespace llaminar2
          * ordinary decode rate remains end-user emitted-token throughput.
          */
         double decode_after_prefill_tokens_per_sec = 0.0;
-        std::vector<double> decode_token_latencies_ms; ///< Per emitted token latency samples (ms/token)
-        double decode_latency_mean_ms = 0.0;            ///< Mean per-token decode latency
-        double decode_latency_p50_ms = 0.0;             ///< p50 per-token decode latency
-        double decode_latency_p90_ms = 0.0;             ///< p90 per-token decode latency
+        std::vector<double> decode_token_latencies_ms; ///< Legacy step-amortized token slices (ms/token, used by decode windows)
+        double decode_latency_mean_ms = 0.0;            ///< Mean of decode_token_latencies_ms
+        double decode_latency_p50_ms = 0.0;             ///< p50 of decode_token_latencies_ms
+        double decode_latency_p90_ms = 0.0;             ///< p90 of decode_token_latencies_ms
+
+        /** Time-to-next-visible-emission (ITL) samples across all active slots (ms, never burst-smeared). */
+        std::vector<double> decode_inter_token_latencies_ms;
+        /** Aggregated time-to-next-visible-emission (ITL) summary across measured iterations (ms). */
+        BenchmarkLatencySummary decode_inter_token_latency_ms;
+
+        /** Per-request amortized time-per-output-token (TPOT) samples across all active slots (ms/token). */
+        std::vector<double> decode_tpot_samples_ms;
+        /** Aggregated per-request TPOT summary across measured iterations (ms/token). */
+        BenchmarkLatencySummary decode_tpot_ms;
+        /** Per-slot mean TPOT (ms/token) across active request slots (0..B-1). */
+        std::vector<double> decode_tpot_by_request_ms;
         bool decode_success = false;
 
         // Overall
@@ -234,6 +332,8 @@ namespace llaminar2
         // Generated text (for verification)
         std::string generated_text;
         std::vector<int32_t> generated_token_ids;
+        /** Exact emitted token sequences for every active request slot (0..B-1) of the final measured iteration. */
+        std::vector<std::vector<int32_t>> generated_token_ids_by_request;
 
         // Prefix-cache / MTP observability captured after the benchmark loop.
         PrefixRuntimeStateSnapshot prefix_state;
@@ -303,6 +403,22 @@ namespace llaminar2
         BenchmarkResult run(const OrchestrationConfig &config);
 
         /**
+         * @brief Resolve/tokenize an immutable input without executing inference.
+         * @param config Exact prompt source; all bytes remain significant.
+         * @return Sealed prompt and nonempty natural token sequence.
+         * @throws std::runtime_error For unreadable/empty/failed tokenizer input.
+         */
+        PreparedBenchmarkInput prepareInput(const OrchestrationConfig &config) const;
+
+        /**
+         * @brief Run the same production timing path with a previously sealed input.
+         * @param config Exact request sampling/MTP/decode policy.
+         * @param input Once-tokenized immutable natural prompt.
+         * @return Ordinary BenchmarkResult with the exact input token IDs.
+         */
+        BenchmarkResult run(const OrchestrationConfig &config, const PreparedBenchmarkInput &input);
+
+        /**
          * @brief Print benchmark results in a formatted table
          * @param result Benchmark results to print
          */
@@ -321,6 +437,9 @@ namespace llaminar2
         void setDecodeStepCallback(std::function<void()> cb) { decode_step_cb_ = std::move(cb); }
 
     private:
+        /** @brief Shared timing implementation; preparation never changes the inference path. */
+        BenchmarkResult runImpl(const OrchestrationConfig &config,
+            std::optional<std::reference_wrapper<const PreparedBenchmarkInput>> input);
         std::shared_ptr<IInferenceRunner> runner_;
         std::shared_ptr<ITokenizer> tokenizer_;
         std::function<void()> post_warmup_cb_;
@@ -351,7 +470,11 @@ namespace llaminar2
             int tokens_generated = 0;
             std::string generated_text;
             std::vector<int32_t> generated_token_ids;
+            std::vector<std::vector<int32_t>> generated_token_ids_by_request;
             std::vector<double> token_latencies_ms;
+            std::vector<double> inter_token_latencies_ms;
+            std::vector<double> tpot_samples_ms;
+            std::vector<double> tpot_by_request_ms;
         };
 
         DecodeRunResult runDecode(int n_tokens, int eos_token_id, bool ignore_stop_tokens = false);

@@ -8,6 +8,12 @@
  * - NvidiaDeviceContext (if CUDA available)
  * - AMDDeviceContext (if ROCm available)
  *
+ * Backend-specific cases are registered only in their matching native binary;
+ * missing runtime hardware remains a failed native qualification, not a pass.
+ * - Ordering receipts cover retained compute after DMA on reused stream lanes
+ * - Actual backend-owned workers inherit admitted OpenMP places and restore their creator
+ * - Admission prices every retained verifier width before request execution
+ *
  * **Thread Safety Model**:
  * The device context follows a strict ownership model where all GPU state
  * is owned by a dedicated worker thread. Tests verify both thread-safe
@@ -21,6 +27,7 @@
 #include <gtest/gtest.h>
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceContextPool.h"
+#include "backends/IGPUGraphCapture.h"
 #include "backends/IWorkerGPUContext.h"
 #include "execution/moe/MoEOverlayLocalCapacityPlanner.h"
 #include "execution/mtp/OrdinaryGenerationGraphPlan.h"
@@ -30,14 +37,25 @@
 
 #if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 #include <hip/hip_runtime.h>
+#include "backends/rocm/AMDDeviceContext.h"
+#elif defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
+#include <cuda_runtime_api.h>
+#include "backends/cuda/NvidiaDeviceContext.h"
 #endif
 
+#include <omp.h>
+#include <sched.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <future>
 #include <mutex>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -81,6 +99,214 @@ using namespace llaminar2;
 
 namespace
 {
+    /**
+     * @brief Prove native ordering-only and timing worker-event semantics.
+     * @param ctx Exact initialized worker, used only on its owning thread.
+     *
+     * The public default and explicit Ordering policy must disable timing;
+     * Timing must retain it. A real native elapsed-time query authenticates
+     * the distinction; there is no public event-flags introspection API.
+     */
+    void expectNativeEventPurposes(IWorkerGPUContext &ctx)
+    {
+        ctx.submitAndWait([&] {
+            const auto destroy = [&ctx](void *event) { ctx.destroyEvent(event); };
+            using Event = std::unique_ptr<void, decltype(destroy)>;
+            Event ordinary(ctx.createEvent(), destroy);
+            Event ordering(ctx.createEvent(GPUEventPurpose::Ordering), destroy);
+            Event timing(ctx.createEvent(GPUEventPurpose::Timing), destroy);
+            const std::array<void *, 3> events{ordinary.get(), ordering.get(), timing.get()};
+            const std::array<bool, 3> expects_timing{false, false, true};
+            for (std::size_t index = 0; index < events.size(); ++index)
+            {
+                ASSERT_NE(events[index], nullptr);
+                EXPECT_TRUE(ctx.recordEventChecked(events[index], ctx.defaultStream()));
+                EXPECT_TRUE(ctx.synchronizeEventChecked(events[index]));
+                float elapsed{};
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
+                const auto result = hipEventElapsedTime(&elapsed,
+                    static_cast<hipEvent_t>(events[index]), static_cast<hipEvent_t>(events[index]));
+                EXPECT_EQ(result, expects_timing[index] ? hipSuccess : hipErrorInvalidHandle);
+                (void)hipGetLastError(); // Clear only this intentional API-negative control.
+#elif defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
+                const auto result = cudaEventElapsedTime(&elapsed,
+                    static_cast<cudaEvent_t>(events[index]), static_cast<cudaEvent_t>(events[index]));
+                EXPECT_EQ(result, expects_timing[index] ? cudaSuccess : cudaErrorInvalidResourceHandle);
+                (void)cudaGetLastError(); // Clear only this intentional API-negative control.
+#endif
+                if (expects_timing[index]) EXPECT_GE(elapsed, 0.0f);
+            }
+            // A real elapsed-time query confirms that instrumentation survived
+            // the default-policy change; it is not just a creation flag check.
+            EXPECT_GE(ctx.eventElapsedTime(timing.get(), timing.get()), 0.0f);
+            EXPECT_THROW((void)ctx.createEvent(static_cast<GPUEventPurpose>(255)), std::invalid_argument);
+        });
+    }
+
+    /**
+     * @brief An ordering receipt must cover compute queued after a DMA frontier.
+     * @param ctx Exact initialized worker; all resources use its owning thread.
+     * @param device Full backend/ordinal identity for every transfer and graph.
+     *
+     * Thirty-two independent lanes exceed typical physical DMA-engine counts.
+     * Each copies only its live bytes, launches the production mapped-timeline
+     * wait/publication graph, then records the same ordering event twice. A
+     * CPU-owned test gate holds the captured work pending, so an event which
+     * incorrectly reuses the preceding DMA completion cannot pass the negative
+     * assertion. After release, exact bytes, guards and device-written receipts
+     * prove progress rather than treating an event as a payload certificate.
+     * Five data-only resets reuse every pointer, stream, graph and event.
+     */
+    void expectOrderingAfterCapturedCompute(IWorkerGPUContext &ctx, DeviceId device)
+    {
+        ctx.submitAndWait([&] {
+            constexpr std::size_t lane_count = 32u;
+            constexpr std::size_t generations = 5u;
+            constexpr std::size_t payload_bytes = 4096u + 13u;
+            constexpr std::size_t guard_bytes = 64u;
+            constexpr std::size_t input_offset = 4096u;
+            // The deliberately odd live payload crosses one page. Start the
+            // result/guard region after its complete extent, not after its
+            // rounded-down page, so poisoning outputs cannot edit the oracle.
+            constexpr std::size_t output_offset =
+                input_offset + ((payload_bytes + 4095u) / 4096u) * 4096u;
+            static_assert(input_offset + payload_bytes <= output_offset);
+            constexpr std::size_t lane_stride = payload_bytes + 2u * guard_bytes;
+            constexpr unsigned char guard_pattern = 0xd3u;
+            TransferEngine transfers;
+            const std::array devices{device};
+            auto mapped = transfers.allocateMappedHostRegion(
+                output_offset + lane_count * lane_stride, devices);
+            auto source = transfers.allocateDeviceTransferBuffer(payload_bytes, device);
+            ASSERT_TRUE(mapped && source);
+            auto *const host = static_cast<unsigned char *>(mapped->mutableHostData());
+            auto *const words = reinterpret_cast<std::uint64_t *>(host);
+            std::atomic_ref<std::uint64_t> gate(words[0]);
+            gate.store(1u, std::memory_order_release);
+            for (std::size_t byte = 0; byte < payload_bytes; ++byte)
+                host[input_offset + byte] = static_cast<unsigned char>((byte * 37u + 0x6au) & 0xffu);
+
+            const auto destroy_stream = [&ctx](void *stream) { ctx.destroyStream(stream); };
+            const auto destroy_event = [&ctx](void *event) { ctx.destroyEvent(event); };
+            using Stream = std::unique_ptr<void, decltype(destroy_stream)>;
+            using Event = std::unique_ptr<void, decltype(destroy_event)>;
+            /** @brief Persistent exact-stream/event/graph ownership for one lane. */
+            struct Lane
+            {
+                Stream stream; ///< Destroyed last, after the retained graph and event.
+                Event terminal; ///< Re-recorded without changing its ordering purpose.
+                std::unique_ptr<IGPUGraphCapture> graph; ///< Stable production transaction.
+            };
+            std::vector<Lane> lanes;
+            lanes.reserve(lane_count);
+            // Failure cleanup releases the test-owned gate only after the
+            // assertion outcome is fixed. Blocking drains are fixture teardown,
+            // never a production ordering mechanism or part of the proof.
+            const auto cleanup = [&](void *) {
+                gate.store(1u, std::memory_order_release);
+                EXPECT_TRUE(ctx.synchronizeStreamChecked(ctx.defaultStream()));
+                for (const auto &lane : lanes)
+                    if (lane.stream) EXPECT_TRUE(ctx.synchronizeStreamChecked(lane.stream.get()));
+                lanes.clear();
+            };
+            std::unique_ptr<void, decltype(cleanup)> lifetime(host, cleanup);
+            Event source_ready(ctx.createEvent(GPUEventPurpose::Ordering), destroy_event);
+            ASSERT_NE(source_ready, nullptr);
+            transfers.enqueueMappedHostToDevice(
+                *mapped, input_offset, *source, 0u, payload_bytes, device, ctx.defaultStream());
+            ASSERT_TRUE(ctx.recordEventChecked(source_ready.get(), ctx.defaultStream()));
+            ASSERT_TRUE(ctx.synchronizeEventChecked(source_ready.get()));
+
+            for (std::size_t index = 0; index < lane_count; ++index)
+            {
+                lanes.push_back(Lane{
+                    Stream(ctx.createStream(), destroy_stream),
+                    Event(ctx.createEvent(GPUEventPurpose::Ordering), destroy_event),
+                    nullptr});
+                auto &lane = lanes.back();
+                ASSERT_NE(lane.stream, nullptr);
+                ASSERT_NE(lane.terminal, nullptr);
+                lane.graph = ctx.createGraphCapture(lane.stream.get());
+                ASSERT_NE(lane.graph, nullptr);
+                const std::array<MappedTimelineTransactionStep, 2> steps{
+                    MappedTimelineWait64{
+                        .name = "held_captured_compute", .region = mapped.get(),
+                        .signal_offset = 0u, .value = 1u},
+                    MappedTimelinePublish64{
+                        .name = "captured_compute_receipt", .region = mapped.get(),
+                        .signal_offset = (index + 1u) * sizeof(std::uint64_t), .value = 1u}};
+                transfers.buildMappedTimelineTransaction(*lane.graph, steps, device);
+                ASSERT_TRUE(lane.graph->instantiate());
+                ASSERT_TRUE(lane.graph->launch());
+                ASSERT_TRUE(ctx.recordEventChecked(lane.terminal.get(), lane.stream.get()));
+            }
+            // Resolve first-use graph/module/queue work before holding a gate.
+            // This cold warmup cannot satisfy any later pending assertion.
+            for (const auto &lane : lanes)
+                ASSERT_TRUE(ctx.synchronizeEventChecked(lane.terminal.get()));
+
+            for (std::size_t generation = 0; generation < generations; ++generation)
+            {
+                SCOPED_TRACE("generation=" + std::to_string(generation));
+                gate.store(0u, std::memory_order_release);
+                for (std::size_t index = 0; index < lane_count; ++index)
+                    std::atomic_ref<std::uint64_t>(words[index + 1u]).store(0u, std::memory_order_release);
+                std::memset(host + output_offset, guard_pattern, lane_count * lane_stride);
+                for (std::size_t index = 0; index < lane_count; ++index)
+                {
+                    auto &lane = lanes[index];
+                    const auto destination = output_offset + index * lane_stride + guard_bytes;
+                    std::memset(host + destination, 0xc7, payload_bytes);
+                    // Allocation capacity and padding never become DMA extent.
+                    // The retained compute and both records use this same lane.
+                    transfers.enqueueDeviceToMappedHost(
+                        *source, 0u, *mapped, destination, payload_bytes, device, lane.stream.get());
+                    ASSERT_TRUE(lane.graph->launch());
+                    ASSERT_TRUE(ctx.recordEventChecked(lane.terminal.get(), lane.stream.get()));
+                    ASSERT_TRUE(ctx.recordEventChecked(lane.terminal.get(), lane.stream.get()));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                for (std::size_t index = 0; index < lane_count; ++index)
+                {
+                    SCOPED_TRACE("lane=" + std::to_string(index));
+                    bool ready = false;
+                    ASSERT_TRUE(ctx.queryEventChecked(lanes[index].terminal.get(), ready));
+                    EXPECT_FALSE(ready) << "ordering event certified DMA but skipped pending captured compute";
+                    EXPECT_EQ(std::atomic_ref<std::uint64_t>(words[index + 1u]).load(std::memory_order_acquire), 0u);
+                }
+
+                gate.store(1u, std::memory_order_release);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                std::array<bool, lane_count> complete{};
+                bool all_complete = false;
+                while (!all_complete && std::chrono::steady_clock::now() < deadline)
+                {
+                    all_complete = true;
+                    for (std::size_t index = 0; index < lane_count; ++index)
+                    {
+                        if (!complete[index])
+                            ASSERT_TRUE(ctx.queryEventChecked(lanes[index].terminal.get(), complete[index]));
+                        all_complete = all_complete && complete[index];
+                    }
+                    if (!all_complete) std::this_thread::yield();
+                }
+                ASSERT_TRUE(all_complete) << "released captured compute did not retire within five seconds";
+                for (std::size_t index = 0; index < lane_count; ++index)
+                {
+                    SCOPED_TRACE("lane=" + std::to_string(index));
+                    const auto begin = output_offset + index * lane_stride;
+                    const auto destination = begin + guard_bytes;
+                    EXPECT_EQ(std::atomic_ref<std::uint64_t>(words[index + 1u]).load(std::memory_order_acquire), 1u);
+                    EXPECT_EQ(std::memcmp(host + destination, host + input_offset, payload_bytes), 0);
+                    const auto guard_matches = [](unsigned char byte) { return byte == guard_pattern; };
+                    EXPECT_TRUE(std::all_of(host + begin, host + destination, guard_matches));
+                    EXPECT_TRUE(std::all_of(host + destination + payload_bytes,
+                        host + begin + lane_stride, guard_matches));
+                }
+            }
+        });
+    }
+
     constexpr size_t kRuntimeRetirementAllocationBytes = 64u * 1024u * 1024u;
 
     void expectAuxiliaryStreamsReuseByName(IWorkerGPUContext &ctx)
@@ -340,6 +566,9 @@ namespace
  * and transaction owners. Both algorithms may serve this admitted model, even
  * when the current request has MTP disabled. Price their shared parent once and
  * the additional ordinary owners through the same typed runtime inventory.
+ * Retained controller capacity additionally owns one bounded scalar direct-token
+ * history publisher, independent of verifier width or current Off request. Its
+ * executable adds one to total/bounded counts without adding a general owner.
  */
 TEST(Test__GPUDeviceContextPool,
      RetainedMTPGraphCapacityIsPricedBeforeExecution)
@@ -348,17 +577,33 @@ TEST(Test__GPUDeviceContextPool,
     retained_mtp.enabled = false;
     retained_mtp.graph_capacity_draft_tokens = 15;
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
+    const auto planned_device = DeviceId::rocm(0);
+#else
+    const auto planned_device = DeviceId::cuda(0);
+#endif
+    const auto family = resolveMTPVerifierGraphFamily(mtpVerifierExecutionRole(
+        declaredDeviceGenerationExecutionPolicy(planned_device.type, DeviceGenerationExecutionDomain::NativeDomain)));
+    const bool exact = family == MTPVerifierGraphFamily::ExactRows;
     const CapturedServingGraphMemoryInventory inventory =
         resolveCapturedServingGraphMemoryInventory(
             {32, 64, 128},
-            retained_mtp);
-    const MTPGraphOwnerPlan owner_plan(retained_mtp);
-    ASSERT_EQ(inventory.fixed_executable_count, 6u);
+            retained_mtp,
+            family,
+            MTPGenerationParentRole::Controller,
+            DeviceGenerationExecutionDomain::NativeDomain);
+    const MTPGraphOwnerPlan owner_plan(retained_mtp, family, MTPGenerationParentRole::Controller);
+    ASSERT_EQ(inventory.fixed_executable_count, exact ? 34u : 12u);
+    // The one controller-owned direct history helper is retained even for
+    // this Off request. It is a bounded flat executable, not a general parent.
+    ASSERT_EQ(inventory.mtp_graph_owners.directTokenHistoryGraphSlots(), 1u);
+    ASSERT_EQ(owner_plan.directTokenHistoryGraphSlots(), 1u);
+    ASSERT_EQ(owner_plan.controllerGraphSlots(), exact ? 47u : 5u);
     ASSERT_EQ(
         inventory.mtp_graph_owners.auxiliaryExecutableSlotCount(),
-        107u);
-    ASSERT_EQ(owner_plan.generalAuxiliaryExecutableSlotCount(), 25u);
-    ASSERT_EQ(owner_plan.boundedHelperExecutableSlotCount(), 82u);
+        exact ? 150u : 108u);
+    ASSERT_EQ(owner_plan.generalAuxiliaryExecutableSlotCount(), exact ? 67u : 25u);
+    ASSERT_EQ(owner_plan.boundedHelperExecutableSlotCount(), 83u);
 
     ModelMemoryProfile profile;
     // Workspace planning consults the production architecture's typed
@@ -398,14 +643,17 @@ TEST(Test__GPUDeviceContextPool,
             cfg.device,
             CapturedGraphExecutableInventory{
                 .model_graph_identity_count =
-                    /*two prefill + decode + prefix bridge + four MTP forwards=*/8u,
+                    /*Two admitted prefill buckets plus the canonical fixed family.*/2u + inventory.fixed_executable_count,
                 .model_graph_topology_variant_count = 1u,
                 // Match the physical classes declared by runtime graph owners;
                 // the total slot count alone overprices bounded CUDA helpers.
                 .auxiliary_executable_count =
                     owner_plan.generalAuxiliaryExecutableSlotCount() +
                     OrdinaryGenerationGraphPlan::additionalExecutableCount(
-                        cfg.device, /*has_mtp_graph_owners=*/true),
+                        cfg.device,
+                        /*has_mtp_graph_owners=*/true,
+                        declaredDeviceGenerationExecutionPolicy(cfg.device.type, *inventory.generation_domain),
+                        MTPGenerationParentRole::Controller),
                 .bounded_helper_executable_count =
                     owner_plan.boundedHelperExecutableSlotCount(),
             }));
@@ -413,7 +661,7 @@ TEST(Test__GPUDeviceContextPool,
         plan.devices.front().captured_graph_bytes(),
         estimateCapturedGraphExecutableBytes(
             cfg.device,
-            /*two prefill + decode + prefix bridge + four MTP forwards=*/8u));
+            /*Two admitted prefill buckets plus the canonical fixed family.*/2u + inventory.fixed_executable_count));
 }
 
 TEST(Test__GPUDeviceContextPool, SingletonInstance)
@@ -465,6 +713,7 @@ TEST(Test__GPUDeviceContextPool, DeviceCountQueries)
     }
 }
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
 TEST(Test__GPUDeviceContextPool, GetContextByType_CUDA)
 {
     SKIP_IF_NO_CUDA();
@@ -481,7 +730,9 @@ TEST(Test__GPUDeviceContextPool, GetContextByType_CUDA)
     // Both should return the same context (same device ordinal)
     EXPECT_EQ(&ctx1, &ctx2);
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 TEST(Test__GPUDeviceContextPool, GetContextByType_ROCm)
 {
     SKIP_IF_NO_ROCM();
@@ -506,6 +757,7 @@ TEST(Test__GPUDeviceContextPool, GetContextByType_ROCm)
     EXPECT_EQ(&ctx2, &ctx3);
     EXPECT_EQ(&ctx3, &ctx4);
 }
+#endif
 
 TEST(Test__GPUDeviceContextPool, GetContextInvalidType)
 {
@@ -524,11 +776,11 @@ TEST(Test__GPUDeviceContextPool, GetContextInvalidOrdinal)
     // Negative ordinal should throw
     if (pool.hasNvidiaSupport())
     {
-        EXPECT_THROW(pool.getNvidiaContext(-1), std::runtime_error);
+        EXPECT_THROW(pool.getNvidiaContext(-1), std::invalid_argument);
     }
     if (pool.hasAMDSupport())
     {
-        EXPECT_THROW(pool.getAMDContext(-1), std::runtime_error);
+        EXPECT_THROW(pool.getAMDContext(-1), std::invalid_argument);
     }
 
     // Ordinal beyond device count should throw
@@ -552,6 +804,7 @@ TEST(Test__GPUDeviceContextPool, ExclusiveRetirementRejectsCPU)
         std::invalid_argument);
 }
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
 TEST(Test__GPUDeviceContextPool, CUDAExclusiveRetirementCreatesFreshGeneration)
 {
     SKIP_IF_NO_CUDA();
@@ -574,7 +827,9 @@ TEST(Test__GPUDeviceContextPool, CUDAExclusiveRetirementCreatesFreshGeneration)
     // Leave a live context for the remaining backend integration cases.
     ASSERT_TRUE(pool.getNvidiaContext(0).isInitialized());
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 TEST(Test__GPUDeviceContextPool, ROCmExclusiveRetirementCreatesFreshGeneration)
 {
     SKIP_IF_NO_ROCM();
@@ -595,21 +850,27 @@ TEST(Test__GPUDeviceContextPool, ROCmExclusiveRetirementCreatesFreshGeneration)
     // Later tests consume the ordinary live generation, not a retired handle.
     ASSERT_TRUE(pool.getAMDContext(0).isInitialized());
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
 TEST(Test__GPUDeviceContextPool,
      CUDAAcquisitionIsExcludedAcrossRuntimeRetirementScope)
 {
     SKIP_IF_NO_CUDA();
     expectContextAcquisitionExcludedDuringRetirement(DeviceId::cuda(0));
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 TEST(Test__GPUDeviceContextPool,
      ROCmAcquisitionIsExcludedAcrossRuntimeRetirementScope)
 {
     SKIP_IF_NO_ROCM();
     expectContextAcquisitionExcludedDuringRetirement(DeviceId::rocm(0));
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
 TEST(Test__GPUDeviceContextPool,
      CUDAExclusiveModelRetirementResetsRuntimeGeneration)
 {
@@ -621,7 +882,9 @@ TEST(Test__GPUDeviceContextPool,
         expectExclusiveRuntimeGenerationRetirement(DeviceId::cuda(0));
     }
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 TEST(Test__GPUDeviceContextPool,
      ROCmExclusiveModelRetirementResetsRuntimeGeneration)
 {
@@ -633,7 +896,9 @@ TEST(Test__GPUDeviceContextPool,
         expectExclusiveRuntimeGenerationRetirement(DeviceId::rocm(0));
     }
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
 TEST(Test__GPUDeviceContextPool,
      CUDAExclusiveMultiDeviceModelRetirementIsStableForTwentyCycles)
 {
@@ -650,7 +915,9 @@ TEST(Test__GPUDeviceContextPool,
             DeviceId::cuda(0), DeviceId::cuda(1));
     }
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 TEST(Test__GPUDeviceContextPool,
      ROCmExclusiveMultiDeviceModelRetirementIsStableForTwentyCycles)
 {
@@ -667,6 +934,7 @@ TEST(Test__GPUDeviceContextPool,
             DeviceId::rocm(0), DeviceId::rocm(1));
     }
 }
+#endif
 
 TEST(Test__GPUDeviceContextPool, ConcurrentAccess)
 {
@@ -706,6 +974,7 @@ TEST(Test__GPUDeviceContextPool, ConcurrentAccess)
 // NvidiaDeviceContext Tests
 // ===========================================================================
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
 TEST(Test__NvidiaDeviceContext, CreationAndInitialization)
 {
     SKIP_IF_NO_CUDA();
@@ -956,6 +1225,20 @@ TEST(Test__NvidiaDeviceContext, EventQueryCheckedReportsCompletion)
     EXPECT_TRUE(ready_after_sync);
 }
 
+/** @test CUDA completion receipts and profiling events retain distinct semantics. */
+TEST(Test__NvidiaDeviceContext, NativeEventPurposeIsOrderingUnlessTimingIsExplicit)
+{
+    SKIP_IF_NO_CUDA();
+    expectNativeEventPurposes(GPUDeviceContextPool::instance().getNvidiaContext(0));
+}
+
+/** @test CUDA ordering events cover captured compute, exact bytes and replay generations. */
+TEST(Test__NvidiaDeviceContext, OrderingEventCoversCapturedComputeAfterDMAAcrossReusedLanes)
+{
+    SKIP_IF_NO_CUDA();
+    expectOrderingAfterCapturedCompute(GPUDeviceContextPool::instance().getNvidiaContext(0), DeviceId::cuda(0));
+}
+
 TEST(Test__NvidiaDeviceContext, ExactStreamQueryIsTypedAndNonBlocking)
 {
     SKIP_IF_NO_CUDA();
@@ -1052,11 +1335,13 @@ TEST(Test__NvidiaDeviceContext, CollectiveCommInitiallyNull)
     // Don't assert null - it may have been set by previous tests
     (void)comm;
 }
+#endif
 
 // ===========================================================================
 // AMDDeviceContext Tests (mirror NVIDIA tests)
 // ===========================================================================
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 TEST(Test__AMDDeviceContext, CreationAndInitialization)
 {
     SKIP_IF_NO_ROCM();
@@ -1181,7 +1466,9 @@ TEST(Test__AMDDeviceContext, StreamCreationAndDestruction)
     ctx.submitAndWait([&]()
                       { ctx.destroyStream(stream); });
 }
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 #if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 TEST(Test__AMDDeviceContext, StreamCreationUsesContextDeviceWhenCallerDeviceDiffers)
 {
@@ -1226,7 +1513,9 @@ TEST(Test__AMDDeviceContext, StreamCreationUsesContextDeviceWhenCallerDeviceDiff
     }
 }
 #endif
+#endif
 
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
 TEST(Test__AMDDeviceContext, MultipleStreams)
 {
     SKIP_IF_NO_ROCM();
@@ -1347,6 +1636,20 @@ TEST(Test__AMDDeviceContext, EventQueryCheckedReportsCompletion)
     EXPECT_TRUE(ready_after_sync);
 }
 
+/** @test ROCm DMA receipts do not silently request shared-queue timestamp work. */
+TEST(Test__AMDDeviceContext, NativeEventPurposeIsOrderingUnlessTimingIsExplicit)
+{
+    SKIP_IF_NO_ROCM();
+    expectNativeEventPurposes(GPUDeviceContextPool::instance().getAMDContext(0));
+}
+
+/** @test ROCm ordering events cannot reuse an obsolete DMA-only completion frontier. */
+TEST(Test__AMDDeviceContext, OrderingEventCoversCapturedComputeAfterDMAAcrossReusedLanes)
+{
+    SKIP_IF_NO_ROCM();
+    expectOrderingAfterCapturedCompute(GPUDeviceContextPool::instance().getAMDContext(0), DeviceId::rocm(0));
+}
+
 TEST(Test__AMDDeviceContext, ExactStreamQueryIsTypedAndNonBlocking)
 {
     SKIP_IF_NO_ROCM();
@@ -1434,6 +1737,7 @@ TEST(Test__AMDDeviceContext, CollectiveCommInitiallyNull)
     void *comm = ctx.collectiveComm();
     (void)comm;
 }
+#endif
 
 // ===========================================================================
 // Cross-Platform Interface Tests
@@ -1597,3 +1901,106 @@ TEST(Test__GPUDeviceContext_Stress, StreamEventChurn)
             ctx->destroyStream(stream); });
     }
 }
+
+namespace
+{
+/** @return Calling thread's actual Linux eligibility, without a device probe. */
+cpu_set_t backendAffinityMask()
+{
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0)
+        throw std::runtime_error("Cannot read backend worker affinity");
+    return mask;
+}
+
+/**
+ * @brief Independently enumerate initial-host OpenMP places for the expected child mask.
+ * @param parent Exact original mask preserved when binding is disabled.
+ * @return Current admitted partition; no guessed socket, CPU ordinal or worker budget.
+ */
+cpu_set_t backendExpectedPartition(const cpu_set_t &parent)
+{
+    if (omp_get_proc_bind() == omp_proc_bind_false) return parent;
+    const int count = omp_get_partition_num_places();
+    if (count <= 0) throw std::runtime_error("Bound backend fixture has no partition places");
+    std::vector<int> places(static_cast<size_t>(count));
+    omp_get_partition_place_nums(places.data());
+    cpu_set_t result;
+    CPU_ZERO(&result);
+    for (int place : places)
+    {
+        const int width = omp_get_place_num_procs(place);
+        if (width <= 0) throw std::runtime_error("Empty backend fixture place");
+        std::vector<int> cpus(static_cast<size_t>(width));
+        omp_get_place_proc_ids(place, cpus.data());
+        for (int cpu : cpus)
+        {
+            if (cpu < 0 || cpu >= CPU_SETSIZE) throw std::runtime_error("Backend fixture CPU exceeds affinity mask");
+            CPU_SET(cpu, &result);
+        }
+    }
+    return result;
+}
+
+/**
+ * @brief Prove placement on the actual newly constructed native backend owner.
+ * @param construct Concrete native constructor, never a pool hit or synthetic worker.
+ *
+ * Normal submitAndWait dispatch identifies the owned child and observes its mask.
+ * No kernel, event, GPU synchronization or all-thread mask inference is used.
+ * Context destruction retires its ordinary owned thread before final parent checks.
+ */
+template<class Factory>
+void expectBackendWorkerAffinity(Factory construct)
+{
+    ASSERT_EQ(omp_get_level(), 0);
+    const auto parent = backendAffinityMask();
+    const auto expected = backendExpectedPartition(parent);
+    const auto parent_id = std::this_thread::get_id();
+    const int team = omp_get_max_threads();
+    auto context = construct();
+    ASSERT_NE(context, nullptr);
+    ASSERT_TRUE(context->isInitialized());
+    const auto restored = backendAffinityMask();
+    EXPECT_TRUE(CPU_EQUAL(&parent, &restored));
+    std::thread::id owner;
+    for (int task = 0; task < 3; ++task)
+    {
+        cpu_set_t observed;
+        std::thread::id current;
+        context->submitAndWait([&] {
+            current = std::this_thread::get_id();
+            observed = backendAffinityMask();
+        });
+        EXPECT_NE(current, parent_id);
+        if (task == 0) owner = current;
+        EXPECT_EQ(current, owner);
+        EXPECT_TRUE(CPU_EQUAL(&expected, &observed)) << "owned task=" << task;
+    }
+    context.reset();
+    const auto retired = backendAffinityMask();
+    EXPECT_TRUE(CPU_EQUAL(&parent, &retired));
+    EXPECT_EQ(omp_get_max_threads(), team);
+}
+} // namespace
+
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
+/** @test Real CUDA context construction preserves its parent and places its own task worker. */
+#if defined(GPU_CONTEXT_TEST_BACKEND_CUDA)
+TEST(Test__NvidiaDeviceContext, OwnedWorkerInheritsPartitionAndRestoresParent)
+{
+    SKIP_IF_NO_CUDA();
+    expectBackendWorkerAffinity([] { return std::make_unique<NvidiaDeviceContext>(0); });
+}
+#endif
+#elif defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
+/** @test Real ROCm context construction preserves its parent and places its own task worker. */
+#if defined(GPU_CONTEXT_TEST_BACKEND_ROCM)
+TEST(Test__AMDDeviceContext, OwnedWorkerInheritsPartitionAndRestoresParent)
+{
+    SKIP_IF_NO_ROCM();
+    expectBackendWorkerAffinity([] { return std::make_unique<AMDDeviceContext>(0); });
+}
+#endif
+#endif

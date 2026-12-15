@@ -171,10 +171,12 @@ namespace llaminar2
             gpu.local_device_id = device.device_id;
             gpu.memory_bytes = device.total_memory_bytes;
             gpu.free_memory_bytes = device.free_memory_bytes;
+            gpu.memory_backing = device.memory_backing;
             gpu.compute_units = device.compute_units;
             gpu.last_level_cache_bytes = device.last_level_cache_bytes;
             gpu.name = device.name;
             gpu.uuid = device.uuid;
+            gpu.pci_bus_address = device.pci_bus_address;
             gpu.numa_node = device.numa_node;
             gpu.compute_capability_major = device.compute_capability / 10;
             gpu.compute_capability_minor = device.compute_capability % 10;
@@ -185,6 +187,8 @@ namespace llaminar2
             gpu.pcie_max_speed_gts = device.pcie.max_speed_gts;
             gpu.pcie_degraded = device.pcie.degraded;
             gpu.pcie_bottleneck_bdf = device.pcie.bottleneck_bdf;
+            gpu.pcie_upstream_bdfs = device.pcie.upstream_bdfs;
+            gpu.native_isa = device.native_isa;
             rank.gpus.push_back(std::move(gpu));
         }
         projectPeers(rank, DeviceType::CUDA, hardware.cuda_p2p);
@@ -254,13 +258,15 @@ namespace llaminar2
                 omp_get_thread_limit() < omp_get_max_threads())
                 throw std::invalid_argument("Inventory requires a fixed, non-nested CPU execution team");
             location.cpu_worker_threads = omp_get_max_threads();
-            if (distributed)
-            {
-                const auto numa = NUMATopology::detectLocalNUMANode();
-                if (!numa.detection_succeeded || numa.local_numa_node < 0)
-                    throw std::runtime_error("Multi-rank hardware discovery requires exact CPU NUMA affinity");
+            // A one-rank MPI launch is bound too. Observe its actual caller
+            // before driver discovery, exactly as for a distributed rank.
+            // Ambiguous unbound single-process CPU use retains whole-host scope;
+            // it never acquires GPU ownership from a visible card's NUMA ID.
+            const auto numa = NUMATopology::detectLocalNUMANode();
+            if (numa.detection_succeeded && numa.local_numa_node >= 0)
                 location.cpu_numa_node = numa.local_numa_node;
-            }
+            else if (distributed)
+                throw std::runtime_error("Multi-rank hardware discovery requires exact CPU NUMA affinity");
             auto &manager = DeviceManager::instance();
             // Reuse the complete observation even if another startup caller
             // installed a socket-local execution view. Visibility projection

@@ -6,10 +6,14 @@
  * addresses, padding bytes, STL object representations, and pointer identities
  * never enter the wire identity, so independently constructed rank state can
  * authenticate the same declarative residency transaction.
+ * Compact pipeline-stage histograms and ownership tables bind their global
+ * origin; equal dimensions alone cannot authenticate another stage's state.
  */
 
 #include "MoEOverlayDistributedResidencyProtocol.h"
 #include "MoEOverlayWireIO.h"
+#include "MoEExpertShardCohort.h"
+#include <map>
 
 #include <algorithm>
 #include <limits>
@@ -127,10 +131,11 @@ namespace llaminar2
             StableDigestBuilder &digest,
             const MoELayeredExpertOwnership &ownership)
         {
+            digest.addScalar(ownership.firstModelLayer());
             digest.addScalar(ownership.layerCount());
             digest.addScalar(ownership.expertCount());
             digest.addScalar(ownership.participantCount());
-            for (int layer_idx = 0; layer_idx < ownership.layerCount();
+            for (int layer_idx = ownership.firstModelLayer(); layer_idx < ownership.endModelLayer();
                  ++layer_idx)
             {
                 for (int expert_id = 0;
@@ -167,6 +172,59 @@ namespace llaminar2
                 static_cast<std::uint64_t>(owner_map.owners().size()));
             for (const auto &owner : owner_map.owners())
                 addOwner(digest, owner);
+            // Whole-only fingerprints retain their historical recipe. Joint maps
+            // bind each fixed tier declaration once, plus every dense assignment
+            // above. Only semantic metadata enters the existing identity.
+            std::map<std::pair<int, int>, const MoEExpertShardCohort *> cohorts;
+            for (const auto &owner : owner_map.owners())
+                if (owner.shard_cohort)
+                    cohorts.emplace(std::pair{owner.layer_idx, owner.tier_idx}, owner.shard_cohort.get());
+            if (!cohorts.empty())
+            {
+                digest.addString("OriginalCPUShardCohorts/v1");
+                digest.addScalar(uint64_t(cohorts.size()));
+                for (const auto &[coordinate, cohort] : cohorts)
+                {
+                    digest.addScalar(coordinate.first);
+                    digest.addScalar(coordinate.second);
+                    const auto &source = cohort->source();
+                    digest.addScalar(source.layer_idx);
+                    digest.addScalar(uint64_t(cohort->participants().size()));
+                    const auto geometry = cohort->ownership(0).geometry();
+                    digest.addScalar(geometry.experts);
+                    digest.addScalar(geometry.model_columns);
+                    digest.addScalar(geometry.intermediate_columns);
+                    for (const auto &projection : source.projections)
+                    {
+                        digest.addScalar(projection.projection);
+                        digest.addScalar(projection.N);
+                        digest.addScalar(projection.K);
+                        digest.addScalar(projection.format.kind);
+                        digest.addScalar(projection.format.native_quantised.present);
+                        digest.addScalar(projection.format.native_quantised.codebook_id);
+                        digest.addScalar(projection.format.native_quantised.is_superblock);
+                    }
+                    for (size_t index = 0; index < cohort->participants().size(); ++index)
+                    {
+                        const auto &member = cohort->participants()[index];
+                        digest.addScalar(member.participant_id);
+                        digest.addScalar(member.world_rank);
+                        addAddress(digest, member.address);
+                        for (const auto role : {WeightRole::MoEExpertGate, WeightRole::MoEExpertUp,
+                                                WeightRole::MoEExpertDown})
+                        {
+                            const auto rectangle = cohort->ownership(index).projection(role);
+                            digest.addScalar(rectangle.residence);
+                            digest.addScalar(rectangle.source_rows);
+                            digest.addScalar(rectangle.source_columns);
+                            digest.addScalar(rectangle.first_row);
+                            digest.addScalar(rectangle.rows);
+                            digest.addScalar(rectangle.first_column);
+                            digest.addScalar(rectangle.columns);
+                        }
+                    }
+                }
+            }
         }
 
         /** @brief Mix tier policy that affects thermal scoring and capacity. */
@@ -174,6 +232,7 @@ namespace llaminar2
             StableDigestBuilder &digest,
             const MoERoutedExpertPlacementPlan &plan) noexcept
         {
+            digest.addScalar(plan.first_model_layer);
             digest.addScalar(plan.enabled);
             digest.addScalar(plan.topology);
             digest.addScalar(plan.residency_policy);
@@ -256,7 +315,7 @@ namespace llaminar2
         {
             digest.addScalar(snapshot.epoch);
             addPlacementPolicy(digest, *snapshot.placement_plan);
-            addOwnerMap(digest, snapshot.owner_map);
+            addOwnerMap(digest, snapshot.placementOwnerMap());
             addLayeredOwnership(digest, snapshot.layered_ownership);
         }
 
@@ -266,6 +325,7 @@ namespace llaminar2
             digest.addScalar(window.generation);
             digest.addScalar(window.token_count);
             for (const auto count : window.source_token_counts) digest.addScalar(count);
+            digest.addScalar(window.first_model_layer);
             digest.addScalar(window.num_layers);
             digest.addScalar(window.num_experts);
             digest.addScalar(static_cast<uint64_t>(window.expert_counts.size()));
@@ -277,7 +337,8 @@ namespace llaminar2
             const auto &demand = *window.transaction_demand;
             digest.addScalar(demand.topK());
             digest.addScalar(demand.tokenBoundaryLayer());
-            for (int layer = 0; layer < window.num_layers; ++layer)
+            for (int layer = window.first_model_layer;
+                 layer < window.first_model_layer + window.num_layers; ++layer)
             {
                 const auto records = demand.layerTransactions(layer);
                 digest.addScalar(static_cast<uint64_t>(records.size()));
@@ -490,7 +551,8 @@ namespace llaminar2
             num_layers <= 0 || num_experts <= 0 ||
             production_source_count !=
                 kExpertHistogramProductionSourceCount ||
-            reserved != 0 || counts_fingerprint == 0)
+            first_model_layer < 0 ||
+            num_layers > std::numeric_limits<int>::max() - first_model_layer || counts_fingerprint == 0)
         {
             return false;
         }
@@ -601,7 +663,7 @@ namespace llaminar2
             .production_source_count =
                 static_cast<std::uint32_t>(
                     kExpertHistogramProductionSourceCount),
-            .reserved = 0,
+            .first_model_layer = window.first_model_layer,
             .expert_count_entries = static_cast<std::uint64_t>(
                 window.expert_counts.size()),
             .source_expert_count_entries = static_cast<std::uint64_t>(
@@ -627,7 +689,7 @@ namespace llaminar2
         writeLittleEndian(destination, offset, header.num_experts);
         writeLittleEndian(
             destination, offset, header.production_source_count);
-        writeLittleEndian(destination, offset, header.reserved);
+        writeLittleEndian(destination, offset, header.first_model_layer);
         writeLittleEndian(
             destination, offset, header.expert_count_entries);
         writeLittleEndian(
@@ -667,9 +729,11 @@ namespace llaminar2
         int expected_experts,
         DecodeExpertHistogramWindow *window,
         std::string *error,
-        const ExpertHistogramTransactionConfig *transactions)
+        const ExpertHistogramTransactionConfig *transactions,
+        int expected_first_model_layer)
     {
-        if (!window || expected_layers <= 0 || expected_experts <= 0)
+        if (!window || expected_layers <= 0 || expected_experts <= 0 || expected_first_model_layer < 0 ||
+            expected_layers > std::numeric_limits<int>::max() - expected_first_model_layer)
         {
             setError(
                 error,
@@ -681,6 +745,7 @@ namespace llaminar2
         window->token_count = 0;
         window->source_token_counts.fill(0);
         window->num_layers = 0;
+        window->first_model_layer = 0;
         window->num_experts = 0;
         window->expert_counts.clear();
         window->source_expert_counts.clear();
@@ -713,8 +778,8 @@ namespace llaminar2
             readLittleEndian<std::int32_t>(packet, offset);
         header.production_source_count =
             readLittleEndian<std::uint32_t>(packet, offset);
-        header.reserved =
-            readLittleEndian<std::uint32_t>(packet, offset);
+        header.first_model_layer =
+            readLittleEndian<std::int32_t>(packet, offset);
         header.expert_count_entries =
             readLittleEndian<std::uint64_t>(packet, offset);
         header.source_expert_count_entries =
@@ -722,7 +787,8 @@ namespace llaminar2
         header.counts_fingerprint =
             readLittleEndian<std::uint64_t>(packet, offset);
         header.transaction_bytes = readLittleEndian<uint64_t>(packet, offset);
-        if (!header.valid() || header.num_layers != expected_layers ||
+        if (!header.valid() || header.first_model_layer != expected_first_model_layer ||
+            header.num_layers != expected_layers ||
             header.num_experts != expected_experts)
         {
             setError(
@@ -741,6 +807,7 @@ namespace llaminar2
         window->token_count = header.token_count;
         for (auto &count : window->source_token_counts)
             count = readLittleEndian<std::uint64_t>(packet, offset);
+        window->first_model_layer = header.first_model_layer;
         window->num_layers = header.num_layers;
         window->num_experts = header.num_experts;
         window->expert_counts.resize(
@@ -812,7 +879,7 @@ namespace llaminar2
             for (const auto &entry : plan.entries)
             {
                 digest.addScalar(entry.candidate_tier_idx);
-                digest.addScalar(entry.candidate_owner_participant);
+                digest.addScalar(entry.candidate_target.word());
                 digest.addScalar(entry.changed);
                 digest.addScalar(entry.axis);
                 digest.addScalar(entry.activation_count);
@@ -1032,7 +1099,7 @@ namespace llaminar2
             writeLittleEndian(
                 destination,
                 offset,
-                entry.candidate_owner_participant);
+                entry.candidate_target.word());
             const std::uint32_t axis_code =
                 entry.changed
                     ? static_cast<std::uint32_t>(entry.axis) + 1u
@@ -1062,9 +1129,12 @@ namespace llaminar2
         int expected_experts,
         MoEOverlayDistributedResidencyProposal *proposal,
         std::string *error,
-        const ExpertHistogramTransactionConfig *transactions)
+        const ExpertHistogramTransactionConfig *transactions,
+        int expected_first_model_layer)
     {
-        if (!proposal || expected_layers <= 0 || expected_experts <= 0)
+        if (!proposal || expected_layers <= 0 || expected_experts <= 0 ||
+            expected_first_model_layer < 0 ||
+            expected_layers > std::numeric_limits<int>::max() - expected_first_model_layer)
         {
             setError(
                 error,
@@ -1133,7 +1203,7 @@ namespace llaminar2
                 expected_layers,
                 expected_experts,
                 histogram.get(),
-                error, transactions))
+                error, transactions, expected_first_model_layer))
         {
             return false;
         }
@@ -1151,8 +1221,8 @@ namespace llaminar2
         {
             entry.candidate_tier_idx =
                 readLittleEndian<std::int32_t>(packet, offset);
-            entry.candidate_owner_participant =
-                readLittleEndian<std::int32_t>(packet, offset);
+            entry.candidate_target = MoEOverlayRouteTarget::fromWord(
+                readLittleEndian<std::int32_t>(packet, offset));
             const std::uint32_t axis_code =
                 readLittleEndian<std::uint32_t>(packet, offset);
             if (axis_code > 3u)

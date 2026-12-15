@@ -165,6 +165,18 @@ namespace llaminar2
         return stages_[my_stage_index_].runner->purgePrefixCache();
     }
 
+    bool PipelineRunner::admitSparseQueryExecutionProgram(const DeviceGenerationAdmissionRequest &request)
+    {
+        if (!request.valid() || my_stage_index_ < 0 || !stages_[my_stage_index_].runner) return false;
+        return stages_[my_stage_index_].runner->admitSparseQueryExecutionProgram(request);
+    }
+
+    void PipelineRunner::endSparseQueryExecutionProgram() noexcept
+    {
+        if (my_stage_index_ >= 0 && stages_[my_stage_index_].runner)
+            stages_[my_stage_index_].runner->endSparseQueryExecutionProgram();
+    }
+
     int PipelineRunner::get_position() const
     {
         // Return position from our stage runner if available
@@ -230,7 +242,8 @@ namespace llaminar2
             if (!stage.runner)
                 continue;
             auto info = stage.runner->getSnapshotWithShape(key);
-            if (info.data)
+            // Presence belongs to the retained typed owner, including empty observations.
+            if (info)
                 return info;
         }
         return {};
@@ -441,6 +454,25 @@ namespace llaminar2
             }
         }
         return nullptr;
+    }
+
+    PrefixCacheTelemetrySources PipelineRunner::prefixCacheTelemetrySources() const
+    {
+        PrefixCacheTelemetrySources result;
+        for (const auto &stage : stages_)
+            if (stage.runner)
+            {
+                const auto sources = stage.runner->prefixCacheTelemetrySources();
+                result.insert(result.end(), sources.begin(), sources.end());
+            }
+        return result;
+    }
+
+    /** @copydoc PipelineRunner::collectPrefixCacheShutdown */
+    void PipelineRunner::collectPrefixCacheShutdown(PrefixCacheShutdown &shutdown) const
+    {
+        for (const auto &stage : stages_)
+            if (stage.runner) stage.runner->collectPrefixCacheShutdown(shutdown);
     }
 
 } // namespace llaminar2

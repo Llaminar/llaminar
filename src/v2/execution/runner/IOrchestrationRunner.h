@@ -20,17 +20,22 @@
  */
 
 #pragma once
+#include "snapshots/SnapshotInfo.h"
 
+#include "execution/prefix_cache/PrefixCacheTelemetry.h"
 #include "../../backends/DeviceId.h"
 #include "../../config/OrchestrationConfig.h"
 #include "../prefix_cache/PrefixCacheStateProbe.h"
 #include "../InferenceReadiness.h"
 #include "../moe/MoEOptimizationStatus.h"
+#include "../moe/MoEOverlayInferenceTransaction.h"
+#include <functional>
 #include "../moe/MoEOptimizationMovementTopology.h"
 #include "../mpi_orchestration/RankExecutionPlan.h"
 #include "../../transfer/TransferEngine.h"
 #include "../../planning/GraphSnapshotMemoryCapacity.h"
 #include "../../utils/Sampler.h"
+#include "../../utils/ThinkingMode.h"
 #include "../../utils/ToolCallTypes.h"
 #include <algorithm>
 #include <memory>
@@ -48,6 +53,7 @@ namespace llaminar2
     class ModelContext;        // Forward declaration
     class PhysicalMemoryAuthority; // CPU/GPU admission and live-allocation owner
     class ReusableExecutionWorkspaceRegistry; // Model-lifetime workspace owner
+    class MoEPipelinePreparedPlan;
     struct MoEOverlaySealedMigrationMeasurements;
     struct MoEOverlayResolvedCapacityPlan;
     struct GraphExecutorStats; // Forward declaration
@@ -323,6 +329,8 @@ namespace llaminar2
          */
         std::shared_ptr<const MoEOverlayResolvedCapacityPlan>
             expert_overlay_memory_admission;
+        /** Complete PP stage placements and their one admission; exclusive with a model-wide overlay. */
+        std::shared_ptr<const MoEPipelinePreparedPlan> pipeline_prepared_plan;
         /**
          * Canonical, collision-free identity of the requested routed-weight
          * topology that populated @ref context.
@@ -687,6 +695,7 @@ namespace llaminar2
          */
         virtual uint64_t moeRuntimeMovementEpoch() const { return 0; }
 
+
         /**
          * @brief Observe adaptive MoE lifecycle state from its sole authority.
          *
@@ -719,12 +728,12 @@ namespace llaminar2
          * @return Expected authority and expressible axes, even in Static mode.
          * @throws std::invalid_argument if overlay setup has not frozen its plan.
          *
-         * This non-virtual projection reuses canonical configuration, not live
+         * The default projection reuses canonical configuration, not live
          * device placement or PerfStats. It performs no device I/O, maintenance,
          * allocation admission or synchronization and belongs only in opt-in
          * diagnostics, outside the inference loop.
          */
-        [[nodiscard]] MoEOptimizationMovementTopology moeOptimizationMovementTopology() const
+        [[nodiscard]] virtual MoEOptimizationMovementTopology moeOptimizationMovementTopology() const
         {
             return describeMoEOptimizationMovementTopology(config().moe_routed_expert_plan.get());
         }
@@ -745,6 +754,16 @@ namespace llaminar2
          * @return Reference to the RankExecutionPlan
          */
         virtual const RankExecutionPlan &executionPlan() const = 0;
+
+        /**
+         * @brief Project frozen model/topology keys and the current physical width strategy.
+         * @return Complete actual economics scope, or explicit generic metadata.
+         * Request selection changes only the actual strategy key; retained capacity
+         * and loaded geometry remain immutable. No mutable device values are read.
+         */
+        [[nodiscard]] virtual MTPDepthPolicyScope mtpDepthPolicyScope() const { return {}; }
+        /** @return Why a scalar measured scope is unavailable; generic policy remains unchanged. */
+        [[nodiscard]] virtual const char *mtpDepthPolicyScopeGenericReason() const { return "model_free"; }
 
         /**
          * @brief Get orchestration configuration
@@ -832,6 +851,16 @@ namespace llaminar2
          * @return True after no reusable prefix record remains addressable.
          */
         virtual bool purgePrefixCache() = 0;
+
+        /**
+         * @brief Freeze rank-local cache publishers during serving setup.
+         * @return Metadata-only sources from every local model-graph participant.
+         * Call before concurrent serving starts. Composite owners enumerate their
+         * local children once; HTTP subsequently reads these retained publishers,
+         * without traversing runners, invoking MPI or polling native devices.
+         * Runners without a reusable prefix tier contribute no sources.
+         */
+        virtual PrefixCacheTelemetrySources prefixCacheTelemetrySources() const { return {}; }
 
         /**
          * @brief Drain completed decode-boundary maintenance diagnostics.
@@ -976,6 +1005,22 @@ namespace llaminar2
         }
 
         /**
+         * @brief Declare ordinary terminal output rows before plan compilation.
+         * @param capacity Immutable maximum actual output demand, not prompt capacity.
+         * @return True only while setup can still publish one complete admitted plan.
+         *
+         * Precompiled plans carry this value in RuntimeConfig before construction.
+         * Later all-position/row-indexed selection remains a separate runtime
+         * operation within this frozen demand; it cannot enlarge admission.
+         * This API does not enable projection execution or reserve MTP capacity.
+         */
+        virtual bool setOrdinaryTerminalProjectionCapacity(OrdinaryTerminalProjectionCapacity capacity)
+        {
+            (void)capacity;
+            return false;
+        }
+
+        /**
          * @brief Declare graph-resident diagnostic storage before initialize().
          *
          * The caller that selects checkpoint topology supplies a complete
@@ -1043,6 +1088,9 @@ namespace llaminar2
          * @return Pointer to snapshot data (FP32), or nullptr if key doesn't exist
          */
         virtual const float *getSnapshot(const std::string &key, size_t &out_size) const = 0;
+
+        /** @brief Retrieve a lifetime-retained typed diagnostic publication when available. */
+        virtual SnapshotInfo getSnapshotWithShape(const std::string &key) const { return {}; }
 
         /**
          * @brief Get list of all captured snapshot keys
@@ -1133,13 +1181,18 @@ namespace llaminar2
         virtual void setSamplingParams(const SamplingParams & /*params*/) {}
 
         /**
-         * @brief Get model-recommended sampling parameters
+         * @brief Get model-recommended sampling parameters for a reasoning mode.
          *
-         * Returns the model-specific defaults (e.g., Qwen3.5 recommends
-         * temp=0.6, presence_penalty=1.5). Callers should merge these
-         * as defaults when the user hasn't specified explicit values.
+         * Recommendations belong to the loaded model revision, not merely its
+         * weight architecture. Callers merge only fields the user omitted.
+         * @param mode The request's template mode; omission uses the model's default.
+         * @return Model-owned sampling defaults for that request mode.
          */
-        virtual SamplingParams getRecommendedSamplingParams() const { return {}; }
+        virtual SamplingParams getRecommendedSamplingParams(
+            ThinkingMode /*mode*/ = ThinkingMode::ModelDefault) const { return {}; }
+
+        /** @return The loaded model's default reasoning mode, before request overrides. */
+        virtual ThinkingMode getDefaultThinkingMode() const { return ThinkingMode::Enabled; }
 
         /**
          * @brief Get the stop-thinking prompt for thinking budget enforcement
@@ -1241,6 +1294,29 @@ namespace llaminar2
          * must NOT enable this — they already coordinate inline.
          */
         virtual void setMPICoordinatedMode(bool /*enabled*/) {}
+        /**
+         * @brief Run a finite comparison under the original rank-local device parent.
+         * @param body Actual public requests/resets, not a replacement execution path.
+         * No device-selected epoch is returned or mirrored to host memory.
+         */
+        virtual void withMoEOverlayDevicePlacementScope(const std::function<void()> &body)
+        { (void)body; throw std::logic_error("This original runner has no device-owned finite placement scope"); }
+
+        /**
+         * @brief Run finite complete requests under the original host placement owner.
+         * @param body Synchronous original requests, including public request resets.
+         * @return Original retained parent and completed descendant sequence IDs.
+         * @throws std::logic_error If this runner has no supported host coordinator.
+         * @note This neither selects an epoch nor supports homogeneous device authority.
+         */
+        virtual MoEOverlayInferencePlacementScopeObservation withMoEOverlayInferencePlacementScope(
+            const std::function<void()> &body)
+        {
+            (void)body;
+            throw std::logic_error("Finite host placement scope is unsupported by this runner");
+        }
+
+
     };
 
 } // namespace llaminar2

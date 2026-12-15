@@ -6,7 +6,7 @@
 #include "CpuExpertSlotPool.h"
 
 #include "ExpertPreparedMemoryGeometry.h"
-#include "kernels/cpu/gemm/CPUNativeVNNIGemmKernel.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #include "memory/NUMAAllocator.h"
 #include "tensors/TensorClasses.h"
@@ -20,9 +20,9 @@
 
 namespace llaminar2
 {
-    using CpuKernel = cpu::native_vnni::CPUNativeVNNIGemmKernel;
-    using CpuPacked = cpu::native_vnni::CPUNativeVNNIPackedWeights;
-    using CpuEncoding = cpu::native_vnni::CPUNativeVNNIEncoding;
+    using CpuKernel = cpu::native_quantised::CPUNativeQuantisedGemmKernel;
+    using CpuPacked = cpu::native_quantised::CPUNativeQuantisedPackedWeights;
+    using CpuEncoding = cpu::native_quantised::CPUNativeQuantisedEncoding;
 
     /** @brief One stable engine plus the final bytes written by a GPU source. */
     struct CpuExpertSlotPool::PreparedProjection
@@ -96,7 +96,7 @@ namespace llaminar2
         }
 
         /** @brief Validate one projection and return its catalogued source. */
-        const NativeVnniFormatInfo *validateProjectionSpec(
+        const NativeQuantisedFormatInfo *validateProjectionSpec(
             const CpuExpertSlotPool::ProjectionSpec &spec)
         {
             if (spec.N <= 0 || spec.K <= 0 || !spec.format.valid())
@@ -108,11 +108,11 @@ namespace llaminar2
                 return nullptr;
             if ((spec.K % 32) != 0)
                 throw std::invalid_argument(
-                    "CPU NativeVNNI expert slot projection K is not block aligned");
-            const NativeVnniFormatInfo *source =
-                native_vnni_formats::forSourceIdentity(
-                    spec.format.native_vnni.codebook_id,
-                    spec.format.native_vnni.is_superblock);
+                    "CPU NativeQuantised expert slot projection K is not block aligned");
+            const NativeQuantisedFormatInfo *source =
+                native_quantised_formats::forSourceIdentity(
+                    spec.format.native_quantised.codebook_id,
+                    spec.format.native_quantised.is_superblock);
             if (!source)
             {
                 throw std::invalid_argument(
@@ -127,11 +127,11 @@ namespace llaminar2
             std::size_t allocation_alignment,
             bool requires_dedicated_mapping)
         {
-            const NativeVnniFormatInfo *source =
+            const NativeQuantisedFormatInfo *source =
                 validateProjectionSpec(spec);
             if (!source)
                 throw std::invalid_argument(
-                    "CPU NativeVNNI metadata requested for a floating projection");
+                    "CPU NativeQuantised metadata requested for a floating projection");
 
             CpuPacked packed;
             packed.N = spec.N;
@@ -142,51 +142,43 @@ namespace llaminar2
             packed.is_asymmetric = source->is_asymmetric;
             /* Preserve provenance even when execution expands source blocks. */
             packed.is_superblock = source->is_superblock;
-            packed.encoding = cpu::native_vnni::preparedEncodingForCodebook(
-                source->codebook_id);
+            packed.encoding = cpu::native_quantised::preparedEncodingForSource(*source);
             packed.data_stride = static_cast<int>(
-                cpu::native_vnni::preparedDataStride(packed.encoding));
+                cpu::native_quantised::preparedDataStride(packed.encoding, packed.codebook_id));
             packed.interleaved_block_stride =
-                cpu::native_vnni::preparedInterleavedBlockStride(
+                cpu::native_quantised::preparedInterleavedBlockStride(
                     packed.encoding,
-                    packed.is_asymmetric);
+                    packed.is_asymmetric, packed.codebook_id);
 
             switch (packed.encoding)
             {
+            case CpuEncoding::NibbleLUTSourceScale:
+            case CpuEncoding::Q4KSuperblockCoded:
             case CpuEncoding::NibbleLUT:
-                packed.payload_bytes = 16;
+                packed.payload_bytes = source->payload_bytes;
                 break;
-            case CpuEncoding::ExpandedInt8:
+            case CpuEncoding::SignedInt8SingleScale:
                 packed.payload_bytes = 32;
                 break;
             case CpuEncoding::Q6KNativeDualScale:
                 packed.payload_bytes = 24;
                 break;
+            case CpuEncoding::Q5NativeSingleScale:
             case CpuEncoding::CompactMultiScale:
                 packed.payload_bytes = source->payload_bytes;
                 break;
             }
 
-            const std::uint64_t unit_count =
-                static_cast<std::uint64_t>(packed.N_padded / 64) *
-                static_cast<std::uint64_t>(packed.blocks_per_row);
-            if (unit_count == 0 ||
-                unit_count > std::numeric_limits<std::size_t>::max() /
-                                 static_cast<std::uint64_t>(
-                                     packed.interleaved_block_stride))
-            {
-                throw std::invalid_argument(
-                    "CPU expert slot projection byte capacity overflows size_t");
-            }
-            const std::size_t destination_bytes =
-                static_cast<std::size_t>(unit_count) *
-                static_cast<std::size_t>(
-                    packed.interleaved_block_stride);
+            const auto row_bytes = packed.geometry().rowBytes();
+            const auto chunks = static_cast<std::size_t>(packed.N_padded / 64);
+            if (row_bytes == 0 || chunks > std::numeric_limits<std::size_t>::max() / row_bytes)
+                throw std::invalid_argument("CPU expert slot projection byte capacity overflows size_t");
+            const auto destination_bytes = packed.preparedBytes();
             if (requires_dedicated_mapping)
             {
-                packed.native_interleaved =
+                packed.native_interleaved.replace(
                     AlignedVector<std::uint8_t>::pageMappedUninitialized(
-                        destination_bytes);
+                        destination_bytes));
             }
             else
             {
@@ -257,7 +249,7 @@ namespace llaminar2
             if (!type)
                 throw std::invalid_argument(
                     "CPU floating expert slot lacks a floating tensor type");
-            constexpr std::size_t allocation_alignment =
+            const std::size_t allocation_alignment =
                 NUMAAllocator::externalRangeAlignment();
             switch (*type)
             {
@@ -478,10 +470,14 @@ namespace llaminar2
                     spec,
                     allocation_alignment,
                     requires_dedicated_mapping);
+                /* Slot bytes are never sealed here: each acquisition opens a
+                 * new generation and arrival admits it before publication. */
+                const std::span<std::uint8_t> slot_bytes =
+                    packed.native_interleaved.beginRewrite();
                 if (config.memory_placement.requiresNodeBinding() &&
                     !NUMAAllocator::instance().prepareExternalReceiveRangeOnNode(
-                        packed.native_interleaved.data(),
-                        packed.native_interleaved.size(),
+                        slot_bytes.data(),
+                        slot_bytes.size(),
                         config.memory_placement.node()))
                 {
                     throw std::runtime_error(
@@ -492,7 +488,7 @@ namespace llaminar2
                 }
 
                 /* Moving the vector into the kernel preserves its stable address. */
-                std::uint8_t *destination = packed.native_interleaved.data();
+                std::uint8_t *destination = slot_bytes.data();
                 const std::size_t destination_bytes =
                     packed.native_interleaved.size();
                 const std::size_t allocation_bytes =
@@ -518,7 +514,7 @@ namespace llaminar2
                 materialized_allocation_bytes = checkedByteAdd(
                     materialized_allocation_bytes,
                     allocation_bytes,
-                    "CPU NativeVNNI expert pool");
+                    "CPU NativeQuantised expert pool");
             }
             slots.push_back(std::move(slot));
         }
@@ -638,11 +634,20 @@ namespace llaminar2
             std::shared_ptr<ITensorGemm> engine(
                 token,
                 static_cast<ITensorGemm *>(projection.engine.get()));
+            std::span<std::uint8_t> destination(
+                projection.destination, projection.destination_bytes);
+            if (!projection.floating_tensor)
+            {
+                /* The epoch rewrites these bytes: they stay unadmitted until arrival. */
+                destination = projection.engine->beginRetiredCPUNativeQuantisedRewrite();
+                if (destination.data() != projection.destination ||
+                    destination.size() != projection.destination_bytes)
+                    throw std::logic_error(
+                        "CPU expert slot engine no longer owns its preallocated final buffer");
+            }
             lease.projections.push_back({
                 .projection = projection.spec.projection,
-                .destination_bytes = std::span<std::uint8_t>(
-                    projection.destination,
-                    projection.destination_bytes),
+                .destination_bytes = destination,
                 .engine = std::move(engine),
             });
         }

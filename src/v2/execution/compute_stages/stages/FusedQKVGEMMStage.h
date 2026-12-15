@@ -109,6 +109,8 @@ namespace llaminar2
             bool force_decode_equivalent_verifier_prefill = false;
             /// Immutable verifier geometry; its borrowed count is ordered by the graph producer.
             std::optional<DeviceRowRange> verifier_row_range;
+            /// Device-owned live prefill prefix for ordinary padded prefill buckets.
+            std::optional<DeviceRowRange> prefill_live_rows;
 
             // =================================================================
             // Phase 7: PreparedWeightRef for direct kernel resolution
@@ -117,12 +119,20 @@ namespace llaminar2
             std::optional<PreparedWeightRef> prepared_ref_k;
             std::optional<PreparedWeightRef> prepared_ref_v;
             PreparedWeightStore *prepared_store = nullptr;
+            // Optional cold facts minted by that same store; never a bundle-wide override.
+            std::optional<OriginalOutputSlice> original_output_slice_q;
+            std::optional<OriginalOutputSlice> original_output_slice_k;
+            std::optional<OriginalOutputSlice> original_output_slice_v;
         };
 
         explicit FusedQKVGEMMStage(Params params);
 
+        const Params &getParams() const noexcept { return params_; }
+
         bool execute(IDeviceContext *ctx) override;
         bool validatePreparedWeights(std::string *error) const override;
+        /** @return Complete immutable source-interval launch identity for this stage. */
+        uint64_t graphCaptureVariantSignature() const override;
         ComputeStageType type() const override
         {
             return includesQuery()

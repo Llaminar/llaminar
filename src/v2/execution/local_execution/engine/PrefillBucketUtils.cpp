@@ -13,10 +13,62 @@
 #include "utils/PrefillGraphBucketDefaults.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <iterator>
 #include <limits>
+#include <stdexcept>
 
 namespace llaminar2
 {
+
+    PrefillChunkSchedulerPolicy PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+        const std::vector<int> &buckets, int real_start, int real_count, PrefillChunkWidthPolicy width_policy)
+    {
+        // An exact family is already admitted. Preserve its original
+        // ordering and multiplicity so the scheduler can reject malformed
+        // declarations instead of accepting an edited family.
+        const auto retained = width_policy == PrefillChunkWidthPolicy::ExactRetained
+            ? buckets : normalizePrefillGraphBuckets(buckets);
+        return {
+            .width_policy = width_policy,
+            .bucket_sizes = retained,
+            // Zero retains the whole ladder: the ordinary planner limits full
+            // chunks to its maximum but chooses the smallest shape for a tail.
+            .fixed_chunk_real_tokens = 0,
+            .min_rebalance_interval_tokens = retained.empty() ? 0 : retained.back(),
+            .max_rebalance_interval_tokens = 0,
+            .real_token_start = real_start,
+            .real_token_count = real_count,
+        };
+    }
+
+    std::vector<int> exactPrefillGraphWidths(int maximum_rows)
+    {
+        if (maximum_rows <= 0)
+            return {};
+        std::vector<int> widths;
+        for (int width = 1; width < maximum_rows;) {
+            widths.push_back(width);
+            if (width > maximum_rows / 2)
+                break;
+            width *= 2;
+        }
+        widths.push_back(maximum_rows);
+        return widths;
+    }
+
+    std::size_t exactPrefillGraphCacheEntries(int maximum_rows, std::optional<int> explicit_limit)
+    {
+        const auto widths = exactPrefillGraphWidths(maximum_rows);
+        if (widths.empty())
+            throw std::invalid_argument("Exact prefill requires a positive admitted maximum");
+        const auto required = widths.size() + kExpertOverlayPrefillGraphIdentityReserve;
+        if (explicit_limit && *explicit_limit < static_cast<int>(required))
+            throw std::invalid_argument("Exact prefill needs " + std::to_string(required) +
+                " cached graph identities, but LLAMINAR_PREFILL_GRAPH_MAX_BUCKETS permits " +
+                std::to_string(*explicit_limit));
+        return required;
+    }
 
     std::vector<int> defaultPrefillGraphBuckets()
     {
@@ -298,6 +350,62 @@ namespace llaminar2
         return schedule.chunks;
     }
 
+    int resolveBalancedPPPrefillChunkRealTokens(
+        const std::vector<int> &stage_layer_counts,
+        const std::vector<int> &bucket_sizes,
+        int real_token_count,
+        PrefillChunkWidthPolicy width_policy)
+    {
+        if (width_policy != PrefillChunkWidthPolicy::RetainedPadding ||
+            stage_layer_counts.size() < 2u ||
+            real_token_count <= 0)
+        {
+            return 0;
+        }
+        int min_layers = std::numeric_limits<int>::max();
+        int max_layers = 0;
+        for (const int layers : stage_layer_counts)
+        {
+            if (layers <= 0)
+                return 0;
+            min_layers = std::min(min_layers, layers);
+            max_layers = std::max(max_layers, layers);
+        }
+        // Require at least a 0.75 stage balance ratio (admits truly balanced pipelines like
+        // C24/R24=1.00 or 16/16/16=1.00; excludes asymmetric pipelines like C16/R32=0.50 on Q8_0
+        // where chunk-1 active MoE expert growth outweighs Stage-0 bubble savings, and skewed C42/R6=0.14).
+        if (static_cast<std::int64_t>(min_layers) * 4 <
+            static_cast<std::int64_t>(max_layers) * 3)
+        {
+            return 0;
+        }
+        const std::vector<int> buckets = normalizePrefillGraphBuckets(bucket_sizes);
+        if (buckets.empty())
+            return 0;
+        const int max_bucket = buckets.back();
+        if (max_bucket <= 64 || real_token_count <= max_bucket ||
+            real_token_count > max_bucket * 4)
+        {
+            return 0;
+        }
+        // Preserve the exact greedy chunk count K so weight-BW passes never increase (zero Q8_0 regression!).
+        const int chunk_count = (real_token_count + max_bucket - 1) / max_bucket;
+        if (chunk_count < 2)
+            return 0;
+        const int balanced = (real_token_count + chunk_count - 1) / chunk_count;
+        // Every non-terminal GPU prefill chunk consumes its captured bucket's full width
+        // (preparePrefillChunkViewKernel: real_rows = min(bucket_seq_len, remaining)),
+        // so the balanced ceiling must be an exact retained bucket strictly below max_bucket.
+        const auto it = std::lower_bound(buckets.begin(), buckets.end(), balanced);
+        if (it == buckets.end() || *it <= 0 || *it >= max_bucket)
+            return 0;
+        const int aligned = *it;
+        // Ensure the aligned bucket never inflates chunk count beyond K.
+        if ((real_token_count + aligned - 1) / aligned > chunk_count)
+            return 0;
+        return aligned;
+    }
+
     PrefillChunkSchedule planPrefillChunkSchedule(
         const PrefillChunkSchedulerPolicy &policy)
     {
@@ -308,14 +416,22 @@ namespace llaminar2
             schedule.error = "real_token_start must be non-negative";
             return schedule;
         }
-        if (policy.real_token_count <= 0)
+        const bool exact = policy.width_policy == PrefillChunkWidthPolicy::ExactRetained;
+        if (policy.real_token_count < 0 ||
+            policy.real_token_count > std::numeric_limits<int>::max() - policy.real_token_start ||
+            (!exact && policy.real_token_count == 0))
         {
-            schedule.error = "real_token_count must be positive";
+            schedule.error = "prefill range must be representable and nonempty unless it is exact";
             return schedule;
         }
-        if (policy.fixed_chunk_real_tokens < 0)
+        if (policy.fixed_chunk_real_tokens < 0 || policy.adaptive_max_chunk_real_tokens < 0)
         {
-            schedule.error = "fixed_chunk_real_tokens must be non-negative";
+            schedule.error = "chunk real-token limits must be non-negative";
+            return schedule;
+        }
+        if (policy.fixed_chunk_real_tokens > 0 && policy.adaptive_max_chunk_real_tokens > 0)
+        {
+            schedule.error = "fixed_chunk_real_tokens and adaptive_max_chunk_real_tokens are mutually exclusive";
             return schedule;
         }
         if (policy.min_rebalance_interval_tokens < 0 ||
@@ -340,8 +456,25 @@ namespace llaminar2
         }
 
         const int max_bucket = buckets.back();
+        if (exact && (policy.fixed_chunk_real_tokens || policy.adaptive_max_chunk_real_tokens ||
+            policy.bucket_sizes != exactPrefillGraphWidths(max_bucket))) {
+            schedule.error = "exact prefill requires its complete retained width family";
+            return schedule;
+        }
+        if (policy.adaptive_max_chunk_real_tokens > 0 &&
+            !std::binary_search(buckets.begin(), buckets.end(),
+                                policy.adaptive_max_chunk_real_tokens))
+        {
+            schedule.error =
+                "adaptive_max_chunk_real_tokens must match a retained prefill graph bucket";
+            return schedule;
+        }
         const int chunk_target =
-            policy.fixed_chunk_real_tokens > 0 ? policy.fixed_chunk_real_tokens : max_bucket;
+            policy.fixed_chunk_real_tokens > 0
+                ? policy.fixed_chunk_real_tokens
+                : (policy.adaptive_max_chunk_real_tokens > 0
+                       ? policy.adaptive_max_chunk_real_tokens
+                       : max_bucket);
         if (chunk_target <= 0 || chunk_target > max_bucket)
         {
             schedule.error = "fixed chunk interval exceeds largest prefill graph bucket";
@@ -354,7 +487,9 @@ namespace llaminar2
         while (local_offset < policy.real_token_count)
         {
             const int remaining = policy.real_token_count - local_offset;
-            const int real_count = std::min(remaining, chunk_target);
+            const int real_count = exact
+                ? *std::prev(std::upper_bound(buckets.begin(), buckets.end(), remaining))
+                : std::min(remaining, chunk_target);
             /*
              * An explicit chunk interval is also a fixed physical graph
              * contract.  In particular, its final short tail must replay the

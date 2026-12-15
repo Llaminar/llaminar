@@ -67,12 +67,19 @@ namespace llaminar2
 
         explicit MoEGraphRoleRunner(Config config);
 
+        /** @copydoc IInferenceRunner::admitSparseQueryExecutionProgram */
+        bool admitSparseQueryExecutionProgram(const DeviceGenerationAdmissionRequest &request) override;
+        /** @copydoc IInferenceRunner::endSparseQueryExecutionProgram */
+        void endSparseQueryExecutionProgram() noexcept override;
+
         bool forward(const int *tokens, int seq_len) override;
         const float *logits() const override;
         int vocab_size() const override;
         void clear_cache() override;
         /** @copydoc IInferenceRunner::purgePrefixCache */
         bool purgePrefixCache() override;
+        /** @copydoc IInferenceRunner::collectPrefixCacheShutdown */
+        void collectPrefixCacheShutdown(PrefixCacheShutdown &shutdown) const override;
         int get_position() const override;
         ExecutionPath executionPath() const override;
         const char *architecture() const override;

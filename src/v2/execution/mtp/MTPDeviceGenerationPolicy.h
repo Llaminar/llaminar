@@ -94,7 +94,38 @@ namespace llaminar2
         policy.learned = {
             .enabled = depth.use_generated_policy && depth.mode == MTPDepthPolicyMode::Dynamic,
             .backend = depth.backend, .model_class = depth.model_class,
-            .verify_mode = mtp.verify_mode};
+            .verify_mode = mtp.verify_mode, .scope = depth.scope};
+        // Native single-stage CUDA DynamicDeviceEnvelope / BoundedLogicalBucket
+        // graphs lower per-slot conditional IF nodes inside a single captured
+        // parent graph, enabling zero-sync mid-transaction per-hop stopping
+        // (Track 106). Multi-stage pipelines run HostScheduledCapturedTransactions
+        // with fixed per-transaction branch widths and must never enable
+        // mid-transaction per-hop selector mutation.
+        policy.enable_per_hop_stopping =
+            policy.mode == DeviceGenerationPolicyMode::Dynamic &&
+            depth.backend == MTPDepthPolicyBackend::CUDA &&
+            depth.scope.pp_stages <= 1u &&
+            depth.scope.verifier_width_policy !=
+                MTPVerifierPhysicalWidthPolicy::ExactLogicalRows;
         return policy;
     }
+    /**
+     * @brief Build a query-only positive-depth envelope for host-owned MTP responses.
+     * @param mtp Existing complete execution request, including its permitted maximum.
+     * @return Ordinary visibility or a fixed maximum-depth visibility envelope.
+     *
+     * This record is consumed ONLY by sparse-query admission. It is never
+     * installed into a CPU depth controller or a native generation controller.
+     * CPU dynamic policies may legitimately demote to zero and later promote;
+     * that ordinary zero branch is bounded by the same positive maximum envelope.
+     * Native resident policy conversion/validity remains deliberately unchanged.
+     */
+    [[nodiscard]] inline sampling_math::DeviceGenerationPolicy
+    resolveSparseQueryHostDepthEnvelope(const MTPRuntimeConfig &mtp)
+    {
+        return mtp.enabled
+            ? sampling_math::DeviceGenerationPolicy::fixed(resolveMTPMaximumExecutionDraftDepth(mtp))
+            : sampling_math::DeviceGenerationPolicy::ordinary();
+    }
+
 }

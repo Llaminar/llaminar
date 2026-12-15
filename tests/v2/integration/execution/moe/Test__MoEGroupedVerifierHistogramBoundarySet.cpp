@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "execution/moe/MoEOverlayEconomyProfileComposer.h"
+#include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/moe/MoEGroupedVerifierHistogramBoundarySet.h"
 
 #include <array>
@@ -184,6 +185,54 @@ namespace llaminar2::test
         EXPECT_EQ(resolution.publication_stream, stream);
     }
 
+    /** @brief Mapped verifier replays leave executed-row demand to the original root. */
+    TEST(MoEGroupedVerifierHistogramBoundarySet, MappedVerifierUsesOnlyTheOriginalDispatchRoot)
+    {
+        for (const auto mode : {MoERebalanceRuntimeMode::Off,
+                                MoERebalanceRuntimeMode::Observe,
+                                MoERebalanceRuntimeMode::Dynamic})
+        {
+            const bool collect = mode != MoERebalanceRuntimeMode::Off;
+            EXPECT_EQ(selectMappedMoEVerifierHistogramRole(false, collect),
+                      MoEGroupedVerifierHistogramRole::NotOwner);
+            for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+            {
+                for (int width : {2, 4, 2})
+                {
+                    int ticket_publishers = 0;
+                    for (int participant : {2, 5})
+                    {
+                        // Nonzero original root and peer each get a complete
+                        // verifier graph without a local expert FFN stage.
+                        ticket_publishers += collect &&
+                            selectMoEContinuationHistogramProducerRole(participant, 5) ==
+                                MoERuntimeHistogramProducerRole::ProductionDecode;
+                        MoERoutingStage::Params params;
+                        params.device_id = device;
+                        params.seq_len = width;
+                        params.layer_idx = 46;
+                        params.grouped_verifier_histogram_role =
+                            selectMappedMoEVerifierHistogramRole(true, collect);
+                        MoERoutingStage router(std::move(params));
+                        EXPECT_EQ(router.groupedVerifierHistogramRole(), collect
+                            ? MoEGroupedVerifierHistogramRole::MappedTicketNoAcceptedPublication
+                            : MoEGroupedVerifierHistogramRole::StaticNoPublication);
+
+                        MoEGroupedVerifierHistogramBoundarySet boundaries;
+                        MoEGroupedVerifierHistogramBoundaryResolution resolution;
+                        std::string error;
+                        ASSERT_TRUE(boundaries.registerRoutedLayer(46, "mapped_router", &error));
+                        ASSERT_TRUE(boundaries.registerStage(&router, "mapped_router", &error));
+                        ASSERT_TRUE(boundaries.resolve(resolution, &error)) << error;
+                        EXPECT_TRUE(resolution.publishers.empty());
+                        EXPECT_EQ(resolution.publication_stream, nullptr);
+                    }
+                    EXPECT_EQ(ticket_publishers, collect ? 1 : 0);
+                }
+            }
+        }
+    }
+
     /**
      * @brief Missing, duplicate, or stream-incoherent ownership fails closed.
      */
@@ -298,5 +347,65 @@ namespace llaminar2::test
             (void)MoEOverlayEconomyProfileComposer::normalizeServiceTotals(
                 totals, topology),
             std::invalid_argument);
+    }
+
+    /**
+     * @brief Fused MoE megakernels that absorb `MoERoutingStage` into a single
+     *        `MOE_EXPERT_FFN` node implementing `IMoEGroupedVerifierHistogramPublisher`
+     *        register both the routed layer and the publisher boundary across both
+     *        static (`StaticNoPublication`) and dynamic (`DeferredAcceptedRows`) modes.
+     */
+    TEST(MoEGroupedVerifierHistogramBoundarySet,
+         FusedMoEMegakernelRegistersRoutedLayerAndBoundaryForStaticAndDynamic)
+    {
+        // Static mode: absorbed router + expert FFN registers routed layer and StaticNoPublication.
+        {
+            RecordingBoundaryStage fused_static;
+            fused_static.role = MoEGroupedVerifierHistogramRole::StaticNoPublication;
+            fused_static.layer = 7;
+            fused_static.stream = nullptr;
+
+            MoEGroupedVerifierHistogramBoundarySet boundaries;
+            std::string error;
+            ASSERT_TRUE(boundaries.registerRoutedLayer(
+                fused_static.groupedVerifierHistogramLayerIndex(),
+                "layer7_moe_expert_ffn_overlay_continuation_local",
+                &error)) << error;
+            ASSERT_TRUE(boundaries.registerStage(
+                &fused_static,
+                "layer7_moe_expert_ffn_overlay_continuation_local",
+                &error)) << error;
+
+            MoEGroupedVerifierHistogramBoundaryResolution resolution;
+            ASSERT_TRUE(boundaries.resolve(resolution, &error)) << error;
+            EXPECT_TRUE(resolution.publishers.empty());
+            EXPECT_EQ(resolution.publication_stream, nullptr);
+        }
+
+        // Dynamic mode: absorbed router + expert FFN registers routed layer and DeferredAcceptedRows.
+        {
+            void *const stream = reinterpret_cast<void *>(uintptr_t{0xC0DE});
+            RecordingBoundaryStage fused_dynamic;
+            fused_dynamic.role = MoEGroupedVerifierHistogramRole::DeferredAcceptedRows;
+            fused_dynamic.layer = 7;
+            fused_dynamic.stream = stream;
+
+            MoEGroupedVerifierHistogramBoundarySet boundaries;
+            std::string error;
+            ASSERT_TRUE(boundaries.registerRoutedLayer(
+                fused_dynamic.groupedVerifierHistogramLayerIndex(),
+                "layer7_moe_expert_ffn_overlay_continuation_local",
+                &error)) << error;
+            ASSERT_TRUE(boundaries.registerStage(
+                &fused_dynamic,
+                "layer7_moe_expert_ffn_overlay_continuation_local",
+                &error)) << error;
+
+            MoEGroupedVerifierHistogramBoundaryResolution resolution;
+            ASSERT_TRUE(boundaries.resolve(resolution, &error)) << error;
+            ASSERT_EQ(resolution.publishers.size(), 1u);
+            EXPECT_EQ(resolution.publishers[0], &fused_dynamic);
+            EXPECT_EQ(resolution.publication_stream, stream);
+        }
     }
 }

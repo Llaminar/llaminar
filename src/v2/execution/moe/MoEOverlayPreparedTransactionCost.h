@@ -102,10 +102,13 @@ namespace llaminar2::moe_overlay_economy
                 placement.expert_count != expert_count_ || placement.participant_count == 0 ||
                 scratch_count < placement.participant_count)
                 return {TransactionCostStatus::InvalidGeometry, {}};
+            const auto *uniq_prices = placement.participant_ns_per_unique_expert;
             for (std::uint32_t participant = 0; participant < placement.participant_count;
                  ++participant)
             {
-                if (placement.participant_ns_per_activation[participant] == 0)
+                const std::uint64_t row_p = placement.participant_ns_per_activation[participant];
+                const std::uint64_t uniq_p = uniq_prices ? uniq_prices[participant] : 0u;
+                if (row_p == 0u && uniq_p == 0u)
                     return {TransactionCostStatus::UnpricedParticipant, {}};
                 scratch[participant] = {};
             }
@@ -119,10 +122,14 @@ namespace llaminar2::moe_overlay_economy
                     static_cast<std::uint32_t>(before) >= placement.participant_count ||
                     static_cast<std::uint32_t>(after) >= placement.participant_count)
                     return {TransactionCostStatus::InvalidOwner, {}};
-                const auto before_work = static_cast<unsigned __int128>(entry.activations) *
-                    placement.participant_ns_per_activation[before];
-                const auto after_work = static_cast<unsigned __int128>(entry.activations) *
-                    placement.participant_ns_per_activation[after];
+                const auto before_work =
+                    static_cast<unsigned __int128>(entry.activations) *
+                        placement.participant_ns_per_activation[before] +
+                    (uniq_prices ? static_cast<unsigned __int128>(uniq_prices[before]) : 0u);
+                const auto after_work =
+                    static_cast<unsigned __int128>(entry.activations) *
+                        placement.participant_ns_per_activation[after] +
+                    (uniq_prices ? static_cast<unsigned __int128>(uniq_prices[after]) : 0u);
                 if (before_work > maximum - scratch[before].before_ns ||
                     after_work > maximum - scratch[after].after_ns)
                     return {TransactionCostStatus::Overflow, {}};
@@ -183,17 +190,21 @@ namespace llaminar2::moe_overlay_economy
             const PreparedTransactionCost &transaction,
             std::span<const std::int32_t> owners,
             std::span<const std::uint64_t> prices,
-            std::span<const int> selected = {})
+            std::span<const int> selected = {},
+            std::span<const std::uint64_t> unique_expert_prices = {})
             : experts_(owners.size()), participants_(prices.size())
         {
             if (owners.size() != transaction.expert_count_ || prices.empty() ||
-                prices.size() > std::numeric_limits<std::uint32_t>::max())
+                prices.size() > std::numeric_limits<std::uint32_t>::max() ||
+                (!unique_expert_prices.empty() && unique_expert_prices.size() != prices.size()))
                 throw std::invalid_argument("Prepared expert swap has invalid geometry");
             for (std::size_t participant = 0; participant < prices.size(); ++participant)
             {
-                if (prices[participant] == 0)
+                const std::uint64_t uniq_p =
+                    unique_expert_prices.empty() ? 0u : unique_expert_prices[participant];
+                if (prices[participant] == 0u && uniq_p == 0u)
                     throw std::invalid_argument("Prepared expert swap has an unpriced participant");
-                participants_[participant] = {prices[participant], 0, selected.empty()};
+                participants_[participant] = {prices[participant], uniq_p, 0, selected.empty()};
             }
             for (const int participant : selected)
             {
@@ -214,7 +225,9 @@ namespace llaminar2::moe_overlay_economy
                 auto &expert = experts_[entry.expert];
                 expert.activations = entry.activations;
                 auto &participant = participants_[expert.owner];
-                const auto work = static_cast<unsigned __int128>(entry.activations) * participant.price;
+                const auto work =
+                    static_cast<unsigned __int128>(entry.activations) * participant.price +
+                    static_cast<unsigned __int128>(participant.unique_price);
                 if (work > maximum - participant.before)
                     throw std::overflow_error("Prepared expert swap source service overflows");
                 participant.before += static_cast<std::uint64_t>(work);
@@ -229,6 +242,81 @@ namespace llaminar2::moe_overlay_economy
 
         /** @return Selected-tier source minimum for the unchanged imbalance gate. */
         [[nodiscard]] std::uint64_t minimumBefore() const noexcept { return before_minimum_; }
+
+        /** @return Selected-tier source maximum before any move. */
+        [[nodiscard]] std::uint64_t maximumBefore() const noexcept { return before_maximum_; }
+
+        /** @return Exact observed activations for one expert in this transaction. */
+        [[nodiscard]] std::uint64_t expertActivations(std::uint32_t expert) const noexcept
+        {
+            return expert < experts_.size() ? experts_[expert].activations : 0u;
+        }
+
+        /** @return Exact source work on @p participant in this transaction. */
+        [[nodiscard]] std::uint64_t participantBefore(std::uint32_t participant) const noexcept
+        {
+            return participant < participants_.size() ? participants_[participant].before : 0u;
+        }
+
+        /** @return Certified per-activation service price (ns) on @p participant. */
+        [[nodiscard]] std::uint64_t participantPrice(std::uint32_t participant) const noexcept
+        {
+            return participant < participants_.size() ? participants_[participant].price : 0u;
+        }
+
+        /**
+         * @brief Price a 3-owner cycle rotation without mutating the search.
+         * @param first Expert moving from owner(first) -> owner(second).
+         * @param second Expert moving from owner(second) -> owner(third).
+         * @param third Expert moving from owner(third) -> owner(first).
+         * @return Exact selected-tier before/after maxima or a typed fatal status.
+         *
+         * Preserves per-participant slot capacity identically while escaping
+         * 3-owner local minima where no pairwise swap improves makespan.
+         */
+        [[nodiscard]] TransactionCostResult scoreRotation3(
+            std::uint32_t first, std::uint32_t second, std::uint32_t third) const noexcept
+        {
+            if (first >= experts_.size() || second >= experts_.size() || third >= experts_.size())
+                return {TransactionCostStatus::InvalidExpert, {}};
+            const auto &a = experts_[first];
+            const auto &b = experts_[second];
+            const auto &c = experts_[third];
+            if (a.owner == b.owner || b.owner == c.owner || c.owner == a.owner)
+                return {TransactionCostStatus::InvalidOwner, {}};
+            if (a.activations == b.activations && b.activations == c.activations)
+                return {TransactionCostStatus::Complete, {before_maximum_, before_maximum_}};
+
+            const auto &source_a = participants_[a.owner];
+            const auto &source_b = participants_[b.owner];
+            const auto &source_c = participants_[c.owner];
+            const auto contrib = [](const Participant &p, std::uint64_t acts) noexcept -> unsigned __int128 {
+                return static_cast<unsigned __int128>(acts) * p.price +
+                    (acts > 0u ? static_cast<unsigned __int128>(p.unique_price) : 0u);
+            };
+            const auto after_a =
+                static_cast<unsigned __int128>(source_a.before) - contrib(source_a, a.activations) +
+                contrib(source_a, c.activations);
+            const auto after_b =
+                static_cast<unsigned __int128>(source_b.before) - contrib(source_b, b.activations) +
+                contrib(source_b, a.activations);
+            const auto after_c =
+                static_cast<unsigned __int128>(source_c.before) - contrib(source_c, c.activations) +
+                contrib(source_c, b.activations);
+            constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+            if (after_a > maximum || after_b > maximum || after_c > maximum)
+                return {TransactionCostStatus::Overflow, {}};
+
+            std::uint64_t after_maximum = 0;
+            for (std::size_t participant = 0; participant < participants_.size(); ++participant)
+                if (participants_[participant].selected)
+                    after_maximum = std::max(after_maximum,
+                        participant == a.owner ? static_cast<std::uint64_t>(after_a) :
+                        participant == b.owner ? static_cast<std::uint64_t>(after_b) :
+                        participant == c.owner ? static_cast<std::uint64_t>(after_c) :
+                                                 participants_[participant].before);
+            return {TransactionCostStatus::Complete, {before_maximum_, after_maximum}};
+        }
 
         /**
          * @brief Price exchanging two expert owners without mutating the search.
@@ -254,10 +342,16 @@ namespace llaminar2::moe_overlay_economy
 
             const auto &source_a = participants_[a.owner];
             const auto &source_b = participants_[b.owner];
-            const auto after_a = source_a.before - a.activations * source_a.price +
-                static_cast<unsigned __int128>(b.activations) * source_a.price;
-            const auto after_b = source_b.before - b.activations * source_b.price +
-                static_cast<unsigned __int128>(a.activations) * source_b.price;
+            const auto contrib = [](const Participant &p, std::uint64_t acts) noexcept -> unsigned __int128 {
+                return static_cast<unsigned __int128>(acts) * p.price +
+                    (acts > 0u ? static_cast<unsigned __int128>(p.unique_price) : 0u);
+            };
+            const auto after_a =
+                static_cast<unsigned __int128>(source_a.before) - contrib(source_a, a.activations) +
+                contrib(source_a, b.activations);
+            const auto after_b =
+                static_cast<unsigned __int128>(source_b.before) - contrib(source_b, b.activations) +
+                contrib(source_b, a.activations);
             constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
             if (after_a > maximum || after_b > maximum)
                 return {TransactionCostStatus::Overflow, {}};
@@ -275,8 +369,14 @@ namespace llaminar2::moe_overlay_economy
     private:
         /** @brief Source owner and exact count for one expert, including zero demand. */
         struct Expert { std::uint64_t activations; std::uint32_t owner; };
-        /** @brief One physical endpoint's immutable source work and service price. */
-        struct Participant { std::uint64_t price; std::uint64_t before; bool selected; };
+        /** @brief One physical endpoint's immutable source work and two-regime service prices. */
+        struct Participant
+        {
+            std::uint64_t price;        ///< Marginal per-activation price `alpha_p` (ns/row).
+            std::uint64_t unique_price; ///< Unique-expert load price `W_p` (ns/active expert).
+            std::uint64_t before;       ///< Exact source work `W_p * U_p + alpha_p * R_p`.
+            bool selected;
+        };
         std::vector<Expert> experts_;
         std::vector<Participant> participants_;
         std::uint64_t before_maximum_ = 0;

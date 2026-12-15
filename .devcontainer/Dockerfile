@@ -1,3 +1,5 @@
+# @file Dockerfile
+# @brief Development image sharing the production dependency/tool-selection authority.
 # Llaminar development container.
 #
 # Shares its system-deps install logic with the release Dockerfile via
@@ -11,8 +13,7 @@ ARG NINJA_VERSION=1.13.0
 ENV INSTALL_CUDA=${INSTALL_CUDA}
 ENV INSTALL_ROCM=${INSTALL_ROCM}
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    CMAKE_BUILD_PARALLEL_LEVEL=56
+ENV DEBIAN_FRONTEND=noninteractive
 
 # CRITICAL: install sed/grep/coreutils FIRST — VS Code's UID-remap process
 # and some later install steps need them available before anything else.
@@ -33,6 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy the shared installers and run the same ones the release image uses,
 # so the dev environment tracks production 1:1.
 COPY scripts/docker /tmp/install-scripts
+COPY scripts/build/gpu_spill_guard.py /tmp/build/gpu_spill_guard.py
 RUN chmod +x /tmp/install-scripts/*.sh
 RUN NINJA_VERSION=${NINJA_VERSION} MODE=build \
     /tmp/install-scripts/install-system-deps.sh
@@ -94,20 +96,13 @@ RUN if [ "$INSTALL_CUDA" = "true" ]; then \
         echo "Skipping CUDA installation"; \
     fi
 
-# Conditional ROCm 7.2.4 (gfx906 Tensile overlay handled inside script).
+# The shared ROCm installer builds matching shipping-target BLAS and the repaired HIP
+# runtime from the pinned release sources, exactly like the shipping builder.
 RUN if [ "$INSTALL_ROCM" = "true" ]; then \
         MODE=full /tmp/install-scripts/install-rocm.sh; \
     else \
         echo "Skipping ROCm installation"; \
     fi
-
-# Latest stable CMake from Kitware repo (newer than Ubuntu's default).
-RUN wget -O - https://apt.kitware.com/keys/kitware-archive-latest.asc 2>/dev/null \
-      | gpg --dearmor - | tee /etc/apt/trusted.gpg.d/kitware.gpg >/dev/null && \
-    echo 'deb https://apt.kitware.com/ubuntu/ noble main' \
-      | tee /etc/apt/sources.list.d/kitware.list >/dev/null && \
-    apt-get update && apt-get install -y --no-install-recommends cmake && \
-    rm -rf /var/lib/apt/lists/*
 
 # Done with install scripts.
 RUN rm -rf /tmp/install-scripts
@@ -135,16 +130,30 @@ RUN mkdir -p /home/vscode/.codex && chmod 700 /home/vscode/.codex
 ENV OMPI_ALLOW_RUN_AS_ROOT=1 \
     OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 \
     CUDA_HOME=/usr/local/cuda \
-    ROCM_HOME=/opt/rocm \
-    HIP_PATH=/opt/rocm \
-    PATH=/home/vscode/.local/bin:/usr/local/cuda/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    LD_LIBRARY_PATH=/usr/local/cuda/lib64:/opt/rocm/lib
+    ROCM_PATH=/opt/rocm-sdk \
+    ROCM_HOME=/opt/rocm-sdk \
+    HIP_PATH=/opt/rocm-sdk \
+    PATH=/home/vscode/.local/bin:/usr/local/cuda/bin:/opt/rocm-sdk/bin:/opt/rocm-sdk/lib/llvm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64:/opt/rocm-sdk/lib
 
 # vcpkg + uv for convenience in shells.
 RUN git clone https://github.com/Microsoft/vcpkg.git ~/vcpkg && \
     ~/vcpkg/bootstrap-vcpkg.sh && \
     echo 'export PATH="$HOME/vcpkg:$PATH"' >> ~/.bashrc
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Keep Codex's executable outside the state volume mounted at ~/.codex.
+# CODEX_HOME applies only to the installer, so sessions use the mounted state.
+RUN <<'INSTALL'
+#!/bin/bash
+set -euo pipefail
+curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_HOME="$HOME/.local/share/codex-cli" CODEX_NON_INTERACTIVE=1 sh
+curl -fsSL https://claude.ai/install.sh | bash
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+codex --version
+claude --version
+agy --version
+INSTALL
 
 RUN echo 'alias ll="ls -la"' >> ~/.bashrc && \
     echo 'alias la="ls -la"' >> ~/.bashrc && \

@@ -5,26 +5,42 @@
  * Implements IBackend with exact native streams and event-aware ownership.
  * CUDA preparation binds the required Driver API before graphs can be recorded;
  * CPU-only cluster ranks need no NVIDIA driver to load this full-backend binary.
+ * Pinned materialization counters expose accidental inference-time allocation;
+ * they are observations, never a second admission or live-memory ledger.
+ * Immutable physical facts are admitted once; context reset changes native
+ * resource generations without querying or republishing that inventory.
  *
  * @author David Sanftenberg
  */
 
 #include "CUDABackend.h"
+#include "backends/NativeContextOpaqueContract.h"
+#include "../GPUDeviceContextPool.h"
 #include "CUDADriverApi.h"
+#include "CUDAHardwareMetadata.h"
 #include "CUDAGraphCapture.h"
 #include "../../utils/Logger.h"
 #include "../../utils/PerfStatsCollector.h"
 #include "../../utils/VramBillOfMaterials.h"
+#include "../../planning/PhysicalMemoryAuthority.h"
 #include "../../execution/moe/DeviceMoERebalanceABI.h"
 #include "../../execution/mtp/MTPVerifierOutcomeGraph.h"
 #include "../../transfer/MappedTransferProgressABI.h"
 #include "../../transfer/CapturedTransferChannelProtocol.h"
+#include "../../transfer/PipelineActivationFanoutProtocol.h"
+#include "../../transfer/CapturedTransferKernelPlan.h"
+#include "../../transfer/CapturedTransferChannelBatch.h"
 #include "../../kernels/common/SamplingMath.h"
 #include "../../kernels/cuda/ops/CUDARowSelectKernels.h"
 #include "../../kernels/cuda/ops/CUDAVectorAddKernels.h"
+#include "../HostMemoryCapacity.h"
+#include "../GPUEnumeration.h"
 #include <cuda/atomic>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include "../../collective/NativeCountedAllGatherFrame.h"
+#include "../../collective/NativePipelineByteFrame.h"
+#include "../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include <algorithm>
 #include <memory>
 #include <limits>
@@ -33,6 +49,7 @@
 #include <cstdint>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include "MappedTransferServiceDevice.cuh"
 #include "MappedTransferServiceCUDA.h"
@@ -56,6 +73,7 @@ namespace llaminar2
         {
             size_t bytes = 0u; ///< Exact cudaMalloc byte count.
             int device_id = -1; ///< Owning CUDA ordinal.
+            std::shared_ptr<const NativeAllocationCaptureIdentity> capture_identity; ///< Original record token.
         };
 
         /** CUDA host allocation or registration whose aliases die on reset. */
@@ -87,6 +105,14 @@ namespace llaminar2
             return *allocations;
         }
 
+        /** @brief Validate native retirement while the CUDA lifecycle lock is held. */
+        void requireCUDANativeRelease(const void* pointer, int device_id) {
+            const auto record = cudaTrackedDeviceAllocations().find(const_cast<void*>(pointer));
+            if (record == cudaTrackedDeviceAllocations().end() || record->second.device_id != device_id)
+                throw std::invalid_argument("CUDA native free requires its exact live allocation base/device");
+            NativeAllocationCaptureLease::requireUnborrowed(record->second.capture_identity);
+        }
+
         /** @return Exact live CUDA host allocations and registrations. */
         std::unordered_map<void *, CUDAHostRegistrationRecord> &
         cudaTrackedHostRegistrations()
@@ -95,6 +121,76 @@ namespace llaminar2
                 new std::unordered_map<void *, CUDAHostRegistrationRecord>();
             return *registrations;
         }
+
+        /**
+         * @return Context-owned leases, not a second physical-byte ledger.
+         *
+         * Storage has process/native-context lifetime. Static destruction must
+         * not release its accounting while the CUDA primary context remains
+         * live. Successful explicit reset is the sole erase boundary; process
+         * exit reclaims both native storage and these process-lifetime objects.
+         * Every access is covered by cudaRuntimeResourceLifecycleMutex().
+         */
+        std::unordered_map<int, std::vector<PhysicalMemoryAllocationLease>> &nativeContextStorageLeases()
+        {
+            static auto *leases = new std::unordered_map<int, std::vector<PhysicalMemoryAllocationLease>>;
+            return *leases;
+        }
+
+        /** @brief Translate a cold native-memory operation failure into a fatal diagnostic. */
+        void requireContextMemoryOperation(cudaError_t error, const char *operation)
+        {
+            if (error != cudaSuccess)
+                throw std::runtime_error(std::string("CUDA execution-context storage: ") + operation +
+                    ": " + cudaGetErrorString(error));
+        }
+
+        /** @brief Restore a probed stack limit unless ownership is explicitly retained. */
+        class CUDAStackFootprintProbe final
+        {
+        public:
+            /** @brief Capture the current context's exact pre-probe limit. */
+            CUDAStackFootprintProbe()
+            {
+                requireContextMemoryOperation(cudaDeviceGetLimit(&original_, cudaLimitStackSize), "read original stack limit");
+            }
+            CUDAStackFootprintProbe(const CUDAStackFootprintProbe &) = delete;
+            CUDAStackFootprintProbe &operator=(const CUDAStackFootprintProbe &) = delete;
+            /** @brief Undo temporary growth even when a query or admission throws. */
+            ~CUDAStackFootprintProbe()
+            {
+                if (state_ == State::Changed && cudaDeviceSetLimit(cudaLimitStackSize, original_) != cudaSuccess)
+                    std::terminate();
+            }
+            /** @return Captured original per-thread stack limit. */
+            std::size_t original() const noexcept { return original_; }
+            /** @brief Grow only outside captured execution; arm rollback before the native call. */
+            void grow(std::size_t requested)
+            {
+                if (state_ != State::Unchanged || requested <= original_)
+                    throw std::logic_error("CUDA stack footprint probe has an invalid growth transition");
+                state_ = State::Changed;
+                requireContextMemoryOperation(cudaDeviceSetLimit(cudaLimitStackSize, requested), "set required stack limit");
+            }
+            /** @brief Return to the original limit before physical admission. */
+            void restore()
+            {
+                if (state_ != State::Changed)
+                    throw std::logic_error("CUDA stack footprint probe has no temporary growth to restore");
+                requireContextMemoryOperation(cudaDeviceSetLimit(cudaLimitStackSize, original_), "restore original stack limit");
+                state_ = State::Restored;
+            }
+            /** @brief Transfer successful growth to the context's retained PMA lease. */
+            void retain() noexcept
+            {
+                if (state_ != State::Changed) std::terminate();
+                state_ = State::Retained;
+            }
+        private:
+            enum class State { Unchanged, Changed, Restored, Retained };
+            std::size_t original_ = 0u;
+            State state_ = State::Unchanged;
+        };
 
         /**
          * @brief Preserve the caller's exact CUDA device across backend work.
@@ -156,6 +252,22 @@ namespace llaminar2
             ::cuda::atomic_ref<std::uint64_t, ::cuda::thread_scope_system> reference(
                 *value);
             reference.store(published, ::cuda::memory_order_release);
+        }
+
+        /**
+         * @brief Join completed copy blocks through a device-local release sequence.
+         * @param count Private cursor counter, reset before this copy grid starts.
+         * @return Previous number of completed blocks; the last ticket publishes.
+         *
+         * The caller first joins every writer with a CTA barrier. Acquire/release
+         * RMWs carry those writes transitively to the last block, whose existing
+         * system-release publication then makes the whole payload peer-visible.
+         * A relaxed atomic would only count blocks, not acquire their payloads.
+         */
+        __device__ __forceinline__ std::uint32_t capturedTransferJoinBlock(std::uint32_t *count)
+        {
+            ::cuda::atomic_ref<std::uint32_t, ::cuda::thread_scope_device> reference(*count);
+            return reference.fetch_add(1u, ::cuda::memory_order_acq_rel);
         }
 
 #include "../../kernels/common/MappedHostCopyDevice.inl"
@@ -392,12 +504,8 @@ namespace llaminar2
     CUDABackend::CUDABackend()
         : device_count_(0)
     {
-        cudaError_t err = cudaGetDeviceCount(&device_count_);
-        if (err != cudaSuccess)
-        {
-            device_count_ = 0;
-            // Log warning but don't throw - allow CPU-only execution
-        }
+        initializeCUDAHardwareMetadata();
+        device_count_ = static_cast<int>(cudaHardwareMetadata().size());
         if (device_count_ > 0)
             (void)CUDADriverApi::instance(); // Resolve once, before any capture/reset.
         penalty_buffers_.resize(
@@ -437,6 +545,53 @@ namespace llaminar2
     // ====================================================================
     // Memory Transfer Operations
     // ====================================================================
+
+    bool CUDABackend::validateNativeCountedAllGatherFrame(void *memory,std::size_t degree,
+        ncclLlaminarCompletionAuthority original,int device_id,void *stream)
+    {
+        const auto native=requireExplicitStream(stream,"validateNativeCountedAllGatherFrame");
+        if(!memory || !degree || !original.abortFlag || !original.deviceCommunicator || !setDevice(device_id))return false;
+        ::llaminar2::validateNativeCountedAllGatherFrame<<<1u,1u,0u,native>>>(memory,degree,original);
+        return cudaGetLastError()==cudaSuccess;
+    }
+
+    bool CUDABackend::enqueueNativeCountedAllGatherFrame(void *memory, std::size_t degree,
+        std::uint64_t table, std::uint64_t admission, NativeCountedAllGatherPreparation preparation, int device_id, void *stream, unsigned long long *outgoing)
+    {
+        const auto native=requireExplicitStream(stream,"enqueueNativeCountedAllGatherFrame");
+        if(!memory || !degree || !table || !admission ||
+           (outgoing && reinterpret_cast<std::uintptr_t>(outgoing) % alignof(unsigned long long)) || !setDevice(device_id))return false;
+        if(preparation==NativeCountedAllGatherPreparation::Initialize) {
+            if(isGraphCaptureActive() || outgoing)return false;
+            cudaFuncAttributes attributes{};
+            if(cudaFuncGetAttributes(&attributes,::llaminar2::prepareNativeCountedAllGatherFrame)!=cudaSuccess ||
+               cudaFuncGetAttributes(&attributes,::llaminar2::validateNativeCountedAllGatherFrame)!=cudaSuccess)return false;
+            return cudaMemsetAsync(memory,0,NativeCountedAllGatherLayout(degree).bytes(),native)==cudaSuccess;
+        }
+        if(preparation!=NativeCountedAllGatherPreparation::Advance)return false;
+        ::llaminar2::prepareNativeCountedAllGatherFrame<<<1u,1u,0u,native>>>(memory,degree,table,admission,outgoing);
+        return cudaGetLastError()==cudaSuccess;
+    }
+
+    bool CUDABackend::enqueueNativePipelineByteFrame(const NativePipelineByteInvocation &invocation,
+        NativePipelineByteOperation operation, int device_id, void *stream)
+    {
+        const auto native = requireExplicitStream(stream, "enqueueNativePipelineByteFrame");
+        if (!invocation.valid() || !setDevice(device_id)) return false;
+        if (operation == NativePipelineByteOperation::Initialize) {
+            if (isGraphCaptureActive()) return false;
+            cudaFuncAttributes attributes{};
+            if (cudaFuncGetAttributes(&attributes, reinterpret_cast<const void *>(::llaminar2::prepareNativePipelineByteFrame)) != cudaSuccess ||
+                cudaFuncGetAttributes(&attributes, reinterpret_cast<const void *>(::llaminar2::validateNativePipelineByteFrame)) != cudaSuccess) return false;
+            return cudaMemsetAsync(invocation.memory, 0, NativeCountedAllGatherLayout(1).bytes(), native) == cudaSuccess;
+        }
+        if (operation == NativePipelineByteOperation::Prepare)
+            ::llaminar2::prepareNativePipelineByteFrame<<<1u, 1u, 0u, native>>>(invocation);
+        else if (operation == NativePipelineByteOperation::Validate)
+            ::llaminar2::validateNativePipelineByteFrame<<<1u, 1u, 0u, native>>>(invocation);
+        else return false;
+        return cudaGetLastError() == cudaSuccess;
+    }
 
     bool CUDABackend::deviceToHost(void *dst, const void *src, size_t bytes, int device_id, void *stream)
     {
@@ -578,16 +733,31 @@ namespace llaminar2
         return reinterpret_cast<void *>(event);
     }
 
+    /**
+     * @brief Destroy an original event or fail fatally before its opaque commitment can retire.
+     * @param event Original native event; null denotes no created resource.
+     * @param device_id Exact original event device ordinal.
+     * @note A failed native cleanup is not evidence of physical retirement.
+     */
     void CUDABackend::destroyEvent(void *event, int device_id)
     {
-        if (!event || device_id >= device_count_ || device_id < 0)
+        if (!event) return;
+        if (device_id < 0 || device_id >= device_count_)
         {
-            return;
+            LOG_ERROR("[CUDABackend::destroyEvent] Non-null event has an invalid original device");
+            std::terminate();
         }
-
-        CUDA_WARN_IF_FAIL(cudaSetDevice(device_id)); // cleanup path
-        cudaEvent_t cuda_event = reinterpret_cast<cudaEvent_t>(event);
-        CUDA_WARN_IF_FAIL(cudaEventDestroy(cuda_event));
+        if (const auto error = cudaSetDevice(device_id); error != cudaSuccess)
+        {
+            LOG_ERROR("[CUDABackend::destroyEvent] Original event device selection failed, status=" << error);
+            std::terminate();
+        }
+        const auto cuda_event = reinterpret_cast<cudaEvent_t>(event);
+        if (const auto error = cudaEventDestroy(cuda_event); error != cudaSuccess)
+        {
+            LOG_ERROR("[CUDABackend::destroyEvent] Native event destruction failed; ownership cannot retire, status=" << error);
+            std::terminate();
+        }
     }
 
     bool CUDABackend::recordEvent(void *event, int device_id, void *stream)
@@ -761,6 +931,10 @@ namespace llaminar2
             return nullptr;
         }
 
+        // Mint only host identity before creating native bytes; allocation
+        // failure cannot leave a newly added identity operation owning VRAM.
+        auto capture_identity = std::make_shared<const NativeAllocationCaptureIdentity>();
+
         // Set device before allocation
         cudaError_t err = cudaSetDevice(device_id);
         if (err != cudaSuccess)
@@ -807,6 +981,7 @@ namespace llaminar2
             CUDADeviceAllocationRecord{
                 .bytes = bytes,
                 .device_id = device_id,
+                .capture_identity = std::move(capture_identity),
             });
         if (vramBomEnabled())
         {
@@ -824,6 +999,23 @@ namespace llaminar2
         return ptr;
     }
 
+    NativeAllocationCaptureLease CUDABackend::retainNativeAllocation(
+        const void* pointer, size_t bytes, int device_id)
+    {
+        if (device_id < 0 || device_id >= device_count_)
+            throw std::invalid_argument("CUDA captured allocation needs an exact existing device");
+        std::lock_guard<std::mutex> lock(cudaRuntimeResourceLifecycleMutex());
+        const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+        for (const auto& [base, record] : cudaTrackedDeviceAllocations()) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(base);
+            if (address >= begin && address - begin < record.bytes)
+                return NativeAllocationCaptureLease::acquire(record.capture_identity,
+                    base, record.bytes, DeviceId::cuda(record.device_id),
+                    pointer, bytes, DeviceId::cuda(device_id));
+        }
+        throw std::invalid_argument("CUDA captured span is not a live native allocation");
+    }
+
     void CUDABackend::free(void *ptr, int device_id)
     {
         std::lock_guard<std::mutex> lifecycle_lock(
@@ -835,18 +1027,20 @@ namespace llaminar2
 
         if (device_id >= device_count_ || device_id < 0)
         {
-            LOG_ERROR("[CUDABackend] Invalid device ID " << device_id << " for cudaFree");
-            return;
+            throw std::invalid_argument("CUDA native free requires an existing allocator device");
         }
+
+        // Exact base membership is the native allocator's release authority.
+        // Mapped aliases and foreign pointers are not native allocation bases.
+        requireCUDANativeRelease(ptr, device_id);
 
         // Set device before freeing
         cudaError_t err = cudaSetDevice(device_id);
         if (err != cudaSuccess)
         {
-            // Benign during process exit — driver is already shutting down
-            LOG_DEBUG("[CUDABackend] Failed to set device " << device_id << " before cudaFree: "
-                                                            << cudaGetErrorString(err));
-            return;
+            // Leave the original record and caller's tensor pointer intact.
+            throw std::runtime_error(std::string("CUDA native free could not select its owner: ") +
+                cudaGetErrorString(err));
         }
 
         const std::string bom_ptr =
@@ -854,8 +1048,10 @@ namespace llaminar2
         err = cudaFree(ptr);
         if (err != cudaSuccess)
         {
-            LOG_DEBUG("[CUDABackend] cudaFree failed for ptr=" << std::hex << ptr << std::dec
-                                                               << " on device " << device_id << ": " << cudaGetErrorString(err));
+            // Failure is not retirement: retain record/claim and stop the caller
+            // before it can clear its logical storage metadata.
+            throw std::runtime_error(std::string("CUDA native free failed; allocation remains owned: ") +
+                cudaGetErrorString(err));
         }
         else
         {
@@ -919,6 +1115,7 @@ namespace llaminar2
         int request_row_capacity,
         int bucket_seq_len,
         int pad_token_id,
+        bool require_exact_rows,
         int device_id,
         void *stream,
         void *out_token_ids_device,
@@ -946,6 +1143,7 @@ namespace llaminar2
             request_row_capacity,
             bucket_seq_len,
             static_cast<int32_t>(pad_token_id),
+            require_exact_rows,
             static_cast<int32_t *>(out_token_ids_device),
             static_cast<int32_t *>(out_position_ids_device),
             static_cast<int32_t *>(out_real_rows_device),
@@ -1124,14 +1322,7 @@ namespace llaminar2
             return "Invalid Device";
         }
 
-        cudaDeviceProp prop;
-        cudaError_t err = cudaGetDeviceProperties(&prop, device_id);
-        if (err != cudaSuccess)
-        {
-            return "Unknown Device";
-        }
-
-        return std::string(prop.name);
+        return cudaHardwareMetadata().at(device_id).name;
     }
 
     size_t CUDABackend::deviceMemoryTotal(int device_id) const
@@ -1141,14 +1332,7 @@ namespace llaminar2
             return 0;
         }
 
-        cudaDeviceProp prop;
-        cudaError_t err = cudaGetDeviceProperties(&prop, device_id);
-        if (err != cudaSuccess)
-        {
-            return 0;
-        }
-
-        return prop.totalGlobalMem;
+        return cudaHardwareMetadata().at(device_id).total_memory;
     }
 
     size_t CUDABackend::deviceMemoryFree(int device_id) const
@@ -1181,6 +1365,113 @@ namespace llaminar2
         }
 
         return free_bytes;
+    }
+
+    void CUDABackend::prepareNativeExecutionContextStorage(std::size_t required_local_bytes,
+        int device_id, void *stream, const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    {
+        if (!memory || !memory->contains(DeviceId::cuda(device_id)) ||
+            device_id < 0 || device_id >= device_count_ || !stream)
+            throw std::invalid_argument("CUDA execution-context preparation requires its exact admitted device and stream");
+        std::lock_guard lifecycle_lock(cudaRuntimeResourceLifecycleMutex());
+        CUDADeviceSaveRestore current_device;
+        if (!current_device.valid())
+            throw std::runtime_error("CUDA execution-context preparation lost current-device identity");
+        requireContextMemoryOperation(cudaSetDevice(device_id), "select exact device");
+        cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+        requireContextMemoryOperation(cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &capture_status), "inspect stream capture");
+        if (capture_status != cudaStreamCaptureStatusNone)
+            throw std::logic_error("CUDA context storage must be prepared after sealing capture, never inside recording");
+        CUDAStackFootprintProbe profile;
+        if (GPUDeviceContextPool::instance().hasPreparedNativeProgramStack(DeviceId::cuda(device_id),memory)) {
+            // Source birth already owns this capacity inside its original opaque
+            // commitment. Inspection cannot grow it or mint a second PMA claim.
+            CUDANativeProgramStack::requirePrepared(required_local_bytes,profile.original());
+            return;
+        }
+        if (required_local_bytes <= profile.original()) return;
+        // Existing original stack capacity needs no new obligation. Growth in a
+        // prepared source must never enter the legacy late-observation ledger.
+        GPUDeviceContextPool::instance().requireOrdinaryContextStackGrowth(DeviceId::cuda(device_id),memory);
+
+        std::size_t before_free = 0u, before_total = 0u;
+        requireContextMemoryOperation(cudaMemGetInfo(&before_free, &before_total), "observe original footprint");
+        profile.grow(required_local_bytes);
+        std::size_t prepared_limit = 0u, prepared_free = 0u, prepared_total = 0u;
+        requireContextMemoryOperation(cudaDeviceGetLimit(&prepared_limit, cudaLimitStackSize), "read driver-aligned limit");
+        requireContextMemoryOperation(cudaMemGetInfo(&prepared_free, &prepared_total), "observe probed footprint");
+        profile.restore();
+        std::size_t restored_limit = 0u, restored_free = 0u, restored_total = 0u;
+        requireContextMemoryOperation(cudaDeviceGetLimit(&restored_limit, cudaLimitStackSize), "verify restored limit");
+        requireContextMemoryOperation(cudaMemGetInfo(&restored_free, &restored_total), "verify restored footprint");
+        if (prepared_limit < required_local_bytes || restored_limit != profile.original() ||
+            before_total != prepared_total || before_total != restored_total ||
+            prepared_free > before_free || restored_free != before_free)
+            throw std::runtime_error("CUDA stack footprint probe failed exact capacity/limit restoration; no graph may be instantiated");
+
+        const auto measured_bytes = before_free - prepared_free;
+        const auto *physical = memory->admission()->plan().find({
+            .world_rank = memory->worldRank(), .device = DeviceId::cuda(device_id)});
+        if (!physical || before_total > physical->resource().total_bytes)
+            throw std::runtime_error("CUDA context footprint exceeds its authenticated physical resource");
+        // The probe delta is a driver measurement, but an integrated device's
+        // admission headroom is its shared host pool: the driver free figure
+        // omits reclaimable page cache (including the model file just read).
+        const bool pooled = physical->resource().sharesRankHostPool();
+        const std::size_t available_bytes = pooled
+            ? integratedAcceleratorPoolAvailableBytes(
+                  observeIntegratedAcceleratorPool(cuda_enumeration::get_cuda_device_numa_node(device_id)),
+                  before_total)
+            : before_free;
+        std::optional<PhysicalMemoryAllocationLease> lease;
+        if (measured_bytes)
+            lease.emplace(memory->claimMeasuredRuntimeContextStorage({
+                .world_rank = memory->worldRank(), .device = DeviceId::cuda(device_id),
+                // CUDA's currently usable total can exclude fixed driver
+                // backing. Preserve the canonical physical-total identity and
+                // use only the actually observed free bytes for admission.
+                .total_bytes = physical->resource().total_bytes,
+                .admission_available_bytes = available_bytes,
+                .backing = physical->resource().backing,
+                .pool_available_bytes = pooled ? available_bytes : 0u}, measured_bytes));
+        // Allocate host bookkeeping before changing persistent native storage:
+        // successful growth must not become unowned on a vector allocation failure.
+        auto &retained = nativeContextStorageLeases()[device_id];
+        if (lease) retained.reserve(retained.size() + 1u);
+        CUDAStackFootprintProbe materialization;
+        materialization.grow(prepared_limit);
+        std::size_t actual_limit = 0u, actual_free = 0u, actual_total = 0u;
+        requireContextMemoryOperation(cudaDeviceGetLimit(&actual_limit, cudaLimitStackSize), "verify materialized limit");
+        requireContextMemoryOperation(cudaMemGetInfo(&actual_free, &actual_total), "verify materialized footprint");
+        if (actual_limit != prepared_limit || actual_total != before_total || actual_free != prepared_free)
+            throw std::runtime_error("CUDA context storage did not reproduce its admitted physical footprint: device=" +
+                std::to_string(device_id) + " requested_stack=" + std::to_string(required_local_bytes) +
+                " probed_stack=" + std::to_string(prepared_limit) + " actual_stack=" + std::to_string(actual_limit) +
+                " free_before=" + std::to_string(before_free) + " free_probed=" + std::to_string(prepared_free) +
+                " free_actual=" + std::to_string(actual_free) + " total_probed=" + std::to_string(before_total) +
+                " total_actual=" + std::to_string(actual_total));
+        if (lease) retained.push_back(std::move(*lease));
+        materialization.retain();
+        LOG_DEBUG("[CUDABackend] Prepared context-lifetime storage device=CUDA:" << device_id
+                  << " stack_limit=" << actual_limit << " admitted_growth_bytes=" << measured_bytes);
+    }
+
+    std::size_t CUDABackend::nativeExecutionContextStorageBytes(int device_id) const
+    {
+        if (device_id < 0 || device_id >= device_count_)
+            throw std::invalid_argument("Invalid CUDA context-memory observation device");
+        std::lock_guard lifecycle_lock(cudaRuntimeResourceLifecycleMutex());
+        const auto found = nativeContextStorageLeases().find(device_id);
+        std::size_t bytes = 0u;
+        if (found != nativeContextStorageLeases().end())
+            for (const auto &lease : found->second)
+            {
+                if (lease.owner() != PhysicalMemoryOwner::NativeExecutionContext ||
+                    lease.bytes() > std::numeric_limits<std::size_t>::max() - bytes)
+                    throw std::logic_error("CUDA native-context PMA lease identity or extent is invalid");
+                bytes += lease.bytes();
+            }
+        return bytes;
     }
 
     DeviceAllocationAccounting
@@ -1489,6 +1780,10 @@ namespace llaminar2
             (void)cudaGetLastError();
             return result;
         }
+        // Only successful native reset releases this context's private stack
+        // backing. Graph/payload retirement and failed reset leave its PMA
+        // leases live; no graph owner can manufacture that reclaimed capacity.
+        nativeContextStorageLeases().erase(device_id);
 
         /*
          * Every pointer/event below belonged to the retired primary context.
@@ -1580,15 +1875,9 @@ namespace llaminar2
             return false;
         }
 
-        cudaDeviceProp prop;
-        cudaError_t err = cudaGetDeviceProperties(&prop, device_id);
-        if (err != cudaSuccess)
-        {
-            return false;
-        }
-
         // BF16 support requires compute capability >= 8.0 (Ampere and later)
-        int compute_capability = prop.major * 10 + prop.minor;
+        const auto &hardware = cudaHardwareMetadata().at(device_id);
+        const int compute_capability = hardware.sm_major * 10 + hardware.sm_minor;
         return compute_capability >= 80;
     }
 
@@ -1599,15 +1888,9 @@ namespace llaminar2
             return false;
         }
 
-        cudaDeviceProp prop;
-        cudaError_t err = cudaGetDeviceProperties(&prop, device_id);
-        if (err != cudaSuccess)
-        {
-            return false;
-        }
-
         // FP16 support requires compute capability >= 5.3 (Maxwell and later)
-        int compute_capability = prop.major * 10 + prop.minor;
+        const auto &hardware = cudaHardwareMetadata().at(device_id);
+        const int compute_capability = hardware.sm_major * 10 + hardware.sm_minor;
         return compute_capability >= 53;
     }
 
@@ -1618,15 +1901,9 @@ namespace llaminar2
             return false;
         }
 
-        cudaDeviceProp prop;
-        cudaError_t err = cudaGetDeviceProperties(&prop, device_id);
-        if (err != cudaSuccess)
-        {
-            return false;
-        }
-
         // INT8 support requires compute capability >= 6.1 (Pascal and later)
-        int compute_capability = prop.major * 10 + prop.minor;
+        const auto &hardware = cudaHardwareMetadata().at(device_id);
+        const int compute_capability = hardware.sm_major * 10 + hardware.sm_minor;
         return compute_capability >= 61;
     }
 
@@ -1846,6 +2123,14 @@ namespace llaminar2
         float *out_values, int *out_indices,
         float *partial_vals, int *partial_idxs, int partial_capacity,
         int device_idx, void *stream, int output_stride);
+    extern "C" bool cudaOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
+        const float *data, int rows, int cols, int row_stride,
+        float *out_values, int *out_indices,
+        int *chain_condition_tokens, int *chain_position_ids,
+        int chain_position_increment,
+        float *partial_vals, int *partial_idxs, int partial_capacity,
+        int device_idx, void *stream, int output_stride,
+        int *generation_control, int draft_slot);
     extern "C" bool cudaOps_argmax_f32_batched_rows_publish_mtp_chain(
         const float *data, int rows, int cols, int row_stride,
         float *out_values, int *out_indices,
@@ -1871,7 +2156,7 @@ namespace llaminar2
         float frequency_penalty,
         bool first_token_already_in_history,
         int device_idx,
-        void *stream);
+        void *stream, float repetition_penalty);
     extern "C" bool cudaOps_argmax_f32_batched_rows_mtp_penalties(
         const float *data, int rows, int cols, int row_stride,
         const int *verifier_input_tokens,
@@ -1911,6 +2196,7 @@ namespace llaminar2
         const int *token,
         int vocab_size,
         int *generated_token_counts,
+        MTPGreedyPenaltyPolicy *direct_output_policy,
         int device_idx,
         void *stream);
 
@@ -1937,6 +2223,14 @@ namespace llaminar2
         int *out_token_ids, int out_stride, float *out_probs,
         float *scratch_values, int *scratch_indices, int scratch_capacity,
         const int *active_rows,
+        int device_idx, void *stream);
+    extern "C" bool cudaOps_topk_topp_distributions_f32_with_history(
+        const float *data, int row_count, int n, int row_stride, int k,
+        float top_p, float temperature,
+        int *out_token_ids, int out_stride, float *out_probs,
+        float *scratch_values, int *scratch_indices, int scratch_capacity,
+        const int *active_rows,
+        const int *counts, const MTPGreedyPenaltyPolicy *policy, const int *tokens,
         int device_idx, void *stream);
     extern "C" bool cudaOps_topk_topp_processed_logits_f32(
         const float *data, int row_count, int n, int row_stride, int k,
@@ -2076,11 +2370,12 @@ namespace llaminar2
         int thresholds_from_seed,
         const int *threshold_base_position,
         int threshold_position_offset,
+        const int *generation_control,
         int *out_token,
         int *out_accepted,
         float *out_accept_probability,
         float *out_accept_threshold,
-        int device_idx, void *stream);
+        int device_idx, void *stream, const uint64_t *threshold_seed_device);
     extern "C" bool cudaOps_speculative_verify_processed_logits_thresholds_batch_device_tokens_f32(
         const float *target_logits,
         const float *draft_logits,
@@ -2223,7 +2518,7 @@ namespace llaminar2
         int *out_meta,
         void *first_transaction_diagnostic,
         int device_idx,
-        void *stream);
+        void *stream, const uint64_t *threshold_seed_device);
     extern "C" bool cudaOps_summarize_greedy_speculative_verify_batch(
         const int *verify_tokens,
         const int *draft_tokens,
@@ -2310,7 +2605,8 @@ namespace llaminar2
         int control_stride,
         int *control,
         int device_idx,
-        void *stream);
+        void *stream,
+        const sampling_math::DeviceGenerationInitialization &initialization);
     extern "C" bool cudaOps_initialize_device_generation_dispatch_tickets(
         uint64_t session_epoch,
         uint64_t workspace_generation,
@@ -2318,6 +2614,15 @@ namespace llaminar2
         int control_stride,
         int request_count,
         sampling_math::DeviceGenerationDispatchTicket *tickets,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_publish_device_generation_dispatch_tickets_mapped(
+        int *control,
+        int control_stride,
+        int request_count,
+        const uint32_t *maintenance_due,
+        sampling_math::DeviceGenerationDispatchTicket *tickets,
+        sampling_math::DeviceGenerationDispatchTicket *mapped_host_tickets,
         int device_idx,
         void *stream);
     extern "C" bool cudaOps_publish_device_generation_dispatch_tickets(
@@ -2376,6 +2681,7 @@ namespace llaminar2
         int verifier_input_token_stride,
         sampling_math::MTPCommittedVerifierIdentityRecord *
             out_committed_verifier_identity,
+        sampling_math::MTPDepthTransactionTrace *depth_transaction_trace,
         int device_idx,
         void *stream);
     extern "C" bool cudaOps_derive_speculative_publication_metadata(
@@ -2408,7 +2714,7 @@ namespace llaminar2
         int *out_accepted_state_counts,
         int *out_ok,
         int device_idx,
-        void *stream);
+        void *stream, llaminar2::MTPShiftedCacheOrigin origin);
     extern "C" bool cudaOps_prepare_speculative_shifted_kv_tokens(
         const int *meta,
         int meta_stride,
@@ -2468,6 +2774,64 @@ namespace llaminar2
         void *stream);
     extern "C" bool cudaOps_initialize_generation_logical_state(
         const GenerationLogicalStateInitialization &initialization, int device_idx, void *stream);
+    extern "C" bool cudaOps_argmax_f32_rows_shard_local_to_pairs(
+        const float *data,
+        int rows,
+        int local_cols,
+        int row_stride,
+        int vocab_offset,
+        const int *verifier_input_tokens,
+        const int *generated_token_counts,
+        const MTPGreedyPenaltyPolicy *policy,
+        const int *active_rows,
+        float *out_pairs,
+        float *partial_vals,
+        int *partial_idxs,
+        int partial_capacity,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_pack_shard_top2_confidence_from_partials(
+        float *pairs_output,
+        const float *partial_vals,
+        const int *partial_idxs,
+        int scan_count,
+        int vocab_offset,
+        int indices_are_local,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain_with_control(
+        const float *gathered_pairs,
+        int participants,
+        float *out_value,
+        int *out_index,
+        int *chain_condition_token,
+        int *chain_position_id,
+        int chain_position_increment,
+        int *generation_control,
+        int draft_slot,
+        int pair_stride,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_publish_mtp_chain(
+        const float *gathered_pairs,
+        int participants,
+        float *out_value,
+        int *out_index,
+        int *chain_condition_token,
+        int *chain_position_id,
+        int chain_position_increment,
+        int device_idx,
+        void *stream);
+    extern "C" bool cudaOps_finalize_shard_argmax_rows(
+        const float *gathered_pairs,
+        int rows,
+        int participants,
+        const int *active_rows,
+        float *out_values,
+        int *out_indices,
+        int output_stride,
+        int device_idx,
+        void *stream);
 
     bool CUDABackend::argmaxF32(const void *data_device, int n, int device_id,
                                 float *out_value, int *out_index, void *stream,
@@ -2675,7 +3039,9 @@ namespace llaminar2
         void *partial_vals,
         void *partial_idxs,
         int partial_capacity,
-        int output_stride)
+        int output_stride,
+        void *generation_control_device,
+        int draft_slot)
     {
         if (device_id >= device_count_ || device_id < 0 || !data_device ||
             rows <= 0 || cols <= 0 || !stream || !out_values_device ||
@@ -2692,7 +3058,7 @@ namespace llaminar2
             "backend",
             "cuda_argmax_f32_mtp_chain_publication_launch",
             "decode");
-        return cudaOps_argmax_f32_batched_rows_publish_mtp_chain(
+        return cudaOps_argmax_f32_batched_rows_publish_mtp_chain_with_control(
             static_cast<const float *>(data_device),
             rows,
             cols,
@@ -2707,7 +3073,135 @@ namespace llaminar2
             partial_capacity,
             device_id,
             stream,
-            output_stride);
+            output_stride,
+            static_cast<int *>(generation_control_device),
+            draft_slot);
+    }
+
+    bool CUDABackend::enqueueArgmaxF32RowsShardLocalToPairsDevice(
+        const void *local_logits_device,
+        int rows,
+        int local_cols,
+        int vocab_offset,
+        const void *verifier_input_tokens_device,
+        const void *generated_token_counts_device,
+        const void *penalty_policy_device,
+        const void *active_rows_device,
+        void *out_pairs_device,
+        void *partial_vals,
+        void *partial_idxs,
+        int partial_capacity,
+        int device_id,
+        void *stream)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !local_logits_device ||
+            rows <= 0 || local_cols <= 0 || vocab_offset < 0 || !out_pairs_device ||
+            !partial_vals || !partial_idxs || partial_capacity < rows || !stream)
+        {
+            return false;
+        }
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "cuda_argmax_f32_shard_local_to_pairs_launch", "decode");
+        return cudaOps_argmax_f32_rows_shard_local_to_pairs(
+            static_cast<const float *>(local_logits_device),
+            rows, local_cols, local_cols, vocab_offset,
+            static_cast<const int *>(verifier_input_tokens_device),
+            static_cast<const int *>(generated_token_counts_device),
+            static_cast<const MTPGreedyPenaltyPolicy *>(penalty_policy_device),
+            static_cast<const int *>(active_rows_device),
+            static_cast<float *>(out_pairs_device),
+            static_cast<float *>(partial_vals),
+            static_cast<int *>(partial_idxs),
+            partial_capacity, device_id, stream);
+    }
+
+    bool CUDABackend::enqueuePackShardTop2ConfidenceFromPartialsDevice(
+        void *pairs_output_device,
+        const void *partial_vals_device,
+        const void *partial_idxs_device,
+        int scan_count,
+        int vocab_offset,
+        bool indices_are_local,
+        int device_id,
+        void *stream)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !pairs_output_device || !stream)
+            return false;
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        return cudaOps_pack_shard_top2_confidence_from_partials(
+            static_cast<float *>(pairs_output_device),
+            static_cast<const float *>(partial_vals_device),
+            static_cast<const int *>(partial_idxs_device),
+            scan_count, vocab_offset, indices_are_local ? 1 : 0,
+            device_id, stream);
+    }
+
+    bool CUDABackend::enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+        const void *gathered_pairs_device,
+        int participants,
+        void *out_value_device,
+        void *out_index_device,
+        void *chain_condition_token_device,
+        void *chain_position_id_device,
+        int chain_position_increment,
+        int device_id,
+        void *stream,
+        void *generation_control_device,
+        int draft_slot,
+        int pair_stride)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
+            participants < 2 || !out_value_device || !out_index_device ||
+            !chain_condition_token_device || !chain_position_id_device ||
+            chain_position_increment <= 0 || pair_stride < 2 || !stream)
+        {
+            return false;
+        }
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "cuda_finalize_shard_argmax_mtp_chain_launch", "decode");
+        return cudaOps_finalize_shard_argmax_publish_mtp_chain_with_control(
+            static_cast<const float *>(gathered_pairs_device),
+            participants,
+            static_cast<float *>(out_value_device),
+            static_cast<int *>(out_index_device),
+            static_cast<int *>(chain_condition_token_device),
+            static_cast<int *>(chain_position_id_device),
+            chain_position_increment,
+            static_cast<int *>(generation_control_device),
+            draft_slot,
+            pair_stride,
+            device_id, stream);
+    }
+
+    bool CUDABackend::enqueueFinalizeShardArgmaxRowsDevice(
+        const void *gathered_pairs_device,
+        int rows,
+        int participants,
+        const void *active_rows_device,
+        void *out_values_device,
+        void *out_indices_device,
+        int device_id,
+        void *stream,
+        int output_stride)
+    {
+        if (device_id >= device_count_ || device_id < 0 || !gathered_pairs_device ||
+            rows <= 0 || participants < 2 || !out_values_device || !out_indices_device ||
+            output_stride <= 0 || !stream)
+        {
+            return false;
+        }
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        PerfStatsCollector::ScopedTimer timer(
+            "backend", "cuda_finalize_shard_argmax_rows_launch", "decode");
+        return cudaOps_finalize_shard_argmax_rows(
+            static_cast<const float *>(gathered_pairs_device),
+            rows, participants,
+            static_cast<const int *>(active_rows_device),
+            static_cast<float *>(out_values_device),
+            static_cast<int *>(out_indices_device),
+            output_stride, device_id, stream);
     }
 
     bool CUDABackend::enqueueRetainMTPFirstTransactionDraftBoundaryDevice(
@@ -2757,8 +3251,10 @@ namespace llaminar2
         float frequency_penalty,
         bool first_token_already_in_history,
         int device_id,
-        void *stream)
+        void *stream, float repetition_penalty)
     {
+        if (!std::isfinite(repetition_penalty) || repetition_penalty <= 0.0f)
+            return false;
         if (device_id >= device_count_ || device_id < 0 ||
             !controls_device || !stream)
         {
@@ -2772,7 +3268,7 @@ namespace llaminar2
             frequency_penalty,
             first_token_already_in_history,
             device_id,
-            stream);
+            stream, repetition_penalty);
     }
 
     bool CUDABackend::enqueueArgmaxF32RowsWithHistoryDevice(
@@ -2792,6 +3288,7 @@ namespace llaminar2
         if (device_id >= device_count_ || device_id < 0 ||
             !data_device || rows <= 0 || cols <= 0 ||
             !history.admitsRows(rows) ||
+            (history.branchTokens() && !history.activeRows()) ||
             !stream || !out_values_device || !out_indices_device ||
             !partial_vals || !partial_idxs || partial_capacity < rows ||
             output_stride <= 0)
@@ -2956,6 +3453,32 @@ namespace llaminar2
             static_cast<const int *>(token_device),
             vocab_size,
             static_cast<int *>(generated_token_counts_device),
+            nullptr, // Ordinary publication does not own an MTP frontier transition.
+            device_id,
+            stream);
+    }
+
+    /** @brief One native scalar launch owns the direct history/frontier transition. */
+    bool CUDABackend::enqueueCommitMTPDirectTokenHistoryDevice(
+        const void *token_device,
+        int vocab_size,
+        void *generated_token_counts_device,
+        void *penalty_policy_device,
+        int device_id,
+        void *stream)
+    {
+        if (device_id >= device_count_ || device_id < 0 ||
+            !token_device || vocab_size <= 0 ||
+            !generated_token_counts_device || !penalty_policy_device || !stream)
+        {
+            return false;
+        }
+        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
+        return cudaOps_commit_generation_token_history(
+            static_cast<const int *>(token_device),
+            vocab_size,
+            static_cast<int *>(generated_token_counts_device),
+            static_cast<MTPGreedyPenaltyPolicy *>(penalty_policy_device),
             device_id,
             stream);
     }
@@ -2963,11 +3486,13 @@ namespace llaminar2
     bool CUDABackend::topKF32(const void *data_device, int n, int k, int device_id,
                               float *out_values, int *out_indices, void *stream)
     {
-        if (device_id >= device_count_ || device_id < 0 || !data_device || n <= 0 || k <= 0)
+        if (device_id >= device_count_ || device_id < 0 || !data_device ||
+            n <= 0 || k <= 0 || k > sampling_math::kMaxTopK ||
+            !out_values || !out_indices)
             return false;
 
-        if (k > n)
-            k = n;
+        const int requested_k = k;
+        const int clamped_k = std::min(k, n);
 
         // Lazily allocate per-device result buffers
         if (topk_buffers_.empty())
@@ -2975,7 +3500,7 @@ namespace llaminar2
 
         auto &bufs = topk_buffers_[device_id];
 
-        if (bufs.allocated_k < k)
+        if (bufs.allocated_k < clamped_k)
         {
             CUDA_WARN_IF_FAIL(cudaSetDevice(device_id)); // realloc path; subsequent cudaMalloc will surface real errors
             if (bufs.values_ptr)
@@ -2983,14 +3508,14 @@ namespace llaminar2
             if (bufs.indices_ptr)
                 CUDA_WARN_IF_FAIL(cudaFree(bufs.indices_ptr)); // clearing old buffer before realloc
 
-            cudaError_t err = cudaMalloc(&bufs.values_ptr, k * sizeof(float));
+            cudaError_t err = cudaMalloc(&bufs.values_ptr, static_cast<size_t>(clamped_k) * sizeof(float));
             if (err != cudaSuccess)
             {
                 bufs.values_ptr = nullptr;
                 bufs.allocated_k = 0;
                 return false;
             }
-            err = cudaMalloc(&bufs.indices_ptr, k * sizeof(int));
+            err = cudaMalloc(&bufs.indices_ptr, static_cast<size_t>(clamped_k) * sizeof(int));
             if (err != cudaSuccess)
             {
                 CUDA_WARN_IF_FAIL(cudaFree(bufs.values_ptr)); // rollback after cudaMalloc fail
@@ -2998,13 +3523,13 @@ namespace llaminar2
                 bufs.allocated_k = 0;
                 return false;
             }
-            bufs.allocated_k = k;
+            bufs.allocated_k = clamped_k;
         }
 
         CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
         cudaStream_t s = requireExplicitStream(stream, "CUDABackend::topKF32");
         if (!cudaOps_topk_f32(
-                static_cast<const float *>(data_device), n, k,
+                static_cast<const float *>(data_device), n, clamped_k,
                 static_cast<float *>(bufs.values_ptr),
                 static_cast<int *>(bufs.indices_ptr),
                 device_id, s))
@@ -3013,9 +3538,17 @@ namespace llaminar2
         }
 
         CUDA_CHECK_OR_THROW(cudaStreamSynchronize(s));
-        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(out_values, bufs.values_ptr, k * sizeof(float), cudaMemcpyDeviceToHost, s));
-        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(out_indices, bufs.indices_ptr, k * sizeof(int), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(out_values, bufs.values_ptr, static_cast<size_t>(clamped_k) * sizeof(float), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(out_indices, bufs.indices_ptr, static_cast<size_t>(clamped_k) * sizeof(int), cudaMemcpyDeviceToHost, s));
         CUDA_CHECK_OR_THROW(cudaStreamSynchronize(s));
+
+        // Clear any tail slots [clamped_k, requested_k) so reused host buffers
+        // cannot leak stale values/indices from a wider shard.
+        for (int i = clamped_k; i < requested_k; ++i)
+        {
+            out_values[i] = -std::numeric_limits<float>::infinity();
+            out_indices[i] = -1;
+        }
 
         return true;
     }
@@ -3121,2069 +3654,6 @@ namespace llaminar2
         return true;
     }
 
-    bool CUDABackend::enqueueBuildTopKTopPDistributionF32Device(
-        const void *data_device,
-        int n,
-        int top_k,
-        float top_p,
-        float temperature,
-        int device_id,
-        void *stream,
-        void *out_token_ids_device,
-        void *out_probs_device,
-        void *scratch_values_device,
-        void *scratch_indices_device,
-        int scratch_capacity)
-    {
-        if (device_id >= device_count_ || device_id < 0 || !data_device ||
-            n <= 0 || top_k <= 0 || !stream || !out_token_ids_device || !out_probs_device)
-        {
-            return false;
-        }
-
-        if (top_k > 256)
-            top_k = 256;
-        if (top_k > n)
-            top_k = n;
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_topk_topp_distribution_f32(
-            static_cast<const float *>(data_device),
-            n,
-            top_k,
-            top_p,
-            temperature,
-            static_cast<int *>(out_token_ids_device),
-            static_cast<float *>(out_probs_device),
-            static_cast<float *>(scratch_values_device),
-            static_cast<int *>(scratch_indices_device),
-            scratch_capacity,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueBuildTopKTopPDistributionsF32Device(
-        const void *data_device,
-        int row_count,
-        int n,
-        int row_stride,
-        int top_k,
-        float top_p,
-        float temperature,
-        int device_id,
-        void *stream,
-        void *out_token_ids_device,
-        int out_stride,
-        void *out_probs_device,
-        void *scratch_values_device,
-        void *scratch_indices_device,
-        int scratch_capacity,
-        const void *active_rows_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !data_device || row_count <= 0 || n <= 0 || row_stride < n ||
-            top_k <= 0 || out_stride <= 0 || out_stride < top_k ||
-            !stream || !out_token_ids_device || !out_probs_device)
-        {
-            return false;
-        }
-
-        if (top_k > 256)
-            top_k = 256;
-        if (top_k > n)
-            top_k = n;
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_topk_topp_distributions_f32(
-            static_cast<const float *>(data_device),
-            row_count,
-            n,
-            row_stride,
-            top_k,
-            top_p,
-            temperature,
-            static_cast<int *>(out_token_ids_device),
-            out_stride,
-            static_cast<float *>(out_probs_device),
-            static_cast<float *>(scratch_values_device),
-            static_cast<int *>(scratch_indices_device),
-            scratch_capacity,
-            static_cast<const int *>(active_rows_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueBuildTopKTopPProcessedLogitsF32Device(
-        const void *data_device,
-        int row_count,
-        int n,
-        int row_stride,
-        int top_k,
-        float top_p,
-        float temperature,
-        int device_id,
-        void *stream,
-        void *out_logits_device,
-        int out_row_stride,
-        void *scratch_values_device,
-        void *scratch_indices_device,
-        int scratch_capacity)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !data_device || row_count <= 0 || n <= 0 ||
-            row_stride < n || out_row_stride < n ||
-            top_k <= 0 || !stream || !out_logits_device)
-        {
-            return false;
-        }
-
-        if (top_k > 256)
-            top_k = 256;
-        if (top_k > n)
-            top_k = n;
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_topk_topp_processed_logits_f32(
-            static_cast<const float *>(data_device),
-            row_count,
-            n,
-            row_stride,
-            top_k,
-            top_p,
-            temperature,
-            static_cast<float *>(out_logits_device),
-            out_row_stride,
-            static_cast<float *>(scratch_values_device),
-            static_cast<int *>(scratch_indices_device),
-            scratch_capacity,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSpeculativeVerifyDistributionsF32Device(
-        const void *target_token_ids_device,
-        const void *target_probs_device,
-        const void *draft_token_ids_device,
-        const void *draft_probs_device,
-        int top_k,
-        int draft_token,
-        uint64_t accept_seed,
-        uint64_t accept_offset,
-        uint64_t residual_seed,
-        uint64_t residual_offset,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_accepted_device,
-        void *out_accept_probability_device,
-        void *out_accept_threshold_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !target_token_ids_device || !target_probs_device ||
-            !draft_token_ids_device || !draft_probs_device ||
-            top_k <= 0 || top_k > 256 || !stream || !out_token_device || !out_accepted_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_speculative_verify_distribution_f32(
-            static_cast<const int *>(target_token_ids_device),
-            static_cast<const float *>(target_probs_device),
-            static_cast<const int *>(draft_token_ids_device),
-            static_cast<const float *>(draft_probs_device),
-            top_k,
-            draft_token,
-            static_cast<unsigned long long>(accept_seed),
-            static_cast<unsigned long long>(accept_offset),
-            static_cast<unsigned long long>(residual_seed),
-            static_cast<unsigned long long>(residual_offset),
-            static_cast<int *>(out_token_device),
-            static_cast<int *>(out_accepted_device),
-            static_cast<float *>(out_accept_probability_device),
-            static_cast<float *>(out_accept_threshold_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSampleDistributionF32Device(
-        const void *token_ids_device,
-        const void *probs_device,
-        int top_k,
-        float threshold,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_probability_device,
-        uint64_t threshold_seed,
-        const void *threshold_position_device,
-        int threshold_position_offset,
-        const uint64_t *threshold_seed_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !token_ids_device || !probs_device ||
-            top_k <= 0 || top_k > 256 || !stream || !out_token_device ||
-            (threshold_position_device && threshold_seed == 0 && !threshold_seed_device) ||
-            (threshold_seed_device && (!threshold_position_device || threshold_seed != 0)))
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_sample_distribution_f32(
-            static_cast<const int *>(token_ids_device),
-            static_cast<const float *>(probs_device),
-            top_k,
-            threshold,
-            static_cast<int *>(out_token_device),
-            static_cast<float *>(out_probability_device),
-            static_cast<unsigned long long>(threshold_seed),
-            static_cast<const int *>(threshold_position_device),
-            threshold_position_offset,
-            device_id,
-            stream,
-            threshold_seed_device);
-    }
-
-    bool CUDABackend::enqueueSampleProcessedLogitsF32Device(
-        const void *logits_device,
-        int vocab_size,
-        int row_stride,
-        float threshold,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_probability_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !logits_device || vocab_size <= 0 || row_stride < vocab_size ||
-            !stream || !out_token_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_sample_processed_logits_f32(
-            static_cast<const float *>(logits_device),
-            vocab_size,
-            row_stride,
-            threshold,
-            static_cast<int *>(out_token_device),
-            static_cast<float *>(out_probability_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSampleProcessedLogitsF32DeviceIfSpeculativeBatchNeedsBonus(
-        const void *logits_device,
-        int vocab_size,
-        int row_stride,
-        float threshold,
-        const void *verify_tokens_device,
-        const void *verify_accepted_device,
-        int row_count,
-        int first_token,
-        const void *first_token_device,
-        const int *stop_tokens_host,
-        int stop_token_count,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_probability_device,
-        uint64_t threshold_seed,
-        const void *threshold_position_device,
-        int threshold_position_offset)
-    {
-        using namespace sampling_math;
-        if (device_id >= device_count_ || device_id < 0 ||
-            !logits_device || vocab_size <= 0 || row_stride < vocab_size ||
-            !verify_tokens_device || !verify_accepted_device ||
-            row_count < 0 ||
-            (first_token < 0 && !first_token_device) ||
-            stop_token_count < 0 ||
-            stop_token_count > kSpeculativeBatchMaxStopTokens ||
-            (stop_token_count > 0 && !stop_tokens_host) ||
-            !stream || !out_token_device ||
-            (threshold_position_device && threshold_seed == 0))
-        {
-            return false;
-        }
-
-        int stop_tokens[kSpeculativeBatchMaxStopTokens] =
-            {-1, -1, -1, -1, -1, -1, -1, -1};
-        for (int i = 0; i < stop_token_count; ++i)
-            stop_tokens[i] = stop_tokens_host[i];
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_sample_processed_logits_if_speculative_batch_needs_bonus_f32(
-            static_cast<const float *>(logits_device),
-            vocab_size,
-            row_stride,
-            threshold,
-            static_cast<const int *>(verify_tokens_device),
-            static_cast<const int *>(verify_accepted_device),
-            row_count,
-            first_token,
-            static_cast<const int *>(first_token_device),
-            stop_tokens[0],
-            stop_tokens[1],
-            stop_tokens[2],
-            stop_tokens[3],
-            stop_tokens[4],
-            stop_tokens[5],
-            stop_tokens[6],
-            stop_tokens[7],
-            stop_token_count,
-            static_cast<int *>(out_token_device),
-            static_cast<float *>(out_probability_device),
-            static_cast<unsigned long long>(threshold_seed),
-            static_cast<const int *>(threshold_position_device),
-            threshold_position_offset,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSoftmaxAndSampleTemperatureLogitsF32Device(
-        const void *logits_device,
-        int vocab_size,
-        int row_stride,
-        float temperature,
-        float threshold,
-        int device_id,
-        void *stream,
-        void *out_probabilities_device,
-        int out_row_stride,
-        void *out_token_device,
-        void *out_probability_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !logits_device || vocab_size <= 0 || row_stride < vocab_size ||
-            out_row_stride < vocab_size || !stream ||
-            !out_probabilities_device || !out_token_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_softmax_sample_temperature_logits_f32(
-            static_cast<const float *>(logits_device),
-            vocab_size,
-            row_stride,
-            temperature,
-            threshold,
-            static_cast<float *>(out_probabilities_device),
-            out_row_stride,
-            static_cast<int *>(out_token_device),
-            static_cast<float *>(out_probability_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueScaleAndSampleTemperatureLogitsF32Device(
-        const void *logits_device,
-        int vocab_size,
-        int row_stride,
-        float temperature,
-        float threshold,
-        int device_id,
-        void *stream,
-        void *out_logits_device,
-        int out_row_stride,
-        void *out_token_device,
-        void *out_probability_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !logits_device || vocab_size <= 0 || row_stride < vocab_size ||
-            out_row_stride < vocab_size || !stream ||
-            !out_logits_device || !out_token_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_scale_sample_temperature_logits_f32(
-            static_cast<const float *>(logits_device),
-            vocab_size,
-            row_stride,
-            temperature,
-            threshold,
-            static_cast<float *>(out_logits_device),
-            out_row_stride,
-            static_cast<int *>(out_token_device),
-            static_cast<float *>(out_probability_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSoftmaxProcessedLogitsF32Device(
-        const void *logits_device,
-        int row_count,
-        int vocab_size,
-        int row_stride,
-        int device_id,
-        void *stream,
-        void *out_probabilities_device,
-        int out_row_stride)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !logits_device || row_count <= 0 || vocab_size <= 0 ||
-            row_stride < vocab_size || out_row_stride < vocab_size ||
-            !stream || !out_probabilities_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_softmax_processed_logits_f32(
-            static_cast<const float *>(logits_device),
-            row_count,
-            vocab_size,
-            row_stride,
-            static_cast<float *>(out_probabilities_device),
-            out_row_stride,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueFillInverseExponentialSamplesF32Device(
-        void *out_samples_device,
-        int row_count,
-        int vocab_size,
-        int row_stride,
-        uint64_t seed,
-        int first_logical_position,
-        int device_id,
-        void *stream)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !out_samples_device || row_count <= 0 ||
-            vocab_size <= 0 || row_stride < vocab_size || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_fill_inverse_exponential_samples_f32(
-            static_cast<float *>(out_samples_device),
-            row_count,
-            vocab_size,
-            row_stride,
-            static_cast<unsigned long long>(seed),
-            first_logical_position,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSpeculativeVerifyDistributionsF32DeviceThresholds(
-        const void *target_token_ids_device,
-        const void *target_probs_device,
-        const void *draft_token_ids_device,
-        const void *draft_probs_device,
-        int top_k,
-        int draft_token,
-        float accept_threshold,
-        float residual_threshold,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_accepted_device,
-        void *out_accept_probability_device,
-        void *out_accept_threshold_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !target_token_ids_device || !target_probs_device ||
-            !draft_token_ids_device || !draft_probs_device ||
-            top_k <= 0 || top_k > 256 || !stream || !out_token_device || !out_accepted_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_speculative_verify_distribution_threshold_f32(
-            static_cast<const int *>(target_token_ids_device),
-            static_cast<const float *>(target_probs_device),
-            static_cast<const int *>(draft_token_ids_device),
-            static_cast<const float *>(draft_probs_device),
-            top_k,
-            draft_token,
-            accept_threshold,
-            residual_threshold,
-            static_cast<int *>(out_token_device),
-            static_cast<int *>(out_accepted_device),
-            static_cast<float *>(out_accept_probability_device),
-            static_cast<float *>(out_accept_threshold_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSpeculativeVerifyDistributionsF32DeviceThresholdsBatch(
-        const void *target_token_ids_device,
-        const void *target_probs_device,
-        const void *draft_token_ids_device,
-        const void *draft_probs_device,
-        int top_k,
-        int distribution_stride,
-        const int *draft_tokens_host,
-        const float *accept_thresholds_host,
-        const float *residual_thresholds_host,
-        int row_count,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_accepted_device,
-        void *out_accept_probability_device,
-        void *out_accept_threshold_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !target_token_ids_device || !target_probs_device ||
-            !draft_token_ids_device || !draft_probs_device ||
-            top_k <= 0 || top_k > 256 ||
-            distribution_stride < top_k ||
-            row_count <= 0 ||
-            !draft_tokens_host || !accept_thresholds_host ||
-            !residual_thresholds_host ||
-            !stream || !out_token_device || !out_accepted_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_speculative_verify_distribution_thresholds_batch_f32(
-            static_cast<const int *>(target_token_ids_device),
-            static_cast<const float *>(target_probs_device),
-            static_cast<const int *>(draft_token_ids_device),
-            static_cast<const float *>(draft_probs_device),
-            top_k,
-            distribution_stride,
-            draft_tokens_host,
-            accept_thresholds_host,
-            residual_thresholds_host,
-            row_count,
-            static_cast<int *>(out_token_device),
-            static_cast<int *>(out_accepted_device),
-            static_cast<float *>(out_accept_probability_device),
-            static_cast<float *>(out_accept_threshold_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSpeculativeVerifyDistributionsF32DeviceThresholdsBatchDeviceTokens(
-        const void *target_token_ids_device,
-        const void *target_probs_device,
-        const void *draft_token_ids_device,
-        const void *draft_probs_device,
-        int top_k,
-        int distribution_stride,
-        const void *draft_tokens_device,
-        const float *accept_thresholds_host,
-        const float *residual_thresholds_host,
-        int row_count,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_accepted_device,
-        void *out_accept_probability_device,
-        void *out_accept_threshold_device,
-        const void *draft_token_probabilities_device,
-        uint64_t inverse_sample_seed,
-        int inverse_sample_first_logical_position,
-        int inverse_sample_vocab_size,
-        const void *threshold_base_position_device,
-        int threshold_position_offset)
-    {
-        const bool has_draft_distribution =
-            draft_token_ids_device != nullptr && draft_probs_device != nullptr;
-        const bool has_one_hot_draft_distribution =
-            draft_token_ids_device == nullptr && draft_probs_device == nullptr;
-        const bool has_host_thresholds =
-            accept_thresholds_host != nullptr &&
-            residual_thresholds_host != nullptr;
-        const int threshold_position_source_count =
-            (inverse_sample_first_logical_position >= 0 ? 1 : 0) +
-            (threshold_base_position_device != nullptr ? 1 : 0);
-        const bool uses_seeded_device_thresholds =
-            accept_thresholds_host == nullptr &&
-            residual_thresholds_host == nullptr &&
-            has_one_hot_draft_distribution &&
-            inverse_sample_seed != 0 &&
-            threshold_position_source_count == 1;
-        if (device_id >= device_count_ || device_id < 0 ||
-            !target_token_ids_device || !target_probs_device ||
-            (!has_draft_distribution && !has_one_hot_draft_distribution) ||
-            !draft_tokens_device ||
-            top_k <= 0 || top_k > 256 ||
-            distribution_stride < top_k ||
-            row_count <= 0 ||
-            (!has_host_thresholds && !uses_seeded_device_thresholds) ||
-            !stream || !out_token_device || !out_accepted_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_speculative_verify_distribution_thresholds_batch_device_tokens_f32(
-            static_cast<const int *>(target_token_ids_device),
-            static_cast<const float *>(target_probs_device),
-            static_cast<const int *>(draft_token_ids_device),
-            static_cast<const float *>(draft_probs_device),
-            top_k,
-            distribution_stride,
-            static_cast<const int *>(draft_tokens_device),
-            static_cast<const float *>(draft_token_probabilities_device),
-            accept_thresholds_host,
-            residual_thresholds_host,
-            row_count,
-            inverse_sample_seed,
-            inverse_sample_first_logical_position,
-            inverse_sample_vocab_size,
-            uses_seeded_device_thresholds ? inverse_sample_seed : 0ull,
-            inverse_sample_first_logical_position,
-            uses_seeded_device_thresholds ? 1 : 0,
-            static_cast<const int *>(threshold_base_position_device),
-            threshold_position_offset,
-            static_cast<int *>(out_token_device),
-            static_cast<int *>(out_accepted_device),
-            static_cast<float *>(out_accept_probability_device),
-            static_cast<float *>(out_accept_threshold_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSpeculativeVerifyProcessedLogitsF32DeviceThresholdsBatchDeviceTokens(
-        const void *target_logits_device,
-        const void *draft_logits_device,
-        int row_count,
-        int vocab_size,
-        int target_row_stride,
-        int draft_row_stride,
-        const void *draft_tokens_device,
-        const float *accept_thresholds_host,
-        const float *residual_thresholds_host,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_accepted_device,
-        void *out_accept_probability_device,
-        void *out_accept_threshold_device,
-        const void *draft_token_probabilities_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !target_logits_device || !draft_logits_device ||
-            !draft_tokens_device ||
-            row_count <= 0 ||
-            vocab_size <= 0 ||
-            target_row_stride < vocab_size ||
-            draft_row_stride < vocab_size ||
-            !accept_thresholds_host || !residual_thresholds_host ||
-            !stream || !out_token_device || !out_accepted_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_speculative_verify_processed_logits_thresholds_batch_device_tokens_f32(
-            static_cast<const float *>(target_logits_device),
-            static_cast<const float *>(draft_logits_device),
-            row_count,
-            vocab_size,
-            target_row_stride,
-            draft_row_stride,
-            static_cast<const int *>(draft_tokens_device),
-            accept_thresholds_host,
-            residual_thresholds_host,
-            static_cast<int *>(out_token_device),
-            static_cast<int *>(out_accepted_device),
-            static_cast<float *>(out_accept_probability_device),
-            static_cast<float *>(out_accept_threshold_device),
-            static_cast<const float *>(draft_token_probabilities_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSpeculativeVerifyProcessedTargetDraftProbabilitiesF32DeviceThresholdsBatchDeviceTokens(
-        const void *target_logits_device,
-        const void *draft_probabilities_device,
-        int row_count,
-        int vocab_size,
-        int target_row_stride,
-        int draft_row_stride,
-        const void *draft_tokens_device,
-        const float *accept_thresholds_host,
-        uint64_t inverse_sample_seed,
-        int inverse_sample_first_logical_position,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_accepted_device,
-        void *out_accept_probability_device,
-        void *out_accept_threshold_device,
-        bool no_draft_probabilities,
-        const void *threshold_base_position_device,
-        int threshold_position_offset)
-    {
-        const bool has_host_thresholds = accept_thresholds_host != nullptr;
-        const int threshold_position_source_count =
-            (inverse_sample_first_logical_position >= 0 ? 1 : 0) +
-            (threshold_base_position_device != nullptr ? 1 : 0);
-        const bool uses_seeded_device_thresholds =
-            !has_host_thresholds &&
-            inverse_sample_seed != 0 &&
-            threshold_position_source_count == 1;
-        if (device_id >= device_count_ || device_id < 0 ||
-            !target_logits_device ||
-            (!no_draft_probabilities && !draft_probabilities_device) ||
-            !draft_tokens_device ||
-            row_count <= 0 ||
-            vocab_size <= 0 ||
-            target_row_stride < vocab_size ||
-            (!no_draft_probabilities && draft_row_stride < vocab_size) ||
-            (!has_host_thresholds && !uses_seeded_device_thresholds) ||
-            (has_host_thresholds && threshold_base_position_device) ||
-            !stream || !out_token_device || !out_accepted_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_speculative_verify_processed_target_draft_probabilities_thresholds_batch_device_tokens_f32(
-            static_cast<const float *>(target_logits_device),
-            static_cast<const float *>(draft_probabilities_device),
-            row_count,
-            vocab_size,
-            target_row_stride,
-            draft_row_stride,
-            static_cast<const int *>(draft_tokens_device),
-            accept_thresholds_host,
-            static_cast<unsigned long long>(inverse_sample_seed),
-            inverse_sample_first_logical_position,
-            uses_seeded_device_thresholds ? 1 : 0,
-            static_cast<const int *>(threshold_base_position_device),
-            threshold_position_offset,
-            static_cast<int *>(out_token_device),
-            static_cast<int *>(out_accepted_device),
-            static_cast<float *>(out_accept_probability_device),
-            static_cast<float *>(out_accept_threshold_device),
-            no_draft_probabilities ? 1 : 0,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSpeculativeVerifyProcessedTargetDraftLogitsF32DeviceThresholdsBatchDeviceTokens(
-        const void *target_logits_device,
-        const void *draft_logits_device,
-        int row_count,
-        int vocab_size,
-        int target_row_stride,
-        int draft_row_stride,
-        const void *draft_tokens_device,
-        const float *accept_thresholds_host,
-        uint64_t inverse_sample_seed,
-        int inverse_sample_first_logical_position,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_accepted_device,
-        void *out_accept_probability_device,
-        void *out_accept_threshold_device,
-        const void *draft_token_probabilities_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !target_logits_device || !draft_logits_device ||
-            !draft_tokens_device ||
-            row_count <= 0 ||
-            vocab_size <= 0 ||
-            target_row_stride < vocab_size ||
-            draft_row_stride < vocab_size ||
-            !accept_thresholds_host ||
-            !stream || !out_token_device || !out_accepted_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_speculative_verify_processed_target_draft_logits_thresholds_batch_device_tokens_f32(
-            static_cast<const float *>(target_logits_device),
-            static_cast<const float *>(draft_logits_device),
-            row_count,
-            vocab_size,
-            target_row_stride,
-            draft_row_stride,
-            static_cast<const int *>(draft_tokens_device),
-            static_cast<const float *>(draft_token_probabilities_device),
-            accept_thresholds_host,
-            static_cast<unsigned long long>(inverse_sample_seed),
-            inverse_sample_first_logical_position,
-            static_cast<int *>(out_token_device),
-            static_cast<int *>(out_accepted_device),
-            static_cast<float *>(out_accept_probability_device),
-            static_cast<float *>(out_accept_threshold_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSpeculativeVerifyProbabilitiesF32DeviceThresholdsBatchDeviceTokens(
-        const void *target_probabilities_device,
-        const void *draft_probabilities_device,
-        const void *inverse_rejection_samples_device,
-        int row_count,
-        int vocab_size,
-        int target_row_stride,
-        int draft_row_stride,
-        int inverse_sample_row_stride,
-        const void *draft_tokens_device,
-        const float *accept_thresholds_host,
-        int device_id,
-        void *stream,
-        void *out_token_device,
-        void *out_accepted_device,
-        void *out_accept_probability_device,
-        void *out_accept_threshold_device,
-        bool no_draft_probabilities)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !target_probabilities_device || !inverse_rejection_samples_device ||
-            (!no_draft_probabilities && !draft_probabilities_device) ||
-            !draft_tokens_device ||
-            row_count <= 0 ||
-            vocab_size <= 0 ||
-            target_row_stride < vocab_size ||
-            (!no_draft_probabilities && draft_row_stride < vocab_size) ||
-            inverse_sample_row_stride < vocab_size ||
-            !accept_thresholds_host ||
-            !stream || !out_token_device || !out_accepted_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_speculative_verify_probabilities_thresholds_batch_device_tokens_f32(
-            static_cast<const float *>(target_probabilities_device),
-            static_cast<const float *>(draft_probabilities_device),
-            static_cast<const float *>(inverse_rejection_samples_device),
-            row_count,
-            vocab_size,
-            target_row_stride,
-            draft_row_stride,
-            inverse_sample_row_stride,
-            static_cast<const int *>(draft_tokens_device),
-            accept_thresholds_host,
-            no_draft_probabilities ? 1 : 0,
-            static_cast<int *>(out_token_device),
-            static_cast<int *>(out_accepted_device),
-            static_cast<float *>(out_accept_probability_device),
-            static_cast<float *>(out_accept_threshold_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSummarizeSpeculativeVerifyBatch(
-        const void *verify_tokens_device,
-        const void *verify_accepted_device,
-        int row_count,
-        int first_token,
-        const int *stop_tokens_host,
-        int stop_token_count,
-        const void *bonus_token_device,
-        bool has_bonus_token,
-        int device_id,
-        void *stream,
-        int out_token_capacity,
-        void *out_tokens_device,
-        void *out_meta_device,
-        const void *max_state_commit_rows_device,
-        int leading_committed_output_count)
-    {
-        using namespace sampling_math;
-        if (device_id >= device_count_ || device_id < 0 ||
-            !verify_tokens_device || !verify_accepted_device ||
-            row_count < 0 || out_token_capacity < row_count + 1 ||
-            stop_token_count < 0 ||
-            stop_token_count > kSpeculativeBatchMaxStopTokens ||
-            (stop_token_count > 0 && !stop_tokens_host) ||
-            (has_bonus_token && !bonus_token_device) ||
-            !stream || !out_tokens_device || !out_meta_device)
-        {
-            return false;
-        }
-
-        int stop_tokens[kSpeculativeBatchMaxStopTokens] =
-            {-1, -1, -1, -1, -1, -1, -1, -1};
-        for (int i = 0; i < stop_token_count; ++i)
-            stop_tokens[i] = stop_tokens_host[i];
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_summarize_speculative_verify_batch(
-            static_cast<const int *>(verify_tokens_device),
-            static_cast<const int *>(verify_accepted_device),
-            row_count,
-            first_token,
-            stop_tokens[0],
-            stop_tokens[1],
-            stop_tokens[2],
-            stop_tokens[3],
-            stop_tokens[4],
-            stop_tokens[5],
-            stop_tokens[6],
-            stop_tokens[7],
-            stop_token_count,
-            static_cast<const int *>(bonus_token_device),
-            has_bonus_token ? 1 : 0,
-            static_cast<int *>(out_tokens_device),
-            out_token_capacity,
-            static_cast<int *>(out_meta_device),
-            static_cast<const uint32_t *>(max_state_commit_rows_device),
-            leading_committed_output_count,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSummarizeSpeculativeVerifyBatchDeviceFirstToken(
-        const void *verify_tokens_device,
-        const void *verify_accepted_device,
-        int row_count,
-        const void *first_token_device,
-        const int *stop_tokens_host,
-        int stop_token_count,
-        const void *bonus_token_device,
-        bool has_bonus_token,
-        int device_id,
-        void *stream,
-        int out_token_capacity,
-        void *out_tokens_device,
-        void *out_meta_device,
-        const void *max_state_commit_rows_device,
-        int leading_committed_output_count)
-    {
-        using namespace sampling_math;
-        if (device_id >= device_count_ || device_id < 0 ||
-            !verify_tokens_device || !verify_accepted_device ||
-            !first_token_device ||
-            row_count < 0 || out_token_capacity < row_count + 1 ||
-            stop_token_count < 0 ||
-            stop_token_count > kSpeculativeBatchMaxStopTokens ||
-            (stop_token_count > 0 && !stop_tokens_host) ||
-            (has_bonus_token && !bonus_token_device) ||
-            !stream || !out_tokens_device || !out_meta_device)
-        {
-            return false;
-        }
-
-        int stop_tokens[kSpeculativeBatchMaxStopTokens] =
-            {-1, -1, -1, -1, -1, -1, -1, -1};
-        for (int i = 0; i < stop_token_count; ++i)
-            stop_tokens[i] = stop_tokens_host[i];
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_summarize_speculative_verify_batch_device_first_token(
-            static_cast<const int *>(verify_tokens_device),
-            static_cast<const int *>(verify_accepted_device),
-            row_count,
-            static_cast<const int *>(first_token_device),
-            stop_tokens[0],
-            stop_tokens[1],
-            stop_tokens[2],
-            stop_tokens[3],
-            stop_tokens[4],
-            stop_tokens[5],
-            stop_tokens[6],
-            stop_tokens[7],
-            stop_token_count,
-            static_cast<const int *>(bonus_token_device),
-            has_bonus_token ? 1 : 0,
-            static_cast<int *>(out_tokens_device),
-            out_token_capacity,
-            static_cast<int *>(out_meta_device),
-            static_cast<const uint32_t *>(max_state_commit_rows_device),
-            leading_committed_output_count,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::
-        enqueueSummarizeSpeculativeVerifyBatchDeviceGenerationControls(
-            const void *verify_tokens_device,
-            const void *verify_accepted_device,
-            const void *greedy_draft_tokens_device,
-            int row_count,
-            const void *first_token_device,
-            const void *stop_tokens_device,
-            const void *bonus_token_device,
-            bool has_bonus_token,
-            const void *generation_control_device,
-            int device_id,
-            void *stream,
-            int out_token_capacity,
-            void *out_tokens_device,
-            void *out_meta_device)
-    {
-        const bool has_acceptance_rows = verify_accepted_device != nullptr;
-        const bool has_greedy_rows = greedy_draft_tokens_device != nullptr;
-        if (device_id >= device_count_ || device_id < 0 ||
-            !verify_tokens_device || has_acceptance_rows == has_greedy_rows ||
-            row_count < 0 || !first_token_device || !stop_tokens_device ||
-            (has_bonus_token && !bonus_token_device) ||
-            !generation_control_device ||
-            out_token_capacity < row_count + 1 || !stream ||
-            !out_tokens_device || !out_meta_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_summarize_speculative_verify_batch_device_generation_controls(
-            static_cast<const int *>(verify_tokens_device),
-            static_cast<const int *>(verify_accepted_device),
-            static_cast<const int *>(greedy_draft_tokens_device),
-            row_count,
-            static_cast<const int *>(first_token_device),
-            static_cast<const int *>(stop_tokens_device),
-            static_cast<const int *>(bonus_token_device),
-            has_bonus_token ? 1 : 0,
-            static_cast<const int *>(generation_control_device),
-            static_cast<int *>(out_tokens_device),
-            out_token_capacity,
-            static_cast<int *>(out_meta_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::
-        enqueueSampleAndSummarizeSerialEquivalentSpeculativeBatchDeviceGenerationControls(
-            const void *target_token_ids_device,
-            const void *target_probs_device,
-            int target_row_stride,
-            int top_k,
-            int row_count,
-            uint64_t threshold_seed,
-            const void *threshold_position_device,
-            int threshold_position_offset,
-            const void *verifier_input_tokens_device,
-            const void *stop_tokens_device,
-            const void *generation_control_device,
-            int device_id,
-            void *stream,
-            int out_token_capacity,
-            void *sampled_target_tokens_device,
-            void *out_tokens_device,
-            void *out_meta_device,
-            void *first_transaction_diagnostic_device)
-    {
-        if (device_id >= device_count_ || device_id < 0)
-            return false;
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_sample_and_summarize_serial_equivalent_speculative_batch_device_generation_controls(
-            static_cast<const int *>(target_token_ids_device),
-            static_cast<const float *>(target_probs_device),
-            target_row_stride,
-            top_k,
-            row_count,
-            static_cast<unsigned long long>(threshold_seed),
-            static_cast<const int *>(threshold_position_device),
-            threshold_position_offset,
-            static_cast<const int *>(verifier_input_tokens_device),
-            static_cast<const int *>(stop_tokens_device),
-            static_cast<const int *>(generation_control_device),
-            static_cast<int *>(sampled_target_tokens_device),
-            static_cast<int *>(out_tokens_device),
-            out_token_capacity,
-            static_cast<int *>(out_meta_device),
-            first_transaction_diagnostic_device,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueSummarizeGreedySpeculativeVerifyBatch(
-        const void *verify_tokens_device,
-        const void *draft_tokens_device,
-        int compare_row_count,
-        int first_token,
-        const int *stop_tokens_host,
-        int stop_token_count,
-        int device_id,
-        void *stream,
-        int out_token_capacity,
-        void *out_tokens_device,
-        void *out_meta_device,
-        const void *max_state_commit_rows_device,
-        int leading_committed_output_count)
-    {
-        using namespace sampling_math;
-        if (device_id >= device_count_ || device_id < 0 ||
-            !verify_tokens_device || !draft_tokens_device ||
-            compare_row_count < 0 ||
-            out_token_capacity < compare_row_count + 1 ||
-            stop_token_count < 0 ||
-            stop_token_count > kSpeculativeBatchMaxStopTokens ||
-            (stop_token_count > 0 && !stop_tokens_host) ||
-            !stream || !out_tokens_device || !out_meta_device)
-        {
-            return false;
-        }
-
-        int stop_tokens[kSpeculativeBatchMaxStopTokens] =
-            {-1, -1, -1, -1, -1, -1, -1, -1};
-        for (int i = 0; i < stop_token_count; ++i)
-            stop_tokens[i] = stop_tokens_host[i];
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_summarize_greedy_speculative_verify_batch(
-            static_cast<const int *>(verify_tokens_device),
-            static_cast<const int *>(draft_tokens_device),
-            compare_row_count,
-            first_token,
-            stop_tokens[0],
-            stop_tokens[1],
-            stop_tokens[2],
-            stop_tokens[3],
-            stop_tokens[4],
-            stop_tokens[5],
-            stop_tokens[6],
-            stop_tokens[7],
-            stop_token_count,
-            static_cast<int *>(out_tokens_device),
-            out_token_capacity,
-            static_cast<int *>(out_meta_device),
-            static_cast<const uint32_t *>(max_state_commit_rows_device),
-            leading_committed_output_count,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::
-        enqueueSummarizeGreedySpeculativeVerifyBatchDeviceControls(
-            const void *verify_tokens_device,
-            const void *draft_tokens_device,
-            int compare_row_count,
-            const void *active_verifier_row_count_device,
-            const void *stop_tokens_device,
-            int device_id,
-            void *stream,
-            int out_token_capacity,
-            void *out_tokens_device,
-            void *out_meta_device,
-            const void *max_state_commit_rows_device,
-            const void *next_leading_committed_output_count_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !verify_tokens_device || !draft_tokens_device ||
-            !active_verifier_row_count_device || !stop_tokens_device ||
-            !next_leading_committed_output_count_device ||
-            compare_row_count < 0 ||
-            out_token_capacity < compare_row_count + 1 ||
-            !stream || !out_tokens_device || !out_meta_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_summarize_greedy_speculative_verify_batch_device_controls(
-            static_cast<const int *>(verify_tokens_device),
-            static_cast<const int *>(draft_tokens_device),
-            compare_row_count,
-            static_cast<const int *>(active_verifier_row_count_device),
-            static_cast<const int *>(stop_tokens_device),
-            static_cast<int *>(out_tokens_device),
-            out_token_capacity,
-            static_cast<int *>(out_meta_device),
-            static_cast<const uint32_t *>(max_state_commit_rows_device),
-            static_cast<const int *>(
-                next_leading_committed_output_count_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueAdvanceSpeculativeCommitBoundary(
-        void *meta_device,
-        int request_count,
-        int meta_stride,
-        void *decode_rounds_committed_device,
-        void *decode_rounds_until_maintenance_device,
-        void *maintenance_due_device,
-        void *decode_boundary_advanced_device,
-        int device_id,
-        void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ || !meta_device ||
-            request_count <= 0 ||
-            meta_stride < sampling_math::kSpeculativeBatchMetaCount ||
-            !decode_rounds_committed_device ||
-            !decode_rounds_until_maintenance_device ||
-            !maintenance_due_device ||
-            !decode_boundary_advanced_device || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_advance_speculative_commit_boundary(
-            static_cast<int *>(meta_device),
-            request_count,
-            meta_stride,
-            static_cast<uint32_t *>(decode_rounds_committed_device),
-            static_cast<uint32_t *>(decode_rounds_until_maintenance_device),
-            static_cast<uint32_t *>(maintenance_due_device),
-            static_cast<uint32_t *>(decode_boundary_advanced_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePublishSerialDecodeCommitBoundary(
-        void *decode_rounds_committed_device,
-        void *decode_rounds_until_maintenance_device,
-        void *maintenance_due_device,
-        void *decode_boundary_advanced_device,
-        int device_id,
-        void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            !decode_rounds_committed_device ||
-            !decode_rounds_until_maintenance_device ||
-            !maintenance_due_device ||
-            !decode_boundary_advanced_device || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_publish_serial_decode_commit_boundary(
-            static_cast<uint32_t *>(decode_rounds_committed_device),
-            static_cast<uint32_t *>(decode_rounds_until_maintenance_device),
-            static_cast<uint32_t *>(maintenance_due_device),
-            static_cast<uint32_t *>(decode_boundary_advanced_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueAcknowledgeDecodeCommitBoundary(
-        void *decode_rounds_until_maintenance_device,
-        void *maintenance_due_device,
-        void *decode_boundary_advanced_device,
-        int device_id,
-        void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            !decode_rounds_until_maintenance_device ||
-            !maintenance_due_device ||
-            !decode_boundary_advanced_device || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_acknowledge_decode_commit_boundary(
-            static_cast<uint32_t *>(decode_rounds_until_maintenance_device),
-            static_cast<uint32_t *>(maintenance_due_device),
-            static_cast<uint32_t *>(decode_boundary_advanced_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueInitializeDeviceMoERebalanceDispatchTicket(
-        uint64_t session_epoch,
-        uint64_t workspace_generation,
-        uint32_t participant_id,
-        uint32_t participant_count,
-        void *ticket_device,
-        int device_id,
-        void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            session_epoch == 0u || workspace_generation == 0u ||
-            participant_count == 0u || participant_id >= participant_count ||
-            !ticket_device || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_initialize_device_moe_rebalance_dispatch_ticket(
-            session_epoch,
-            workspace_generation,
-            participant_id,
-            participant_count,
-            static_cast<DeviceMoERebalanceDispatchTicket *>(ticket_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePublishDeviceMoERebalanceDispatchTicket(
-        const void *controller_magic_device,
-        const void *controller_version_device,
-        const void *controller_error_device,
-        const void *decode_rounds_committed_device,
-        const void *decode_rounds_until_maintenance_device,
-        const void *maintenance_due_device,
-        const void *decode_boundary_advanced_device,
-        void *ticket_device,
-        int device_id,
-        void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            !controller_magic_device || !controller_version_device ||
-            !controller_error_device || !decode_rounds_committed_device ||
-            !decode_rounds_until_maintenance_device ||
-            !maintenance_due_device || !decode_boundary_advanced_device ||
-            !ticket_device || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_publish_device_moe_rebalance_dispatch_ticket(
-            static_cast<const uint32_t *>(controller_magic_device),
-            static_cast<const uint32_t *>(controller_version_device),
-            static_cast<const uint32_t *>(controller_error_device),
-            static_cast<const uint32_t *>(decode_rounds_committed_device),
-            static_cast<const uint32_t *>(
-                decode_rounds_until_maintenance_device),
-            static_cast<const uint32_t *>(maintenance_due_device),
-            static_cast<const uint32_t *>(decode_boundary_advanced_device),
-            static_cast<DeviceMoERebalanceDispatchTicket *>(ticket_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueInitializeDeviceGeneration(
-        int request_count,
-        int max_new_tokens,
-        const sampling_math::DeviceGenerationPolicy &depth_policy,
-        sampling_math::DeviceGenerationLeadingRowDisposition
-            initial_leading_row_disposition,
-        int response_token_stride,
-        void *response_tokens_device,
-        int control_stride,
-        void *control_device,
-        int device_id,
-        void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            request_count <= 0 ||
-            !sampling_math::valid_device_generation_admission(
-                depth_policy, max_new_tokens, initial_leading_row_disposition) ||
-            response_token_stride <= 0 || response_token_stride < max_new_tokens ||
-            !response_tokens_device ||
-            control_stride < sampling_math::kDeviceGenerationControlCount ||
-            !control_device || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_initialize_device_generation(
-            request_count,
-            max_new_tokens,
-            depth_policy,
-            initial_leading_row_disposition,
-            response_token_stride,
-            control_stride,
-            static_cast<int *>(control_device),
-            device_id,
-            stream);
-    }
-
-    /** @copydoc IBackend::enqueuePublishOrdinaryGenerationSample */
-    bool CUDABackend::enqueuePublishOrdinaryGenerationSample(
-        const sampling_math::OrdinaryGenerationPublication &publication,
-        int device_id, void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            !publication.valid() || !stream)
-            return false;
-        return cudaOps_publish_ordinary_generation_sample(
-            publication, device_id, stream);
-    }
-
-    bool CUDABackend::enqueueInitializeDeviceGenerationDispatchTicket(
-        uint64_t session_epoch,
-        uint64_t workspace_generation,
-        void *control_device,
-        int control_stride,
-        int request_count,
-        void *dispatch_tickets_device,
-        int device_id,
-        void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            session_epoch == 0 || workspace_generation == 0 ||
-            !control_device ||
-            control_stride < sampling_math::kDeviceGenerationControlCount ||
-            request_count <= 0 || !dispatch_tickets_device || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_initialize_device_generation_dispatch_tickets(
-            session_epoch,
-            workspace_generation,
-            static_cast<int *>(control_device),
-            control_stride,
-            request_count,
-            static_cast<sampling_math::DeviceGenerationDispatchTicket *>(
-                dispatch_tickets_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePublishDeviceGenerationDispatchTickets(
-        void *control_device,
-        int control_stride,
-        int request_count,
-        const void *maintenance_due_device,
-        void *dispatch_tickets_device,
-        int device_id,
-        void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ || !control_device ||
-            control_stride < sampling_math::kDeviceGenerationControlCount ||
-            request_count <= 0 || !dispatch_tickets_device || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_publish_device_generation_dispatch_tickets(
-            static_cast<int *>(control_device),
-            control_stride,
-            request_count,
-            static_cast<const uint32_t *>(maintenance_due_device),
-            static_cast<sampling_math::DeviceGenerationDispatchTicket *>(
-                dispatch_tickets_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::
-        enqueuePublishMoECurrentBatchLLEPEvidenceToGenerationControl(
-            const void *runtime_layers_device,
-            int layer_count,
-            void *generation_control_device,
-            int generation_control_stride,
-            int request_count,
-            int device_id,
-            void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            !runtime_layers_device || layer_count <= 0 ||
-            !generation_control_device ||
-            generation_control_stride <
-                sampling_math::kDeviceGenerationControlCount ||
-            request_count <= 0 || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaMoE_publish_current_batch_llep_evidence_to_generation_control(
-            runtime_layers_device,
-            layer_count,
-            static_cast<int *>(generation_control_device),
-            generation_control_stride,
-            request_count,
-            sampling_math::
-                kDeviceGenerationControlCurrentBatchLLEPMovementLayerCount,
-            sampling_math::
-                kDeviceGenerationControlCurrentBatchLLEPNonOwnerAssignmentLayerCount,
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePrepareDeviceGenerationTransactionBudget(
-        void *control_device,
-        int control_stride,
-        int request_count,
-        int verifier_row_capacity,
-        const void *maintenance_rows_remaining_device,
-        const void *maintenance_due_device,
-        void *decode_boundary_advanced_device,
-        int device_id,
-        void *stream)
-    {
-        const bool has_maintenance_boundary =
-            maintenance_rows_remaining_device != nullptr ||
-            maintenance_due_device != nullptr ||
-            decode_boundary_advanced_device != nullptr;
-        const bool has_complete_maintenance_boundary =
-            maintenance_rows_remaining_device != nullptr &&
-            maintenance_due_device != nullptr &&
-            decode_boundary_advanced_device != nullptr;
-        if (device_id < 0 || device_id >= device_count_ || !control_device ||
-            control_stride < sampling_math::kDeviceGenerationControlCount ||
-            request_count <= 0 || verifier_row_capacity <= 0 || !stream ||
-            (has_maintenance_boundary &&
-             !has_complete_maintenance_boundary))
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_prepare_device_generation_transaction_budget(
-            static_cast<int *>(control_device),
-            control_stride,
-            request_count,
-            verifier_row_capacity,
-            static_cast<const uint32_t *>(maintenance_rows_remaining_device),
-            static_cast<const uint32_t *>(maintenance_due_device),
-            static_cast<uint32_t *>(decode_boundary_advanced_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::
-        enqueueCommitDeviceGenerationAndDeriveSpeculativePublicationMetadata(
-        const void *output_tokens_device,
-        int output_token_stride,
-        void *meta_device,
-        int meta_stride,
-        const void *base_cached_tokens_device,
-        int request_count,
-        int padded_state_rows_per_request,
-        void *response_tokens_device,
-        int response_token_stride,
-        void *control_device,
-        int control_stride,
-        int device_id,
-        void *stream,
-        void *out_restore_rows_device,
-        void *out_target_cached_tokens_device,
-        void *out_accepted_state_counts_device,
-        void *out_ok_device,
-        void *out_next_condition_tokens_device,
-        void *out_all_drafts_accepted_flags_device,
-        void *out_stopped_flags_device,
-        void *out_next_sidecar_condition_tokens_device,
-        void *out_next_sidecar_position_ids_device,
-        void *out_next_verifier_condition_tokens_device,
-        const void *verifier_input_tokens_device,
-        int verifier_input_token_stride,
-        void *out_committed_verifier_identity_device)
-    {
-        const bool has_verifier_identity_binding =
-            verifier_input_tokens_device != nullptr ||
-            verifier_input_token_stride != 0 ||
-            out_committed_verifier_identity_device != nullptr;
-        const bool has_complete_verifier_identity_binding =
-            verifier_input_tokens_device != nullptr &&
-            verifier_input_token_stride > 0 &&
-            out_committed_verifier_identity_device != nullptr;
-        if (device_id < 0 || device_id >= device_count_ ||
-            !output_tokens_device || output_token_stride <= 0 ||
-            !meta_device || !base_cached_tokens_device ||
-            meta_stride < sampling_math::kSpeculativeBatchMetaCount ||
-            request_count <= 0 || padded_state_rows_per_request <= 0 ||
-            !response_tokens_device ||
-            response_token_stride <= 0 || !control_device ||
-            control_stride < sampling_math::kDeviceGenerationControlCount ||
-            !out_restore_rows_device || !out_target_cached_tokens_device ||
-            !out_accepted_state_counts_device || !out_ok_device ||
-            ((out_next_sidecar_condition_tokens_device ||
-              out_next_sidecar_position_ids_device) &&
-             (!out_next_sidecar_condition_tokens_device ||
-              !out_next_sidecar_position_ids_device ||
-              !out_next_condition_tokens_device)) ||
-            !out_next_verifier_condition_tokens_device ||
-            (has_verifier_identity_binding &&
-             !has_complete_verifier_identity_binding) ||
-            !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_commit_device_generation_and_derive_speculative_publication_metadata(
-            static_cast<const int32_t *>(output_tokens_device),
-            output_token_stride,
-            static_cast<int *>(meta_device),
-            meta_stride,
-            static_cast<const int *>(base_cached_tokens_device),
-            request_count,
-            padded_state_rows_per_request,
-            static_cast<int32_t *>(response_tokens_device),
-            response_token_stride,
-            static_cast<int *>(control_device),
-            control_stride,
-            static_cast<int *>(out_restore_rows_device),
-            static_cast<int *>(out_target_cached_tokens_device),
-            static_cast<int *>(out_accepted_state_counts_device),
-            static_cast<int *>(out_ok_device),
-            static_cast<int *>(out_next_condition_tokens_device),
-            static_cast<int *>(out_all_drafts_accepted_flags_device),
-            static_cast<int *>(out_stopped_flags_device),
-            static_cast<int *>(out_next_sidecar_condition_tokens_device),
-            static_cast<int *>(out_next_sidecar_position_ids_device),
-            static_cast<int *>(out_next_verifier_condition_tokens_device),
-            static_cast<const int32_t *>(verifier_input_tokens_device),
-            verifier_input_token_stride,
-            static_cast<
-                sampling_math::MTPCommittedVerifierIdentityRecord *>(
-                out_committed_verifier_identity_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueDeriveSpeculativePublicationMetadata(
-        const void *meta_device,
-        int meta_stride,
-        const void *base_cached_tokens_device,
-        int request_count,
-        int padded_state_rows_per_request,
-        int max_state_commit_rows,
-        int device_id,
-        void *stream,
-        void *out_restore_rows_device,
-        void *out_target_cached_tokens_device,
-        void *out_accepted_state_counts_device,
-        void *out_ok_device,
-        void *out_next_condition_tokens_device,
-        const void *output_tokens_device,
-        int output_token_stride,
-        void *out_all_drafts_accepted_flags_device,
-        void *out_stopped_flags_device,
-        void *out_next_verifier_condition_tokens_device)
-    {
-        using namespace sampling_math;
-        if (device_id >= device_count_ || device_id < 0 ||
-            !meta_device || !base_cached_tokens_device ||
-            meta_stride < kSpeculativeBatchMetaCount ||
-            request_count <= 0 ||
-            padded_state_rows_per_request <= 0 ||
-            max_state_commit_rows < 0 ||
-            max_state_commit_rows > padded_state_rows_per_request ||
-            !stream ||
-            !out_restore_rows_device ||
-            !out_target_cached_tokens_device ||
-            !out_accepted_state_counts_device ||
-            !out_ok_device ||
-            ((out_next_condition_tokens_device || output_tokens_device) &&
-             (!out_next_condition_tokens_device ||
-              !output_tokens_device ||
-              output_token_stride <= 0)))
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_derive_speculative_publication_metadata(
-            static_cast<const int *>(meta_device),
-            meta_stride,
-            static_cast<const int *>(base_cached_tokens_device),
-            request_count,
-            padded_state_rows_per_request,
-            max_state_commit_rows,
-            static_cast<int *>(out_restore_rows_device),
-            static_cast<int *>(out_target_cached_tokens_device),
-            static_cast<int *>(out_accepted_state_counts_device),
-            static_cast<int *>(out_ok_device),
-            static_cast<int *>(out_next_condition_tokens_device),
-            static_cast<const int32_t *>(output_tokens_device),
-            output_token_stride,
-            static_cast<int *>(out_all_drafts_accepted_flags_device),
-            static_cast<int *>(out_stopped_flags_device),
-            static_cast<int *>(out_next_verifier_condition_tokens_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::
-        enqueueDeriveShiftedSpeculativePublicationMetadataFromPrimary(
-        const void *base_cached_tokens_device,
-        const void *main_target_cached_tokens_device,
-        const void *main_publication_ok_device,
-        int request_count,
-        int mtp_depth,
-        int device_id,
-        void *stream,
-        void *out_target_cached_tokens_device,
-        void *out_accepted_state_counts_device,
-        void *out_ok_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !base_cached_tokens_device ||
-            !main_target_cached_tokens_device ||
-            !main_publication_ok_device ||
-            request_count <= 0 ||
-            mtp_depth < 0 ||
-            !stream ||
-            !out_target_cached_tokens_device ||
-            !out_accepted_state_counts_device ||
-            !out_ok_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_derive_shifted_speculative_publication_metadata_from_primary(
-            static_cast<const int *>(base_cached_tokens_device),
-            static_cast<const int *>(main_target_cached_tokens_device),
-            static_cast<const int *>(main_publication_ok_device),
-            request_count,
-            mtp_depth,
-            static_cast<int *>(out_target_cached_tokens_device),
-            static_cast<int *>(out_accepted_state_counts_device),
-            static_cast<int *>(out_ok_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePrepareSpeculativeShiftedKVTokens(
-        const void *meta_device,
-        int meta_stride,
-        const void *output_tokens_device,
-        int output_token_stride,
-        int request_index,
-        int first_output_token_index,
-        int row_count,
-        int32_t filler_token,
-        int device_id,
-        void *stream,
-        void *out_tokens_device,
-        const void *base_positions_device,
-        int position_offset,
-        void *out_position_ids_device)
-    {
-        if (device_id >= device_count_ || device_id < 0 ||
-            !meta_device ||
-            !output_tokens_device ||
-            !out_tokens_device ||
-            !base_positions_device ||
-            !out_position_ids_device ||
-            !stream ||
-            meta_stride < sampling_math::kSpeculativeBatchMetaCount ||
-            output_token_stride <= first_output_token_index ||
-            request_index < 0 ||
-            first_output_token_index < 0 ||
-            row_count <= 0)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_prepare_speculative_shifted_kv_tokens(
-            static_cast<const int *>(meta_device),
-            meta_stride,
-            static_cast<const int32_t *>(output_tokens_device),
-            output_token_stride,
-            request_index,
-            first_output_token_index,
-            row_count,
-            filler_token,
-            static_cast<int32_t *>(out_tokens_device),
-            static_cast<const int32_t *>(base_positions_device),
-            position_offset,
-            static_cast<int32_t *>(out_position_ids_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePrepareMTPBatchedSidecarInputs(
-        const void *condition_tokens_device,
-        int condition_token_stride,
-        const void *base_positions_device,
-        int position_offset,
-        int request_count,
-        int device_id,
-        void *stream,
-        void *out_condition_tokens_device,
-        void *out_position_ids_device)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            !condition_tokens_device ||
-            condition_token_stride <= 0 ||
-            !base_positions_device ||
-            request_count <= 0 ||
-            !stream ||
-            !out_condition_tokens_device ||
-            !out_position_ids_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_prepare_mtp_batched_sidecar_inputs(
-            static_cast<const int32_t *>(condition_tokens_device),
-            condition_token_stride,
-            static_cast<const int32_t *>(base_positions_device),
-            position_offset,
-            request_count,
-            static_cast<int32_t *>(out_condition_tokens_device),
-            static_cast<int32_t *>(out_position_ids_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePrepareMTPVerifierPositionIds(
-        const void *base_positions_device,
-        int request_count,
-        int padded_seq_len,
-        int device_id,
-        void *stream,
-        void *out_position_ids_device)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            !base_positions_device ||
-            request_count <= 0 ||
-            padded_seq_len <= 0 ||
-            !stream ||
-            !out_position_ids_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_prepare_mtp_verifier_position_ids(
-            static_cast<const int32_t *>(base_positions_device),
-            request_count,
-            padded_seq_len,
-            static_cast<int32_t *>(out_position_ids_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePrepareMTPVerifierGeometry(
-        const void *base_positions_device,
-        const void *valid_graph_rows_device,
-        int valid_graph_row_count,
-        void *generation_control_device,
-        int generation_control_stride,
-        int request_count,
-        int padded_seq_len,
-        int device_id,
-        void *stream,
-        void *out_position_ids_device,
-        void *out_request_lengths_device)
-    {
-        const bool has_generation_control =
-            generation_control_device != nullptr;
-        if (device_id < 0 || device_id >= device_count_ ||
-            !base_positions_device || request_count <= 0 ||
-            padded_seq_len <= 0 || !stream || !out_position_ids_device ||
-            !out_request_lengths_device ||
-            has_generation_control != (generation_control_stride > 0) ||
-            (has_generation_control &&
-             generation_control_stride <
-                 sampling_math::kDeviceGenerationControlCount))
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_prepare_mtp_verifier_geometry(
-            static_cast<const int32_t *>(base_positions_device),
-            static_cast<const int32_t *>(valid_graph_rows_device),
-            valid_graph_row_count,
-            static_cast<int *>(generation_control_device),
-            generation_control_stride,
-            request_count,
-            padded_seq_len,
-            static_cast<int32_t *>(out_position_ids_device),
-            static_cast<int32_t *>(out_request_lengths_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueuePrepareMTPVerifierControlledRow(
-        const void *first_token_device,
-        const void *draft_tokens_device,
-        const void *base_position_device,
-        void *generation_control_row_device,
-        int generation_control_stride,
-        int padded_seq_len,
-        int device_id,
-        void *stream,
-        void *out_tokens_device,
-        void *out_position_ids_device,
-        void *out_request_length_device,
-        void *out_base_position_snapshot_device)
-    {
-        if (device_id < 0 || device_id >= device_count_ ||
-            !first_token_device || !draft_tokens_device ||
-            !base_position_device || !generation_control_row_device ||
-            generation_control_stride <
-                sampling_math::kDeviceGenerationControlCount ||
-            padded_seq_len <= 1 || !stream || !out_tokens_device ||
-            !out_position_ids_device || !out_request_length_device ||
-            !out_base_position_snapshot_device)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_prepare_mtp_verifier_controlled_row(
-            static_cast<const int32_t *>(first_token_device),
-            static_cast<const int32_t *>(draft_tokens_device),
-            static_cast<const int32_t *>(base_position_device),
-            static_cast<int *>(generation_control_row_device),
-            generation_control_stride,
-            padded_seq_len,
-            static_cast<int32_t *>(out_tokens_device),
-            static_cast<int32_t *>(out_position_ids_device),
-            static_cast<int32_t *>(out_request_length_device),
-            static_cast<int32_t *>(out_base_position_snapshot_device),
-            device_id,
-            stream);
-    }
-
-    bool CUDABackend::enqueueInitializeGenerationLogicalState(
-        const GenerationLogicalStateInitialization &initialization,
-        int device_id, void *stream)
-    {
-        if (device_id < 0 || device_id >= device_count_ || !stream || !initialization.valid())
-            return false;
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_initialize_generation_logical_state(initialization, device_id, stream);
-    }
-
-    // Forward declaration for CUDA penalty kernel
-    extern "C" bool cudaOps_apply_logit_penalties_f32(
-        float *logits, const int *token_ids, const float *penalties,
-        int num_penalties, int vocab_size, int device_idx, void *stream);
-
-    bool CUDABackend::prepareLogitPenaltyWorkspace(
-        int vocab_size,
-        int device_id)
-    {
-        if (device_id < 0 ||
-            device_id >= device_count_ ||
-            vocab_size <= 0 ||
-            static_cast<size_t>(device_id) >= penalty_buffers_.size())
-        {
-            return false;
-        }
-
-        auto &bufs = penalty_buffers_[static_cast<size_t>(device_id)];
-        if (bufs.allocated_count >= vocab_size &&
-            bufs.token_ids_ptr &&
-            bufs.penalties_ptr &&
-            bufs.ready_event)
-        {
-            return true;
-        }
-        if (bufs.allocated_count != 0 ||
-            bufs.token_ids_ptr ||
-            bufs.penalties_ptr ||
-            bufs.ready_event)
-        {
-            LOG_ERROR("[CUDABackend] Refusing to resize an active logit-penalty workspace");
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        cudaError_t err =
-            cudaMalloc(&bufs.token_ids_ptr, vocab_size * sizeof(int));
-        if (err != cudaSuccess)
-            return false;
-        err = cudaMalloc(
-            &bufs.penalties_ptr,
-            vocab_size * sizeof(float));
-        if (err != cudaSuccess)
-        {
-            CUDA_WARN_IF_FAIL(cudaFree(bufs.token_ids_ptr));
-            bufs.token_ids_ptr = nullptr;
-            return false;
-        }
-        cudaEvent_t ready_event = nullptr;
-        err = cudaEventCreateWithFlags(
-            &ready_event,
-            cudaEventDisableTiming);
-        if (err != cudaSuccess)
-        {
-            CUDA_WARN_IF_FAIL(cudaFree(bufs.penalties_ptr));
-            CUDA_WARN_IF_FAIL(cudaFree(bufs.token_ids_ptr));
-            bufs.penalties_ptr = nullptr;
-            bufs.token_ids_ptr = nullptr;
-            return false;
-        }
-        bufs.ready_event = ready_event;
-        bufs.allocated_count = vocab_size;
-        return true;
-    }
-
-    bool CUDABackend::applyLogitPenaltiesF32(void *logits_device,
-                                              const int *token_ids_host,
-                                              const float *penalties_host,
-                                              int num_penalties, int vocab_size,
-                                              int device_id, void *stream)
-    {
-        if (device_id >= device_count_ || device_id < 0 || !logits_device ||
-            !token_ids_host || !penalties_host || num_penalties <= 0)
-            return false;
-
-        auto &bufs = penalty_buffers_[static_cast<size_t>(device_id)];
-        if (num_penalties > bufs.allocated_count ||
-            !bufs.token_ids_ptr ||
-            !bufs.penalties_ptr ||
-            !bufs.ready_event)
-            return false;
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        cudaStream_t s =
-            requireExplicitStream(stream, "CUDABackend::applyLogitPenaltiesF32");
-
-        /*
-         * The penalty slot may follow main, sidecar, or verifier logits. Queue
-         * cross-stream ownership on device before overwriting the shared slot.
-         */
-        if (bufs.publication_valid &&
-            bufs.producer_stream != stream)
-        {
-            CUDA_CHECK_OR_THROW(cudaStreamWaitEvent(
-                s,
-                static_cast<cudaEvent_t>(bufs.ready_event),
-                0));
-        }
-
-        // Upload penalty data to device
-        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(bufs.token_ids_ptr, token_ids_host,
-                                             num_penalties * sizeof(int),
-                                             cudaMemcpyHostToDevice, s));
-        CUDA_CHECK_OR_THROW(cudaMemcpyAsync(bufs.penalties_ptr, penalties_host,
-                                             num_penalties * sizeof(float),
-                                             cudaMemcpyHostToDevice, s));
-
-        // Apply penalties in-place on device
-        if (!cudaOps_apply_logit_penalties_f32(
-                static_cast<float *>(logits_device),
-                static_cast<const int *>(bufs.token_ids_ptr),
-                static_cast<const float *>(bufs.penalties_ptr),
-                num_penalties, vocab_size, device_id, s))
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaEventRecord(
-            static_cast<cudaEvent_t>(bufs.ready_event),
-            s));
-        bufs.producer_stream = stream;
-        bufs.publication_valid = true;
-        return true;
-    }
-
-    bool CUDABackend::enqueueLogitPenaltiesF32Device(void *logits_device,
-                                                     const void *token_ids_device,
-                                                     const void *penalties_device,
-                                                     int num_penalties,
-                                                     int vocab_size,
-                                                     int device_id,
-                                                     void *stream)
-    {
-        if (device_id >= device_count_ || device_id < 0 || !logits_device ||
-            !token_ids_device || !penalties_device || num_penalties <= 0 ||
-            vocab_size <= 0 || !stream)
-        {
-            return false;
-        }
-
-        CUDA_CHECK_OR_THROW(cudaSetDevice(device_id));
-        return cudaOps_apply_logit_penalties_f32(
-            static_cast<float *>(logits_device),
-            static_cast<const int *>(token_ids_device),
-            static_cast<const float *>(penalties_device),
-            num_penalties,
-            vocab_size,
-            device_id,
-            stream);
-    }
 
     // ====================================================================
     // Stream Management
@@ -5650,11 +4120,14 @@ namespace llaminar2
             &attributes, mappedHostCopyVectorKernel);
         const cudaError_t byte_error = cudaFuncGetAttributes(
             &attributes, mappedHostCopyByteKernel);
-        if (vector_error != cudaSuccess || byte_error != cudaSuccess)
+        const cudaError_t batch_error = cudaFuncGetAttributes(
+            &attributes, mappedHostCopyBatchPublishKernel);
+        if (vector_error != cudaSuccess || byte_error != cudaSuccess || batch_error != cudaSuccess)
         {
+            const cudaError_t first_error = vector_error != cudaSuccess ? vector_error
+                : (byte_error != cudaSuccess ? byte_error : batch_error);
             LOG_ERROR("[CUDABackend] mapped-copy preparation failed: "
-                      << cudaGetErrorString(
-                             vector_error != cudaSuccess ? vector_error : byte_error));
+                      << cudaGetErrorString(first_error));
             return false;
         }
         return true;
@@ -5667,8 +4140,15 @@ namespace llaminar2
             return false;
         *timeout_ticks = 0;
         cudaFuncAttributes attributes{};
-        if (cudaFuncGetAttributes(&attributes, capturedTransferAcquireKernel) != cudaSuccess ||
-            cudaFuncGetAttributes(&attributes, capturedTransferPublishKernel) != cudaSuccess)
+        if (cudaFuncGetAttributes(&attributes, pipelineActivationFanoutValidationKernel) != cudaSuccess ||
+            cudaFuncGetAttributes(&attributes, capturedTransferAcquireKernel) != cudaSuccess ||
+            cudaFuncGetAttributes(&attributes, capturedTransferCopyPublishKernel<true>) != cudaSuccess ||
+            cudaFuncGetAttributes(&attributes, capturedTransferCopyPublishKernel<false>) != cudaSuccess ||
+            cudaFuncGetAttributes(&attributes, capturedTransferFusedKernel<true>) != cudaSuccess ||
+            cudaFuncGetAttributes(&attributes, capturedTransferFusedKernel<false>) != cudaSuccess ||
+            cudaFuncGetAttributes(&attributes, capturedTransferBatchFusedKernel) != cudaSuccess ||
+            cudaFuncGetAttributes(&attributes, capturedTransferBatchAcquireKernel) != cudaSuccess ||
+            cudaFuncGetAttributes(&attributes, capturedTransferBatchCopyPublishKernel) != cudaSuccess)
             return false;
         // The graph wait uses %globaltimer nanoseconds, not a DVFS-dependent
         // SM cycle count or a queried maximum shader frequency.
@@ -5676,24 +4156,93 @@ namespace llaminar2
         return prepareMappedHostCopyKernels(device_id);
     }
 
-    bool CUDABackend::enqueueCapturedTransferChannelBoundary(
-        const CapturedTransferChannelDeviceBinding &binding,
-        CapturedTransferBoundaryOperation operation, int device_id, void *stream)
+    bool CUDABackend::enqueuePipelineActivationFanoutValidation(
+        const PipelineActivationFanoutValidation &binding, int device_id, void *stream)
     {
-        const auto native = requireExplicitStream(stream, "CUDABackend::enqueueCapturedTransferChannelBoundary");
+        const auto native = requireExplicitStream(stream, "CUDABackend::enqueuePipelineActivationFanoutValidation");
         if (!binding.valid() || device_id < 0 || device_id >= device_count_ || !setDevice(device_id)) return false;
-        // One warp orders metadata only. Payload throughput belongs to the
-        // existing multi-block copy, not a serial copy inside a wait kernel.
-        switch (operation)
+        pipelineActivationFanoutValidationKernel<<<1, 1, 0, native>>>(binding);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool CUDABackend::enqueueCapturedTransferChannel(
+        const CapturedTransferChannelDeviceBinding &binding,
+        void *destination, const void *source, int device_id, void *stream)
+    {
+        const auto native = requireExplicitStream(stream, "CUDABackend::enqueueCapturedTransferChannel");
+        if (!binding.valid() || !destination || !source || device_id < 0 || device_id >= device_count_ ||
+            !setDevice(device_id)) return false;
+        // A live slice may be unaligned even when its immutable base is aligned.
+        const bool aligned = !binding.source_slice && reinterpret_cast<std::uintptr_t>(destination) % alignof(uint4) == 0 &&
+            reinterpret_cast<std::uintptr_t>(source) % alignof(uint4) == 0;
+        // One block is economical for small admitted messages. This selection
+        // never samples the live count or changes when ownership/skew changes.
+        if (capturedTransferKernelPlan(binding.message.bytes) == CapturedTransferKernelPlan::SingleBlock)
         {
-        case CapturedTransferBoundaryOperation::Acquire:
-            capturedTransferAcquireKernel<<<1, 32, 0, native>>>(binding);
-            break;
-        case CapturedTransferBoundaryOperation::Publish:
-            capturedTransferPublishKernel<<<1, 32, 0, native>>>(binding);
-            break;
-        default: return false;
+            if (aligned)
+                capturedTransferFusedKernel<true><<<1, kMappedHostCopyThreads, 0, native>>>(binding, destination, source);
+            else
+                capturedTransferFusedKernel<false><<<1, kMappedHostCopyThreads, 0, native>>>(binding, destination, source);
+            return cudaGetLastError() == cudaSuccess;
         }
+        // Large messages keep the link-saturating grid. Its last completed
+        // block publishes, so neither a third launch nor a grid barrier is needed.
+        capturedTransferAcquireKernel<<<1, 32, 0, native>>>(binding);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (aligned)
+            capturedTransferCopyPublishKernel<true><<<mappedHostCopyBlocks(
+                binding.message.bytes / sizeof(uint4) + (binding.message.bytes % sizeof(uint4) != 0)),
+                kMappedHostCopyThreads, 0, native>>>(binding, destination, source);
+        else
+            capturedTransferCopyPublishKernel<false><<<mappedHostCopyBlocks(binding.message.bytes),
+                kMappedHostCopyThreads, 0, native>>>(binding, destination, source);
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool CUDABackend::enqueueCapturedTransferChannelBatch(
+        const CapturedTransferChannelBatch &original, int device_id, void *stream)
+    {
+        const auto native = requireExplicitStream(stream, "CUDABackend::enqueueCapturedTransferChannelBatch");
+        if (!original.valid() || device_id < 0 || device_id >= device_count_ || !setDevice(device_id)) return false;
+        auto batch = original;
+        unsigned maximum_blocks = 1;
+        bool single = true;
+        for (unsigned i = 0; i < batch.count; ++i)
+        {
+            auto &entry = batch.entries[i];
+            entry.vector_aligned = !entry.binding.source_slice &&
+                reinterpret_cast<std::uintptr_t>(entry.destination) % alignof(uint4) == 0 &&
+                reinterpret_cast<std::uintptr_t>(entry.source) % alignof(uint4) == 0;
+            const auto bytes = entry.binding.message.bytes;
+            entry.copy_blocks = entry.vector_aligned
+                ? mappedHostCopyBlocks(bytes / sizeof(uint4) + (bytes % sizeof(uint4) != 0))
+                : mappedHostCopyBlocks(bytes);
+            if (entry.copy_blocks > maximum_blocks) maximum_blocks = entry.copy_blocks;
+            single = single && capturedTransferBatchKernelPlan(bytes) == CapturedTransferKernelPlan::SingleBlock;
+        }
+        if (single)
+            capturedTransferBatchFusedKernel<<<dim3(1, batch.count), kMappedHostCopyThreads, 0, native>>>(batch);
+        else
+        {
+            capturedTransferBatchAcquireKernel<<<dim3(1, batch.count), 32, 0, native>>>(batch);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            capturedTransferBatchCopyPublishKernel<<<dim3(maximum_blocks, batch.count), kMappedHostCopyThreads, 0, native>>>(batch);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    bool CUDABackend::enqueueCapturedTransferChannelPacked(
+        const CapturedTransferPackedMessage &packet, int device_id, void *stream)
+    {
+        const auto native = requireExplicitStream(stream, "CUDABackend::enqueueCapturedTransferChannelPacked");
+        if (!packet.valid() || device_id < 0 || device_id >= device_count_ || !setDevice(device_id))
+            return false;
+        if ((reinterpret_cast<std::uintptr_t>(packet.mapped_payload) % alignof(std::uint32_t)) != 0u)
+            return false;
+        for (unsigned i = 0; i < packet.field_count; ++i)
+            if ((reinterpret_cast<std::uintptr_t>(packet.fields[i].device_bytes) % alignof(std::uint32_t)) != 0u)
+                return false;
+        capturedTransferPackedFusedKernel<<<1, kMappedHostCopyThreads, 0, native>>>(packet);
         return cudaGetLastError() == cudaSuccess;
     }
 
@@ -5745,6 +4294,47 @@ namespace llaminar2
         if (error != cudaSuccess)
         {
             LOG_ERROR("[CUDABackend::copyDeviceVisibleRegionByKernelOnStream] failed: "
+                      << cudaGetErrorString(error));
+            return false;
+        }
+        return true;
+    }
+
+    bool CUDABackend::copyDeviceVisibleRegionsAndPublishByKernelOnStream(
+        const MappedHostCopySegment *segments,
+        size_t segment_count,
+        uint64_t *publication_signal,
+        uint64_t publication_value,
+        int device_id,
+        void *stream)
+    {
+        cudaStream_t cuda_stream = requireExplicitStream(
+            stream,
+            "CUDABackend::copyDeviceVisibleRegionsAndPublishByKernelOnStream");
+        if (!segments || segment_count == 0u ||
+            segment_count > MappedHostCopyBatchPublishLaunch::kMaxSegments ||
+            device_id < 0 || device_id >= device_count_ ||
+            !setDevice(device_id))
+        {
+            return false;
+        }
+        MappedHostCopyBatchPublishLaunch launch{};
+        launch.segment_count = static_cast<std::uint32_t>(segment_count);
+        launch.publication_signal = publication_signal;
+        launch.publication_value = publication_value;
+        for (size_t i = 0u; i < segment_count; ++i)
+        {
+            if (!segments[i].dst || !segments[i].src || segments[i].bytes == 0u)
+                return false;
+            launch.dst[i] = segments[i].dst;
+            launch.src[i] = segments[i].src;
+            launch.bytes[i] = segments[i].bytes;
+        }
+        mappedHostCopyBatchPublishKernel<<<1u, 512u, 0u, cuda_stream>>>(launch);
+        const cudaError_t error = cudaGetLastError();
+        if (error != cudaSuccess)
+        {
+            LOG_ERROR("[CUDABackend::copyDeviceVisibleRegionsAndPublishByKernelOnStream] failed: "
                       << cudaGetErrorString(error));
             return false;
         }
@@ -5904,6 +4494,10 @@ namespace llaminar2
                 .bytes = bytes,
                 .device_id = device_id,
             });
+        PerfStatsCollector::addCounter("device_memory", "pinned_host_allocations",
+            1.0, "allocate_pinned", DeviceId::cuda(device_id).toString());
+        PerfStatsCollector::addCounter("device_memory", "pinned_host_allocation_bytes",
+            static_cast<double>(bytes), "allocate_pinned", DeviceId::cuda(device_id).toString());
         return ptr;
     }
 

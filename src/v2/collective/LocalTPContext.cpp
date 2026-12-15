@@ -1,12 +1,25 @@
 /**
  * @file LocalTPContext.cpp
  * @brief Implementation of LOCAL tensor parallelism context
+ *
+ * The explicit-stream sum implementation owns precision, casts, native grouping
+ * and scratch admission. Device-prefix casts and native sums consume the same
+ * ordered row authority; conversion never republishes inactive FP32 capacity.
+ * Ordinary calls publish their actual terminal producer;
+ * authenticated graph forks defer only publication to their paired event join.
+ * Ragged request banks retain independent count authorities and checked tensor
+ * origins. Their ordinary casts reuse scratch after ordered cast-back, and the
+ * enclosing operation publishes only after all bank prefixes are reduced.
  * @author David Sanftenberg
  * @date January 2026
  */
 
 #include "LocalTPContext.h"
+#include "execution/local_execution/graph/IRetainedGraphParticipants.h"
+#include "DeviceCountedAllGather.h"
 #include "AllreducePrecisionPolicy.h"
+#include "NativeReduceScatterContract.h"
+#include "NativeCollectiveRowsContract.h"
 #include "CollectiveTimeoutPolicy.h"
 #include "backends/HostBackend.h"
 #include "../tensors/TensorClasses.h"
@@ -55,6 +68,10 @@ extern "C"
                                    size_t count, int ordinal, cudaStream_t stream);
     cudaError_t cudaCastFP16ToFP32(const void *fp16_input, float *fp32_output,
                                    size_t count, int ordinal, cudaStream_t stream);
+    cudaError_t cudaCastLiveFP32ToFP16(const float *, void *, llaminar2::DeviceRowRange,
+        size_t columns, int ordinal, cudaStream_t stream);
+    cudaError_t cudaCastLiveFP16ToFP32(const void *, float *, llaminar2::DeviceRowRange,
+        size_t columns, int ordinal, cudaStream_t stream);
 }
 #endif
 
@@ -87,16 +104,15 @@ extern "C"
                            size_t count, int ordinal, void *stream);
     int rocmCastFP16ToFP32(const void *fp16_input, float *fp32_output,
                            size_t count, int ordinal, void *stream);
+    int rocmCastLiveFP32ToFP16(const float *, void *, llaminar2::DeviceRowRange,
+        size_t columns, int ordinal, void *stream);
+    int rocmCastLiveFP16ToFP32(const void *, float *, llaminar2::DeviceRowRange,
+        size_t columns, int ordinal, void *stream);
 }
 #endif
 
 namespace llaminar2
 {
-    namespace
-    {
-        constexpr const char *kDefaultAllreducePrecision = "fp32";
-    }
-
     std::atomic<uint64_t> LocalTPContext::next_context_id_{1};
 
     namespace
@@ -135,6 +151,13 @@ namespace llaminar2
             return 0;
         }
 
+        /**
+         * @brief Record submission geometry without presenting capacity as live traffic.
+         *
+         * Counted rows cannot be measured by host instrumentation: the pointer
+         * is a borrowed device authority. Report capacity separately; focused
+         * device receipts own useful-byte proofs, without affecting execution.
+         */
         void recordLocalTPRuntimeAllreduce(
             const DeviceGroup &device_group,
             CollectiveBackendType backend,
@@ -144,7 +167,8 @@ namespace llaminar2
             size_t elements,
             CollectiveDataType dtype,
             const std::string &path,
-            const std::string &requested_precision)
+            const std::string &requested_precision,
+            const NativeCollectiveRows *live_rows = nullptr)
         {
             if (!PerfStatsCollector::isDomainEnabled(
                     "tp_allreduce_runtime"))
@@ -159,6 +183,7 @@ namespace llaminar2
                 {"dtype", collectiveDataTypeName(dtype)},
                 {"element_bytes", std::to_string(element_bytes)},
                 {"elements", std::to_string(elements)},
+                {"extent", live_rows ? "device_row_prefix" : "fixed_elements"},
                 {"path", path},
                 {"requested_precision", requested_precision.empty() ? "default" : requested_precision},
                 {"homogeneous", device_group.is_homogeneous ? "true" : "false"}};
@@ -172,7 +197,7 @@ namespace llaminar2
                 tags);
             PerfStatsCollector::addCounter(
                 "tp_allreduce_runtime",
-                "bytes",
+                live_rows ? "capacity_bytes" : "bytes",
                 static_cast<double>(elements * element_bytes),
                 {},
                 device.toString(),
@@ -573,7 +598,7 @@ namespace llaminar2
     LocalTPContext::LocalTPContext(
         std::vector<GlobalDeviceAddress> devices,
         std::vector<float> weights,
-        CollectiveBackendType backend)
+        CollectiveBackendType backend, RankOrderedQuotePolicy peer_quote)
         : context_id_(next_context_id_.fetch_add(1, std::memory_order_relaxed)),
           devices_(std::move(devices))
     {
@@ -618,6 +643,9 @@ namespace llaminar2
         fp16_scratch_memory_leases_.resize(devices_.size());
         graph_capture_boundary_device_words_.assign(devices_.size(), nullptr);
         graph_capture_boundary_memory_leases_.resize(devices_.size());
+        host_allgather_inputs_.resize(devices_.size());
+        host_allgather_outputs_.resize(devices_.size());
+        host_allgather_seen_.assign(devices_.size(), false);
 
         LOG_DEBUG("LocalTPContext created: degree=" << degree()
                                                     << ", backend=" << collectiveBackendTypeToString(backend_));
@@ -643,7 +671,7 @@ namespace llaminar2
         // Initialize backend for multi-device scenarios
         if (degree() > 1)
         {
-            if (!initializeBackend())
+            if (!initializeBackend(peer_quote))
             {
                 throw std::runtime_error(
                     std::string("LocalTPContext: Failed to initialize collective backend ") +
@@ -657,6 +685,19 @@ namespace llaminar2
 
     LocalTPContext::~LocalTPContext()
     {
+        retireOriginalNativeContextBorrows();
+#ifdef HAVE_RCCL
+        // Original runners release captured readers before this context.
+        // Absorbing abort still owns exceptional native retirement.
+        if (!abort_requested_.load(std::memory_order_acquire))
+            if (auto *rccl = dynamic_cast<RCCLBackend *>(backend_impl_.get()))
+                rccl->retireRankOrderedAttachmentAfterGraphRelease();
+#endif
+#ifdef HAVE_NCCL
+        if (!abort_requested_.load(std::memory_order_acquire))
+            if (auto *nccl = dynamic_cast<NCCLBackend *>(backend_impl_.get()))
+                nccl->retireRankOrderedAttachmentAfterGraphRelease();
+#endif
         abortBackendAfterGraphOwnersReleased();
         releaseGraphCaptureBoundaryDeviceWords();
         releaseFp16ScratchBuffers();
@@ -683,14 +724,27 @@ namespace llaminar2
 
     void LocalTPContext::requestAbort()
     {
+        std::unique_lock<std::mutex> lock(host_allgather_mutex_);
+        publishAbortWithHostGatherLock(lock);
+    }
+
+    void LocalTPContext::publishAbortWithHostGatherLock(
+        std::unique_lock<std::mutex> &lock)
+    {
+        if (!lock.owns_lock() || lock.mutex() != &host_allgather_mutex_)
+            throw std::logic_error("LocalTP abort publication requires its owning HOST gather lock");
         const bool was_set = abort_requested_.exchange(true, std::memory_order_acq_rel);
+        // Publish and wake under the exact predicate mutex, then consume the
+        // lock before tracing/logging or waking unrelated rendezvous owners.
+        host_allgather_cv_.notify_all();
+        lock.unlock();
         if (was_set)
         {
             LOG_TRACE("[LocalTPContext] Fatal cancellation was already published");
             return;
         }
 
-        LOG_ERROR("[LocalTPContext] Fatal cancellation published; communicator abort is deferred "
+        LOG_ERROR("[LocalTPContext] Fatal cancellation published; communicator destruction is deferred "
                   "until native graph owners are released"
                   << " context_id=" << context_id_
                   << " context=" << static_cast<const void *>(this));
@@ -722,6 +776,25 @@ namespace llaminar2
         barrier_cv_.notify_all();
         grouped_onstream_allreduce_cv_.notify_all();
         graph_capture_boundary_cv_.notify_all();
+
+        // Readiness publishes the original backend and its immutable communicator
+        // handles. Never take a collective/native launch mutex here: a peer may
+        // be inside GROUP launch waiting for the participant that just failed.
+        // This uses only existing absorbing abort words, after releasing the
+        // HOST predicate lock and waking every original host rendezvous.
+        if (backend_initialized_.load(std::memory_order_acquire) && backend_impl_ &&
+            (backend_ == CollectiveBackendType::NCCL || backend_ == CollectiveBackendType::RCCL) &&
+            backend_impl_->isMultiGpuSingleProcess())
+        {
+            bool original_ready = true;
+            for (int participant = 0; participant < degree(); ++participant)
+                original_ready = original_ready && backend_impl_->nativeCompletionAuthority(participant).valid();
+            if (original_ready && !backend_impl_->signalNativeCompletionAbort())
+            {
+                LOG_ERROR("Original native cancellation failed after host admission closed; graph borrowers remain live");
+                std::terminate();
+            }
+        }
     }
 
     void LocalTPContext::abortBackendAfterGraphOwnersReleased() noexcept
@@ -886,6 +959,82 @@ namespace llaminar2
                                            size_t count, void *stream,
                                            const std::string &precision)
     {
+        return enqueueAllreduceOnStream(tensor, stage_name, count, stream, precision,
+                                        AllreducePublication::ExactProducer);
+    }
+
+    bool LocalTPContext::allreduceRequestRowsOnStream(TensorBase *tensor,
+        const std::string &stage_name, const NativeAllreduceRequestRows &request_rows,
+        void *producer_stream, const std::string &precision)
+    {
+        if (!tensor || !producer_stream || degree() < 2 || request_rows.storageElements() > tensor->numel() ||
+            !tensor->current_device() || !tensor->current_device()->is_gpu() ||
+            request_rows.requestRows(0).elementsPerRow() != tensor->cols() ||
+            (backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL))
+            throw std::invalid_argument("Request-row allreduce requires exact resident native GPU tensor banks");
+
+        // Count publications belong outside the complete mutable tensor bank,
+        // not merely outside their own request's output. Otherwise a preceding
+        // bank could overwrite the authority that a later operation consumes.
+        const auto data = reinterpret_cast<std::uintptr_t>(tensor->gpu_data_ptr());
+        const auto counts = reinterpret_cast<std::uintptr_t>(request_rows.countOwners());
+        const auto count_bytes = static_cast<std::size_t>(request_rows.requests()) * sizeof(std::int32_t);
+        const auto element_bytes = collectiveDataTypeBytes(tensorDTypeToCollective(tensor));
+        const auto maximum = std::numeric_limits<std::uintptr_t>::max();
+        if (!data || !element_bytes || !request_rows.requestRows(0).byteGeometryValid(element_bytes, degree()) ||
+            request_rows.storageElements() > (maximum - data) / element_bytes)
+            throw std::invalid_argument("Request-row allreduce tensor byte range is invalid");
+        const auto data_end = data + request_rows.storageElements() * element_bytes;
+        if (counts < data_end && data < counts + count_bytes)
+            throw std::invalid_argument("Request-row allreduce output overlaps its count authorities");
+        const auto receipt = reinterpret_cast<std::uintptr_t>(request_rows.requestRows(0).payloadReceipt());
+        if (receipt && (receipt > maximum - sizeof(unsigned long long) ||
+            (receipt < data_end && data < receipt + sizeof(unsigned long long)) ||
+            (receipt < counts + count_bytes && counts < receipt + sizeof(unsigned long long))))
+            throw std::invalid_argument("Request-row payload receipt overlaps tensor banks or count authorities");
+
+        for (int request = 0; request < request_rows.requests(); ++request)
+        {
+            const auto rows = request_rows.requestRows(request);
+            // The bank identity is identical on every participant. Scratch is
+            // reused only after this stream's cast-back, so all request banks
+            // retain the ordinary native arithmetic and persistent reservation.
+            if (!enqueueAllreduceOnStream(tensor,
+                    stage_name + ":request_" + std::to_string(request), rows.bankElements(),
+                    producer_stream, precision, AllreducePublication::EnclosingRequestBanks,
+                    &rows, request_rows.requestElementOffset(request)))
+                return false;
+        }
+        TransferEngine::publishDeviceWrite(tensor, *tensor->current_device(), producer_stream);
+        return true;
+    }
+
+    bool LocalTPContext::allreduceAcquiredInput(
+        const AcquiredDeviceTransferInput &input,
+        const std::string &stage_name, size_t count,
+        const std::string &precision,
+        const NativeCollectiveRows *live_rows)
+    {
+        if (!input.valid() || !input.sourceOwner() || count == 0 ||
+            count > input.sourceOwner()->numel() || degree() < 2 ||
+            input.sourceOwner()->current_device() != input.device() ||
+            (input.device().is_cuda() ? backend_ != CollectiveBackendType::NCCL
+                                     : backend_ != CollectiveBackendType::RCCL))
+            throw std::invalid_argument("LocalTP acquired allreduce requires an exact native GPU tensor frontier");
+        // Never publish the auxiliary stream into the enclosing graph ledger.
+        // Its visible join owns the event wait and resulting tensor publication.
+        return enqueueAllreduceOnStream(input.sourceOwner(), stage_name, count,
+                                        input.consumerStream(), precision,
+                                        AllreducePublication::PairedGraphJoin, live_rows);
+    }
+
+    bool LocalTPContext::enqueueAllreduceOnStream(TensorBase *tensor, const std::string &stage_name,
+                                                  size_t count, void *stream,
+                                                  const std::string &precision,
+                                                  AllreducePublication publication,
+                                                  const NativeCollectiveRows *live_rows,
+                                                  size_t element_offset)
+    {
         if (!stream)
         {
             throw std::invalid_argument("LocalTPContext::allreduceOnStream requires a non-null GPU stream");
@@ -904,6 +1053,20 @@ namespace llaminar2
         }
 
         const size_t effective_count = (count > 0) ? count : tensor->numel();
+
+        if (element_offset > tensor->numel() || effective_count > tensor->numel() - element_offset ||
+            (element_offset && (!live_rows ||
+                (backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL))))
+            throw std::invalid_argument("Allreduce bank exceeds its tensor or lacks a native prefix authority");
+
+        // Counted rows are a native GPU operand, not a reason to download the
+        // count at a host boundary. Precision casts retain their admitted bank;
+        // only the communication payload follows this device-owned prefix.
+        if (live_rows && (live_rows->bankElements() != effective_count ||
+                          effective_count > tensor->numel() ||
+                          (backend_ != CollectiveBackendType::NCCL &&
+                           backend_ != CollectiveBackendType::RCCL)))
+            throw std::invalid_argument("Live-row allreduce requires matching native GPU row-bank geometry");
 
         // HOST collectives are host-staged by definition, including the
         // deliberately heterogeneous CPU/GPU case. Carry the exact producer
@@ -955,15 +1118,20 @@ namespace llaminar2
             return false;
         }
 
+        // This immutable origin selects a checked request bank. The tensor and
+        // its arena binding stay unchanged throughout capture and replay.
+        buffer = static_cast<std::byte *>(buffer) +
+            element_offset * collectiveDataTypeBytes(tensorDTypeToCollective(tensor));
+
         // =================================================================
         // FP16 mixed-precision allreduce path
         // =================================================================
-        // Precision can be set per-layer via the schema precision policy,
-        // via a graph-level override, or globally via LLAMINAR_ALLREDUCE_PRECISION.
-        // Per-call precision (from schema) takes priority over the global env.
+        // Graph construction resolves explicit selectors against the global
+        // FP16 dense/MoE default. A declared per-call arithmetic contract wins;
+        // direct callers without one consume the same parsed global policy.
         CollectiveDataType dtype = tensorDTypeToCollective(tensor);
         const std::string effective_precision =
-            precision.empty() ? std::string(kDefaultAllreducePrecision) : precision;
+            precision.empty() ? debugEnv().allreduce_precision : precision;
         const bool grouped_explicit_streams =
             backend_ == CollectiveBackendType::NCCL ||
             backend_ == CollectiveBackendType::RCCL ||
@@ -998,14 +1166,63 @@ namespace llaminar2
         // Capturing independent per-device NCCL/RCCL calls is fragile because a
         // single asymmetric capture/replay decision poisons the communicator.
         const bool use_fp16_allreduce =
-            effective_precision == "fp16" &&
             dtype == CollectiveDataType::FLOAT32 &&
-            batchInvariantAllreduceDecisionElements(
-                effective_count, tensor->cols()) >=
-                debugEnv().allreduce_fp16_min_elements;
+            fp32SumUsesFP16Transport(effective_precision, effective_count,
+                tensor->cols(), debugEnv().allreduce_fp16_min_elements);
 
         if (use_fp16_allreduce)
         {
+            const bool is_streaming_capable =
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL);
+            const std::size_t fused_max_elements = rankOrderedPushMaxElements;
+            const bool count_in_range =
+                effective_count > 0 &&
+                (is_streaming_capable || effective_count <= fused_max_elements);
+            const bool rows_in_range =
+                !live_rows ||
+                (live_rows->rows().capacity() > 0 &&
+                 live_rows->elementsPerRow() > 0 &&
+                 (is_streaming_capable ||
+                  live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
+            const bool can_fused_peer_push =
+                grouped_explicit_streams &&
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL) &&
+                backend_impl_ &&
+                backend_impl_->supportsFusedFP32ViaFP16AllreduceMultiOnStreams() &&
+                count_in_range &&
+                rows_in_range;
+            if (can_fused_peer_push)
+            {
+                const bool ar_ok = allreduceGroupedOnExplicitStreams(
+                    buffer,
+                    effective_count,
+                    CollectiveDataType::FLOAT32,
+                    device_index,
+                    stream,
+                    stage_name,
+                    effective_precision,
+                    nullptr,
+                    live_rows,
+                    /*fused_fp32_via_fp16=*/true);
+                if (!ar_ok)
+                {
+                    LOG_ERROR("LocalTPContext: fused FP32-via-FP16 allreduce failed: "
+                              << (backend_impl_ ? backend_impl_->lastError() : "missing backend")
+                              << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+                    requestAbort();
+                    return false;
+                }
+                recordLocalTPRuntimeAllreduce(
+                    device_group_, backend_, devices_[device_index].toLocalDeviceId(),
+                    stage_name, static_cast<size_t>(degree()), effective_count,
+                    CollectiveDataType::FLOAT16,
+                    "on_stream_grouped_fused_fp32_via_fp16_peer_push",
+                    effective_precision, live_rows);
+                if (publication == AllreducePublication::ExactProducer)
+                    TransferEngine::publishDeviceWrite(
+                        tensor, devices_[device_index].toLocalDeviceId(), stream);
+                return true;
+            }
             // The graph planner owns capacity. Execution only validates and
             // borrows the persistent device-local scratch reservation.
             void *fp16_buf = requireReservedFp16Scratch(
@@ -1021,19 +1238,26 @@ namespace llaminar2
 #ifdef HAVE_CUDA
                 if (devices_[device_index].device_type == DeviceType::CUDA)
                 {
-                    cast_ok = (cudaCastFP32ToFP16(
-                                   static_cast<const float *>(buffer), fp16_buf,
-                                   effective_count,
-                                   ordinal,
-                                   static_cast<cudaStream_t>(stream)) == 0);
+                    cast_ok = live_rows
+                        ? (cudaCastLiveFP32ToFP16(
+                              static_cast<const float *>(buffer), fp16_buf,
+                              live_rows->rows(), live_rows->elementsPerRow(), ordinal,
+                              static_cast<cudaStream_t>(stream)) == 0)
+                        : (cudaCastFP32ToFP16(
+                              static_cast<const float *>(buffer), fp16_buf,
+                              effective_count, ordinal, static_cast<cudaStream_t>(stream)) == 0);
                 }
 #endif
 #ifdef HAVE_ROCM
                 if (devices_[device_index].device_type == DeviceType::ROCm)
                 {
-                    cast_ok = (rocmCastFP32ToFP16(
-                                   static_cast<const float *>(buffer), fp16_buf,
-                                   effective_count, ordinal, stream) == 0);
+                    cast_ok = live_rows
+                        ? (rocmCastLiveFP32ToFP16(
+                              static_cast<const float *>(buffer), fp16_buf,
+                              live_rows->rows(), live_rows->elementsPerRow(), ordinal, stream) == 0)
+                        : (rocmCastFP32ToFP16(
+                              static_cast<const float *>(buffer), fp16_buf,
+                              effective_count, ordinal, stream) == 0);
                 }
 #endif
                 if (!cast_ok)
@@ -1055,7 +1279,7 @@ namespace llaminar2
                                                  device_index,
                                                  stream,
                                                  stage_name,
-                                                 effective_precision)
+                                                 effective_precision, nullptr, live_rows)
                                            : backend_impl_->allreduceSingleDeviceOnStream(
                                                  fp16_buf, effective_count, CollectiveDataType::FLOAT16,
                                                  CollectiveOp::ALLREDUCE_SUM, device_index, stream);
@@ -1080,21 +1304,26 @@ namespace llaminar2
 #ifdef HAVE_CUDA
                         if (devices_[device_index].device_type == DeviceType::CUDA)
                         {
-                            back_ok = (cudaCastFP16ToFP32(
-                                           fp16_buf,
-                                           static_cast<float *>(buffer),
-                                           effective_count,
-                                           ordinal,
-                                           static_cast<cudaStream_t>(stream)) == 0);
+                            back_ok = live_rows
+                                ? (cudaCastLiveFP16ToFP32(
+                                      fp16_buf, static_cast<float *>(buffer),
+                                      live_rows->rows(), live_rows->elementsPerRow(), ordinal,
+                                      static_cast<cudaStream_t>(stream)) == 0)
+                                : (cudaCastFP16ToFP32(
+                                      fp16_buf, static_cast<float *>(buffer),
+                                      effective_count, ordinal, static_cast<cudaStream_t>(stream)) == 0);
                         }
 #endif
 #ifdef HAVE_ROCM
                         if (devices_[device_index].device_type == DeviceType::ROCm)
                         {
-                            back_ok = (rocmCastFP16ToFP32(
-                                           fp16_buf,
-                                           static_cast<float *>(buffer),
-                                           effective_count, ordinal, stream) == 0);
+                            back_ok = live_rows
+                                ? (rocmCastLiveFP16ToFP32(
+                                      fp16_buf, static_cast<float *>(buffer),
+                                      live_rows->rows(), live_rows->elementsPerRow(), ordinal, stream) == 0)
+                                : (rocmCastFP16ToFP32(
+                                      fp16_buf, static_cast<float *>(buffer),
+                                      effective_count, ordinal, stream) == 0);
                         }
 #endif
                         if (back_ok)
@@ -1108,11 +1337,12 @@ namespace llaminar2
                                     : (grouped_explicit_streams
                                            ? "on_stream_grouped_fp16_scratch"
                                            : "on_stream_fp16_scratch"),
-                                effective_precision);
-                            TransferEngine::publishDeviceWrite(
-                                tensor,
-                                devices_[device_index].toLocalDeviceId(),
-                                stream);
+                                effective_precision, live_rows);
+                            // Cast-back is the final producer even when the
+                            // transport itself used a completed host ticket.
+                            if (publication == AllreducePublication::ExactProducer)
+                                TransferEngine::publishDeviceWrite(
+                                    tensor, devices_[device_index].toLocalDeviceId(), stream);
                             return true;
                         }
                         LOG_ERROR("LocalTPContext: FP16->FP32 cast-back failed for stage="
@@ -1133,7 +1363,7 @@ namespace llaminar2
         {
             const bool success = allreduceGroupedOnExplicitStreams(
                 buffer, effective_count, dtype, device_index, stream,
-                stage_name, effective_precision);
+                stage_name, effective_precision, nullptr, live_rows);
             if (!success)
             {
                 LOG_ERROR("LocalTPContext::allreduceOnStream: grouped explicit-stream allreduce failed"
@@ -1151,22 +1381,15 @@ namespace llaminar2
                 backend_ == CollectiveBackendType::HETEROGENEOUS
                     ? "on_stream_grouped_host_ticket"
                     : "on_stream_grouped",
-                effective_precision);
-            if (backend_ == CollectiveBackendType::HETEROGENEOUS)
+                effective_precision, live_rows);
+            if (publication == AllreducePublication::ExactProducer)
             {
-                // The authenticated ticket already observed every terminal H2D
-                // event. Recording a compute-stream event here would invent a
-                // producer that did not perform the write.
-                TransferEngine::publishCompletedDeviceWrite(
-                    tensor,
-                    devices_[device_index].toLocalDeviceId());
-            }
-            else
-            {
-                TransferEngine::publishDeviceWrite(
-                    tensor,
-                    devices_[device_index].toLocalDeviceId(),
-                    stream);
+                if (backend_ == CollectiveBackendType::HETEROGENEOUS)
+                    TransferEngine::publishCompletedDeviceWrite(
+                        tensor, devices_[device_index].toLocalDeviceId());
+                else
+                    TransferEngine::publishDeviceWrite(
+                        tensor, devices_[device_index].toLocalDeviceId(), stream);
             }
             return true;
         }
@@ -1181,12 +1404,9 @@ namespace llaminar2
                 device_group_, backend_, devices_[device_index].toLocalDeviceId(),
                 stage_name, static_cast<size_t>(degree()), effective_count,
                 dtype, "on_stream_native", effective_precision);
-            // Mark tensor dirty and record completion event on the allreduce stream.
-            // This ensures ensureOnHost() waits for the allreduce to finish before D2H.
-            TransferEngine::publishDeviceWrite(
-                tensor,
-                devices_[device_index].toLocalDeviceId(),
-                stream);
+            if (publication == AllreducePublication::ExactProducer)
+                TransferEngine::publishDeviceWrite(
+                    tensor, devices_[device_index].toLocalDeviceId(), stream);
             return true;
         }
 
@@ -1634,99 +1854,120 @@ namespace llaminar2
     // CPU-Only Barrier-Synchronized Allgather
     // =========================================================================
 
-    bool LocalTPContext::allgatherCpuBarrier(const TensorBase *local_shard, TensorBase *global_tensor)
+    bool LocalTPContext::allgatherHostIndexed(
+        std::span<const std::byte> local_send, std::span<std::byte> full_receive,
+        int participant, const std::string &stage_name)
     {
-        const int num_participants = degree();
-
-        // NOTE: For CPU TP, all tensors have the same generic home_device "CPU"
-        // (no NUMA distinction), so we cannot determine device_index from the tensor.
-        // We use arrival_order for slot assignment. This means shard ordering depends
-        // on thread arrival order, which is non-deterministic.
-        // In practice, this method is currently dead code for LOCAL CPU TP because
-        // RankOrchestrator::gatherLogits() handles LM head vocab gathering
-        // directly at the orchestrator level, bypassing LocalTPContext::allgather().
-        // If this method is ever used in a context where shard ordering matters,
-        // a thread-safe device identification mechanism will be needed.
-
-        std::unique_lock<std::mutex> lock(barrier_mutex_);
-        uint64_t my_generation = barrier_generation_.load();
-        int arrival_order = barrier_count_.fetch_add(1);
-
-        if (arrival_order == 0)
+        const size_t members = devices_.size();
+        // CPU address-space membership is explicit; no physical CPU ordinal or
+        // arrival order may substitute for the caller's logical participant.
+        const bool cpu_members = std::all_of(devices_.begin(), devices_.end(),
+            [](const GlobalDeviceAddress &address) { return address.toLocalDeviceId().is_cpu(); });
+        bool unique_members = true;
+        for (size_t first = 0; first < members; ++first)
+            for (size_t second = 0; second < first; ++second)
+                unique_members = unique_members && devices_[first] != devices_[second];
+        const auto valid_range = [](const void *pointer, size_t bytes) {
+            return bytes == 0 || (pointer && bytes <= std::numeric_limits<uintptr_t>::max() -
+                reinterpret_cast<uintptr_t>(pointer));
+        };
+        if (backend_ != CollectiveBackendType::HOST || !cpu_members || !unique_members || members == 0 ||
+            participant < 0 || static_cast<size_t>(participant) >= members || stage_name.empty() ||
+            local_send.size() > std::numeric_limits<size_t>::max() / members ||
+            full_receive.size() != local_send.size() * members ||
+            !valid_range(local_send.data(), local_send.size()) ||
+            !valid_range(full_receive.data(), full_receive.size()) ||
+            (members > 1 && (!backend_initialized_ || !backend_impl_)))
         {
-            barrier_tensors_.clear();
-            barrier_tensors_.resize(num_participants, nullptr);
-            barrier_element_count_ = local_shard->numel(); // elements per shard
-            barrier_stage_name_ = "allgather_cpu";
-            LOG_DEBUG("LocalTPContext::allgatherCpuBarrier: First arrival, "
-                      << "shard_elements=" << local_shard->numel()
-                      << ", waiting for " << (num_participants - 1) << " more CPU devices");
+            LOG_ERROR("Indexed HOST allgather rejected participant/span/backend geometry stage=" << stage_name);
+            requestAbort();
+            return false;
         }
-
-        // Store the shard using arrival_order (const_cast safe: we only read from it)
-        barrier_tensors_[arrival_order] = const_cast<TensorBase *>(local_shard);
-
-        if (arrival_order + 1 < num_participants)
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+            collective_timeout_policy::effectiveCollectTimeoutMs(debugEnv().tp_collect_timeout_ms));
+        std::unique_lock<std::mutex> lock(host_allgather_mutex_);
+        const auto fail = [&](const char *reason) {
+            const size_t arrivals = host_allgather_arrivals_;
+            publishAbortWithHostGatherLock(lock);
+            LOG_ERROR("Indexed HOST allgather " << reason << " stage=" << stage_name
+                << " participant=" << participant << " arrivals=" << arrivals << "/" << members);
+            return false;
+        };
+        // All previous readers must have left before a fast participant may
+        // reuse its same compact/gathered workspace for the next transaction.
+        if (!host_allgather_cv_.wait_until(lock, deadline, [&] {
+                return !host_allgather_ready_ || abort_requested_.load(std::memory_order_acquire); }))
+            return fail("departure timeout");
+        if (abort_requested_.load(std::memory_order_acquire)) return false;
+        if (host_allgather_arrivals_ == 0)
         {
-            const int barrier_timeout_ms =
-                collective_timeout_policy::effectiveCollectTimeoutMs(
-                    debugEnv().tp_collect_timeout_ms);
-
-            bool completed = barrier_cv_.wait_for(
-                lock,
-                std::chrono::milliseconds(barrier_timeout_ms),
-                [this, my_generation]()
-                                                  { return barrier_generation_.load() > my_generation; });
-
-            if (!completed)
+            host_allgather_bytes_ = local_send.size();
+            host_allgather_stage_ = stage_name;
+        }
+        if (host_allgather_stage_ != stage_name || host_allgather_bytes_ != local_send.size() ||
+            host_allgather_seen_[participant])
+            return fail("duplicate participant or mismatched operation");
+        host_allgather_seen_[participant] = true;
+        host_allgather_inputs_[participant] = local_send;
+        host_allgather_outputs_[participant] = full_receive;
+        ++host_allgather_arrivals_;
+        if (host_allgather_arrivals_ == members)
+        {
+            const auto overlaps = [](const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
+                if (!a_bytes || !b_bytes) return false;
+                const auto left = reinterpret_cast<uintptr_t>(a), right = reinterpret_cast<uintptr_t>(b);
+                return left < right + b_bytes && right < left + a_bytes;
+            };
+            // Validate the whole borrowed set before the first publication.
+            // In-place/aliased receives could overwrite a peer's still-live
+            // send bytes; distinct output owners must remain independent.
+            for (size_t output = 0; output < members; ++output)
             {
-                LOG_ERROR("LocalTPContext::allgatherCpuBarrier: TIMEOUT after "
-                          << barrier_timeout_ms << "ms");
-                barrier_count_.store(0);
-                barrier_generation_.fetch_add(1);
-                barrier_tensors_.clear();
-                barrier_stage_name_.clear();
-                barrier_element_count_ = 0;
-                lock.unlock();
-                barrier_cv_.notify_all();
-                return false;
+                const auto destination = host_allgather_outputs_[output];
+                for (size_t input = 0; input < members; ++input)
+                    if (overlaps(destination.data(), destination.size(),
+                            host_allgather_inputs_[input].data(), host_allgather_inputs_[input].size()))
+                        return fail("input/output alias");
+                for (size_t prior = 0; prior < output; ++prior)
+                    if (overlaps(destination.data(), destination.size(),
+                            host_allgather_outputs_[prior].data(), host_allgather_outputs_[prior].size()))
+                        return fail("output/output alias");
             }
-
-            // After barrier release, the last arrival has already written
-            // the gathered result to its own global_tensor. In typical LOCAL TP
-            // usage, all threads share the same combined_logits_ buffer through
-            // the orchestrator, so no additional copy is needed.
-            return barrier_result_;
+            if (host_allgather_bytes_)
+                for (const auto destination : host_allgather_outputs_)
+                    for (size_t input = 0; input < members; ++input)
+                        std::memcpy(destination.data() + input * host_allgather_bytes_,
+                            host_allgather_inputs_[input].data(), host_allgather_bytes_);
+            host_allgather_ready_ = true;
+            host_allgather_departures_ = members;
+            host_allgather_cv_.notify_all();
         }
-
-        // =================================================================
-        // LAST ARRIVAL: Concatenate all shards
-        // =================================================================
-        size_t shard_elements = barrier_element_count_;
-
-        LOG_DEBUG("LocalTPContext::allgatherCpuBarrier: All " << num_participants
-                                                              << " CPU devices arrived, gathering "
-                                                              << shard_elements << " elements each");
-
-        // Concatenate all shards into global_tensor
-        float *output = global_tensor->mutable_data();
-        for (int i = 0; i < num_participants; ++i)
+        else if (!host_allgather_cv_.wait_until(lock, deadline, [&] {
+                return host_allgather_ready_ || abort_requested_.load(std::memory_order_acquire); }))
+            return fail("arrival timeout");
+        if (abort_requested_.load(std::memory_order_acquire)) return false;
+        if (--host_allgather_departures_ == 0)
         {
-            const float *shard_data = barrier_tensors_[i]->data();
-            std::memcpy(output + (i * shard_elements), shard_data, shard_elements * sizeof(float));
+            host_allgather_arrivals_ = 0;
+            host_allgather_ready_ = false;
+            host_allgather_stage_ = {};
+            std::fill(host_allgather_seen_.begin(), host_allgather_seen_.end(), false);
+            std::fill(host_allgather_inputs_.begin(), host_allgather_inputs_.end(), std::span<const std::byte>{});
+            std::fill(host_allgather_outputs_.begin(), host_allgather_outputs_.end(), std::span<std::byte>{});
+            host_allgather_cv_.notify_all();
         }
-
-        barrier_result_ = true;
-        barrier_tensors_.clear();
-        barrier_stage_name_.clear();
-        barrier_element_count_ = 0;
-        barrier_count_.store(0);
-        barrier_generation_.fetch_add(1);
-
-        LOG_DEBUG("LocalTPContext::allgatherCpuBarrier: CPU allgather completed");
-
         lock.unlock();
-        barrier_cv_.notify_all();
+        if (PerfStatsCollector::isDomainEnabled("tp_host_allgather_runtime"))
+        {
+            const PerfStatsCollector::Tags tags{{"stage", stage_name},
+                {"participant", std::to_string(participant)}, {"degree", std::to_string(members)},
+                {"backend", "HOST"}, {"order", "declared_participant"}, {"extent", "exact_live_bytes"}};
+            PerfStatsCollector::addCounter("tp_host_allgather_runtime", "calls", 1.0, {}, "CPU", tags);
+            PerfStatsCollector::addCounter("tp_host_allgather_runtime", "send_bytes",
+                static_cast<double>(local_send.size()), {}, "CPU", tags);
+            PerfStatsCollector::addCounter("tp_host_allgather_runtime", "receive_bytes",
+                static_cast<double>(full_receive.size()), {}, "CPU", tags);
+        }
         return true;
     }
 
@@ -1762,14 +2003,11 @@ namespace llaminar2
             return true;
         }
 
-        // CPU-only TP: Use barrier-synchronized host-memory allgather
+        // Coarse CPU tensor identity cannot identify NUMA participants. The
+        // indexed host API owns the first-class implementation; never infer
+        // deterministic shard order from arrival or publish only one output.
         if (backend_ == CollectiveBackendType::HOST && degree() > 1)
-        {
-            // Release the main mutex before entering barrier (barrier has its own mutex)
-            // to avoid deadlock: all threads must arrive at barrier, but mutex_ is exclusive.
-            lock.unlock();
-            return allgatherCpuBarrier(local_shard, global_tensor);
-        }
+            throw std::invalid_argument("CPU LocalTP allgather requires allgatherHostIndexed and an exact participant");
 
         /*
          * The streamless allgather backend API cannot expose the producer
@@ -1818,13 +2056,41 @@ namespace llaminar2
      * duplicate arrivals, or timeout so later collectives do not limp onward in a
      * poisoned state.
      */
-    bool LocalTPContext::graphCaptureBoundaryRendezvous(
+    bool LocalTPContext::graphCaptureBoundaryRendezvous(const std::string& name,int index,int timeout)
+    {return graphCaptureBoundaryRendezvousImpl(name,index,timeout,nullptr);}
+    bool LocalTPContext::graphCaptureBoundaryRendezvous(const std::string& name,int index,int timeout,
+        LocalTPCaptureSourceDefinition& definition)
+    {return graphCaptureBoundaryRendezvousImpl(name,index,timeout,&definition);}
+
+    bool LocalTPContext::graphCaptureBoundaryRendezvousImpl(
         const std::string &boundary_name,
         int device_index,
-        int timeout_ms)
+        int timeout_ms, LocalTPCaptureSourceDefinition* definition)
     {
-        if (degree() <= 1)
+        const auto valid_definition=[&]{
+            if(!definition)return true;
+            definition->result.reset();
+            if(device_index<0 || device_index>=degree() || !definition->domain.source.is_gpu() || !definition->domain.authority ||
+               boundary_name.find(":phase=capture_end:")==std::string::npos)return false;
+            const auto source=std::find_if(devices_.begin(),devices_.end(),[&](const auto& device){
+                return device.toLocalDeviceId()==definition->domain.source;});
+            if(source==devices_.end())return false;
+            const auto source_index=static_cast<int>(source-devices_.begin());
+            if(bool(definition->publication)!=(device_index==source_index))return false;
+            if(definition->publication){
+                definition->publication->requireDefinition();
+                if(definition->publication->originalSource().device()!=definition->domain.source ||
+                   definition->publication->definition().domain!=definition->domain)return false;
+            }
             return true;
+        };
+        try{if(!valid_definition()){requestAbort();return false;}}
+        catch(...){requestAbort();return false;}
+        if (degree() <= 1){
+            if(definition && abort_requested_.load(std::memory_order_acquire))return false;
+            if(definition)definition->result=definition->publication;
+            return !definition || bool(definition->result);
+        }
 
         if (device_index < 0 || device_index >= degree())
         {
@@ -1848,6 +2114,9 @@ namespace llaminar2
             graph_capture_boundary_name_.clear();
             graph_capture_boundary_error_.clear();
             graph_capture_boundary_seen_.clear();
+            graph_capture_source_definition_.reset();
+            graph_capture_source_domain_={};
+            graph_capture_source_exchange_=false;
             ++graph_capture_boundary_generation_;
         };
 
@@ -1876,9 +2145,16 @@ namespace llaminar2
 
         auto depart_generation = [&]() -> bool
         {
-            const bool result = graph_capture_boundary_ready_ &&
+            bool result = graph_capture_boundary_ready_ &&
                                 graph_capture_boundary_result_ &&
                                 !abort_requested_.load(std::memory_order_acquire);
+            if(result && definition){
+                try{
+                    if(!graph_capture_source_definition_)throw std::logic_error("Missing original source definition");
+                    graph_capture_source_definition_->requireDefinition();
+                    definition->result=graph_capture_source_definition_;
+                }catch(...){fail_generation("retired source definition boundary="+boundary_name);return false;}
+            }
             ++graph_capture_boundary_departures_;
             if (graph_capture_boundary_departures_ >= degree())
             {
@@ -1902,6 +2178,8 @@ namespace llaminar2
             graph_capture_boundary_name_ = boundary_name;
             graph_capture_boundary_error_.clear();
             graph_capture_boundary_seen_.assign(static_cast<size_t>(degree()), false);
+            graph_capture_source_exchange_=definition!=nullptr;
+            if(definition)graph_capture_source_domain_=definition->domain;
         }
         else if (graph_capture_boundary_name_ != boundary_name)
         {
@@ -1909,6 +2187,15 @@ namespace llaminar2
                             (graph_capture_boundary_name_.empty() ? std::string("(none)") : graph_capture_boundary_name_) +
                             " actual=" + (boundary_name.empty() ? std::string("(none)") : boundary_name));
             return false;
+        }
+
+        if(graph_capture_source_exchange_!=(definition!=nullptr) ||
+           (definition && graph_capture_source_domain_!=definition->domain)){
+            fail_generation("source definition phase/domain mismatch boundary="+boundary_name);return false;
+        }
+        if(definition && definition->publication){
+            if(graph_capture_source_definition_){fail_generation("duplicate original source definition boundary="+boundary_name);return false;}
+            graph_capture_source_definition_=definition->publication;
         }
 
         if (graph_capture_boundary_seen_[static_cast<size_t>(device_index)])
@@ -1985,6 +2272,9 @@ namespace llaminar2
             }
         }
 
+        if(definition && !graph_capture_source_definition_){
+            fail_generation("missing original source definition boundary="+boundary_name);return false;
+        }
         graph_capture_boundary_result_ = true;
         graph_capture_boundary_ready_ = true;
         if (debugEnv().tp_collective_contract_trace)
@@ -2000,19 +2290,27 @@ namespace llaminar2
         return depart_generation();
     }
 
-    bool LocalTPContext::graphCaptureBoundaryOnStream(
+    bool LocalTPContext::graphCaptureBoundaryOnStream(const std::string& name,int index,void* stream,int timeout)
+    {return graphCaptureBoundaryOnStreamImpl(name,index,stream,timeout,nullptr);}
+    bool LocalTPContext::graphCaptureBoundaryOnStream(const std::string& name,int index,void* stream,int timeout,
+        LocalTPCaptureSourceDefinition& definition)
+    {return graphCaptureBoundaryOnStreamImpl(name,index,stream,timeout,&definition);}
+
+    bool LocalTPContext::graphCaptureBoundaryOnStreamImpl(
         const std::string &boundary_name,
         int device_index,
         void *stream,
-        int timeout_ms)
+        int timeout_ms,LocalTPCaptureSourceDefinition* definition)
     {
+        if(definition && (boundary_name.find(":phase=capture_end:")==std::string::npos ||
+            reinterpret_cast<std::uintptr_t>(stream)<=2)){requestAbort();return false;}
         if (!stream)
         {
             throw std::invalid_argument(
                 "LocalTPContext::graphCaptureBoundaryOnStream requires a non-null GPU stream");
         }
         if (degree() <= 1)
-            return true;
+            return definition?graphCaptureBoundaryRendezvousImpl(boundary_name,device_index,timeout_ms,definition):true;
         if (device_index < 0 || device_index >= degree())
         {
             LOG_ERROR("LocalTPContext::graphCaptureBoundaryOnStream: invalid slot "
@@ -2115,10 +2413,10 @@ namespace llaminar2
                 return false;
             }
 
-            if (!graphCaptureBoundaryRendezvous(
+            if (!graphCaptureBoundaryRendezvousImpl(
                     boundary_name + ":ticket_observed",
                     device_index,
-                    timeout_ms))
+                    timeout_ms,definition))
             {
                 return false;
             }
@@ -2209,10 +2507,10 @@ namespace llaminar2
             return false;
         }
 
-        if (!graphCaptureBoundaryRendezvous(
+        if (!graphCaptureBoundaryRendezvousImpl(
                 boundary_name + ":device_fence_enqueued",
                 device_index,
-                timeout_ms))
+                timeout_ms,definition))
         {
             return false;
         }
@@ -2241,13 +2539,15 @@ namespace llaminar2
         void *producer_stream,
         const std::string &precision,
         const std::vector<LocalTPCollectiveSidebandBuffer> &sidebands,
-        int device_index)
+        int device_index,
+        const NativeCollectiveRows *live_rows)
     {
         if (!producer_stream)
             throw std::invalid_argument("LocalTPContext::allreduceWithSidebandsOnStream requires a non-null GPU stream");
 
         if (sidebands.empty())
-            return allreduceOnStream(tensor, stage_name, count, producer_stream, precision);
+            return enqueueAllreduceOnStream(tensor, stage_name, count, producer_stream,
+                precision, AllreducePublication::ExactProducer, live_rows);
 
         if (!tensor)
         {
@@ -2323,6 +2623,9 @@ namespace llaminar2
         }
 
         const size_t effective_count = (count > 0) ? count : tensor->numel();
+        if (live_rows && (live_rows->bankElements() != effective_count ||
+                          effective_count > tensor->numel()))
+            throw std::invalid_argument("Live-row sideband anchor requires matching tensor row-bank geometry");
         if (effective_count == 0)
         {
             LOG_ERROR("LocalTPContext::allreduceWithSidebandsOnStream: zero allreduce count"
@@ -2354,17 +2657,70 @@ namespace llaminar2
 
         CollectiveDataType dtype = tensorDTypeToCollective(tensor);
         const std::string effective_precision =
-            precision.empty() ? std::string(kDefaultAllreducePrecision) : precision;
+            precision.empty() ? debugEnv().allreduce_precision : precision;
         const bool use_fp16_allreduce =
-            effective_precision == "fp16" &&
             dtype == CollectiveDataType::FLOAT32 &&
-            batchInvariantAllreduceDecisionElements(
-                effective_count, tensor->cols()) >=
-                debugEnv().allreduce_fp16_min_elements;
+            fp32SumUsesFP16Transport(effective_precision, effective_count,
+                tensor->cols(), debugEnv().allreduce_fp16_min_elements);
 
         void *collective_buffer = buffer;
         CollectiveDataType collective_dtype = dtype;
         const int ordinal = devices_[static_cast<size_t>(device_index)].device_ordinal;
+
+        if (use_fp16_allreduce && sidebands.empty())
+        {
+            const bool is_streaming_capable =
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL);
+            const std::size_t fused_max_elements = rankOrderedPushMaxElements;
+            const bool count_in_range =
+                effective_count > 0 &&
+                (is_streaming_capable || effective_count <= fused_max_elements);
+            const bool rows_in_range =
+                !live_rows ||
+                (live_rows->rows().capacity() > 0 &&
+                 live_rows->elementsPerRow() > 0 &&
+                 (is_streaming_capable ||
+                  live_rows->elementsPerRow() <= fused_max_elements / live_rows->rows().capacity()));
+            const bool can_fused_peer_push =
+                (backend_ == CollectiveBackendType::RCCL || backend_ == CollectiveBackendType::NCCL) &&
+                backend_impl_ &&
+                backend_impl_->supportsFusedFP32ViaFP16AllreduceMultiOnStreams() &&
+                count_in_range &&
+                rows_in_range;
+            if (can_fused_peer_push)
+            {
+                const bool ar_ok = allreduceGroupedOnExplicitStreams(
+                    buffer,
+                    effective_count,
+                    CollectiveDataType::FLOAT32,
+                    device_index,
+                    producer_stream,
+                    stage_name,
+                    effective_precision,
+                    nullptr,
+                    live_rows,
+                    /*fused_fp32_via_fp16=*/true);
+                if (!ar_ok)
+                {
+                    LOG_ERROR("LocalTPContext::allreduceWithSidebandsOnStream: fused FP32-via-FP16 allreduce failed: "
+                              << (backend_impl_ ? backend_impl_->lastError() : "missing backend")
+                              << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+                    requestAbort();
+                    return false;
+                }
+                recordLocalTPRuntimeAllreduce(
+                    device_group_, backend_, devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+                    stage_name, static_cast<size_t>(degree()), effective_count,
+                    CollectiveDataType::FLOAT16,
+                    "on_stream_grouped_fused_fp32_via_fp16_peer_push",
+                    effective_precision, live_rows);
+                TransferEngine::publishDeviceWrite(
+                    tensor,
+                    devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+                    producer_stream);
+                return true;
+            }
+        }
 
         if (use_fp16_allreduce)
         {
@@ -2378,23 +2734,26 @@ namespace llaminar2
 #ifdef HAVE_CUDA
             if (device_group_.allCUDA())
             {
-                cast_ok = (cudaCastFP32ToFP16(
-                               static_cast<const float *>(buffer),
-                               collective_buffer,
-                               effective_count,
-                               ordinal,
-                               static_cast<cudaStream_t>(producer_stream)) == 0);
+                cast_ok = live_rows
+                    ? (cudaCastLiveFP32ToFP16(
+                          static_cast<const float *>(buffer), collective_buffer,
+                          live_rows->rows(), live_rows->elementsPerRow(), ordinal,
+                          static_cast<cudaStream_t>(producer_stream)) == 0)
+                    : (cudaCastFP32ToFP16(
+                          static_cast<const float *>(buffer), collective_buffer,
+                          effective_count, ordinal, static_cast<cudaStream_t>(producer_stream)) == 0);
             }
 #endif
 #ifdef HAVE_ROCM
             if (device_group_.allROCm())
             {
-                cast_ok = (rocmCastFP32ToFP16(
-                               static_cast<const float *>(buffer),
-                               collective_buffer,
-                               effective_count,
-                               ordinal,
-                               producer_stream) == 0);
+                cast_ok = live_rows
+                    ? (rocmCastLiveFP32ToFP16(
+                          static_cast<const float *>(buffer), collective_buffer,
+                          live_rows->rows(), live_rows->elementsPerRow(), ordinal, producer_stream) == 0)
+                    : (rocmCastFP32ToFP16(
+                          static_cast<const float *>(buffer), collective_buffer,
+                          effective_count, ordinal, producer_stream) == 0);
             }
 #endif
             if (!cast_ok)
@@ -2414,7 +2773,7 @@ namespace llaminar2
             producer_stream,
             stage_name,
             effective_precision,
-            &sidebands);
+            &sidebands, live_rows);
         if (!grouped_ok)
         {
             LOG_ERROR("LocalTPContext::allreduceWithSidebandsOnStream: grouped allreduce sideband bundle failed"
@@ -2431,23 +2790,26 @@ namespace llaminar2
 #ifdef HAVE_CUDA
             if (device_group_.allCUDA())
             {
-                back_ok = (cudaCastFP16ToFP32(
-                               collective_buffer,
-                               static_cast<float *>(buffer),
-                               effective_count,
-                               ordinal,
-                               static_cast<cudaStream_t>(producer_stream)) == 0);
+                back_ok = live_rows
+                    ? (cudaCastLiveFP16ToFP32(
+                          collective_buffer, static_cast<float *>(buffer),
+                          live_rows->rows(), live_rows->elementsPerRow(), ordinal,
+                          static_cast<cudaStream_t>(producer_stream)) == 0)
+                    : (cudaCastFP16ToFP32(
+                          collective_buffer, static_cast<float *>(buffer),
+                          effective_count, ordinal, static_cast<cudaStream_t>(producer_stream)) == 0);
             }
 #endif
 #ifdef HAVE_ROCM
             if (device_group_.allROCm())
             {
-                back_ok = (rocmCastFP16ToFP32(
-                               collective_buffer,
-                               static_cast<float *>(buffer),
-                               effective_count,
-                               ordinal,
-                               producer_stream) == 0);
+                back_ok = live_rows
+                    ? (rocmCastLiveFP16ToFP32(
+                          collective_buffer, static_cast<float *>(buffer),
+                          live_rows->rows(), live_rows->elementsPerRow(), ordinal, producer_stream) == 0)
+                    : (rocmCastFP16ToFP32(
+                          collective_buffer, static_cast<float *>(buffer),
+                          effective_count, ordinal, producer_stream) == 0);
             }
 #endif
             if (!back_ok)
@@ -2462,7 +2824,7 @@ namespace llaminar2
         recordLocalTPRuntimeAllreduce(
             device_group_, backend_, devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
             stage_name, static_cast<size_t>(degree()), effective_count,
-            collective_dtype, "on_stream_grouped_with_sidebands", effective_precision);
+            collective_dtype, "on_stream_grouped_with_sidebands", effective_precision, live_rows);
         recordLocalTPRuntimeGroupedSidebands(
             device_group_, backend_, devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
             stage_name, static_cast<size_t>(degree()), device_index, sidebands);
@@ -2625,6 +2987,52 @@ namespace llaminar2
                 device_label,
                 std::move(result_byte_tags));
         };
+
+        if (sidebands.size() > 1u &&
+            sidebands.size() <= PeerPushPackedBroadcastPacket::kMaxFields &&
+            backend_impl_->supportsPackedBroadcastSingleDeviceOnStream())
+        {
+            PeerPushPackedBroadcastPacket packet{};
+            const int shared_root = sidebands.front().root_device_index;
+            bool packable = (shared_root >= 0 && shared_root < degree());
+            std::size_t running_words = 0u;
+            for (const auto &sideband : sidebands)
+            {
+                if (!packable)
+                    break;
+                const void *send_buf = sideband.send_buffer ? sideband.send_buffer : sideband.recv_buffer;
+                if (sideband.kind != LocalTPCollectiveSidebandKind::Broadcast ||
+                    (sideband.dtype != CollectiveDataType::INT32 &&
+                     sideband.dtype != CollectiveDataType::FLOAT32) ||
+                    sideband.root_device_index != shared_root ||
+                    sideband.element_count == 0u ||
+                    !send_buf || !sideband.recv_buffer ||
+                    (reinterpret_cast<std::uintptr_t>(send_buf) % alignof(std::uint32_t) != 0u) ||
+                    (reinterpret_cast<std::uintptr_t>(sideband.recv_buffer) % alignof(std::uint32_t) != 0u) ||
+                    sideband.element_count > PeerPushPackedBroadcastPacket::kMaxTotalWords - running_words)
+                {
+                    packable = false;
+                    break;
+                }
+                packet.fields[packet.field_count++] = PeerPushPackedBroadcastField{
+                    .send_ptr = send_buf,
+                    .recv_ptr = sideband.recv_buffer,
+                    .offset_words = static_cast<std::uint32_t>(running_words),
+                    .words = static_cast<std::uint32_t>(sideband.element_count),
+                };
+                running_words += sideband.element_count;
+            }
+            if (packable && running_words > 0u)
+            {
+                packet.total_words = static_cast<std::uint32_t>(running_words);
+                if (!backend_impl_->broadcastPackedSingleDeviceOnStream(
+                        packet, shared_root, device_index, producer_stream))
+                    return fail_backend(sidebands.front(), "packed broadcast sideband");
+                for (const auto &sideband : sidebands)
+                    record_sideband_runtime(sideband, "broadcastPackedSingleDeviceOnStream");
+                return true;
+            }
+        }
 
         for (const auto &sideband : sidebands)
         {
@@ -3079,6 +3487,262 @@ namespace llaminar2
         return true;
     }
 
+    bool LocalTPContext::broadcastFP32ViaFP16OnStream(
+        const void *root_send,
+        void *local_recv,
+        size_t count,
+        int root_device_index,
+        int device_index,
+        void *producer_stream,
+        const std::string &stage_name)
+    {
+        if (!root_send || !local_recv || count == 0)
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: invalid buffer/count"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            return false;
+        }
+        if (!producer_stream)
+        {
+            throw std::invalid_argument(
+                "LocalTPContext::broadcastFP32ViaFP16OnStream requires a non-null GPU stream");
+        }
+        if (device_index < 0 || device_index >= degree() ||
+            root_device_index < 0 || root_device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: invalid participant/root"
+                      << " device_index=" << device_index
+                      << " root_device_index=" << root_device_index
+                      << " degree=" << degree()
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            return false;
+        }
+        if (degree() <= 1 || !backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL &&
+             backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess() ||
+            !backend_impl_->supportsBroadcastSingleDeviceOnStream())
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: homogeneous native broadcast is unavailable"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                      << " backend=" << collectiveBackendTypeToString(backend_)
+                      << " degree=" << degree());
+            return false;
+        }
+
+        if (backend_impl_->supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() &&
+            (reinterpret_cast<std::uintptr_t>(root_send) % alignof(float) == 0u) &&
+            (reinterpret_cast<std::uintptr_t>(local_recv) % alignof(float) == 0u))
+        {
+            if (!backend_impl_->broadcastFP32ViaFP16SingleDeviceOnStream(
+                    root_send,
+                    local_recv,
+                    count,
+                    root_device_index,
+                    device_index,
+                    producer_stream))
+            {
+                LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: fused peer-push broadcast failed"
+                          << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                          << " backend_error=" << backend_impl_->lastError());
+                requestAbort();
+                return false;
+            }
+            recordLocalTPRuntimeRawRootedCollective(
+                device_group_,
+                backend_,
+                devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+                stage_name,
+                static_cast<size_t>(degree()),
+                device_index,
+                root_device_index,
+                count,
+                CollectiveDataType::FLOAT16,
+                "broadcast_fp32_via_fp16_peer_push",
+                isGraphCaptureActive());
+            return true;
+        }
+
+        // Non-P2P GPU path: borrow pre-admitted FP16 transport scratch and apply
+        // identical FP32 -> FP16 -> FP32 rounding on BOTH root and non-root ranks.
+        void *const fp16_buf = requireReservedFp16Scratch(
+            device_index,
+            count,
+            stage_name,
+            "LocalTPContext::broadcastFP32ViaFP16OnStream");
+        const int ordinal = devices_[static_cast<size_t>(device_index)].device_ordinal;
+        if (device_index == root_device_index)
+        {
+            bool cast_ok = false;
+#ifdef HAVE_CUDA
+            if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::CUDA)
+            {
+                cast_ok = (cudaCastFP32ToFP16(
+                    static_cast<const float *>(root_send), fp16_buf,
+                    count, ordinal, static_cast<cudaStream_t>(producer_stream)) == 0);
+            }
+#endif
+#ifdef HAVE_ROCM
+            if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::ROCm)
+            {
+                cast_ok = (rocmCastFP32ToFP16(
+                    static_cast<const float *>(root_send), fp16_buf,
+                    count, ordinal, producer_stream) == 0);
+            }
+#endif
+            if (!cast_ok)
+            {
+                LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: FP32->FP16 cast failed"
+                          << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+                requestAbort();
+                return false;
+            }
+        }
+        if (!backend_impl_->broadcastSingleDeviceOnStream(
+                fp16_buf,
+                fp16_buf,
+                count,
+                CollectiveDataType::FLOAT16,
+                root_device_index,
+                device_index,
+                producer_stream))
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: native FP16 broadcast failed"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name)
+                      << " backend_error=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        bool back_ok = false;
+#ifdef HAVE_CUDA
+        if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::CUDA)
+        {
+            back_ok = (cudaCastFP16ToFP32(
+                fp16_buf, static_cast<float *>(local_recv),
+                count, ordinal, static_cast<cudaStream_t>(producer_stream)) == 0);
+        }
+#endif
+#ifdef HAVE_ROCM
+        if (devices_[static_cast<size_t>(device_index)].device_type == DeviceType::ROCm)
+        {
+            back_ok = (rocmCastFP16ToFP32(
+                fp16_buf, static_cast<float *>(local_recv),
+                count, ordinal, producer_stream) == 0);
+        }
+#endif
+        if (!back_ok)
+        {
+            LOG_ERROR("LocalTPContext::broadcastFP32ViaFP16OnStream: FP16->FP32 cast failed"
+                      << " stage=" << (stage_name.empty() ? "(none)" : stage_name));
+            requestAbort();
+            return false;
+        }
+        recordLocalTPRuntimeRawRootedCollective(
+            device_group_,
+            backend_,
+            devices_[static_cast<size_t>(device_index)].toLocalDeviceId(),
+            stage_name,
+            static_cast<size_t>(degree()),
+            device_index,
+            root_device_index,
+            count,
+            CollectiveDataType::FLOAT16,
+            "broadcast_fp32_via_fp16_scratch",
+            isGraphCaptureActive());
+        return true;
+    }
+
+    bool LocalTPContext::supportsPeerPushRowShardedOnStream() const noexcept
+    {
+        return degree() >= 2 && backend_initialized_ && backend_impl_ &&
+               (backend_ == CollectiveBackendType::NCCL || backend_ == CollectiveBackendType::RCCL) &&
+               backend_impl_->isMultiGpuSingleProcess() &&
+               backend_impl_->supportsPeerPushRowShardedSingleDeviceOnStream();
+    }
+
+    bool LocalTPContext::exportPeerPushBinding(int device_index, PeerPushBinding &out_binding) const noexcept
+    {
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+            return false;
+        return backend_impl_->exportPeerPushBinding(device_index, out_binding);
+    }
+
+    bool LocalTPContext::peerPushReduceScatterRowsOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns, bool via_fp16,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushReduceScatterRowsOnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushReduceScatterRowsOnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushReduceScatterRowsSingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, via_fp16, device_index, producer_stream,
+                payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushReduceScatterRowsOnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
+    bool LocalTPContext::peerPushAllGatherRowsFP32OnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushAllGatherRowsFP32OnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushAllGatherRowsFP32OnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushAllGatherRowsFP32SingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, device_index, producer_stream,
+                payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushAllGatherRowsFP32OnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
+    bool LocalTPContext::peerPushBroadcastLastRowFP32OnStream(
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        int device_index, void *producer_stream, const std::string &stage_name,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+        if (!producer_stream)
+            throw std::invalid_argument("LocalTPContext::peerPushBroadcastLastRowFP32OnStream requires a non-null GPU stream");
+        if (!supportsPeerPushRowShardedOnStream() || device_index < 0 || device_index >= degree())
+        {
+            LOG_ERROR("LocalTPContext::peerPushBroadcastLastRowFP32OnStream unavailable stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+                trunk_shard, trunk_row0, trunk_cols, gates_shard, gates_row0, gate_cols,
+                live_rows, rows, device_index, producer_stream, payload_bytes, metadata_bytes))
+        {
+            LOG_ERROR("LocalTPContext::peerPushBroadcastLastRowFP32OnStream failed stage=" << stage_name
+                      << " err=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
     bool LocalTPContext::allgatherRawOnStream(
         const void *local_send,
         void *full_recv,
@@ -3187,6 +3851,193 @@ namespace llaminar2
             send_count,
             dtype,
             isGraphCaptureActive());
+        return true;
+    }
+
+    /** @copydoc ILocalTPContext::signalNativeCompletionAbort */
+    bool LocalTPContext::signalNativeCompletionAbort()
+    {
+        if (!backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess()) return false;
+        // Close future host admissions without destroying native graph borrowers.
+        requestAbort();
+        return backend_impl_->signalNativeCompletionAbort();
+    }
+
+    /** @copydoc ILocalTPContext::nativeCompletionAuthority */
+    NativeCompletionAuthority LocalTPContext::nativeCompletionAuthority(int participant)
+    {
+        if (abort_requested_.load(std::memory_order_acquire) || participant < 0 || participant >= degree() || !backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess())
+            throw std::logic_error("Native completion requires the original initialized local communicator participant");
+        auto original = backend_impl_->nativeCompletionAuthority(participant);
+        if (!original.valid())
+            throw std::logic_error("Native library cannot provide original completed-byte authority");
+        return original;
+    }
+
+    /** @copydoc ILocalTPContext::nativeTransferBytesOnStream */
+    bool LocalTPContext::nativeTransferBytesOnStream(void* payload,const NativeCollectiveBytes& bytes, NativeByteEdge edge, int participant, void* stream,
+        const std::string& stage_name)
+    {
+        if (abort_requested_.load(std::memory_order_acquire) || !payload || reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
+            (!edge.contains(degree(),participant) || !bytes.participantValid(degree(), participant, edge.producer())) ||
+            !backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess())
+        {
+            LOG_ERROR("LocalTP addressed bytes rejected its original native operands stage=" << stage_name);
+            return false;
+        }
+        const auto result = backend_impl_->nativeTransferBytesOnStream(payload, bytes, edge, participant, stream);
+        if (!result)
+        {
+            LOG_ERROR("LocalTP addressed bytes failed stage=" << stage_name
+                << " backend_error=" << result.message());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
+    /** @copydoc ILocalTPContext::nativeBroadcastBytesOnStream */
+    bool LocalTPContext::nativeBroadcastBytesOnStream(const void* send, void* receive,
+        const NativeCollectiveBytes& bytes, int root, int participant, void* stream,
+        const std::string& stage_name)
+    {
+        if (abort_requested_.load(std::memory_order_acquire) || !send || !receive || reinterpret_cast<std::uintptr_t>(stream) <= 2 ||
+            !bytes.participantValid(degree(), participant, root) ||
+            !backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess())
+        {
+            LOG_ERROR("LocalTP byte Broadcast rejected its original native operands stage=" << stage_name);
+            return false;
+        }
+        const auto result = backend_impl_->nativeBroadcastBytesOnStream(send, receive, bytes, root, participant, stream);
+        if (!result)
+        {
+            LOG_ERROR("LocalTP byte Broadcast failed stage=" << stage_name
+                << " backend_error=" << result.message());
+            requestAbort();
+            return false;
+        }
+        return true;
+    }
+
+    bool LocalTPContext::hasRankOrderedPeerPush() const noexcept
+    { return backend_impl_ && backend_impl_->hasRankOrderedPeerPush(); }
+
+    std::vector<RankOrderedNativeResources> LocalTPContext::rankOrderedResources() const
+    { return backend_impl_ ? backend_impl_->rankOrderedResources() : std::vector<RankOrderedNativeResources>{}; }
+
+    bool LocalTPContext::rankOrderedFP32OnStream(const void *send, void *banks, void *output,
+        const NativeCollectiveRows &rows, int participant, void *stream, const std::string &stage_name)
+    {
+        if (!backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::RCCL && backend_ != CollectiveBackendType::NCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess() || !banks ||
+            !nativeCollectiveRowsValid(NativeRowCollective::AllReduce, send, output, rows,
+                CollectiveDataType::FLOAT32, CollectiveOp::ALLREDUCE_SUM, degree(), participant, stream))
+            return false;
+        if (!backend_impl_->rankOrderedFP32OnStream(send, banks, output, rows, participant, stream))
+        {
+            LOG_ERROR("Native rank-ordered reduction failed stage=" << stage_name);
+            requestAbort();
+            return false;
+        }
+        PerfStatsCollector::addCounter("tp_rank_ordered_native", "recorded_calls", 1.0, {},
+            devices_[static_cast<size_t>(participant)].toLocalDeviceId().toString(),
+            {{"stage", stage_name}, {"capacity_rows", std::to_string(rows.rows().capacity())},
+             {"elements_per_row", std::to_string(rows.elementsPerRow())},
+             {"extent", rows.rows().countOwner() ? "device_prefix" : "fixed_rows"},
+             {"graph_capture", isGraphCaptureActive() ? "true" : "false"}});
+        return true;
+    }
+
+    bool LocalTPContext::nativeRowsOnStream(
+        NativeRowCollective operation, const void *send, void *receive,
+        const NativeCollectiveRows &rows, CollectiveDataType dtype,
+        CollectiveOp reduction, int participant, void *stream,
+        const std::string &stage_name, unsigned long long *payload_bytes)
+    {
+        if (!nativeCollectiveRowsValid(operation, send, receive, rows, dtype, reduction,
+                degree(), participant, stream) || !backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess())
+        {
+            LOG_ERROR("LocalTP live-row collective rejected its native buffer/stream contract stage=" << stage_name);
+            return false;
+        }
+        if (!backend_impl_->nativeRowsOnStream(operation, send, receive, rows, dtype,
+                reduction, participant, stream, payload_bytes))
+        {
+            LOG_ERROR("LocalTP live-row collective enqueue failed stage=" << stage_name
+                      << " backend_error=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        if (PerfStatsCollector::isDomainEnabled("tp_live_rows_runtime"))
+        {
+            // A captured capacity is never reported as actual communicated
+            // bytes. Passive device receipts prove traffic in focused tests.
+            const char *kind = operation == NativeRowCollective::AllGather ? "allgather" :
+                operation == NativeRowCollective::AllReduce ? "allreduce" : "reduce_scatter";
+            PerfStatsCollector::Tags tags{{"stage", stage_name}, {"operation", kind},
+                {"backend", collectiveBackendTypeToString(backend_)}, {"scope", "rank_local"},
+                {"extent", rows.rows().countOwner() ? "device_prefix" : "fixed_rows"},
+                {"capacity_rows", std::to_string(rows.rows().capacity())},
+                {"elements_per_row", std::to_string(rows.elementsPerRow())},
+                {"dtype", collectiveDataTypeName(dtype)}, {"participant", std::to_string(participant)},
+                {"graph_capture", isGraphCaptureActive() ? "true" : "false"}};
+            PerfStatsCollector::addCounter("tp_live_rows_runtime", "calls", 1.0, {},
+                devices_[static_cast<size_t>(participant)].toLocalDeviceId().toString(), std::move(tags));
+        }
+        return true;
+    }
+
+    bool LocalTPContext::reduceScatterRawOnStream(
+        const void *rank_major_send, void *local_receive, size_t receive_count,
+        CollectiveDataType dtype, int device_index, void *producer_stream,
+        const std::string &stage_name)
+    {
+        if (!nativeReduceScatterBuffersValid(rank_major_send, local_receive,
+                receive_count, dtype, degree(), device_index, producer_stream) ||
+            !backend_initialized_ || !backend_impl_ ||
+            (backend_ != CollectiveBackendType::NCCL && backend_ != CollectiveBackendType::RCCL) ||
+            !backend_impl_->isMultiGpuSingleProcess())
+        {
+            LOG_ERROR("LocalTP native reduce-scatter requires a complete, disjoint exact-stream contract"
+                      << " stage=" << stage_name << " participant=" << device_index
+                      << " degree=" << degree());
+            return false;
+        }
+        // The caller's graph stream orders the producer and consumer. Never
+        // replace this with allreduce/copy or the coordinator's private stream.
+        if (!backend_impl_->reduceScatterSingleDeviceOnStream(rank_major_send,
+                local_receive, receive_count, dtype, device_index, producer_stream))
+        {
+            LOG_ERROR("LocalTP native reduce-scatter failed stage=" << stage_name
+                      << " backend_error=" << backend_impl_->lastError());
+            requestAbort();
+            return false;
+        }
+        if (PerfStatsCollector::isDomainEnabled("tp_reduce_scatter_runtime"))
+        {
+            const auto receive_bytes = receive_count * collectiveDataTypeBytes(dtype);
+            PerfStatsCollector::Tags tags{
+                {"stage", stage_name}, {"backend", collectiveBackendTypeToString(backend_)},
+                {"scope", "rank_local"}, {"path", "native_on_stream"},
+                {"degree", std::to_string(degree())}, {"participant", std::to_string(device_index)},
+                {"dtype", collectiveDataTypeName(dtype)},
+                {"send_bytes", std::to_string(receive_bytes * degree())},
+                {"receive_bytes", std::to_string(receive_bytes)},
+                {"graph_capture", isGraphCaptureActive() ? "true" : "false"}};
+            PerfStatsCollector::addCounter("tp_reduce_scatter_runtime", "calls", 1.0, {},
+                devices_[static_cast<size_t>(device_index)].toLocalDeviceId().toString(), std::move(tags));
+        }
         return true;
     }
 
@@ -3556,7 +4407,9 @@ namespace llaminar2
                                                            void *stream,
                                                            const std::string &stage_name,
                                                            const std::string &precision,
-                                                           const std::vector<LocalTPCollectiveSidebandBuffer> *sidebands)
+                                                           const std::vector<LocalTPCollectiveSidebandBuffer> *sidebands,
+                                                           const NativeCollectiveRows *live_rows,
+                                                           bool fused_fp32_via_fp16)
     {
         if (degree() <= 1)
             return true;
@@ -3582,6 +4435,14 @@ namespace llaminar2
             return false;
         }
 
+        if (live_rows && (live_rows->bankElements() != effective_count ||
+            !nativeCollectiveRowsValid(NativeRowCollective::AllReduce, buffer, buffer,
+                *live_rows, dtype, CollectiveOp::ALLREDUCE_SUM, degree(), device_index, stream)))
+        {
+            requestAbort();
+            throw std::invalid_argument("Grouped native allreduce has invalid live row geometry");
+        }
+
         std::unique_lock<std::mutex> lock(grouped_onstream_allreduce_mutex_);
         if (abort_requested_.load(std::memory_order_acquire))
             return false;
@@ -3598,8 +4459,10 @@ namespace llaminar2
             grouped_onstream_allreduce_precision_.clear();
             grouped_onstream_allreduce_buffers_.clear();
             grouped_onstream_allreduce_streams_.clear();
+            grouped_onstream_allreduce_rows_.clear();
             grouped_onstream_allreduce_seen_.clear();
             grouped_onstream_allreduce_graph_capture_active_ = false;
+            grouped_onstream_allreduce_fused_fp32_via_fp16_ = false;
             grouped_onstream_allreduce_sideband_count_ = 0;
             grouped_onstream_allreduce_reference_sidebands_.clear();
             grouped_onstream_allreduce_sidebands_.clear();
@@ -3666,8 +4529,11 @@ namespace llaminar2
             grouped_onstream_allreduce_error_.clear();
             grouped_onstream_allreduce_buffers_.assign(static_cast<size_t>(degree()), nullptr);
             grouped_onstream_allreduce_streams_.assign(static_cast<size_t>(degree()), nullptr);
+            if (live_rows)
+                grouped_onstream_allreduce_rows_.assign(static_cast<size_t>(degree()), *live_rows);
             grouped_onstream_allreduce_seen_.assign(static_cast<size_t>(degree()), false);
             grouped_onstream_allreduce_graph_capture_active_ = graph_capture_active;
+            grouped_onstream_allreduce_fused_fp32_via_fp16_ = fused_fp32_via_fp16;
             grouped_onstream_allreduce_sideband_count_ = sideband_count;
             grouped_onstream_allreduce_reference_sidebands_ =
                 sidebands ? *sidebands : std::vector<LocalTPCollectiveSidebandBuffer>{};
@@ -3677,6 +4543,17 @@ namespace llaminar2
         }
         else
         {
+            const bool expected_live = !grouped_onstream_allreduce_rows_.empty();
+            if (expected_live != (live_rows != nullptr) ||
+                (live_rows &&
+                 (grouped_onstream_allreduce_rows_.front().rows().capacity() != live_rows->rows().capacity() ||
+                  grouped_onstream_allreduce_rows_.front().elementsPerRow() != live_rows->elementsPerRow() ||
+                  (grouped_onstream_allreduce_rows_.front().rows().countOwner() != nullptr) !=
+                      (live_rows->rows().countOwner() != nullptr))))
+            {
+                fail_generation("live row geometry mismatch stage=" + stage_name);
+                return false;
+            }
             if (grouped_onstream_allreduce_stage_ != stage_name)
             {
                 fail_generation("stage mismatch expected=" +
@@ -3748,6 +4625,8 @@ namespace llaminar2
         grouped_onstream_allreduce_seen_[static_cast<size_t>(device_index)] = true;
         grouped_onstream_allreduce_buffers_[static_cast<size_t>(device_index)] = buffer;
         grouped_onstream_allreduce_streams_[static_cast<size_t>(device_index)] = stream;
+        if (live_rows)
+            grouped_onstream_allreduce_rows_[static_cast<size_t>(device_index)] = *live_rows;
         if (sideband_count > 0)
             grouped_onstream_allreduce_sidebands_[static_cast<size_t>(device_index)] = *sidebands;
 
@@ -3830,14 +4709,22 @@ namespace llaminar2
                     grouped_onstream_allreduce_ready_ &&
                     grouped_onstream_allreduce_result_ &&
                     !abort_requested_.load(std::memory_order_acquire);
+                const bool use_fused_fp16 = grouped_onstream_allreduce_fused_fp32_via_fp16_;
                 lock.unlock();
 
                 bool enqueue_ok = false;
                 if (ready_to_enqueue && backend_impl_)
                 {
-                    enqueue_ok = backend_impl_->allreduceSingleDeviceOnStream(
-                        buffer, effective_count, dtype, CollectiveOp::ALLREDUCE_SUM,
-                        device_index, stream);
+                    enqueue_ok = use_fused_fp16
+                        ? backend_impl_->allreduceFP32ViaFP16SingleDeviceOnStream(
+                            buffer, effective_count, live_rows, device_index, stream)
+                        : (live_rows
+                            ? backend_impl_->nativeRowsOnStream(NativeRowCollective::AllReduce,
+                                buffer, buffer, *live_rows, dtype, CollectiveOp::ALLREDUCE_SUM,
+                                device_index, stream)
+                            : backend_impl_->allreduceSingleDeviceOnStream(
+                                buffer, effective_count, dtype, CollectiveOp::ALLREDUCE_SUM,
+                                device_index, stream));
                 }
 
                 lock.lock();
@@ -4012,7 +4899,7 @@ namespace llaminar2
                         dtype,
                         CollectiveOp::ALLREDUCE_SUM,
                         backend_sidebands,
-                        grouped_onstream_allreduce_streams_);
+                        grouped_onstream_allreduce_streams_, grouped_onstream_allreduce_rows_);
                 grouped_onstream_allreduce_result_ = enqueue_ok;
                 grouped_onstream_allreduce_ready_ = true;
                 if (!enqueue_ok)
@@ -4052,12 +4939,18 @@ namespace llaminar2
                     return false;
                 }
 
-                const bool enqueue_ok = backend_impl_->allreduceMultiOnStreams(
-                    grouped_onstream_allreduce_buffers_,
-                    effective_count,
-                    dtype,
-                    CollectiveOp::ALLREDUCE_SUM,
-                    grouped_onstream_allreduce_streams_);
+                const bool enqueue_ok = grouped_onstream_allreduce_fused_fp32_via_fp16_
+                    ? backend_impl_->allreduceFP32ViaFP16MultiOnStreams(
+                        grouped_onstream_allreduce_buffers_, effective_count,
+                        grouped_onstream_allreduce_streams_, grouped_onstream_allreduce_rows_)
+                    : (live_rows
+                        ? backend_impl_->allreduceWithSidebandsMultiOnStreams(
+                            grouped_onstream_allreduce_buffers_, effective_count, dtype,
+                            CollectiveOp::ALLREDUCE_SUM, backend_sidebands,
+                            grouped_onstream_allreduce_streams_, grouped_onstream_allreduce_rows_)
+                        : backend_impl_->allreduceMultiOnStreams(
+                            grouped_onstream_allreduce_buffers_, effective_count, dtype,
+                            CollectiveOp::ALLREDUCE_SUM, grouped_onstream_allreduce_streams_));
                 grouped_onstream_allreduce_result_ = enqueue_ok;
                 grouped_onstream_allreduce_ready_ = true;
                 if (!enqueue_ok)
@@ -4083,12 +4976,18 @@ namespace llaminar2
 
             grouped_onstream_allreduce_result_ = true;
             grouped_onstream_allreduce_ready_ = true;
+            const bool use_fused_fp16 = grouped_onstream_allreduce_fused_fp32_via_fp16_;
             grouped_onstream_allreduce_cv_.notify_all();
             lock.unlock();
 
-            const bool enqueue_ok = backend_impl_->allreduceSingleDeviceOnStream(
-                buffer, effective_count, dtype, CollectiveOp::ALLREDUCE_SUM,
-                device_index, stream);
+            const bool enqueue_ok = use_fused_fp16
+                ? backend_impl_->allreduceFP32ViaFP16SingleDeviceOnStream(
+                    buffer, effective_count, live_rows, device_index, stream)
+                : (live_rows
+                    ? backend_impl_->nativeRowsOnStream(NativeRowCollective::AllReduce,
+                        buffer, buffer, *live_rows, dtype, CollectiveOp::ALLREDUCE_SUM, device_index, stream)
+                    : backend_impl_->allreduceSingleDeviceOnStream(
+                        buffer, effective_count, dtype, CollectiveOp::ALLREDUCE_SUM, device_index, stream));
 
             lock.lock();
             if (!enqueue_ok)
@@ -4153,20 +5052,26 @@ namespace llaminar2
         else
         {
             success =
-                grouped_onstream_allreduce_sideband_count_ > 0
-                    ? backend_impl_->allreduceWithSidebandsMultiOnStreams(
+                (grouped_onstream_allreduce_fused_fp32_via_fp16_ && grouped_onstream_allreduce_sideband_count_ == 0)
+                    ? backend_impl_->allreduceFP32ViaFP16MultiOnStreams(
                           grouped_onstream_allreduce_buffers_,
                           effective_count,
-                          dtype,
-                          CollectiveOp::ALLREDUCE_SUM,
-                          backend_sidebands,
-                          grouped_onstream_allreduce_streams_)
-                    : backend_impl_->allreduceMultiOnStreams(
-                          grouped_onstream_allreduce_buffers_,
-                          effective_count,
-                          dtype,
-                          CollectiveOp::ALLREDUCE_SUM,
-                          grouped_onstream_allreduce_streams_);
+                          grouped_onstream_allreduce_streams_,
+                          grouped_onstream_allreduce_rows_)
+                    : (grouped_onstream_allreduce_sideband_count_ > 0 || live_rows
+                        ? backend_impl_->allreduceWithSidebandsMultiOnStreams(
+                              grouped_onstream_allreduce_buffers_,
+                              effective_count,
+                              dtype,
+                              CollectiveOp::ALLREDUCE_SUM,
+                              backend_sidebands,
+                              grouped_onstream_allreduce_streams_, grouped_onstream_allreduce_rows_)
+                        : backend_impl_->allreduceMultiOnStreams(
+                              grouped_onstream_allreduce_buffers_,
+                              effective_count,
+                              dtype,
+                              CollectiveOp::ALLREDUCE_SUM,
+                              grouped_onstream_allreduce_streams_));
         }
 
         grouped_onstream_allreduce_result_ = success;
@@ -4612,7 +5517,7 @@ namespace llaminar2
     // Backend Initialization and Helper Methods
     // =========================================================================
 
-    bool LocalTPContext::initializeBackend()
+    bool LocalTPContext::initializeBackend(RankOrderedQuotePolicy peer_quote)
     {
         // Build device group from devices_
         DeviceGroupBuilder builder;
@@ -4633,7 +5538,7 @@ namespace llaminar2
         case CollectiveBackendType::NCCL:
 #ifdef HAVE_CUDA
             LOG_DEBUG("LocalTPContext: Creating NCCL backend");
-            backend_impl_ = std::make_unique<NCCLBackend>();
+            backend_impl_ = std::make_unique<NCCLBackend>(nullptr, peer_quote);
 #else
             LOG_WARN("LocalTPContext: NCCL requested but CUDA not available, falling back to HOST");
             backend_impl_ = std::make_unique<HostBackend>();
@@ -4643,7 +5548,7 @@ namespace llaminar2
         case CollectiveBackendType::RCCL:
 #ifdef HAVE_ROCM
             LOG_DEBUG("LocalTPContext: Creating RCCL backend");
-            backend_impl_ = std::make_unique<RCCLBackend>();
+            backend_impl_ = std::make_unique<RCCLBackend>(nullptr, peer_quote);
 #else
             LOG_WARN("LocalTPContext: RCCL requested but ROCm not available, falling back to HOST");
             backend_impl_ = std::make_unique<HostBackend>();
@@ -5165,8 +6070,21 @@ namespace llaminar2
                       << " bytes=" << backend_payload_capacity_bytes);
             return false;
         }
-        return reserveFp16ScratchElements(
-            fp16_scratch_elements, memory_authority);
+        if (!reserveFp16ScratchElements(fp16_scratch_elements, memory_authority)) return false;
+        if (!backend_impl_->rankOrderedResources().empty())
+            return backend_impl_->prepareRankOrderedResources(memory_authority);
+        return true;
+    }
+
+    void LocalTPContext::installDeviceCountedAllGather(std::shared_ptr<DeviceCountedAllGather> fabric)
+    {
+        if (isGraphCaptureActive() || counted_allgather_ || !fabric || fabric->devices().size() != devices_.size())
+            throw std::logic_error("LocalTP counted fabric requires one complete setup-time installation");
+        for (std::size_t i = 0; i < devices_.size(); ++i)
+            if (fabric->devices()[i] != devices_[i].toLocalDeviceId())
+                throw std::invalid_argument("LocalTP counted fabric membership differs from its communicator");
+        fabric->requireOriginalContext(*this);
+        counted_allgather_ = std::move(fabric);
     }
 
     // =========================================================================
@@ -5176,12 +6094,12 @@ namespace llaminar2
     std::unique_ptr<ILocalTPContext> createLocalTPContext(
         std::vector<GlobalDeviceAddress> devices,
         std::vector<float> weights,
-        CollectiveBackendType backend)
+        CollectiveBackendType backend, RankOrderedQuotePolicy peer_quote)
     {
         return std::make_unique<LocalTPContext>(
             std::move(devices),
             std::move(weights),
-            backend);
+            backend, peer_quote);
     }
 
 } // namespace llaminar2

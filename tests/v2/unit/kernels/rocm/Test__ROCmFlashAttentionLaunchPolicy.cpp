@@ -4,21 +4,27 @@
  *
  * The suite covers released Qwen dense and MoE attention geometries, equal TP
  * shards through TP8, unseen positive M values, and K/V capacities through the
- * 256K context regime. It performs no HIP runtime call or accelerator work.
+ * 256K context regime. Register-score admission also proves exact native-format,
+ * visibility, LDS and workspace identity. No HIP runtime or accelerator is used.
+ * Adaptive Q/K replay covers published threshold, reset and storage boundaries.
+ * Automatic admission independently excludes every unmeasured immutable field.
  */
 
 #include <gtest/gtest.h>
 
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
+#include "kernels/rocm/attention/ROCmFlashAttentionQK.h"
 
 #include <array>
 #include <cstddef>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace
 {
+    namespace policy = llaminar2::rocm::fa2_policy;
     using llaminar2::attention::AttentionPrefillParallelAxis;
     using llaminar2::rocm::fa2_policy::ROCmFA2PrefillParallelGeometry;
     using llaminar2::rocm::fa2_policy::ROCmFA2PrefillPhysicalMode;
@@ -31,6 +37,191 @@ namespace
     using llaminar2::rocm::fa2_policy::selectROCmFA2PrefillParallelPlan;
     using llaminar2::rocm::fa2_policy::selectROCmFA2ReducerWavefronts;
     using llaminar2::rocm::fa2_policy::selectROCmFA2Tile;
+
+    /** @brief Automatic Q/K selection depends only on the measured immutable domain. */
+    TEST(ROCmFlashAttentionLaunchPolicy, AutomaticQKImmutableDomainTotality)
+    {
+        using namespace llaminar2;
+        using namespace llaminar2::rocm;
+        const auto tile = selectROCmFA2Tile(256,16384,0,ROCmFA2PrefillPhysicalMode::QuerySequence,
+            policy::ROCmFA2ScoreStorage::RegisterOwnedXorTile);
+        ASSERT_TRUE(tile.valid);
+        const attention::AttentionPrefillCaptureGeometry measured{
+            .batch_size=1,.query_rows=512,.local_query_heads=12,.head_dim=256,.kv_capacity=65536,
+            .native_kv_format=TensorType::FP16,.visibility=attention::AttentionVisibilityPolicy::CausalFullContext,
+            .visible_kv_heads=2};
+        const auto select = [&](FlashAttentionQKEngine engine, const auto &geometry, const auto &physical_tile,
+                                std::string_view isa="gfx1100",
+                                FlashAttentionQKParameterSource source=FlashAttentionQKParameterSource::DevicePublication,
+                                int direct_limit=0) {
+            return resolveFlashAttentionQKEngine(engine,isa,geometry,physical_tile,source,direct_limit);
+        };
+        for (const auto [heads,kv_heads] : std::array<std::pair<int,int>,2>{{{12,2},{8,1}}})
+        for (int rows=1; rows<=2048; ++rows)
+        {
+            auto geometry=measured;geometry.local_query_heads=heads;geometry.visible_kv_heads=kv_heads;geometry.query_rows=rows;
+            const auto actual=select(FlashAttentionQKEngine::Automatic,geometry,tile);
+            ASSERT_TRUE(actual);
+            EXPECT_EQ(*actual,rows==512 ? FlashAttentionQKEngine::ContextAdaptive : FlashAttentionQKEngine::OrderedDot2);
+        }
+        const auto excluded = [&](auto geometry, auto physical_tile, std::string_view isa="gfx1100",
+                                  FlashAttentionQKParameterSource source=FlashAttentionQKParameterSource::DevicePublication,
+                                  int direct_limit=0) {
+            EXPECT_EQ(select(FlashAttentionQKEngine::Automatic,geometry,physical_tile,isa,source,direct_limit),
+                FlashAttentionQKEngine::OrderedDot2);
+            EXPECT_FALSE(select(FlashAttentionQKEngine::ContextAdaptive,geometry,physical_tile,isa,source,direct_limit));
+            EXPECT_EQ(select(FlashAttentionQKEngine::OrderedDot2,geometry,physical_tile,isa,source,direct_limit),
+                FlashAttentionQKEngine::OrderedDot2);
+        };
+        for (int batch : {2,3,4}) { auto g=measured;g.batch_size=batch;excluded(g,tile); }
+        for (int capacity : {512,1024,65535,65537,131072}) { auto g=measured;g.kv_capacity=capacity;excluded(g,tile); }
+        for (int width : {32,64,128,192,255,257}) { auto g=measured;g.head_dim=width;excluded(g,tile); }
+        for (auto format : {TensorType::FP32,TensorType::BF16,TensorType::Q8_1})
+        { auto g=measured;g.native_kv_format=format;excluded(g,tile); }
+        for (const auto [heads,kv_heads] : std::array<std::pair<int,int>,4>{{{12,1},{8,2},{6,1},{24,4}}})
+        { auto g=measured;g.local_query_heads=heads;g.visible_kv_heads=kv_heads;excluded(g,tile); }
+        { auto g=measured;g.head_start=12;excluded(g,tile); }
+        { auto g=measured;g.replicated_gqa_n_rep=6;excluded(g,tile); }
+        { auto g=measured;g.visibility=attention::AttentionVisibilityPolicy::General;excluded(g,tile); }
+        { auto t=tile;t.schedule=ROCmFA2PrefillPhysicalMode::KeyValueContext;excluded(measured,t); }
+        { auto t=tile;t.score_storage=policy::ROCmFA2ScoreStorage::SharedMatrix;excluded(measured,t); }
+        { auto t=tile;t.query_rows=32;excluded(measured,t); }
+        { auto t=tile;t.kv_rows=32;excluded(measured,t); }
+        { auto t=tile;t.threads_per_row=4;excluded(measured,t); }
+        excluded(measured,tile,"gfx906");excluded(measured,tile,"gfx1101");
+        excluded(measured,tile,"gfx1100",FlashAttentionQKParameterSource::StaticArguments);
+        excluded(measured,tile,"gfx1100",FlashAttentionQKParameterSource::DevicePublication,1);
+        EXPECT_EQ(select(FlashAttentionQKEngine::Automatic,measured,tile,"gfx1100:xnack-"),FlashAttentionQKEngine::ContextAdaptive);
+        EXPECT_FALSE(select(static_cast<FlashAttentionQKEngine>(255),measured,tile));
+        EXPECT_FALSE(select(FlashAttentionQKEngine::WmmaFourPlane,measured,tile,"gfx906"));
+        { auto g=measured;g.query_rows=0;EXPECT_FALSE(select(FlashAttentionQKEngine::Automatic,g,tile)); }
+        { auto g=measured;g.visible_kv_heads=0;EXPECT_FALSE(select(FlashAttentionQKEngine::Automatic,g,tile)); }
+        { auto t=tile;t.valid=false;EXPECT_FALSE(select(FlashAttentionQKEngine::Automatic,measured,t)); }
+    }
+
+    /** Exact score ownership depends on admitted geometry, never live KV length. */
+    TEST(ROCmFlashAttentionLaunchPolicy, RegisterScoreNativeFormatAndVisibilityTotality)
+    {
+        for (const int batch : {-1, 0, 1, 2, 4})
+        for (const int rows : {0, 1, 2, 4, 8, 16, 31, 128, 255, 511, 512, 513, 1024, 2048, 4096, 65536, 2147483647})
+        for (const int width : {0, 64, 128, 192, 255, 256, 257})
+        for (const auto format : {llaminar2::TensorType::FP32, llaminar2::TensorType::FP16,
+                                 llaminar2::TensorType::BF16, llaminar2::TensorType::Q8_1,
+                                 llaminar2::TensorType::TQ8})
+        for (const auto visibility : {policy::ROCmFA2VisibilityPolicy::General,
+                                     policy::ROCmFA2VisibilityPolicy::CausalFullContext})
+        {
+            const auto selected = policy::selectROCmFA2QueryScoreStorage({
+                .batch_size = batch, .query_rows = rows, .head_dim = width,
+                .kv_format = format, .visibility = visibility});
+            const bool eligible = batch == 1 && rows >= 512 && width == 256 &&
+                format == llaminar2::TensorType::FP16 &&
+                visibility == policy::ROCmFA2VisibilityPolicy::CausalFullContext;
+            EXPECT_EQ(selected, eligible ? policy::ROCmFA2ScoreStorage::RegisterOwnedXorTile
+                                        : policy::ROCmFA2ScoreStorage::SharedMatrix);
+        }
+    }
+
+    /** A selected layout owns exact storage; invalid requests cannot substitute a tile. */
+    TEST(ROCmFlashAttentionLaunchPolicy, RegisterScoreExactLDSRejectsInvalidLayouts)
+    {
+        constexpr auto storage = policy::ROCmFA2ScoreStorage::RegisterOwnedXorTile;
+        constexpr auto query = ROCmFA2PrefillPhysicalMode::QuerySequence;
+        const auto tile = selectROCmFA2Tile(256, 16384, 0, query, storage);
+        ASSERT_TRUE(tile.valid);
+        EXPECT_EQ(tile.lds_bytes, 16384U);
+        EXPECT_EQ(tile.query_rows, 16);
+        EXPECT_EQ(tile.kv_rows, 16);
+        EXPECT_EQ(tile.threads_per_row, 16);
+        EXPECT_EQ(tile.score_storage, storage);
+        EXPECT_EQ(rocmFA2LDSBytes(256, 16, 16, query, storage), tile.lds_bytes);
+        EXPECT_FALSE(selectROCmFA2Tile(256, 16383, 0, query, storage).valid);
+        EXPECT_FALSE(selectROCmFA2Tile(128, 65536, 0, query, storage).valid);
+        EXPECT_FALSE(selectROCmFA2Tile(256, 65536, 32, query, storage).valid);
+        EXPECT_FALSE(selectROCmFA2Tile(256, 65536, 0,
+            ROCmFA2PrefillPhysicalMode::KeyValueContext, storage).valid);
+        EXPECT_EQ(rocmFA2LDSBytes(256, 16, 32, query, storage), 0U);
+        const auto invalid = static_cast<policy::ROCmFA2ScoreStorage>(255);
+        EXPECT_EQ(rocmFA2LDSBytes(256, 16, 16, query, invalid), 0U);
+        EXPECT_FALSE(selectROCmFA2Tile(256, 65536, 0, query, invalid).valid);
+    }
+
+    /** Explicit axes retain ownership; automatic selection uses the measured score layout. */
+    TEST(ROCmFlashAttentionLaunchPolicy, RegisterScorePlanPreservesExplicitAxisAndSelectsEconomicalAutomaticAxis)
+    {
+        for (const int heads : {1, 2, 3, 6, 8, 12, 16, 24})
+        for (const int capacity : {512, 8192, 8193, 16384, 65536, 131072, 262144})
+        for (const auto axis : {AttentionPrefillParallelAxis::QuerySequence,
+                               AttentionPrefillParallelAxis::KeyValueContext,
+                               AttentionPrefillParallelAxis::GeometrySelected})
+        {
+            ROCmFA2PrefillParallelGeometry geometry{
+                .batch_size = 1, .query_rows = 512, .local_query_heads = heads,
+                .head_dim = 256, .kv_capacity = capacity, .compute_unit_count = 60,
+                .lds_capacity_bytes = 65536, .requested_axis = axis};
+            const auto canonical = selectROCmFA2PrefillParallelPlan(geometry);
+            geometry.kv_format = llaminar2::TensorType::FP16;
+            geometry.visibility = policy::ROCmFA2VisibilityPolicy::CausalFullContext;
+            const auto selected = selectROCmFA2PrefillParallelPlan(geometry);
+            ASSERT_TRUE(canonical.valid);
+            ASSERT_TRUE(selected.valid);
+            if (axis != AttentionPrefillParallelAxis::GeometrySelected)
+                EXPECT_EQ(selected.mode, canonical.mode);
+            EXPECT_EQ(selected.query_grid_blocks, canonical.query_grid_blocks);
+            EXPECT_LE(selected.partial_output_bytes, canonical.partial_output_bytes);
+            EXPECT_LE(selected.partial_m_bytes, canonical.partial_m_bytes);
+            EXPECT_LE(selected.partial_l_bytes, canonical.partial_l_bytes);
+            if (axis == AttentionPrefillParallelAxis::GeometrySelected && heads >= 6)
+                EXPECT_FALSE(selected.usesContextParallelism());
+            if (selected.usesContextParallelism())
+            {
+                EXPECT_EQ(selected.tile.score_storage, policy::ROCmFA2ScoreStorage::SharedMatrix);
+                EXPECT_EQ(selected.tile.lds_bytes, canonical.tile.lds_bytes);
+            }
+            else
+            {
+                EXPECT_EQ(selected.tile.score_storage, policy::ROCmFA2ScoreStorage::RegisterOwnedXorTile);
+                EXPECT_EQ(selected.tile.lds_bytes, 16384U);
+                EXPECT_EQ(selected.partial_output_bytes, 0U);
+            }
+        }
+    }
+
+    /** Larger buckets cannot lose the register-score path or escape their exact family BOM. */
+    TEST(ROCmFlashAttentionLaunchPolicy, RegisterScoreLargerBucketsAndFamilyEnvelopeAreTotal)
+    {
+        for (const int heads : {1, 2, 3, 4, 6, 8, 12, 16, 24})
+        {
+            ROCmFA2PrefillParallelGeometry geometry{
+                .batch_size = 1, .query_rows = 4096, .local_query_heads = heads,
+                .head_dim = 256, .kv_capacity = 131072, .compute_unit_count = 60,
+                .requested_axis = AttentionPrefillParallelAxis::GeometrySelected,
+                .kv_format = llaminar2::TensorType::FP16,
+                .visibility = policy::ROCmFA2VisibilityPolicy::CausalFullContext};
+            const auto family = selectROCmFA2GeometrySelectedWorkspaceEnvelope(geometry);
+            ASSERT_TRUE(family.valid);
+            std::size_t maximum = 0;
+            bool query_selected = false;
+            for (int rows = 1; rows <= 4096; ++rows)
+            {
+                geometry.query_rows = rows;
+                const auto plan = selectROCmFA2PrefillParallelPlan(geometry);
+                ASSERT_TRUE(plan.valid) << rows << '/' << heads;
+                maximum = std::max(maximum, plan.partial_output_bytes);
+                EXPECT_LE(plan.partial_output_bytes, family.partial_output_bytes) << rows << '/' << heads;
+                if (rows < 512) continue;
+                if (query_selected) EXPECT_FALSE(plan.usesContextParallelism()) << rows << '/' << heads;
+                if (!plan.usesContextParallelism())
+                {
+                    query_selected = true;
+                    EXPECT_EQ(plan.tile.score_storage, policy::ROCmFA2ScoreStorage::RegisterOwnedXorTile);
+                    EXPECT_EQ(plan.tile.lds_bytes, 16384U);
+                }
+                if (heads >= 6) EXPECT_FALSE(plan.usesContextParallelism());
+            }
+            EXPECT_EQ(family.partial_output_bytes, maximum) << heads;
+        }
+    }
 
     /** One model-visible attention geometry used by the policy sweep. */
     struct QwenAttentionGeometry
@@ -77,6 +268,12 @@ namespace
             EXPECT_LE(tile.lds_bytes, kROCmFA2LDSCapacityBytes);
         }
 
+        const auto invalid_schedule = static_cast<
+            llaminar2::rocm::fa2_policy::ROCmFA2PrefillPhysicalMode>(255);
+        EXPECT_EQ(rocmFA2LDSBytes(256, 16, 16, invalid_schedule), 0U);
+        EXPECT_FALSE(selectROCmFA2Tile(
+            256, kROCmFA2LDSCapacityBytes, 0, invalid_schedule).valid);
+
         EXPECT_FALSE(selectROCmFA2Tile(0).valid);
         EXPECT_FALSE(selectROCmFA2Tile(257).valid);
         EXPECT_FALSE(selectROCmFA2Tile(128, 1).valid);
@@ -122,6 +319,7 @@ namespace
                             selectROCmFA2PrefillParallelPlan(geometry);
                         ASSERT_TRUE(plan.valid);
                         ASSERT_TRUE(plan.tile.valid);
+                        EXPECT_EQ(plan.tile.schedule, plan.mode);
                         EXPECT_GT(
                             rocmFA2QueryGridBlocks(geometry, plan.tile),
                             0);
@@ -318,7 +516,7 @@ namespace
         ASSERT_TRUE(plan.valid);
         ASSERT_TRUE(plan.usesContextParallelism());
         ASSERT_EQ(plan.max_context_partitions, 512);
-        EXPECT_EQ(plan.context_phase_block_slots, 60);
+        EXPECT_EQ(plan.context_phase_block_slots, 180);
 
         constexpr std::size_t scalar_count = 64ULL * 2ULL * 512ULL;
         EXPECT_EQ(
@@ -633,9 +831,35 @@ namespace
             .requested_axis =
                 AttentionPrefillParallelAxis::KeyValueContext,
         };
-        const auto tile = selectROCmFA2Tile(geometry.head_dim);
+        const auto tile = selectROCmFA2Tile(geometry.head_dim, kROCmFA2LDSCapacityBytes, 0,
+            llaminar2::rocm::fa2_policy::ROCmFA2PrefillPhysicalMode::KeyValueContext);
         ASSERT_TRUE(tile.valid);
-        ASSERT_GT(tile.lds_bytes, kROCmFA2LDSCapacityBytes / 2);
+        ASSERT_EQ(tile.lds_bytes, 17984U);
+        const auto query_tile = selectROCmFA2Tile(geometry.head_dim);
+        ASSERT_TRUE(query_tile.valid);
+        EXPECT_EQ(query_tile.lds_bytes, 26432U);
+        EXPECT_EQ(query_tile.query_rows, tile.query_rows);
+        EXPECT_EQ(query_tile.kv_rows, tile.kv_rows);
+        ASSERT_LE(tile.lds_bytes, kROCmFA2LDSCapacityBytes / 3);
+        ASSERT_GT(tile.lds_bytes, kROCmFA2LDSCapacityBytes / 4);
+
+        // Storage and compiled register envelopes independently cap residency.
+        // A smaller LDS budget must bound the physical grid without padding the
+        // logical task inventory, and extra LDS cannot admit a fourth group.
+        for (const int compute_units : {1, 4, 60, 120})
+        for (const int storage_groups : {1, 2, 3, 4})
+        {
+            auto constrained = geometry;
+            constrained.compute_unit_count = compute_units;
+            constrained.lds_capacity_bytes = tile.lds_bytes * storage_groups;
+            const int hardware = compute_units * (storage_groups < 3 ? storage_groups : 3);
+            for (const int slots : {1, 10, 512})
+            {
+                const auto logical = rocmFA2ContextPhaseLogicalBlocks(constrained, tile, slots);
+                EXPECT_EQ(selectROCmFA2ContextPhaseBlockSlots(constrained, tile, slots),
+                          logical < hardware ? logical : hardware);
+            }
+        }
 
         constexpr int partition_slots = 10;
         EXPECT_EQ(
@@ -649,7 +873,7 @@ namespace
                 geometry,
                 tile,
                 partition_slots),
-            60);
+            180);
         EXPECT_EQ(
             selectROCmFA2ContextPhaseBlockSlots(
                 geometry,
@@ -667,13 +891,142 @@ namespace
 
         for (const int head_dim : {64, 128, 256})
         {
-            const auto selected = selectROCmFA2Tile(head_dim);
+            const auto selected = selectROCmFA2Tile(head_dim, kROCmFA2LDSCapacityBytes, 0,
+                llaminar2::rocm::fa2_policy::ROCmFA2PrefillPhysicalMode::KeyValueContext);
             ASSERT_TRUE(selected.valid);
-            EXPECT_GT(
-                selected.lds_bytes,
-                kROCmFA2LDSCapacityBytes / 2)
-                << "head_dim=" << head_dim;
+            if (head_dim == 256)
+                EXPECT_LE(selected.lds_bytes * 3, kROCmFA2LDSCapacityBytes);
+            else
+                EXPECT_GT(selected.lds_bytes * 2, kROCmFA2LDSCapacityBytes);
+        }
+    }
+
+    /**
+     * @brief Keep every positive production query bucket within real residency.
+     *
+     * This proves the three-workgroup storage envelope while keeping small
+     * arithmetic grids never grow to a padded hardware-capacity grid. The
+     * unchanged tile width preserves the canonical softmax arithmetic order.
+     */
+    TEST(ROCmFlashAttentionLaunchPolicy, WideHeadResidencyAllQueryBucketsAndTP)
+    {
+        for (const int heads : {16, 24, 32})
+        for (const int tp : {1, 2, 4, 8})
+        for (int rows = 1; rows <= 512; ++rows)
+        for (const int capacity : {256, 257, 4096, 262144})
+        {
+            const ROCmFA2PrefillParallelGeometry geometry{
+                .batch_size = 1,
+                .query_rows = rows,
+                .local_query_heads = heads / tp,
+                .head_dim = 256,
+                .kv_capacity = capacity,
+                .compute_unit_count = 60,
+                .lds_capacity_bytes = kROCmFA2LDSCapacityBytes,
+                .requested_axis = AttentionPrefillParallelAxis::KeyValueContext,
+            };
+            const auto plan = selectROCmFA2PrefillParallelPlan(geometry);
+            ASSERT_TRUE(plan.valid);
+            ASSERT_EQ(plan.tile.query_rows, 16);
+            ASSERT_EQ(plan.tile.kv_rows, 16);
+            ASSERT_LE(plan.tile.lds_bytes * 3, kROCmFA2LDSCapacityBytes);
+            const auto logical = rocmFA2ContextPhaseLogicalBlocks(
+                geometry, plan.tile, plan.context_partition_slots);
+            ASSERT_EQ(plan.context_phase_block_slots, logical < 180 ? logical : 180);
+            ASSERT_LE(plan.context_phase_block_slots, logical);
         }
     }
 
 } // namespace
+
+/** @test Replay the device-owned adaptive threshold without inferring live work from capacity. */
+TEST(ROCmFlashAttentionLaunchPolicy, AdaptiveQKLivePrefixReplay)
+{
+    using llaminar2::rocm::useContextAdaptiveAttentionWmma;
+    constexpr std::array<std::pair<int,bool>,12> lifecycle{{{0,false},{1,false},{512,false},
+        {1023,false},{1024,true},{1025,true},{8193,true},{65536,true},{65537,false},
+        {512,false},{1024,true},{1,false}}};
+    for (const auto [live,expected] : lifecycle)
+    {
+        SCOPED_TRACE(live);
+        EXPECT_EQ(useContextAdaptiveAttentionWmma(live,65536,live-512,0,0),expected);
+        EXPECT_FALSE(useContextAdaptiveAttentionWmma(live,65536,live-511,0,0));
+        EXPECT_FALSE(useContextAdaptiveAttentionWmma(live,65536,live-512,0,65536));
+        EXPECT_FALSE(useContextAdaptiveAttentionWmma(live,65536,live-512,7,65536));
+        EXPECT_FALSE(useContextAdaptiveAttentionWmma(live,65536,live-512,7,0));
+        for (const int other_capacity : {0,1024,65535,65537,131072})
+            EXPECT_FALSE(useContextAdaptiveAttentionWmma(live,other_capacity,live-512,0,0));
+    }
+}
+
+/** @test ROCm GQA Flash-Decode subgrouping, split capacity, and CU-wave envelopes are total and BOM-zero <= 4K. */
+TEST(ROCmFlashAttentionLaunchPolicy, GQADecodeSubgroupAndSplitEnvelopeTotality)
+{
+    using namespace llaminar2::rocm::fa2_policy;
+
+    // Short-context (<= 4096) keeps the canonical 32-split BOM (0B extra workspace).
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 1, 595), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 1, 4096), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(12, 1, 4096), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 2, 4096, /*replicated_gqa_n_rep=*/12), 32);
+
+    // Long-context (> 4096) expands high-GQA low-KV-head (both local and replicated TP=4) to 128.
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 1, 4097), 128);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 1, 65536), 128);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(12, 1, 65536), 128);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(16, 2, 65536), 128);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 2, 65536, /*replicated_gqa_n_rep=*/12), 128);
+    // Low-GQA or wide-KV-head stays on 32.
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(8, 4, 65536), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(32, 8, 65536), 32);
+    EXPECT_EQ(rocmGQADecodeSplitCapacity(6, 2, 65536, /*replicated_gqa_n_rep=*/0), 32);
+
+    // Subgroup selection covers local TP, replicated TP4 (head_start=0,6,12,18), and misaligned shards.
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(6, 1), 6);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(12, 1), 12);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(8, 1), 8);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(4, 1), 4);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(3, 1), 3);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(2, 1), 2);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(8, 8), 1);
+    for (const int hs : {0, 6, 12, 18})
+    {
+        EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(6, 2, hs, 12), 6) << "head_start=" << hs;
+    }
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(6, 2, 10, 12), 2);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(5, 1, 0, 0), 1);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupWidth(6, 2, -1, 12), 1);
+
+    // Short-context envelope caps single-subgroup widths to 3 to saturate CUs; long-context uses full width.
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(6, 1, 32), 3);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(12, 1, 32), 3);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(6, 2, 32, 6, 12), 3);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(6, 1, 120), 6);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(12, 1, 120), 12);
+    EXPECT_EQ(selectROCmGQADecodeSubgroupForEnvelope(6, 2, 120, 6, 12), 6);
+
+    // CU-wave-aware split envelope: <= 4K identical to legacy; > 4K saturates exact CU waves across GPUs.
+    for (const int cus : {32, 60, 96, 110})
+    {
+        EXPECT_EQ(
+            selectROCmFlashDecodeSplitEnvelopeForGQA(cus, 4096, 6, 1, 256),
+            selectROCmLegacyFlashDecodeSplitEnvelope(cus, 4096, 6));
+        EXPECT_EQ(
+            selectROCmFlashDecodeSplitEnvelopeForGQA(cus, 65536, 6, 1, 96),
+            selectROCmLegacyFlashDecodeSplitEnvelope(cus, 65536, 6));
+    }
+    // 60-CU MI50: exact 2-WG/CU wave multiples (120 splits for 1 subgroup, 60 for 2 or 4 subgroups).
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 6, 1, 256), 120);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 12, 1, 256), 60);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 6, 2, 256, 6, 12), 120);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 12, 2, 256), 60);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 24, 2, 256), 60);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(60, 65536, 16, 4, 256), 60);
+    // 96-CU gfx1100: 1 full CU wave (96 splits for 1 subgroup; 96 for 2; 48 for 4).
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(96, 65536, 6, 1, 256), 96);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(96, 65536, 12, 2, 256), 96);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(96, 65536, 24, 2, 256), 48);
+    // 110-CU MI250X: 1 full CU wave (110 splits for 1-2 subgroups; 55 for 4).
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(110, 65536, 6, 1, 256), 110);
+    EXPECT_EQ(selectROCmFlashDecodeSplitEnvelopeForGQA(110, 65536, 24, 2, 256), 55);
+}

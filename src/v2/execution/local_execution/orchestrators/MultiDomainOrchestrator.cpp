@@ -200,6 +200,16 @@ namespace llaminar2
         return !inner_runner_ || inner_runner_->purgePrefixCache();
     }
 
+    bool MultiDomainOrchestrator::admitSparseQueryExecutionProgram(const DeviceGenerationAdmissionRequest &request)
+    {
+        return initialized_ && inner_runner_ && inner_runner_->admitSparseQueryExecutionProgram(request);
+    }
+
+    void MultiDomainOrchestrator::endSparseQueryExecutionProgram() noexcept
+    {
+        if (inner_runner_) inner_runner_->endSparseQueryExecutionProgram();
+    }
+
     int MultiDomainOrchestrator::get_position() const
     {
         if (!initialized_)
@@ -328,6 +338,17 @@ namespace llaminar2
         }
 
         return info;
+    }
+
+    PrefixCacheTelemetrySources MultiDomainOrchestrator::prefixCacheTelemetrySources() const
+    {
+        return inner_runner_ ? inner_runner_->prefixCacheTelemetrySources() : PrefixCacheTelemetrySources{};
+    }
+
+    /** @copydoc MultiDomainOrchestrator::collectPrefixCacheShutdown */
+    void MultiDomainOrchestrator::collectPrefixCacheShutdown(PrefixCacheShutdown &shutdown) const
+    {
+        if (inner_runner_) inner_runner_->collectPrefixCacheShutdown(shutdown);
     }
 
 } // namespace llaminar2

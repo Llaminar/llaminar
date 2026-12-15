@@ -3,7 +3,18 @@
  * @brief Captured ROCm FA2 query/context policy and launch-geometry tournament.
  *
  * This benchmark measures the two byte-equivalent ROCm FlashAttention prefill
- * schedules through the same native wrappers used by production. Query-sequence
+ * schedules through the same native wrappers used by production. Fixed-query
+ * scaling records the actual default score owner and native graph resources
+ * as retained history grows and shrinks without recapture. The FP16 fixtures
+ * share CUDA's deterministic input bytes and verify every automatic output
+ * outside timing against canonical bytes after poisoned retained replay.
+ * A native gfx1100 paired experiment retains the same fixed query bucket and
+ * complete device-count producer graph while comparing ordered Dot2 and
+ * four-plane WMMA QK through growing and reset K/V spans. Its context oracle
+ * independently exercises the guarded producer and ordered summary reducer.
+ * Q/K pairs use retained singleton timeline events inside complete transaction
+ * batches; host graph submission gaps do not enter those intervals.
+ * Query-sequence
  * execution gives one workgroup a complete K/V scan. K/V-context execution
  * gives a bounded persistent grid canonical 256-key partitions and then merges
  * those summaries in ascending key order on device.
@@ -28,10 +39,18 @@
 
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
+#include <rocprofiler-sdk-roctx/roctx.h>
+#include "backends/rocm/ROCmHardwareMetadata.h"
+#include "backends/rocm/HIPGraphCapture.h"
 #endif
 
 #include "kernels/attention/AttentionDeviceParams.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
+#include "kernels/rocm/attention/ROCmFlashAttentionKernelT.h"
+#include "kernels/rocm/attention/ROCmFlashAttentionQK.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "tensors/GpuTensorView.h"
 
 #include <algorithm>
 #include <array>
@@ -39,10 +58,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -357,6 +380,7 @@ namespace
         double median_us = 0.0;
         int replays_per_sample = 0;
         std::size_t graph_nodes = 0;
+        std::array<double, 3> samples_us{}; ///< Unsorted native-event samples, retained for scaling evidence.
     };
 
     /**
@@ -376,19 +400,32 @@ namespace
             int maximum_query_rows,
             int kv_capacity,
             int compute_unit_count,
-            std::size_t lds_capacity_bytes)
+            std::size_t lds_capacity_bytes,
+            int device = 0)
             : geometry_(std::move(geometry)),
               format_(format),
               maximum_query_rows_(maximum_query_rows),
               kv_capacity_(kv_capacity),
               compute_unit_count_(compute_unit_count),
-              lds_capacity_bytes_(lds_capacity_bytes)
+              lds_capacity_bytes_(lds_capacity_bytes),
+              device_(device)
         {
             initialize();
         }
 
+        /** @brief Drain submitted work before retiring graph bindings on every test exit. */
         ~CapturedROCmFA2Benchmark()
         {
+            (void)hipSetDevice(device_);
+            // A failed terminal-event record may leave an earlier graph live.
+            // This test-only retirement boundary precedes all borrowed storage.
+            if (stream_) (void)hipStreamSynchronize(stream_);
+            for (auto &owner : default_timing_) owner.reset();
+            for (auto &fragment : default_timing_fragments_) fragment.reset();
+            default_graph_.reset();
+            default_kernel_.reset();
+            default_workspace_.reset();
+            if (d_default_live_length_) (void)hipFree(d_default_live_length_);
             context_graph_.reset();
             direct_graph_.reset();
             if (start_)
@@ -511,6 +548,378 @@ namespace
             return context_plan_;
         }
 
+
+        /**
+         * @brief Capture the production automatic bridge with device-owned KV count.
+         * @return False when exact native geometry or workspace is rejected.
+         *
+         * Native tournament controls remain separate. The focused query plan
+         * owns parameter workspace and a retained device-count producer before
+         * compute_tensor's selected attention node on every replay.
+         */
+        bool captureDefaultGraph()
+        {
+            const auto plan = policyPlan();
+            if (!ready_ || !plan.valid || plan.usesContextParallelism() ||
+                format_ != NativeKVFormat::FP16)
+            {
+                setError("default fixed-query capture requires an admitted FP16 query plan");
+                return false;
+            }
+            using namespace llaminar2;
+            const DeviceId device = DeviceId::rocm(device_);
+            WorkspaceRequirements requirements;
+            requirements.buffers.push_back({rocm::AttentionWorkspaceBuffers::DEVICE_PARAMS,
+                sizeof(attention::AttentionDeviceParams), 256, true});
+            default_workspace_ = std::make_unique<DeviceWorkspaceManager>(
+                device, requirements.total_bytes_with_alignment());
+            if (!default_workspace_->allocate(requirements))
+            {
+                setError("default attention parameter workspace allocation failed");
+                return false;
+            }
+            default_kernel_ = std::make_unique<
+                rocm::ROCmFlashAttentionKernelT<ActivationPrecision::FP32>>(device_);
+            default_kernel_->setGPUStream(stream_);
+            default_kernel_->bindWorkspace(default_workspace_.get());
+            if (!allocate(reinterpret_cast<void **>(&d_default_live_length_),
+                          sizeof(int), "default device KV count") ||
+                !publishLiveLength(current_query_rows_) ||
+                !check(hipStreamSynchronize(stream_), "default capture preparation"))
+                return false;
+            bool submitted = false;
+            hipError_t end_status = hipSuccess;
+            {
+                GraphCaptureGuard guard;
+                if (!check(hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal),
+                           "default begin capture")) return false;
+                submitted = enqueueDefaultTransaction();
+                end_status = hipStreamEndCapture(stream_, &default_graph_.graph);
+            }
+            if (!submitted || !check(end_status, "default end capture") ||
+                !check(hipGraphGetNodes(default_graph_.graph, nullptr, &default_graph_.node_count),
+                       "default graph inventory") || default_graph_.node_count != 2 ||
+                !check(hipGraphInstantiate(&default_graph_.exec, default_graph_.graph,
+                                          nullptr, nullptr, 0), "default graph instantiate"))
+            {
+                setError("default attention must capture one device producer and one query body");
+                return false;
+            }
+            return true;
+        }
+
+        /** @brief Prepare immutable one/sixteen-operation timing graphs.
+         * @return Whether actual production kernels and internal event owners match.
+         * Both batch sizes are captured once, before any live-prefix sample.
+         */
+        bool prepareDefaultTiming()
+        {
+            using namespace llaminar2;
+            if (!default_graph_.exec || default_timing_[0] || default_timing_[1])
+            {
+                setError("default timing requires one fresh prepared production graph");
+                return false;
+            }
+            hipKernelNodeParams attention{};
+            if (!defaultKernelInventory(attention)) return false;
+            const char *symbol = defaultKernelName(attention);
+            if (!symbol) { setError("production attention symbol is unavailable"); return false; }
+            const std::string attention_name(symbol);
+            for (size_t index = 0; index < default_timing_.size(); ++index)
+            {
+                const int replays = index == 0 ? 1 : 16;
+                auto &owner = default_timing_[index];
+                auto &fragment = default_timing_fragments_[index];
+                owner = std::make_unique<HIPGraphCapture>(stream_, device_);
+                fragment = owner->createOrderedTimelineFragment();
+                if (!fragment) { setError("default timing fragment creation failed"); return false; }
+                bool submitted = true;
+                {
+                    GraphCaptureGuard guard;
+                    if (!fragment->beginCapture()) { setError("default timing capture begin failed"); return false; }
+                    for (int replay = 0; replay < replays && submitted; ++replay)
+                        submitted = enqueueDefaultTransaction();
+                    if (!fragment->endCapture()) submitted = false;
+                }
+                const std::array<GPUOrderedTimelineStep,1> steps{{{
+                    .name = "complete_attention_batch", .kind = GPUOrderedTimelineStepKind::CapturedFragment,
+                    .capture = fragment.get()}}};
+                if (!submitted || fragment->nodeCount() != size_t(2 * replays) ||
+                    !owner->buildOrderedTimelineTransaction(steps, GPUOrderedTimelineInstrumentation::PerStepEvents) ||
+                    owner->nodeCount() != size_t(2 * replays + 2) ||
+                    owner->consumeOrderedTimelineTiming().state != GPUOrderedTimelineTimingState::AwaitingLaunch)
+                { setError("default timing must retain each producer/body and exactly two internal events"); return false; }
+                std::vector<GPUGraphKernelNodeInfo> kernels;
+                if (!owner->inspectKernelNodes(kernels) || kernels.size() != size_t(2 * replays))
+                { setError("default timing production inventory is incomplete"); return false; }
+                int attention_nodes = 0;
+                for (const auto &kernel : kernels)
+                {
+                    if (kernel.local_memory_bytes_per_thread != 0)
+                    { setError("default timing kernel uses scratch"); return false; }
+                    if (kernel.name.find("flash_attention_2_mi50_kernel") == std::string::npos) continue;
+                    ++attention_nodes;
+                    if (kernel.name != attention_name || kernel.block_x != attention.blockDim.x ||
+                        kernel.grid_x != attention.gridDim.x || kernel.grid_y != attention.gridDim.y ||
+                        kernel.dynamic_shared_memory_bytes != attention.sharedMemBytes)
+                    { setError("timing attention differs from the production graph"); return false; }
+                }
+                if (attention_nodes != replays || !owner->instantiate())
+                { setError("default timing graph instantiation/inventory failed"); return false; }
+            }
+            return true;
+        }
+
+        /** @brief Poison both consumers before a timing-owner replay.
+         * @return Whether poison was ordered on the exact stream outside timing.
+         */
+        bool poisonDefaultTimingState()
+        {
+            const size_t bytes = size_t(current_query_rows_) * geometry_.n_heads * geometry_.head_dim * sizeof(float);
+            return default_workspace_ &&
+                check(hipMemsetAsync(d_direct_output_, 0xff, bytes, stream_), "poison timed output") &&
+                check(hipMemsetAsync(default_workspace_->getBuffer(llaminar2::rocm::AttentionWorkspaceBuffers::DEVICE_PARAMS),
+                    0xff, sizeof(AttentionDeviceParams), stream_), "poison timed parameters");
+        }
+
+        /** @brief Observe the timing graph's result without replaying a repairing oracle.
+         * @param live_kv_len Expected device-published key extent.
+         * @param output Receives bytes from the last timed transaction.
+         * @return Whether publication and terminal observation are complete.
+         */
+        bool observeDefaultTimingBytes(int live_kv_len, std::vector<float> &output)
+        {
+            output.resize(size_t(current_query_rows_) * geometry_.n_heads * geometry_.head_dim);
+            AttentionDeviceParams published{};
+            /** @brief Retire partial observations before either borrowed host owner. */
+            struct ObservationRetirement
+            {
+                hipStream_t stream;
+                bool joined = false;
+                /** @brief Error returns also drain earlier successful asynchronous copies. */
+                ~ObservationRetirement()
+                {
+                    if (!joined && hipStreamSynchronize(stream) != hipSuccess) std::terminate();
+                }
+            } retirement{stream_};
+            if (!check(hipMemcpyAsync(output.data(), d_direct_output_, output.size()*sizeof(float),
+                    hipMemcpyDeviceToHost, stream_), "observe timed output") ||
+                !check(hipMemcpyAsync(&published, default_workspace_->getBuffer(llaminar2::rocm::AttentionWorkspaceBuffers::DEVICE_PARAMS),
+                    sizeof(published), hipMemcpyDeviceToHost, stream_), "observe timed publication") ||
+                !check(hipStreamSynchronize(stream_), "timed observation terminal completion")) return false;
+            retirement.joined = true;
+            if (published.kv_len != live_kv_len || published.kv_stride != kv_capacity_ ||
+                published.position_offset != live_kv_len - current_query_rows_ ||
+                published.mask_stride != live_kv_len || published.ring_row_origin != 0 || published.ring_row_capacity != 0)
+            { setError("timing graph did not overwrite the complete parameter publication"); return false; }
+            return true;
+        }
+
+        /**
+         * @brief Inspect the actual automatic attention node outside timed replay.
+         * @param native Receives its launch function, grid and LDS allocation.
+         * @return False unless precisely one retained kernel owns attention LDS.
+         */
+        bool defaultKernelInventory(hipKernelNodeParams &native)
+        {
+            std::array<hipGraphNode_t, 2> nodes{};
+            std::size_t count = default_graph_.node_count;
+            if (!default_graph_.graph || count != nodes.size() ||
+                !check(hipGraphGetNodes(default_graph_.graph, nodes.data(), &count),
+                       "default inventory nodes")) return false;
+            int attention_nodes = 0;
+            for (const auto node : nodes)
+            {
+                hipKernelNodeParams parameters{};
+                if (!check(hipGraphKernelNodeGetParams(node, &parameters),
+                           "default inventory kernel")) return false;
+                if (parameters.sharedMemBytes)
+                {
+                    native = parameters;
+                    ++attention_nodes;
+                }
+            }
+            if (attention_nodes != 1)
+            {
+                setError("default inventory must contain one attention LDS owner");
+                return false;
+            }
+            return true;
+        }
+
+        /** @return Native symbol attached to the observed node on its exact stream. */
+        [[nodiscard]] const char *defaultKernelName(const hipKernelNodeParams &native) const
+        {
+            return hipKernelNameRefByPtr(native.func, stream_);
+        }
+
+        /** Time the retained automatic producer/attention transaction. */
+        [[nodiscard]] TransactionTiming measureDefault(int live_kv_len)
+        {
+            return measureGraph(default_graph_, live_kv_len);
+        }
+
+        /**
+         * @brief Measure one complete retained producer/attention batch for paired sampling.
+         * @param live_kv_len Device input published before the start event.
+         * @return Per-operation microseconds, or zero after a native failure.
+         * No warmup or oracle enters this interval; callers alternate paired engines.
+         */
+        [[nodiscard]] double measureDefaultBatch(int live_kv_len)
+        {
+            using namespace llaminar2;
+            auto &owner = default_timing_[live_kv_len < 2048 ? 1 : 0];
+            if (!ready_ || !owner || !publishLiveLength(live_kv_len) || !owner->launch() ||
+                !check(hipEventRecord(stop_, stream_), "internal timing terminal event") ||
+                !check(hipEventSynchronize(stop_), "internal timing completion")) return 0.0;
+            const auto observed = owner->consumeOrderedTimelineTiming();
+            if (observed.state != GPUOrderedTimelineTimingState::Complete || observed.samples.size() != 1 ||
+                observed.samples.front().name != "complete_attention_batch" ||
+                observed.samples.front().kind != GPUOrderedTimelineStepKind::CapturedFragment ||
+                !std::isfinite(observed.samples.front().elapsed_ms) || observed.samples.front().elapsed_ms <= 0 ||
+                owner->consumeOrderedTimelineTiming().state != GPUOrderedTimelineTimingState::AwaitingLaunch)
+            { setError("internal timing interval is missing, stale or has the wrong owner"); return 0.0; }
+            return observed.samples.front().elapsed_ms * 1000.0 / defaultBatchSize(live_kv_len);
+        }
+
+        /** @return Complete default graph transactions in one native-event sample.
+         * Short-prefix samples retain sixteen operations so submillisecond graph
+         * intervals do not make paired comparisons depend on clock transitions.
+         * Long prefixes retain the bounded workload budget used by other panels.
+         */
+        [[nodiscard]] int defaultBatchSize(int live_kv_len) const noexcept
+        {
+            return live_kv_len < 2048 ? 16 : 1;
+        }
+
+        /**
+         * @brief Retain automatic bytes after dirty canonical and repeated-replay checks.
+         * @param live_kv_len Visible K/V rows for both retained schedules.
+         * @param output Receives the complete fixed-query output outside timing.
+         * @return Whether the context oracle, producer publication and copy succeeded.
+         */
+        bool validatedDefaultBytes(int live_kv_len, std::vector<float> &output)
+        {
+            if (!validateDefaultOutput(live_kv_len)) return false;
+            output.resize(static_cast<size_t>(current_query_rows_) * geometry_.n_heads * geometry_.head_dim);
+            return check(hipMemcpyAsync(output.data(), d_direct_output_, output.size() * sizeof(float),
+                                       hipMemcpyDeviceToHost, stream_), "paired output observation") &&
+                check(hipStreamSynchronize(stream_), "paired observation terminal completion");
+        }
+
+        /**
+         * @brief Inspect every retained context node, including the ordered reducer.
+         * @param nodes Receives the native kernel parameters outside replay.
+         * @return False unless the complete three-kernel context transaction exists.
+         */
+        bool contextKernelInventory(std::vector<hipKernelNodeParams> &nodes)
+        {
+            if (!context_graph_.graph || context_graph_.node_count != 3) return false;
+            std::array<hipGraphNode_t, 3> native_nodes{};
+            size_t count = native_nodes.size();
+            if (!check(hipGraphGetNodes(context_graph_.graph, native_nodes.data(), &count),
+                       "paired context inventory")) return false;
+            nodes.resize(count);
+            for (size_t index = 0; index < count; ++index)
+                if (!check(hipGraphKernelNodeGetParams(native_nodes[index], &nodes[index]),
+                           "paired context kernel inventory")) return false;
+            return count == native_nodes.size();
+        }
+
+        /** @brief Inspect the retained one-node direct graph before an exact profile. */
+        bool directKernelInventory(hipKernelNodeParams &native)
+        {
+            if (!direct_graph_.graph || direct_graph_.node_count != 1) return false;
+            hipGraphNode_t node = nullptr;
+            size_t count = 1;
+            return check(hipGraphGetNodes(direct_graph_.graph, &node, &count), "direct inventory") &&
+                count == 1 && check(hipGraphKernelNodeGetParams(node, &native), "direct kernel inventory");
+        }
+
+        /**
+         * @brief Submit one complete automatic graph for isolated profiling.
+         * @param live_kv_len Published device input before the measured submission.
+         * @return False when capture, submission or terminal observation fails.
+         */
+        bool replayDefaultOnceForProfiler(int live_kv_len)
+        {
+            return profileGraph(default_graph_, live_kv_len, "ROCmFA2DefaultExactCandidate");
+        }
+
+        /**
+         * @brief Prove complete automatic writes and canonical bytes outside timing.
+         * @param live_kv_len Visible keys including the current physical query rows.
+         * @return False on incomplete publication, nonfinite output or changed bytes.
+         *
+         * The independent forced-context transaction uses the fixture-owned
+         * parameter record, not the automatic producer's workspace record. Its
+         * one-partition direct limit forces the canonical summary/reducer at
+         * every M512 point. Both outputs and canonical scratch start as NaNs.
+         * Each automatic replay poisons its own parameter record as well, so
+         * retained producer publication and full-output overwrite are observed.
+         * The profiler entry never calls this untimed oracle.
+         */
+        bool validateDefaultOutput(int live_kv_len)
+        {
+            if (!ready_ || !default_graph_.exec || !context_graph_.exec ||
+                context_plan_.device_direct_partition_limit != 1 ||
+                !publishLiveLength(live_kv_len))
+            {
+                setError("default output validation requires independent retained canonical context");
+                return false;
+            }
+            const size_t elements = static_cast<size_t>(current_query_rows_) *
+                geometry_.n_heads * geometry_.head_dim;
+            const size_t bytes = elements * sizeof(float);
+            std::vector<float> expected(elements), observed(elements), previous;
+            if (!check(hipMemsetAsync(d_context_output_, 0xff, bytes, stream_), "poison canonical output") ||
+                !check(hipMemsetAsync(d_partial_output_, 0xff, partial_output_bytes_, stream_), "poison canonical numerator") ||
+                !check(hipMemsetAsync(d_partial_m_, 0xff, partial_m_bytes_, stream_), "poison canonical maxima") ||
+                !check(hipMemsetAsync(d_partial_l_, 0xff, partial_l_bytes_, stream_), "poison canonical denominator") ||
+                !check(hipGraphLaunch(context_graph_.exec, stream_), "canonical validation replay") ||
+                !check(hipMemcpyAsync(expected.data(), d_context_output_, bytes,
+                                      hipMemcpyDeviceToHost, stream_), "read canonical validation output") ||
+                !check(hipStreamSynchronize(stream_), "canonical validation terminal completion"))
+                return false;
+            void *parameters = default_workspace_->getBuffer(
+                llaminar2::rocm::AttentionWorkspaceBuffers::DEVICE_PARAMS);
+            for (int replay = 0; replay < 2; ++replay)
+            {
+                AttentionDeviceParams published{};
+                if (!check(hipMemsetAsync(d_direct_output_, 0xff, bytes, stream_), "poison automatic output") ||
+                    !check(hipMemsetAsync(parameters, 0xff, sizeof(published), stream_), "poison automatic parameters") ||
+                    !check(hipGraphLaunch(default_graph_.exec, stream_), "automatic validation replay") ||
+                    !check(hipMemcpyAsync(observed.data(), d_direct_output_, bytes,
+                                          hipMemcpyDeviceToHost, stream_), "read automatic validation output") ||
+                    !check(hipMemcpyAsync(&published, parameters, sizeof(published),
+                                          hipMemcpyDeviceToHost, stream_), "read automatic publication") ||
+                    !check(hipStreamSynchronize(stream_), "automatic validation terminal completion"))
+                    return false;
+                if (published.kv_len != live_kv_len || published.kv_stride != kv_capacity_ ||
+                    published.position_offset != live_kv_len - current_query_rows_ ||
+                    published.mask_stride != live_kv_len ||
+                    published.ring_row_origin != 0 || published.ring_row_capacity != 0)
+                {
+                    setError("automatic retained count producer published the wrong visible geometry");
+                    return false;
+                }
+                for (size_t index = 0; index < elements; ++index)
+                    if (!std::isfinite(expected[index]) || !std::isfinite(observed[index]))
+                    {
+                        setError("canonical or automatic validation output contains poison/nonfinite data");
+                        return false;
+                    }
+                if (std::memcmp(expected.data(), observed.data(), bytes) != 0 ||
+                    (!previous.empty() && std::memcmp(previous.data(), observed.data(), bytes) != 0))
+                {
+                    setError("automatic FP32 arithmetic changed canonical or retained replay bytes");
+                    return false;
+                }
+                previous = observed;
+            }
+            return true;
+        }
+
         /** Time the already captured direct transaction at one live K/V length. */
         [[nodiscard]] TransactionTiming measureDirect(int live_kv_len)
         {
@@ -534,18 +943,60 @@ namespace
         bool replayOnceForProfiler(bool context, int live_kv_len)
         {
             CapturedHIPGraph &captured = context ? context_graph_ : direct_graph_;
-            if (!publishLiveLength(live_kv_len) || !captured.exec)
-                return false;
-            if (!check(hipGraphLaunch(captured.exec, stream_), "hipGraphLaunch") ||
-                !check(hipEventRecord(stop_, stream_), "hipEventRecord(stop)") ||
-                !check(hipEventSynchronize(stop_), "hipEventSynchronize(stop)"))
-            {
-                return false;
-            }
-            return true;
+            return profileGraph(captured, live_kv_len,
+                context ? "ROCmFA2ContextExactCandidate" : "ROCmFA2DirectExactCandidate");
         }
 
     private:
+        /**
+         * @brief Collect one exact retained graph after untimed publication/warmup.
+         * @param captured Complete production graph selected before profiling.
+         * @param live_kv_len Device-owned live input published outside the region.
+         * @param label Exact transaction named in the ROCTX trace.
+         * @return Successful replay, terminal completion and profiler cleanup.
+         */
+        bool profileGraph(CapturedHIPGraph &captured, int live_kv_len, const char *label)
+        {
+            if (!captured.exec || !publishLiveLength(live_kv_len)) return false;
+            for (int warmup = 0; warmup < 2; ++warmup)
+                if (!check(hipGraphLaunch(captured.exec, stream_), "profiler warmup replay")) return false;
+            if (!check(hipEventRecord(stop_, stream_), "profiler warmup terminal event") ||
+                !check(hipEventSynchronize(stop_), "profiler warmup completion")) return false;
+            if (roctxRangePushA(label) < 0)
+            {
+                setError("exact profiler range publication failed");
+                return false;
+            }
+            /** Retire profiler state even when a native error unwinds the observation. */
+            struct ProfileRegion
+            {
+                bool resumed = false, open = true;
+                /** @return Successful pause/pop while retiring the scope exactly once. */
+                bool finish()
+                {
+                    if (!open) return true;
+                    open = false;
+                    const int paused = resumed ? roctxProfilerPause(0) : 0;
+                    const int popped = roctxRangePop();
+                    return paused == 0 && popped >= 0;
+                }
+                /** Unconditionally restore paused profiling before leaving the helper. */
+                ~ProfileRegion() { (void)finish(); }
+            } region;
+            if (roctxProfilerResume(0) != 0)
+            {
+                setError("exact profiler resume failed");
+                return false;
+            }
+            region.resumed = true;
+            const bool launched = check(hipGraphLaunch(captured.exec, stream_), "exact profiler replay");
+            const bool recorded = check(hipEventRecord(stop_, stream_), "exact profiler terminal event");
+            const bool joined = recorded && check(hipEventSynchronize(stop_), "exact profiler completion");
+            const bool retired = region.finish();
+            if (!retired) setError("exact profiler pause/range cleanup failed");
+            return launched && joined && retired;
+        }
+
         /** Record the first failure so callers receive the original cause. */
         void setError(const std::string &message)
         {
@@ -597,13 +1048,74 @@ namespace
                 .compute_unit_count = compute_unit_count_,
                 .lds_capacity_bytes = lds_capacity_bytes_,
                 .requested_axis = axis,
+                .kv_format = format_ == NativeKVFormat::FP16 ? llaminar2::TensorType::FP16
+                           : format_ == NativeKVFormat::BF16 ? llaminar2::TensorType::BF16
+                           : format_ == NativeKVFormat::Q8_1 ? llaminar2::TensorType::Q8_1
+                                                          : llaminar2::TensorType::FP32,
+                .visibility = rocm_policy::ROCmFA2VisibilityPolicy::CausalFullContext,
             };
+        }
+
+        /**
+         * @brief Fill Q/K/V with cheap, deterministic, non-uniform bit patterns.
+         *
+         * A zero-filled performance arena makes every value row identical and
+         * lets broken attention arithmetic accidentally pass a byte comparison.
+         * The performance harness does not need expensive random generation,
+         * but it does need different K/V regions to affect online-softmax state.
+         * Thirty-two stream-ordered memsets provide that signal once during
+         * setup without adding a benchmark-only CUDA kernel to production.
+         *
+         * @param q_elements Number of FP32 query elements in the arena.
+         * @param kv_elements Number of FP16 elements in each K/V arena.
+         * @return True when every asynchronous initialization was submitted.
+         */
+        bool initializeDeterministicTensorPatterns(
+            size_t q_elements,
+            size_t kv_elements)
+        {
+            if (hipMemsetAsync(
+                    d_q_, 0x3c,
+                    q_elements * sizeof(float), stream_) != hipSuccess)
+            {
+                return false;
+            }
+
+            constexpr size_t kPatternRegions = 32;
+            const size_t region_elements =
+                (kv_elements + kPatternRegions - 1) / kPatternRegions;
+            for (size_t region = 0; region < kPatternRegions; ++region)
+            {
+                const size_t begin = region * region_elements;
+                if (begin >= kv_elements)
+                    break;
+                const size_t count =
+                    std::min(region_elements, kv_elements - begin);
+                const int k_pattern = 0x28 + static_cast<int>(region % 12);
+                const int v_pattern = 0x30 + static_cast<int>((region * 5) % 12);
+                if (hipMemsetAsync(
+                        static_cast<unsigned char *>(d_k_) +
+                            begin * sizeof(uint16_t),
+                        k_pattern,
+                        count * sizeof(uint16_t),
+                        stream_) != hipSuccess ||
+                    hipMemsetAsync(
+                        static_cast<unsigned char *>(d_v_) +
+                            begin * sizeof(uint16_t),
+                        v_pattern,
+                        count * sizeof(uint16_t),
+                        stream_) != hipSuccess)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /** Create stream/events and all maximum-capacity device buffers. */
         void initialize()
         {
-            if (geometry_.n_heads <= 0 || geometry_.n_kv_heads <= 0 ||
+            if (device_ < 0 || geometry_.n_heads <= 0 || geometry_.n_kv_heads <= 0 ||
                 geometry_.head_dim <= 0 || maximum_query_rows_ <= 0 ||
                 kv_capacity_ <= 0 || compute_unit_count_ <= 0 ||
                 lds_capacity_bytes_ == 0)
@@ -611,7 +1123,7 @@ namespace
                 setError("invalid persistent benchmark geometry");
                 return;
             }
-            if (!check(
+            if (!check(hipSetDevice(device_), "benchmark device binding") || !check(
                     hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking),
                     "hipStreamCreateWithFlags") ||
                 !check(hipEventCreate(&start_), "hipEventCreate(start)") ||
@@ -665,9 +1177,19 @@ namespace
                 return;
             }
 
-            if (!check(hipMemsetAsync(d_q_, 0, q_bytes, stream_), "memset Q") ||
-                !check(hipMemsetAsync(d_k_, 0, kv_bytes, stream_), "memset K") ||
-                !check(hipMemsetAsync(d_v_, 0, kv_bytes, stream_), "memset V") ||
+            // The automatic FP16 scaling fixture uses exactly CUDA's bytes.
+            // Other native-format tournaments retain their original zero recipe.
+            const bool inputs_initialized = format_ == NativeKVFormat::FP16
+                ? initializeDeterministicTensorPatterns(output_elements, kv_bytes / sizeof(uint16_t))
+                : check(hipMemsetAsync(d_q_, 0, q_bytes, stream_), "memset Q") &&
+                  check(hipMemsetAsync(d_k_, 0, kv_bytes, stream_), "memset K") &&
+                  check(hipMemsetAsync(d_v_, 0, kv_bytes, stream_), "memset V");
+            if (!inputs_initialized)
+            {
+                setError("Deterministic attention input initialization failed");
+                return;
+            }
+            if (
                 !check(
                     hipMemsetAsync(d_direct_output_, 0, q_bytes, stream_),
                     "memset direct output") ||
@@ -690,6 +1212,10 @@ namespace
                 setError("live K/V length is outside captured capacity");
                 return false;
             }
+            if (d_default_live_length_ &&
+                !check(hipMemcpyAsync(d_default_live_length_, &live_kv_len, sizeof(live_kv_len),
+                                      hipMemcpyHostToDevice, stream_), "publish default KV count"))
+                return false;
             const AttentionDeviceParams params{
                 .kv_len = live_kv_len,
                 .kv_stride = kv_capacity_,
@@ -928,45 +1454,84 @@ namespace
             std::array<double, sample_count> samples{};
             for (int sample = 0; sample < sample_count; ++sample)
             {
-                if (!check(hipEventRecord(start_, stream_), "timing start event"))
-                    return result;
-                for (int replay = 0; replay < replay_count; ++replay)
-                {
-                    if (!check(
-                            hipGraphLaunch(captured.exec, stream_),
-                            "timed hipGraphLaunch"))
-                    {
-                        return result;
-                    }
-                }
-                if (!check(hipEventRecord(stop_, stream_), "timing stop event") ||
-                    !check(hipEventSynchronize(stop_), "timing completion"))
-                {
-                    return result;
-                }
-                float elapsed_ms = 0.0F;
-                if (!check(
-                        hipEventElapsedTime(&elapsed_ms, start_, stop_),
-                        "hipEventElapsedTime"))
-                {
-                    return result;
-                }
-                samples[sample] =
-                    static_cast<double>(elapsed_ms) * 1000.0 /
-                    static_cast<double>(replay_count);
+                samples[sample] = measureGraphBatch(captured, replay_count);
+                if (!(samples[sample] > 0.0)) return result;
             }
+            result.samples_us = samples;
             std::sort(samples.begin(), samples.end());
             result.median_us = samples[sample_count / 2];
             result.replays_per_sample = replay_count;
             return result;
         }
 
+        /**
+         * @brief Time one batch using the existing exact-stream terminal-event protocol.
+         * @param captured Prepared complete graph transaction.
+         * @param replays Positive number of transactions inside the event interval.
+         * @return Native-event microseconds per transaction, or zero on failure.
+         */
+        [[nodiscard]] double measureGraphBatch(CapturedHIPGraph &captured, int replays)
+        {
+            if (!captured.exec || replays <= 0 ||
+                !check(hipEventRecord(start_, stream_), "timing start event")) return 0.0;
+            for (int replay = 0; replay < replays; ++replay)
+                if (!check(hipGraphLaunch(captured.exec, stream_), "timed hipGraphLaunch")) return 0.0;
+            if (!check(hipEventRecord(stop_, stream_), "timing stop event") ||
+                !check(hipEventSynchronize(stop_), "timing completion")) return 0.0;
+            float milliseconds = 0.0f;
+            if (!check(hipEventElapsedTime(&milliseconds, start_, stop_), "hipEventElapsedTime")) return 0.0;
+            return static_cast<double>(milliseconds) * 1000.0 / replays;
+        }
+
+        /** @brief Submit the complete production parameter producer and query body.
+         * @return Whether both exact-stream operations were accepted.
+         * This shared source prevents timing from omitting production work.
+         */
+        bool enqueueDefaultTransaction()
+        {
+            using namespace llaminar2;
+            const DeviceId device = DeviceId::rocm(device_);
+            GpuTensorView query(d_q_, current_query_rows_, geometry_.n_heads * geometry_.head_dim,
+                                TensorType::FP32, device);
+            GpuTensorView keys(d_k_, kv_capacity_, geometry_.n_kv_heads * geometry_.head_dim,
+                               TensorType::FP16, device);
+            GpuTensorView values(d_v_, kv_capacity_, geometry_.n_kv_heads * geometry_.head_dim,
+                                 TensorType::FP16, device);
+            GpuTensorView output(d_direct_output_, current_query_rows_,
+                                 geometry_.n_heads * geometry_.head_dim, TensorType::FP32, device);
+            const attention::AttentionExecutionPolicy automatic{
+                .prefill_parallel_axis = attention::AttentionPrefillParallelAxis::GeometrySelected};
+            const attention::AttentionPrefillCaptureGeometry capture{
+                .batch_size = 1, .query_rows = current_query_rows_,
+                .local_query_heads = geometry_.n_heads, .head_dim = geometry_.head_dim,
+                .kv_capacity = kv_capacity_, .execution_policy = automatic,
+                .native_kv_format = TensorType::FP16,
+                .visibility = attention::AttentionVisibilityPolicy::CausalFullContext,
+                .visible_kv_heads = geometry_.n_kv_heads, .head_start = geometry_.head_start,
+                .replicated_gqa_n_rep = geometry_.replicated_gqa_n_rep};
+            return default_kernel_->prepareDynamicAttnParamsFromDeviceSequenceState(
+                    d_default_live_length_, current_query_rows_, 1, stream_, kv_capacity_, nullptr, capture) &&
+                    default_kernel_->compute_tensor(&query, &keys, &values, &output,
+                        1, current_query_rows_, kv_capacity_, geometry_.n_heads,
+                        geometry_.n_kv_heads, geometry_.head_dim, true, -1, nullptr, nullptr,
+                        nullptr, device_, geometry_.head_start, geometry_.n_heads, geometry_.n_kv_heads,
+                        geometry_.replicated_gqa_n_rep, automatic);
+        }
+
+        std::array<std::unique_ptr<llaminar2::HIPGraphCapture>,2> default_timing_; ///< Internal event parents, retired first.
+        std::array<std::unique_ptr<llaminar2::IGPUGraphCapture>,2> default_timing_fragments_; ///< Complete production batches.
+        CapturedHIPGraph default_graph_; ///< Complete production producer/attention transaction.
+        std::unique_ptr<llaminar2::DeviceWorkspaceManager> default_workspace_; ///< Exact parameter owner.
+        std::unique_ptr<llaminar2::rocm::ROCmFlashAttentionKernelT<
+            llaminar2::ActivationPrecision::FP32>> default_kernel_; ///< Automatic production dispatch.
+        int *d_default_live_length_ = nullptr; ///< Device-owned live KV input.
         ParticipantAttentionGeometry geometry_;
         NativeKVFormat format_ = NativeKVFormat::FP16;
         int maximum_query_rows_ = 0;
         int kv_capacity_ = 0;
         int compute_unit_count_ = 0;
         std::size_t lds_capacity_bytes_ = 0;
+        int device_ = 0; ///< Actual visible native owner, retained by all banks and graphs.
         int current_query_rows_ = 0;
         rocm_policy::ROCmFA2PrefillParallelPlan context_plan_{};
         CapturedHIPGraph direct_graph_{};
@@ -1184,9 +1749,11 @@ namespace
     class ROCmFlashAttentionContextParallelPerf : public ::testing::Test
     {
     protected:
+        /** @brief Admit immutable launch limits before direct benchmark HIP setup. */
         void SetUp() override
         {
 #ifdef HAVE_ROCM
+            llaminar2::initializeROCmHardwareMetadata();
             int device_count = 0;
             if (hipGetDeviceCount(&device_count) != hipSuccess ||
                 device_count <= 0)
@@ -1803,13 +2370,442 @@ namespace
     }
 
     /**
-     * @brief Gate generic mode selection across all Qwen/TP/native-format domains.
+     * @brief Measure captured FA2 at one, two and four participant head shapes.
      *
-     * Exact model aliases are deduplicated by the geometry visible to dispatch.
-     * M=16 exercises the grouped-verifier range and larger buckets exercise
-     * prefill geometry. Fixed 128K capture capacity is replayed at short,
-     * medium, and full live context without recapture.
+     * Reuse the catalog's TP placement, including replicated GQA beyond the
+     * physical K/V head count. The 64-row query appends to 448 resident rows;
+     * main chunks start at position zero. This diagnostic retains raw event
+     * samples and uses installed geometry policy, never a forced candidate.
      */
+    TEST_F(ROCmFlashAttentionContextParallelPerf, CapturedPrefillShardScaling)
+    {
+#ifndef HAVE_ROCM
+        GTEST_SKIP() << "ROCm support is disabled";
+#else
+        if (!has_device_) GTEST_SKIP() << "No ROCm device is available";
+        const auto model = std::find_if(kQwenAttentionGeometries.begin(), kQwenAttentionGeometries.end(),
+            [](const ModelAttentionGeometry &value) {
+                return value.n_heads == 16 && value.n_kv_heads == 2 && value.head_dim == 256;
+            });
+        ASSERT_NE(model, kQwenAttentionGeometries.end());
+        std::cout << "case,degree,M,live_kv,heads,kv_heads,sample_index,latency_us\n";
+        for (const int degree : {1, 2, 4})
+        {
+            const auto geometry = resolveParticipantGeometry(*model, degree);
+            CapturedROCmFA2Benchmark benchmark(geometry, NativeKVFormat::FP16,
+                512, 4096, properties_.multiProcessorCount,
+                std::max<std::size_t>(properties_.sharedMemPerBlock, rocm_policy::kROCmFA2LDSCapacityBytes));
+            ASSERT_TRUE(benchmark.ready()) << benchmark.error();
+            for (const int rows : {64, 448, 512})
+            {
+                ASSERT_TRUE(benchmark.prepareQueryRows(rows)) << benchmark.error();
+                const auto policy = benchmark.policyPlan();
+                ASSERT_TRUE(policy.valid);
+                if (policy.usesContextParallelism())
+                    ASSERT_TRUE(benchmark.captureContextCandidate(0, 0)) << benchmark.error();
+                const int live_kv = rows == 64 ? 512 : rows;
+                for (int repeat = 0; repeat < 3; ++repeat)
+                {
+                    const auto timing = policy.usesContextParallelism()
+                        ? benchmark.measureContext(live_kv) : benchmark.measureDirect(live_kv);
+                    ASSERT_GT(timing.median_us, 0.0) << benchmark.error();
+                    for (size_t index = 0; index < timing.samples_us.size(); ++index)
+                        std::cout << "fa2_captured_shard," << degree << ',' << rows << ',' << live_kv
+                                  << ',' << geometry.n_heads << ',' << geometry.n_kv_heads
+                                  << ',' << repeat * 3 + index << ',' << std::setprecision(12)
+                                  << timing.samples_us[index] << '\n';
+                }
+            }
+        }
+#endif
+    }
+
+    /**
+     * @brief Record fixed-M512 default attention scaling from empty through 64K history.
+     *
+     * Dense and MoE use their measured participant mappings and FP16 KV in a
+     * persistent 131072-row arena. The capture-time selector receives actual
+     * native format and visibility. Native LDS/register/occupancy observations
+     * authenticate the selected graph before timing; each CSV row retains the
+     * three unprofiled event samples. History is existing KV, so total visible
+     * capacity is history plus the fixed 512-row query. The explicit 8192/8193
+     * total-KV points expose the short/long arithmetic boundary, and the final
+     * empty-history replay proves reuse after the largest span.
+     */
+    TEST_F(ROCmFlashAttentionContextParallelPerf, DefaultFixedQueryPrefixScaling)
+    {
+#ifndef HAVE_ROCM
+        GTEST_SKIP() << "ROCm support is disabled";
+#else
+        if (!has_device_) GTEST_SKIP() << "No ROCm device is available";
+        constexpr int rows = 512;
+        constexpr int capacity = 131072;
+        const std::array<ParticipantAttentionGeometry, 2> geometries{{
+            {"dense", 12, 2, 256, 0, 0}, {"moe", 8, 1, 256, 0, 0}}};
+        // 7680/7681 history means exactly 8192/8193 total visible KV rows.
+        constexpr std::array<int, 12> histories{{
+            0, 512, 1024, 2048, 4096, 7680, 7681, 8192, 16384, 32768, 65536, 0}};
+        std::cout << "case,format,M,history,live_kv,capacity,heads,kv_heads,policy_mode,"
+                     "score_storage,tile_lds_bytes,native_lds_bytes,native_registers,"
+                     "native_private_bytes,resident_blocks_per_cu,grid_x,grid_y,grid_z,"
+                     "graph_nodes,replays_per_sample,sample_index,latency_us,kernel_symbol\n";
+        for (const auto &geometry : geometries)
+        {
+            CapturedROCmFA2Benchmark benchmark(geometry, NativeKVFormat::FP16,
+                rows, capacity, properties_.multiProcessorCount,
+                std::max<std::size_t>(properties_.sharedMemPerBlock,
+                                     rocm_policy::kROCmFA2LDSCapacityBytes));
+            ASSERT_TRUE(benchmark.ready()) << benchmark.error();
+            ASSERT_TRUE(benchmark.prepareQueryRows(rows)) << benchmark.error();
+            const auto plan = benchmark.policyPlan();
+            ASSERT_TRUE(plan.valid);
+            // These exact mappings fill the measured retained phase grid.
+            // A context result here is a production-dispatch regression.
+            ASSERT_FALSE(plan.usesContextParallelism());
+            ASSERT_EQ(plan.tile.score_storage,
+                      rocm_policy::ROCmFA2ScoreStorage::RegisterOwnedXorTile);
+            ASSERT_TRUE(benchmark.captureDefaultGraph()) << benchmark.error();
+            ASSERT_TRUE(benchmark.captureContextCandidate(0, 0)) << benchmark.error();
+            ASSERT_EQ(benchmark.contextPlan().device_direct_partition_limit, 1);
+            hipKernelNodeParams native{};
+            ASSERT_TRUE(benchmark.defaultKernelInventory(native)) << benchmark.error();
+            const char *kernel_name = benchmark.defaultKernelName(native);
+            ASSERT_NE(kernel_name, nullptr);
+            ASSERT_EQ(native.sharedMemBytes, plan.tile.lds_bytes);
+            ASSERT_EQ(native.sharedMemBytes, 16384U);
+            hipFuncAttributes attributes{};
+            ASSERT_EQ(hipFuncGetAttributes(&attributes, native.func), hipSuccess);
+            ASSERT_EQ(attributes.localSizeBytes, 0U);
+            ASSERT_LE(attributes.numRegs, 64);
+            int resident = 0;
+            ASSERT_EQ(hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &resident, native.func, 256, native.sharedMemBytes), hipSuccess);
+            ASSERT_GE(resident, 4);
+            for (const int history : histories)
+            {
+                const auto timing = benchmark.measureDefault(history + rows);
+                ASSERT_GT(timing.median_us, 0.0) << benchmark.error();
+                ASSERT_EQ(timing.graph_nodes, 2U);
+                ASSERT_TRUE(benchmark.validateDefaultOutput(history + rows)) << benchmark.error();
+                for (std::size_t sample = 0; sample < timing.samples_us.size(); ++sample)
+                    std::cout << geometry.sources << ",FP16," << rows << ',' << history
+                              << ',' << history + rows << ',' << capacity << ','
+                              << geometry.n_heads << ',' << geometry.n_kv_heads << ','
+                              << rocm_policy::rocmFA2PrefillPhysicalModeName(plan.mode) << ','
+                              << rocm_policy::rocmFA2ScoreStorageName(plan.tile.score_storage) << ','
+                              << plan.tile.lds_bytes << ',' << native.sharedMemBytes << ','
+                              << attributes.numRegs << ',' << attributes.localSizeBytes << ','
+                              << resident << ',' << native.gridDim.x << ',' << native.gridDim.y
+                              << ',' << native.gridDim.z << ',' << timing.graph_nodes << ','
+                              << timing.replays_per_sample << ',' << sample << ','
+                              << std::setprecision(12) << timing.samples_us[sample] << ',' << kernel_name << '\n';
+            }
+        }
+#endif
+    }
+
+    /** @brief Separate numerical timing-owner replay from sampled economics. */
+    enum class QKMeasurement { Scaling, TimingReplay };
+
+    /**
+     * @brief Pair exact Dot2/WMMA production graphs at fixed M512 through 64K KV.
+     *
+     * Each engine retains its own identical deterministic operands, device-count
+     * producer and automatic query graph. Context graphs are untimed independent
+     * correctness oracles, including their guarded direct leg and ordered reducer.
+     * Alternating 31-sample event pairs report measured economics without assuming
+     * an improvement threshold. Returning to 512 keys proves dirty reset reuse.
+     * @param has_device_ Whether the fixture admitted a native runtime.
+     * @param candidate Concrete matrix or adaptive query arithmetic to qualify.
+     * @param mode Functional event-owner replay or complete fixed-query timing.
+     */
+    void runNativeGfx1100QKPrefixScaling(bool has_device_,
+        llaminar2::rocm::FlashAttentionQKEngine candidate,
+        QKMeasurement mode = QKMeasurement::Scaling)
+    {
+#ifndef HAVE_ROCM
+        GTEST_SKIP() << "ROCm support is disabled";
+#else
+        if (!has_device_) GTEST_SKIP() << "No ROCm device is available";
+        const auto &inventory = llaminar2::rocmHardwareMetadata();
+        int ordinal = -1;
+        for (size_t index = 0; index < inventory.size(); ++index)
+        {
+            const auto &isa = inventory.at(static_cast<int>(index)).isa_target;
+            if (isa == "gfx1100" || isa.starts_with("gfx1100:"))
+            {
+                ordinal = static_cast<int>(index);
+                break;
+            }
+        }
+        if (ordinal < 0) GTEST_SKIP() << "Native gfx1100 is not visible";
+        const auto &hardware = inventory.at(ordinal);
+        ASSERT_EQ(hipSetDevice(ordinal), hipSuccess);
+        constexpr int rows = 512, capacity = 65536, sample_count = 31;
+        const bool adaptive_family = candidate == llaminar2::rocm::FlashAttentionQKEngine::ContextAdaptive ||
+            candidate == llaminar2::rocm::FlashAttentionQKEngine::Automatic;
+        constexpr std::array<int, 10> native_lengths{{1024, 2048, 4096, 8192, 8193,
+                                                   16384, 32768, 65536, 512, 1024}};
+        constexpr std::array<int, 13> adaptive_lengths{{512,1023,1024,1025,2048,4096,
+            8192,8193,16384,32768,65536,512,1024}};
+        constexpr std::array<int,22> replay_lengths{{512,1023,1024,1025,512,
+            512,1023,1024,1025,512,512,1023,1024,1025,512,512,1023,1024,1025,512,65536,512}};
+        const std::span<const int> live_lengths = mode == QKMeasurement::TimingReplay
+            ? std::span<const int>(replay_lengths) :
+            adaptive_family
+                ? std::span<const int>(adaptive_lengths) : std::span<const int>(native_lengths);
+        const std::array<ParticipantAttentionGeometry, 2> geometries{{
+            {"dense", 12, 2, 256, 0, 0}, {"moe", 8, 1, 256, 0, 0}}};
+        using Engine = llaminar2::rocm::FlashAttentionQKEngine;
+        const std::array<Engine, 2> engines{{Engine::OrderedDot2, candidate}};
+        const std::array<const char *, 2> engine_names{{"ordered_dot2",
+            candidate == Engine::Automatic ? "automatic" :
+            candidate == Engine::ContextAdaptive ? "context_adaptive" : "wmma_four_plane"}};
+        std::cout << "FA2_QK_DEVICE," << ordinal << ',' << hardware.isa_target << ','
+                  << hardware.pci_address << ',' << hardware.compute_units << '\n';
+        std::cout << "record,geometry,engine,M,live_kv,capacity,sample,replays_per_sample,"
+                     "latency_us,dot2_over_wmma,latency_over_1024,kv_over_1024,"
+                     "latency_per_key_over_1024\n";
+        for (const auto &geometry : geometries)
+        {
+            std::array<std::unique_ptr<CapturedROCmFA2Benchmark>, 2> benchmarks;
+            std::array<const void *, 2> attention_functions{};
+            for (size_t path = 0; path < engines.size(); ++path)
+            {
+                llaminar2::rocm::ScopedFlashAttentionQKEngine selected(engines[path]);
+                benchmarks[path] = std::make_unique<CapturedROCmFA2Benchmark>(geometry, NativeKVFormat::FP16,
+                    rows, capacity, hardware.compute_units, hardware.lds_per_block, ordinal);
+                auto &benchmark = *benchmarks[path];
+                ASSERT_TRUE(benchmark.ready()) << benchmark.error();
+                ASSERT_TRUE(benchmark.prepareQueryRows(rows)) << benchmark.error();
+                ASSERT_TRUE(benchmark.policyPlan().valid);
+                ASSERT_FALSE(benchmark.policyPlan().usesContextParallelism());
+                ASSERT_TRUE(benchmark.captureDefaultGraph()) << benchmark.error();
+                ASSERT_TRUE(benchmark.prepareDefaultTiming()) << benchmark.error();
+                {
+                    // The adaptive candidate owns only the measured direct graph.
+                    // Its independent context oracle retains explicit Dot2.
+                    llaminar2::rocm::ScopedFlashAttentionQKEngine oracle(
+                        adaptive_family ? Engine::OrderedDot2 : engines[path]);
+                    ASSERT_TRUE(benchmark.captureContextCandidate(0, 0)) << benchmark.error();
+                }
+                ASSERT_EQ(benchmark.contextPlan().device_direct_partition_limit, 1);
+                hipKernelNodeParams native{};
+                ASSERT_TRUE(benchmark.defaultKernelInventory(native)) << benchmark.error();
+                attention_functions[path] = native.func;
+                const auto inspect = [&](const std::vector<hipKernelNodeParams> &nodes, const char *scope, Engine expected_engine)
+                {
+                    int attention_nodes = 0, reducer_nodes = 0;
+                    for (size_t index = 0; index < nodes.size(); ++index)
+                    {
+                        const auto &node = nodes[index];
+                        const char *name = benchmark.defaultKernelName(node);
+                        ASSERT_NE(name, nullptr);
+                        const std::string symbol(name);
+                        const bool attention = symbol.find("flash_attention_2_mi50_kernel") != std::string::npos;
+                        if (attention)
+                        {
+                            ++attention_nodes;
+                            // The final template bool names the compiled QK engine;
+                            // REGISTER_SCORE_TILE is a separate preceding bool.
+                            const bool matrix = symbol.find("Lb1EE") != std::string::npos ||
+                                symbol.find(", true>(") != std::string::npos;
+                            const bool ordered = symbol.find("Lb0EE") != std::string::npos ||
+                                symbol.find(", false>(") != std::string::npos;
+                            const bool matrix_expected = expected_engine != Engine::OrderedDot2;
+                            ASSERT_TRUE(matrix_expected ? matrix : ordered) << symbol;
+                            const bool adaptive = symbol.find("FlashAttentionQKBranchPolicyE1ELb1EE") != std::string::npos ||
+                                symbol.find("FlashAttentionQKBranchPolicy)1, true>(") != std::string::npos;
+                            ASSERT_EQ(adaptive, expected_engine == Engine::ContextAdaptive) << symbol;
+                        }
+                        if (symbol.find("flash_attention_2_context_reduce_mi50_kernel") != std::string::npos)
+                            ++reducer_nodes;
+                        hipFuncAttributes attributes{};
+                        ASSERT_EQ(hipFuncGetAttributes(&attributes, node.func), hipSuccess);
+                        ASSERT_EQ(attributes.localSizeBytes, 0U) << symbol;
+                        const unsigned threads = node.blockDim.x * node.blockDim.y * node.blockDim.z;
+                        ASSERT_GT(threads, 0U);
+                        ASSERT_LE(threads, static_cast<unsigned>(attributes.maxThreadsPerBlock));
+                        int resident = 0;
+                        ASSERT_EQ(hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                            &resident, node.func, threads, node.sharedMemBytes), hipSuccess);
+                        ASSERT_GT(resident, 0) << symbol;
+                        std::cout << "FA2_QK_RESOURCE," << geometry.sources << ',' << engine_names[path]
+                                  << ',' << scope << ',' << index << ',' << attributes.numRegs << ','
+                                  << node.sharedMemBytes << ',' << attributes.localSizeBytes << ',' << resident
+                                  << ',' << threads << ',' << node.gridDim.x << ',' << node.gridDim.y << ','
+                                  << node.gridDim.z << ',' << symbol << '\n';
+                    }
+                    ASSERT_EQ(attention_nodes, nodes.size() == 1 ? 1 : 2);
+                    ASSERT_EQ(reducer_nodes, nodes.size() == 1 ? 0 : 1);
+                };
+                ASSERT_NO_FATAL_FAILURE(inspect({native}, "default_attention", engines[path] == Engine::Automatic ? Engine::ContextAdaptive : engines[path]));
+                std::vector<hipKernelNodeParams> context_nodes;
+                ASSERT_TRUE(benchmark.contextKernelInventory(context_nodes)) << benchmark.error();
+                ASSERT_NO_FATAL_FAILURE(inspect(context_nodes, "untimed_context_oracle", adaptive_family ? Engine::OrderedDot2 : engines[path]));
+            }
+            ASSERT_NE(attention_functions[0], attention_functions[1]);
+            std::array<double, 2> reference_1024{};
+            std::array<std::vector<std::pair<double,double>>,2> scaling_points;
+            int replay_epoch = 0;
+            for (const int live : live_lengths)
+            {
+                SCOPED_TRACE(geometry.sources + " live_kv=" + std::to_string(live));
+                std::array<std::vector<float>, 2> bytes;
+                for (size_t path = 0; path < engines.size(); ++path)
+                    ASSERT_TRUE(benchmarks[path]->validatedDefaultBytes(live, bytes[path]))
+                        << engine_names[path] << ':' << benchmarks[path]->error();
+                ASSERT_EQ(bytes[0].size(), bytes[1].size());
+                ASSERT_EQ(std::memcmp(bytes[0].data(), bytes[1].data(), bytes[0].size() * sizeof(float)), 0);
+                if (mode == QKMeasurement::TimingReplay)
+                {
+                    for (int order = 0; order < 2; ++order)
+                    {
+                        const int path = (replay_epoch + order) % 2;
+                        auto &benchmark = *benchmarks[path];
+                        ASSERT_TRUE(benchmark.poisonDefaultTimingState()) << benchmark.error();
+                        ASSERT_GT(benchmark.measureDefaultBatch(live),0.0) << benchmark.error();
+                        std::vector<float> observed;
+                        ASSERT_TRUE(benchmark.observeDefaultTimingBytes(live,observed)) << benchmark.error();
+                        ASSERT_EQ(observed.size(),bytes[path].size());
+                        ASSERT_EQ(std::memcmp(observed.data(),bytes[path].data(),observed.size()*sizeof(float)),0);
+                    }
+                    ++replay_epoch;
+                    continue;
+                }
+                for (auto &benchmark : benchmarks)
+                    ASSERT_TRUE(benchmark->poisonDefaultTimingState()) << benchmark->error();
+                // Warm both already captured graphs outside the paired sample set.
+                for (int warmup = 0; warmup < 2; ++warmup)
+                    for (auto &benchmark : benchmarks)
+                        ASSERT_GT(benchmark->measureDefaultBatch(live), 0.0) << benchmark->error();
+                std::array<std::array<double, sample_count>, 2> samples{};
+                for (int sample = 0; sample < sample_count; ++sample)
+                    for (int order = 0; order < 2; ++order)
+                    {
+                        const int path = (sample + order) % 2;
+                        ASSERT_TRUE(benchmarks[path]->poisonDefaultTimingState()) << benchmarks[path]->error();
+                        samples[path][sample] = benchmarks[path]->measureDefaultBatch(live);
+                        ASSERT_TRUE(std::isfinite(samples[path][sample]) && samples[path][sample] > 0.0)
+                            << benchmarks[path]->error();
+                        // Poison and observation stay outside the internal events.
+                        // Each measured batch must publish its own complete bytes;
+                        // warmups or another sample cannot repair a missing writer.
+                        std::vector<float> observed;
+                        ASSERT_TRUE(benchmarks[path]->observeDefaultTimingBytes(live,observed))
+                            << benchmarks[path]->error();
+                        ASSERT_EQ(observed.size(),bytes[path].size());
+                        ASSERT_EQ(std::memcmp(observed.data(),bytes[path].data(),observed.size()*sizeof(float)),0);
+                    }
+                std::array<double, 2> medians{};
+                for (size_t path = 0; path < engines.size(); ++path)
+                {
+                    auto sorted = samples[path];
+                    std::sort(sorted.begin(), sorted.end());
+                    medians[path] = sorted[sample_count / 2];
+                    if (live == 1024 && reference_1024[path] == 0.0) reference_1024[path] = medians[path];
+                    if (live >= 1024 && (live & (live - 1)) == 0 &&
+                        (scaling_points[path].empty() || live > scaling_points[path].back().first))
+                        scaling_points[path].emplace_back(live,medians[path]);
+                }
+                const double speedup = medians[0] / medians[1];
+                for (size_t path = 0; path < engines.size(); ++path)
+                {
+                    const double latency_scaling = reference_1024[path] > 0.0
+                        ? medians[path] / reference_1024[path] : 0.0;
+                    const double key_scaling = static_cast<double>(live) / 1024.0;
+                    for (int sample = 0; sample < sample_count; ++sample)
+                        std::cout << "FA2_QK_SAMPLE," << geometry.sources << ',' << engine_names[path]
+                                  << ',' << rows << ',' << live << ',' << capacity << ',' << sample << ','
+                                  << benchmarks[path]->defaultBatchSize(live) << ',' << std::setprecision(12)
+                                  << samples[path][sample] << ',' << speedup << ',' << latency_scaling << ','
+                                  << key_scaling << ',' << latency_scaling / key_scaling << '\n';
+                    std::cout << "FA2_QK_MEDIAN," << geometry.sources << ',' << engine_names[path]
+                              << ',' << rows << ',' << live << ',' << capacity << ",-1,"
+                              << benchmarks[path]->defaultBatchSize(live) << ',' << std::setprecision(12)
+                              << medians[path] << ',' << speedup << ',' << latency_scaling << ','
+                              << key_scaling << ',' << latency_scaling / key_scaling << '\n';
+                }
+                // Observe the timed owner before any oracle can repair its bytes.
+                for (size_t path = 0; path < engines.size(); ++path)
+                {
+                    std::vector<float> replay;
+                    ASSERT_TRUE(benchmarks[path]->observeDefaultTimingBytes(live, replay)) << benchmarks[path]->error();
+                    ASSERT_EQ(std::memcmp(bytes[path].data(), replay.data(), replay.size() * sizeof(float)), 0);
+                    ASSERT_TRUE(benchmarks[path]->validatedDefaultBytes(live, replay)) << benchmarks[path]->error();
+                    ASSERT_EQ(std::memcmp(bytes[path].data(), replay.data(), replay.size() * sizeof(float)), 0);
+                }
+            }
+            if (mode == QKMeasurement::TimingReplay) continue;
+            for (size_t path = 0; path < engines.size(); ++path)
+            {
+                const auto &points = scaling_points[path];
+                ASSERT_EQ(points.size(),7u);
+                double mean_k = 0.0, mean_us = 0.0;
+                for (const auto &[k,us] : points) { mean_k += k; mean_us += us; }
+                mean_k /= points.size(); mean_us /= points.size();
+                double covariance = 0.0, variance_k = 0.0, variance_us = 0.0;
+                for (const auto &[k,us] : points)
+                {
+                    covariance += (k-mean_k)*(us-mean_us);
+                    variance_k += (k-mean_k)*(k-mean_k);
+                    variance_us += (us-mean_us)*(us-mean_us);
+                }
+                ASSERT_GT(variance_k,0.0); ASSERT_GT(variance_us,0.0);
+                const double slope = covariance/variance_k;
+                const double intercept = mean_us-slope*mean_k;
+                double residual = 0.0;
+                for (const auto &[k,us] : points)
+                    residual += (us-intercept-slope*k)*(us-intercept-slope*k);
+                const double r_squared = 1.0-residual/variance_us;
+                const double last_doubling = points.back().second/points[points.size()-2].second;
+                std::cout << "FA2_QK_LINEARITY," << geometry.sources << ',' << engine_names[path]
+                          << ',' << slope << ',' << intercept << ',' << r_squared << ',' << last_doubling << '\n';
+                // Fixed-M causal work is affine in KV, not proportional through
+                // the origin. The long-end bound admits 10% timing variation
+                // above ideal doubling while rejecting quadratic growth; the
+                // full-curve fit also guards an earlier capacity-dependent bend.
+                EXPECT_GT(slope,0.0);
+                EXPECT_GE(r_squared,0.995) << geometry.sources << ':' << engine_names[path];
+                EXPECT_LE(last_doubling,2.2) << geometry.sources << ':' << engine_names[path];
+            }
+        }
+#endif
+    }
+
+    /** @test Replay actual internal timing parents through threshold, poison and reset. */
+    TEST_F(ROCmFlashAttentionContextParallelPerf, CapturedBatchEventBoundaryReplay)
+    {
+        runNativeGfx1100QKPrefixScaling(has_device_,
+            llaminar2::rocm::FlashAttentionQKEngine::ContextAdaptive, QKMeasurement::TimingReplay);
+    }
+
+    /** @test Automatic retains internal event ownership across its device live-prefix rule. */
+    TEST_F(ROCmFlashAttentionContextParallelPerf, AutomaticCapturedBatchEventBoundaryReplay)
+    {
+        runNativeGfx1100QKPrefixScaling(has_device_,
+            llaminar2::rocm::FlashAttentionQKEngine::Automatic, QKMeasurement::TimingReplay);
+    }
+
+    /** @test Measure the installed automatic work-size rule through64K and reset. */
+    TEST_F(ROCmFlashAttentionContextParallelPerf, NativeGfx1100QKAutomaticFixedQueryPrefixScaling)
+    {
+        runNativeGfx1100QKPrefixScaling(has_device_, llaminar2::rocm::FlashAttentionQKEngine::Automatic);
+    }
+
+    /** @test Preserve the original unconditional matrix candidate scaling owner. */
+    TEST_F(ROCmFlashAttentionContextParallelPerf, NativeGfx1100QKWmmaFixedQueryPrefixScaling)
+    {
+        runNativeGfx1100QKPrefixScaling(has_device_, llaminar2::rocm::FlashAttentionQKEngine::WmmaFourPlane);
+    }
+
+    /** @test Measure one retained adaptive query kernel across threshold/reset and 64K. */
+    TEST_F(ROCmFlashAttentionContextParallelPerf, NativeGfx1100QKAdaptiveFixedQueryPrefixScaling)
+    {
+        runNativeGfx1100QKPrefixScaling(has_device_, llaminar2::rocm::FlashAttentionQKEngine::ContextAdaptive);
+    }
+
+    /** @brief Certify generic captured attention policy across the complete Qwen catalog. */
     TEST_F(
         ROCmFlashAttentionContextParallelPerf,
         QwenCatalogGeometryPolicyAllNativeFormats)
@@ -2054,9 +3050,17 @@ namespace
      * This test is skipped unless `LLAMINAR_ROCM_FA2_PROFILE_M` is positive.
      * Optional selectors are `..._KV`, `..._CAPACITY`, `..._SLOTS`,
      * `..._PHASE_BLOCKS`, `..._REDUCER_WAVEFRONTS`, `..._REDUCER_BLOCKS`,
-     * `..._FORMAT`, `..._MODE`, and `..._GEOMETRY`. Named geometries are
-     * `qwen35_tp8` (the default), `qwen7_tp1`, and `qwen27_tp4`; they isolate
-     * the replicated-GQA, packed device-direct, and context-parallel regimes.
+     * `..._FORMAT`, `..._MODE`, and `..._GEOMETRY`. Mode `default` resolves
+     * the installed geometry policy; `direct` and `context` isolate a schedule.
+     * Prefix those modes with `wmma_` or `ordered_` to record one explicit QK
+     * engine on the actual visible gfx1100. No new runtime environment key is
+     * required. For the fixed-M512 pair, dense uses `qwen27_tp2` and MoE uses
+     * `qwen35_tp2`; the retained capacity can stay65536 as live KV grows.
+     * Named geometries are
+     * `qwen35_tp1`, `qwen35_tp2`, `qwen35_tp4`, `qwen35_tp8` (the default),
+     * `qwen7_tp1`, and `qwen27_tp4`. The Qwen35 degrees reproduce the exact
+     * shard-scaling probe geometries, including replicated GQA after TP2;
+     * the other models isolate packed-direct and context-parallel regimes.
      */
     TEST_F(
         ROCmFlashAttentionContextParallelPerf,
@@ -2070,6 +3074,8 @@ namespace
         const int m = positiveEnvironmentValue("LLAMINAR_ROCM_FA2_PROFILE_M");
         if (m == 0)
             GTEST_SKIP() << "Set LLAMINAR_ROCM_FA2_PROFILE_M to profile a point";
+        ASSERT_EQ(::testing::UnitTest::GetInstance()->test_to_run_count(), 1)
+            << "Exact attention profiling requires one selected GTest";
         const int live_kv = std::max(
             m,
             positiveEnvironmentValue("LLAMINAR_ROCM_FA2_PROFILE_KV"));
@@ -2086,10 +3092,49 @@ namespace
             "LLAMINAR_ROCM_FA2_PROFILE_REDUCER_BLOCKS");
         const std::string requested_format =
             environmentString("LLAMINAR_ROCM_FA2_PROFILE_FORMAT");
-        const std::string requested_mode =
+        std::string requested_mode =
             environmentString("LLAMINAR_ROCM_FA2_PROFILE_MODE");
         const std::string requested_geometry =
             environmentString("LLAMINAR_ROCM_FA2_PROFILE_GEOMETRY");
+        using QKEngine = llaminar2::rocm::FlashAttentionQKEngine;
+        QKEngine qk_engine = QKEngine::Automatic;
+        const bool automatic_native_profile = requested_mode.starts_with("auto_");
+        if (automatic_native_profile) requested_mode.erase(0,5);
+        else if (requested_mode.starts_with("wmma_"))
+        {
+            qk_engine = QKEngine::WmmaFourPlane;
+            requested_mode.erase(0, 5);
+        }
+        else if (requested_mode.starts_with("adaptive_"))
+        {
+            qk_engine = QKEngine::ContextAdaptive;
+            requested_mode.erase(0, 9);
+        }
+        else if (requested_mode.starts_with("ordered_"))
+        {
+            qk_engine = QKEngine::OrderedDot2;
+            requested_mode.erase(0, 8);
+        }
+        int ordinal = 0, compute_units = properties_.multiProcessorCount;
+        size_t lds_capacity = std::max<size_t>(properties_.sharedMemPerBlock,
+                                             rocm_policy::kROCmFA2LDSCapacityBytes);
+        if (qk_engine != QKEngine::Automatic || automatic_native_profile)
+        {
+            const auto &inventory = llaminar2::rocmHardwareMetadata();
+            ordinal = -1;
+            for (size_t index = 0; index < inventory.size(); ++index)
+            {
+                const auto &candidate = inventory.at(static_cast<int>(index));
+                if (candidate.isa_target == "gfx1100" || candidate.isa_target.starts_with("gfx1100:"))
+                {
+                    ordinal = candidate.ordinal;
+                    compute_units = candidate.compute_units;
+                    lds_capacity = candidate.lds_per_block;
+                    break;
+                }
+            }
+            if (ordinal < 0) GTEST_SKIP() << "Native gfx1100 is not visible";
+        }
 
         NativeKVFormat format = NativeKVFormat::FP16;
         if (requested_format == "FP32")
@@ -2103,44 +3148,100 @@ namespace
                 << "Unknown LLAMINAR_ROCM_FA2_PROFILE_FORMAT="
                 << requested_format;
 
-        const bool context = requested_mode != "direct";
         ASSERT_TRUE(
             requested_mode.empty() || requested_mode == "direct" ||
-            requested_mode == "context")
+            requested_mode == "context" || requested_mode == "default")
             << "Unknown LLAMINAR_ROCM_FA2_PROFILE_MODE=" << requested_mode;
         ParticipantAttentionGeometry geometry{};
         if (requested_geometry.empty() ||
+            requested_geometry == "qwen35_tp1" ||
+            requested_geometry == "qwen35_tp2" ||
+            requested_geometry == "qwen35_tp4" ||
             requested_geometry == "qwen35_tp8")
         {
-            geometry = {
-                "Qwen3.6-35B-A3B@TP8", 2, 2, 256, 0, 8};
+            const int degree = requested_geometry == "qwen35_tp1" ? 1
+                               : requested_geometry == "qwen35_tp2" ? 2
+                               : requested_geometry == "qwen35_tp4" ? 4
+                                                                      : 8;
+            // Share the scaling fixture's sharding calculation. In particular,
+            // replicated GQA retains the full model's ratio, not the TP degree.
+            geometry = resolveParticipantGeometry(
+                {"Qwen3.6-35B-A3B", 16, 2, 256}, degree);
         }
         else if (requested_geometry == "qwen7_tp1")
         {
             geometry = {
                 "Qwen2.5-7B@TP1", 28, 4, 128, 0, 0};
         }
-        else if (requested_geometry == "qwen27_tp4")
+        else if (requested_geometry == "qwen27_tp2" || requested_geometry == "qwen27_tp4")
         {
-            geometry = {
-                "Qwen3.5/3.6-27B@TP4", 6, 1, 256, 0, 0};
+            const int degree = requested_geometry == "qwen27_tp2" ? 2 : 4;
+            geometry = {degree == 2 ? "Qwen3.5/3.6-27B@TP2" : "Qwen3.5/3.6-27B@TP4",
+                        24 / degree, 4 / degree, 256, 0, 0};
         }
         else
         {
             FAIL() << "Unknown LLAMINAR_ROCM_FA2_PROFILE_GEOMETRY="
                    << requested_geometry;
         }
+        const auto &profile_hardware = llaminar2::rocmHardwareMetadata().at(ordinal);
+        const bool expected_automatic_adaptive = qk_engine == QKEngine::Automatic &&
+            (profile_hardware.isa_target == "gfx1100" || profile_hardware.isa_target.starts_with("gfx1100:")) &&
+            m == 512 && capacity == 65536 && format == NativeKVFormat::FP16 && geometry.head_dim == 256 &&
+            ((geometry.n_heads == 12 && geometry.n_kv_heads == 2) || (geometry.n_heads == 8 && geometry.n_kv_heads == 1)) &&
+            geometry.head_start == 0 && geometry.replicated_gqa_n_rep == 0 &&
+            (requested_mode == "default" || requested_mode == "direct");
+        llaminar2::rocm::ScopedFlashAttentionQKEngine selected_qk(qk_engine);
         CapturedROCmFA2Benchmark benchmark(
             geometry,
             format,
             m,
             capacity,
-            properties_.multiProcessorCount,
-            std::max<std::size_t>(
-                properties_.sharedMemPerBlock,
-                rocm_policy::kROCmFA2LDSCapacityBytes));
+            compute_units,
+            lds_capacity,
+            ordinal);
         ASSERT_TRUE(benchmark.ready()) << benchmark.error();
         ASSERT_TRUE(benchmark.prepareQueryRows(m)) << benchmark.error();
+        const auto authenticate_profile = [&](const std::vector<hipKernelNodeParams> &nodes)
+        {
+            int matrix_nodes = 0;
+            for (const auto &node : nodes)
+            {
+                const char *name = benchmark.defaultKernelName(node);
+                ASSERT_NE(name, nullptr);
+                const std::string symbol(name);
+                if (symbol.find("flash_attention_2_mi50_kernel") != std::string::npos)
+                {
+                    const bool wmma = symbol.find("Lb1EE") != std::string::npos ||
+                        symbol.find(", true>(") != std::string::npos;
+                    ASSERT_EQ(wmma, qk_engine == QKEngine::WmmaFourPlane || qk_engine == QKEngine::ContextAdaptive ||
+                        expected_automatic_adaptive) << symbol;
+                    const bool adaptive = symbol.find("FlashAttentionQKBranchPolicyE1ELb1EE") != std::string::npos ||
+                        symbol.find("FlashAttentionQKBranchPolicy)1, true>(") != std::string::npos;
+                    ASSERT_EQ(adaptive, qk_engine == QKEngine::ContextAdaptive || expected_automatic_adaptive) << symbol;
+                    matrix_nodes += wmma;
+                }
+                hipFuncAttributes attributes{};
+                ASSERT_EQ(hipFuncGetAttributes(&attributes, node.func), hipSuccess);
+                ASSERT_EQ(attributes.localSizeBytes, 0U) << symbol;
+                std::cout << "FA2_QK_PROFILE_RESOURCE," << ordinal << ',' << requested_mode << ','
+                          << m << ',' << live_kv << ',' << attributes.numRegs << ',' << node.sharedMemBytes
+                          << ',' << attributes.localSizeBytes << ',' << node.blockDim.x << ','
+                          << node.gridDim.x << ',' << node.gridDim.y << ',' << node.gridDim.z << ',' << symbol << '\n';
+            }
+            if (qk_engine == QKEngine::WmmaFourPlane || qk_engine == QKEngine::ContextAdaptive || expected_automatic_adaptive)
+                ASSERT_GT(matrix_nodes, 0);
+        };
+        if (requested_mode == "default")
+        {
+            ASSERT_TRUE(benchmark.captureDefaultGraph()) << benchmark.error();
+            hipKernelNodeParams node{};
+            ASSERT_TRUE(benchmark.defaultKernelInventory(node)) << benchmark.error();
+            ASSERT_NO_FATAL_FAILURE(authenticate_profile({node}));
+            ASSERT_TRUE(benchmark.replayDefaultOnceForProfiler(live_kv)) << benchmark.error();
+            return;
+        }
+        const bool context = requested_mode != "direct";
         if (context)
         {
             ASSERT_TRUE(benchmark.captureContextCandidate(
@@ -2150,6 +3251,16 @@ namespace
                 phase_blocks))
                 << benchmark.error();
         }
+        std::vector<hipKernelNodeParams> nodes;
+        if (context)
+            ASSERT_TRUE(benchmark.contextKernelInventory(nodes)) << benchmark.error();
+        else
+        {
+            hipKernelNodeParams node{};
+            ASSERT_TRUE(benchmark.directKernelInventory(node)) << benchmark.error();
+            nodes.push_back(node);
+        }
+        ASSERT_NO_FATAL_FAILURE(authenticate_profile(nodes));
         ASSERT_TRUE(benchmark.replayOnceForProfiler(context, live_kv))
             << benchmark.error();
 #endif

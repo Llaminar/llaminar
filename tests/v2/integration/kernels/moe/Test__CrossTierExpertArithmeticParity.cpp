@@ -8,7 +8,7 @@
  * be iterated without rebuilding either backend's monolithic MoE test binary.
  */
 
-#include "NativeVNNIExpertTransferParityTest.h"
+#include "NativeQuantisedExpertTransferParityTest.h"
 #include "execution/moe/DeviceMoEExpertDescriptorBuilder.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #include "../../../utils/CPUProjectionTestWorkspace.h"
@@ -122,7 +122,7 @@ namespace
     {
         using namespace llaminar2;
         using namespace llaminar2::test;
-        using namespace native_vnni_transfer_parity_detail;
+        using namespace native_quantised_transfer_parity_detail;
         using CpuKernel = gemm::FloatingPointGemmKernel;
         constexpr int d_model = 3072;
         constexpr int intermediate = 1024;
@@ -219,9 +219,12 @@ namespace
                     runtime->deviceLayerState(0), hidden.get(), router.get(),
                     d_model, 1, 1, true, nullptr, nullptr, false, false, nullptr,
                     RoutedExpertRowExecutionPolicy::ParticipantAssigned);
+                // Only the reducer owns the folded output. Capturing the
+                // producer with no binding prevents a phantom output-plane
+                // dependency on participants that only publish route slots.
                 const bool computed = kernel->groupedExpertDecodeFromRuntime(
                     runtime->deviceLayerState(0), hidden.get(), gate_table, down_table,
-                    1, output.get(), d_model, intermediate,
+                    1, nullptr, d_model, intermediate,
                     MoEDecodeDescriptorSource::RuntimePlacementTable, routes.get());
                 const bool reduced = kernel->reduceCanonicalRouteContributions(
                     routes.get(), output.get(), 1, 1, d_model);
@@ -286,19 +289,39 @@ TEST(Test__CrossTierExpertArithmeticParity, CPUAndROCmFloatingExpertDecodeIsByte
     runFloatingCrossTierDecodeParity(device, stream.get());
 }
 
-/** @test Prove all quantized GPU-aligned experts are CPU/ROCm byte-identical. */
-TEST(
-    Test__CrossTierExpertArithmeticParity,
-    CPUAndROCmAllQuantizedExpertFormatsAreByteExactAcrossM)
+namespace
+{
+    constexpr std::size_t kROCmArithmeticFormatGroups = 3;
+
+    /** @brief Run a bounded slice of the complete CPU/ROCm arithmetic matrix. */
+    class ROCmCrossTierExpertArithmeticParity : public ::testing::TestWithParam<std::size_t>
+    {
+    };
+}
+
+/** @test Preserve original format operands and prove CPU/ROCm byte equality for every M in this slice. */
+TEST_P(ROCmCrossTierExpertArithmeticParity, QuantizedExpertFormatsAreByteExactAcrossM)
 {
     const auto device = llaminar2::DeviceId::rocm(0);
     auto *backend = llaminar2::getBackendFor(device);
     if (!backend || backend->deviceCount() <= 0)
         GTEST_SKIP() << "No ROCm device available";
     ScopedBackendStream stream(device);
+    const auto formats = llaminar2::test::native_quantised_transfer_parity_detail::crossTierArithmeticFormats();
+    const auto group = GetParam();
+    const llaminar2::test::CrossTierArithmeticFormatRange range{
+        .begin = formats.size() * group / kROCmArithmeticFormatGroups,
+        .end = formats.size() * (group + 1) / kROCmArithmeticFormatGroups,
+    };
     llaminar2::test::runCPUToGPUAllFormatExpertArithmeticParity(
         "ROCm",
         device,
-        stream.get());
+        stream.get(),
+        formats,
+        1.0f,
+        range);
 }
+
+INSTANTIATE_TEST_SUITE_P(FormatGroups, ROCmCrossTierExpertArithmeticParity,
+    ::testing::Range(std::size_t{0}, kROCmArithmeticFormatGroups));
 #endif

@@ -8,13 +8,20 @@
  * a NUMA placement. The same intent then selects the CPU MPI tuning profile.
  * An explicit CPU node requires a real physical-core set before self-launch;
  * unresolved locality never disables the default full-team MPI binding.
+ * Native OpenMP owns the capacity-ordered place list before MPI admission;
+ * process-local startup publication survives worker retirement and recreation
+ * without per-region scheduler calls or a manually mirrored worker pool.
  */
 
 #include "app/MPIBootstrapPhase.h"
 #include "backends/ComputeBackend.h"
+#include "backends/HardwareInventory.h"
+#include "config/ConfigValidator.h"
+#include <array>
 #include "utils/Logger.h"
 #include "utils/DebugEnv.h"
 #include "utils/NUMATopology.h"
+#include "utils/ScopedOpenMPPartitionAffinity.h"
 #include <omp.h>
 #include <sched.h>
 #include <iostream>
@@ -25,9 +32,30 @@
 #include <map>
 #include <filesystem>
 #include <stdexcept>
+#include <string_view>
+#include <charconv>
+#include <optional>
+#include <cerrno>
+#include <cstring>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <mpi.h>
 
 namespace llaminar2
 {
+    namespace
+    {
+        /**
+         * @brief Whether this rank was self-launched with one worker per physical core.
+         * @return True when original entry admitted the launcher's native core policy.
+         * @details Socket-wide ranks retain their authored policy without a core token.
+         */
+        bool selfBootstrappedCorePlaces()
+        {
+            const char *self = DebugEnv::envValue("LLAMINAR_SELF_BOOTSTRAPPED");
+            return self && std::string_view(self)=="1" && NativeCPUPlacement::hasCoreAdmission();
+        }
+    } // namespace
 
     BootstrapDeviceIntent MPIBootstrapPhase::classifyDeviceIntent(
         const OrchestrationConfig &config)
@@ -104,37 +132,7 @@ namespace llaminar2
     // =========================================================================
 
     std::vector<int> MPIBootstrapPhase::parseCpuList(const std::string &cpulist)
-    {
-        std::vector<int> cpus;
-        std::stringstream ss(cpulist);
-        std::string token;
-        while (std::getline(ss, token, ','))
-        {
-            if (token.empty())
-            {
-                continue;
-            }
-            auto dash = token.find('-');
-            if (dash == std::string::npos)
-            {
-                cpus.push_back(std::stoi(token));
-                continue;
-            }
-            int start = std::stoi(token.substr(0, dash));
-            int end = std::stoi(token.substr(dash + 1));
-            if (end < start)
-            {
-                std::swap(start, end);
-            }
-            for (int cpu = start; cpu <= end; ++cpu)
-            {
-                cpus.push_back(cpu);
-            }
-        }
-        std::sort(cpus.begin(), cpus.end());
-        cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
-        return cpus;
-    }
+    { return NativeCPUPlacement::parseCpuList(cpulist); }
 
     int MPIBootstrapPhase::detectCpuNumaNode(int cpu)
     {
@@ -154,7 +152,26 @@ namespace llaminar2
         const DeviceManager &dm,
         const CPUTopology &cpu_topology)
     {
-        const auto &devices = dm.devices();
+        if (const auto *hardware = dm.hardware();
+            hardware && !hardware->cpu_numa_devices.empty())
+        {
+            std::vector<ComputeDevice> observed(dm.devices().begin(), dm.devices().end());
+            observed.reserve(observed.size() + hardware->cpu_numa_devices.size());
+            for (const auto &[node, cpu_device] : hardware->cpu_numa_devices)
+            {
+                (void)node;
+                observed.push_back(cpu_device);
+            }
+            return resolveInferenceNUMANodes(config, observed, cpu_topology);
+        }
+        return resolveInferenceNUMANodes(config, dm.devices(), cpu_topology);
+    }
+
+    std::set<int> MPIBootstrapPhase::resolveInferenceNUMANodes(
+        const OrchestrationConfig &config,
+        std::span<const ComputeDevice> devices,
+        const CPUTopology &cpu_topology)
+    {
         std::set<int> numa_nodes;
 
         auto device_numa = [&](const GlobalDeviceAddress &addr) -> int
@@ -248,27 +265,84 @@ namespace llaminar2
                 return numa_nodes;
         }
 
+        // Automatic planning/serving discovery: launch one MPI rank per observed
+        // NUMA node owning an eligible requested compute backend (Rule 5: each rank
+        // owns GPUs/CPUs only on its local NUMA node). Single-backend filters stay
+        // confined to the NUMA node(s) carrying that backend; heterogeneous filters
+        // (e.g., cuda,rocm or cuda,cpu) discover every eligible NUMA partition
+        // without requiring manual --mpi-procs.
+        const bool has_explicit_placement =
+            detectDeviceSelectionMode(config) != DeviceSelectionMode::UNSPECIFIED ||
+            config.cpu_global_tp_all_local || config.pp_degree > 1 ||
+            config.cpu_layers > 0 || config.tp_local_degree > 1 ||
+            config.tp_global_degree > 1 || config.heterogeneous_mode ||
+            (config.moe_routed_expert_plan && config.moe_routed_expert_plan->enabled);
+        const bool is_automatic_request =
+            config.planning_mode == OrchestrationPlanningMode::Automatic ||
+            (config.planning_mode == OrchestrationPlanningMode::InferFromPlacement &&
+             !has_explicit_placement && config.config_file_path.empty());
+        if (is_automatic_request)
+        {
+            const AutomaticOrchestrationRequest automatic(config.automatic_planning);
+            bool saw_observed_cpu_numa = false;
+            for (const auto &dev : devices)
+            {
+                if (dev.numa_node < 0)
+                    continue;
+                if (dev.type == ComputeBackendType::GPU_CUDA &&
+                    automatic.allows(DeviceType::CUDA))
+                {
+                    numa_nodes.insert(dev.numa_node);
+                }
+                else if (dev.type == ComputeBackendType::GPU_ROCM &&
+                         automatic.allows(DeviceType::ROCm))
+                {
+                    numa_nodes.insert(dev.numa_node);
+                }
+                else if (dev.type == ComputeBackendType::CPU &&
+                         automatic.allows(DeviceType::CPU))
+                {
+                    numa_nodes.insert(dev.numa_node);
+                    saw_observed_cpu_numa = true;
+                }
+            }
+            if (automatic.allows(DeviceType::CPU) && !saw_observed_cpu_numa)
+            {
+                for (int n = 0; n < cpu_topology.numa_nodes; ++n)
+                    numa_nodes.insert(n);
+            }
+            if (!numa_nodes.empty())
+                return numa_nodes;
+        }
+
         // Default: NUMA 0
         numa_nodes.insert(0);
         return numa_nodes;
     }
 
     int MPIBootstrapPhase::physicalRepresentativeForCpu(int cpu)
-    {
-        std::ifstream siblings_file("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
-        if (!siblings_file.is_open())
-        {
-            return cpu;
-        }
+    { return NativeCPUPlacement::physicalRepresentativeForCpu(cpu); }
 
-        std::string siblings;
-        std::getline(siblings_file, siblings);
-        auto sibling_cpus = parseCpuList(siblings);
-        if (sibling_cpus.empty())
-        {
-            return cpu;
-        }
-        return *std::min_element(sibling_cpus.begin(), sibling_cpus.end());
+    long MPIBootstrapPhase::cpuCapacity(int cpu,const std::string &root)
+    { return NativeCPUPlacement::cpuCapacity(cpu,root); }
+
+    std::vector<int> MPIBootstrapPhase::capacityOrderedCpus(std::vector<int> cpus,const std::string &root)
+    { return NativeCPUPlacement::capacityOrderedCpus(std::move(cpus),root); }
+
+    std::vector<std::vector<int>> MPIBootstrapPhase::capacityOrderedCorePlaces(
+        const std::vector<int> &cpus,const std::string &root)
+    { return NativeCPUPlacement::capacityOrderedCorePlaces(cpus,root); }
+
+    void MPIBootstrapPhase::bindNativeCoreMaster(const NativeOpenMPCorePlaces &places)
+    {
+        int initialized=0;
+        if(&NativeCPUPlacement::admission()!=&places || MPI_Initialized(&initialized)!=MPI_SUCCESS || initialized)
+            throw std::runtime_error("Foreign, stale or late native OpenMP core place admission");
+        cpu_set_t master;
+        CPU_ZERO(&master);
+        for(const int cpu:places.places_.front())CPU_SET(cpu,&master);
+        if(::sched_setaffinity(0,sizeof(master),&master)!=0)
+            throw std::runtime_error("Cannot bind rank master to its native OpenMP core place");
     }
 
     bool MPIBootstrapPhase::verifyStartupThreadAffinity(int required_numa,
@@ -454,12 +528,22 @@ namespace llaminar2
         omp_set_dynamic(0);
     }
 
-    void MPIBootstrapPhase::configureClusterRankThreads(const OrchestrationConfig &config)
+    void MPIBootstrapPhase::configureClusterRankThreads(const OrchestrationConfig &config,
+                                                       const NativeOpenMPCorePlaces &places)
     {
+        int initialized=0;
+        if(&NativeCPUPlacement::admission()!=&places || MPI_Initialized(&initialized)!=MPI_SUCCESS || initialized)
+            throw std::runtime_error("Rank worker configuration requires original native CPU startup admission");
+        // Observe the whole admitted partition, not the pre-main first place.
+        // Retire this temporary mask before installing permanent team placement:
+        // restoring an old master place afterward would overlap another worker.
         cpu_set_t affinity;
         CPU_ZERO(&affinity);
-        if (sched_getaffinity(0, sizeof(affinity), &affinity) != 0)
-            throw std::runtime_error("Cannot read MPI rank affinity for cluster worker admission");
+        {
+            const ScopedOpenMPPartitionAffinity admitted_partition;
+            if (sched_getaffinity(0, sizeof(affinity), &affinity) != 0)
+                throw std::runtime_error("Cannot read MPI rank affinity for cluster worker admission");
+        }
         std::map<int, int> physical_cores;
         for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
             if (CPU_ISSET(cpu, &affinity))
@@ -469,35 +553,29 @@ namespace llaminar2
         MPILaunchConfig workers;
         workers.omp_threads_per_rank = config.n_threads > 0
             ? config.n_threads : static_cast<int>(physical_cores.size());
-        workers.omp_places = "cores";
-        workers.omp_proc_bind = "close";
+        workers.omp_places = places.encoding_;
+        switch(places.binding_)
+        {
+        case omp_proc_bind_close:workers.omp_proc_bind="close";break;
+        case omp_proc_bind_spread:workers.omp_proc_bind="spread";break;
+        case omp_proc_bind_true:workers.omp_proc_bind="true";break;
+        case omp_proc_bind_master:workers.omp_proc_bind="master";break;
+        default:throw std::runtime_error("Unsupported native physical-core binding policy");
+        }
         MPIBootstrap::configureOpenMPEnvironment(MPIBootstrap::detectCPUTopology(), workers);
         // libgomp may already have parsed its environment before main(). The
         // explicit runtime operation makes the observed team size authoritative.
         omp_set_dynamic(0);
         omp_set_num_threads(workers.omp_threads_per_rank);
 
-        // libgomp has no runtime setter for OMP_PLACES. Bind its persistent
-        // worker pool using the rank's own allowed CPU IDs instead of relying
-        // on environment strings changed after the runtime was loaded. Select
-        // an allowed sibling of each physical core, never an unavailable ID.
-        std::vector<int> worker_cpus;
-        for (const auto &[physical, allowed] : physical_cores)
-            worker_cpus.push_back(allowed);
-        int binding_failed = 0;
-#pragma omp parallel reduction(| : binding_failed)
-        {
-            cpu_set_t worker;
-            CPU_ZERO(&worker);
-            CPU_SET(worker_cpus[static_cast<std::size_t>(omp_get_thread_num()) % worker_cpus.size()], &worker);
-            binding_failed |= sched_setaffinity(0, sizeof(worker), &worker) != 0;
-        }
-        if (binding_failed)
-            throw std::runtime_error("Cannot bind MPI cluster rank's OpenMP workers to their physical cores");
+        // Worker creation and replacement consume the same native place table.
+        // Only the caller needs restoration after temporary partition observation.
+        bindNativeCoreMaster(places);
     }
 
     BootstrapResult MPIBootstrapPhase::execute(const OrchestrationConfig &config,
-                                               int argc, char *argv[])
+                                               int argc, char *argv[],
+                                               MPIBootstrapArgumentPolicy arguments)
     {
         const auto device_intent = installDeviceStartupIntent(config);
         const bool automatic_multi_rank_discovery =
@@ -512,10 +590,24 @@ namespace llaminar2
         // If already in MPI context or bootstrap disabled, continue to runtime init
         if (mpi_env.is_mpi_process || config.mpi_no_bootstrap)
         {
+            // An explicit --mpi-procs rank sizes its team from the admitted
+            // rank partition only when original entry admitted native core
+            // places; worker places are never minted after entry. Without that
+            // admission the rank keeps its native OpenMP environment unchanged.
+            const bool explicit_rank_count =
+                config.mpi_procs > 0 && NativeCPUPlacement::hasCoreAdmission();
             if (mpi_env.is_mpi_process &&
                 (!config.hostfile.empty() || config.execution_rank_selection ||
-                 automatic_multi_rank_discovery))
-                configureClusterRankThreads(config);
+                 automatic_multi_rank_discovery || explicit_rank_count))
+            {
+                const auto &places=NativeCPUPlacement::admission();
+                configureClusterRankThreads(config,places);
+            }
+            else if (mpi_env.is_mpi_process && selfBootstrappedCorePlaces())
+            {
+                const auto &places=NativeCPUPlacement::admission();
+                bindNativeCoreMaster(places);
+            }
             return {BootstrapResult::Action::CONTINUE, 0};
         }
 
@@ -526,7 +618,7 @@ namespace llaminar2
             if (config.mpi_dry_run)
             {
                 for (const auto &argument : MPIBootstrap::buildMPIRunCommand(
-                         argc, argv, launch, cpu_topology))
+                         argc, argv, launch, cpu_topology, arguments))
                     std::cout << argument << ' ';
                 std::cout << '\n';
                 return {BootstrapResult::Action::EXIT, 0};
@@ -534,7 +626,7 @@ namespace llaminar2
             // No unresolved auto plan can narrow the discovery namespace to
             // the launcher's NUMA-0 default. MPI starts the requested ranks;
             // their actual CPU/GPU inventory is gathered after initialization.
-            const int result = MPIBootstrap::selfLaunchMPI(argc, argv, launch, cpu_topology);
+            const int result = MPIBootstrap::selfLaunchMPI(argc, argv, launch, cpu_topology, arguments);
             return {BootstrapResult::Action::EXIT, result < 0 ? 1 : result};
         }
 
@@ -630,25 +722,21 @@ namespace llaminar2
             }
 
             const int target_numa = config.device_for_this_rank->numa_node;
-            const auto cpu_set = MPIBootstrap::getPhysicalCpuSetForNumaNode(target_numa);
-            if (cpu_set.empty())
-            {
-                throw std::runtime_error(
-                    "Explicit CPU NUMA target " + std::to_string(target_numa) +
-                    " has no physical CPU set; refusing to launch with different affinity");
-            }
-
-            // Only replace socket mapping once the requested node is proven.
-            // A NUMA node may be smaller than a socket: size its worker team
-            // from these actual physical cores, never an unrelated socket sum.
-            launch_config.cpu_set = cpu_set;
-            launch_config.omp_threads_per_rank = static_cast<int>(parseCpuList(cpu_set).size());
+            const auto *hardware = dm.hardware();
+            if (!hardware)
+                throw std::logic_error("Explicit NUMA launch requires original cached CPU placement");
+            const std::array selected{target_numa};
+            const auto logical = NUMATopology::logicalMPICoresForNUMANodes(hardware->mpi_core_placement, selected);
+            const auto mapping = MPINUMAMapping::fromObservedPlacement(hardware->mpi_core_placement, selected);
+            if (launch_config.num_procs == 1) launch_config.numa_mapping = mapping;
+            else launch_config.cpu_set = mapping.cpuSet(); // Preserve explicit multi-rank-on-one-node geometry.
+            launch_config.omp_threads_per_rank = static_cast<int>(logical.at(target_numa).size());
             launch_config.omp_places = "cores";
             launch_config.omp_proc_bind = "close";
             launch_config.bind_to_socket = false;
             launch_config.map_by_socket = false;
             LOG_INFO("[Main] Explicit CPU NUMA target " << target_numa
-                     << " detected; applying MPI cpu-set='" << cpu_set << "'");
+                     << " uses original hwloc logical core set='" << mapping.cpuSet() << "'");
         }
 
         // GPU NUMA affinity
@@ -662,27 +750,45 @@ namespace llaminar2
             if (inference_numas.size() == 1)
             {
                 const int target_numa = *inference_numas.begin();
-                std::string cpu_set = MPIBootstrap::getPhysicalCpuSetForNumaNode(target_numa);
-                if (cpu_set.empty())
-                    cpu_set = MPIBootstrap::getCpuSetForNumaNode(target_numa);
-
-                if (!cpu_set.empty())
-                {
-                    launch_config.bind_to_socket = false;
-                    launch_config.map_by_socket = false;
-                    launch_config.cpu_set = cpu_set;
-                    launch_config.omp_threads_per_rank = std::max(1, cpu_topology.cores_per_socket);
-                    launch_config.omp_places = "cores";
-                    launch_config.omp_proc_bind = "close";
-
-                    LOG_DEBUG("[Main] All target devices on NUMA node " << target_numa
-                                                                        << "; binding MPI process to cpu-set='" << cpu_set << "'");
-                }
+                const auto *hardware = dm.hardware();
+                if (!hardware)
+                    throw std::logic_error("GPU NUMA launch requires original cached CPU placement");
+                const std::array selected{target_numa};
+                const auto logical = NUMATopology::logicalMPICoresForNUMANodes(hardware->mpi_core_placement, selected);
+                const auto mapping = MPINUMAMapping::fromObservedPlacement(hardware->mpi_core_placement, selected);
+                if (launch_config.num_procs == 1) launch_config.numa_mapping = mapping;
+                else launch_config.cpu_set = mapping.cpuSet();
+                launch_config.bind_to_socket = false;
+                launch_config.map_by_socket = false;
+                launch_config.omp_threads_per_rank = static_cast<int>(logical.at(target_numa).size());
+                launch_config.omp_places = "cores";
+                launch_config.omp_proc_bind = "close";
+                LOG_DEBUG("[Main] All target devices on NUMA node " << target_numa
+                    << "; using hwloc logical core set='" << mapping.cpuSet() << "'");
             }
             else if (inference_numas.size() > 1)
             {
-                launch_config.bind_to_socket = true;
-                launch_config.map_by_socket = true;
+                // Exact local one-rank-per-node requests use MPI's native
+                // NUMA mapper, restricted to original hwloc logical core IDs.
+                // Socket indices cannot identify arbitrary NUMA labels or
+                // multiple nodes per package. Other explicit launch geometries
+                // retain their original mapping policy and admission checks.
+                if (config.hostfile.empty() &&
+                    launch_config.num_procs == static_cast<int>(inference_numas.size()))
+                {
+                    const auto *hardware = dm.hardware();
+                    if (!hardware)
+                        throw std::logic_error("MPI NUMA mapping requires its original cached CPU placement");
+                    const std::vector<int> selected(inference_numas.begin(), inference_numas.end());
+                    launch_config.numa_mapping = MPINUMAMapping::fromObservedPlacement(hardware->mpi_core_placement, selected);
+                    launch_config.bind_to_socket = false;
+                    launch_config.map_by_socket = false;
+                }
+                else
+                {
+                    launch_config.bind_to_socket = true;
+                    launch_config.map_by_socket = true;
+                }
                 launch_config.omp_threads_per_rank = std::max(1, cpu_topology.cores_per_socket);
                 launch_config.omp_places = "cores";
                 launch_config.omp_proc_bind = "close";
@@ -696,7 +802,7 @@ namespace llaminar2
                 }
                 LOG_INFO("[Main] Inference spans NUMA nodes {" << nodes_str
                                                                << "}; launching " << launch_config.num_procs
-                                                               << " process(es) with socket binding");
+                                                               << " process(es) with " << (launch_config.numa_mapping ? "observed NUMA" : "socket") << " binding");
             }
         }
 
@@ -712,7 +818,7 @@ namespace llaminar2
         MPIBootstrap::printConfigurationSummary(cpu_topology, launch_config, mpi_env);
 
         // Self-launch via mpirun (replaces current process)
-        int result = MPIBootstrap::selfLaunchMPI(argc, argv, launch_config, cpu_topology);
+        int result = MPIBootstrap::selfLaunchMPI(argc, argv, launch_config, cpu_topology, arguments);
 
         // If we get here, exec failed
         LOG_ERROR("Failed to self-launch via mpirun");

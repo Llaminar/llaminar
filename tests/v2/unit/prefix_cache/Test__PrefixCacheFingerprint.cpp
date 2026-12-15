@@ -4,17 +4,138 @@
  *
  * Exercise stable field hashing, policy-dependent epoch invalidation, and
  * immutable provenance without executing models or accessing accelerators.
+ * Numerical generation changes reject incompatible recurrent and terminal
+ * state using metadata alone, including the finite Q8 scale publication rule.
  */
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <set>
 #include <vector>
 
 #include "execution/moe/MoERuntimeTable.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 
 using namespace llaminar2;
+
+/** @brief QFN activation correction cannot restore state produced by the ordinary path. */
+TEST(Test__PrefixCacheFingerprint, FlashNextHCUpActivationSeparatesRestarts)
+{
+    const std::vector<PrefixFingerprintField> base{{"kv_cache_precision", "fp16"}};
+    std::set<uint64_t> keys{hashPrefixFingerprintFields("runtime", base)};
+    for (const auto policy : {QuantizedActivationOperandPrecision::SingleQ8,
+                              QuantizedActivationOperandPrecision::TwoTermQ8})
+    {
+        auto fields = base;
+        appendQwen4ExpArithmeticFingerprintFields(fields, policy);
+        const auto key = hashPrefixFingerprintFields("runtime", fields);
+        EXPECT_TRUE(keys.insert(key).second);
+        auto restarted = base;
+        appendQwen4ExpArithmeticFingerprintFields(restarted, policy);
+        std::reverse(restarted.begin(), restarted.end());
+        EXPECT_EQ(key, hashPrefixFingerprintFields("runtime", restarted));
+    }
+    EXPECT_EQ(keys.size(), 3u);
+    auto default_fields = base;
+    appendQwen4ExpArithmeticFingerprintFields(default_fields, kDefaultQwen4ExpHCUpActivation);
+    auto explicit_fields = base;
+    appendQwen4ExpArithmeticFingerprintFields(explicit_fields, QuantizedActivationOperandPrecision::TwoTermQ8);
+    auto opt_out_fields = base;
+    appendQwen4ExpArithmeticFingerprintFields(opt_out_fields, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(hashPrefixFingerprintFields("runtime", default_fields),
+              hashPrefixFingerprintFields("runtime", explicit_fields));
+    EXPECT_NE(hashPrefixFingerprintFields("runtime", default_fields),
+              hashPrefixFingerprintFields("runtime", opt_out_fields));
+}
+
+/** @brief Reject conflicting or invalid arithmetic before mutating compatibility material. */
+TEST(Test__PrefixCacheFingerprint, FlashNextHCUpActivationRejectsDuplicateAuthority)
+{
+    for (const auto name : {"qfn_hc_up_activation", "qfn_hc_up_activation_revision"})
+    {
+        std::vector<PrefixFingerprintField> fields{{name, "previous"}};
+        EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(fields,
+            QuantizedActivationOperandPrecision::TwoTermQ8), std::invalid_argument);
+        ASSERT_EQ(fields.size(), 1u);
+        EXPECT_EQ(fields.front().value, "previous");
+    }
+    std::vector<PrefixFingerprintField> fields;
+    EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(fields,
+        static_cast<QuantizedActivationOperandPrecision>(255)), std::invalid_argument);
+    EXPECT_TRUE(fields.empty());
+}
+
+/** @brief Every supported arithmetic pair has a restart-stable metadata identity. */
+TEST(Test__PrefixCacheFingerprint, ProjectionArithmeticSeparatesEveryPrecisionPair)
+{
+    std::set<uint64_t> keys;
+    const std::vector<PrefixFingerprintField> historical{{"kv_cache_precision", "fp16"}};
+    const auto old_key = hashPrefixFingerprintFields("runtime", historical);
+    for (auto gdn : {GDNProjectionArithmetic::Native, GDNProjectionArithmetic::FP32,
+                    GDNProjectionArithmetic::FP16, GDNProjectionArithmetic::FP16AlphaBeta, GDNProjectionArithmetic::FP16MoEAlphaBeta})
+        for (auto router : {MoERouterArithmetic::Native, MoERouterArithmetic::FP16, MoERouterArithmetic::NativeHadamard32})
+        for (auto prefill : {CUDARouterPrefillArithmetic::FP32, CUDARouterPrefillArithmetic::Q8})
+        {
+            auto fields = historical;
+            appendProjectionArithmeticFingerprintFields(fields, gdn, router, prefill);
+            const auto key = hashPrefixFingerprintFields("runtime", fields);
+            EXPECT_NE(key, old_key);
+            EXPECT_TRUE(keys.insert(key).second);
+            auto restarted = historical;
+            appendProjectionArithmeticFingerprintFields(restarted, gdn, router, prefill);
+            std::reverse(restarted.begin(), restarted.end());
+            EXPECT_EQ(key, hashPrefixFingerprintFields("runtime", restarted));
+        }
+    EXPECT_EQ(keys.size(), 30u);
+}
+
+/** @brief Changed CPU readout bytes cannot restore prefixes from the old definition. */
+TEST(Test__PrefixCacheFingerprint, CPUFixedEpochRejectsLegacyArithmetic)
+{
+    std::vector<PrefixFingerprintField> current;
+    appendProjectionArithmeticFingerprintFields(current,
+        GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+    auto legacy = current;
+    const auto readout = std::find_if(legacy.begin(), legacy.end(), [](const auto &field) {
+        return field.name == "cpu_gdn_readout_arithmetic";
+    });
+    ASSERT_NE(readout, legacy.end());
+    EXPECT_EQ(readout->value, "fixed-epoch8-backward-fma-v1");
+    readout->value = "adjusted-parent-fma-v1";
+    EXPECT_NE(hashPrefixFingerprintFields("runtime", legacy),
+              hashPrefixFingerprintFields("runtime", current));
+    legacy.erase(readout);
+    EXPECT_NE(hashPrefixFingerprintFields("runtime", legacy),
+              hashPrefixFingerprintFields("runtime", current));
+    std::vector<PrefixFingerprintField> restarted;
+    appendProjectionArithmeticFingerprintFields(restarted,
+        GDNProjectionArithmetic::Native, MoERouterArithmetic::Native);
+    EXPECT_EQ(hashPrefixFingerprintFields("runtime", current),
+              hashPrefixFingerprintFields("runtime", restarted));
+    std::vector<PrefixFingerprintField> forged{{"cpu_gdn_readout_arithmetic", "old"}};
+    EXPECT_THROW(appendProjectionArithmeticFingerprintFields(forged,
+        GDNProjectionArithmetic::Native, MoERouterArithmetic::Native), std::invalid_argument);
+}
+
+/** @brief Callers cannot forge or duplicate the arithmetic compatibility authority. */
+TEST(Test__PrefixCacheFingerprint, ProjectionArithmeticRejectsDuplicateAuthority)
+{
+    for (const auto name : {"projection_arithmetic_revision", "gdn_projection_arithmetic",
+                            "moe_router_arithmetic", "cuda_router_prefill_arithmetic"})
+    {
+        std::vector<PrefixFingerprintField> fields{{name, "previous"}};
+        EXPECT_THROW(appendProjectionArithmeticFingerprintFields(fields,
+            GDNProjectionArithmetic::FP16, MoERouterArithmetic::FP16), std::invalid_argument);
+        EXPECT_EQ(fields.size(), 1u);
+    }
+    std::vector<PrefixFingerprintField> fields;
+    EXPECT_THROW(appendProjectionArithmeticFingerprintFields(fields,
+        static_cast<GDNProjectionArithmetic>(255), MoERouterArithmetic::Native), std::invalid_argument);
+    EXPECT_THROW(appendProjectionArithmeticFingerprintFields(fields,
+        GDNProjectionArithmetic::Native, static_cast<MoERouterArithmetic>(255)), std::invalid_argument);
+    EXPECT_TRUE(fields.empty());
+}
 
 /** @brief Persisted unsliced-vocabulary archives must miss after this fix is installed. */
 TEST(Test__PrefixCacheFingerprint, LegacyUnslicedTerminalArchivesAreIncompatible)
@@ -24,6 +145,165 @@ TEST(Test__PrefixCacheFingerprint, LegacyUnslicedTerminalArchivesAreIncompatible
     // Frozen output from the original v2 serializer, not the current builder.
     constexpr uint64_t old_unsliced_archive_key = 0x212b6fe0db14eb16ULL;
     EXPECT_NE(combinePrefixFingerprintParts(parts), old_unsliced_archive_key);
+}
+
+/**
+ * @brief Reject restart state produced before FP16 tensor-tile prefill.
+ *
+ * The golden key is the frozen v5 metadata serializer for these seven parts.
+ * KV, recurrent GDN state and terminal logits share this arithmetic identity;
+ * invalidation requires no payload hashing or device access.
+ */
+TEST(Test__PrefixCacheFingerprint, LegacyFP32PrefillArithmeticCannotRestore)
+{
+    const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+        .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+    constexpr uint64_t legacy_fp32_prefill_key = 0x32047ed96a3e1be1ULL;
+    EXPECT_NE(combinePrefixFingerprintParts(parts), legacy_fp32_prefill_key);
+}
+
+/**
+ * @brief Larger-bucket FP32 archives cannot alias the expanded FP16 dispatch.
+ *
+ * V6 used the tensor arithmetic only at M512. The identical model/topology
+ * metadata could therefore name an M1024 archive produced by the old FP32
+ * body. The frozen V6 key must miss before reading any KV/GDN/logit payload.
+ */
+TEST(Test__PrefixCacheFingerprint, LegacyM512OnlyTensorArithmeticCannotRestore)
+{
+    const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+        .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+    constexpr uint64_t legacy_m512_only_tensor_key = 0x121dc518e20a501aULL;
+    EXPECT_NE(combinePrefixFingerprintParts(parts), legacy_m512_only_tensor_key);
+}
+
+/** V7 large-M query bodies used FP32 despite admitting a native tensor mapping. */
+TEST(Test__PrefixCacheFingerprint, LegacyLargeGridFP32ArithmeticCannotRestore)
+{
+    const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+        .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+    constexpr uint64_t legacy_large_grid_key = 0x82d08c6e05dd0887ULL;
+    EXPECT_NE(combinePrefixFingerprintParts(parts), legacy_large_grid_key);
+}
+
+/** The restored V3 arithmetic namespace must miss after installing CUDA FP16 prefill. */
+TEST(Test__PrefixCacheFingerprint, LegacyRestoredFP32ArithmeticCannotRestore)
+{
+    const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+        .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+    constexpr uint64_t legacy_restored_fp32_key = 0xe660dbd5cb4ab743ULL;
+    EXPECT_NE(combinePrefixFingerprintParts(parts), legacy_restored_fp32_key);
+}
+
+/** The unvalidated checkpoint namespace cannot authenticate this scoped recovery. */
+TEST(Test__PrefixCacheFingerprint, LegacyUnvalidatedCheckpointArithmeticCannotRestore)
+{
+    const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+        .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+    constexpr uint64_t legacy_checkpoint_key = 0xd8c9af0cd92e2c30ULL;
+    EXPECT_NE(combinePrefixFingerprintParts(parts), legacy_checkpoint_key);
+}
+
+/** The current arithmetic generation retains the scoped attention recovery fence. */
+TEST(Test__PrefixCacheFingerprint, ScopedAttentionRecoveryArithmeticIsRepeatable)
+{
+    const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+        .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+    constexpr uint64_t recovery_key = 0xd4828567ff6b6178ULL;
+    EXPECT_EQ(combinePrefixFingerprintParts(parts), recovery_key);
+    EXPECT_EQ(combinePrefixFingerprintParts(parts), combinePrefixFingerprintParts(parts));
+}
+
+
+/**
+ * @brief Fence lossy-embedding archives while preserving current restart identity.
+ *
+ * Frozen V9 and current golden metadata keys independently identify the arithmetic
+ * generations for the same seven named parts. Reconstructing the parts models
+ * a new process reading the same authenticated metadata: no cache payload, model
+ * weight or device value is hashed or restored by this device-free regression.
+ */
+TEST(Test__PrefixCacheFingerprint, NativeEmbeddingRejectsV9AndRestartsStably)
+{
+    constexpr uint64_t old_lossy_embedding_key = 0x1e2eb47a6b0c05b5ULL;
+    constexpr uint64_t native_source_embedding_key = 0xd4828567ff6b6178ULL;
+    const PrefixFingerprintParts original_process{.model = 1, .tokenizer = 2, .runtime = 3,
+        .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+    const uint64_t persisted_current_key = combinePrefixFingerprintParts(original_process);
+    EXPECT_NE(persisted_current_key, old_lossy_embedding_key);
+    ASSERT_EQ(persisted_current_key, native_source_embedding_key);
+    // Fresh metadata objects must accept the same generation after every
+    // restart; invalidation changes arithmetic identity, never request epochs.
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts restarted_process{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        EXPECT_EQ(combinePrefixFingerprintParts(restarted_process), persisted_current_key);
+        EXPECT_NE(combinePrefixFingerprintParts(restarted_process), old_lossy_embedding_key);
+    }
+}
+
+/**
+ * @brief Reject old GDN norm-clamp state while accepting same-equation restarts.
+ *
+ * Frozen V10 and current metadata keys use identical model/topology parts, isolating
+ * the arithmetic generation. No model or prefix payload bytes are examined.
+ */
+TEST(Test__PrefixCacheFingerprint, GDNAdditiveEpsilonRejectsV10AndRestartsStably)
+{
+    constexpr uint64_t old_gdn_norm_clamp_key = 0xab525267a6098d45ULL;
+    constexpr uint64_t additive_epsilon_key = 0xd4828567ff6b6178ULL;
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        const uint64_t key = combinePrefixFingerprintParts(parts);
+        EXPECT_NE(key, old_gdn_norm_clamp_key);
+        EXPECT_EQ(key, additive_epsilon_key);
+    }
+}
+
+/**
+ * @brief Reject invalid-scale arithmetic while accepting identical restarts.
+ *
+ * V11 could quantize nonzero activations through a zero or infinite half scale.
+ * The V12 metadata identity fences all resulting KV, recurrent and terminal
+ * state without reading or hashing model weights or cached payloads.
+ */
+TEST(Test__PrefixCacheFingerprint, FiniteQ8ScaleRejectsV11AndRestartsStably)
+{
+    constexpr uint64_t old_unbounded_q8_scale_key = 0xfc4266874f559540ULL;
+    constexpr uint64_t finite_q8_scale_key = 0xd4828567ff6b6178ULL;
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        const uint64_t key = combinePrefixFingerprintParts(parts);
+        EXPECT_NE(key, old_unbounded_q8_scale_key);
+        EXPECT_EQ(key, finite_q8_scale_key);
+    }
+}
+
+/**
+ * @brief Reject previous shared-gate/residual arithmetic and retain stable restarts.
+ *
+ * V12 could flush CUDA shared-gate products/sums or contract a full fused gate
+ * differently from its separate product/add path. ROCm residual scalar tails
+ * could also omit elements. Frozen old and current metadata keys isolate the
+ * arithmetic generation without reading model weights or prefix-cache blobs.
+ */
+TEST(Test__PrefixCacheFingerprint, ResidualArithmeticRejectsV12AndRestartsStably)
+{
+    constexpr uint64_t old_residual_arithmetic_key = 0xda62a3544f706d9bULL;
+    constexpr uint64_t current_residual_arithmetic_key = 0xd4828567ff6b6178ULL;
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        const uint64_t value = combinePrefixFingerprintParts(parts);
+        EXPECT_NE(value, old_residual_arithmetic_key);
+        EXPECT_EQ(value, current_residual_arithmetic_key);
+    }
 }
 
 namespace
@@ -73,10 +353,10 @@ namespace
         return material;
     }
 
-    DeviceNativeVNNIMatrixDesc fakeMatrixDesc(int seed)
+    DeviceNativeQuantisedMatrixDesc fakeMatrixDesc(int seed)
     {
         const auto base = static_cast<uintptr_t>(0x10000 + seed * 0x100);
-        DeviceNativeVNNIMatrixDesc desc;
+        DeviceNativeQuantisedMatrixDesc desc;
         desc.payload = reinterpret_cast<const uint8_t *>(base);
         desc.scales = reinterpret_cast<const void *>(base + 0x40);
         desc.n = 16;
@@ -295,4 +575,336 @@ TEST(Test__PrefixCacheFingerprint, MoERuntimePlacementChangesKeyButHistogramDoes
     appendMoEPlacementFingerprintFields(rebalanced_fields, table, /*layer_count=*/1, "runtime");
     const uint64_t rebalanced_hash = hashPrefixFingerprintFields("moe", rebalanced_fields);
     EXPECT_NE(rebalanced_hash, first_hash);
+}
+
+/**
+ * @brief Old rounded-Q6 state misses while identical source-factor restarts hit.
+ *
+ * Only the fixed metadata tuple is examined. A version change must never
+ * trigger a model/prefix payload hash or silently accept incompatible KV state.
+ */
+TEST(Test__PrefixCacheFingerprint, OriginalQ6ScaleRejectsV13AndRestartsStably)
+{
+    constexpr uint64_t old_rounded_q6_key = 0xe8f93d2b09cca08eULL;
+    constexpr uint64_t source_factor_key = 0xd4828567ff6b6178ULL;
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        EXPECT_EQ(combinePrefixFingerprintParts(parts), source_factor_key);
+        EXPECT_NE(combinePrefixFingerprintParts(parts), old_rounded_q6_key);
+    }
+}
+
+/** @brief Old derived-half IQ2_S state misses while current metadata restarts stably. */
+TEST(Test__PrefixCacheFingerprint, OriginalIQ2SScaleRejectsV14AndRestartsStably)
+{
+    constexpr uint64_t old_rounded_iq2s_key = 0x6d9a77d4f2a0d599ULL;
+    constexpr uint64_t source_factor_key = 0xd4828567ff6b6178ULL;
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        EXPECT_EQ(combinePrefixFingerprintParts(parts), source_factor_key);
+        EXPECT_NE(combinePrefixFingerprintParts(parts), old_rounded_iq2s_key);
+    }
+}
+
+/** @brief IQ4_XS factor preservation fences V15 while retaining exact restart identity. */
+TEST(Test__PrefixCacheFingerprint, OriginalIQ4XSScaleRejectsV15AndRestartsStably)
+{
+    constexpr uint64_t old_derived_half_key = 0x7850c4d9fdfa2764ULL;
+    constexpr uint64_t source_tuple_key = 0xd4828567ff6b6178ULL;
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        EXPECT_EQ(combinePrefixFingerprintParts(parts), source_tuple_key);
+        EXPECT_NE(combinePrefixFingerprintParts(parts), old_derived_half_key);
+    }
+}
+
+/** @brief IQ3 original factors fence V16 state before payload access. */
+TEST(Test__PrefixCacheFingerprint, OriginalIQ3SScaleRejectsV16AndRestartsStably)
+{
+    constexpr uint64_t old_derived_half_key=0x8573b84bbc243a1fULL;
+    constexpr uint64_t source_tuple_key=0xd4828567ff6b6178ULL;
+    for(int restart=0;restart<8;++restart) {
+        const PrefixFingerprintParts parts{.model=1,.tokenizer=2,.runtime=3,
+            .topology=4,.hybrid=5,.moe=6,.mtp=7};
+        EXPECT_EQ(combinePrefixFingerprintParts(parts),source_tuple_key);
+        EXPECT_NE(combinePrefixFingerprintParts(parts),old_derived_half_key);
+    }
+}
+
+/** @test Independent HC/GDN choices cannot restore each other's prefix state; defaults retain old bytes. */
+TEST(Test__PrefixCacheFingerprint, FlashNextGDNOutputActivationSeparatesRestarts)
+{
+    const auto single = QuantizedActivationOperandPrecision::SingleQ8;
+    const auto two = QuantizedActivationOperandPrecision::TwoTermQ8;
+    std::set<uint64_t> keys;
+    for (const auto hc : {single, two})
+    {
+        std::vector<PrefixFingerprintField> historical;
+        appendQwen4ExpArithmeticFingerprintFields(historical, hc);
+        for (const auto gdn : {single, two})
+        {
+            std::vector<PrefixFingerprintField> fields;
+            appendQwen4ExpArithmeticFingerprintFields(fields, hc, gdn);
+            const auto key = hashPrefixFingerprintFields("runtime", fields);
+            EXPECT_TRUE(keys.insert(key).second);
+            if (gdn == single) EXPECT_EQ(key, hashPrefixFingerprintFields("runtime", historical));
+            std::vector<PrefixFingerprintField> replay;
+            appendQwen4ExpArithmeticFingerprintFields(replay, hc, gdn);
+            EXPECT_EQ(key, hashPrefixFingerprintFields("runtime", replay));
+        }
+    }
+    EXPECT_EQ(keys.size(), 4u);
+    for (const auto name : {"qfn_gdn_output_activation", "qfn_gdn_output_activation_revision"})
+    {
+        std::vector<PrefixFingerprintField> fields{{name, "original"}};
+        EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(fields, single, two), std::invalid_argument);
+        ASSERT_EQ(fields.size(), 1u);
+        EXPECT_EQ(fields.front().value, "original");
+    }
+    std::vector<PrefixFingerprintField> fields;
+    EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(fields, single,
+        static_cast<QuantizedActivationOperandPrecision>(255)), std::invalid_argument);
+    EXPECT_TRUE(fields.empty());
+}
+
+/** @test Independent FA correction separates all eight arithmetic identities without changing old default keys. */
+TEST(Test__PrefixCacheFingerprint, FlashNextFAOutputActivationSeparatesRestarts)
+{
+    constexpr auto single=QuantizedActivationOperandPrecision::SingleQ8;
+    constexpr auto two=QuantizedActivationOperandPrecision::TwoTermQ8;
+    std::set<uint64_t> keys;
+    for(const auto hc:{single,two})for(const auto gdn:{single,two})
+    {
+        std::vector<PrefixFingerprintField> historical;
+        appendQwen4ExpArithmeticFingerprintFields(historical,hc,gdn);
+        for(const auto fa:{single,two})
+        {
+            std::vector<PrefixFingerprintField> fields,restart;
+            appendQwen4ExpArithmeticFingerprintFields(fields,hc,gdn,fa);
+            const auto key=hashPrefixFingerprintFields("runtime",fields);
+            EXPECT_TRUE(keys.insert(key).second);
+            appendQwen4ExpArithmeticFingerprintFields(restart,hc,gdn,fa);
+            EXPECT_EQ(key,hashPrefixFingerprintFields("runtime",restart));
+            if(fa==single){EXPECT_EQ(key,hashPrefixFingerprintFields("runtime",historical));}
+        }
+    }
+    EXPECT_EQ(keys.size(),8u);
+    for(const auto name:{"qfn_fa_output_activation","qfn_fa_output_activation_revision"})
+    {
+        std::vector<PrefixFingerprintField> fields{{name,"foreign"}};
+        EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(fields,single,single,two),std::invalid_argument);
+        ASSERT_EQ(fields.size(),1u);
+    }
+    std::vector<PrefixFingerprintField> fields;
+    EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(fields,single,single,
+        static_cast<QuantizedActivationOperandPrecision>(255)),std::invalid_argument);
+    EXPECT_TRUE(fields.empty());
+}
+
+/** @test All sixteen independent QFN arithmetic identities retain default compatibility and distinct restart keys. */
+TEST(Test__PrefixCacheFingerprint, FlashNextGDNQKVActivationSeparatesRestarts)
+{
+    constexpr auto single = QuantizedActivationOperandPrecision::SingleQ8;
+    constexpr auto two = QuantizedActivationOperandPrecision::TwoTermQ8;
+    std::set<uint64_t> keys;
+    for (const auto hc : {single, two})
+    for (const auto gdn : {single, two})
+    for (const auto fa : {single, two})
+    {
+        std::vector<PrefixFingerprintField> historical;
+        appendQwen4ExpArithmeticFingerprintFields(historical, hc, gdn, fa);
+        for (const auto qkv : {single, two})
+        {
+            std::vector<PrefixFingerprintField> fields, restart;
+            appendQwen4ExpArithmeticFingerprintFields(fields, hc, gdn, fa, qkv);
+            const auto key = hashPrefixFingerprintFields("runtime", fields);
+            EXPECT_TRUE(keys.insert(key).second);
+            appendQwen4ExpArithmeticFingerprintFields(restart, hc, gdn, fa, qkv);
+            EXPECT_EQ(key, hashPrefixFingerprintFields("runtime", restart));
+            if (qkv == single)
+            {
+                EXPECT_EQ(key, hashPrefixFingerprintFields("runtime", historical));
+            }
+        }
+    }
+    EXPECT_EQ(keys.size(), 16u);
+    for (const auto name : {"qfn_gdn_qkv_activation", "qfn_gdn_qkv_activation_revision"})
+    {
+        std::vector<PrefixFingerprintField> fields{{name, "foreign"}};
+        EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(fields, single, single, single, two), std::invalid_argument);
+        ASSERT_EQ(fields.size(), 1u);
+    }
+    std::vector<PrefixFingerprintField> fields;
+    EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(fields, single, single, single,
+        static_cast<QuantizedActivationOperandPrecision>(255)), std::invalid_argument);
+    EXPECT_TRUE(fields.empty());
+}
+
+/** @brief Persistent state uses the concrete source policy, preserving explicit native isolation. */
+TEST(Test__PrefixCacheFingerprint, QFNRouterDefaultResolvesBeforeIdentity)
+{
+    const auto identity = [](MoERouterArithmetic requested, std::string_view architecture) {
+        std::vector<PrefixFingerprintField> fields;
+        appendProjectionArithmeticFingerprintFields(fields, kDefaultGDNProjectionArithmetic,
+            resolveMoERouterArithmetic(requested, architecture));
+        return hashPrefixFingerprintFields("runtime", fields);
+    };
+    const auto qfn = identity(MoERouterArithmetic::ModelDefault, "qwen4exp");
+    EXPECT_EQ(qfn, identity(MoERouterArithmetic::FP16, "qwen4exp"));
+    EXPECT_NE(qfn, identity(MoERouterArithmetic::Native, "qwen4exp"));
+    EXPECT_EQ(identity(MoERouterArithmetic::ModelDefault, "qwen35moe"),
+              identity(MoERouterArithmetic::Native, "qwen35moe"));
+    std::vector<PrefixFingerprintField> unresolved;
+    EXPECT_THROW(appendProjectionArithmeticFingerprintFields(unresolved,
+        kDefaultGDNProjectionArithmetic, MoERouterArithmetic::ModelDefault), std::invalid_argument);
+    EXPECT_TRUE(unresolved.empty());
+}
+
+/** @test Uniform preserves historical fields; the admitted split schedule changes identity across stable restarts. */
+TEST(Test__PrefixCacheFingerprint, QFNAttentionPhaseScheduleDefaultAndSplitIdentityAreStable)
+{
+    using Schedule=qwen4exp::QwenSparseAttentionPhaseSchedule;
+    const auto single=QuantizedActivationOperandPrecision::SingleQ8;
+    const std::vector<PrefixFingerprintField> base{{"existing_runtime_authority","retained"}};
+    auto implicit=base;appendQwen4ExpArithmeticFingerprintFields(implicit,kDefaultQwen4ExpHCUpActivation);
+    auto uniform=base;appendQwen4ExpArithmeticFingerprintFields(uniform,kDefaultQwen4ExpHCUpActivation,single,single,single,Schedule::Uniform);
+    auto historical=base;
+    historical.push_back({"qfn_hc_up_activation",std::string(quantizedActivationOperandPrecisionName(kDefaultQwen4ExpHCUpActivation))});
+    historical.push_back({"qfn_hc_up_activation_revision","native-primary-residual-folds-v2"});
+    ASSERT_EQ(implicit.size(),historical.size());ASSERT_EQ(uniform.size(),historical.size());
+    for(std::size_t i=0;i<historical.size();++i){
+        EXPECT_EQ(implicit[i].name,historical[i].name);EXPECT_EQ(implicit[i].value,historical[i].value);
+        EXPECT_EQ(uniform[i].name,historical[i].name);EXPECT_EQ(uniform[i].value,historical[i].value);
+    }
+    auto split=base;appendQwen4ExpArithmeticFingerprintFields(split,kDefaultQwen4ExpHCUpActivation,single,single,single,Schedule::Prefill8Decode33);
+    ASSERT_EQ(split.size(),historical.size()+1);EXPECT_EQ(split.back().name,"qfn_attention_phase_schedule");
+    EXPECT_EQ(split.back().value,std::to_string(static_cast<unsigned>(Schedule::Prefill8Decode33)));
+    const auto ordinary_key=hashPrefixFingerprintFields("runtime",historical);
+    EXPECT_EQ(ordinary_key,hashPrefixFingerprintFields("runtime",uniform));
+    const auto selected_key=hashPrefixFingerprintFields("runtime",split);EXPECT_NE(selected_key,ordinary_key);
+    auto restarted=base;appendQwen4ExpArithmeticFingerprintFields(restarted,kDefaultQwen4ExpHCUpActivation,single,single,single,Schedule::Prefill8Decode33);
+    std::reverse(restarted.begin(),restarted.end());EXPECT_EQ(selected_key,hashPrefixFingerprintFields("runtime",restarted));
+}
+/** @test Unknown schedules and duplicate schedule authorities reject without mutating compatibility fields. */
+TEST(Test__PrefixCacheFingerprint, QFNAttentionPhaseScheduleRejectsUnknownAndDuplicateAuthority)
+{
+    using Schedule=qwen4exp::QwenSparseAttentionPhaseSchedule;
+    const auto single=QuantizedActivationOperandPrecision::SingleQ8;
+    std::vector<PrefixFingerprintField> original{{"existing_runtime_authority","retained"}};
+    EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(original,single,single,single,single,static_cast<Schedule>(255)),std::invalid_argument);
+    ASSERT_EQ(original.size(),1u);EXPECT_EQ(original.front().name,"existing_runtime_authority");EXPECT_EQ(original.front().value,"retained");
+    for(const auto schedule:{Schedule::Uniform,Schedule::Prefill8Decode33}){
+        std::vector<PrefixFingerprintField> duplicate{{"qfn_attention_phase_schedule","foreign"}};
+        EXPECT_THROW(appendQwen4ExpArithmeticFingerprintFields(duplicate,single,single,single,single,schedule),std::invalid_argument);
+        ASSERT_EQ(duplicate.size(),1u);EXPECT_EQ(duplicate.front().name,"qfn_attention_phase_schedule");EXPECT_EQ(duplicate.front().value,"foreign");
+    }
+}
+
+/** @test Explicit FP16 base separates restart identity; default FP32 retains historical bytes. */
+TEST(Test__PrefixCacheFingerprint, QFNAttentionBaseIdentityIsStableAndRejectsInvalidAuthority)
+{
+    using A=qwen4exp::QwenSparseAttentionArithmetic;
+    std::vector<PrefixFingerprintField> original{{"existing", "retained"}};
+    auto fp32=original;appendQwen4ExpAttentionBaseFingerprintFields(fp32,A::FixedFP32);
+    EXPECT_EQ(hashPrefixFingerprintFields("runtime",fp32),hashPrefixFingerprintFields("runtime",original));
+    auto fp16=original;appendQwen4ExpAttentionBaseFingerprintFields(fp16,A::TileFP16WithFP32Totals);
+    auto restart=original;appendQwen4ExpAttentionBaseFingerprintFields(restart,A::TileFP16WithFP32Totals);
+    EXPECT_NE(hashPrefixFingerprintFields("runtime",fp16),hashPrefixFingerprintFields("runtime",fp32));
+    EXPECT_EQ(hashPrefixFingerprintFields("runtime",fp16),hashPrefixFingerprintFields("runtime",restart));
+    for(auto invalid:{A::TileFP16WithFP32Totals33,static_cast<A>(255)}) {
+        auto fields=original;EXPECT_THROW(appendQwen4ExpAttentionBaseFingerprintFields(fields,invalid),std::invalid_argument);
+        ASSERT_EQ(fields.size(),1u);EXPECT_EQ(fields.front().value,"retained");
+    }
+    for(auto policy:{A::FixedFP32,A::TileFP16WithFP32Totals}) {
+        auto duplicate=fp16;EXPECT_THROW(appendQwen4ExpAttentionBaseFingerprintFields(duplicate,policy),std::invalid_argument);
+        EXPECT_EQ(duplicate.size(),fp16.size());
+    }
+}
+
+/** @brief Equal byte geometry cannot alias persisted prefixes across recurrence formats. */
+TEST(Test__PrefixCacheFingerprint,
+     GDNRecurrenceLayoutSeparatesSameSizeStateAndRejectsDuplicateAuthority)
+{
+    using L = GDNRecurrenceStateLayout;
+    PrefixFingerprintMaterial original, transposed;
+    original.hybrid = {{"enabled", "true"}, {"hybrid_state_bytes", "4096"}};
+    transposed.hybrid = original.hybrid;
+    appendGDNStateLayoutFingerprintFields(
+        original.hybrid, L::KeyMajorValueContiguous, L::KeyMajorValueContiguous);
+    appendGDNStateLayoutFingerprintFields(
+        transposed.hybrid, L::KeyMajorValueContiguous, L::ValueMajorKeyContiguous);
+    EXPECT_NE(buildPrefixFingerprintParts(original).hybrid,
+              buildPrefixFingerprintParts(transposed).hybrid);
+    const auto retained = original.hybrid;
+    EXPECT_THROW(appendGDNStateLayoutFingerprintFields(
+                     original.hybrid, L::KeyMajorValueContiguous, L::KeyMajorValueContiguous),
+                 std::invalid_argument);
+    ASSERT_EQ(original.hybrid.size(), retained.size());
+    std::vector<PrefixFingerprintField> invalid;
+    EXPECT_THROW(appendGDNStateLayoutFingerprintFields(
+                     invalid, static_cast<L>(255), L::KeyMajorValueContiguous),
+                 std::invalid_argument);
+    EXPECT_TRUE(invalid.empty());
+}
+
+/** @brief Pure attention and omitted sections contribute no unrelated recurrence identity. */
+TEST(Test__PrefixCacheFingerprint, AbsentRecurrenceSectionsPreserveExistingIdentity)
+{
+    std::vector<PrefixFingerprintField> fields{{"enabled", "false"}};
+    const auto original = fields;
+    appendGDNStateLayoutFingerprintFields(fields, std::nullopt, std::nullopt);
+    ASSERT_EQ(fields.size(), original.size());
+    EXPECT_EQ(fields[0].name, original[0].name);
+    EXPECT_EQ(fields[0].value, original[0].value);
+}
+
+/**
+ * @brief Fence pre-fix grouped CUDA state even when all policy parts match.
+ * @details Frozen keys were independently calculated from FNV-1a, the literal
+ * generation followed by model/tokenizer/runtime/topology/hybrid/moe/mtp names
+ * and little-endian values 1..7. No binary, model or cache payload is hashed.
+ */
+TEST(Test__PrefixCacheFingerprint, CUDAGroupedPhysicalRowsRejectV17AndRestartStably)
+{
+    constexpr uint64_t frozen_v17_key = 0x5cc5df15e248ed72ULL;
+    constexpr uint64_t current_key = 0xd4828567ff6b6178ULL;
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        EXPECT_EQ(combinePrefixFingerprintParts(parts), current_key);
+        EXPECT_NE(combinePrefixFingerprintParts(parts), frozen_v17_key);
+        PrefixFingerprintMaterial material;
+        material.runtime = {{"b", "2"}, {"a", "1"}};
+        const auto first = combinePrefixFingerprintParts(buildPrefixFingerprintParts(material));
+        std::reverse(material.runtime.begin(), material.runtime.end());
+        EXPECT_EQ(first, combinePrefixFingerprintParts(buildPrefixFingerprintParts(material)));
+    }
+}
+
+/**
+ * @brief Reject chunk-dependent half-operand prefill state and keep restarts stable.
+ *
+ * V18 evaluated ordinary GPU half-RNE prefill projections (default GDN
+ * alpha/beta) with vendor BLAS, whose reduction order followed the chunk's row
+ * count. V19 uses the fixed-K partition contract, so cached recurrent and KV
+ * state from V18 can differ under identical metadata and must not restore.
+ */
+TEST(Test__PrefixCacheFingerprint, FixedKHalfPrefillRejectsV18AndRestartsStably)
+{
+    constexpr uint64_t frozen_v18_key = 0xb4799c09af74cd7dULL;
+    constexpr uint64_t fixed_k_v19_key = 0xd4828567ff6b6178ULL;
+    for (int restart = 0; restart < 8; ++restart)
+    {
+        const PrefixFingerprintParts parts{.model = 1, .tokenizer = 2, .runtime = 3,
+            .topology = 4, .hybrid = 5, .moe = 6, .mtp = 7};
+        EXPECT_EQ(combinePrefixFingerprintParts(parts), fixed_k_v19_key);
+        EXPECT_NE(combinePrefixFingerprintParts(parts), frozen_v18_key);
+    }
 }

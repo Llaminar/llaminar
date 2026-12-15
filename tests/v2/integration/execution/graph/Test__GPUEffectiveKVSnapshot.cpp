@@ -22,6 +22,7 @@
 #include "kernels/cpu/turboquant/TurboQuantContext.h"
 #include "backends/BackendManager.h"
 #include "tensors/GpuTensorView.h"
+#include "tensors/SIMDHelpers.h"
 #include "kernels/attention/AttentionWorkspaceContract.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include "planning/MemoryPlanner.h"
@@ -103,6 +104,7 @@ TEST(GPUPrefixCacheAccounting, NativeLayoutMatchesAdmittedSlab)
         profile.vocab_size = 128;
         profile.max_seq_len = 64;
         HybridKVCacheConfig hybrid;
+        hybrid.retain_distinct_full_bank = false;
         if (hybrid_model)
         {
             profile.full_attention_interval = 2;

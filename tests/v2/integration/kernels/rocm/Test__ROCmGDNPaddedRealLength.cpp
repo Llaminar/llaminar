@@ -7,9 +7,14 @@
  * prefill with an effective real length against an unpadded reference prefill
  * followed by a decode step, proving that padding rows do not corrupt the GPU
  * recurrence or convolution state carried into decode.
+ * Long-prefill head-shard coverage additionally proves captured recurrence is
+ * byte-identical to serial decode across TP widths, resets and live lengths.
+ * Exact Dense compact retention additionally checks every accepted revision
+ * and complete capture/publication/continuation event boundaries.
  */
 
 #include <gtest/gtest.h>
+#include "../../../utils/GDNAdditiveEpsilonFixture.h"
 
 #include "execution/compute_stages/stages/GDNLinkedLiveStateGeometry.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
@@ -18,11 +23,15 @@
 
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gdn/ROCmGatedDeltaNet.h"
+#include "backends/rocm/ROCmHardwareMetadata.h"
+#include "../../../utils/ROCmQFNReplayDevice.h"
+#include "ROCmGDNHistoricalRecurrentOracle.h"
 #include "kernels/rocm/gdn/ROCmShortConvolution.h"
 #include <hip/hip_runtime.h>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -125,12 +134,23 @@ namespace
      */
     struct HipGDNStateOwner
     {
+        /**
+         * @brief Bind the sole test-owned persistent banks before capture.
+         * @param kernel Concrete backend owner receiving one immutable binding.
+         * @param primary_state_floats Primary recurrence geometry.
+         * @param secondary_state_floats Optional independent local-TP geometry.
+         * @param request_capacity Admitted independent request-bank slots.
+         * @param recurrence_layout Canonical format fixed for all recurrence banks.
+         * @details Default KeyMajor preserves every existing fixture; history
+         * buffers use the same binding type but never enter recurrence math.
+         */
         template <typename Kernel>
         HipGDNStateOwner(
             Kernel &kernel,
             int primary_state_floats,
             int secondary_state_floats = 0,
-            int request_capacity = 2)
+            int request_capacity = 2,
+            GDNRecurrenceStateLayout recurrence_layout = GDNRecurrenceStateLayout::KeyMajorValueContiguous)
             : primary_(
                   secondary_state_floats > 0 &&
                           secondary_state_floats != primary_state_floats
@@ -163,6 +183,7 @@ namespace
                 .request_state_bank = requests_->ptr,
                 .request_state_bank_floats = requests_->count,
                 .request_capacity = request_capacity,
+                .recurrence_layout = recurrence_layout,
             };
             if (!kernel.bindDeviceState(binding))
                 throw std::runtime_error(
@@ -208,6 +229,22 @@ namespace
             checkHip(hipMalloc(reinterpret_cast<void **>(&ptr), host.size() * sizeof(int)), "hipMalloc(int[])");
             checkHip(hipMemcpy(ptr, host.data(), host.size() * sizeof(int), hipMemcpyHostToDevice),
                      "hipMemcpy host-to-device(int[])");
+        }
+
+        /**
+         * @brief Own exactly the authored integer array, distinct from scalar initialization.
+         * @param values Nonempty initial device metadata, copied before capture.
+         * @details The integer constructor initializes one value; it is not a
+         * capacity argument. Array callers pass their actual authored extent.
+         */
+        explicit HipIntBuffer(const std::vector<int>& values)
+        {
+            if(values.empty())
+                throw std::invalid_argument("HIP integer metadata requires a nonempty array");
+            checkHip(hipMalloc(reinterpret_cast<void **>(&ptr), values.size() * sizeof(int)),
+                     "hipMalloc(authored int[])");
+            checkHip(hipMemcpy(ptr, values.data(), values.size() * sizeof(int), hipMemcpyHostToDevice),
+                     "hipMemcpy authored host-to-device(int[])");
         }
 
         ~HipIntBuffer()
@@ -1988,7 +2025,7 @@ TEST(Test__ROCmGDNPaddedRealLength, RecurrenceM4FinalStateMatchesStepwiseReplay)
  *
  * Widths through eight intentionally use the grouped recurrent kernel, whereas
  * an ordinary prefill longer than eight rows selects the specialized
- * `rocm_gdn_chunk_forward_kernel<32, 128, 128, 256>` production route. That
+ * `rocm_gdn_chunk_forward_kernel<128, 128, 256>` production route. That
  * specialization retains recurrent state in VGPR/LDS storage and evaluates all
  * token-independent gate expressions cooperatively before entering the causal
  * recurrence. The sweep starts immediately above the dispatch boundary, probes
@@ -2113,6 +2150,323 @@ TEST(Test__ROCmGDNPaddedRealLength, RecurrenceLongPrefillQwen36MoEStaticChunkMTo
             /*offset=*/0,
             chunk_state.size());
     }
+}
+
+/**
+ * @brief Prove long-prefill head shards retain exact arithmetic under capture.
+ *
+ * Head counts cover Qwen TP degrees through eight, uneven shard widths and
+ * independent model geometries. The same executable is replayed with full,
+ * short and empty live prefixes after data-only state resets. Comparing every
+ * output and terminal state with scalar decode catches both changed reduction
+ * order and accidental recurrence over padded rows. Economy remains in the
+ * separate Release performance fixture, never in the production preflight.
+ */
+TEST(Test__ROCmGDNPaddedRealLength, CapturedLongPrefillHeadShardsMatchSerialDecodeByteExact)
+{
+    if (!hasROCm())
+        GTEST_SKIP() << "No ROCm device available";
+    checkHip(hipSetDevice(0), "hipSetDevice");
+    constexpr int d_k = 128;
+    constexpr int d_v = 128;
+
+    for (int heads : {1, 3, 4, 5, 6, 7, 8, 11, 16, 32, 48})
+        for (bool normalize : {false, true})
+            for (int capacity : {64, 256, 512, 1024, 2048, 2049, 4096})
+            {
+                // The odd and TP2 head shards also straddle the bounded LDS
+                // normalization-cache limit. Wider prompts retain the same
+                // arithmetic without exceeding per-workgroup shared memory.
+                if (capacity > 512 && heads != 3 && heads != 16)
+                    continue;
+                SCOPED_TRACE("heads=" + std::to_string(heads) +
+                             " norm=" + std::to_string(normalize) +
+                             " capacity=" + std::to_string(capacity));
+                const int qk_stride = heads * d_k;
+                const int v_stride = heads * d_v;
+                const int state_floats = heads * d_k * d_v;
+                const size_t output_elems = static_cast<size_t>(capacity) * v_stride;
+                // Every physical row is nonzero. Inactive rows would therefore
+                // change state if a retained graph ignored its live-length input.
+                HipFloatBuffer q(makeSequenceRows(capacity, qk_stride, capacity, capacity, 0.0037f, 0.0f, 0.0f));
+                HipFloatBuffer k(makeSequenceRows(capacity, qk_stride, capacity, capacity, -0.0029f, 0.0f, 0.0f));
+                HipFloatBuffer v(makeSequenceRows(capacity, v_stride, capacity, capacity, 0.0043f, 0.0f, 0.0f));
+                HipFloatBuffer alpha(makeSequenceRows(capacity, heads, capacity, capacity, 0.037f, 0.0f, 0.0f));
+                HipFloatBuffer beta(makeSequenceRows(capacity, heads, capacity, capacity, -0.031f, 0.0f, 0.0f));
+                HipFloatBuffer a_log(static_cast<size_t>(heads), -0.5f);
+                HipFloatBuffer dt_bias(static_cast<size_t>(heads), 0.1f);
+                HipFloatBuffer chunk_output(output_elems, 123.0f);
+                HipFloatBuffer serial_output(output_elems, 0.0f);
+                HipIntBuffer effective_length(capacity);
+                HipStreamHandle stream;
+                const auto initial = makeInitialState(state_floats, 0.0017f);
+
+                ROCmGatedDeltaNet chunk(0);
+                HipGDNStateOwner chunk_owner(chunk, state_floats);
+                chunk.setGPUStream(stream.stream);
+                ASSERT_TRUE(chunk.importState(initial.data(), nullptr, stream.stream));
+                ROCmGatedDeltaNet serial(0);
+                HipGDNStateOwner serial_owner(serial, state_floats);
+                serial.setGPUStream(stream.stream);
+                HipCapturedGraph graph(stream.stream, [&]() {
+                    return chunk.chunkForwardWithEffectiveSeqLen(
+                        q.ptr, k.ptr, v.ptr, alpha.ptr, beta.ptr, a_log.ptr, dt_bias.ptr,
+                        chunk_output.ptr, nullptr, capacity, heads, d_k, d_v,
+                        /*chunk_size=*/64, normalize, effective_length.ptr);
+                });
+
+                for (const int live : {capacity, capacity > 64 ? capacity - 64 : 57, 9, 0})
+                {
+                    SCOPED_TRACE("live=" + std::to_string(live));
+                    ASSERT_TRUE(chunk.importState(initial.data(), nullptr, stream.stream));
+                    ASSERT_TRUE(serial.importState(initial.data(), nullptr, stream.stream));
+                    checkHip(hipMemsetAsync(serial_output.ptr, 0, output_elems * sizeof(float), stream.stream),
+                             "reset serial reference output");
+                    checkHip(hipMemcpyAsync(effective_length.ptr, &live, sizeof(live),
+                                           hipMemcpyHostToDevice, stream.stream), "publish live prefill length");
+                    graph.launch(stream.stream);
+                    // Scalar row replay is a diagnostic oracle only. The
+                    // candidate executes one retained production chunk graph.
+                    for (int row = 0; row < live; ++row)
+                        ASSERT_TRUE(serial.recurrent_step(
+                            q.ptr + static_cast<size_t>(row) * qk_stride,
+                            k.ptr + static_cast<size_t>(row) * qk_stride,
+                            v.ptr + static_cast<size_t>(row) * v_stride,
+                            alpha.ptr + static_cast<size_t>(row) * heads,
+                            beta.ptr + static_cast<size_t>(row) * heads,
+                            a_log.ptr, dt_bias.ptr,
+                            serial_output.ptr + static_cast<size_t>(row) * v_stride,
+                            nullptr, heads, d_k, d_v, normalize));
+                    checkHip(hipStreamSynchronize(stream.stream), "join head-shard equivalence proof");
+                    std::vector<float> chunk_state(state_floats), serial_state(state_floats);
+                    ASSERT_TRUE(chunk.exportState(chunk_state.data(), nullptr, nullptr));
+                    ASSERT_TRUE(serial.exportState(serial_state.data(), nullptr, nullptr));
+                    expectByteExactEquivalent("captured head-shard output", chunk_output.toHost(),
+                                              serial_output.toHost(), 0, output_elems);
+                    expectByteExactEquivalent("captured head-shard state", chunk_state,
+                                              serial_state, 0, state_floats);
+                }
+            }
+}
+
+/**
+ * @brief Keep long-prefill snapshot addressing exact without register bloat.
+ *
+ * A partial snapshot bank deliberately selects the ordinary long-prefill
+ * kernel, not the complete MTP verifier route. Non-power-of-two value widths
+ * and padded snapshot strides exercise affine column addressing. One retained
+ * graph advances full, shortened and empty live prefixes from reset state;
+ * every output, terminal state, snapshot and guard byte must match scalar
+ * decode. Both aliased and separate terminal-state banks remain supported.
+ */
+TEST(Test__ROCmGDNPaddedRealLength, CapturedLongPrefillPartialSnapshotAddressingByteExact)
+{
+    if (!hasROCm())
+        GTEST_SKIP() << "No ROCm device available";
+    checkHip(hipSetDevice(0), "hipSetDevice");
+    constexpr int capacity = 64;
+    constexpr int snapshot_rows = 9;
+    constexpr int guard_floats = 13;
+    constexpr float sentinel = -99.0f;
+
+    for (int d_k : {64, 128})
+        for (int d_v : {17, 64, 128})
+            for (int heads : {3, 8})
+                for (bool normalize : {false, true})
+                    for (bool in_place : {false, true})
+                    {
+                        SCOPED_TRACE("keys=" + std::to_string(d_k) +
+                                     " values=" + std::to_string(d_v) +
+                                     " heads=" + std::to_string(heads) +
+                                     " norm=" + std::to_string(normalize) +
+                                     " alias=" + std::to_string(in_place));
+                        const int qk_stride = heads * d_k;
+                        const int v_stride = heads * d_v;
+                        const int state_floats = heads * d_k * d_v;
+                        const int snapshot_stride = state_floats + guard_floats;
+                        const size_t output_floats = static_cast<size_t>(capacity) * v_stride;
+                        const size_t snapshot_floats =
+                            static_cast<size_t>(snapshot_rows) * snapshot_stride + guard_floats;
+                        const auto initial = makeInitialState(state_floats, 0.0017f);
+                        HipStreamHandle stream;
+                        HipFloatBuffer q(makeSequenceRows(capacity, qk_stride, capacity, capacity, 0.0037f, 0.0f, 0.0f));
+                        HipFloatBuffer k(makeSequenceRows(capacity, qk_stride, capacity, capacity, -0.0029f, 0.0f, 0.0f));
+                        HipFloatBuffer v(makeSequenceRows(capacity, v_stride, capacity, capacity, 0.0043f, 0.0f, 0.0f));
+                        HipFloatBuffer alpha(makeSequenceRows(capacity, heads, capacity, capacity, 0.037f, 0.0f, 0.0f));
+                        HipFloatBuffer beta(makeSequenceRows(capacity, heads, capacity, capacity, -0.031f, 0.0f, 0.0f));
+                        HipFloatBuffer a_log(heads, -0.5f);
+                        HipFloatBuffer dt_bias(heads, 0.1f);
+                        HipFloatBuffer state(initial);
+                        HipFloatBuffer separate_state(state_floats, sentinel);
+                        HipFloatBuffer serial_state(initial);
+                        HipFloatBuffer output(output_floats, sentinel);
+                        HipFloatBuffer serial_output(output_floats, 0.0f);
+                        HipFloatBuffer snapshots(snapshot_floats, sentinel);
+                        HipFloatBuffer serial_snapshots(snapshot_floats, sentinel);
+                        HipIntBuffer effective_length(capacity);
+                        float *terminal = in_place ? state.ptr : separate_state.ptr;
+                        HipCapturedGraph graph(stream.stream, [&]() {
+                            return rocmGDN_chunk_forward_effective(
+                                q.ptr, k.ptr, v.ptr, alpha.ptr, beta.ptr,
+                                a_log.ptr, dt_bias.ptr, output.ptr, state.ptr,
+                                terminal, capacity, heads, d_k, d_v, normalize,
+                                effective_length.ptr, snapshots.ptr,
+                                snapshot_stride, snapshot_rows, 0, stream.stream);
+                        });
+
+                        for (const int live : {capacity, 13, 0})
+                        {
+                            SCOPED_TRACE("live=" + std::to_string(live));
+                            state.copyFrom(initial);
+                            serial_state.copyFrom(initial);
+                            snapshots.fill(sentinel);
+                            serial_snapshots.fill(sentinel);
+                            checkHip(hipMemsetAsync(serial_output.ptr, 0,
+                                output_floats * sizeof(float), stream.stream), "reset serial output");
+                            checkHip(hipMemcpyAsync(effective_length.ptr, &live, sizeof(live),
+                                hipMemcpyHostToDevice, stream.stream), "publish snapshot-test live rows");
+                            graph.launch(stream.stream);
+                            // Only this diagnostic oracle replays rows. The
+                            // candidate is one captured production transaction.
+                            for (int row = 0; row < live; ++row)
+                            {
+                                ASSERT_TRUE(rocmGDN_recurrent_step(
+                                    q.ptr + static_cast<size_t>(row) * qk_stride,
+                                    k.ptr + static_cast<size_t>(row) * qk_stride,
+                                    v.ptr + static_cast<size_t>(row) * v_stride,
+                                    alpha.ptr + static_cast<size_t>(row) * heads,
+                                    beta.ptr + static_cast<size_t>(row) * heads,
+                                    a_log.ptr, dt_bias.ptr,
+                                    serial_output.ptr + static_cast<size_t>(row) * v_stride,
+                                    serial_state.ptr, serial_state.ptr,
+                                    heads, d_k, d_v, normalize, 0, stream.stream));
+                                if (row < snapshot_rows)
+                                    checkHip(hipMemcpyAsync(
+                                        serial_snapshots.ptr + static_cast<size_t>(row) * snapshot_stride,
+                                        serial_state.ptr, static_cast<size_t>(state_floats) * sizeof(float),
+                                        hipMemcpyDeviceToDevice, stream.stream), "retain serial snapshot oracle");
+                            }
+                            checkHip(hipStreamSynchronize(stream.stream), "join partial-snapshot proof");
+                            expectByteExactEquivalent("long-prefill partial snapshot output",
+                                output.toHost(), serial_output.toHost(), 0, output_floats);
+                            expectByteExactEquivalent("long-prefill partial snapshot state",
+                                in_place ? state.toHost() : separate_state.toHost(),
+                                serial_state.toHost(), 0, state_floats);
+                            expectByteExactEquivalent("long-prefill snapshot payload and guards",
+                                snapshots.toHost(), serial_snapshots.toHost(), 0, snapshot_floats);
+                        }
+                    }
+}
+
+/**
+ * @brief Prove independent recurrence waves retain exact rows and request state.
+ *
+ * Unequal device-owned request lengths straddle the sixteen-row input-tile
+ * boundary. Replaying one captured graph after resets exercises both directions
+ * of tile reuse, fully inactive requests, and separate terminal-state banks.
+ * The optional partial bank snapshots every row except the last physical row;
+ * this selects long prefill rather than the complete verifier implementation.
+ * Every live snapshot and untouched guard is compared byte-for-byte with the
+ * scalar oracle. The test uses FP32 operator inputs and is independent of the
+ * weight codebook that produced them.
+ */
+TEST(Test__ROCmGDNPaddedRealLength, CapturedParallelRecurrenceRequestAndTileBoundariesByteExact)
+{
+    if (!hasROCm())
+        GTEST_SKIP() << "No ROCm device available";
+    checkHip(hipSetDevice(0), "hipSetDevice");
+    constexpr int requests = 2;
+    constexpr int capacity = 65;
+    constexpr int rows = requests * capacity;
+    constexpr int d_k = 128;
+    constexpr int d_v = 128;
+    constexpr int snapshot_rows = rows - 1;
+    constexpr int guard_floats = 13;
+    constexpr float sentinel = -99.0f;
+    constexpr std::array<std::array<int, requests>, 6> lengths{{
+        {65, 17}, {16, 32}, {1, 0}, {0, 65}, {33, 64}, {65, 65}}};
+
+    for (int heads : {3, 16})
+        for (bool normalize : {false, true})
+            for (bool capture_rows : {false, true})
+            {
+                SCOPED_TRACE("heads=" + std::to_string(heads) +
+                             " norm=" + std::to_string(normalize) +
+                             " snapshots=" + std::to_string(capture_rows));
+                const int qk_stride = heads * d_k;
+                const int v_stride = heads * d_v;
+                const int state_floats = heads * d_k * d_v;
+                const int snapshot_stride = state_floats + guard_floats;
+                const size_t output_floats = static_cast<size_t>(rows) * v_stride;
+                const size_t snapshot_floats =
+                    static_cast<size_t>(snapshot_rows) * snapshot_stride + guard_floats;
+                HipStreamHandle stream;
+                HipFloatBuffer q(makeSequenceRows(rows, qk_stride, rows, rows, 0.0037f, 0.0f, 0.0f));
+                HipFloatBuffer k(makeSequenceRows(rows, qk_stride, rows, rows, -0.0029f, 0.0f, 0.0f));
+                HipFloatBuffer v(makeSequenceRows(rows, v_stride, rows, rows, 0.0043f, 0.0f, 0.0f));
+                HipFloatBuffer alpha(makeSequenceRows(rows, heads, rows, rows, 0.037f, 0.0f, 0.0f));
+                HipFloatBuffer beta(makeSequenceRows(rows, heads, rows, rows, -0.031f, 0.0f, 0.0f));
+                HipFloatBuffer a_log(heads, -0.5f);
+                HipFloatBuffer dt_bias(heads, 0.1f);
+                const auto initial = makeInitialState(requests * state_floats, 0.0017f);
+                HipFloatBuffer state(initial), terminal(requests * state_floats, sentinel);
+                HipFloatBuffer serial_state(initial);
+                HipFloatBuffer output(output_floats, sentinel), serial_output(output_floats, 0.0f);
+                HipFloatBuffer snapshots(capture_rows ? snapshot_floats : 0, sentinel);
+                HipFloatBuffer serial_snapshots(capture_rows ? snapshot_floats : 0, sentinel);
+                HipIntBuffer effective_lengths({capacity, capacity});
+                HipCapturedGraph graph(stream.stream, [&]() {
+                    return rocmGDN_chunk_forward_batched_effective(
+                        q.ptr, k.ptr, v.ptr, alpha.ptr, beta.ptr, a_log.ptr, dt_bias.ptr,
+                        output.ptr, state.ptr, terminal.ptr, rows, requests, capacity,
+                        heads, d_k, d_v, normalize, effective_lengths.ptr,
+                        snapshots.ptr, snapshot_stride, capture_rows ? snapshot_rows : 0,
+                        0, stream.stream);
+                });
+                for (const auto &live : lengths)
+                {
+                    SCOPED_TRACE("live=" + std::to_string(live[0]) + "," + std::to_string(live[1]));
+                    state.copyFrom(initial);
+                    serial_state.copyFrom(initial);
+                    terminal.fill(sentinel);
+                    output.fill(sentinel);
+                    serial_output.fill(0.0f);
+                    snapshots.fill(sentinel);
+                    serial_snapshots.fill(sentinel);
+                    checkHip(hipMemcpyAsync(effective_lengths.ptr, live.data(), sizeof(live),
+                        hipMemcpyHostToDevice, stream.stream), "publish independent request lengths");
+                    graph.launch(stream.stream);
+                    for (int request = 0; request < requests; ++request)
+                        for (int local_row = 0; local_row < live[request]; ++local_row)
+                        {
+                            const int row = request * capacity + local_row;
+                            float *reference_state = serial_state.ptr + request * state_floats;
+                            ASSERT_TRUE(rocmGDN_recurrent_step(
+                                q.ptr + static_cast<size_t>(row) * qk_stride,
+                                k.ptr + static_cast<size_t>(row) * qk_stride,
+                                v.ptr + static_cast<size_t>(row) * v_stride,
+                                alpha.ptr + static_cast<size_t>(row) * heads,
+                                beta.ptr + static_cast<size_t>(row) * heads,
+                                a_log.ptr, dt_bias.ptr,
+                                serial_output.ptr + static_cast<size_t>(row) * v_stride,
+                                reference_state, reference_state, heads, d_k, d_v,
+                                normalize, 0, stream.stream));
+                            if (capture_rows && row < snapshot_rows)
+                                checkHip(hipMemcpyAsync(
+                                    serial_snapshots.ptr + static_cast<size_t>(row) * snapshot_stride,
+                                    reference_state, static_cast<size_t>(state_floats) * sizeof(float),
+                                    hipMemcpyDeviceToDevice, stream.stream), "retain request snapshot oracle");
+                        }
+                    checkHip(hipStreamSynchronize(stream.stream), "join parallel recurrence proof");
+                    expectByteExactEquivalent("parallel recurrence output", output.toHost(),
+                        serial_output.toHost(), 0, output_floats);
+                    expectByteExactEquivalent("parallel recurrence request state", terminal.toHost(),
+                        serial_state.toHost(), 0, initial.size());
+                    if (capture_rows)
+                        expectByteExactEquivalent("parallel recurrence snapshots and guards",
+                            snapshots.toHost(), serial_snapshots.toHost(), 0, snapshot_floats);
+                }
+            }
 }
 
 /**
@@ -2418,7 +2772,7 @@ TEST(Test__ROCmGDNPaddedRealLength, MergedQKVM4FinalStateMatchesStepwiseReplay)
         m4_q,
         m4_k,
         m4_v,
-        verifier_len,
+        DeviceRequestRowRanges::fullyActive(verifier_len),
         n_k_heads,
         n_v_heads,
         d_k,
@@ -2448,7 +2802,7 @@ TEST(Test__ROCmGDNPaddedRealLength, MergedQKVM4FinalStateMatchesStepwiseReplay)
             step_q,
             step_k,
             step_v,
-            1,
+            DeviceRequestRowRanges::fullyActive(1),
             n_k_heads,
             n_v_heads,
             d_k,
@@ -2556,7 +2910,7 @@ TEST(Test__ROCmGDNPaddedRealLength, MergedQKVM4Qwen36DenseShapeVerifierCaptureIs
         m4_q,
         m4_k,
         m4_v,
-        verifier_len,
+        DeviceRequestRowRanges::fullyActive(verifier_len),
         n_k_heads,
         n_v_heads,
         d_k,
@@ -2586,7 +2940,7 @@ TEST(Test__ROCmGDNPaddedRealLength, MergedQKVM4Qwen36DenseShapeVerifierCaptureIs
             step_q,
             step_k,
             step_v,
-            1,
+            DeviceRequestRowRanges::fullyActive(1),
             n_k_heads,
             n_v_heads,
             d_k,
@@ -2710,7 +3064,7 @@ TEST(Test__ROCmGDNPaddedRealLength, MergedQKVM2Qwen36DenseShapeVerifierCaptureMa
         grouped_q,
         grouped_k,
         grouped_v,
-        verifier_len,
+        DeviceRequestRowRanges::fullyActive(verifier_len),
         n_k_heads,
         n_v_heads,
         d_k,
@@ -2743,7 +3097,7 @@ TEST(Test__ROCmGDNPaddedRealLength, MergedQKVM2Qwen36DenseShapeVerifierCaptureMa
             step_q,
             step_k,
             step_v,
-            1,
+            DeviceRequestRowRanges::fullyActive(1),
             n_k_heads,
             n_v_heads,
             d_k,
@@ -2878,7 +3232,7 @@ TEST(Test__ROCmGDNPaddedRealLength, MergedQKVM3Qwen36DenseShapeVerifierCaptureMa
         grouped_q,
         grouped_k,
         grouped_v,
-        verifier_len,
+        DeviceRequestRowRanges::fullyActive(verifier_len),
         n_k_heads,
         n_v_heads,
         d_k,
@@ -2911,7 +3265,7 @@ TEST(Test__ROCmGDNPaddedRealLength, MergedQKVM3Qwen36DenseShapeVerifierCaptureMa
             step_q,
             step_k,
             step_v,
-            1,
+            DeviceRequestRowRanges::fullyActive(1),
             n_k_heads,
             n_v_heads,
             d_k,
@@ -3174,8 +3528,6 @@ TEST(Test__ROCmGDNPaddedRealLength, ShortConvQwen36M2InPlaceStateMatchesStepwise
 
     ROCmShortConvolution m2_kernel(0);
     HipGDNStateOwner m2_kernel_state_owner(m2_kernel, state_floats);
-    m2_kernel_state_owner.bindScratch(
-        m2_kernel, static_cast<int>(output_elems));
     m2_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m2_kernel.importState(initial_state.data(), nullptr, stream.stream));
     ASSERT_TRUE(m2_kernel.forward(
@@ -3260,8 +3612,6 @@ TEST(Test__ROCmGDNPaddedRealLength, ShortConvQwen36M3InPlaceStateMatchesStepwise
 
     ROCmShortConvolution m3_kernel(0);
     HipGDNStateOwner m3_kernel_state_owner(m3_kernel, state_floats);
-    m3_kernel_state_owner.bindScratch(
-        m3_kernel, static_cast<int>(output_elems));
     m3_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m3_kernel.importState(initial_state.data(), nullptr, stream.stream));
     ASSERT_TRUE(m3_kernel.forward(
@@ -3341,18 +3691,23 @@ TEST(Test__ROCmGDNPaddedRealLength, ShortConvQwen36M4InPlaceStateMatchesStepwise
 
     ROCmShortConvolution m4_kernel(0);
     HipGDNStateOwner m4_kernel_state_owner(m4_kernel, state_floats);
-    m4_kernel_state_owner.bindScratch(
-        m4_kernel, static_cast<int>(output_elems));
     m4_kernel.setGPUStream(stream.stream);
     ASSERT_TRUE(m4_kernel.importState(initial_state.data(), nullptr, stream.stream));
-    ASSERT_TRUE(m4_kernel.forward(
-        d_m4_inout.ptr,
-        d_weight.ptr,
-        d_bias.ptr,
-        d_m4_inout.ptr,
-        nullptr,
-        verifier_len, channels, kernel_size,
-        /*apply_silu=*/true));
+    HipIntBuffer d_live(verifier_len);
+    HipCapturedGraph captured(stream.stream, [&] {
+        return m4_kernel.forwardWithEffectiveSeqLen(
+            d_m4_inout.ptr, d_weight.ptr, d_bias.ptr, d_m4_inout.ptr, nullptr,
+            verifier_len, channels, kernel_size, d_live.ptr, /*apply_silu=*/true);
+    });
+    std::size_t nodes = 0u;
+    checkHip(hipGraphGetNodes(captured.graph, nullptr, &nodes), "inspect short convolution capture");
+    ASSERT_EQ(nodes, 1u);
+    hipGraphNode_t node{};
+    checkHip(hipGraphGetNodes(captured.graph, &node, &nodes), "inspect short convolution node");
+    hipGraphNodeType kind{};
+    checkHip(hipGraphNodeGetType(node, &kind), "inspect short convolution node type");
+    EXPECT_EQ(kind, hipGraphNodeTypeKernel);
+    captured.launch(stream.stream);
     checkHip(hipStreamSynchronize(stream.stream), "hipStreamSynchronize(Qwen36 M4 in-place short-conv)");
     std::vector<float> m4_state(static_cast<size_t>(state_floats));
     ASSERT_TRUE(m4_kernel.exportState(m4_state.data(), nullptr, nullptr));
@@ -3391,6 +3746,34 @@ TEST(Test__ROCmGDNPaddedRealLength, ShortConvQwen36M4InPlaceStateMatchesStepwise
         step_state,
         0,
         m4_state.size());
+
+    for (const int live : {2, 1, verifier_len})
+    {
+        SCOPED_TRACE(live);
+        d_m4_inout.copyFrom(input);
+        ASSERT_TRUE(m4_kernel.importState(initial_state.data(), nullptr, stream.stream));
+        checkHip(hipMemcpyAsync(d_live.ptr, &live, sizeof(live),
+            hipMemcpyHostToDevice, stream.stream), "publish short convolution live rows");
+        captured.launch(stream.stream);
+        checkHip(hipStreamSynchronize(stream.stream), "retire short convolution replay");
+        const auto output = d_m4_inout.toHost();
+        auto expected = step_out;
+        std::fill(expected.begin() + static_cast<std::size_t>(live) * channels, expected.end(), 0.0f);
+        expectByteExactEquivalent("counted in-place short convolution", output, expected, 0, output_elems);
+
+        ASSERT_TRUE(m4_kernel.exportState(m4_state.data(), nullptr, nullptr));
+        for (int channel = 0; channel < channels; ++channel)
+            for (int offset = 0; offset < kernel_size - 1; ++offset)
+            {
+                const int source_row = live - (kernel_size - 1) + offset;
+                const auto index = static_cast<std::size_t>(channel) * (kernel_size - 1) + offset;
+                const float original = source_row >= 0
+                    ? input[static_cast<std::size_t>(source_row) * channels + channel]
+                    : initial_state[static_cast<std::size_t>(channel) * (kernel_size - 1) +
+                                    static_cast<std::size_t>(source_row + kernel_size - 1)];
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(m4_state[index]), std::bit_cast<std::uint32_t>(original));
+            }
+    }
 }
 
 TEST(Test__ROCmGDNPaddedRealLength, ShortConvVerifierRowRestoreMatchesMultiStepReplay)
@@ -3779,6 +4162,7 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
     HipFloatBuffer d_oracle_verifier(verifier_input);
     HipFloatBuffer d_replay_continuation(continuation_input);
     HipFloatBuffer d_oracle_continuation(continuation_input);
+    HipFloatBuffer d_oracle_continuation_output(channels, -77.0f);
     HipFloatBuffer d_weight(weight);
     HipFloatBuffer d_bias(bias);
     HipFloatBuffer d_snapshots(
@@ -3788,8 +4172,6 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
 
     ROCmShortConvolution live_kernel(0);
     HipGDNStateOwner live_kernel_state_owner(live_kernel, state_floats);
-    live_kernel_state_owner.bindScratch(
-        live_kernel, max_verifier_rows * channels);
     live_kernel.setGPUStream(stream.stream);
     live_kernel.bindVerifierStateCaptureWorkspace(nullptr, 0, state_floats);
     live_kernel.bindSpeculativeStateWorkspace(nullptr, state_floats);
@@ -3809,6 +4191,18 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
                 kernel_size,
                 /*apply_silu=*/true);
         });
+
+    const auto expectOneKernel = [](const HipCapturedGraph &captured) {
+        std::size_t count = 0;
+        checkHip(hipGraphGetNodes(captured.graph, nullptr, &count), "inspect direct convolution");
+        ASSERT_EQ(count, 1u);
+        hipGraphNode_t node{};
+        checkHip(hipGraphGetNodes(captured.graph, &node, &count), "inspect convolution entry");
+        hipGraphNodeType kind{};
+        checkHip(hipGraphNodeGetType(node, &kind), "inspect convolution node kind");
+        ASSERT_EQ(kind, hipGraphNodeTypeKernel);
+    };
+    ASSERT_NO_FATAL_FAILURE(expectOneKernel(captured_decode));
 
     ROCmShortConvolution oracle_kernel(0);
     HipGDNStateOwner oracle_kernel_state_owner(oracle_kernel, state_floats);
@@ -3837,6 +4231,8 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
                     kernel_size,
                     /*apply_silu=*/true);
             });
+
+        ASSERT_NO_FATAL_FAILURE(expectOneKernel(captured_verifier));
 
         for (int accepted_row = 0; accepted_row < verifier_rows; ++accepted_row)
         {
@@ -3901,7 +4297,7 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
                 d_oracle_continuation.ptr,
                 d_weight.ptr,
                 d_bias.ptr,
-                d_oracle_continuation.ptr,
+                d_oracle_continuation_output.ptr,
                 nullptr,
                 1,
                 channels,
@@ -3932,7 +4328,7 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
                 grouped_row.size());
 
             const auto replay_output = d_replay_continuation.toHost();
-            const auto oracle_output = d_oracle_continuation.toHost();
+            const auto oracle_output = d_oracle_continuation_output.toHost();
             expectByteExactEquivalent(
                 "ROCm captured short-conv continuation output",
                 replay_output,
@@ -3948,5 +4344,401 @@ TEST(Test__ROCmGDNPaddedRealLength, CapturedVerifierAndDecodeShortConvPublicatio
         }
     }
 }
+
+
+/**
+ * @test Replay the QFN TP4 K4 verifier through the production short-conv owner.
+ *
+ * Change rejected and inactive inputs while retaining the graph, then compare
+ * the accepted state and continuation to the production serial path. The
+ * physical zero-count shim evaluates one row but must not publish it.
+ */
+TEST(Test__ROCmGDNPaddedRealLength, QFNK4VerifierAcceptedPrefixIgnoresUnpublishedRows)
+{
+    if (!hasROCm()) GTEST_SKIP() << "No ROCm device available";
+    const int ordinal = llaminar2::test::findQFNMI50ReplayDevice();
+    if (ordinal < 0)
+        GTEST_SKIP() << "QFN K4 opt-in requires native 60-CU gfx906 wave64";
+    checkHip(hipSetDevice(ordinal), "bind ROCm QFN K4 replay participant");
+    constexpr int channels = 2560;
+    constexpr int taps = 4;
+    constexpr int stateSize = channels * (taps - 1);
+    constexpr int maxRows = 8;
+    constexpr float guard = -91.5f;
+    const auto weight = makeShortConvWeights(channels, taps);
+    const auto initial = makeInitialState(stateSize, 0.005f);
+    const auto continuation = makeSequenceRows(1, channels, 1, 1, 0.011f, 0.0f, 0.011f);
+    HipFloatBuffer weights(weight), continuationInput(continuation), groupedNext(channels), serialNext(channels);
+    HipFloatBuffer input(maxRows * channels), output(maxRows * channels), serialOutput(channels);
+    HipFloatBuffer snapshots(maxRows * stateSize), speculative(stateSize);
+    HipIntBuffer live(0), accepted(-1);
+    HipStreamHandle stream;
+    ROCmShortConvolution grouped(ordinal), serial(ordinal);
+    HipGDNStateOwner groupedOwner(grouped, stateSize), serialOwner(serial, stateSize);
+    grouped.setGPUStream(stream.stream);
+    serial.setGPUStream(stream.stream);
+
+    for (int capacity = 2; capacity <= maxRows; ++capacity)
+    {
+        grouped.bindVerifierStateCaptureWorkspace(snapshots.ptr, capacity, stateSize);
+        grouped.bindSpeculativeStateWorkspace(speculative.ptr, stateSize);
+        HipCapturedGraph verify(stream.stream, [&] {
+            return grouped.forwardCountedWithPolicy(LocalGPUExpertKernelPolicy::QFNMI50TP4,
+                input.ptr, weights.ptr, nullptr, output.ptr, nullptr, capacity, channels, taps, live.ptr, true);
+        });
+        std::size_t nodes = 1;
+        hipGraphNode_t node = nullptr;
+        checkHip(hipGraphGetNodes(verify.graph, &node, &nodes), "inspect verifier graph");
+        ASSERT_EQ(nodes, 1u);
+        hipKernelNodeParams native{};
+        checkHip(hipGraphKernelNodeGetParams(node, &native), "inspect verifier native leaf");
+        ASSERT_EQ(native.gridDim.x, channels / 64);
+        ASSERT_EQ(native.blockDim.x, 64u);
+        ASSERT_EQ(native.sharedMemBytes, 0u);
+        const auto* name = hipKernelNameRefByPtr(native.func, stream.stream);
+        ASSERT_NE(name, nullptr);
+        ASSERT_NE(std::string(name).find("qfn_short_conv1d_k4_verifier"), std::string::npos);
+        HipCapturedGraph publish(stream.stream, [&] {
+            return grouped.restoreVerifierStateCaptureRowFromDeviceIndex(nullptr, accepted.ptr, stream.stream);
+        });
+        grouped.bindVerifierStateCaptureWorkspace(nullptr, 0, stateSize);
+        grouped.bindSpeculativeStateWorkspace(nullptr, stateSize);
+        HipCapturedGraph next(stream.stream, [&] {
+            return grouped.forward(continuationInput.ptr, weights.ptr, nullptr, groupedNext.ptr,
+                nullptr, 1, channels, taps, true);
+        });
+
+        for (int length : {capacity, 0, 1, capacity - 1, capacity, 0})
+        {
+            const int selected = length == 0 ? -1 : (length - 1) / 2;
+            SCOPED_TRACE("capacity=" + std::to_string(capacity) + " live=" + std::to_string(length));
+            checkHip(hipMemcpyAsync(live.ptr, &length, sizeof(length), hipMemcpyHostToDevice,
+                stream.stream), "publish device verifier count");
+            checkHip(hipMemcpyAsync(accepted.ptr, &selected, sizeof(selected), hipMemcpyHostToDevice,
+                stream.stream), "publish device accepted row");
+            for (const float suffix : {13.0f, -90.0f})
+            {
+                const auto mixed = makeSequenceRows(maxRows, channels, selected + 1, maxRows, 0.009f, suffix, 0.0f);
+                input.copyFrom(mixed);
+                output.fill(guard);
+                snapshots.fill(guard);
+                speculative.fill(guard);
+                ASSERT_TRUE(grouped.importState(initial.data(), nullptr, stream.stream));
+                ASSERT_TRUE(serial.importState(initial.data(), nullptr, stream.stream));
+                verify.launch(stream.stream);
+                checkHip(hipStreamSynchronize(stream.stream), "retire verifier output");
+                const auto prefixes = snapshots.toHost();
+                const auto rows = output.toHost();
+                const int physicallyLive = std::max(length, 1);
+                for (int row = physicallyLive; row < capacity; ++row)
+                {
+                    ASSERT_TRUE(std::all_of(prefixes.begin() + row * stateSize,
+                        prefixes.begin() + (row + 1) * stateSize, [](float v) { return v == guard; }));
+                    ASSERT_TRUE(std::all_of(rows.begin() + row * channels,
+                        rows.begin() + (row + 1) * channels, [](float v) { return v == 0.0f; }));
+                }
+                const auto scratch = speculative.toHost();
+                ASSERT_TRUE(std::all_of(scratch.begin(), scratch.end(), [](float v) { return v == guard; }));
+                publish.launch(stream.stream);
+                for (int row = 0; row <= selected; ++row)
+                {
+                    ASSERT_TRUE(serial.forward(input.ptr + row * channels, weights.ptr, nullptr,
+                        serialOutput.ptr, nullptr, 1, channels, taps, true));
+                    checkHip(hipStreamSynchronize(stream.stream), "retire serial oracle row");
+                    const auto reference = serialOutput.toHost();
+                    const std::vector<float> groupedRow(rows.begin() + row * channels,
+                        rows.begin() + (row + 1) * channels);
+                    expectByteExactEquivalent("published verifier row", groupedRow, reference, 0, channels);
+                }
+                std::vector<float> groupedState(stateSize), serialState(stateSize);
+                ASSERT_TRUE(grouped.exportState(groupedState.data(), nullptr, nullptr));
+                ASSERT_TRUE(serial.exportState(serialState.data(), nullptr, nullptr));
+                expectByteExactEquivalent("accepted history, including negative selector",
+                    groupedState, serialState, 0, stateSize);
+
+                next.launch(stream.stream);
+                ASSERT_TRUE(serial.forward(continuationInput.ptr, weights.ptr, nullptr, serialNext.ptr,
+                    nullptr, 1, channels, taps, true));
+                checkHip(hipStreamSynchronize(stream.stream), "retire accepted continuation");
+                expectByteExactEquivalent("accepted continuation", groupedNext.toHost(),
+                    serialNext.toHost(), 0, channels);
+            }
+        }
+    }
+}
+
+
+/**
+ * @test The public convolution accepts independently absent history and count.
+ *
+ * Compare each canonical optional binding to the measured specialization with
+ * identical explicit state/count values. Retained outputs and full snapshots,
+ * including untouched padding and the separate terminal buffer, must agree.
+ */
+TEST(Test__ROCmGDNPaddedRealLength, QFNK4VerifierPreservesOptionalBindings)
+{
+    if (!hasROCm()) GTEST_SKIP() << "No ROCm device available";
+    const int ordinal = llaminar2::test::findQFNMI50ReplayDevice();
+    if (ordinal < 0)
+        GTEST_SKIP() << "QFN K4 opt-in requires native 60-CU gfx906 wave64";
+    checkHip(hipSetDevice(ordinal), "bind ROCm QFN K4 replay participant");
+
+    constexpr int channels = 2560;
+    constexpr int taps = 4;
+    constexpr int history = channels * (taps - 1);
+    constexpr int stride = history + 13;
+    constexpr int maxRows = 8;
+    constexpr float guard = -91.5f;
+    HipFloatBuffer weights(makeShortConvWeights(channels, taps));
+    HipFloatBuffer input(maxRows * channels), emptyHistory(std::vector<float>(history, 0.0f));
+    HipFloatBuffer cleanHistory(makeInitialState(history, 0.005f));
+    HipIntBuffer count(0);
+    HipStreamHandle stream;
+    HipFloatBuffer referenceOutput(maxRows * channels), actualOutput(maxRows * channels);
+    HipFloatBuffer referenceSnapshots((maxRows + 1) * stride), actualSnapshots((maxRows + 1) * stride);
+    HipFloatBuffer referenceTerminal(history), actualTerminal(history);
+
+    for (const int capacity : {2, 4, 7, 8})
+    {
+        for (const auto [nullHistory, nullCount] :
+             {std::pair{true, false}, std::pair{false, true}, std::pair{true, true}})
+        {
+            SCOPED_TRACE("capacity=" + std::to_string(capacity) +
+                         " nullHistory=" + std::to_string(nullHistory) +
+                         " nullCount=" + std::to_string(nullCount));
+            const auto* explicitHistory = nullHistory ? emptyHistory.ptr : cleanHistory.ptr;
+            HipCapturedGraph reference(stream.stream, [&] {
+                return rocmGDN_short_conv1d_effective(input.ptr, weights.ptr, nullptr,
+                    referenceOutput.ptr, explicitHistory, referenceTerminal.ptr, capacity,
+                    channels, taps, true, count.ptr, referenceSnapshots.ptr, stride, maxRows + 1,
+                    ordinal, stream.stream);
+            });
+            HipCapturedGraph actual(stream.stream, [&] {
+                return rocmGDN_short_conv1d_effective(input.ptr, weights.ptr, nullptr,
+                    actualOutput.ptr, nullHistory ? nullptr : explicitHistory, actualTerminal.ptr,
+                    capacity, channels, taps, true, nullCount ? nullptr : count.ptr,
+                    actualSnapshots.ptr, stride, maxRows + 1, ordinal, stream.stream);
+            });
+            const auto verifyLeaf = [&](hipGraph_t graph, const char* expected, unsigned threads) {
+                std::size_t nodes = 1;
+                hipGraphNode_t node = nullptr;
+                checkHip(hipGraphGetNodes(graph, &node, &nodes), "inspect optional verifier binding");
+                ASSERT_EQ(nodes, 1u);
+                hipKernelNodeParams native{};
+                checkHip(hipGraphKernelNodeGetParams(node, &native), "inspect optional verifier leaf");
+                EXPECT_EQ(native.gridDim.x, channels / threads);
+                EXPECT_EQ(native.blockDim.x, threads);
+                EXPECT_EQ(native.sharedMemBytes, 0u);
+                const auto* name = hipKernelNameRefByPtr(native.func, stream.stream);
+                ASSERT_NE(name, nullptr);
+                EXPECT_NE(std::string(name).find(expected), std::string::npos);
+            };
+            verifyLeaf(reference.graph, "qfn_short_conv1d_k4_verifier", 64);
+            verifyLeaf(actual.graph, "rocm_short_conv1d_small_m_kernel", 256);
+
+            for (const int length : {capacity, 0, 1, capacity - 1, capacity})
+            {
+                SCOPED_TRACE("published count=" + std::to_string(length));
+                const int physicalRows = nullCount ? capacity : std::max(length, 1);
+                const int referenceCount = nullCount ? capacity : length;
+                input.copyFrom(makeSequenceRows(maxRows, channels, physicalRows, maxRows,
+                    0.009f + static_cast<float>(length) * 0.003f, 23.0f, 0.0f));
+                referenceOutput.fill(guard);
+                actualOutput.fill(guard);
+                referenceSnapshots.fill(guard);
+                actualSnapshots.fill(guard);
+                referenceTerminal.fill(guard);
+                actualTerminal.fill(guard);
+                checkHip(hipMemcpyAsync(count.ptr, &referenceCount, sizeof(referenceCount),
+                    hipMemcpyHostToDevice, stream.stream), "publish optional verifier count");
+                reference.launch(stream.stream);
+                if (nullCount)
+                    checkHip(hipMemcpyAsync(count.ptr, &length, sizeof(length), hipMemcpyHostToDevice,
+                        stream.stream), "dirty count not bound by null-count verifier");
+                actual.launch(stream.stream);
+                checkHip(hipStreamSynchronize(stream.stream), "observe retained optional bindings");
+
+                const auto output = actualOutput.toHost();
+                const auto snapshots = actualSnapshots.toHost();
+                expectByteExactEquivalent("optional output", output, referenceOutput.toHost(),
+                    0, output.size());
+                expectByteExactEquivalent("optional snapshots", snapshots, referenceSnapshots.toHost(),
+                    0, snapshots.size());
+                for (int row = 0; row <= maxRows; ++row)
+                {
+                    const int used = row < physicalRows ? history : 0;
+                    ASSERT_TRUE(std::all_of(snapshots.begin() + row * stride + used,
+                        snapshots.begin() + (row + 1) * stride, [](float value) { return value == guard; }));
+                }
+                for (const auto& terminal : {actualTerminal.toHost(), referenceTerminal.toHost()})
+                    ASSERT_TRUE(std::all_of(terminal.begin(), terminal.end(),
+                        [](float value) { return value == guard; }));
+            }
+        }
+    }
+}
+
+
+/** @test Captured native Q/K normalization obeys the independent additive-epsilon equation. */
+TEST(Test__ROCmGDNPaddedRealLength, RecurrenceAdditiveEpsilonNearZeroCaptured)
+{
+    if (!hasROCm()) GTEST_SKIP() << "No ROCm device available";
+    checkHip(hipSetDevice(0), "set device");
+    for (int dk : {64, 128})
+    {
+        for (int rows : {1, 2, 9, 425, 512})
+        {
+            SCOPED_TRACE("dk=" + std::to_string(dk) + " rows=" + std::to_string(rows));
+            llaminar2::test::GDNAdditiveEpsilonFixture f(rows, dk);
+            HipFloatBuffer q(f.q), k(f.k), v(f.v), alpha(f.alpha), beta(f.beta),
+                a_log(f.a_log), dt_bias(f.dt_bias), output(rows * f.heads * f.dv, 123.f);
+            HipStreamHandle stream;
+            ROCmGatedDeltaNet chunk(0);
+            HipGDNStateOwner state_owner(chunk, f.zero_state.size());
+            chunk.setGPUStream(stream.stream);
+            ASSERT_TRUE(chunk.importState(f.zero_state.data(), nullptr, stream.stream));
+            // Materialize retained workspace before capture. Preprocessing may write
+            // raw operands, so every replay restores the original bytes and state.
+            ASSERT_TRUE(chunk.chunk_forward(q.ptr, k.ptr, v.ptr, alpha.ptr, beta.ptr,
+                a_log.ptr, dt_bias.ptr, output.ptr, nullptr, rows, f.heads, dk, f.dv, 64, true));
+            checkHip(hipStreamSynchronize(stream.stream), "warmup completion");
+            HipCapturedGraph graph(stream.stream, [&]() {
+                return chunk.chunk_forward(q.ptr, k.ptr, v.ptr, alpha.ptr, beta.ptr,
+                    a_log.ptr, dt_bias.ptr, output.ptr, nullptr, rows, f.heads, dk, f.dv, 64, true);
+            });
+            for (int replay = 0; replay < 2; ++replay)
+            {
+                q.copyFrom(f.q);
+                k.copyFrom(f.k);
+                v.copyFrom(f.v);
+                alpha.copyFrom(f.alpha);
+                beta.copyFrom(f.beta);
+                output.fill(123.f);
+                ASSERT_TRUE(chunk.importState(f.zero_state.data(), nullptr, stream.stream));
+                graph.launch(stream.stream);
+                checkHip(hipStreamSynchronize(stream.stream), "diagnostic completion");
+                std::vector<float> terminal(f.zero_state.size());
+                ASSERT_TRUE(chunk.exportState(terminal.data(), nullptr, stream.stream));
+                f.expect(output.toHost(), terminal);
+            }
+        }
+    }
+}
+
+#include "ROCmGDNPairedNormalizationTest.h"
+#include "ROCmGDNPairedNormalizationPerf.h"
+#include "ROCmGDNMergedTrial.h"
+#include "ROCmGDNMergedExtendedTrial.h"
+#include "ROCmGDNValueMajorProductionTest.h"
+#include "ROCmGDNValueMajorCompletePerf.h"
+#include "ROCmGDNDenseCompactSnapshotsRegression.h"
+
+#ifdef HAVE_ROCM
+namespace
+{
+/**
+ * @brief Replay terminal-count and flattened-index publication with request holes.
+ * @tparam Kernel Production recurrence or short-convolution state owner.
+ * @param ordinal Native backend device ordinal.
+ * @details Empty requests retain their own prior bytes. Distinct request-zero
+ * and scalar owners prove publication coherence as well as aliasing. Changing
+ * only device metadata exercises full, partial and empty replays without
+ * rebuilding either captured graph; the host oracle never executes a kernel.
+ */
+template <class Kernel>
+void verifyROCmCaptureRequestHoles(int ordinal)
+{
+    constexpr int requests = 3, width = 4, metadata_stride = 3;
+    for (const int state_size : {1, 257, 1025})
+    for (const bool alias_zero : {false, true})
+    {
+        SCOPED_TRACE("state_size=" + std::to_string(state_size) +
+                     " alias_zero=" + std::to_string(alias_zero));
+        std::vector<float> snapshots(requests * width * state_size);
+        // Distinct scalar storage is legal only with two LocalTP geometries.
+        // The unused second geometry and request-bank tail remain guards.
+        std::vector<float> expected(requests * (state_size + (alias_zero ? 0 : 1)));
+        for (size_t i = 0; i < snapshots.size(); ++i)
+            snapshots[i] = 1024.0f + static_cast<float>(i) * 0.25f;
+        for (size_t i = 0; i < expected.size(); ++i)
+            expected[i] = -1024.0f - static_cast<float>(i) * 0.25f;
+        HipFloatBuffer capture(snapshots), states(expected);
+        HipFloatBuffer scalar(std::vector<float>(expected.begin(), expected.begin() + state_size));
+        HipFloatBuffer secondary(state_size + 1, -8192.0f);
+        HipIntBuffer lengths(std::vector<int>(requests, 0));
+        HipIntBuffer indices(std::vector<int>(requests * metadata_stride, -99));
+        HipStreamHandle stream;
+        Kernel kernel(ordinal);
+        ASSERT_TRUE(kernel.bindDeviceState(GDNDeviceStateBinding{
+            .primary_state = alias_zero ? states.ptr : scalar.ptr,
+            .primary_state_floats = state_size,
+            .secondary_state = alias_zero ? nullptr : secondary.ptr,
+            .secondary_state_floats = alias_zero ? 0 : state_size + 1,
+            .request_state_bank = states.ptr,
+            .request_state_bank_floats = states.count,
+            .request_capacity = requests,
+        }));
+        kernel.setGPUStream(stream.stream);
+        kernel.bindVerifierStateCaptureWorkspace(capture.ptr, requests * width, state_size);
+        HipCapturedGraph terminal(stream.stream, [&] {
+            return kernel.restoreVerifierStateCaptureRequestTerminalRows(
+                nullptr, lengths.ptr, requests, width, stream.stream);
+        });
+        HipCapturedGraph indexed(stream.stream, [&] {
+            return kernel.restoreVerifierStateCaptureRowsFromDeviceIndices(
+                nullptr, state_size, indices.ptr, requests, metadata_stride, stream.stream);
+        });
+        const std::array<std::array<int, requests>, 6> patterns{{
+            {{4, 4, 4}}, {{3, 0, 1}}, {{0, 2, 0}},
+            {{0, 0, 0}}, {{1, 0, 4}}, {{4, 4, 4}},
+        }};
+        for (const auto &counts : patterns)
+        for (const bool use_indices : {false, true})
+        {
+            SCOPED_TRACE("counts=" + std::to_string(counts[0]) + "," +
+                         std::to_string(counts[1]) + "," + std::to_string(counts[2]) +
+                         " indexed=" + std::to_string(use_indices));
+            std::array<int, requests * metadata_stride> selectors{};
+            selectors.fill(-99); // Unused stride words must never be consumed.
+            for (int request = 0; request < requests; ++request)
+            {
+                const int count = counts[request];
+                selectors[request * metadata_stride] =
+                    count == 0 ? -1 : request * width + count - 1;
+                if (count != 0)
+                    std::copy_n(snapshots.begin() +
+                                    (request * width + count - 1) * state_size,
+                                state_size, expected.begin() + request * state_size);
+            }
+            // Staging remains alive through the exact test-stream completion.
+            checkHip(hipMemcpyAsync(lengths.ptr, counts.data(), sizeof(counts),
+                hipMemcpyHostToDevice, stream.stream), "publish terminal lengths");
+            checkHip(hipMemcpyAsync(indices.ptr, selectors.data(), sizeof(selectors),
+                hipMemcpyHostToDevice, stream.stream), "publish strided indices");
+            if (use_indices) indexed.launch(stream.stream);
+            else terminal.launch(stream.stream);
+            checkHip(hipStreamSynchronize(stream.stream), "join request-hole publication");
+            expectByteExactEquivalent("request-local publication", states.toHost(), expected, 0, expected.size());
+            if (!alias_zero)
+                expectByteExactEquivalent("scalar request-zero owner", scalar.toHost(),
+                    expected, 0, state_size);
+            expectByteExactEquivalent("immutable capture rows", capture.toHost(),
+                snapshots, 0, snapshots.size());
+            expectByteExactEquivalent("unused LocalTP geometry", secondary.toHost(),
+                std::vector<float>(state_size + 1, -8192.0f), 0, state_size + 1);
+        }
+    }
+}
+} // namespace
+
+TEST(Test__ROCmGDNPaddedRealLength, EmptyRequestTerminalPublication)
+{
+    if (!hasROCm()) GTEST_SKIP() << "ROCm device unavailable";
+    checkHip(hipSetDevice(0), "hipSetDevice");
+    verifyROCmCaptureRequestHoles<ROCmGatedDeltaNet>(0);
+    verifyROCmCaptureRequestHoles<ROCmShortConvolution>(0);
+}
+#endif
+
 
 #endif

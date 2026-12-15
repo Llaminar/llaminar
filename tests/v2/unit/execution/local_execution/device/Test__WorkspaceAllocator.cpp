@@ -14,10 +14,15 @@
 
 #include "backends/BackendManager.h"
 #include "backends/IBackend.h"
+#include "collective/VocabularyGatherWorkspaceContract.h"
+#include "execution/compute_stages/stages/TPAllreduceStage.h"
+#include "tensors/Tensors.h"
+#include "../../../../mocks/MockLocalTPContext.h"
 #include "execution/local_execution/device/ReusableExecutionWorkspace.h"
 #include "execution/local_execution/device/WorkspaceAllocator.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
 #include "interfaces/IWorkspaceConsumer.h"
+#include "memory/CPUGroupedMoEStorageLayout.h"
 #include "planning/PhysicalMemoryAuthority.h"
 
 #include <algorithm>
@@ -426,6 +431,31 @@ namespace
         mutable int max_m_ = -1;
         mutable bool saw_declared_m_ = false;
         mutable bool saw_decode_m_ = false;
+    };
+
+    /** @brief Device-free collective geometry for the production allocator scan. */
+    class VocabularyWorkspaceStage final : public DeclaredShapeWorkspaceStage
+    {
+    public:
+        /** @brief Declare CPU metadata with the native collective's row contract.
+         * @param rows Physical operation rows in this graph participant. */
+        explicit VocabularyWorkspaceStage(int rows)
+            : DeclaredShapeWorkspaceStage(DeviceId::cpu(),
+                  {static_cast<std::size_t>(rows), 16},
+                  {static_cast<std::size_t>(rows), 32}) {}
+        /** @return Collective identity; the terminal name must not override it. */
+        ComputeStageType type() const override { return ComputeStageType::NATIVE_ALLGATHER; }
+        /** @brief Contribute a row-dependent bank to the real workspace authority.
+         * @param m Family operation rows requested before publication.
+         * @param n Unused fixed vocabulary dimension.
+         * @param k Unused collective reduction dimension.
+         * @return Exact common transpose-bank requirement. */
+        WorkspaceRequirements getWorkspaceRequirements(int m, int n = 0, int k = 0) const override
+        {
+            (void)n;
+            (void)k;
+            return VocabularyGatherWorkspaceContract::requirements(m, 32);
+        }
     };
 
     /**
@@ -1343,7 +1373,7 @@ TEST(Test__WorkspaceAllocator, CompactRegimeDescriptorAliasesInsteadOfInflatingP
 /**
  * @brief Prefill-only scratch is absent from decode and grouped participants.
  *
- * A kernel object may expose both NativeVNNI prefill accumulators and grouped
+ * A kernel object may expose both NativeQuantised prefill accumulators and grouped
  * verifier KPAR storage. Device-event ordering makes those graph roles mutually
  * exclusive, so the compact arena must be able to occupy the prefill interval
  * rather than forcing the physical workspace to contain their union.
@@ -2102,6 +2132,51 @@ TEST(Test__WorkspaceAllocator, ExactGroupedTerminalProjectionUsesVerifierCardina
     EXPECT_TRUE(lm_head_ptr->sawDeclaredM());
 }
 
+/** @brief A terminal collective publishes the verifier bank from serial setup.
+ *
+ * The test allocates CPU scratch only. It exercises the production graph scan,
+ * physical-memory admission, sealed publication and later participant binding,
+ * so both name misclassification and late capacity growth fail the regression.
+ */
+TEST(Test__WorkspaceAllocator, NativeVocabularySerialFamilyPublishesVerifierBank)
+{
+    if (!hasCPUBackend())
+        initCPUBackend(-1);
+    constexpr std::size_t bank_bytes = 16u * 32u * sizeof(float);
+    WorkspaceAllocator allocator(makeWorkspaceAuthority(DeviceId::cpu(), 64u * 1024u));
+    auto hints = tinyHints();
+    hints.max_seq_len = 8192; // KV capacity must not become collective operation M.
+    hints.vocab_size = 32;
+    hints.serial_family_max_rows = 512;
+    hints.serial_family_max_compact_rows = 16;
+    hints.graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant;
+    WorkspaceBudgetConfig budget;
+    budget.min_budget = budget.max_budget = 64u * 1024u;
+    ComputeGraph serial_graph;
+    serial_graph.addNode("lm_head_allgather", std::make_unique<VocabularyWorkspaceStage>(1), DeviceId::cpu());
+    ASSERT_TRUE(allocator.allocateForGraph(serial_graph, hints, {}, budget));
+    auto *workspace = allocator.getDeviceWorkspace(DeviceId::cpu());
+    ASSERT_NE(workspace, nullptr);
+    ASSERT_EQ(workspace->getBufferSize(VocabularyGatherWorkspaceContract::rankMajorBank), bank_bytes);
+    void *const address = workspace->getBuffer(VocabularyGatherWorkspaceContract::rankMajorBank);
+    ASSERT_NE(address, nullptr);
+    const auto generation = allocator.deviceGeneration(DeviceId::cpu());
+    const auto physical_bytes = allocator.totalAllocated();
+
+    ComputeGraph grouped_graph;
+    auto grouped = std::make_unique<VocabularyWorkspaceStage>(16);
+    auto *grouped_stage = grouped.get();
+    grouped_graph.addNode("lm_head_allgather", std::move(grouped), DeviceId::cpu());
+    hints.max_seq_len = 16;
+    hints.graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyExactParticipant;
+    ASSERT_TRUE(allocator.allocateForGraph(grouped_graph, hints, {}, budget));
+    EXPECT_EQ(grouped_stage->getWorkspace(), workspace);
+    EXPECT_EQ(workspace->getBuffer(VocabularyGatherWorkspaceContract::rankMajorBank), address);
+    EXPECT_EQ(workspace->getBufferSize(VocabularyGatherWorkspaceContract::rankMajorBank), bank_bytes);
+    EXPECT_EQ(allocator.deviceGeneration(DeviceId::cpu()), generation);
+    EXPECT_EQ(allocator.totalAllocated(), physical_bytes);
+}
+
 TEST(Test__WorkspaceAllocator, GraphConsumerAllocatesAndBindsCPUWorkspaceForDeclaredStage)
 {
     if (!hasCPUBackend())
@@ -2142,6 +2217,67 @@ TEST(Test__WorkspaceAllocator, GraphConsumerAllocatesAndBindsCPUWorkspaceForDecl
     EXPECT_GE(
         workspace->getBufferSize("declared_shape_scratch"),
         size_t{4096});
+}
+
+/**
+ * @brief An exact decode participant that creates generation one publishes
+ * the family's largest prefill rows.
+ *
+ * Regression: a warmup prompt that hit the prefix cache built the decode graph
+ * first; its exact M=1 preflight published one-row projection scratch. The
+ * first ordinary prefill then failed with "Serial family preflight omitted
+ * workspace capacity" (27B on GB10, intermittently, depending on cache state).
+ */
+TEST(Test__WorkspaceAllocator, CPUDecodeFirstSerialFamilyPublishesLargestPrefillRows)
+{
+    if (!hasCPUBackend())
+    {
+        initCPUBackend(-1);
+    }
+
+    WorkspaceAllocator allocator;
+    auto hints = tinyHints();
+    hints.serial_family_max_rows = 128;
+    WorkspaceBudgetConfig config;
+    config.cpu_fraction = 0.1f;
+    config.min_budget = 1 * 1024 * 1024;
+    config.max_budget = 8 * 1024 * 1024;
+
+    // Decode participant first: exact policy, one row.
+    hints.max_seq_len = 1;
+    hints.graph_family_policy =
+        WorkspaceGraphFamilyPolicy::SerialDeviceFamilyExactParticipant;
+    ComputeGraph decode_graph;
+    decode_graph.addNode("decode_projection",
+        std::make_unique<DeclaredShapeWorkspaceStage>(DeviceId::cpu(),
+            std::vector<size_t>{1, 8}, std::vector<size_t>{1, 16},
+            /*declare_decode_only_buffer=*/false, /*scale_scratch_with_m=*/true),
+        DeviceId::cpu());
+    // Production passes the decode role explicitly (ForwardExecutionEngine).
+    ASSERT_TRUE(allocator.allocateForGraphFamily(decode_graph,
+        WorkspaceGraphParticipantRole::Decode, {}, hints, {}, config));
+    auto *workspace = allocator.getDeviceWorkspace(DeviceId::cpu());
+    ASSERT_NE(workspace, nullptr);
+    EXPECT_EQ(workspace->getBufferSize("declared_shape_scratch"), size_t{128} * 256);
+    void *const address = workspace->getBuffer("declared_shape_scratch");
+    const uint64_t generation = allocator.deviceGeneration(DeviceId::cpu());
+
+    // The later prefill participant fits the published family capacity.
+    hints.max_seq_len = 8;
+    hints.graph_family_policy =
+        WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant;
+    ComputeGraph prefill_graph;
+    auto prefill = std::make_unique<DeclaredShapeWorkspaceStage>(DeviceId::cpu(),
+        std::vector<size_t>{8, 8}, std::vector<size_t>{8, 16},
+        /*declare_decode_only_buffer=*/false, /*scale_scratch_with_m=*/true);
+    auto *prefill_ptr = prefill.get();
+    prefill_graph.addNode("prefill_projection", std::move(prefill), DeviceId::cpu());
+    ASSERT_TRUE(allocator.allocateForGraphFamily(prefill_graph,
+        WorkspaceGraphParticipantRole::Prefill, {}, hints, {}, config));
+    EXPECT_EQ(allocator.getDeviceWorkspace(DeviceId::cpu()), workspace);
+    EXPECT_EQ(allocator.deviceGeneration(DeviceId::cpu()), generation);
+    EXPECT_EQ(workspace->getBuffer("declared_shape_scratch"), address);
+    EXPECT_EQ(prefill_ptr->boundWorkspace(), workspace);
 }
 
 TEST(Test__WorkspaceAllocator, ExtraCPUConsumersUseTheSameAppendOnlyWorkspaceLifecycle)
@@ -2324,4 +2460,253 @@ TEST(Test__WorkspaceAllocator, AppendOnlyGrowthNeverPublishesNullOrNewManager)
         {
             return workspace == nullptr;
         }));
+}
+
+/**
+ * @test Real canonical descriptors survive the allocator's exact Prefill role filter.
+ * @details Only immutable requirements are carried by the existing CPU metadata
+ * stage, so Unit runs the real graph-family/PMA allocator without pretending to
+ * execute a canonical GPU collective on CPU. The count owner is never read.
+ */
+TEST(Test__WorkspaceAllocator, CanonicalPredictorRankBanksSurvivePrefillParticipants)
+{
+    if (!hasCPUBackend()) initCPUBackend(-1);
+    for (const auto native_device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+        for (const int rows : {1, 3, 16, 512, 1024})
+            for (const auto policy : {TPAllreduceArithmeticPolicy::CanonicalRankOrder,
+                                     TPAllreduceArithmeticPolicy::NativeCollective})
+            {
+                SCOPED_TRACE(::testing::Message() << "native_device=" << native_device.toString()
+                    << " rows=" << rows << " policy=" << static_cast<int>(policy));
+                constexpr std::size_t width = 2560, degree = 4;
+                llaminar2::test::MockLocalTPContext tp;
+                std::vector<GlobalDeviceAddress> members;
+                for (int rank = 0; rank < int(degree); ++rank)
+                    members.push_back(native_device.is_cuda() ? GlobalDeviceAddress::cuda(rank) : GlobalDeviceAddress::rocm(rank));
+                tp.setDevices(std::move(members));
+                tp.setBackend(native_device.is_cuda() ? CollectiveBackendType::NCCL : CollectiveBackendType::RCCL);
+                FP32Tensor shape({std::size_t(rows), width}, DeviceId::cpu());
+                std::int32_t declared_count = 0;
+                TPAllreduceStage::Params params;
+                params.device_id = native_device;
+                params.tp_ctx = &tp;
+                params.tensor = &shape;
+                params.count = std::size_t(rows) * width;
+                params.stage_name = "mtp0_embedding_allreduce";
+                params.sideband_device_index = 0;
+                params.arithmetic_policy = policy;
+                params.request_rows = NativeAllreduceRequestRows(1, rows, width, &declared_count);
+                TPAllreduceStage native_declaration(params);
+                const auto requirements = native_declaration.getWorkspaceRequirements(rows, 0, 0);
+                const bool canonical = policy == TPAllreduceArithmeticPolicy::CanonicalRankOrder;
+                if (canonical)
+                {
+                    ASSERT_EQ(requirements.buffers.size(), 1u);
+                    EXPECT_EQ(requirements.buffers.front().size_bytes, std::size_t(rows) * width * degree * sizeof(float));
+                }
+                else EXPECT_TRUE(requirements.buffers.empty());
+
+                // The admitted bytes come from the real production declaration.
+                // A native-sum control gets the same available fixture resource
+                // but must claim/materialize no canonical scratch at all.
+                const auto admitted_bytes = std::size_t(rows) * width * degree * sizeof(float);
+                PhysicalMemoryPlanBuilder plan;
+                plan.add({.world_rank = 0, .device = DeviceId::cpu(), .total_bytes = admitted_bytes,
+                    .admission_available_bytes = admitted_bytes}, PhysicalMemoryOwner::ExecutionWorkspace, admitted_bytes);
+                auto authority = std::make_shared<PhysicalMemoryAuthority>(
+                    std::make_shared<const PhysicalMemoryPlanAdmissionCertificate>(plan.build()), 0);
+                WorkspaceAllocator allocator(authority);
+                ComputeGraph decode;
+                ComputeGraph prefill;
+                auto metadata = std::make_unique<GraphFamilyWorkspaceStage>(DeviceId::cpu(),
+                    std::vector<size_t>{std::size_t(rows), width}, requirements.buffers);
+                auto *consumer = metadata.get();
+                prefill.addNode("predictor_collective_requirements", std::move(metadata), DeviceId::cpu());
+                auto hints = tinyHints();
+                hints.serial_family_max_rows = rows;
+                hints.serial_family_max_compact_rows = 3;
+                hints.graph_family_policy = WorkspaceGraphFamilyPolicy::SerialDeviceFamilyExactParticipant;
+                ASSERT_TRUE(allocator.allocateForGraphFamily(decode, WorkspaceGraphParticipantRole::Decode,
+                    {WorkspaceGraphParticipant{.graph = &prefill, .role = WorkspaceGraphParticipantRole::Prefill}},
+                    hints, {}, unitBudgetConfig()));
+                auto *workspace = allocator.getDeviceWorkspace(DeviceId::cpu());
+                if (canonical)
+                {
+                    ASSERT_NE(workspace, nullptr);
+                    EXPECT_EQ(consumer->boundWorkspace(), workspace);
+                    EXPECT_EQ(workspace->getBufferSize("tp_allreduce_canonical_rank_banks"), admitted_bytes);
+                    EXPECT_EQ(authority->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ExecutionWorkspace,
+                        PhysicalMemoryMaterializationKind::NewAllocation), admitted_bytes);
+                }
+                else
+                {
+                    EXPECT_TRUE(!workspace || !workspace->hasBuffer("tp_allreduce_canonical_rank_banks"));
+                    EXPECT_EQ(authority->claimedBytes(DeviceId::cpu(), PhysicalMemoryOwner::ExecutionWorkspace,
+                        PhysicalMemoryMaterializationKind::NewAllocation), 0u);
+                }
+            }
+}
+
+/** @test Independent allocator owners keep same-device/same-name payloads disjoint. */
+TEST(Test__WorkspaceAllocator, IndependentExclusiveAllocatorOwnersRetainDistinctPhysicalStorage)
+{
+    if (!hasCPUBackend()) initCPUBackend(-1);
+    constexpr size_t bytes=4096;
+    const auto cpu=DeviceId::cpu();
+    auto authority=makeWorkspaceAuthority(cpu,2*bytes);
+    WorkspaceAllocator firstOwner(authority),secondOwner(authority);
+    ComputeGraph firstGraph,secondGraph;
+    MockWorkspaceConsumer first({{"owner_payload",bytes,256,true}});
+    MockWorkspaceConsumer second({{"owner_payload",bytes,256,true}});
+    auto hints=tinyHints();hints.graph_family_policy=WorkspaceGraphFamilyPolicy::ExclusiveLifetime;
+    ASSERT_TRUE(firstOwner.allocateForGraph(firstGraph,hints,{requestFor(first,cpu)},unitBudgetConfig()));
+    ASSERT_TRUE(secondOwner.allocateForGraph(secondGraph,hints,{requestFor(second,cpu)},unitBudgetConfig()));
+    auto *firstManager=firstOwner.getDeviceWorkspace(cpu);
+    auto *secondManager=secondOwner.getDeviceWorkspace(cpu);
+    ASSERT_NE(firstManager,nullptr);ASSERT_NE(secondManager,nullptr);
+    EXPECT_NE(firstManager,secondManager);
+    EXPECT_EQ(first.boundWorkspace(),firstManager);EXPECT_EQ(second.boundWorkspace(),secondManager);
+    auto firstRegion=firstManager->retainBuffer("owner_payload",0,bytes);
+    auto secondRegion=secondManager->retainBuffer("owner_payload",0,bytes);
+    EXPECT_NE(firstRegion->data(),secondRegion->data());
+    *static_cast<uint32_t *>(firstRegion->data())=0x12345678u;
+    *static_cast<uint32_t *>(secondRegion->data())=0xabcdef01u;
+    EXPECT_EQ(*static_cast<uint32_t *>(firstRegion->data()),0x12345678u);
+    EXPECT_GT(firstOwner.deviceGeneration(cpu),0u);EXPECT_GT(secondOwner.deviceGeneration(cpu),0u);
+    EXPECT_EQ(authority->claimedBytes(cpu,PhysicalMemoryOwner::ExecutionWorkspace,
+        PhysicalMemoryMaterializationKind::NewAllocation),2*bytes);
+    firstOwner.releaseAll();
+    EXPECT_EQ(firstOwner.getDeviceWorkspace(cpu),nullptr);
+    EXPECT_EQ(secondOwner.getDeviceWorkspace(cpu),secondManager);
+    EXPECT_EQ(*static_cast<uint32_t *>(secondRegion->data()),0xabcdef01u);
+    // Physical ownership follows retained regions even after their allocator retires.
+    EXPECT_EQ(authority->claimedBytes(cpu,PhysicalMemoryOwner::ExecutionWorkspace,
+        PhysicalMemoryMaterializationKind::NewAllocation),2*bytes);
+    firstRegion.reset();
+    EXPECT_EQ(authority->claimedBytes(cpu,PhysicalMemoryOwner::ExecutionWorkspace,
+        PhysicalMemoryMaterializationKind::NewAllocation),bytes);
+    secondOwner.releaseAll();secondRegion.reset();
+    EXPECT_EQ(authority->claimedBytes(cpu,PhysicalMemoryOwner::ExecutionWorkspace,
+        PhysicalMemoryMaterializationKind::NewAllocation),0u);
+}
+/** @test Repeated declarations extend one existing owner rather than create another. */
+TEST(Test__WorkspaceAllocator, ExclusiveOwnerMayAppendNamesWithoutRebindingExistingPayload)
+{
+    if (!hasCPUBackend()) initCPUBackend(-1);
+    constexpr size_t bytes=4096;
+    const auto cpu=DeviceId::cpu();auto authority=makeWorkspaceAuthority(cpu,2*bytes);
+    WorkspaceAllocator owner(authority);ComputeGraph graph;
+    MockWorkspaceConsumer first({{"owner_payload",bytes,256,true}});
+    MockWorkspaceConsumer extension({{"owner_payload",bytes,256,true},{"new_payload",bytes,256,true}});
+    auto hints=tinyHints();hints.graph_family_policy=WorkspaceGraphFamilyPolicy::ExclusiveLifetime;
+    ASSERT_TRUE(owner.allocateForGraph(graph,hints,{requestFor(first,cpu)},unitBudgetConfig()));
+    auto *manager=owner.getDeviceWorkspace(cpu);ASSERT_NE(manager,nullptr);
+    auto region=manager->retainBuffer("owner_payload",0,bytes);
+    const auto address=region->data();*static_cast<uint32_t *>(address)=0x12345678u;
+    ASSERT_TRUE(owner.allocateForGraph(graph,hints,{requestFor(extension,cpu)},unitBudgetConfig()));
+    EXPECT_EQ(owner.getDeviceWorkspace(cpu),manager);
+    EXPECT_EQ(manager->getBuffer("owner_payload"),address);
+    EXPECT_NE(manager->getBuffer("new_payload"),address);
+    EXPECT_EQ(*static_cast<uint32_t *>(address),0x12345678u);
+    EXPECT_EQ(authority->claimedBytes(cpu,PhysicalMemoryOwner::ExecutionWorkspace,
+        PhysicalMemoryMaterializationKind::NewAllocation),2*bytes);
+}
+
+/** @test Transient grouped scratch cannot collapse surviving participant contents. */
+TEST(Test__WorkspaceAllocator, PersistentParticipantRejectsTransientCPUGroupedBundleBeforeAllocation)
+{
+    if(!hasCPUBackend())initCPUBackend(-1);
+    class PersistentGroupedStage final:public DeclaredShapeWorkspaceStage
+    {
+    public:
+        PersistentGroupedStage():DeclaredShapeWorkspaceStage(DeviceId::cpu(),{2,5},{2,5}){}
+        WorkspaceRequirements getWorkspaceRequirements(int m,int=0,int=0)const override
+        {
+            WorkspaceRequirements req;
+            req.cpu_grouped_moe_storage=std::make_shared<const CPUGroupedMoEStorageLayout>(
+                CPUGroupedMoEStorageLayout::declare(size_t(std::max(1,m)),5,17,4,2,DeviceId::cpu()));
+            return req;
+        }
+    };
+    auto authority=makeWorkspaceAuthority(DeviceId::cpu(),65536);
+    WorkspaceAllocator allocator(authority);ComputeGraph primary,persistent;
+    persistent.addNode("persistent_grouped",std::make_unique<PersistentGroupedStage>(),DeviceId::cpu());
+    auto hints=tinyHints();hints.graph_family_policy=WorkspaceGraphFamilyPolicy::SerialDeviceFamilyExactParticipant;
+    const std::vector<WorkspaceGraphParticipant> participants{{&persistent,WorkspaceGraphParticipantRole::Decode,
+        WorkspaceGraphParticipantLifetime::PersistentAcrossParticipants}};
+    EXPECT_THROW(allocator.allocateForGraphFamily(primary,WorkspaceGraphParticipantRole::Prefill,
+        participants,hints),std::invalid_argument);
+    EXPECT_EQ(authority->claimedBytes(DeviceId::cpu(),PhysicalMemoryOwner::ExecutionWorkspace,
+        PhysicalMemoryMaterializationKind::NewAllocation),0u);
+}
+
+/**
+ * @test Track 31B trimmed terminal stages (e.g. single-row hc_head_read_down in
+ *       a 512-row --no-mtp prefill bucket) must preserve their declared row
+ *       count during SerialDeviceFamilyLargestParticipant materialization so
+ *       they match the exact preflight capacity without inflating to 512 rows.
+ */
+TEST(Test__WorkspaceAllocator, TrimmedSingleRowPrefillStagePreservesDeclaredRowExtent)
+{
+    if (!hasCPUBackend())
+        initCPUBackend(-1);
+    const auto cpu = DeviceId::cpu();
+    auto authority = makeWorkspaceAuthority(cpu, 256u * 1024u);
+    WorkspaceAllocator allocator(authority);
+
+    ComputeGraph decode_graph;
+    decode_graph.addNode(
+        "hc_head_read_down",
+        std::make_unique<DeclaredShapeWorkspaceStage>(
+            cpu, std::vector<size_t>{1, 10240}, std::vector<size_t>{1, 320},
+            /*declare_decode_only_buffer=*/false, /*scale_scratch_with_m=*/true),
+        cpu);
+
+    ComputeGraph prefill_512_graph;
+    auto trimmed_head = std::make_unique<DeclaredShapeWorkspaceStage>(
+        cpu, std::vector<size_t>{1, 10240}, std::vector<size_t>{1, 320},
+        /*declare_decode_only_buffer=*/false, /*scale_scratch_with_m=*/true);
+    auto *trimmed_head_ptr = trimmed_head.get();
+    prefill_512_graph.addNode("hc_head_read_down", std::move(trimmed_head), cpu);
+
+    auto preflight_hints = tinyHints();
+    preflight_hints.batch_size = 1;
+    preflight_hints.max_seq_len = 1;
+    preflight_hints.serial_family_max_rows = 512;
+    preflight_hints.graph_family_policy =
+        WorkspaceGraphFamilyPolicy::SerialDeviceFamilyExactParticipant;
+    WorkspaceBudgetConfig budget;
+    budget.min_budget = budget.max_budget = 256u * 1024u;
+
+    ASSERT_TRUE(allocator.allocateForGraphFamily(
+        decode_graph,
+        WorkspaceGraphParticipantRole::Decode,
+        {WorkspaceGraphParticipant{
+            .graph = &prefill_512_graph,
+            .role = WorkspaceGraphParticipantRole::Prefill,
+        }},
+        preflight_hints,
+        {},
+        budget));
+    auto *workspace = allocator.getDeviceWorkspace(cpu);
+    ASSERT_NE(workspace, nullptr);
+    const size_t published_bytes = workspace->getBufferSize("declared_shape_scratch");
+    const uint64_t generation = allocator.deviceGeneration(cpu);
+
+    // Materialize the 512-row prefill bucket with LargestParticipant policy:
+    // hc_head_read_down declares m=1 < max_seq_len=512 and must NOT inflate to 512.
+    auto prefill_hints = preflight_hints;
+    prefill_hints.max_seq_len = 512;
+    prefill_hints.graph_family_policy =
+        WorkspaceGraphFamilyPolicy::SerialDeviceFamilyLargestParticipant;
+    ASSERT_TRUE(allocator.allocateForGraphFamily(
+        prefill_512_graph,
+        WorkspaceGraphParticipantRole::Prefill,
+        {},
+        prefill_hints,
+        {},
+        budget));
+    EXPECT_EQ(trimmed_head_ptr->boundWorkspace(), workspace);
+    EXPECT_EQ(workspace->getBufferSize("declared_shape_scratch"), published_bytes);
+    EXPECT_EQ(allocator.deviceGeneration(cpu), generation);
 }

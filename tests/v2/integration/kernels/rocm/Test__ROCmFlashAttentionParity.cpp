@@ -9,8 +9,14 @@
  * - Flash Attention 2 (prefill) vs CPU attention
  * - Flash Decoding (decode) vs CPU attention
  * - Various head dimensions (64, 128, 256)
+ * - Independent probability references, ring replay and native LDS residency
+ * - Register-owned query scores preserve canonical FP32 bytes through poisoned
+ *   long/short captures, larger buckets, GQA mappings and extreme native-half V
+ * - Native gfx1100 QK WMMA retains explicit Dot2 bytes through captured native
+ *   cache formats, context partitions, ring wrap and replacement query data
  * - GQA configurations (n_heads != n_kv_heads)
  * - Deterministic captured decode retains KV parallelism and grouped/serial bytes
+ * - Grouped WMMA consumes real append/RoPE publication across retained replay
  *
  * **Pass Criteria**:
  * - Cross-backend CPU-vs-ROCm attention parity keeps numerical gates because
@@ -21,12 +27,24 @@
  *   M=1 decode route. Cosine, relative-L2, and max-absolute error are printed
  *   only to make the first drift easy to diagnose.
  *
- * Target Hardware: AMD MI50 (gfx906 / Vega 20)
+ * Real source graphs install one production rank-plan memory authority before
+ * materialization. Native economy uses actual occupancy and zero scratch,
+ * independent of architecture-specific register allocation.
+ *
+ * Target Hardware: native ROCm targets with their compiled wave64 programs
  *
  * @author Llaminar Team
  * @date January 2026
  */
 
+#include "../ReplicatedGQADirectGuardProof.h"
+#include "ROCmFlashAttentionFixtureAdmission.h"
+#include "backends/rocm/ROCmHardwareMetadata.h"
+#include "planning/ClusterInventoryGatherer.h"
+#include "planning/PlanningModelMetadata.h"
+#include "loaders/WeightManager.h"
+#include "backends/BackendManager.h"
+#include "backends/GPUDeviceContextPool.h"
 #include <gtest/gtest.h>
 
 #include "tensors/Tensors.h"
@@ -52,10 +70,14 @@
 
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
 #include "backends/rocm/HIPGraphCapture.h"
 #include "kernels/attention/AttentionDeviceParams.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionKernelT.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
+#include "kernels/rocm/attention/ROCmFlashAttentionQK.h"
+#include "kernels/rocm/attention/ROCmVerifierAttentionWmma.h"
 #include "kernels/cpu/attention/CPUFlashAttentionKernelT.h"
 #include "kernels/cpu/CPURingKVCache.h"
 #endif
@@ -70,6 +92,9 @@
 #include <limits>
 #include <cstring>
 #include <cstdlib>
+#include <memory>
+#include <span>
+#include <utility>
 
 using namespace llaminar2;
 
@@ -142,6 +167,61 @@ extern "C"
         hipFlashAttn_prefill_fa2_q8_1_context_parallel);
 
 #undef DECLARE_ROCM_FA2_CONTEXT_WRAPPER
+
+    int hipFlashAttn_decode_fp32(
+        const float *Q, const float *K_cache, const float *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_fp16(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_bf16(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_fp32_fused(
+        const float *Q, const float *K_cache, const float *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens, const int *direct_ring_head,
+        int direct_ring_capacity, int direct_kv_stride, unsigned *fused_split_done_counters,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_fp16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens, const int *direct_ring_head,
+        int direct_ring_capacity, int direct_kv_stride, unsigned *fused_split_done_counters,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_bf16_fused(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int batch_size, int kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        const int *direct_post_append_cached_tokens, const int *direct_ring_head,
+        int direct_ring_capacity, int direct_kv_stride, unsigned *fused_split_done_counters,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_fp16_grouped_verifier_rows(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int verifier_rows, int max_kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int max_num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
+    int hipFlashAttn_decode_bf16_grouped_verifier_rows(
+        const float *Q, const void *K_cache, const void *V_cache, float *O,
+        float *O_partial, float *m_partial, float *l_partial,
+        int verifier_rows, int max_kv_len, int n_heads, int n_kv_heads, int head_dim,
+        int max_num_splits, const llaminar2::attention::AttentionDeviceParams *device_params,
+        void *stream, int head_start, int gqa_n_rep);
 }
 #endif
 
@@ -178,6 +258,51 @@ namespace
         std::string name_;
         bool had_original_ = false;
         std::string original_;
+    };
+
+    /** @brief Scope only the existing collector policy; restore original optional environment values. */
+    class QKSubmissionObservation final {
+        std::optional<std::string> json_, filter_;
+        /**
+         * @param name One of the two collector environment keys owned by this scope.
+         * @return Exact prior value, distinguishing an empty value from absence.
+         */
+        static std::optional<std::string> prior(const char *name) {
+            const char *value = std::getenv(name);
+            return value ? std::optional<std::string>{value} : std::nullopt;
+        }
+        /**
+         * @brief Restore exactly the saved value or original absence; failed restoration is fatal.
+         * @param name Collector environment key being retired.
+         * @param value Original value, or absence to restore with unsetenv.
+         */
+        static void restore(const char *name, const std::optional<std::string> &value) {
+            const int result = value ? setenv(name,value->c_str(),1) : unsetenv(name);
+            if (result != 0) std::terminate();
+        }
+    public:
+        /** @brief Select accepted host submissions without enabling timers or another domain. */
+        QKSubmissionObservation()
+            : json_(prior("LLAMINAR_PERF_STATS_JSON")),
+              filter_(prior("LLAMINAR_PERF_STATS_FILTER")) {
+            if (setenv("LLAMINAR_PERF_STATS_JSON","1",1) != 0 ||
+                setenv("LLAMINAR_PERF_STATS_FILTER","gpu_graph_inventory.rocm_fa2_qk_kernel_submissions",1) != 0) {
+                restore("LLAMINAR_PERF_STATS_FILTER",filter_);
+                restore("LLAMINAR_PERF_STATS_JSON",json_);
+                throw std::runtime_error("Cannot select Q/K submission observation environment");
+            }
+            PerfStatsCollector::reloadConfigurationFromEnvironment();
+            PerfStatsCollector::reset();
+        }
+        /** @brief Retire fixture evidence, restore exact environment absence/values and reload it. */
+        ~QKSubmissionObservation() {
+            PerfStatsCollector::reset();
+            restore("LLAMINAR_PERF_STATS_FILTER",filter_);
+            restore("LLAMINAR_PERF_STATS_JSON",json_);
+            PerfStatsCollector::reloadConfigurationFromEnvironment();
+        }
+        QKSubmissionObservation(const QKSubmissionObservation&) = delete;
+        QKSubmissionObservation& operator=(const QKSubmissionObservation&) = delete;
     };
 
     const std::string TEST_MODEL_PATH = "models/qwen2.5-0.5b-instruct-q4_0.gguf";
@@ -599,9 +724,11 @@ protected:
     hipStream_t test_stream_ = nullptr;
 #endif
 
+    /** @brief Admit immutable launch facts before direct HIP setup or capture. */
     void SetUp() override
     {
 #ifdef HAVE_ROCM
+        llaminar2::initializeROCmHardwareMetadata();
         ASSERT_EQ(hipSetDevice(0), hipSuccess) << "Failed to set active ROCm device to 0";
         ASSERT_EQ(
             hipStreamCreateWithFlags(&test_stream_, hipStreamNonBlocking),
@@ -774,7 +901,8 @@ protected:
         const char *label = nullptr,
         ActivationPrecision cache_precision = ActivationPrecision::FP16,
         int head_start = 0,
-        int gqa_n_rep = 0);
+        int gqa_n_rep = 0,
+        rocm::VerifierAttentionEngine engine = rocm::VerifierAttentionEngine::Automatic);
 #endif
 };
 
@@ -1324,6 +1452,7 @@ TEST_F(Test__ROCmFlashAttentionParity, FlashAttn2_FP32_LargeHeadDim_GQA)
  * workgroups publish unnormalized summaries and one deterministic reducer
  * consumes them in ascending partition order. This matrix crosses every native
  * K/V format, every compiled head dimension, sharded and replicated GQA,
+ * partial dimension stripes, poisoned summary capacity, output sentinels,
  * causal tails, a sliding window, an additive mask, and live lengths on both
  * sides of both the one-partition and medium-context device-only mode shifts.
  *
@@ -1357,7 +1486,17 @@ TEST_F(
         bool sweep_physical_candidates = true;
     };
 
-    constexpr std::array<ContextCase, 11> cases{{
+    constexpr std::array<ContextCase, 17> cases{{
+        {"generic HD32 partition tail", 7, 513, 8, 1, 32,
+         0, 0, -1, false},
+        {"generic HD96 mask and query tail", 31, 769, 12, 2, 96,
+         0, 0, -1, true},
+        {"generic HD192 multiple query tiles", 65, 513, 8, 1, 192,
+         0, 0, -1, false},
+        {"generic HD160 partial third reducer stripe", 17, 769, 8, 1, 160,
+         0, 0, -1, true},
+        {"generic HD224 partial fourth reducer stripe", 17, 769, 8, 1, 224,
+         0, 0, -1, true},
         {"M1 grouped verifier", 1, 513, 2, 2, 256,
          0, 8, -1, false},
         {"M2 grouped verifier", 2, 513, 2, 2, 256,
@@ -1374,6 +1513,11 @@ TEST_F(
          9, 6, 191, false},
         {"HD256 sharded additive mask", 17, 1025, 16, 2, 256,
          0, 0, -1, true},
+        // The 19-key window crosses full 16-key tiles, partial tiles and empty
+        // tiles as device-live positions advance, then shrink on the same
+        // retained graph. The additive holes also exclude individual keys.
+        {"HD256 full and partial window tile transitions", 33, 1025, 4, 1, 256,
+         0, 0, 19, true},
         {"HD256 replicated TP8 rank7", 17, 1025, 2, 2, 256,
          14, 8, -1, false},
         {"packed single-wave device-direct boundary", 1, 8449, 56, 1, 128,
@@ -1489,8 +1633,9 @@ TEST_F(
             ASSERT_TRUE(d_v.allocate(v_native.size()));
             ASSERT_TRUE(
                 d_direct_output.allocate(output_elements * sizeof(float)));
-            ASSERT_TRUE(
-                d_context_output.allocate(output_elements * sizeof(float)));
+            constexpr size_t output_guard_words = 16;
+            ASSERT_TRUE(d_context_output.allocate(
+                (output_elements + output_guard_words) * sizeof(float)));
             ASSERT_TRUE(d_partial_output.allocate(plan.partial_output_bytes));
             ASSERT_TRUE(d_partial_m.allocate(plan.partial_m_bytes));
             ASSERT_TRUE(d_partial_l.allocate(plan.partial_l_bytes));
@@ -1679,12 +1824,60 @@ TEST_F(
             ASSERT_EQ(graph_node_count, 3u)
                 << "ROCm context FA2 must remain one guarded direct kernel, "
                    "one guarded phase, and one guarded reducer";
+            // Certify the actual compiled producer, including native formats
+            // whose scalar-to-vector register moves can change occupancy.
+            // A source-level LDS estimate alone cannot prove three resident CTAs.
+            if (test_case.head_dim == 256)
+            {
+                std::vector<hipGraphNode_t> nodes(graph_node_count);
+                ASSERT_EQ(hipGraphGetNodes(graph, nodes.data(), &graph_node_count), hipSuccess);
+                int phase_nodes = 0;
+                int query_nodes = 0;
+                for (const auto node : nodes)
+                {
+                    hipKernelNodeParams native{};
+                    ASSERT_EQ(hipGraphKernelNodeGetParams(node, &native), hipSuccess);
+                    if (native.sharedMemBytes && native.gridDim.y == 1 &&
+                        native.gridDim.x == static_cast<unsigned>(plan.context_phase_block_slots))
+                    {
+                        ++phase_nodes;
+                        EXPECT_EQ(native.sharedMemBytes, plan.tile.lds_bytes);
+                        EXPECT_EQ(native.blockDim.x * native.blockDim.y * native.blockDim.z, 256U);
+                        int resident_blocks = 0;
+                        ASSERT_EQ(hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                            &resident_blocks, native.func, 256, native.sharedMemBytes), hipSuccess);
+                        EXPECT_GE(resident_blocks, 3);
+                        hipFuncAttributes attributes{};
+                        ASSERT_EQ(hipFuncGetAttributes(&attributes, native.func), hipSuccess);
+                        EXPECT_EQ(attributes.localSizeBytes, 0U);
+                        std::cout << "native_fa2_residency format=" << rocmFA2KVFormatName(format)
+                                  << " query_rows=" << test_case.seq_len
+                                  << " groups_per_cu=" << resident_blocks
+                                  << " dynamic_lds_bytes=" << native.sharedMemBytes
+                                  << " private_bytes=" << attributes.localSizeBytes
+                                  << " registers=" << attributes.numRegs
+                                  << " grid_x=" << native.gridDim.x
+                                  << " kernel=" << hipKernelNameRefByPtr(native.func, test_stream_)
+                                  << std::endl;
+                    }
+                    else if (native.sharedMemBytes)
+                    {
+                        ++query_nodes;
+                        // The guarded query scan has less parallel work and
+                        // retains concurrent K/V loads without the overwrite barrier.
+                        EXPECT_EQ(native.sharedMemBytes, 26432U);
+                    }
+                }
+                ASSERT_EQ(phase_nodes, 1);
+                ASSERT_EQ(query_nodes, 1);
+            }
+
             ASSERT_EQ(
                 hipGraphInstantiate(
                     &graph_exec, graph, nullptr, nullptr, 0),
                 hipSuccess);
 
-            const std::array<int, 8> live_lengths{{
+            const std::array<int, 10> live_lengths{{
                 test_case.seq_len,
                 255,
                 256,
@@ -1693,9 +1886,21 @@ TEST_F(
                 8192,
                 8193,
                 test_case.kv_capacity,
+                257,
+                test_case.seq_len,
             }};
             std::vector<float> direct_output(output_elements);
             std::vector<float> context_output(output_elements);
+            std::array<uint32_t, output_guard_words> output_guard{};
+            const auto verify_output_guard = [&]()
+            {
+                ASSERT_EQ(hipMemcpyAsync(
+                    output_guard.data(), d_context_output.as<float>() + output_elements,
+                    sizeof(output_guard), hipMemcpyDeviceToHost, test_stream_), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(test_stream_), hipSuccess);
+                for (const uint32_t word : output_guard)
+                    EXPECT_EQ(word, 0xa5a5a5a5U);
+            };
             for (int live_kv_len : live_lengths)
             {
                 if (live_kv_len > test_case.kv_capacity ||
@@ -1716,6 +1921,17 @@ TEST_F(
                         d_params.get(), &params, sizeof(params),
                         hipMemcpyHostToDevice, test_stream_),
                     hipSuccess);
+                // Each retained replay starts with dirty summary capacity.
+                // Shortening after the maximum must never consume stale tuples;
+                // output stripes must stop before the allocation-end sentinel.
+                ASSERT_EQ(hipMemsetAsync(d_partial_output.get(), 0xff,
+                    plan.partial_output_bytes, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(d_partial_m.get(), 0xff,
+                    plan.partial_m_bytes, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(d_partial_l.get(), 0xff,
+                    plan.partial_l_bytes, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(d_context_output.get(), 0xa5,
+                    (output_elements + output_guard_words) * sizeof(float), test_stream_), hipSuccess);
                 ASSERT_EQ(launch_direct(), 0);
                 ASSERT_EQ(
                     hipGraphLaunch(graph_exec, test_stream_),
@@ -1743,6 +1959,7 @@ TEST_F(
                     std::string(test_case.label) + " " +
                         rocmFA2KVFormatName(format) +
                         " captured context/direct"));
+                verify_output_guard();
             }
 
             /*
@@ -1967,6 +2184,7 @@ TEST_F(
                         " persistent phase grid"));
             }
 
+            verify_output_guard();
             ASSERT_EQ(hipGraphExecDestroy(graph_exec), hipSuccess);
             ASSERT_EQ(hipGraphDestroy(graph), hipSuccess);
         }
@@ -2329,7 +2547,7 @@ TEST_F(
     const std::vector<PerfStatRecord> records =
         PerfStatsCollector::snapshot({"gpu_graph_inventory"});
     const auto recorded =
-        [&records](const char *selected_axis, const char *storage)
+        [&records](const char *selected_axis, const char *schedule)
     {
         return std::any_of(
             records.begin(), records.end(),
@@ -2344,13 +2562,13 @@ TEST_F(
                        selected != record.tags.end() &&
                        selected->second == selected_axis &&
                        kv_storage != record.tags.end() &&
-                       kv_storage->second == storage;
+                       kv_storage->second == schedule;
             });
     };
-    for (const char *storage : {"fp32", "FP16", "BF16", "Q8_1"})
+    for (const char *schedule : {"fp32", "FP16", "BF16", "Q8_1"})
     {
-        EXPECT_TRUE(recorded("query_sequence", storage));
-        EXPECT_TRUE(recorded("key_value_context", storage));
+        EXPECT_TRUE(recorded("query_sequence", schedule));
+        EXPECT_TRUE(recorded("key_value_context", schedule));
     }
     PerfStatsCollector::reset();
 }
@@ -3536,6 +3754,7 @@ TEST_F(Test__ROCmFlashAttentionParity, AttentionStage_FP16Cache_Qwen36M4RoPEOnRe
  * @param cache_precision Native cache encoding; projection inputs follow its publisher contract.
  * @param head_start Global query-head offset for this LocalTP participant.
  * @param gqa_n_rep Global GQA replication ratio, or zero for the local ratio.
+ * @param engine Producer embedded in a fresh worker-owned graph recording.
  *
  * Captured and serial caches derive their quantization anchor from the same
  * history and append the same real rows. The scoped capture proves exact event
@@ -3552,7 +3771,8 @@ void Test__ROCmFlashAttentionParity::runCapturedAppendThenAttentionFP16CacheQwen
     const char *label,
     ActivationPrecision cache_precision,
     int head_start,
-    int gqa_n_rep)
+    int gqa_n_rep,
+    rocm::VerifierAttentionEngine engine)
 {
     if (!hasROCm())
     {
@@ -3767,22 +3987,121 @@ void Test__ROCmFlashAttentionParity::runCapturedAppendThenAttentionFP16CacheQwen
     TransferEngine::requireDeviceInput(q_grouped_tensor.get(), device, stream);
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
+    const bool native_verifier = engine == rocm::VerifierAttentionEngine::WmmaLaneExact;
+    const size_t checkpoint_bytes = native_verifier ? kv_cache->deviceSequenceStateCheckpointBytes() : 0;
+    std::unique_ptr<INT32Tensor> checkpoint;
+    std::vector<float> replay_reference(q_size), replay_output(q_size);
+    if (native_verifier)
     {
-        // The graph scope retires before its borrowed stream and tensors even
-        // when an assertion fails; append and attention share one capture DAG.
+        ASSERT_GT(checkpoint_bytes, 0u);
+        checkpoint = std::make_unique<INT32Tensor>(std::vector<size_t>{(checkpoint_bytes + 3) / 4});
+        auto join_checkpoint = [&](void *) {
+            if (hipStreamSynchronize(stream) != hipSuccess) std::terminate();
+        };
+        std::unique_ptr<void, decltype(join_checkpoint)> checkpoint_completion(checkpoint.get(), join_checkpoint);
+        ASSERT_TRUE(transfer.uploadFull(checkpoint.get(), device, stream).success);
+        ASSERT_TRUE(kv_cache->captureDeviceSequenceStateCheckpoint(
+            0, checkpoint->gpu_data_ptr(), checkpoint_bytes, stream));
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+    }
+    auto &worker = GPUDeviceContextPool::instance().getContext(device);
+    worker.submitAndWait([&]
+    {
+        // Record the whole append/attention transaction on its owning worker;
+        // a caller-thread engine scope cannot select a worker-local producer.
+        rocm::ScopedVerifierAttentionEngine engine_scope(engine);
         HIPGraphCapture graph(stream, device.rocm_ordinal());
-        ScopedBackendGraphCapture capture(graph, label ? label : "Grouped HIP attention");
+        auto drain = [&](void *) {
+            if (hipStreamSynchronize(stream) != hipSuccess) std::terminate();
+        };
+        std::unique_ptr<void, decltype(drain)> completion(&worker, drain);
+        ScopedBackendGraphCapture capture(worker, graph, label ? label : "Grouped HIP attention");
         ASSERT_TRUE(capture.begin());
         const bool capture_ok = append_stage.execute(nullptr) && attn_stage.execute(nullptr);
         capture.finish();
         ASSERT_TRUE(capture_ok);
-        if (kv_len >= 256 && n_heads <= 24)
-            test::expectParallelDecodeProducer(
-                graph, "flash_decoding_mi50_kernel", n_heads, seq_len);
+        if (native_verifier)
+        {
+            std::vector<GPUGraphKernelNodeInfo> nodes;
+            ASSERT_TRUE(graph.inspectKernelNodes(nodes));
+            const auto producer = std::find_if(nodes.begin(), nodes.end(), [](const auto &node) {
+                return node.name.find("flash_decode_verifier_wmma_fp16_hd256_kernel") != std::string::npos;
+            });
+            ASSERT_NE(producer, nodes.end());
+            EXPECT_EQ(producer->block_x, 1024u);
+            EXPECT_EQ(producer->grid_z, unsigned(seq_len));
+            EXPECT_EQ(producer->static_shared_memory_bytes, 27152u);
+            EXPECT_EQ(producer->local_memory_bytes_per_thread, 0u);
+            EXPECT_EQ(std::count_if(nodes.begin(), nodes.end(), [](const auto &node) {
+                return node.name.find("flash_decoding_reduce_mi50_kernel") != std::string::npos;
+            }), 1);
+        }
+        else if (kv_len >= 256 && n_heads <= 24)
+        {
+            const int gqa_split_cap =
+                rocm::fa2_policy::rocmGQADecodeSplitCapacity(
+                    n_heads, n_kv_heads, config.max_seq_len, effective_gqa_n_rep);
+            const bool gqa_hd = (head_dim == 64 || head_dim == 128 || head_dim == 256);
+            const int max_sub_for_type =
+                (cache_precision == ActivationPrecision::FP16) ? 6 : 8;
+            const int gqa_sub =
+                gqa_hd
+                    ? rocm::fa2_policy::selectROCmGQADecodeSubgroupWidth(
+                          n_heads, n_kv_heads, head_start, effective_gqa_n_rep, max_sub_for_type)
+                    : 1;
+            // PreRotaryDeviceTransform materializes native FP16 K/V for all
+            // packed/quantized formats (Q8_1, TQ4, TQ8) too, so all 6 formats take
+            // the CU-wave GQA producer whenever config.max_seq_len > 4096.
+            const bool expect_gqa_decode =
+                gqa_split_cap > attention_workspace::kMaximumDecodeSplits &&
+                gqa_sub >= 4;
+            if (expect_gqa_decode)
+            {
+                std::vector<GPUGraphKernelNodeInfo> nodes;
+                std::string error;
+                ASSERT_TRUE(graph.inspectKernelNodes(nodes, &error)) << error;
+                size_t producers = 0;
+                for (const auto &node : nodes)
+                {
+                    if (node.name.find("flash_decoding_gqa_rocm_kernel") == std::string::npos)
+                        continue;
+                    ++producers;
+                    EXPECT_EQ(node.grid_x, static_cast<uint32_t>(seq_len));
+                    EXPECT_GE(node.grid_y, 1u);
+                    EXPECT_LT(node.grid_y, static_cast<uint32_t>(n_heads));
+                    EXPECT_EQ(static_cast<uint32_t>(n_heads) % node.grid_y, 0u);
+                    EXPECT_GT(node.grid_z, static_cast<uint32_t>(attention_workspace::kMaximumDecodeSplits))
+                        << "Long-context GQA decode must retain CU-wave >32 KV-split parallelism: " << node.name;
+                }
+                EXPECT_EQ(producers, 1u) << "Missing or duplicated GQA decode producer";
+            }
+            else
+            {
+                test::expectParallelDecodeProducer(
+                    graph, "flash_decoding_mi50_kernel", n_heads, seq_len);
+            }
+        }
         ASSERT_TRUE(graph.instantiate());
-        ASSERT_TRUE(graph.launch());
-        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
-    }
+        for (int replay = 0; replay < (native_verifier ? 3 : 1); ++replay)
+        {
+            // The admitted prefix is unchanged. Restoring its device metadata
+            // hides speculative payload bytes before the same captured append
+            // overwrites them; no recapture or host cache-count repair occurs.
+            if (replay)
+                ASSERT_TRUE(kv_cache->restoreDeviceSequenceStateCheckpoint(
+                    0, checkpoint->gpu_data_ptr(), checkpoint_bytes, stream));
+            ASSERT_EQ(hipMemsetAsync(out_grouped_tensor->gpu_data_ptr(), 0xa5,
+                q_size * sizeof(float), stream), hipSuccess);
+            ASSERT_TRUE(graph.launch());
+            ASSERT_EQ(hipMemcpyAsync(replay_output.data(), out_grouped_tensor->gpu_data_ptr(),
+                q_size * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+            if (!replay) replay_reference = replay_output;
+            else ASSERT_EQ(std::memcmp(replay_reference.data(), replay_output.data(), q_size * sizeof(float)), 0)
+                << "retained append/attention replay=" << replay;
+        }
+    });
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
     ASSERT_EQ(kv_cache->get_cached_tokens(0, 0), kv_len);
 
     std::vector<float> grouped_output(q_size, 0.0f);
@@ -3861,6 +4180,19 @@ void Test__ROCmFlashAttentionParity::runCapturedAppendThenAttentionFP16CacheQwen
 
     cleanupWorkspace(serial_kernel);
     ASSERT_EQ(hipStreamDestroy(stream), hipSuccess);
+}
+
+/** @brief Replay real append/RoPE/WMMA attention and compare independent serial rows. */
+TEST_F(Test__ROCmFlashAttentionParity, CapturedAppendThenAttention_WmmaLaneExact_FP16HD256)
+{
+    const auto &hardware = rocmHardwareMetadata().at(0);
+    if (hardware.isa_target != "gfx1100" && !hardware.isa_target.starts_with("gfx1100:"))
+        GTEST_SKIP() << "This single-device stage fixture requires native gfx1100 as ROCm:0";
+    for (const int rows : {2, 3, 4, 8, 9, 16})
+        for (const int history : {30, 513})
+            ASSERT_NO_FATAL_FAILURE(runCapturedAppendThenAttentionFP16CacheQwen36RoPEOnReadRowsMatchSerialDecode(
+                mpi_ctx_, rows, history, 8, 1, 256, "lane-exact WMMA append/RoPE replay",
+                ActivationPrecision::FP16, 8, 16, rocm::VerifierAttentionEngine::WmmaLaneExact));
 }
 
 /**
@@ -3958,6 +4290,23 @@ TEST_F(Test__ROCmFlashAttentionParity, CapturedAppendThenAttention_FP16Cache_Qwe
 }
 
 /**
+ * @test Repeated original cache births publish metadata before independent-stream append/capture.
+ * @note Replays the exact failed FP16/head8/M9 shape through 20 original births;
+ * the existing all-native-format matrix retains the remaining format proof.
+ */
+TEST_F(Test__ROCmFlashAttentionParity, ColdSequenceMetadataInitializationIndependentStreamReplay)
+{
+    for(int replay=0;replay<20;++replay){
+        constexpr auto format=ActivationPrecision::FP16;
+        SCOPED_TRACE("cold metadata lifetime="+std::to_string(replay)+" precision="+std::to_string(static_cast<int>(format)));
+        runCapturedAppendThenAttentionFP16CacheQwen36RoPEOnReadRowsMatchSerialDecode(
+            mpi_ctx_, 9,30,8,1,256,"Cold metadata independent stream",format,8,16);
+        if(::testing::Test::HasFatalFailure())return;
+    }
+}
+
+
+/**
  * @brief Prove every supported ROCm grouped-attention depth against serial decode.
  *
  * The grouped launcher is shared by MTP verifier rows and short prefix-cache
@@ -3973,6 +4322,7 @@ TEST_F(Test__ROCmFlashAttentionParity, CapturedAppendThenAttention_FP16Cache_Qwe
  * grouped FP32 output row must match the corresponding ROCm M=1 decode row
  * byte-for-byte.
  */
+
 TEST_F(
     Test__ROCmFlashAttentionParity,
     CapturedAppendThenAttention_AllNativeKVFormats_Qwen36LocalTPM2To16RoPEOnReadRowsMatchSerialDecode)
@@ -5604,6 +5954,77 @@ TEST_F(Test__ROCmFlashAttentionParity, FlashAttn2_NativeQ81KV_Qwen2ScaleStress)
     EXPECT_LE(l2_error, 0.05);
 }
 
+namespace
+{
+    /**
+     * @brief Create the fixture source only after ordinary physical admission.
+     * @param context Real source context whose WeightManager retains the sole authority.
+     * @param device Exact CPU/GPU source participant.
+     * @param stage Actual half-open interval and terminal role consumed by the factory.
+     * @return Source runner with only the three inspected layer-three snapshots selected.
+     */
+    std::unique_ptr<IInferenceRunner> createAdmittedAttentionSource(
+        const std::shared_ptr<ModelContext> &context, DeviceId device,
+        const FactoryPPStageConfig &stage)
+    {
+        const auto profile = ModelMemoryProfile::fromLoader(context->concreteLoader());
+        const auto observed = gatherClusterInventory(nullptr);
+        if (!observed || observed->ranks.empty())
+            throw std::runtime_error("Attention fixture has no production rank hardware observation");
+        // This direct factory fixture does not enter public MPI startup. Admit
+        // the observed CPU NUMA domain explicitly before any source workspace
+        // binds; GPU sources retain the same host-side startup authority.
+        initCPUBackend(observed->ranks.front().cpu.numa_node);
+        RankExecutionPlan plan;
+        plan.rank = observed->ranks.front().rank;
+        plan.first_layer = stage.first_layer;
+        plan.last_layer = stage.last_layer - 1;
+        plan.has_embedding = stage.has_embedding;
+        plan.has_lm_head = stage.has_lm_head;
+        plan.primary_device = GlobalDeviceAddress::fromLocalDeviceId(device);
+        auto runtime = InferenceRunnerConfig::fromRuntime(plan.runtime);
+        // Keep the factory's original default request/context configuration;
+        // planning and materialization consume this same runtime projection.
+        std::optional<GPUWeightLoadMemoryGeometry> upload;
+        std::optional<std::vector<int>> buckets;
+        if (device.is_gpu())
+        {
+            if (!debugEnv().execution.gpu_graphs)
+                throw std::runtime_error("Attention source requires the production captured GPU program");
+            upload = resolveGPUWeightLoadMemoryGeometry(maximumGGUFTensorPayloadBytes(context->model()),
+                configuredGPUWeightLoadMemoryPolicy());
+            if (debugEnv().execution.prefill_graph_buckets)
+                buckets = debugEnv().execution.prefill_graph_bucket_sizes;
+        }
+        auto authority = llaminar2::test::rocm_attention_fixture::admit(
+            profile, plan, observed->ranks.front(), upload, buckets);
+        context->concreteWeightManager()->installPhysicalMemoryAuthority(authority);
+        auto runner = createPPStageRunner(context, device, stage, runtime);
+        if (!runner)
+            throw std::runtime_error("Admitted attention source factory returned no runner");
+        runner->setSnapshotCaptureFilter(llaminar2::test::rocm_attention_fixture::snapshotFilter());
+        if (device.is_gpu())
+        {
+            // Snapshot topology must exist before the canonical serving-family
+            // setup collects descriptors and binds each captured manifest. A
+            // first forward is request replay, not a substitute for that setup.
+            runner->enableSnapshotCapture();
+            const auto &execution = debugEnv().execution;
+            const int admitted_rows = runtime.activation_seq_len > 0
+                ? runtime.activation_seq_len
+                : resolveActivationBufferSeqLen(runtime.max_seq_len, device);
+            const ServingGraphFamilyMaterializationPlan family{
+                .prefill_bucket_rows = rawPrefillGraphBucketsForResidentCapacity(
+                    execution.prefill_graph_bucket_sizes, admitted_rows, execution.prefill_graph_min_seq),
+                .prefill_pad_token_id = execution.prefill_graph_pad_token_id,
+                .main_decode_graph = ServingMainDecodeGraphKind::HistoryBearingSerial};
+            if (!family.valid() || !runner->materializeServingGraphFamilyWithoutLaunch(family))
+                throw std::runtime_error("Attention source could not materialize its admitted captured snapshot family");
+        }
+        return runner;
+    }
+}
+
 TEST_F(Test__ROCmFlashAttentionParity, FlashAttn2_RealQwen2Layer3ContextParity)
 {
     if (!hasROCm())
@@ -5627,7 +6048,7 @@ TEST_F(Test__ROCmFlashAttentionParity, FlashAttn2_RealQwen2Layer3ContextParity)
     config.has_lm_head = false;
     ASSERT_TRUE(config.isValid());
 
-    auto cpu_runner = createPPStageRunner(prefix_ctx, DeviceId::cpu(), config);
+    auto cpu_runner = createAdmittedAttentionSource(prefix_ctx, DeviceId::cpu(), config);
     ASSERT_NE(cpu_runner, nullptr);
     cpu_runner->enableSnapshotCapture();
 
@@ -5734,10 +6155,11 @@ TEST_F(Test__ROCmFlashAttentionParity, FlashAttn2_RealQwen2Layer3InputSensitivit
     /*
      * CPU PP fragments legally publish their terminal hidden state, so the CPU
      * snapshot source stops after layer four and does not introduce an LM-head
-     * GEMV dependency. A standalone GPU forward has a stricter public boundary:
-     * it must publish graph-declared logits. The ROCm graph therefore owns the
-     * terminal norm and LM head. Both graphs execute identical embedding and
-     * layer-0..4 prefixes, which is the only region sampled by this test.
+     * GEMV dependency. The GPU source is a genuine full-model terminal graph:
+     * ordinary production admission binds terminal weight ownership to the real
+     * model's final layer. An artificial early prefix plus LM head would describe
+     * a different ownership topology. Both execute the identical first four
+     * layers, and only their original layer-three Q/K/V snapshots are compared.
      */
     auto cpu_stage_ctx =
         ModelContext::createForPPStage(
@@ -5746,11 +6168,13 @@ TEST_F(Test__ROCmFlashAttentionParity, FlashAttn2_RealQwen2Layer3InputSensitivit
             /*last_layer=*/4,
             /*has_embedding=*/true,
             /*has_lm_head=*/false);
+    ASSERT_NE(cpu_stage_ctx, nullptr);
+    const int model_layers = static_cast<int>(cpu_stage_ctx->concreteLoader().blockCount());
     auto rocm_stage_ctx =
         ModelContext::createForPPStage(
             TEST_MODEL_PATH,
             /*first_layer=*/0,
-            /*last_layer=*/4,
+            /*last_layer=*/model_layers,
             /*has_embedding=*/true,
             /*has_lm_head=*/true);
     ASSERT_NE(cpu_stage_ctx, nullptr);
@@ -5764,13 +6188,14 @@ TEST_F(Test__ROCmFlashAttentionParity, FlashAttn2_RealQwen2Layer3InputSensitivit
     ASSERT_TRUE(cpu_config.isValid());
 
     FactoryPPStageConfig rocm_config = cpu_config;
+    rocm_config.last_layer = model_layers;
     rocm_config.has_lm_head = true;
     ASSERT_TRUE(rocm_config.isValid());
 
     auto cpu_runner =
-        createPPStageRunner(cpu_stage_ctx, DeviceId::cpu(), cpu_config);
+        createAdmittedAttentionSource(cpu_stage_ctx, DeviceId::cpu(), cpu_config);
     auto rocm_runner =
-        createPPStageRunner(rocm_stage_ctx, DeviceId::rocm(0), rocm_config);
+        createAdmittedAttentionSource(rocm_stage_ctx, DeviceId::rocm(0), rocm_config);
     ASSERT_NE(cpu_runner, nullptr);
     ASSERT_NE(rocm_runner, nullptr);
 
@@ -6585,6 +7010,214 @@ TEST_F(Test__ROCmFlashAttentionParity, NativeFP16RingWrappedDecodeAndPrefillAreB
     EXPECT_EQ(hipStreamDestroy(stream), hipSuccess);
 }
 
+/**
+ * @brief Replay optimized decode through tiny rings, wrap, and shrinking histories.
+ *
+ * One immutable graph consumes device-owned lengths, origins, and active row
+ * counts. Its live rows must equal independent scalar decode over physically
+ * contiguous copies of the same cache bytes at the same allocated capacity.
+ * Odd and boundary head widths exercise the generic body. Q8_1 admits complete
+ * 32-element blocks only. Tiny rings exercise strides larger than capacity;
+ * long non-power-of-two rings exercise the normalized cursor and the optimized
+ * 256-dimension kernel. Native graph identity proves that the
+ * compiled dimension specialization actually executes without a timing limit.
+ */
+TEST_F(Test__ROCmFlashAttentionParity,
+       CapturedNativeDecodeDimensionAndRingCursorAreByteExact)
+{
+    if (!hasROCm())
+        GTEST_SKIP() << "ROCm not available";
+
+    const DeviceId device = DeviceId::rocm(0);
+    test::ScopedGPUStream owner(device);
+    const auto stream = static_cast<hipStream_t>(owner.get());
+    auto &transfer = TransferEngine::instance();
+    constexpr int heads = 4;
+    constexpr int kv_heads = 1;
+
+    // Quantization is row-local for every native format below. Moving complete
+    // rows therefore preserves storage bytes as well as mathematical values.
+    const auto makeKV = [](const std::vector<float> &values, int rows, int width,
+                           ActivationPrecision precision) -> std::shared_ptr<TensorBase>
+    {
+        const std::vector<size_t> shape{static_cast<size_t>(rows), static_cast<size_t>(width)};
+        switch (precision)
+        {
+        case ActivationPrecision::FP32:
+        {
+            auto tensor = std::make_shared<FP32Tensor>(shape);
+            std::copy(values.begin(), values.end(), tensor->mutable_data());
+            return tensor;
+        }
+        case ActivationPrecision::FP16:
+        {
+            std::vector<uint16_t> data(values.size());
+            quantizeToFP16(values.data(), data.data(), data.size());
+            return std::make_shared<FP16Tensor>(shape, std::move(data));
+        }
+        case ActivationPrecision::BF16:
+        {
+            auto tensor = std::make_shared<BF16Tensor>(shape);
+            tensor->from_fp32(values.data(), values.size());
+            return tensor;
+        }
+        case ActivationPrecision::Q8_1:
+            return Q8_1Tensor::quantize_from_fp32(values.data(), shape);
+        default:
+            return nullptr;
+        }
+    };
+
+    for (const auto precision : {ActivationPrecision::FP32, ActivationPrecision::FP16,
+                                ActivationPrecision::BF16, ActivationPrecision::Q8_1})
+    for (const int width : {32, 63, 64, 65, 96, 127, 128, 129, 192, 255, 256})
+    for (const int capacity : {1, 3, 64, 8193, 65537})
+    {
+        if (precision == ActivationPrecision::Q8_1 && width % 32 != 0)
+            continue;
+        SCOPED_TRACE("precision=" + std::to_string(static_cast<int>(precision)) +
+                     " width=" + std::to_string(width) + " capacity=" + std::to_string(capacity));
+        const int rows =
+            std::min(std::max(1, capacity - 1), attention::kMaxGroupedVerifierAttentionRows);
+        const size_t q_columns = static_cast<size_t>(heads) * width;
+        const size_t kv_columns = static_cast<size_t>(kv_heads) * width;
+        const auto physical_k = randomFP32Scaled(static_cast<size_t>(capacity) * kv_columns, 0.25f);
+        const auto physical_v = randomFP32Scaled(physical_k.size(), 0.25f);
+        auto ring_k = makeKV(physical_k, capacity, kv_columns, precision);
+        auto ring_v = makeKV(physical_v, capacity, kv_columns, precision);
+        ASSERT_NE(ring_k, nullptr);
+        ASSERT_NE(ring_v, nullptr);
+        FP32Tensor query({static_cast<size_t>(rows), q_columns});
+        FP32Tensor output({static_cast<size_t>(rows), q_columns});
+        FP32Tensor serial_query({size_t{1}, q_columns});
+        FP32Tensor serial_output({size_t{1}, q_columns});
+        const auto query_values = randomFP32Scaled(static_cast<size_t>(rows) * q_columns, 0.25f);
+        std::copy(query_values.begin(), query_values.end(), query.mutable_data());
+        INT32Tensor cached({size_t{1}}, std::vector<int32_t>{capacity});
+        INT32Tensor head({size_t{1}}, std::vector<int32_t>{0});
+        INT32Tensor active({size_t{1}}, std::vector<int32_t>{rows});
+        for (TensorBase *tensor : std::array<TensorBase *, 9>{ring_k.get(), ring_v.get(),
+                               &query, &output, &serial_query, &serial_output,
+                               &cached, &head, &active})
+            ASSERT_TRUE(transfer.uploadFull(tensor, device, stream).success);
+
+        rocm::ROCmFlashAttentionKernelT<ActivationPrecision::FP32> grouped(0), serial(0);
+        grouped.setGPUStream(stream);
+        serial.setGPUStream(stream);
+        const auto requirements = grouped.getWorkspaceRequirements(rows, heads, width);
+        DeviceWorkspaceManager grouped_workspace(device, requirements.total_bytes_with_alignment());
+        DeviceWorkspaceManager serial_workspace(device, requirements.total_bytes_with_alignment());
+        ASSERT_TRUE(grouped_workspace.allocate(requirements));
+        ASSERT_TRUE(serial_workspace.allocate(requirements));
+        grouped.bindWorkspace(&grouped_workspace);
+        serial.bindWorkspace(&serial_workspace);
+        const auto enqueueGrouped = [&]
+        {
+            if (!grouped.prepareDynamicAttnParamsFromDeviceSequenceState(
+                    static_cast<const int *>(cached.gpu_data_ptr()), rows, rows, stream,
+                    capacity, static_cast<const int *>(active.gpu_data_ptr()), {},
+                    static_cast<const int *>(head.gpu_data_ptr()), capacity))
+                return false;
+            // The explicit grouped contract admits every native KV format,
+            // including FP32, without relying on tensor-entrypoint dispatch.
+            return rows > 1
+                ? grouped.compute_verifier_rows_decode_equivalent(
+                    &query, ring_k.get(), ring_v.get(), &output, rows, capacity,
+                    heads, kv_heads, width, true, -1, &mpi_ctx_, 0)
+                : grouped.compute_tensor(&query, ring_k.get(), ring_v.get(), &output,
+                    1, rows, capacity, heads, kv_heads, width, true, -1,
+                    nullptr, nullptr, &mpi_ctx_, 0);
+        };
+        ASSERT_TRUE(enqueueGrouped());
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+        HIPGraphCapture graph(stream, 0);
+        {
+            GraphCaptureGuard guard;
+            ASSERT_TRUE(graph.beginCapture());
+            const bool recorded = enqueueGrouped();
+            ASSERT_TRUE(graph.endCapture());
+            ASSERT_TRUE(recorded);
+        }
+        std::vector<GPUGraphKernelNodeInfo> nodes;
+        std::string error;
+        ASSERT_TRUE(graph.inspectKernelNodes(nodes, &error)) << error;
+        const auto producer = std::find_if(nodes.begin(), nodes.end(), [](const auto &node)
+        {
+            return node.name.find("flash_decoding_mi50_kernel") != std::string::npos ||
+                   node.name.find("flash_decoding_gqa_rocm_kernel") != std::string::npos;
+        });
+        ASSERT_NE(producer, nodes.end());
+        if (width == 256)
+        {
+            // HIP exposes the native Itanium symbol. Its second template
+            // argument must encode the compiled 256-element head width.
+            EXPECT_NE(producer->name.find("ELi256E"), std::string::npos) << producer->name;
+        }
+        ASSERT_TRUE(graph.instantiate());
+
+        // Deliberately replay large -> small -> large with one retained graph.
+        const std::array<int, 6> lengths{capacity, std::min(capacity, 37), 1,
+                                       std::min(capacity, 8192), capacity, 1};
+        const std::array<int, 6> active_rows{rows, 4, 1, 8, rows, 1};
+        for (size_t replay = 0; replay < lengths.size(); ++replay)
+        {
+            const int length = lengths[replay];
+            const int live_rows = std::min({rows, length, active_rows[replay]});
+            const int origin = (capacity - 1 + static_cast<int>(replay) * 7) % capacity;
+            // Test input publication precedes graph replay. Production append
+            // publishes these counters on device; no copy belongs to the graph.
+            const int ring_head = (origin + length) % capacity;
+            ASSERT_EQ(hipMemcpyAsync(cached.gpu_data_ptr(), &length, sizeof(length),
+                                    hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(head.gpu_data_ptr(), &ring_head, sizeof(ring_head),
+                                    hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(active.gpu_data_ptr(), &live_rows, sizeof(live_rows),
+                                    hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_TRUE(graph.launch());
+            std::vector<float> actual(query_values.size());
+            ASSERT_EQ(hipMemcpyAsync(actual.data(), output.gpu_data_ptr(), actual.size() * sizeof(float),
+                                    hipMemcpyDeviceToHost, stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+
+            // Capacity is part of the captured split envelope. Keep the
+            // scalar cache capacity identical while changing only its physical
+            // row order; unused rows must not affect either result.
+            std::vector<float> logical_k(static_cast<size_t>(capacity) * kv_columns);
+            std::vector<float> logical_v(logical_k.size());
+            for (int row = 0; row < length; ++row)
+            {
+                const size_t source = static_cast<size_t>((origin + row) % capacity) * kv_columns;
+                std::copy_n(physical_k.data() + source, kv_columns, logical_k.data() + row * kv_columns);
+                std::copy_n(physical_v.data() + source, kv_columns, logical_v.data() + row * kv_columns);
+            }
+            auto reference_k = makeKV(logical_k, capacity, kv_columns, precision);
+            auto reference_v = makeKV(logical_v, capacity, kv_columns, precision);
+            ASSERT_TRUE(transfer.uploadFull(reference_k.get(), device, stream).success);
+            ASSERT_TRUE(transfer.uploadFull(reference_v.get(), device, stream).success);
+            for (int row = 0; row < live_rows; ++row)
+            {
+                const int visible = length - live_rows + row + 1;
+                std::copy_n(query_values.data() + row * q_columns, q_columns, serial_query.mutable_data());
+                ASSERT_TRUE(transfer.uploadFull(&serial_query, device, stream).success);
+                ASSERT_TRUE(serial.prepareDynamicAttnParams(visible, visible - 1, 1, stream, capacity));
+                ASSERT_TRUE(serial.compute_tensor(&serial_query, reference_k.get(), reference_v.get(),
+                    &serial_output, 1, 1, visible, heads, kv_heads, width, true, -1,
+                    nullptr, nullptr, &mpi_ctx_, 0));
+                std::vector<float> expected(q_columns);
+                ASSERT_EQ(hipMemcpyAsync(expected.data(), serial_output.gpu_data_ptr(),
+                    expected.size() * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+                ASSERT_EQ(std::memcmp(actual.data() + row * q_columns, expected.data(),
+                                      expected.size() * sizeof(float)), 0)
+                    << "replay=" << replay << " row=" << row << " origin=" << origin;
+            }
+        }
+        graph.reset();
+        serial.unbindWorkspace();
+        grouped.unbindWorkspace();
+    }
+}
+
 #endif // HAVE_ROCM
 
 // ============================================================================
@@ -6602,3 +7235,1291 @@ TEST_F(Test__ROCmFlashAttentionParity, NoROCm_SkipsGracefully)
         SUCCEED() << "ROCm available - tests will run";
     }
 }
+
+/**
+ * @brief Prove generic/wide prefill arithmetic, LDS residency and ring replay.
+ *
+ * Dyadic Q/K values are exactly representable in FP16. Sparse one-hot V rows
+ * expose attention probabilities directly, allowing an independent CPU softmax
+ * oracle to detect duplicated packed lanes even when both GPU schedules share
+ * the same arithmetic defect. Dense/MoE participant geometries replay large,
+ * small and boundary contexts through one graph while physical ring origins
+ * wrap. Generic widths and an odd-dimensional tail cover the shared loaders
+ * and P/V mapping outside the wide fast path. Poisoned summary storage detects
+ * stale-capacity consumption. Finite additive biases, fully masked rows and
+ * valid scores whose probabilities underflow exercise the cooperative softmax
+ * publication without changing the original ascending-key P/V arithmetic.
+ */
+TEST_F(Test__ROCmFlashAttentionParity,
+       FA2WideNativeRingMatchesIndependentProbabilityReference)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "ROCm support is disabled";
+#else
+    if (!hasROCm())
+        GTEST_SKIP() << "ROCm not available";
+    namespace policy = llaminar2::rocm::fa2_policy;
+    constexpr int rows = 17;
+    constexpr int capacity = 8193;
+    const auto properties =
+        llaminar2::rocm::queryROCmFlashAttentionDeviceProperties(0);
+    for (const int width : {32, 64, 96, 128, 160, 192, 224, 255, 256})
+    for (const auto [heads, kv_heads] :
+         {std::pair{8, 1}, std::pair{12, 2}})
+    for (const bool external_mask : {false, true})
+    {
+        SCOPED_TRACE("width=" + std::to_string(width));
+        SCOPED_TRACE("heads=" + std::to_string(heads));
+        SCOPED_TRACE("external_mask=" + std::to_string(external_mask));
+        const auto plan = policy::selectROCmFA2PrefillParallelPlan({
+            .batch_size = 1, .query_rows = rows,
+            .local_query_heads = heads, .head_dim = width,
+            .kv_capacity = capacity,
+            .compute_unit_count = properties.compute_unit_count,
+            .lds_capacity_bytes = properties.lds_capacity_bytes,
+            .requested_axis = attention::AttentionPrefillParallelAxis::KeyValueContext,
+        });
+        ASSERT_TRUE(plan.valid);
+        if (width == 256)
+            ASSERT_LE(plan.tile.lds_bytes * 3, properties.lds_capacity_bytes);
+        const size_t output_elements = static_cast<size_t>(rows) * heads * width;
+        const size_t kv_elements = static_cast<size_t>(capacity) * kv_heads * width;
+        std::vector<float> query(output_elements), keys(kv_elements), values(kv_elements, 0.0f);
+        const auto dyadic = [](uint32_t index)
+        {
+            index ^= index >> 16;
+            index *= 0x7feb352du;
+            index ^= index >> 15;
+            index *= 0x846ca68bu;
+            index ^= index >> 16;
+            return (static_cast<int>(index & 31U) - 15) / 16.0f;
+        };
+        for (size_t i = 0; i < query.size(); ++i)
+            query[i] = dyadic(static_cast<uint32_t>(i) ^ 123U);
+        for (size_t i = 0; i < keys.size(); ++i)
+            keys[i] = dyadic(static_cast<uint32_t>(i) ^ 456U);
+        std::vector<float> mask(static_cast<size_t>(rows) * capacity);
+        for (int row = 0; row < rows; ++row)
+        for (int key = 0; key < capacity; ++key)
+        {
+            mask[static_cast<size_t>(row) * capacity + key] =
+                row == 5 || key % 23 == 11 ? -std::numeric_limits<float>::infinity() :
+                key % 17 == 3 ? -200.0f : dyadic(static_cast<uint32_t>(row * capacity + key));
+        }
+        for (int key = 0; key < capacity; ++key)
+            for (int head = 0; head < kv_heads; ++head)
+                values[(static_cast<size_t>(key) * kv_heads + head) * width +
+                       (key + head * 7) % width] = 1.0f;
+        const auto native_keys = encodeROCmFA2KV(keys, ROCmFA2KVFormat::FP16, width);
+        const auto native_values = encodeROCmFA2KV(values, ROCmFA2KVFormat::FP16, width);
+        std::vector<uint8_t> physical_keys(native_keys.size()), physical_values(native_values.size());
+        ScopedHIPAllocation dq, dk, dv, output, partial, partial_m, partial_l, parameters, dmask;
+        ASSERT_TRUE(dq.allocate(query.size() * sizeof(float)));
+        ASSERT_TRUE(dk.allocate(native_keys.size()));
+        ASSERT_TRUE(dv.allocate(native_values.size()));
+        ASSERT_TRUE(output.allocate(output_elements * sizeof(float)));
+        ASSERT_TRUE(partial.allocate(plan.partial_output_bytes));
+        ASSERT_TRUE(partial_m.allocate(plan.partial_m_bytes));
+        ASSERT_TRUE(partial_l.allocate(plan.partial_l_bytes));
+        ASSERT_TRUE(parameters.allocate(sizeof(attention::AttentionDeviceParams)));
+        ASSERT_EQ(hipMemcpyAsync(dq.get(), query.data(), query.size() * sizeof(float),
+                                hipMemcpyHostToDevice, test_stream_), hipSuccess);
+        if (external_mask)
+        {
+            ASSERT_TRUE(dmask.allocate(mask.size() * sizeof(float)));
+            ASSERT_EQ(hipMemcpyAsync(dmask.get(), mask.data(), mask.size() * sizeof(float),
+                                    hipMemcpyHostToDevice, test_stream_), hipSuccess);
+        }
+
+        /**
+         * @brief Record the admitted tile with exact native K/V addresses.
+         * @param keys Native key base whose vector alignment is checked at admission.
+         * @param values Native value base with the same independent alignment contract.
+         * @return The native bridge status; invalid addresses must launch no work.
+         */
+        const auto launch = [&](const void *keys, const void *values)
+        {
+            return hipFlashAttn_prefill_fa2_fp16_context_parallel(
+                static_cast<const float *>(dq.get()), keys, values,
+                static_cast<float *>(output.get()),
+                static_cast<float *>(partial.get()), static_cast<float *>(partial_m.get()),
+                static_cast<float *>(partial_l.get()), 1, rows, capacity,
+                heads, kv_heads, width, true, -1, 0,
+                static_cast<const attention::AttentionDeviceParams *>(parameters.get()),
+                static_cast<const float *>(dmask.get()),
+                policy::kROCmFA2CanonicalContextPartitionKeys, plan.max_context_partitions,
+                plan.context_partition_slots, plan.context_phase_block_slots,
+                plan.device_direct_partition_limit, plan.reducer_dimension_wavefronts,
+                plan.reducer_block_slots, static_cast<void *>(test_stream_), 0, 0);
+        };
+        if (width == 256)
+        {
+            for (const size_t offset : {2U, 4U, 8U})
+            {
+                SCOPED_TRACE("misaligned byte offset=" + std::to_string(offset));
+                EXPECT_EQ(launch(static_cast<const uint8_t *>(dk.get()) + offset, dv.get()), -1);
+                EXPECT_EQ(launch(dk.get(), static_cast<const uint8_t *>(dv.get()) + offset), -1);
+            }
+        }
+
+        /** Retire the executable before the native graph, including assertion exits. */
+        struct GraphOwner
+        {
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            /** Release capture resources after the test's terminal readback. */
+            ~GraphOwner()
+            {
+                if (exec) (void)hipGraphExecDestroy(exec);
+                if (graph) (void)hipGraphDestroy(graph);
+            }
+        } captured;
+        ASSERT_EQ(hipStreamSynchronize(test_stream_), hipSuccess);
+        {
+            GraphCaptureGuard capture_guard;
+            ASSERT_EQ(hipStreamBeginCapture(test_stream_, hipStreamCaptureModeGlobal), hipSuccess);
+            const int status = launch(dk.get(), dv.get());
+            const auto capture_status = hipStreamEndCapture(test_stream_, &captured.graph);
+            ASSERT_EQ(status, 0);
+            ASSERT_EQ(capture_status, hipSuccess);
+        }
+        size_t count = 0;
+        ASSERT_EQ(hipGraphGetNodes(captured.graph, nullptr, &count), hipSuccess);
+        ASSERT_EQ(count, 3U);
+        std::vector<hipGraphNode_t> nodes(count);
+        ASSERT_EQ(hipGraphGetNodes(captured.graph, nodes.data(), &count), hipSuccess);
+        int phase_nodes = 0;
+        for (const auto node : nodes)
+        {
+            hipKernelNodeParams native{};
+            ASSERT_EQ(hipGraphKernelNodeGetParams(node, &native), hipSuccess);
+            if (native.sharedMemBytes && native.gridDim.y == 1 &&
+                native.gridDim.x == static_cast<unsigned>(plan.context_phase_block_slots))
+            {
+                ++phase_nodes;
+                EXPECT_EQ(native.blockDim.x, 256U);
+                if (width == 256)
+                    EXPECT_LE(native.sharedMemBytes * 3, properties.lds_capacity_bytes);
+                EXPECT_EQ(native.sharedMemBytes, plan.tile.lds_bytes);
+            }
+        }
+        ASSERT_EQ(phase_nodes, 1);
+        ASSERT_EQ(hipGraphInstantiate(&captured.exec, captured.graph, nullptr, nullptr, 0), hipSuccess);
+
+        for (const int live : {513, 17, 257, 513})
+        {
+            SCOPED_TRACE("live=" + std::to_string(live));
+            std::vector<double> expected(output_elements, 0.0);
+            for (int row = 0; row < rows; ++row)
+            for (int head = 0; head < heads; ++head)
+            {
+                const int kv_head = head / (heads / kv_heads);
+                const int visible = live - rows + row + 1;
+                const size_t q_offset = (static_cast<size_t>(row) * heads + head) * width;
+                std::vector<double> scores(visible);
+                double maximum = -std::numeric_limits<double>::infinity();
+                for (int key = 0; key < visible; ++key)
+                {
+                    const size_t k_offset = (static_cast<size_t>(key) * kv_heads + kv_head) * width;
+                    double dot = 0.0;
+                    for (int d = 0; d < width; ++d)
+                        dot += static_cast<double>(query[q_offset + d]) * keys[k_offset + d];
+                    scores[key] = dot / std::sqrt(static_cast<double>(width));
+                    if (external_mask)
+                        scores[key] += mask[static_cast<size_t>(row) * capacity + key];
+                    maximum = std::max(maximum, scores[key]);
+                }
+                if (!std::isfinite(maximum))
+                    continue; // A fully masked row publishes the initialized zero output.
+                double denominator = 0.0;
+                for (double &score : scores)
+                {
+                    score = std::exp(score - maximum);
+                    denominator += score;
+                }
+                for (int key = 0; key < visible; ++key)
+                    expected[q_offset + (key + kv_head * 7) % width] += scores[key] / denominator;
+            }
+            std::vector<float> linear_output;
+            for (const int origin : {0, capacity - 7, capacity - 1})
+            {
+                SCOPED_TRACE("origin=" + std::to_string(origin));
+                const size_t row_bytes = static_cast<size_t>(kv_heads) * width * sizeof(uint16_t);
+                for (int row = 0; row < capacity; ++row)
+                {
+                    const int physical = (origin + row) % capacity;
+                    std::memcpy(physical_keys.data() + physical * row_bytes,
+                                native_keys.data() + row * row_bytes, row_bytes);
+                    std::memcpy(physical_values.data() + physical * row_bytes,
+                                native_values.data() + row * row_bytes, row_bytes);
+                }
+                const attention::AttentionDeviceParams params{
+                    .kv_len = live, .kv_stride = capacity,
+                    .position_offset = live - rows, .mask_stride = capacity,
+                    .ring_row_origin = origin, .ring_row_capacity = capacity,
+                };
+                ASSERT_EQ(hipMemcpyAsync(dk.get(), physical_keys.data(), physical_keys.size(), hipMemcpyHostToDevice, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(dv.get(), physical_values.data(), physical_values.size(), hipMemcpyHostToDevice, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(parameters.get(), &params, sizeof(params), hipMemcpyHostToDevice, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(partial.get(), 0x7f, plan.partial_output_bytes, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(partial_m.get(), 0x7f, plan.partial_m_bytes, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(partial_l.get(), 0x7f, plan.partial_l_bytes, test_stream_), hipSuccess);
+                ASSERT_EQ(hipGraphLaunch(captured.exec, test_stream_), hipSuccess);
+                std::vector<float> observed(output_elements);
+                ASSERT_EQ(hipMemcpyAsync(observed.data(), output.get(), observed.size() * sizeof(float), hipMemcpyDeviceToHost, test_stream_), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(test_stream_), hipSuccess);
+                double maximum_error = 0.0;
+                for (size_t i = 0; i < observed.size(); ++i)
+                {
+                    ASSERT_TRUE(std::isfinite(observed[i]));
+                    maximum_error = std::max(maximum_error, std::abs(observed[i] - expected[i]));
+                }
+                ASSERT_LT(maximum_error, 2.0e-6);
+                if (origin == 0)
+                    linear_output = observed;
+                else
+                    ASSERT_EQ(std::memcmp(linear_output.data(), observed.data(), observed.size() * sizeof(float)), 0);
+            }
+        }
+    }
+#endif
+}
+
+
+/**
+ * @brief Prove the installed exact register-score body with native graph resources.
+ *
+ * All six dense/MoE sharded and replicated head mappings retain one query
+ * graph and one canonical context graph through boundary tails and long/short
+ * replays. A one-partition device-direct limit forces the independent canonical
+ * producer/reducer for every tested length; both observers cannot accidentally
+ * execute the new query body. Normal and largest finite native-half V certify
+ * score ownership, K-to-V publication and unchanged FP32 accumulation together.
+ */
+TEST_F(Test__ROCmFlashAttentionParity, RegisterScoreCapturedLifecycleIsCanonicalByteExact)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "ROCm support is disabled";
+#else
+    if (!hasROCm()) GTEST_SKIP() << "ROCm not available";
+    namespace policy = llaminar2::rocm::fa2_policy;
+    constexpr int width = 256;
+    struct Heads
+    {
+        int query; ///< Participant-local query heads.
+        int kv; ///< Sharded or replicated native K/V heads.
+        int start; ///< Global query offset for replicated K/V.
+        int repetition; ///< Explicit global GQA grouping, or zero for local grouping.
+    };
+    constexpr std::array<Heads, 6> geometries{{
+        {8, 1, 0, 0}, {12, 2, 0, 0}, {16, 2, 0, 0},
+        {24, 4, 0, 0}, {8, 2, 8, 8}, {12, 4, 12, 6}}};
+    const auto physical = llaminar2::rocm::queryROCmFlashAttentionDeviceProperties(0);
+    for (const int rows : {512, 513, 1024, 2048, 4096})
+    for (const auto geometry : geometries)
+    {
+        const int capacity = rows == 512 ? 65536 : 16384;
+        SCOPED_TRACE("physical_queries=" + std::to_string(rows));
+        SCOPED_TRACE("query_heads=" + std::to_string(geometry.query));
+        const auto plan = policy::selectROCmFA2PrefillParallelPlan({
+            .batch_size = 1, .query_rows = rows, .local_query_heads = geometry.query,
+            .head_dim = width, .kv_capacity = capacity,
+            .compute_unit_count = physical.compute_unit_count,
+            .lds_capacity_bytes = physical.lds_capacity_bytes,
+            .requested_axis = attention::AttentionPrefillParallelAxis::KeyValueContext,
+            .kv_format = TensorType::FP16,
+            .visibility = policy::ROCmFA2VisibilityPolicy::CausalFullContext});
+        ASSERT_TRUE(plan.valid);
+        ASSERT_TRUE(plan.usesContextParallelism());
+        const size_t output_elements = static_cast<size_t>(rows) * geometry.query * width;
+        const size_t kv_elements = static_cast<size_t>(capacity) * geometry.kv * width;
+        const auto query = randomFP32Scaled(output_elements, 0.25f);
+        const auto keys = encodeROCmFA2KV(randomFP32Scaled(kv_elements, 0.25f), ROCmFA2KVFormat::FP16, width);
+        const auto normal_values = randomFP32Scaled(kv_elements, 0.25f);
+        ScopedHIPAllocation dq, dk, dv, direct, canonical, partial, partial_m, partial_l, params;
+        ASSERT_TRUE(dq.allocate(output_elements * sizeof(float)));
+        ASSERT_TRUE(dk.allocate(keys.size()));
+        ASSERT_TRUE(dv.allocate(keys.size()));
+        ASSERT_TRUE(direct.allocate(output_elements * sizeof(float)));
+        ASSERT_TRUE(canonical.allocate(output_elements * sizeof(float)));
+        ASSERT_TRUE(partial.allocate(plan.partial_output_bytes));
+        ASSERT_TRUE(partial_m.allocate(plan.partial_m_bytes));
+        ASSERT_TRUE(partial_l.allocate(plan.partial_l_bytes));
+        ASSERT_TRUE(params.allocate(sizeof(attention::AttentionDeviceParams)));
+        ASSERT_EQ(hipMemcpyAsync(dq.get(), query.data(), query.size() * sizeof(float),
+            hipMemcpyHostToDevice, test_stream_), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(dk.get(), keys.data(), keys.size(),
+            hipMemcpyHostToDevice, test_stream_), hipSuccess);
+        ASSERT_EQ(hipStreamSynchronize(test_stream_), hipSuccess);
+        /** Retain native topology until all stream-ordered witnesses have completed. */
+        struct GraphOwner
+        {
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            /** Retire the executable before the underlying captured graph. */
+            ~GraphOwner()
+            {
+                if (exec) (void)hipGraphExecDestroy(exec);
+                if (graph) (void)hipGraphDestroy(graph);
+            }
+        } query_graph, context_graph;
+        /**
+         * @brief Record one preallocated stream-owned transaction.
+         * @param owner RAII native graph authority.
+         * @param launch Native launcher with immutable addresses/geometry.
+         * @return True only when capture and executable admission both succeed.
+         */
+        const auto capture = [&](GraphOwner &owner, auto &&launch)
+        {
+            int submitted = -1;
+            hipError_t status = hipSuccess;
+            {
+                GraphCaptureGuard guard;
+                if (hipStreamBeginCapture(test_stream_, hipStreamCaptureModeGlobal) != hipSuccess)
+                    return false;
+                submitted = launch();
+                status = hipStreamEndCapture(test_stream_, &owner.graph);
+            }
+            return submitted == 0 && status == hipSuccess && owner.graph &&
+                hipGraphInstantiate(&owner.exec, owner.graph, nullptr, nullptr, 0) == hipSuccess;
+        };
+        ASSERT_TRUE(capture(query_graph, [&]
+        {
+            return hipFlashAttn_prefill_fa2_fp16(dq.as<float>(), dk.get(), dv.get(), direct.as<float>(),
+                1, rows, capacity, geometry.query, geometry.kv, width, true, -1, 0,
+                params.as<attention::AttentionDeviceParams>(), nullptr,
+                static_cast<void *>(test_stream_), geometry.start, geometry.repetition);
+        }));
+        ASSERT_TRUE(capture(context_graph, [&]
+        {
+            return hipFlashAttn_prefill_fa2_fp16_context_parallel(
+                dq.as<float>(), dk.get(), dv.get(), canonical.as<float>(),
+                partial.as<float>(), partial_m.as<float>(), partial_l.as<float>(),
+                1, rows, capacity, geometry.query, geometry.kv, width, true, -1, 0,
+                params.as<attention::AttentionDeviceParams>(), nullptr,
+                policy::kROCmFA2CanonicalContextPartitionKeys, plan.max_context_partitions,
+                plan.context_partition_slots, plan.context_phase_block_slots, 1,
+                plan.reducer_dimension_wavefronts, plan.reducer_block_slots,
+                static_cast<void *>(test_stream_), geometry.start, geometry.repetition);
+        }));
+        size_t node_count = 0;
+        ASSERT_EQ(hipGraphGetNodes(query_graph.graph, nullptr, &node_count), hipSuccess);
+        ASSERT_EQ(node_count, 1U);
+        hipGraphNode_t node = nullptr;
+        ASSERT_EQ(hipGraphGetNodes(query_graph.graph, &node, &node_count), hipSuccess);
+        hipKernelNodeParams native{};
+        ASSERT_EQ(hipGraphKernelNodeGetParams(node, &native), hipSuccess);
+        EXPECT_EQ(native.sharedMemBytes, 16384U);
+        EXPECT_EQ(native.blockDim.x, 256U);
+        hipFuncAttributes attributes{};
+        ASSERT_EQ(hipFuncGetAttributes(&attributes, native.func), hipSuccess);
+        EXPECT_EQ(attributes.localSizeBytes, 0U);
+        // Register counts have different allocation economics across native
+        // targets. The actual function's occupancy and zero scratch below are
+        // the portable economy contract; retain observed counts for diagnosis.
+        SCOPED_TRACE("native registers=" + std::to_string(attributes.numRegs));
+        EXPECT_GT(attributes.numRegs, 0);
+        int resident = 0;
+        ASSERT_EQ(hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, native.func, 256, native.sharedMemBytes), hipSuccess);
+        EXPECT_GE(resident, 4);
+        std::cout << "Register-score native resources: rows=" << rows
+                  << " query_heads=" << geometry.query << " kv_heads=" << geometry.kv
+                  << " query_head_start=" << geometry.start << " kv_capacity=" << capacity
+                  << " registers=" << attributes.numRegs
+                  << " scratch_bytes=" << attributes.localSizeBytes
+                  << " lds_bytes=" << native.sharedMemBytes
+                  << " threads=" << native.blockDim.x
+                  << " resident_blocks=" << resident << std::endl;
+        ASSERT_EQ(hipGraphGetNodes(context_graph.graph, nullptr, &node_count), hipSuccess);
+        ASSERT_EQ(node_count, 3U);
+        std::vector<float> actual(output_elements), expected(output_elements), replay(output_elements);
+        for (const int pattern : {0, 1, -1})
+        {
+            if (rows != 512 && pattern != 0) continue;
+            SCOPED_TRACE("native_V_pattern=" + std::to_string(pattern));
+            const auto values = encodeROCmFA2KV(pattern == 0 ? normal_values :
+                std::vector<float>(kv_elements, pattern * 65504.0f), ROCmFA2KVFormat::FP16, width);
+            ASSERT_EQ(hipMemcpyAsync(dv.get(), values.data(), values.size(),
+                hipMemcpyHostToDevice, test_stream_), hipSuccess);
+            ASSERT_EQ(hipMemsetAsync(partial.get(), 0x7f, plan.partial_output_bytes, test_stream_), hipSuccess);
+            // A retained M512 bucket also serves a partial final prompt chunk.
+            // Its device-published position offset uses the actual query count;
+            // changing that count must not change topology or score ownership.
+            const std::vector<std::pair<int, int>> lifecycle = rows == 512
+                ? std::vector<std::pair<int, int>>{{512, 512}, {8192, 512}, {8193, 512}, {16384, 512},
+                    {16793, 512}, {32768, 512}, {65536, 512}, {512, 1},
+                    {8193, 2}, {8193, 3}, {8193, 15}, {8193, 16}, {65536, 17},
+                    {8193, 255}, {512, 511}, {512, 512}}
+                : std::vector<std::pair<int, int>>{{8192, rows}, {8193, rows}, {16384, rows},
+                    {8193, 1}, {8193, rows - 1}, {8193, rows}};
+            for (const auto [length, logical_rows] : lifecycle)
+            {
+                SCOPED_TRACE("live_KV=" + std::to_string(length));
+                SCOPED_TRACE("logical_queries=" + std::to_string(logical_rows));
+                attention::AttentionDeviceParams live{
+                    .kv_len = length, .kv_stride = capacity, .position_offset = length - logical_rows,
+                    .mask_stride = capacity};
+                ASSERT_EQ(hipMemcpyAsync(params.get(), &live, sizeof(live),
+                    hipMemcpyHostToDevice, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(partial_m.get(), 0x7f, plan.partial_m_bytes, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(partial_l.get(), 0x7f, plan.partial_l_bytes, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(direct.get(), 0x7f, actual.size() * sizeof(float), test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(canonical.get(), 0x7f, expected.size() * sizeof(float), test_stream_), hipSuccess);
+                ASSERT_EQ(hipGraphLaunch(query_graph.exec, test_stream_), hipSuccess);
+                ASSERT_EQ(hipGraphLaunch(context_graph.exec, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(actual.data(), direct.get(), actual.size() * sizeof(float),
+                    hipMemcpyDeviceToHost, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(expected.data(), canonical.get(), expected.size() * sizeof(float),
+                    hipMemcpyDeviceToHost, test_stream_), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(test_stream_), hipSuccess);
+                ASSERT_FALSE(hasNaNOrInf(actual.data(), actual.size()));
+                ASSERT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+                ASSERT_EQ(hipMemsetAsync(direct.get(), 0x7f, actual.size() * sizeof(float), test_stream_), hipSuccess);
+                ASSERT_EQ(hipGraphLaunch(query_graph.exec, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(replay.data(), direct.get(), replay.size() * sizeof(float),
+                    hipMemcpyDeviceToHost, test_stream_), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(test_stream_), hipSuccess);
+                ASSERT_EQ(std::memcmp(actual.data(), replay.data(), actual.size() * sizeof(float)), 0);
+            }
+        }
+    }
+#endif
+}
+
+
+/**
+ * @brief Compare short prefixes to a first-class native-half unoptimized batch.
+ *
+ * The B2 reference has identical operands in two request banks and cannot select
+ * the B1 register-score specialization. Its retained one-node graph therefore
+ * provides an independent canonical implementation even for a one-partition
+ * prefix. Both bank outputs must equal the optimized output byte for byte.
+ */
+TEST_F(Test__ROCmFlashAttentionParity, RegisterScoreShortPrefixesMatchUnoptimizedNativeBatch)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "ROCm support is disabled";
+#else
+    if (!hasROCm()) GTEST_SKIP() << "ROCm not available";
+    constexpr int rows = 512, width = 256, capacity = 512;
+    struct Heads { int query; int kv; int start; int repetition; };
+    for (const auto geometry : std::array<Heads, 6>{{
+        {8, 1, 0, 0}, {12, 2, 0, 0}, {16, 2, 0, 0},
+        {24, 4, 0, 0}, {8, 2, 8, 8}, {12, 4, 12, 6}}})
+    {
+        SCOPED_TRACE("short_prefix_query_heads=" + std::to_string(geometry.query));
+        const size_t output_elements = static_cast<size_t>(rows) * geometry.query * width;
+        const size_t kv_elements = static_cast<size_t>(capacity) * geometry.kv * width;
+        const auto query = randomFP32Scaled(output_elements, 0.25f);
+        const auto keys = encodeROCmFA2KV(randomFP32Scaled(kv_elements, 0.25f), ROCmFA2KVFormat::FP16, width);
+        const auto normal = randomFP32Scaled(kv_elements, 0.25f);
+        ScopedHIPAllocation dq, dk, dv, optimized, reference, params;
+        ASSERT_TRUE(dq.allocate(2 * output_elements * sizeof(float)));
+        ASSERT_TRUE(dk.allocate(2 * keys.size()));
+        ASSERT_TRUE(dv.allocate(2 * keys.size()));
+        ASSERT_TRUE(optimized.allocate(output_elements * sizeof(float)));
+        ASSERT_TRUE(reference.allocate(2 * output_elements * sizeof(float)));
+        ASSERT_TRUE(params.allocate(sizeof(attention::AttentionDeviceParams)));
+        for (const int bank : {0, 1})
+        {
+            ASSERT_EQ(hipMemcpyAsync(dq.as<float>() + bank * output_elements, query.data(),
+                output_elements * sizeof(float), hipMemcpyHostToDevice, test_stream_), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(dk.as<uint8_t>() + bank * keys.size(), keys.data(),
+                keys.size(), hipMemcpyHostToDevice, test_stream_), hipSuccess);
+        }
+        ASSERT_EQ(hipStreamSynchronize(test_stream_), hipSuccess);
+        /** Retain both graph resources through terminal test observations. */
+        struct GraphOwner
+        {
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t exec = nullptr;
+            /** Retire executable references before the underlying graph. */
+            ~GraphOwner()
+            {
+                if (exec) (void)hipGraphExecDestroy(exec);
+                if (graph) (void)hipGraphDestroy(graph);
+            }
+        } candidate_graph, reference_graph;
+        for (const int batch : {1, 2})
+        {
+            auto &owner = batch == 1 ? candidate_graph : reference_graph;
+            int submitted = -1;
+            hipError_t end_status = hipSuccess;
+            {
+                GraphCaptureGuard guard;
+                ASSERT_EQ(hipStreamBeginCapture(test_stream_, hipStreamCaptureModeGlobal), hipSuccess);
+                submitted = hipFlashAttn_prefill_fa2_fp16(dq.as<float>(), dk.get(), dv.get(),
+                    batch == 1 ? optimized.as<float>() : reference.as<float>(), batch,
+                    rows, capacity, geometry.query, geometry.kv, width, true, -1, 0,
+                    params.as<attention::AttentionDeviceParams>(), nullptr,
+                    static_cast<void *>(test_stream_), geometry.start, geometry.repetition);
+                end_status = hipStreamEndCapture(test_stream_, &owner.graph);
+            }
+            ASSERT_EQ(submitted, 0);
+            ASSERT_EQ(end_status, hipSuccess);
+            ASSERT_EQ(hipGraphInstantiate(&owner.exec, owner.graph, nullptr, nullptr, 0), hipSuccess);
+            size_t count = 0;
+            ASSERT_EQ(hipGraphGetNodes(owner.graph, nullptr, &count), hipSuccess);
+            ASSERT_EQ(count, 1U);
+            hipGraphNode_t node = nullptr;
+            ASSERT_EQ(hipGraphGetNodes(owner.graph, &node, &count), hipSuccess);
+            hipKernelNodeParams native{};
+            ASSERT_EQ(hipGraphKernelNodeGetParams(node, &native), hipSuccess);
+            EXPECT_EQ(native.sharedMemBytes, batch == 1 ? 16384U : 26432U);
+            EXPECT_EQ(native.gridDim.z, static_cast<unsigned>(batch));
+            hipFuncAttributes attributes{};
+            ASSERT_EQ(hipFuncGetAttributes(&attributes, native.func), hipSuccess);
+            EXPECT_EQ(attributes.localSizeBytes, 0U);
+        }
+        std::vector<float> actual(output_elements), expected(2 * output_elements);
+        for (const int pattern : {0, 1, -1})
+        {
+            SCOPED_TRACE("short_prefix_V_pattern=" + std::to_string(pattern));
+            const auto values = encodeROCmFA2KV(pattern == 0 ? normal :
+                std::vector<float>(kv_elements, pattern * 65504.0f), ROCmFA2KVFormat::FP16, width);
+            for (const int bank : {0, 1})
+                ASSERT_EQ(hipMemcpyAsync(dv.as<uint8_t>() + bank * values.size(), values.data(),
+                    values.size(), hipMemcpyHostToDevice, test_stream_), hipSuccess);
+            for (const int length : {1, 2, 3, 15, 16, 17, 31, 127, 255, 256, 257, 511, 512, 17, 1})
+            {
+                SCOPED_TRACE("short_live_KV=" + std::to_string(length));
+                attention::AttentionDeviceParams live{
+                    .kv_len = length, .kv_stride = capacity,
+                    .position_offset = length - std::min(length, 17), .mask_stride = capacity};
+                ASSERT_EQ(hipMemcpyAsync(params.get(), &live, sizeof(live),
+                    hipMemcpyHostToDevice, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(optimized.get(), 0x7f, actual.size() * sizeof(float), test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(reference.get(), 0x7f, expected.size() * sizeof(float), test_stream_), hipSuccess);
+                ASSERT_EQ(hipGraphLaunch(candidate_graph.exec, test_stream_), hipSuccess);
+                ASSERT_EQ(hipGraphLaunch(reference_graph.exec, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(actual.data(), optimized.get(), actual.size() * sizeof(float),
+                    hipMemcpyDeviceToHost, test_stream_), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(expected.data(), reference.get(), expected.size() * sizeof(float),
+                    hipMemcpyDeviceToHost, test_stream_), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(test_stream_), hipSuccess);
+                ASSERT_FALSE(hasNaNOrInf(actual.data(), actual.size()));
+                for (const int bank : {0, 1})
+                    ASSERT_EQ(std::memcmp(actual.data(), expected.data() + bank * output_elements,
+                        actual.size() * sizeof(float)), 0);
+            }
+        }
+    }
+#endif
+}
+
+#ifdef HAVE_ROCM
+/** @test Direct FP32 admission retains exact global GQA mapping, not local divisibility. */
+TEST_F(Test__ROCmFlashAttentionParity, Qwen4ExpTP8DirectFP32ReplicatedHeadMapping)
+{
+    llaminar2::test::proveReplicatedGQADirectGuard<llaminar2::rocm::ROCmFlashAttentionKernelT<ActivationPrecision::FP32>>(DeviceId::rocm(0));
+}
+/** @test Actual captured attention stage retains odd local Q3 over the original full two-KV bank. */
+TEST_F(Test__ROCmFlashAttentionParity, Qwen4ExpTP8CapturedReplicatedHeadMapping)
+{
+    for(const int head_start:{0,3,6,9,12,15,18,21})
+        for(const int rows:{1,3})
+        {
+            runCapturedAppendThenAttentionFP16CacheQwen36RoPEOnReadRowsMatchSerialDecode(
+                mpi_ctx_,rows,5,3,2,256,"QFN TP8 Q3/fullKV2 original global mapping",ActivationPrecision::FP16,head_start,12);
+            if(::testing::Test::HasFatalFailure())return;
+        }
+}
+#endif
+
+#ifdef HAVE_ROCM
+namespace
+{
+/** @brief Immutable public attention geometry retained by the paired QK graphs. */
+struct NativeWmmaQKCase
+{
+    int rows;
+    int capacity;
+    int query_heads;
+    int kv_heads;
+    int batch = 1;
+    int head_start = 0;
+    int repetition = 0;
+    ROCmFA2KVFormat format = ROCmFA2KVFormat::FP16;
+    int window = -1; ///< Immutable window, independently excluding adaptive Auto.
+    bool masked = false; ///< Retain an explicit zero additive-mask operand.
+    bool causal = true; ///< Immutable visibility contract.
+};
+
+/** @return An admitted native gfx1100 ordinal, or -1 when this proof is unavailable. */
+int nativeWmmaQKDevice()
+{
+    initializeROCmHardwareMetadata();
+    for (int ordinal = 0; ordinal < static_cast<int>(rocmHardwareMetadata().size()); ++ordinal)
+    {
+        const auto &isa = rocmHardwareMetadata().at(ordinal).isa_target;
+        if (isa == "gfx1100" || isa.starts_with("gfx1100:")) return ordinal;
+    }
+    return -1;
+}
+
+/**
+ * @brief Compare retained native QK engines using the public production FA2 entries.
+ * @param ordinal Actual native gfx1100 endpoint, independent of visible-device order.
+ * @param c Complete immutable request/head/cache geometry.
+ * @param lifecycle Device-published pairs of live KV length and logical query rows.
+ * @param context_parallel Also retain the canonical context producer/reducer graphs.
+ * @param half_extrema Include both largest finite native-half value banks.
+ * @param candidate Requested automatic/native/adaptive Q/K engine compared against Dot2.
+ * @param expected_automatic Independently authored automatic query-engine expectation; mandatory for Auto.
+ *
+ * Each graph owns a distinct output and context-summary bank. Explicit Dot2
+ * is the arithmetic authority even after Automatic installs measured WMMA.
+ * Ring repacking preserves the original logical K/V rows, and each wrapped
+ * result must equal the contiguous Dot2 witness. All setup and observations
+ * remain outside capture; only device-owned parameters change during replay.
+ */
+void runNativeWmmaQKParity(int ordinal, const NativeWmmaQKCase &c,
+    std::span<const std::pair<int,int>> lifecycle, bool context_parallel, bool half_extrema,
+    llaminar2::rocm::FlashAttentionQKEngine candidate = llaminar2::rocm::FlashAttentionQKEngine::WmmaFourPlane,
+    llaminar2::rocm::FlashAttentionQKEngine expected_automatic = llaminar2::rocm::FlashAttentionQKEngine::Automatic)
+{
+    namespace policy = llaminar2::rocm::fa2_policy;
+    using Engine = llaminar2::rocm::FlashAttentionQKEngine;
+    const bool automatic = candidate == Engine::Automatic;
+    ASSERT_FALSE(automatic && expected_automatic == Engine::Automatic);
+    constexpr int width = 256;
+    const auto device = DeviceId::rocm(ordinal);
+    auto &worker = GPUDeviceContextPool::instance().getContext(device);
+    worker.submitAndWait([&]
+    {
+        SCOPED_TRACE(::testing::Message() << "M=" << c.rows << " capacity=" << c.capacity
+            << " Q=" << c.query_heads << " KV=" << c.kv_heads << " batch=" << c.batch
+            << " format=" << rocmFA2KVFormatName(c.format));
+        // Auto explicitly shadows this diagnostic request while recording.
+        // Existing captured graphs subsequently ignore every host TLS scope.
+        llaminar2::rocm::ScopedFlashAttentionQKEngine enclosing(Engine::WmmaFourPlane);
+        auto *backend = getBackendFor(device);
+        void *const stream = worker.defaultStream();
+        const auto native_stream = static_cast<hipStream_t>(stream);
+        ASSERT_NE(backend,nullptr);
+        ASSERT_NE(stream,nullptr);
+        ASSERT_FALSE(lifecycle.empty());
+        const size_t output_elements = size_t(c.batch) * c.rows * c.query_heads * width;
+        const size_t kv_elements = size_t(c.batch) * c.capacity * c.kv_heads * width;
+        std::vector<float> query(output_elements), keys(kv_elements), values(kv_elements);
+        // Distinct request/head words expose batch and replicated-GQA addressing.
+        for (size_t i = 0; i < keys.size(); ++i)
+            keys[i] = std::sin(float(i % 32749) * .031f) * .23f;
+        const auto encoded_keys = encodeROCmFA2KV(keys,c.format,width);
+        ASSERT_FALSE(encoded_keys.empty());
+        const size_t request_bytes = encoded_keys.size() / c.batch;
+        const size_t row_bytes = request_bytes / c.capacity;
+        std::vector<uint8_t> physical_keys(encoded_keys.size()), physical_values(encoded_keys.size());
+        std::array<std::vector<float>,4> observed;
+        for (auto &bank : observed) bank.resize(output_elements);
+        std::vector<float> linear_reference(output_elements), repeated(output_elements);
+        ScopedHIPAllocation dq, dk, dv, parameters, mask;
+        std::array<ScopedHIPAllocation,4> outputs;
+        std::array<ScopedHIPAllocation,2> partial, partial_m, partial_l;
+        ASSERT_TRUE(dq.allocate(query.size()*sizeof(float)));
+        ASSERT_TRUE(dk.allocate(encoded_keys.size()));
+        ASSERT_TRUE(dv.allocate(encoded_keys.size()));
+        ASSERT_TRUE(parameters.allocate(sizeof(attention::AttentionDeviceParams)));
+        if (c.masked)
+        {
+            const size_t mask_bytes = size_t(c.rows)*c.capacity*sizeof(float);
+            ASSERT_TRUE(mask.allocate(mask_bytes));
+            ASSERT_EQ(hipMemsetAsync(mask.get(),0,mask_bytes,native_stream),hipSuccess);
+        }
+        const int graph_count = context_parallel ? 4 : 2;
+        for (int path = 0; path < graph_count; ++path)
+            ASSERT_TRUE(outputs[path].allocate(output_elements*sizeof(float)));
+        const auto physical = llaminar2::rocm::queryROCmFlashAttentionDeviceProperties(ordinal);
+        const TensorType cache_type = c.format == ROCmFA2KVFormat::FP32 ? TensorType::FP32 :
+            c.format == ROCmFA2KVFormat::FP16 ? TensorType::FP16 :
+            c.format == ROCmFA2KVFormat::BF16 ? TensorType::BF16 : TensorType::Q8_1;
+        const auto plan = policy::selectROCmFA2PrefillParallelPlan({
+            .batch_size = c.batch, .query_rows = c.rows, .local_query_heads = c.query_heads,
+            .head_dim = width, .kv_capacity = c.capacity,
+            .compute_unit_count = physical.compute_unit_count, .lds_capacity_bytes = physical.lds_capacity_bytes,
+            .requested_axis = attention::AttentionPrefillParallelAxis::KeyValueContext,
+            .kv_format = cache_type,
+            .visibility = policy::ROCmFA2VisibilityPolicy::CausalFullContext});
+        if (context_parallel)
+        {
+            ASSERT_TRUE(plan.valid);
+            ASSERT_TRUE(plan.usesContextParallelism());
+            for (int path = 0; path < 2; ++path)
+            {
+                ASSERT_TRUE(partial[path].allocate(plan.partial_output_bytes));
+                ASSERT_TRUE(partial_m[path].allocate(plan.partial_m_bytes));
+                ASSERT_TRUE(partial_l[path].allocate(plan.partial_l_bytes));
+            }
+        }
+        std::array<std::unique_ptr<IGPUGraphCapture>,4> graphs;
+        // The observation boundary precedes graph, buffer and source retirement
+        // on every assertion/exception exit, including a disabled-node control.
+        auto drain = [&](void *) { (void)backend->synchronizeStream(stream,ordinal); };
+        std::unique_ptr<void,decltype(drain)> completion(&worker,drain);
+        const auto launch = [&](int path)
+        {
+            const auto *params = parameters.as<attention::AttentionDeviceParams>();
+            if (path >= 2)
+            {
+                const int bank = path - 2;
+                const auto submit = [&](auto entry)
+                {
+                    return entry(dq.as<float>(),dk.get(),dv.get(),outputs[path].as<float>(),
+                        partial[bank].as<float>(),partial_m[bank].as<float>(),partial_l[bank].as<float>(),
+                        c.batch,c.rows,c.capacity,c.query_heads,c.kv_heads,width,c.causal,c.window,0,params,mask.as<float>(),
+                        policy::kROCmFA2CanonicalContextPartitionKeys,plan.max_context_partitions,
+                        plan.context_partition_slots,plan.context_phase_block_slots,1,
+                        plan.reducer_dimension_wavefronts,plan.reducer_block_slots,stream,c.head_start,c.repetition);
+                };
+                switch (c.format)
+                {
+                case ROCmFA2KVFormat::FP32: return submit(hipFlashAttn_prefill_fa2_context_parallel);
+                case ROCmFA2KVFormat::FP16: return submit(hipFlashAttn_prefill_fa2_fp16_context_parallel);
+                case ROCmFA2KVFormat::BF16: return submit(hipFlashAttn_prefill_fa2_bf16_context_parallel);
+                case ROCmFA2KVFormat::Q8_1: return submit(hipFlashAttn_prefill_fa2_q8_1_context_parallel);
+                }
+            }
+            switch (c.format)
+            {
+            case ROCmFA2KVFormat::FP32:
+                return hipFlashAttn_prefill_fa2(dq.as<float>(),dk.as<float>(),dv.as<float>(),outputs[path].as<float>(),
+                    c.batch,c.rows,c.capacity,c.query_heads,c.kv_heads,width,c.causal,c.window,0,params,mask.as<float>(),stream,c.head_start,c.repetition);
+            case ROCmFA2KVFormat::FP16:
+                return hipFlashAttn_prefill_fa2_fp16(dq.as<float>(),dk.get(),dv.get(),outputs[path].as<float>(),
+                    c.batch,c.rows,c.capacity,c.query_heads,c.kv_heads,width,c.causal,c.window,0,params,mask.as<float>(),stream,c.head_start,c.repetition);
+            case ROCmFA2KVFormat::BF16:
+                return hipFlashAttn_prefill_fa2_bf16(dq.as<float>(),dk.get(),dv.get(),outputs[path].as<float>(),
+                    c.batch,c.rows,c.capacity,c.query_heads,c.kv_heads,width,c.causal,c.window,0,params,mask.as<float>(),stream,c.head_start,c.repetition);
+            case ROCmFA2KVFormat::Q8_1:
+                return hipFlashAttn_prefill_fa2_q8_1(dq.as<float>(),dk.get(),dv.get(),outputs[path].as<float>(),
+                    c.batch,c.rows,c.capacity,c.query_heads,c.kv_heads,width,c.causal,c.window,0,params,mask.as<float>(),stream,c.head_start,c.repetition);
+            }
+            return -1;
+        };
+        const attention::AttentionDeviceParams initial{.kv_len = c.capacity, .kv_stride = c.capacity,
+            .position_offset = c.capacity-c.rows, .mask_stride = c.capacity};
+        ASSERT_TRUE(backend->hostToDevice(parameters.get(),&initial,sizeof(initial),ordinal,stream));
+        ASSERT_TRUE(backend->hostToDevice(dk.get(),encoded_keys.data(),encoded_keys.size(),ordinal,stream));
+        const auto initial_values = encodeROCmFA2KV(values,c.format,width);
+        ASSERT_TRUE(backend->hostToDevice(dv.get(),initial_values.data(),initial_values.size(),ordinal,stream));
+        ASSERT_TRUE(backend->hostToDevice(dq.get(),query.data(),query.size()*sizeof(float),ordinal,stream));
+        const auto submissions = [&](const char *engine_name = nullptr) {
+            double total = 0;
+            for (const auto &record : PerfStatsCollector::snapshot({"gpu_graph_inventory"}))
+                if (record.name == "rocm_fa2_qk_kernel_submissions" &&
+                    (!engine_name || record.tags.at("qk_engine") == engine_name)) total += record.value;
+            return total;
+        };
+        for (int path = 0; path < graph_count; ++path)
+        {
+            llaminar2::rocm::ScopedFlashAttentionQKEngine engine(path % 2 ? candidate : Engine::OrderedDot2);
+            ASSERT_EQ(launch(path),0);
+            ASSERT_TRUE(backend->synchronizeStream(stream,ordinal));
+            graphs[path] = worker.createGraphCapture(stream);
+            ASSERT_NE(graphs[path],nullptr);
+            const Engine expected_engine = path % 2 == 0 ? Engine::OrderedDot2 : automatic
+                ? (path >= 2 ? Engine::OrderedDot2 : expected_automatic) : candidate;
+            const char *expected_name = llaminar2::rocm::flashAttentionQKEngineName(expected_engine);
+            const double before = automatic ? submissions(expected_name) : 0;
+            ScopedBackendGraphCapture capture(worker,*graphs[path],"native QK engine byte replay");
+            ASSERT_TRUE(capture.begin());
+            const int status = launch(path);
+            capture.finish();
+            ASSERT_EQ(status,0);
+            if (automatic) ASSERT_EQ(submissions(expected_name)-before,path >= 2 ? 2.0 : 1.0);
+            std::vector<GPUGraphKernelNodeInfo> nodes;
+            ASSERT_TRUE(graphs[path]->inspectKernelNodes(nodes));
+            ASSERT_EQ(nodes.size(),path >= 2 ? 3u : 1u);
+            int producers = 0;
+            for (const auto &node : nodes)
+            {
+                ASSERT_EQ(node.local_memory_bytes_per_thread,0u) << node.name;
+                if (node.name.find("flash_attention_2_mi50_kernel") == std::string::npos) continue;
+                ++producers;
+                const bool wmma = node.name.find("Lb1EE") != std::string::npos ||
+                    node.name.find(", true>(") != std::string::npos;
+                ASSERT_EQ(wmma,expected_engine != Engine::OrderedDot2) << node.name;
+                const bool adaptive = node.name.find("FlashAttentionQKBranchPolicyE1ELb1EE") != std::string::npos ||
+                    node.name.find("FlashAttentionQKBranchPolicy)1, true>(") != std::string::npos;
+                ASSERT_EQ(adaptive,expected_engine == Engine::ContextAdaptive) << node.name;
+                ASSERT_EQ(node.block_x,256u) << node.name;
+                ASSERT_GT(node.max_active_blocks_per_sm,0u) << node.name;
+            }
+            ASSERT_GE(producers,1);
+            ASSERT_TRUE(graphs[path]->instantiate());
+        }
+        const double captured_submissions = automatic ? submissions() : 0;
+        if (automatic)
+        {
+            bool found = false;
+            for (const auto &record : PerfStatsCollector::snapshot({"gpu_graph_inventory"}))
+                if (record.name == "rocm_fa2_qk_kernel_submissions" &&
+                    record.tags.at("qk_engine") == llaminar2::rocm::flashAttentionQKEngineName(expected_automatic))
+                {
+                    found = true;
+                    EXPECT_EQ(record.tags.at("visible_kv_heads"),std::to_string(c.kv_heads));
+                    EXPECT_EQ(record.tags.at("head_start"),std::to_string(c.head_start));
+                    EXPECT_EQ(record.tags.at("replicated_gqa_n_rep"),std::to_string(c.repetition));
+                    EXPECT_EQ(record.tags.at("query_rows"),std::to_string(c.rows));
+                    EXPECT_EQ(record.tags.at("kv_capacity"),std::to_string(c.capacity));
+                    EXPECT_EQ(record.tags.at("qk_branch_policy"),expected_automatic == Engine::ContextAdaptive
+                        ? "device_live_prefix" : "unconditional");
+                }
+            ASSERT_TRUE(found);
+        }
+        const auto poison = [&](int path)
+        {
+            ASSERT_EQ(hipMemsetAsync(outputs[path].get(),0x7f,output_elements*sizeof(float),native_stream),hipSuccess);
+            if (path >= 2)
+            {
+                const int bank = path-2;
+                ASSERT_EQ(hipMemsetAsync(partial[bank].get(),0x7f,plan.partial_output_bytes,native_stream),hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(partial_m[bank].get(),0x7f,plan.partial_m_bytes,native_stream),hipSuccess);
+                ASSERT_EQ(hipMemsetAsync(partial_l[bank].get(),0x7f,plan.partial_l_bytes,native_stream),hipSuccess);
+            }
+        };
+        const int generations = half_extrema ? 3 : 2;
+        for (int generation = 0; generation < generations; ++generation)
+        {
+            SCOPED_TRACE("activation_generation="+std::to_string(generation));
+            for (size_t i = 0; i < query.size(); ++i)
+                query[i] = std::sin(float(i % 8191 + generation*37)*.017f)*.37f;
+            for (size_t i = 0; i < values.size(); ++i)
+                values[i] = half_extrema && generation ? (generation == 1 ? 65504.f : -65504.f) :
+                    std::cos(float(i % 32749 + generation*19)*.023f)*.31f;
+            const auto encoded_values = encodeROCmFA2KV(values,c.format,width);
+            ASSERT_EQ(encoded_values.size(),encoded_keys.size());
+            ASSERT_TRUE(backend->hostToDevice(dq.get(),query.data(),query.size()*sizeof(float),ordinal,stream));
+            for (const auto [length,logical_rows] : lifecycle)
+            {
+                SCOPED_TRACE("live_KV="+std::to_string(length)+" logical_queries="+std::to_string(logical_rows));
+                ASSERT_GT(length,0);
+                ASSERT_LE(length,c.capacity);
+                ASSERT_GT(logical_rows,0);
+                ASSERT_LE(logical_rows,std::min(length,c.rows));
+                for (const auto [origin, ring_capacity] : std::array<std::pair<int,int>,3>{{
+                    {0,0}, {0,c.capacity}, {c.capacity-13,c.capacity}}})
+                {
+                    SCOPED_TRACE("ring_origin="+std::to_string(origin));
+                    for (int request = 0; request < c.batch; ++request)
+                        for (int row = 0; row < c.capacity; ++row)
+                        {
+                            const size_t source = size_t(request)*request_bytes+size_t(row)*row_bytes;
+                            const size_t destination = size_t(request)*request_bytes+size_t((origin+row)%c.capacity)*row_bytes;
+                            std::memcpy(physical_keys.data()+destination,encoded_keys.data()+source,row_bytes);
+                            std::memcpy(physical_values.data()+destination,encoded_values.data()+source,row_bytes);
+                        }
+                    ASSERT_TRUE(backend->hostToDevice(dk.get(),physical_keys.data(),physical_keys.size(),ordinal,stream));
+                    ASSERT_TRUE(backend->hostToDevice(dv.get(),physical_values.data(),physical_values.size(),ordinal,stream));
+                    const attention::AttentionDeviceParams live{.kv_len=length,.kv_stride=c.capacity,
+                        .position_offset=length-logical_rows,.mask_stride=c.capacity,
+                        .ring_row_origin=origin,.ring_row_capacity=ring_capacity};
+                    ASSERT_TRUE(backend->hostToDevice(parameters.get(),&live,sizeof(live),ordinal,stream));
+                    for (int path = 0; path < graph_count; ++path)
+                    {
+                        SCOPED_TRACE("graph_path="+std::to_string(path));
+                        ASSERT_NO_FATAL_FAILURE(poison(path));
+                        ASSERT_TRUE(graphs[path]->launch());
+                        ASSERT_TRUE(backend->deviceToHost(observed[path].data(),outputs[path].get(),
+                            output_elements*sizeof(float),ordinal,stream));
+                        ASSERT_TRUE(backend->synchronizeStream(stream,ordinal));
+                        ASSERT_FALSE(hasNaNOrInf(observed[path].data(),output_elements));
+                        if (path == 0 && origin == 0) linear_reference = observed[path];
+                        ASSERT_EQ(std::memcmp(observed[path].data(),linear_reference.data(),output_elements*sizeof(float)),0)
+                            << "native QK engine or ring addressing changed the explicit Dot2 bytes";
+                    }
+                    // Repeated dirty replay cannot depend on the previous candidate's output.
+                    ASSERT_NO_FATAL_FAILURE(poison(1));
+                    ASSERT_TRUE(graphs[1]->launch());
+                    ASSERT_TRUE(backend->deviceToHost(repeated.data(),outputs[1].get(),output_elements*sizeof(float),ordinal,stream));
+                    ASSERT_TRUE(backend->synchronizeStream(stream,ordinal));
+                    ASSERT_EQ(std::memcmp(repeated.data(),linear_reference.data(),output_elements*sizeof(float)),0);
+                }
+            }
+        }
+        if (automatic) EXPECT_EQ(submissions(),captured_submissions)
+            << "retained replay must not fabricate host kernel submissions";
+    });
+}
+} // namespace
+
+/** @test Automatic records one adaptive kernel and crosses its live threshold without recapture. */
+TEST(ROCmFlashAttentionAutomaticQK, CapturedThresholdResetCountersAndStorageByteExact)
+{
+    const int ordinal = nativeWmmaQKDevice();
+    if (ordinal < 0) GTEST_SKIP() << "Native gfx1100 is not visible";
+    QKSubmissionObservation evidence;
+    ASSERT_TRUE(PerfStatsCollector::isRecordFamilyEnabled(
+        "gpu_graph_inventory", "rocm_fa2_qk_kernel_submissions"));
+    constexpr std::array<std::pair<int,int>,11> lifecycle{{{512,512},{1023,512},{1024,512},
+        {1025,512},{8192,512},{8193,512},{65536,512},{65536,17},{512,1},{512,512},{1024,512}}};
+    for (const auto [query_heads,kv_heads] : std::array<std::pair<int,int>,2>{{{12,2},{8,1}}})
+    {
+        PerfStatsCollector::reset();
+        runNativeWmmaQKParity(ordinal,{512,65536,query_heads,kv_heads},lifecycle,true,false,
+            llaminar2::rocm::FlashAttentionQKEngine::Automatic,
+            llaminar2::rocm::FlashAttentionQKEngine::ContextAdaptive);
+        if (::testing::Test::HasFatalFailure()) return;
+    }
+    PerfStatsCollector::reset();
+}
+
+/** @test Every neighboring immutable Auto exclusion records ordered arithmetic and preserves replay bytes. */
+TEST(ROCmFlashAttentionAutomaticQK, CapturedImmutableExclusionsByteExact)
+{
+    const int ordinal = nativeWmmaQKDevice();
+    if (ordinal < 0) GTEST_SKIP() << "Native gfx1100 is not visible";
+    QKSubmissionObservation evidence;
+    ASSERT_TRUE(PerfStatsCollector::isRecordFamilyEnabled(
+        "gpu_graph_inventory", "rocm_fa2_qk_kernel_submissions"));
+    std::vector<NativeWmmaQKCase> cases{{511,65536,12,2},{513,65536,12,2},
+        {512,65535,12,2},{512,65537,12,2},{512,65536,12,2,2},
+        {512,65536,6,1},{512,65536,12,4,1,12,6},{512,65536,12,2,1,0,6}};
+    for (auto format : {ROCmFA2KVFormat::FP32,ROCmFA2KVFormat::BF16,ROCmFA2KVFormat::Q8_1})
+        cases.push_back({512,65536,12,2,1,0,0,format});
+    cases.push_back({512,65536,12,2,1,0,0,ROCmFA2KVFormat::FP16,31});
+    cases.push_back({512,65536,12,2,1,0,0,ROCmFA2KVFormat::FP16,-1,true});
+    cases.push_back({512,65536,12,2,1,0,0,ROCmFA2KVFormat::FP16,-1,false,false});
+    for (const auto &c : cases)
+    {
+        PerfStatsCollector::reset();
+        const std::array<std::pair<int,int>,3> lifecycle{{{1024,c.rows},{1025,17},{1024,c.rows}}};
+        runNativeWmmaQKParity(ordinal,c,lifecycle,false,false,
+            llaminar2::rocm::FlashAttentionQKEngine::Automatic,
+            llaminar2::rocm::FlashAttentionQKEngine::OrderedDot2);
+        if (::testing::Test::HasFatalFailure()) return;
+    }
+    PerfStatsCollector::reset();
+}
+
+/** @test One adaptive graph preserves bytes through threshold, partial, ring and reset changes. */
+TEST(ROCmFlashAttentionAdaptiveQK, CapturedThresholdResetAndStorageByteExact)
+{
+    const int ordinal = nativeWmmaQKDevice();
+    if (ordinal < 0) GTEST_SKIP() << "Native gfx1100 is not visible";
+    constexpr std::array<std::pair<int,int>,11> lifecycle{{{512,512},{1023,512},{1024,512},
+        {1025,512},{8192,512},{8193,512},{65536,512},{65536,17},{512,1},{512,512},{1024,512}}};
+    for (const auto [query_heads,kv_heads] : std::array<std::pair<int,int>,2>{{{12,2},{8,1}}})
+    {
+        runNativeWmmaQKParity(ordinal,{512,65536,query_heads,kv_heads},lifecycle,false,false,
+            llaminar2::rocm::FlashAttentionQKEngine::ContextAdaptive);
+        if (::testing::Test::HasFatalFailure()) return;
+    }
+}
+
+/** @test Every native cache format and request bank retains Dot2 bytes across wrapped tile tails. */
+TEST(ROCmFlashAttentionWmmaQK, CapturedAllNativeFormatsAndRingByteExact)
+{
+    const int ordinal = nativeWmmaQKDevice();
+    if (ordinal < 0) GTEST_SKIP() << "Native gfx1100 is not visible";
+    constexpr std::array<std::pair<int,int>,8> lifecycle{{{257,17},{1,1},{15,15},{16,16},
+        {17,17},{256,16},{257,1},{257,17}}};
+    for (const auto format : {ROCmFA2KVFormat::FP32,ROCmFA2KVFormat::FP16,ROCmFA2KVFormat::BF16,ROCmFA2KVFormat::Q8_1})
+    {
+        runNativeWmmaQKParity(ordinal,{17,257,4,1,1,0,0,format},lifecycle,true,false);
+        if (::testing::Test::HasFatalFailure()) return;
+    }
+    runNativeWmmaQKParity(ordinal,{17,257,3,2,2,11,12},lifecycle,true,false);
+}
+
+/** @test Direct and context-partitioned native QK preserve bytes through 64K/reset/partial replay. */
+TEST(ROCmFlashAttentionWmmaQK, CapturedContextLifecycleThrough64KByteExact)
+{
+    const int ordinal = nativeWmmaQKDevice();
+    if (ordinal < 0) GTEST_SKIP() << "Native gfx1100 is not visible";
+    constexpr std::array<std::pair<int,int>,11> long_lifecycle{{{65536,33},{8191,33},{8192,33},
+        {8193,33},{65535,33},{65536,17},{257,16},{17,1},{1,1},{65536,1},{65536,33}}};
+    runNativeWmmaQKParity(ordinal,{33,65536,4,1},long_lifecycle,true,false);
+    if (::testing::Test::HasFatalFailure()) return;
+    constexpr std::array<std::pair<int,int>,7> bucket_lifecycle{{{8193,512},{8192,512},{512,512},
+        {17,17},{8193,1},{8193,511},{8193,512}}};
+    runNativeWmmaQKParity(ordinal,{512,8193,3,2,1,11,12},bucket_lifecycle,true,false);
+}
+
+/** @test Short prefixes retain FP32 totals with both largest finite native-half value signs. */
+TEST(ROCmFlashAttentionWmmaQK, ShortPrefixHalfExtremaByteExact)
+{
+    const int ordinal = nativeWmmaQKDevice();
+    if (ordinal < 0) GTEST_SKIP() << "Native gfx1100 is not visible";
+    constexpr std::array<std::pair<int,int>,6> lifecycle{{{257,17},{1,1},{16,16},{17,17},{255,1},{257,17}}};
+    runNativeWmmaQKParity(ordinal,{17,257,4,1},lifecycle,false,true);
+}
+
+/** @test A forced unsupported native ISA or head width records no attention work. */
+TEST(ROCmFlashAttentionWmmaQK, ForcedEngineRejectsUnsupportedGeometry)
+{
+    initializeROCmHardwareMetadata();
+    const auto &hardware = rocmHardwareMetadata();
+    if (hardware.size() == 0) GTEST_SKIP() << "No native ROCm device is visible";
+    std::vector<std::pair<int,int>> rejected;
+    bool native_added = false, other_added = false;
+    for (int ordinal = 0; ordinal < static_cast<int>(hardware.size()); ++ordinal)
+    {
+        const auto &isa = hardware.at(ordinal).isa_target;
+        const bool native = isa == "gfx1100" || isa.starts_with("gfx1100:");
+        if (native && !native_added)
+        {
+            rejected.emplace_back(ordinal,128);
+            native_added = true;
+        }
+        if (!native && !other_added)
+        {
+            rejected.emplace_back(ordinal,256);
+            other_added = true;
+        }
+    }
+    for (const auto [ordinal,width] : rejected)
+    {
+        SCOPED_TRACE("rejected native ordinal="+std::to_string(ordinal)+" HD="+std::to_string(width));
+        auto &worker = GPUDeviceContextPool::instance().getContext(DeviceId::rocm(ordinal));
+        worker.submitAndWait([&]
+        {
+            constexpr int rows = 17;
+            void *const stream = worker.defaultStream();
+            ASSERT_NE(stream,nullptr);
+            ScopedHIPAllocation q,k,v,output;
+            ASSERT_TRUE(q.allocate(size_t(rows)*width*sizeof(float)));
+            ASSERT_TRUE(k.allocate(size_t(rows)*width*sizeof(uint16_t)));
+            ASSERT_TRUE(v.allocate(size_t(rows)*width*sizeof(uint16_t)));
+            ASSERT_TRUE(output.allocate(size_t(rows)*width*sizeof(float)));
+            auto graph = worker.createGraphCapture(stream);
+            ASSERT_NE(graph,nullptr);
+            llaminar2::rocm::ScopedFlashAttentionQKEngine engine(
+                llaminar2::rocm::FlashAttentionQKEngine::WmmaFourPlane);
+            ScopedBackendGraphCapture capture(worker,*graph,"rejected native QK geometry");
+            ASSERT_TRUE(capture.begin());
+            const int status = hipFlashAttn_prefill_fa2_fp16(q.as<float>(),k.get(),v.get(),output.as<float>(),
+                1,rows,rows,1,1,width,true,-1,0,nullptr,nullptr,stream,0,0);
+            capture.finish();
+            ASSERT_EQ(status,-1);
+            auto *native = dynamic_cast<HIPGraphCapture *>(graph.get());
+            ASSERT_NE(native,nullptr);
+            size_t nodes = 0;
+            ASSERT_EQ(hipGraphGetNodes(native->graph(),nullptr,&nodes),hipSuccess);
+            ASSERT_EQ(nodes,0u) << "Unsupported forced work must fail before recording a producer";
+        });
+    }
+}
+
+/**
+ * @test ROCm CU-wave GQA-grouped Flash-Decode & Multi-Row SharedKVVerifier are
+ *       strictly 0-ULP bit-exact across 120-split Fused LBR, 2-kernel reduce,
+ *       serial M=1 vs grouped M=2..16 (including split-stride step boundaries,
+ *       partial row tiles, ring wraps, and replicated TP=4 head_start={0,6,12,18}).
+ */
+TEST(ROCmFlashAttentionGQADecode, Fused120SplitAndGroupedVerifierMultiRowAreSerialByteExact)
+{
+    initializeROCmHardwareMetadata();
+    const auto &hardware = rocmHardwareMetadata();
+    if (hardware.size() == 0) GTEST_SKIP() << "No native ROCm device is visible";
+    auto &worker = GPUDeviceContextPool::instance().getContext(DeviceId::rocm(0));
+    worker.submitAndWait([&]
+    {
+        hipStream_t stream = static_cast<hipStream_t>(worker.defaultStream());
+        ASSERT_NE(stream, nullptr);
+
+        constexpr int kMaxKV = 5200;
+        constexpr int kMaxH = 24;
+        constexpr int kMaxKVH = 2;
+        constexpr int kMaxHD = 256;
+        constexpr int kMaxM = 16;
+        constexpr int kMaxSplits = 128;
+
+        std::mt19937 rng(20261211);
+        std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+        std::vector<float> h_Q(kMaxM * kMaxH * kMaxHD);
+        for (float &x : h_Q) x = dist(rng);
+        std::vector<float> h_Kf32(size_t(kMaxKV) * kMaxKVH * kMaxHD);
+        std::vector<float> h_Vf32(size_t(kMaxKV) * kMaxKVH * kMaxHD);
+        std::vector<uint16_t> h_K16(h_Kf32.size()), h_V16(h_Vf32.size());
+        std::vector<uint16_t> h_Kbf(h_Kf32.size()), h_Vbf(h_Vf32.size());
+        auto floatToBF16 = [](float x) -> uint16_t {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &x, 4);
+            return static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        };
+        for (size_t i = 0; i < h_Kf32.size(); ++i)
+        {
+            h_Kf32[i] = dist(rng);
+            h_Vf32[i] = dist(rng);
+            const __half hk = __float2half(h_Kf32[i]);
+            const __half hv = __float2half(h_Vf32[i]);
+            std::memcpy(&h_K16[i], &hk, 2);
+            std::memcpy(&h_V16[i], &hv, 2);
+            h_Kbf[i] = floatToBF16(h_Kf32[i]);
+            h_Vbf[i] = floatToBF16(h_Vf32[i]);
+        }
+
+        ScopedHIPAllocation d_Q, d_Kf32, d_Vf32, d_K16, d_V16, d_Kbf, d_Vbf;
+        ScopedHIPAllocation d_O_serial, d_O_fused, d_O_grouped, d_Op, d_mp, d_lp, d_params, d_cnt;
+        ASSERT_TRUE(d_Q.allocate(h_Q.size() * sizeof(float)));
+        ASSERT_TRUE(d_Kf32.allocate(h_Kf32.size() * sizeof(float)));
+        ASSERT_TRUE(d_Vf32.allocate(h_Vf32.size() * sizeof(float)));
+        ASSERT_TRUE(d_K16.allocate(h_K16.size() * 2));
+        ASSERT_TRUE(d_V16.allocate(h_V16.size() * 2));
+        ASSERT_TRUE(d_Kbf.allocate(h_Kbf.size() * 2));
+        ASSERT_TRUE(d_Vbf.allocate(h_Vbf.size() * 2));
+        ASSERT_TRUE(d_O_serial.allocate(kMaxM * kMaxH * kMaxHD * sizeof(float)));
+        ASSERT_TRUE(d_O_fused.allocate(kMaxM * kMaxH * kMaxHD * sizeof(float)));
+        ASSERT_TRUE(d_O_grouped.allocate(kMaxM * kMaxH * kMaxHD * sizeof(float)));
+        ASSERT_TRUE(d_Op.allocate(size_t(kMaxM) * kMaxH * kMaxSplits * kMaxHD * sizeof(float)));
+        ASSERT_TRUE(d_mp.allocate(size_t(kMaxM) * kMaxH * kMaxSplits * sizeof(float)));
+        ASSERT_TRUE(d_lp.allocate(size_t(kMaxM) * kMaxH * kMaxSplits * sizeof(float)));
+        ASSERT_TRUE(d_params.allocate(kMaxM * sizeof(attention::AttentionDeviceParams)));
+        ASSERT_TRUE(d_cnt.allocate(kMaxM * kMaxH * sizeof(unsigned)));
+
+        ASSERT_EQ(hipMemcpyAsync(d_Q.get(), h_Q.data(), h_Q.size() * sizeof(float), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_Kf32.get(), h_Kf32.data(), h_Kf32.size() * sizeof(float), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_Vf32.get(), h_Vf32.data(), h_Vf32.size() * sizeof(float), hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_K16.get(), h_K16.data(), h_K16.size() * 2, hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_V16.get(), h_V16.data(), h_V16.size() * 2, hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_Kbf.get(), h_Kbf.data(), h_Kbf.size() * 2, hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(d_Vbf.get(), h_Vbf.data(), h_Vbf.size() * 2, hipMemcpyHostToDevice, stream), hipSuccess);
+        ASSERT_EQ(hipMemsetAsync(d_cnt.get(), 0, kMaxM * kMaxH * sizeof(unsigned), stream), hipSuccess);
+
+        // 1) Fused 120-split & 32-split LBR == 2-kernel Reduce across FP16/BF16/FP32 & HD64/128/256.
+        struct FusedCase { int n_h, n_kvh, hd, kv, splits, hs, rep; };
+        const std::vector<FusedCase> fused_cases = {
+            {6, 1, 256, 5121, 120, 0, 0},
+            {12, 1, 256, 5121, 120, 0, 0},
+            {6, 2, 256, 5121, 120, 6, 12},
+            {6, 2, 256, 5121, 120, 18, 12},
+            {6, 1, 128, 5121, 120, 0, 0},
+            {6, 1, 64, 5121, 120, 0, 0},
+            {8, 1, 256, 5121, 120, 0, 0},
+            {6, 1, 256, 595, 32, 0, 0},
+            {12, 1, 256, 595, 32, 0, 0},
+        };
+        for (const auto &fc : fused_cases)
+        {
+            attention::AttentionDeviceParams hp{};
+            hp.kv_len = fc.kv;
+            hp.kv_stride = kMaxKV;
+            hp.position_offset = fc.kv - 1;
+            hp.ring_row_origin = 0;
+            hp.ring_row_capacity = 0;
+            ASSERT_EQ(hipMemcpyAsync(d_params.get(), &hp, sizeof(hp), hipMemcpyHostToDevice, stream), hipSuccess);
+
+            const size_t out_n = size_t(fc.n_h) * fc.hd;
+            std::vector<float> ref(out_n), got(out_n);
+            for (int fmt = 0; fmt < 3; ++fmt)
+            {
+                int rc0 = -1, rc1 = -1;
+                if (fmt == 0)
+                {
+                    rc0 = hipFlashAttn_decode_fp16(d_Q.as<float>(), d_K16.get(), d_V16.get(), d_O_serial.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), stream, fc.hs, fc.rep);
+                    rc1 = hipFlashAttn_decode_fp16_fused(d_Q.as<float>(), d_K16.get(), d_V16.get(), d_O_fused.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                        d_cnt.as<unsigned>(), stream, fc.hs, fc.rep);
+                }
+                else if (fmt == 1)
+                {
+                    rc0 = hipFlashAttn_decode_bf16(d_Q.as<float>(), d_Kbf.get(), d_Vbf.get(), d_O_serial.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), stream, fc.hs, fc.rep);
+                    rc1 = hipFlashAttn_decode_bf16_fused(d_Q.as<float>(), d_Kbf.get(), d_Vbf.get(), d_O_fused.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                        d_cnt.as<unsigned>(), stream, fc.hs, fc.rep);
+                }
+                else
+                {
+                    rc0 = hipFlashAttn_decode_fp32(d_Q.as<float>(), d_Kf32.as<float>(), d_Vf32.as<float>(), d_O_serial.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), stream, fc.hs, fc.rep);
+                    rc1 = hipFlashAttn_decode_fp32_fused(d_Q.as<float>(), d_Kf32.as<float>(), d_Vf32.as<float>(), d_O_fused.as<float>(),
+                        d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                        1, fc.kv, fc.n_h, fc.n_kvh, fc.hd, fc.splits,
+                        d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                        d_cnt.as<unsigned>(), stream, fc.hs, fc.rep);
+                }
+                ASSERT_EQ(rc0, 0);
+                ASSERT_EQ(rc1, 0);
+                ASSERT_EQ(hipMemcpyAsync(ref.data(), d_O_serial.get(), out_n * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+                ASSERT_EQ(hipMemcpyAsync(got.data(), d_O_fused.get(), out_n * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+                ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+                ASSERT_EQ(std::memcmp(ref.data(), got.data(), out_n * sizeof(float)), 0)
+                    << "Fused LBR mismatch fmt=" << fmt << " h=" << fc.n_h << " hd=" << fc.hd
+                    << " kv=" << fc.kv << " splits=" << fc.splits << " hs=" << fc.hs;
+            }
+        }
+
+        // 2) Multi-row SharedKVVerifier (M in {2,3,4,5,7,8,15,16}) == Serial M=1 (memcmp==0!),
+        //    covering aligned prefix+tail, split-size step boundary (4804 = 40*120+4), ring wrap, and replicated TP4.
+        struct VerifierCase { int M, n_h, n_kvh, hd, max_kv, splits, hs, rep, ring_orig, ring_cap; bool bf16; };
+        const std::vector<VerifierCase> v_cases = {
+            {16,  6, 1, 256, 5121, 120,  0,  0,    0,    0, false},
+            { 8,  6, 1, 256, 5121, 120,  0,  0,    0,    0, false},
+            { 7,  6, 1, 256, 4804, 120,  0,  0,    0,    0, false}, // crosses 4800=40*120 split-stride boundary!
+            { 5, 12, 1, 256, 5121, 120,  0,  0,    0,    0, false},
+            { 3,  6, 1, 256, 5121, 120,  0,  0,    0,    0, false},
+            { 2,  6, 1, 128, 5121, 120,  0,  0,    0,    0, false},
+            {16,  6, 2, 256, 5121, 120, 12, 12,    0,    0, false}, // replicated TP4 rank 2
+            {15,  6, 1, 256, 3950,  32,  0,  0, 3800, 4096, false}, // ring-wrapped + partial tile
+            { 8,  6, 1, 256,  595,  32,  0,  0,    0,    0, false},
+            { 8,  6, 1, 256, 5121, 120,  0,  0,    0,    0, true }, // BF16 grouped verifier
+        };
+        for (const auto &vc : v_cases)
+        {
+            std::vector<attention::AttentionDeviceParams> hp(vc.M);
+            for (int r = 0; r < vc.M; ++r)
+            {
+                hp[r].kv_len = vc.max_kv - (vc.M - 1 - r);
+                hp[r].kv_stride = kMaxKV;
+                hp[r].position_offset = hp[r].kv_len - 1;
+                hp[r].ring_row_origin = vc.ring_orig;
+                hp[r].ring_row_capacity = vc.ring_cap;
+            }
+            const size_t row_elems = size_t(vc.n_h) * vc.hd;
+            std::vector<float> serial_out(vc.M * row_elems), grouped_out(vc.M * row_elems);
+            for (int r = 0; r < vc.M; ++r)
+            {
+                ASSERT_EQ(hipMemcpyAsync(d_params.get(), &hp[r], sizeof(hp[r]), hipMemcpyHostToDevice, stream), hipSuccess);
+                const float *q_r = d_Q.as<float>() + size_t(r) * row_elems;
+                float *o_r = d_O_serial.as<float>() + size_t(r) * row_elems;
+                const int rc = vc.bf16
+                    ? hipFlashAttn_decode_bf16_fused(q_r, d_Kbf.get(), d_Vbf.get(), o_r,
+                          d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                          1, hp[r].kv_len, vc.n_h, vc.n_kvh, vc.hd, vc.splits,
+                          d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                          d_cnt.as<unsigned>(), stream, vc.hs, vc.rep)
+                    : hipFlashAttn_decode_fp16_fused(q_r, d_K16.get(), d_V16.get(), o_r,
+                          d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                          1, hp[r].kv_len, vc.n_h, vc.n_kvh, vc.hd, vc.splits,
+                          d_params.as<attention::AttentionDeviceParams>(), nullptr, nullptr, 0, kMaxKV,
+                          d_cnt.as<unsigned>(), stream, vc.hs, vc.rep);
+                ASSERT_EQ(rc, 0);
+            }
+            ASSERT_EQ(hipMemcpyAsync(d_params.get(), hp.data(), vc.M * sizeof(hp[0]), hipMemcpyHostToDevice, stream), hipSuccess);
+            const int rc_g = vc.bf16
+                ? hipFlashAttn_decode_bf16_grouped_verifier_rows(
+                      d_Q.as<float>(), d_Kbf.get(), d_Vbf.get(), d_O_grouped.as<float>(),
+                      d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                      vc.M, vc.max_kv, vc.n_h, vc.n_kvh, vc.hd, vc.splits,
+                      d_params.as<attention::AttentionDeviceParams>(), stream, vc.hs, vc.rep)
+                : hipFlashAttn_decode_fp16_grouped_verifier_rows(
+                      d_Q.as<float>(), d_K16.get(), d_V16.get(), d_O_grouped.as<float>(),
+                      d_Op.as<float>(), d_mp.as<float>(), d_lp.as<float>(),
+                      vc.M, vc.max_kv, vc.n_h, vc.n_kvh, vc.hd, vc.splits,
+                      d_params.as<attention::AttentionDeviceParams>(), stream, vc.hs, vc.rep);
+            ASSERT_EQ(rc_g, 0);
+            ASSERT_EQ(hipMemcpyAsync(serial_out.data(), d_O_serial.get(), serial_out.size() * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(grouped_out.data(), d_O_grouped.get(), grouped_out.size() * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+            ASSERT_EQ(std::memcmp(serial_out.data(), grouped_out.data(), serial_out.size() * sizeof(float)), 0)
+                << "Grouped verifier != serial M=1: M=" << vc.M << " h=" << vc.n_h
+                << " hd=" << vc.hd << " max_kv=" << vc.max_kv << " splits=" << vc.splits
+                << " ring=" << vc.ring_cap << " bf16=" << vc.bf16;
+        }
+    });
+}
+#endif

@@ -1,13 +1,19 @@
+#include "../../utils/ScopedGDNProjectionArithmetic.h"
 #include <gtest/gtest.h>
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/WeightShardGeometry.h"
+#include "kernels/cpu/gemm/CPUWeightPreparationMemory.h"
+#include "memory/CPUStorageRoot.h"
 #include "planning/ModelMemoryProfile.h"
 #include "loaders/WeightSlicer.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "backends/DeviceId.h"
-#include "kernels/common/EmbedQ8Block.h"
-#include "tensors/NativeVnniFormatInfo.h"
+#include "kernels/common/NativeEmbeddingLayout.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
+#include "tensors/NativeQuantisedScalePlane.h"
+#include "tensors/NativeQuantisedSuperblockMetadata.h"
 #include "loaders/PreparedWeightRepresentationContract.h"
+#include "execution/moe/MoEExpertProjectionOwnership.h"
 #include "../../utils/EmbeddingVerifierFormats.h"
 #include <stdexcept>
 #include <limits>
@@ -20,7 +26,7 @@
  * @file Test__WeightMemoryEstimator.cpp
  * @brief Unit coverage for native, GPU, and CPU weight memory sizing rules.
  *
- * The tests lock planner constants for GGUF block layouts and GPU native-VNNI
+ * The tests lock planner constants for GGUF block layouts and GPU native-quantised
  * packed payload layouts. They intentionally use synthetic profiles so memory
  * planning can be validated without loading multi-gigabyte model files.
  */
@@ -184,7 +190,7 @@ namespace
             {"Q4_K", 144.0f / 256.0f},
             {"Q5_K", 176.0f / 256.0f},
             {"Q6_K", 210.0f / 256.0f},
-            {"Q8_K", 288.0f / 256.0f},
+            {"Q8_K", 292.0f / 256.0f},
             {"IQ4_NL", 18.0f / 32.0f},
             {"IQ4_XS", 136.0f / 256.0f},
             {"IQ2_XXS", 66.0f / 256.0f},
@@ -194,8 +200,35 @@ namespace
             {"IQ3_S", 110.0f / 256.0f},
             {"IQ1_S", 50.0f / 256.0f},
             {"IQ1_M", 56.0f / 256.0f},
+            {"MXFP4", 17.0f / 32.0f},
         };
         return formats;
+    }
+
+    /**
+     * @brief Expected pool bytes of one immutable source-native GPU matrix.
+     *
+     * CUDA and ROCm store superblock sources with superblock-coded metadata
+     * (bit-packed per-block codes plus per-superblock d/dmin); non-superblock
+     * sources keep per-block planes. Each region starts on a 256-byte boundary.
+     */
+    size_t expectedGpuPackedBytes(size_t rows, size_t k, const NativeQuantisedFormatInfo &native, DeviceId device,
+                                  uint32_t superblock_phase = 0)
+    {
+        const auto align = [](size_t bytes) { return (bytes + 255u) & ~size_t(255u); };
+        auto packed = nativeQuantisedPackedRegionSizes(rows, k, native);
+        const uint8_t codebook = canonicalDeviceVnniCodebookId(native);
+        if ((device.is_cuda() || device.is_rocm()) && native.is_superblock &&
+            nativeQuantisedSuperblockCodable(codebook))
+        {
+            const auto planes = native_quantised_superblock::planeBytes(codebook, rows,
+                                                                        static_cast<uint32_t>(k / 32), superblock_phase);
+            packed.scales_bytes = planes.code;
+            packed.mins_bytes = planes.superblock;
+            packed.emins_bytes = 0;
+        }
+        return align(packed.payload_bytes) + align(packed.scales_bytes) + align(packed.mins_bytes) +
+               align(packed.emins_bytes);
     }
 
     const std::vector<ExpectedBytesPerWeight> &gpuFormats()
@@ -217,14 +250,16 @@ namespace
             {"Q6_K", 28.0f / 32.0f},
             {"Q8_K", 34.0f / 32.0f},
             {"IQ4_NL", 18.0f / 32.0f},
-            {"IQ4_XS", 18.0f / 32.0f},
+            {"IQ4_XS", 20.0f / 32.0f},
             {"IQ2_XXS", 10.0f / 32.0f},
             {"IQ2_XS", 13.0f / 32.0f},
             {"IQ3_XXS", 14.0f / 32.0f},
             {"IQ2_S", 13.0f / 32.0f},
-            {"IQ3_S", 15.0f / 32.0f},
+            {"IQ3_S", 17.0f / 32.0f},
             {"IQ1_S", 10.0f / 32.0f},
             {"IQ1_M", 10.0f / 32.0f},
+            // 16 code bytes plus the native E8M0 block scale byte.
+            {"MXFP4", 17.0f / 32.0f},
         };
         return formats;
     }
@@ -250,7 +285,6 @@ TEST(Test__WeightMemoryEstimator, ExactInputAndOutputAxesAllFormatsTP1Through8)
     profile.d_model = 65;
     // Every TP degree up to eight has native-superblock-aligned K.
     profile.d_ff = 256 * 840;
-    const auto align = [](size_t bytes) { return (bytes + 255u) & ~size_t(255u); };
     for (const auto &format : nativeFormats())
     {
         SCOPED_TRACE(format.quant_type);
@@ -281,18 +315,20 @@ TEST(Test__WeightMemoryEstimator, ExactInputAndOutputAxesAllFormatsTP1Through8)
                     EXPECT_EQ(bytes.native_bytes, down.native_bytes / static_cast<size_t>(degree));
                     if (device.is_gpu())
                     {
-                        if (const auto *native = native_vnni_formats::forQuantType(format.quant_type))
+                        if (const auto *native = native_quantised_formats::forQuantType(format.quant_type))
                         {
-                            const auto pool = nativeVnniPackedRegionSizes(65, local_k, *native);
-                            const size_t expected = align(pool.payload_bytes) + align(pool.scales_bytes) +
-                                align(pool.mins_bytes) + align(pool.emins_bytes);
+                            // Input slices carry no source column origin, so they
+                            // are priced at the worst superblock phase.
+                            const size_t expected = expectedGpuPackedBytes(65, local_k, *native, device,
+                                                                           degree == 1 ? 0u : 7u);
                             EXPECT_EQ(bytes.device_bytes, expected) << device.to_string();
                             if (degree == 2)
                             {
-                                const auto truncated = nativeVnniPackedRegionSizes(
-                                    d.elements() / down.K, down.K, *native);
-                                EXPECT_GT(expected, align(truncated.payload_bytes) + align(truncated.scales_bytes) +
-                                    align(truncated.mins_bytes) + align(truncated.emins_bytes));
+                                // Reinterpreting the shard as fewer full-K rows must
+                                // price less than the exact geometry, in the same
+                                // representation the device actually stores.
+                                EXPECT_GT(expected,
+                                    expectedGpuPackedBytes(d.elements() / down.K, down.K, *native, device));
                             }
                         }
                         else
@@ -300,8 +336,8 @@ TEST(Test__WeightMemoryEstimator, ExactInputAndOutputAxesAllFormatsTP1Through8)
                                 static_cast<size_t>(d.elements() * format.bytes_per_weight));
                     }
                     else
-                        EXPECT_EQ(bytes.device_bytes, static_cast<size_t>(d.elements() *
-                            WeightMemoryEstimator::getCPUPackedBytesPerWeight(format.quant_type)));
+                        EXPECT_EQ(bytes.device_bytes, CPUWeightPreparationMemory::sourceNative(
+                            format.quant_type,d.matrix()->rows,d.matrix()->columns).persistent_bytes);
                 }
             }
         }
@@ -407,6 +443,162 @@ TEST(Test__WeightMemoryEstimator, ExpertGeometryRetainsIndependentAxisAndExplici
         std::invalid_argument);
     EXPECT_THROW(WeightShardGeometryResolver(profile, DeviceId::cpu(), 0, 1, {}).resolve(profile.tensors[0], 1),
         std::invalid_argument);
+}
+
+/** @brief Source, ownership and per-projection matrix identity cannot diverge silently. */
+TEST(MoEExpertProjectionOwnership, ValidatesGeometryAndPreservesOnlyOwnerMovableProjections)
+{
+    using Ownership = llaminar2::MoEExpertProjectionOwnership;
+    const Ownership::Geometry source{24, 1680, 256};
+    for (int degree = 1; degree <= 8; ++degree)
+    {
+        int covered_rows = 0;
+        for (int participant = 0; participant < degree; ++participant)
+        {
+            const auto whole = Ownership::completeExperts(source, participant, degree);
+            const auto partitioned = Ownership::gateUpOwnedDownColumns(source, participant, degree);
+            const auto down = partitioned.projection(WeightRole::MoEExpertDown);
+            EXPECT_EQ(down.source_rows, source.model_columns);
+            EXPECT_EQ(down.source_columns, source.intermediate_columns);
+            EXPECT_EQ(down.first_row, covered_rows);
+            EXPECT_EQ(down.rows, source.model_columns / degree);
+            covered_rows += down.rows;
+            for (auto role : {WeightRole::MoEExpertGate, WeightRole::MoEExpertUp, WeightRole::MoEExpertDown})
+            {
+                for (int owner = 0; owner < degree; ++owner)
+                {
+                    EXPECT_EQ(whole.prepares(role, owner), owner == participant);
+                    EXPECT_EQ(partitioned.prepares(role, owner),
+                        role == WeightRole::MoEExpertDown || owner == participant);
+                }
+                for (size_t owned : {0u, 1u, 11u, 24u})
+                {
+                    EXPECT_EQ(whole.residentExperts(role, owned), owned);
+                    EXPECT_EQ(partitioned.residentExperts(role, owned),
+                        role == WeightRole::MoEExpertDown ? 24u : owned);
+                }
+            }
+        }
+        EXPECT_EQ(covered_rows, source.model_columns);
+    }
+    EXPECT_THROW(Ownership::completeExperts({0, 512, 256}), std::invalid_argument);
+    EXPECT_THROW(Ownership::gateUpOwnedDownColumns(source, -1, 2), std::invalid_argument);
+    EXPECT_THROW(Ownership::gateUpOwnedDownColumns(source, 2, 2), std::invalid_argument);
+    EXPECT_THROW(Ownership::gateUpOwnedDownColumns(source, 0, 0), std::invalid_argument);
+    EXPECT_THROW(Ownership::gateUpOwnedDownColumns({24, 65, 256}, 0, 2), std::invalid_argument);
+    EXPECT_THROW(Ownership::gateUpOwnedDownColumns({24, 2, 256}, 0, 4), std::invalid_argument);
+    const auto layout = Ownership::gateUpOwnedDownColumns(source, 1, 2);
+    EXPECT_THROW(layout.projection(WeightRole::SharedExpertDown), std::invalid_argument);
+    EXPECT_THROW(layout.prepares(WeightRole::MoEExpertDown, 2), std::invalid_argument);
+    EXPECT_THROW(layout.residentExperts(WeightRole::MoEExpertGate, 25), std::invalid_argument);
+    EXPECT_THROW((void)DeviceWeightResidency{}.withProjectionOwnership(layout), std::invalid_argument);
+    EXPECT_THROW((void)DeviceWeightResidency::selectedRoutedExpertsOnly(23, {3}).withProjectionOwnership(layout),
+        std::invalid_argument);
+    const auto maximum = std::numeric_limits<int>::max();
+    EXPECT_THROW(Ownership::completeExperts({maximum, maximum, maximum}), std::overflow_error);
+}
+
+/**
+ * @brief PMA's existing weight BOM retains fixed down slices at every owner count.
+ *
+ * This sweeps all quantized codebooks and floating types without opening any
+ * device. Both GPU backends consume the same physical format contract. The
+ * expected bytes use the canonical packer geometry, not a flat expert discount.
+ */
+TEST(MoEExpertProjectionOwnership, AllFormatsRetainExactIndependentProjectionGeometryAndBytes)
+{
+    using Ownership = llaminar2::MoEExpertProjectionOwnership;
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen35moe";
+    profile.n_layers = 1;
+    profile.d_model = 2048;
+    profile.expert_feed_forward_length = 512;
+    profile.expert_count = 24;
+    const Ownership::Geometry source{profile.expert_count, profile.d_model, profile.expert_feed_forward_length};
+    for (const auto &format : nativeFormats())
+    {
+        SCOPED_TRACE(format.quant_type);
+        for (const auto role : {WeightRole::MoEExpertGate, WeightRole::MoEExpertUp, WeightRole::MoEExpertDown})
+        {
+            const bool down = role == WeightRole::MoEExpertDown;
+            const std::string name = down ? "blk.0.ffn_down_exps.weight" :
+                role == WeightRole::MoEExpertGate ? "blk.0.ffn_gate_exps.weight" : "blk.0.ffn_up_exps.weight";
+            const size_t elements = 24u * 2048u * 512u;
+            const TensorSizeInfo tensor{name, static_cast<size_t>(elements * format.bytes_per_weight),
+                format.quant_type, elements, down ? 512u : 2048u, 0};
+            profile.tensors = {tensor};
+            for (const int degree : {1, 2, 4, 8})
+            {
+                SCOPED_TRACE(degree);
+                for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+                {
+                    const auto ownership = Ownership::gateUpOwnedDownColumns(source, degree - 1, degree);
+                    const auto whole = Ownership::completeExperts(source, degree - 1, degree);
+                    const WeightShardGeometryResolver resolver(profile, device, degree - 1, degree);
+                    for (const int owned : {0, 1, 11, 24})
+                    {
+                        SCOPED_TRACE(owned);
+                        const auto local = resolver.resolve(tensor, ownership, owned);
+                        ASSERT_TRUE(local.matrix());
+                        const size_t rows = down ? 2048u / degree : 512u;
+                        const size_t k = down ? 512u : 2048u;
+                        const size_t instances = down ? 24u : static_cast<size_t>(owned);
+                        EXPECT_EQ(*local.matrix(), (WeightShardMatrix{rows, k, instances}));
+                        EXPECT_EQ(local.elements(), rows * k * instances);
+                        const auto residency = DeviceWeightResidency::selectedRoutedExpertsOnly(24, {owned});
+                        const auto actual = WeightMemoryEstimator::estimate(profile, device, degree - 1, degree,
+                            0, 0, residency.withProjectionOwnership(ownership));
+                        size_t expected_bytes = 0;
+                        if (instances > 0)
+                        {
+                            if (const auto *native = native_quantised_formats::forQuantType(format.quant_type))
+                            {
+                                expected_bytes = expectedGpuPackedBytes(rows * instances, k, *native, device);
+                            }
+                            else
+                                expected_bytes = static_cast<size_t>(rows * k * instances * format.bytes_per_weight);
+                        }
+                        EXPECT_EQ(actual.device_bytes, expected_bytes);
+                        EXPECT_EQ(actual.native_bytes,
+                            tensor.native_bytes / elements * local.elements() +
+                            (tensor.native_bytes % elements) * local.elements() / elements);
+                        // Attaching the ordinary complete layout must not alter
+                        // any existing residency/packing result.
+                        const auto old = WeightMemoryEstimator::estimate(profile, device, degree - 1, degree, 0, 0, residency);
+                        const auto unchanged = WeightMemoryEstimator::estimate(profile, device, degree - 1, degree,
+                            0, 0, residency.withProjectionOwnership(whole));
+                        EXPECT_EQ(old.device_bytes, unchanged.device_bytes);
+                        EXPECT_EQ(old.native_bytes, unchanged.native_bytes);
+                    }
+                    const auto balanced = DeviceWeightResidency::selectedRoutedExpertsOnly(24, {24 / degree});
+                    const auto old = WeightMemoryEstimator::estimate(profile, device, degree - 1, degree, 0, 0, balanced);
+                    const auto partitioned = WeightMemoryEstimator::estimate(profile, device, degree - 1, degree,
+                        0, 0, balanced.withProjectionOwnership(ownership));
+                    EXPECT_EQ(old.device_bytes, partitioned.device_bytes);
+                    EXPECT_EQ(old.native_bytes, partitioned.native_bytes);
+                }
+            }
+        }
+    }
+}
+
+/** @brief A view of another source matrix must not obtain an undersized weight grant. */
+TEST(MoEExpertProjectionOwnership, RejectsMismatchedSourceEvenWhenOwnerCountIsZero)
+{
+    using Ownership = llaminar2::MoEExpertProjectionOwnership;
+    const auto profile = createMoEResidencyProfile();
+    const auto &gate = profile.tensors[4];
+    const auto correct = Ownership::gateUpOwnedDownColumns({8, 32, 64}, 0, 2);
+    const WeightShardGeometryResolver resolver(profile, DeviceId::rocm(0));
+    EXPECT_NO_THROW(resolver.resolve(gate, correct, 0));
+    EXPECT_THROW(resolver.resolve(gate, Ownership::gateUpOwnedDownColumns({7, 32, 64}, 0, 2), 0),
+        std::invalid_argument);
+    EXPECT_THROW(resolver.resolve(gate, Ownership::gateUpOwnedDownColumns({8, 64, 32}, 0, 2), 0),
+        std::invalid_argument);
+    auto incomplete = gate;
+    incomplete.K = 0;
+    EXPECT_THROW(resolver.resolve(incomplete, correct, 0), std::invalid_argument);
+    EXPECT_THROW(resolver.resolve(profile.tensors[0], correct, 0), std::invalid_argument);
 }
 
 /** @brief Vector inventory never masquerades as GEMM work; malformed shapes fail before pricing. */
@@ -527,7 +719,7 @@ TEST(Test__WeightMemoryEstimator, CUDAPackedBytesPerWeight_SmallK)
     EXPECT_LT(bpw, 1.3f);
 }
 
-TEST(Test__WeightMemoryEstimator, GPUPackedBytesPerWeight_UsesNativeVNNIFormat)
+TEST(Test__WeightMemoryEstimator, GPUPackedBytesPerWeight_UsesNativeQuantisedFormat)
 {
     EXPECT_NEAR(WeightMemoryEstimator::getGPUPackedBytesPerWeight("Q4_0", 4096), 18.0f / 32.0f, 0.001f);
     EXPECT_NEAR(WeightMemoryEstimator::getGPUPackedBytesPerWeight("IQ4_NL", 4096), 18.0f / 32.0f, 0.001f);
@@ -566,15 +758,19 @@ TEST(Test__WeightMemoryEstimator, SingleDevice_IQProfileUsesCompactGPUPacking)
 
     const auto estimate = WeightMemoryEstimator::estimate(profile, DeviceId::cuda(0));
     const size_t elements = 4096ULL * 4096ULL;
-    const size_t expected_gpu_bytes =
-        static_cast<size_t>(static_cast<float>(elements) * (15.0f / 32.0f)) +
-        static_cast<size_t>(static_cast<float>(elements) * (14.0f / 32.0f)) +
-        static_cast<size_t>(static_cast<float>(elements) * (16.0f / 32.0f)) +
-        static_cast<size_t>(static_cast<float>(elements) * (10.0f / 32.0f));
-
+    // CUDA stores superblock-coded metadata at exactly the GGUF density. IQ3_S
+    // and Q2_K carry a separate bit-packed code plane whose 4 read-padding
+    // bytes cost one more 256-byte region unit each; IQ3_XXS and IQ1_S keep
+    // their code inside the payload and match the file to the byte.
     EXPECT_EQ(estimate.native_bytes, profile.total_native_bytes);
-    EXPECT_EQ(estimate.device_bytes, expected_gpu_bytes);
-    EXPECT_LT(estimate.device_bytes, static_cast<size_t>(static_cast<float>(elements * 4) * 1.0f));
+    EXPECT_EQ(estimate.device_bytes, profile.total_native_bytes + 2u * 256u);
+
+    // ROCm stores the identical superblock-coded representation.
+    const auto rocm = WeightMemoryEstimator::estimate(profile, DeviceId::rocm(0));
+    EXPECT_EQ(rocm.native_bytes, profile.total_native_bytes);
+    EXPECT_EQ(rocm.device_bytes, estimate.device_bytes);
+    EXPECT_EQ(rocm.device_bytes, profile.total_native_bytes + 2u * 256u);
+    (void)elements;
 }
 
 TEST(Test__WeightMemoryEstimator, SingleDevice_NativeBytes)
@@ -592,8 +788,93 @@ TEST(Test__WeightMemoryEstimator, SingleDevice_CUDAPackedBytesGTNative)
     auto profile = createSimpleProfile();
     auto est = WeightMemoryEstimator::estimate(profile, DeviceId::cuda(0));
 
-    // GPU native-VNNI packed Q8_0 is payload + FP16 scale, matching native Q8_0 size.
+    // GPU native-quantised packed Q8_0 is payload + FP16 scale, matching native Q8_0 size.
     EXPECT_GE(est.device_bytes, est.native_bytes);
+}
+
+/**
+ * @test CUDA never admits more bytes than the GGUF stores for any catalogued format.
+ *
+ * Immutable source-native matrices are admitted at exactly the file density:
+ * the only permitted excess is the pool's 256-byte region alignment (at most
+ * four regions: payload, code/scale plane, superblock/minimum plane, effective
+ * minima) plus the 4-byte read padding of a bit-packed code plane. Formats whose
+ * execution layout drops a redundant source field (Q8_1's sum, Q8_K's bsums)
+ * are admitted below the file. Every geometry is superblock aligned, so any
+ * per-block plane that were silently reintroduced would exceed the bound by
+ * megabytes and fail.
+ */
+TEST(Test__WeightMemoryEstimator, CUDANeverAdmitsMoreThanTheGGUFStoresForAnyFormat)
+{
+    struct Shape { size_t rows, k, instances; const char *name; };
+    const Shape shapes[] = {
+        {4096, 4096, 1, "blk.0.ffn_gate.weight"},
+        {1024, 4096, 1, "blk.0.attn_q_a.weight"},
+        {4096, 2048, 1, "blk.0.ffn_down.weight"},
+        {2048, 4096, 32, "blk.0.ffn_gate_exps.weight"},
+    };
+    for (const auto &format : nativeFormats())
+    {
+        if (format.quant_type == "F32" || format.quant_type == "F16" || format.quant_type == "BF16")
+            continue; // Floating weights are covered by the floating-format sweep.
+        const auto *native = native_quantised_formats::forQuantType(format.quant_type);
+        ASSERT_NE(native, nullptr) << format.quant_type;
+        for (const auto &shape : shapes)
+        {
+            SCOPED_TRACE(format.quant_type + " " + shape.name);
+            ModelMemoryProfile profile;
+            profile.architecture = "qwen35moe";
+            profile.n_layers = 1;
+            profile.d_model = 4096;
+            profile.expert_count = static_cast<int>(shape.instances);
+            const size_t elements = shape.rows * shape.k * shape.instances;
+            const size_t file_bytes = static_cast<size_t>(static_cast<double>(elements) * format.bytes_per_weight);
+            profile.tensors = {TensorSizeInfo{shape.name, file_bytes, format.quant_type, elements, shape.k, 0}};
+            profile.total_native_bytes = file_bytes;
+            const auto cuda = WeightMemoryEstimator::estimate(profile, DeviceId::cuda(0));
+            EXPECT_EQ(cuda.native_bytes, file_bytes);
+            EXPECT_LE(cuda.device_bytes, file_bytes + 4u * 256u)
+                << "CUDA prepared bytes exceed the GGUF bytes beyond region alignment";
+            const bool drops_redundant_field = format.quant_type == "Q8_1" || format.quant_type == "Q8_K";
+            if (!drops_redundant_field)
+                EXPECT_GE(cuda.device_bytes, file_bytes) << "prepared bytes below the file lose information";
+            // Superblock formats store no per-block FP16 planes on CUDA: the
+            // legacy representation would cost at least 2 bytes per block more.
+            if (native->is_superblock)
+                EXPECT_LT(cuda.device_bytes, file_bytes + elements / 32u)
+                    << "per-block metadata planes reappeared on CUDA";
+        }
+    }
+}
+
+/**
+ * @test An input-axis slice never under-admits its superblock plane.
+ *
+ * Unequal TP assignments are only 32-aligned: with source K = 1024 and FFN
+ * widths 32/256/736, the 256-wide middle shard starts at column 32 (phase 1)
+ * and spans two source superblocks per row. Width alone cannot prove a
+ * superblock-aligned origin, so every slice is priced at the worst phase.
+ */
+TEST(Test__WeightMemoryEstimator, CodedInputSliceCoversAShiftedSuperblockOrigin)
+{
+    const auto *q4k = native_quantised_formats::forQuantType("Q4_K");
+    ASSERT_NE(q4k, nullptr);
+    const size_t rows = 4096, k = 256;
+    const auto shifted = expectedGpuPackedBytes(rows, k, *q4k, DeviceId::cuda(0), 1u);
+    const auto aligned = expectedGpuPackedBytes(rows, k, *q4k, DeviceId::cuda(0), 0u);
+    ASSERT_GT(shifted, aligned) << "a phase-1 slice spans one more superblock per row";
+
+    ModelMemoryProfile profile;
+    profile.architecture = "qwen35";
+    profile.n_layers = 1;
+    profile.d_model = 4096;
+    profile.d_ff = 1024;
+    const TensorSizeInfo down{"blk.0.ffn_down.weight", rows * 1024u / 256u * 144u, "Q4_K", rows * 1024u, 1024u, 0};
+    profile.tensors = {down};
+    // Four equal 256-wide shards: the estimator cannot tell this apart from
+    // an unequal 32/256/736 split, so it must cover the shifted origin.
+    const auto estimate = WeightMemoryEstimator::estimate(profile, DeviceId::cuda(0), 1, 4);
+    EXPECT_GE(estimate.device_bytes, shifted);
 }
 
 TEST(Test__WeightMemoryEstimator, SingleDevice_Q4KUsesCompactGPUPacking)
@@ -612,15 +893,20 @@ TEST(Test__WeightMemoryEstimator, SingleDevice_Q4KUsesCompactGPUPacking)
     profile.total_native_bytes = q4k_tensor.native_bytes;
     profile.tensors.push_back(q4k_tensor);
 
+    // CUDA: 16-byte payload, 12-bit codes and one d|dmin word per superblock
+    // equal Q4_K's 144 bytes per 256 values; the code plane's read padding
+    // costs one extra 256-byte region unit.
     auto estimate = WeightMemoryEstimator::estimate(profile, DeviceId::cuda(0));
-    auto expected_gpu_bytes = static_cast<size_t>(static_cast<float>(q4k_tensor.elements) * (20.0f / 32.0f));
-
+    const size_t file_bytes = q4k_tensor.elements / 256u * 144u;
     EXPECT_EQ(estimate.native_bytes, q4k_tensor.native_bytes);
-    EXPECT_EQ(estimate.device_bytes, expected_gpu_bytes);
-    EXPECT_LT(estimate.device_bytes, static_cast<size_t>(static_cast<float>(q4k_tensor.elements) * 1.0f));
+    EXPECT_EQ(estimate.device_bytes, file_bytes + 256u);
+
+    // ROCm: the same file-density coded representation.
+    auto rocm = WeightMemoryEstimator::estimate(profile, DeviceId::rocm(0));
+    EXPECT_EQ(rocm.device_bytes, file_bytes + 256u);
 }
 
-TEST(Test__WeightMemoryEstimator, QuantizedEmbeddingUsesPreparedEmbedQ8Bytes)
+TEST(Test__WeightMemoryEstimator, QuantizedEmbeddingUsesOriginalNativeBytes)
 {
     ModelMemoryProfile profile;
     profile.architecture = "qwen35";
@@ -641,9 +927,12 @@ TEST(Test__WeightMemoryEstimator, QuantizedEmbeddingUsesPreparedEmbedQ8Bytes)
             profile,
             DeviceId::cuda(0));
     const size_t expected_embedding_bytes =
-        1000ULL * 2ULL * 36ULL;
+        1000ULL * sizeof(Q4_KBlock);
+    // Tied CUDA head (1000 rows, 2 blocks): payload 32000; 2000 bit-packed
+    // 12-bit codes (3000 B + 4 padding -> 3072); one d|dmin word per row
+    // (4000 -> 4096).
     const size_t expected_tied_lm_head_bytes =
-        32000ULL + 4096ULL + 4096ULL;
+        32000ULL + 3072ULL + 4096ULL;
 
     EXPECT_EQ(
         estimate.prepared_embedding_bytes,
@@ -685,14 +974,14 @@ TEST(Test__WeightMemoryEstimator, ExplicitLMHeadPreventsSyntheticTiedCopy)
     EXPECT_EQ(estimate.tied_lm_head_bytes, 0u);
     EXPECT_EQ(
         estimate.prepared_embedding_bytes,
-        1000ULL * 2ULL * 36ULL);
+        1000ULL * 2ULL * sizeof(Q8_0Block));
 }
 
 /**
  * @brief Native embedding views remain physical allocations, not zero-cost preparation sources.
  *
  * A mirrored table lives beside the vocabulary shard. Its component estimate
- * must therefore include FP32/FP16/BF16 just as it includes prepared EmbedQ8.
+ * must therefore include FP32/FP16/BF16 just as it includes prepared native quantized blocks.
  * Odd vocabulary counts expose rounding losses through every supported TP
  * degree. Device identifiers here are metadata only; no backend is initialized.
  */
@@ -789,7 +1078,7 @@ TEST(Test__WeightMemoryEstimator,
                      ? 1u
                      : 0u);
             const size_t expected_prepared =
-                expected_rows * 2u * sizeof(EmbedQ8Block);
+                expected_rows * 2u * sizeof(Q8_0Block);
             EXPECT_EQ(
                 estimate.prepared_embedding_bytes,
                 expected_prepared)
@@ -848,6 +1137,7 @@ TEST(Test__WeightMemoryEstimator, TPSharded_ReplicatesNormWeights)
 TEST(Test__WeightMemoryEstimator,
      Qwen35GDNSchemaShardingConservesBytesThroughTP8)
 {
+    const test::ScopedGDNProjectionArithmetic arithmetic(GDNProjectionArithmetic::Native);
     ModelMemoryProfile profile;
     profile.architecture = "qwen35";
     profile.n_layers = 1;
@@ -937,6 +1227,7 @@ TEST(Test__WeightMemoryEstimator,
 TEST(Test__WeightMemoryEstimator,
      Qwen35Q8AlphaBetaPricePreparedFP32AcrossCudaRocmAndTP)
 {
+    const test::ScopedGDNProjectionArithmetic arithmetic(GDNProjectionArithmetic::Native);
     ModelMemoryProfile profile;
     profile.architecture = "qwen35";
     profile.n_layers = 1;
@@ -1180,12 +1471,27 @@ TEST(Test__WeightMemoryEstimator, PipelineGlobalComponentsAreNotReplicatedByLaye
                 EXPECT_EQ(middle.lm_head_bytes, 0u);
                 EXPECT_EQ(middle.prepared_embedding_bytes, 0u);
                 EXPECT_GT(terminal.lm_head_bytes, 0u);
-                if (!tied || device.is_gpu())
-                    EXPECT_EQ(entry.device_bytes + terminal.device_bytes, full.device_bytes);
-                else
-                    // Distinct CPU stages cannot share the full model's tied source.
+                const auto original_type = tensorTypeFromName(format.quant_type);
+                ASSERT_TRUE(original_type);
+                const bool floating = *original_type == TensorType::FP32 || *original_type == TensorType::FP16 ||
+                    *original_type == TensorType::BF16;
+                if (device.is_cpu() && tied && !floating)
+                {
+                    // Native lookup retains original encoded bytes; output
+                    // execution owns a distinct final VNNI root even in full PP1.
+                    const auto lookup = NativeEmbeddingLayout::forSource(*original_type,256,256);
+                    EXPECT_EQ(entry.prepared_embedding_bytes,
+                        CPUStoragePlacement::local().physicalBytes<uint8_t>(lookup.byte_size));
+                    EXPECT_EQ(terminal.tied_lm_head_bytes,
+                        CPUWeightPreparationMemory::sourceNative(format.quant_type,256,256).persistent_bytes);
+                }
+                if (tied && device.is_cpu() && floating)
+                    // Only floating full-model lookup/output borrow the same
+                    // final raw owner. Separate pipeline stages own two roots.
                     EXPECT_EQ(entry.device_bytes + terminal.device_bytes,
                               full.device_bytes + terminal.tied_lm_head_bytes);
+                else
+                    EXPECT_EQ(entry.device_bytes + terminal.device_bytes, full.device_bytes);
             }
 }
 
@@ -1227,6 +1533,7 @@ TEST(Test__WeightMemoryEstimator, ContinuationResidencyCountsDenseSharedAndExact
             profile.expert_count,
             {2, 4});
 
+    const auto placement = CPUStoragePlacement::local();
     const auto estimate = WeightMemoryEstimator::estimate(
         profile,
         DeviceId::cpu(),
@@ -1234,23 +1541,31 @@ TEST(Test__WeightMemoryEstimator, ContinuationResidencyCountsDenseSharedAndExact
         1,
         0,
         1,
-        residency);
+        residency, {}, WeightComponentScope::EmbeddingAndTerminal, placement);
 
-    size_t expected = 0;
+    size_t expected_native = 0, expected_final = 0;
     for (const auto &tensor : profile.tensors)
     {
         if (!isSyntheticRoutedExpertTensor(tensor.name))
         {
-            expected += tensor.native_bytes;
+            expected_native += tensor.native_bytes;
+            expected_final += placement.physicalBytes<float>(tensor.elements);
             continue;
         }
         const int selected = tensor.layer_index == 0 ? 2 : 4;
-        expected += tensor.native_bytes * static_cast<size_t>(selected) /
-                    static_cast<size_t>(profile.expert_count);
+        expected_native += tensor.native_bytes * static_cast<size_t>(selected) /
+                           static_cast<size_t>(profile.expert_count);
+        // The common writer commits each selected expert separately. Round
+        // that actual matrix root before multiplying its independent owners.
+        expected_final += placement.physicalBytes<float>(
+            tensor.elements / static_cast<size_t>(profile.expert_count)) * static_cast<size_t>(selected);
     }
-    EXPECT_EQ(estimate.native_bytes, expected);
-    EXPECT_EQ(estimate.device_bytes, expected)
-        << "F32 CPU preparation must preserve the exact selected byte count";
+    EXPECT_EQ(estimate.native_bytes, expected_native);
+    EXPECT_EQ(estimate.device_bytes, expected_final);
+    // The two 100×32 vocabulary matrices are 12,800 useful bytes each, but
+    // independently retained local roots have allocator-rounded capacity.
+    // Logical native inventory must never be mistaken for that live footprint.
+    EXPECT_GT(expected_final, expected_native);
     EXPECT_LT(estimate.device_bytes, profile.total_native_bytes);
 }
 
@@ -1303,3 +1618,30 @@ TEST(Test__WeightMemoryEstimator, SelectedResidencyRejectsModelGeometryDrift)
             wrong_denominator),
         std::invalid_argument);
 }
+
+/** @test Native row capacity never changes any participant's ordinary prepared-weight estimate. */
+TEST(Test__WeightMemoryEstimator, NgramTableIsExcludedFromEveryPreparedWeightBackend)
+{
+    auto profile = createSimpleProfile();
+    const auto baseline = profile;
+    TensorSizeInfo table;
+    table.name = "per_layer_token_embd.weight";
+    table.elements = 320001536ull * 160;
+    table.K = 160;
+    table.native_bytes = 320001536ull * 90;
+    table.quant_type = "IQ4_NL";
+    table.layer_index = -1;
+    profile.tensors.insert(profile.tensors.begin(), table);
+    profile.total_native_bytes += table.native_bytes;
+    for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        const auto before = WeightMemoryEstimator::estimate(baseline, device);
+        const auto after = WeightMemoryEstimator::estimate(profile, device);
+        EXPECT_EQ(after.native_bytes, before.native_bytes);
+        EXPECT_EQ(after.device_bytes, before.device_bytes);
+        EXPECT_EQ(after.prepared_embedding_bytes, before.prepared_embedding_bytes);
+        EXPECT_EQ(after.lm_head_bytes, before.lm_head_bytes);
+    }
+}
+
+#include "CPUExactWeightFootprintContract.inc"

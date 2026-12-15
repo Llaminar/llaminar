@@ -9,13 +9,22 @@
 # scripts/ci/run_model_parity_e2e.py. This file owns HTTP checks and server
 # lifecycle, not a second model/topology/feature matrix.
 # Canonical generation probes reuse this same lifecycle via an explicit
-# --generation-configuration file. They are not full HTTP/E2E certification;
+# --generation-configuration file. Explicit --local-unbounded-generation keeps
+# native generation and successful administrative persistence unbounded while
+# exceptional retirement stays30s; ordinary CI retains its finite policy.
+# Generation probes are not full HTTP/E2E certification;
 # their ordered requests and serial-control identity come from the typed matrix.
+# A diagnostic --http-lifecycle-hammer likewise changes only the workload:
+# one preserved public request sequence loops until its first failure, while
+# this harness still owns readiness, driver observation and server retirement.
 # GPU capture/replay certification belongs to graph_capture_perf_policy.py;
 # the shell does not reinterpret retained parents as legacy full-graph counters.
 # Explicit cross-host cases additionally prove distinct physical MPI hosts and
 # matched payload/completed CPU expert work. Cloud/image/cleanup certification
 # belongs to the outer runner; this observer never provisions infrastructure.
+# IPC sharing also shares PID identity so dependency mutexes retain unique
+# owners. Retirement authenticates the container's mount namespace before
+# signalling a visible process, including when host PID sharing is explicit.
 #
 # Each backend test:
 #   Every MPI rank exports its own evidence; after shutdown the harness requires
@@ -64,6 +73,8 @@
 #                       Optional docker --ipc mode. Default: Docker private IPC
 #                       namespace with LLAMINAR_E2E_DOCKER_SHM_SIZE applied.
 #                       Set to host only when host /dev/shm is known large.
+#                       Host/container IPC also joins the matching PID namespace.
+#                       Extra Docker arguments cannot override this pairing.
 #   LLAMINAR_E2E_DOCKER_USER User passed to docker run --user. Defaults to
 #                       0:0 so nested devcontainer bind mounts are writable.
 #   LLAMINAR_E2E_DOCKER_NUMA_SECCOMP
@@ -219,8 +230,10 @@ OVERRIDE_MODEL=""
 OVERRIDE_BACKENDS=""
 SERVER_ARGS_FILE=""
 GENERATION_CONFIG_FILE=""
+LOCAL_UNBOUNDED_GENERATION=0
 GENERATION_CONTROL_FILE=""
 GENERATION_EXPECTED_TOKENS_FILE=""
+HTTP_LIFECYCLE_HAMMER_FILE=""
 CROSS_HOST_CONFIG_FILE=""
 CROSS_HOST_CASE=""
 declare -a CANONICAL_SERVER_ARGS=()
@@ -240,9 +253,13 @@ Container options:
   --docker-arg                        Additional docker run argument; repeatable
 
 Canonical generation diagnostics (not the full E2E suite):
+  --local-unbounded-generation        Local generation only: no generation/normal-shutdown deadline
   --generation-configuration          Typed exported cell, with canonical requests
   --generation-control               Completed serial observations; required for MTP
   --generation-expected-tokens       Read-only reviewed serial-token projection (exclusive with control)
+
+Explicit HTTP lifecycle diagnosis (never an E2E certificate):
+  --http-lifecycle-hammer             Replay configuration; loop the ready server until first failure
 
 Canonical cross-host evidence (additive to the HTTP checks):
   --cross-host-configuration           Typed exported source cell, including remote eligibility
@@ -253,7 +270,7 @@ Environment:
   LLAMINAR_E2E_DOCKER_NETWORK         Docker network mode (default: auto)
   LLAMINAR_E2E_DOCKER_GPUS            GPU flag for docker run (default: auto)
   LLAMINAR_E2E_DOCKER_SHM_SIZE        Container /dev/shm size (default: 16g)
-  LLAMINAR_E2E_DOCKER_IPC             Optional docker --ipc mode (default: private)
+  LLAMINAR_E2E_DOCKER_IPC             IPC mode (default: private); shared modes also join matching PID namespace
   LLAMINAR_E2E_DOCKER_USER            docker run --user value (default: 0:0)
   LLAMINAR_E2E_DOCKER_NUMA_SECCOMP    Add seccomp=unconfined for NUMA syscalls (default: 1)
   LLAMINAR_E2E_DOCKER_CAPS            Capabilities to add (default: SYS_NICE SYS_PTRACE)
@@ -286,15 +303,30 @@ while [[ $# -gt 0 ]]; do
         --backends) OVERRIDE_BACKENDS="$2"; shift 2 ;;
         --suite)    SUITES+=("$2");         shift 2 ;;
         --server-args-file) SERVER_ARGS_FILE="$2"; shift 2 ;;
+        --local-unbounded-generation) LOCAL_UNBOUNDED_GENERATION=1; shift ;;
         --generation-configuration) GENERATION_CONFIG_FILE="$2"; shift 2 ;;
         --generation-control) GENERATION_CONTROL_FILE="$2"; shift 2 ;;
         --generation-expected-tokens) GENERATION_EXPECTED_TOKENS_FILE="$2"; shift 2 ;;
+        --http-lifecycle-hammer) HTTP_LIFECYCLE_HAMMER_FILE="$2"; shift 2 ;;
         --cross-host-configuration) CROSS_HOST_CONFIG_FILE="$2"; shift 2 ;;
         --cross-host-case) CROSS_HOST_CASE="$2"; shift 2 ;;
         --port)     BASE_PORT="$2";         shift 2 ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
+
+if [[ "$LOCAL_UNBOUNDED_GENERATION" == "1" &&
+      ( -z "$GENERATION_CONFIG_FILE" || "$SERVER_MODE" != "local" ||
+        -n "$HTTP_LIFECYCLE_HAMMER_FILE" || -n "$CROSS_HOST_CONFIG_FILE" || -n "$CROSS_HOST_CASE" ) ]]; then
+    echo "Local unbounded generation requires the canonical generation workload and local native ownership" >&2
+    exit 2
+fi
+
+if [[ -n "$HTTP_LIFECYCLE_HAMMER_FILE" &&
+      ( -n "$GENERATION_CONFIG_FILE" || -n "$CROSS_HOST_CONFIG_FILE" || -n "$CROSS_HOST_CASE" ) ]]; then
+    echo "HTTP lifecycle diagnosis cannot be combined with generation/cross-host certification" >&2
+    exit 2
+fi
 
 if [[ -n "$CROSS_HOST_CONFIG_FILE" || -n "$CROSS_HOST_CASE" ]]; then
     if [[ -z "$CROSS_HOST_CONFIG_FILE" || -z "$CROSS_HOST_CASE" || -z "$SERVER_ARGS_FILE" ||
@@ -752,6 +784,8 @@ signal_container_llaminar_processes() {
     docker exec "$container" /bin/sh -lc '
 set -eu
 signal_name="$1"
+owner_namespace="$(readlink /proc/self/ns/mnt)"
+[ -n "$owner_namespace" ]
 sent=0
 fallback_pid=""
 for comm in /proc/[0-9]*/comm; do
@@ -759,6 +793,9 @@ for comm in /proc/[0-9]*/comm; do
     [ "$(cat "$comm" 2>/dev/null || true)" = "llaminar2" ] || continue
     pid="${comm%/comm}"
     pid="${pid##*/}"
+    # Host/peer PID sharing exposes unrelated jobs. The kernel mount namespace
+    # identifies this container independently of a process name or local TID.
+    [ "$(readlink "/proc/${pid}/ns/mnt" 2>/dev/null || true)" = "$owner_namespace" ] || continue
     [ -n "$fallback_pid" ] || fallback_pid="$pid"
     if tr "\000" "\n" <"/proc/${pid}/environ" 2>/dev/null | grep -qx "OMPI_COMM_WORLD_RANK=0"; then
         kill "-${signal_name}" "$pid" >/dev/null 2>&1 && sent=1 || true
@@ -868,12 +905,13 @@ start_server_process() {
         --mount "type=bind,src=$(python3 "${REPO_ROOT}/scripts/ci/docker_paths.py" "$model_dir"),dst=${model_dir},readonly"
         --mount "type=bind,src=$(python3 "${REPO_ROOT}/scripts/ci/docker_paths.py" "$log_dir_abs"),dst=${log_dir_abs}"
     )
-    if [[ -n "$DOCKER_IPC" && "${DOCKER_IPC,,}" != "none" ]]; then
-        docker_args+=(--ipc "$DOCKER_IPC")
-    fi
-    if [[ "${DOCKER_IPC,,}" != "host" ]]; then
-        docker_args+=(--shm-size="$DOCKER_SHM_SIZE")
-    fi
+    local namespace_output
+    local -a namespace_args
+    namespace_output="$(python3 "${REPO_ROOT}/scripts/ci/docker_paths.py" \
+        --container-namespace-args "$DOCKER_IPC" "$DOCKER_SHM_SIZE" \
+        "${DOCKER_EXTRA_ARGS[@]}")" || return
+    mapfile -t namespace_args <<< "$namespace_output"
+    docker_args+=("${namespace_args[@]}")
     if [[ "$DOCKER_NUMA_SECCOMP" != "0" ]]; then
         docker_args+=(--security-opt seccomp=unconfined)
     fi
@@ -1002,7 +1040,7 @@ def values(flag):
     return result
 
 current_batch_llep = any(
-    "routed_prefill_assignment=least-loaded-resident" in domain
+    "expert_prefill_assignment=least-loaded-resident" in domain
     for domain in values("--moe-routed-expert-domain")
 )
 window_flag = (
@@ -1206,6 +1244,22 @@ request_server_shutdown() {
     [[ "$code" == "202" ]]
 }
 
+# One local native lifetime boundary: true means the owned root actually exited.
+# A successful diagnostic admin request is unbounded; explicit failure retires
+# within30s. This helper neither signals a process nor substitutes exit success.
+wait_for_local_server_exit() {
+    local pid="$1" exceptional="$2"
+    if [[ "$LOCAL_UNBOUNDED_GENERATION" == "1" && "$exceptional" == "0" ]]; then
+        while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+        return 0
+    fi
+    local allowance="$SHUTDOWN_TIMEOUT"
+    if [[ "$LOCAL_UNBOUNDED_GENERATION" == "1" ]]; then allowance=30; fi
+    local deadline=$((SECONDS + allowance))
+    while kill -0 "$pid" 2>/dev/null && [ $SECONDS -lt $deadline ]; do sleep 0.2; done
+    ! kill -0 "$pid" 2>/dev/null
+}
+
 # Graceful shutdown with exit code, VRAM release, and crash validation.
 # Called at the end of each test case instead of bare cleanup_server.
 shutdown_and_validate() {
@@ -1278,24 +1332,24 @@ shutdown_and_validate() {
                 signalled=1
             fi
 
-            # Wait with timeout — poll until root process exits or deadline
-            local deadline=$((SECONDS + SHUTDOWN_TIMEOUT))
-            while kill -0 "$pid" 2>/dev/null && [ $SECONDS -lt $deadline ]; do
-                sleep 0.2
-            done
-            if kill -0 "$pid" 2>/dev/null && [ "$signalled" -eq 0 ]; then
-                signal_local_llaminar_processes "$pid" TERM || kill "$pid" 2>/dev/null || true
-                deadline=$((SECONDS + SHUTDOWN_TIMEOUT))
-                while kill -0 "$pid" 2>/dev/null && [ $SECONDS -lt $deadline ]; do
-                    sleep 0.2
-                done
+            # The lifetime helper waits naturally only after an accepted local
+            # administrative shutdown. Failure enters exact-owned retirement;
+            # ordinary CI retains both original finite grace windows.
+            if ! wait_for_local_server_exit "$pid" "$signalled"; then
+                if [[ "$signalled" == "0" ]]; then
+                    signal_local_llaminar_processes "$pid" TERM || kill "$pid" 2>/dev/null || true
+                    signalled=1
+                    wait_for_local_server_exit "$pid" "$signalled" || true
+                fi
             fi
 
             if kill -0 "$pid" 2>/dev/null; then
                 # Process didn't exit gracefully — force kill entire tree
                 local tree_pids
                 tree_pids=$(collect_process_tree_pids "$pid" | xargs || echo "$pid")
-                fail "[${tag}] Shutdown: process did not exit within ${SHUTDOWN_TIMEOUT}s after SIGTERM, sending SIGKILL"
+                local retirement_allowance="$SHUTDOWN_TIMEOUT"
+                if [[ "$LOCAL_UNBOUNDED_GENERATION" == "1" ]]; then retirement_allowance=30; fi
+                fail "[${tag}] Shutdown: process did not exit within ${retirement_allowance}s after SIGTERM, sending SIGKILL"
                 kill -9 $tree_pids 2>/dev/null || true
                 wait "$pid" 2>/dev/null || true
                 return
@@ -2010,13 +2064,12 @@ sys.path.insert(0, policy_module_dir)
 from graph_capture_perf_policy import DecodeGraphRequirement, validate_graph_capture_policy
 from flash_attention_perf_policy import (
     validate_cpu_flash_attention_execution_policy,
-    validate_flash_attention_plan_policy,
 )
 from gpu_host_transfer_perf_policy import validate_gpu_host_transfer_policy
 from llep_verifier_perf_policy import validate_llep_verifier_policy
 from mtp_device_generation_perf_policy import (
     validate_cuda_dynamic_mtp_device_generation_policy,
-    validate_rocm_host_scheduled_mtp_device_generation_policy,
+    validate_host_scheduled_mtp_device_generation_policy,
 )
 from request_input_lifetime_perf_policy import (
     validate_request_input_lifetime_policy,
@@ -2025,6 +2078,7 @@ from ranked_perf_artifacts import collect_and_publish_ranked_perf_stats, validat
 from moe_route_scratch_perf_policy import validate_moe_route_scratch_policy
 from runtime_feature_perf_policy import MovementEvidence, validate_runtime_feature_policy
 from server_execution_contract import validate_server_execution_contract, validate_automatic_selection
+from attention_execution_perf_policy import validate_attention_execution_policy
 
 suite_option_set = {
     option.strip()
@@ -2120,14 +2174,6 @@ if is_gpu:
         print(f"FAIL: {graph_capture_validation.error}")
         sys.exit(0)
 
-    flash_attention_validation = validate_flash_attention_plan_policy(
-        records,
-        execution.attention_device_kinds,
-    )
-    if flash_attention_validation.error:
-        print(f"FAIL: {flash_attention_validation.error}")
-        sys.exit(0)
-
     request_input_validation = validate_request_input_lifetime_policy(records)
     if request_input_validation.error:
         print(f"FAIL: {request_input_validation.error}")
@@ -2138,6 +2184,12 @@ if is_gpu:
     if host_transfer_validation.error:
         print(f"FAIL: {host_transfer_validation.error}")
         sys.exit(0)
+
+attention_validation = validate_attention_execution_policy(
+    records, execution, require_prefill=(expect_prefill_phase or require_prefill_capture))
+if attention_validation.error:
+    print(f"FAIL: {attention_validation.error}")
+    sys.exit(0)
 
 if require_cpu_fa2_context_parallel:
     if execution.device_kinds != {"cpu"}:
@@ -2243,7 +2295,8 @@ if suite_option_set.intersection({"e2e-certification", "generation-regression"})
     except (KeyError, ValueError):
         print("FAIL: E2E certification requires canonical typed movement evidence")
         sys.exit(0)
-    runtime_feature_error = validate_runtime_feature_policy(records, features, required_movement)
+    runtime_feature_error = validate_runtime_feature_policy(records, features, required_movement,
+        terminal_movement=data.get("terminal_movement", ()))
     if runtime_feature_error:
         print(f"FAIL: {runtime_feature_error}")
         sys.exit(0)
@@ -2259,7 +2312,7 @@ if suite_option_set.intersection({"e2e-certification", "generation-regression"})
             observations = json.loads(Path(generation_observations).read_text())
             observation_traces(configuration, observations)
             final_journal = observations["requests"][-1]["response"]["runtime_summary"]["expert_movement"]
-            validate_movement_transport_mirrors(final_journal, records)
+            validate_movement_transport_mirrors(final_journal, records, data.get("terminal_movement", ()))
         except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
             print(f"FAIL: generation transport/journal evidence: {error}")
             sys.exit(0)
@@ -2395,8 +2448,9 @@ if require_stochastic_mtp:
             sys.exit(0)
     if hosted_generation_parent:
         device_generation_validation = (
-            validate_rocm_host_scheduled_mtp_device_generation_policy(
+            validate_host_scheduled_mtp_device_generation_policy(
                 records,
+                device_kinds=execution.device_kinds,
                 expected_minimum_depth=expected_minimum_depth,
                 expected_maximum_depth=expected_maximum_depth,
             )
@@ -3564,6 +3618,9 @@ run_backend_tests() {
             --base-url "$(server_base_url "$port")"
             --output "$LOG_DIR/generation"
         )
+        if [[ "$LOCAL_UNBOUNDED_GENERATION" == "1" ]]; then
+            generation_args+=(--local-unbounded-generation)
+        fi
         if [[ -n "$GENERATION_CONTROL_FILE" ]]; then
             generation_args+=(--control "$GENERATION_CONTROL_FILE")
         fi
@@ -3575,12 +3632,34 @@ run_backend_tests() {
         else
             fail "[${tag}] Canonical generation token probes (see generation/observations.json)"
         fi
+    elif [[ -n "$HTTP_LIFECYCLE_HAMMER_FILE" ]]; then
+        # The canonical outer driver selects one cell. No per-cycle launch,
+        # gate, model staging, recapture or restart is hidden in this workload.
+        # Failure returns here before the shared teardown/evidence boundary.
+        if python3 "$SCRIPT_DIR/http_lifecycle_hammer.py" \
+            --base-url "$(server_base_url "$port")" \
+            --configuration "$HTTP_LIFECYCLE_HAMMER_FILE" \
+            --output "$LOG_DIR/hammer"; then
+            pass "[${tag}] Bounded HTTP lifecycle diagnostic completed (not certification)"
+        else
+            fail "[${tag}] HTTP lifecycle diagnostic failed (see hammer/progress.json)"
+        fi
     else
     # The stochastic probe is an HTTP production-path check, so it must run
     # only after the server has crossed its explicit health publication
     # boundary. Keeping it here also makes its first request the cache producer
     # and its second same-seed request the unambiguous prefix-restore consumer.
     if suite_runs_stochastic_mtp_probe "$suite_options"; then
+        # Run the omitted-seed case before a seeded request can warm a graph.
+        # The matrix also switches policies and restores a seeded control.
+        if python3 "$SCRIPT_DIR/stochastic_mtp_scenarios.py" \
+            --base-url "$(server_base_url "$port")" \
+            --timeout "$REQUEST_TIMEOUT" \
+            --output "$LOG_DIR/stochastic_mtp_scenarios.json"; then
+            pass "[${tag}] Stochastic sampling/graph lifecycle matrix"
+        else
+            fail "[${tag}] Stochastic sampling/graph lifecycle matrix (see stochastic_mtp_scenarios.json)"
+        fi
         run_stochastic_mtp_probe "$tag" "$port"
     fi
 

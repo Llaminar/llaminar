@@ -21,6 +21,7 @@
 #include "../../../backends/BackendManager.h"
 #include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "../../../kernels/attention/AttentionDeviceParams.h"
+#include "../../../kernels/attention/AttentionHeadMapping.h"
 #include "../../../kernels/attention/AttentionWorkspaceContract.h"
 #include "../../../kernels/cpu/CPUKVCache.h"
 #include "../../../kernels/cpu/turboquant/TurboQuantContext.h"
@@ -39,6 +40,7 @@
 #include "../../../kernels/cuda/attention/CUDAFlashAttentionKernelT.h"
 #include "../../../kernels/cuda/attention/CUDAFlashAttentionWorkspaceEnvelope.h"
 #include <cuda_runtime_api.h>
+#include "kernels/cuda/attention/CUDAFlashAttentionHardware.h"
 #endif
 
 #if defined(HAVE_ROCM)
@@ -373,6 +375,11 @@ namespace llaminar2
             }
         }
 
+        if (params_.kv_cache && params_.kv_cache->k_precision() == ActivationPrecision::Q8_1)
+        {
+            params_.kv_cache->configureQ81KeyCachePolicy(key_cache_policy);
+        }
+
         if (params_.device_id.is_gpu() &&
             params_.kv_cache &&
             debugEnv().attention.debug_effective_kv_snapshot &&
@@ -614,6 +621,26 @@ namespace llaminar2
         return dynamic_cast<IWorkspaceConsumer *>(kernel);
     }
 
+    bool AttentionComputeStage::prepareGraphLaunch(IDeviceContext * /*ctx*/, void *stream)
+    {
+#ifdef HAVE_ROCM
+        if (params_.device_id.is_rocm())
+        {
+            if (auto *consumer = getKernelAsWorkspaceConsumer())
+            {
+                if (auto *rocm_attn = dynamic_cast<
+                        rocm::ROCmFlashAttentionKernelT<ActivationPrecision::FP32> *>(consumer))
+                {
+                    return rocm_attn->prepareSplitDoneCounters(stream);
+                }
+            }
+        }
+#else
+        (void)stream;
+#endif
+        return true;
+    }
+
     /**
      * @brief Declare scratch for this participant's exact attention geometry.
      * @param m Generic graph row hint; compact verifier capacity is canonical.
@@ -669,19 +696,38 @@ namespace llaminar2
 #if defined(HAVE_CUDA)
         if (params_.device_id.is_cuda())
         {
-            cudaDeviceProp properties{};
+            // Replace the kernel interface's conservative GQA split upper bound
+            // with the exact stage-local split capacity before applying prefill floors,
+            // matching WorkspaceMemoryEstimator byte-for-byte.
+            const int exact_cuda_decode_splits =
+                attention_workspace::cudaGQADecodeSplitCapacity(
+                    workspace_heads,
+                    std::max(1, params_.n_kv_heads),
+                    workspace_kv_capacity);
+            const auto exact_compact_reqs =
+                attention_workspace::requirements({
+                    .compact_query_rows = workspace_partial_rows,
+                    .request_count = workspace_cardinality.request_count,
+                    .local_query_heads = workspace_heads,
+                    .local_kv_heads = std::max(1, params_.n_kv_heads),
+                    .head_dim = workspace_head_dim,
+                    .context_rows = workspace_kv_capacity,
+                    .decode_splits = exact_cuda_decode_splits,
+                    .include_device_params = false,
+                    .include_fp32_kv_conversion = false,
+                });
+            for (auto &buffer : reqs.buffers)
+            {
+                if (const auto *exact = exact_compact_reqs.find(buffer.name))
+                {
+                    buffer.size_bytes = exact->size_bytes;
+                }
+            }
+
             const int device_index =
                 params_.device_id.toKernelDeviceIndex();
-            const cudaError_t property_status =
-                cudaGetDeviceProperties(&properties, device_index);
-            if (property_status != cudaSuccess)
-            {
-                throw std::runtime_error(
-                    "AttentionComputeStage could not query immutable CUDA "
-                    "capture geometry for " +
-                    params_.device_id.toString() + ": " +
-                    cudaGetErrorString(property_status));
-            }
+            const auto physical = cuda::fa2_policy::bindCUDAFA2Hardware(
+                cudaHardwareMetadata().at(device_index));
 
             const cuda::fa2_policy::FA2PrefillParallelGeometry prefill_geometry{
                 .batch_size = params_.batch_size,
@@ -689,8 +735,17 @@ namespace llaminar2
                 .local_query_heads = params_.n_heads,
                 .head_dim = params_.head_dim,
                 .kv_capacity = workspace_kv_capacity,
-                .sm_count = properties.multiProcessorCount,
+                .sm_count = physical.sm_count,
                 .requested_axis = params_.execution_policy.prefill_parallel_axis,
+                .visible_kv_heads = params_.n_kv_heads,
+                .head_start = params_.head_start,
+                .replicated_gqa_n_rep = params_.gqa_n_rep,
+                .native_kv_format = nativePrefillKVFormat(),
+                .visibility = attention::attentionVisibilityPolicy(
+                    params_.causal, params_.window_size, params_.workspace_mask != nullptr),
+                .query_warp_groups_override = debugEnv().attention.cuda_fa2_q_warp_groups,
+                .pv_warps_override = debugEnv().attention.cuda_fa2_hd256_pv_warps,
+                .tile_kv_override = debugEnv().attention.cuda_fa2_tile_kv,
             };
             const auto prefill_plan =
                 cuda::fa2_policy::selectFA2PrefillParallelPlan(prefill_geometry);
@@ -767,6 +822,35 @@ namespace llaminar2
 #if defined(HAVE_ROCM)
         if (params_.device_id.is_rocm())
         {
+            // Replace the kernel interface's conservative GQA split upper bound
+            // with the exact stage-local split capacity before applying prefill floors,
+            // matching WorkspaceMemoryEstimator byte-for-byte.
+            const int exact_rocm_decode_splits =
+                rocm::fa2_policy::rocmGQADecodeSplitCapacity(
+                    workspace_heads,
+                    std::max(1, params_.n_kv_heads),
+                    workspace_kv_capacity,
+                    params_.gqa_n_rep);
+            const auto exact_compact_reqs =
+                attention_workspace::requirements({
+                    .compact_query_rows = workspace_partial_rows,
+                    .request_count = workspace_cardinality.request_count,
+                    .local_query_heads = workspace_heads,
+                    .local_kv_heads = std::max(1, params_.n_kv_heads),
+                    .head_dim = workspace_head_dim,
+                    .context_rows = workspace_kv_capacity,
+                    .decode_splits = exact_rocm_decode_splits,
+                    .include_device_params = false,
+                    .include_fp32_kv_conversion = false,
+                });
+            for (auto &buffer : reqs.buffers)
+            {
+                if (const auto *exact = exact_compact_reqs.find(buffer.name))
+                {
+                    buffer.size_bytes = exact->size_bytes;
+                }
+            }
+
             const int device_index =
                 params_.device_id.toKernelDeviceIndex();
             const rocm::fa2_policy::ROCmFA2PhysicalDeviceProperties
@@ -785,6 +869,9 @@ namespace llaminar2
                     .lds_capacity_bytes = properties.lds_capacity_bytes,
                     .requested_axis =
                         params_.execution_policy.prefill_parallel_axis,
+                    .kv_format = nativePrefillKVFormat(),
+                    .visibility = attention::attentionVisibilityPolicy(
+                        params_.causal, params_.window_size, params_.workspace_mask != nullptr),
                 });
             if (!prefill_plan.valid)
             {
@@ -846,6 +933,9 @@ namespace llaminar2
                                 properties.lds_capacity_bytes,
                             .requested_axis = params_.execution_policy
                                                   .prefill_parallel_axis,
+                            .kv_format = nativePrefillKVFormat(),
+                            .visibility = attention::attentionVisibilityPolicy(
+                                params_.causal, params_.window_size, params_.workspace_mask != nullptr),
                         });
             if (family_workspace_plan.valid &&
                 family_workspace_plan.usesContextParallelism())
@@ -1321,10 +1411,10 @@ namespace llaminar2
             return false;
         }
 
-        if (params_.n_heads % params_.n_kv_heads != 0)
+        if (!attention::isValidHeadMapping({params_.n_heads, params_.n_kv_heads,
+                params_.head_start, params_.gqa_n_rep}))
         {
-            LOG_ERROR("[AttentionComputeStage] n_heads (" << params_.n_heads
-                                                          << ") must be divisible by n_kv_heads (" << params_.n_kv_heads << ")");
+            LOG_ERROR("[AttentionComputeStage] Invalid local or original global GQA head mapping");
             return false;
         }
 
@@ -1378,6 +1468,12 @@ namespace llaminar2
             .head_dim = params_.head_dim,
             .kv_capacity = effective_kv_stride,
             .execution_policy = params_.execution_policy,
+            .native_kv_format = nativePrefillKVFormat(),
+            .visibility = attention::attentionVisibilityPolicy(
+                params_.causal, params_.window_size, params_.workspace_mask != nullptr),
+            .visible_kv_heads = params_.n_kv_heads,
+            .head_start = params_.head_start,
+            .replicated_gqa_n_rep = params_.gqa_n_rep,
         };
 
         if (gpu_stage && params_.kv_cache && params_.layer_idx >= 0)
@@ -1412,16 +1508,63 @@ namespace llaminar2
                      */
                     const int query_rows_for_params =
                         dynamicAttentionParamRows(logical_seq_len, effective_kv_len);
-                    if (!kernel->prepareDynamicAttnParamsFromDeviceSequenceState(
-                            device_cached_tokens,
-                            logical_seq_len,
-                            query_rows_for_params,
-                            gpuStream(),
-                            effective_kv_stride,
-                            params_.active_query_rows_device,
-                            prefill_capture,
-                            device_ring_head,
-                            device_ring_capacity))
+                    bool prepared_device_params = false;
+#ifdef HAVE_ROCM
+                    const bool allow_rocm_deferred_direct_count =
+                        params_.device_id.is_rocm() &&
+                        !transform_cached_keys &&
+                        params_.seq_len == 1 &&
+                        logical_seq_len == 1 &&
+                        query_rows_for_params == 1;
+                    if (allow_rocm_deferred_direct_count)
+                    {
+                        if (auto *rocm_attn = dynamic_cast<
+                                rocm::ROCmFlashAttentionKernelT<ActivationPrecision::FP32> *>(kernel))
+                        {
+                            prepared_device_params =
+                                rocm_attn->prepareDynamicAttnParamsFromDeviceSequenceState(
+                                    device_cached_tokens,
+                                    logical_seq_len,
+                                    query_rows_for_params,
+                                    gpuStream(),
+                                    effective_kv_stride,
+                                    params_.active_query_rows_device,
+                                    prefill_capture,
+                                    device_ring_head,
+                                    device_ring_capacity,
+                                    /*allow_deferred_direct_count=*/true);
+                        }
+                        else
+                        {
+                            prepared_device_params =
+                                kernel->prepareDynamicAttnParamsFromDeviceSequenceState(
+                                    device_cached_tokens,
+                                    logical_seq_len,
+                                    query_rows_for_params,
+                                    gpuStream(),
+                                    effective_kv_stride,
+                                    params_.active_query_rows_device,
+                                    prefill_capture,
+                                    device_ring_head,
+                                    device_ring_capacity);
+                        }
+                    }
+                    else
+#endif
+                    {
+                        prepared_device_params =
+                            kernel->prepareDynamicAttnParamsFromDeviceSequenceState(
+                                device_cached_tokens,
+                                logical_seq_len,
+                                query_rows_for_params,
+                                gpuStream(),
+                                effective_kv_stride,
+                                params_.active_query_rows_device,
+                                prefill_capture,
+                                device_ring_head,
+                                device_ring_capacity);
+                    }
+                    if (!prepared_device_params)
                     {
                         LOG_ERROR("[AttentionComputeStage] Failed to derive dynamic attention params from device KV state for layer "
                                   << params_.layer_idx << " on " << params_.device_id.toString());
@@ -1764,6 +1907,18 @@ namespace llaminar2
             params_.seq_len <= attention::kMaxGroupedVerifierAttentionRows &&
             effective_kv_len > params_.seq_len;
         bool success = false;
+        attention::AttentionExecutionPolicy effective_execution_policy = params_.execution_policy;
+        if (params_.kv_cache &&
+            ((effective_K && effective_K->native_type() == TensorType::Q8_1) ||
+             (effective_V && effective_V->native_type() == TensorType::Q8_1)))
+        {
+            effective_execution_policy.q81_hadamard = params_.kv_cache->q81HadamardPolicy();
+            if (!effective_K || effective_K->native_type() != TensorType::Q8_1)
+                effective_execution_policy.q81_hadamard.k_basis = kv_hadamard::KVHadamardBasis::None;
+            if (!effective_V || effective_V->native_type() != TensorType::Q8_1)
+                effective_execution_policy.q81_hadamard.v_basis = kv_hadamard::KVHadamardBasis::None;
+        }
+
         if (cpu_grouped_request_cache)
         {
             LOG_TRACE("[AttentionComputeStage] Using grouped CPU request-cache attention"
@@ -1787,7 +1942,7 @@ namespace llaminar2
                 device_idx,
                 params_.head_start,
                 params_.gqa_n_rep,
-                params_.execution_policy,
+                effective_execution_policy,
                 cpu_grouped_kv_logical_views_.data());
             if (!success)
             {
@@ -1835,7 +1990,8 @@ namespace llaminar2
                 params_.mpi_ctx,
                 device_idx,
                 params_.head_start,
-                params_.gqa_n_rep);
+                params_.gqa_n_rep,
+                effective_execution_policy);
             if (!success)
             {
                 LOG_ERROR("[AttentionComputeStage] Backend lacks grouped device request-cache decode attention"
@@ -1869,7 +2025,7 @@ namespace llaminar2
                 params_.head_start,
                 params_.gqa_n_rep,
                 kv_logical_view,
-                params_.execution_policy);
+                effective_execution_policy);
             if (!success)
             {
                 LOG_ERROR("[AttentionComputeStage] Backend lacks grouped decode-equivalent verifier attention"
@@ -1899,7 +2055,7 @@ namespace llaminar2
                 -1, // local_n_heads (n_heads is already local)
                 -1, // local_n_kv_heads (n_kv_heads is already local)
                 params_.gqa_n_rep,
-                params_.execution_policy,
+                effective_execution_policy,
                 kv_logical_view);
         }
 
@@ -1971,6 +2127,21 @@ namespace llaminar2
         }
     }
 
+    TensorType AttentionComputeStage::nativePrefillKVFormat() const
+    {
+        if (params_.execution_policy.key_cache.transformsOnRead()) return TensorType::FP32;
+        if (params_.kv_cache)
+        {
+            return params_.kv_cache->k_precision() == ActivationPrecision::FP16 &&
+                   params_.kv_cache->v_precision() == ActivationPrecision::FP16
+                ? TensorType::FP16 : TensorType::FP32;
+        }
+        return params_.K && params_.V &&
+               params_.K->native_type() == TensorType::FP16 &&
+               params_.V->native_type() == TensorType::FP16
+            ? TensorType::FP16 : TensorType::FP32;
+    }
+
     IKVCache::DeviceReadStorageKind AttentionComputeStage::deviceCacheReadKind() const
     {
         if (params_.execution_policy.key_cache.transformsOnRead())
@@ -1979,7 +2150,8 @@ namespace llaminar2
         if (params_.batch_size == 1 &&
             (precision == ActivationPrecision::FP16 ||
              precision == ActivationPrecision::BF16 ||
-             precision == ActivationPrecision::FP32))
+             precision == ActivationPrecision::FP32 ||
+             (precision == ActivationPrecision::Q8_1 && params_.seq_len == 1 && params_.device_id.is_gpu())))
             return IKVCache::DeviceReadStorageKind::NativeRing;
         return IKVCache::DeviceReadStorageKind::NativeRequestMajor;
     }

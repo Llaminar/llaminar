@@ -1,10 +1,15 @@
 /**
  * @file Test__ROCmQuantisedGemmSmallM.cpp
  * @brief ROCm small-M arithmetic and persistent fused-workspace regressions.
+ * Concurrent captures retain the exact worker context through native graph teardown.
  *
  * Verifier tests use the public serial decode byte oracle. Fused fixtures
  * declare the same simultaneous projection workspace as production stages;
  * wide M cases also prove that the fixed scratch tile can be reused safely.
+ * Physical-half GDN operands additionally retain serial/verifier/fixed-column
+ * bytes across device-owned active-prefix changes without reading poisoned tails.
+ * Packed half projection coverage also exhausts finite encodings and checks
+ * the original 256-lane FMA tree plus actual compact captured launch geometry.
  */
 
 #include <gtest/gtest.h>
@@ -16,8 +21,14 @@
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "backends/rocm/HIPGraphCapture.h"
+#include "backends/GPUDeviceContextPool.h"
 #include "execution/moe/MoEWorkspaceRequirements.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#include "kernels/common/MoEProjectionNumericalContract.h"
+#include "kernels/rocm/gemm/ROCmNativeQuantisedDecodeDispatchGenerated.inc"
+#include "kernels/rocm/gemm/ROCmFloatingPointGemmKernel.h"
+#include "kernels/common/DeviceHalfMetadataContract.h"
+#include <bit>
 #include "kernels/rocm/moe/ROCmMoEKernel.h"
 #include "loaders/ModelContext.h"
 #include "loaders/ModelContextConfig.h"
@@ -28,7 +39,8 @@
 #include "utils/PerfStatsCollector.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include "../../../utils/GpuPreparedGemmHarness.h"
-#include "../../../utils/NativeVNNIEquivalenceInventory.h"
+#include "../../../utils/OriginalOutputSliceNativeFixture.h"
+#include "../../../utils/NativeQuantisedEquivalenceInventory.h"
 #include "../../../utils/QuantizedVerifierFormats.h"
 #include "../../../utils/ScopedGPUStream.h"
 #include "../../../utils/TestTensorFactory.h"
@@ -64,16 +76,16 @@ extern "C" bool rocmQuantGemm_quantizeActivationsBlockwiseWithSums(
     int rocm_device_id, void *stream,
     int block_size);
 
-extern "C" void rocmGemv_native_vnni_set_tuning_overrides(
+extern "C" void rocmGemv_native_quantised_set_tuning_overrides(
     int kb,
     int target_waves_per_cu);
 
-extern "C" void rocmGemv_native_vnni_reset_tuning_overrides();
+extern "C" void rocmGemv_native_quantised_reset_tuning_overrides();
 
-extern "C" void rocmGemv_native_vnni_set_serial_partition_n(int n);
-extern "C" int rocmGemv_native_vnni_get_serial_partition_n();
+extern "C" void rocmGemv_native_quantised_set_serial_partition_n(int n);
+extern "C" int rocmGemv_native_quantised_get_serial_partition_n();
 
-extern "C" bool rocmGemv_native_vnni_query_serial_m1_config(
+extern "C" bool rocmGemv_native_quantised_query_serial_m1_config(
     uint8_t codebook_id,
     int N,
     int K,
@@ -90,7 +102,7 @@ namespace
     enum class PackedPath
     {
         INT8VNNI,
-        NativeVNNI,
+        NativeQuantised,
     };
 
     using WeightCreator = std::function<std::unique_ptr<TensorBase>(
@@ -107,32 +119,32 @@ namespace
 
 #ifdef HAVE_ROCM
     /**
-     * @brief Apply one trainer-only NativeVNNI launch override for a test scope.
+     * @brief Apply one trainer-only NativeQuantised launch override for a test scope.
      *
      * The ROCm decode trainer evaluates explicit kernel schedules through the
      * same process-wide override API used below.  Always restoring automatic
      * dispatch is important because GoogleTest may continue with another test
      * in the same process after an expectation fails.
      */
-    class ScopedROCmNativeVNNITuningOverride final
+    class ScopedROCmNativeQuantisedTuningOverride final
     {
     public:
         /** Select the explicit K partition and target-wave candidate. */
-        ScopedROCmNativeVNNITuningOverride(int kb, int target_waves_per_cu)
+        ScopedROCmNativeQuantisedTuningOverride(int kb, int target_waves_per_cu)
         {
-            rocmGemv_native_vnni_set_tuning_overrides(kb, target_waves_per_cu);
+            rocmGemv_native_quantised_set_tuning_overrides(kb, target_waves_per_cu);
         }
 
         /** Restore generated production dispatch when the test scope ends. */
-        ~ScopedROCmNativeVNNITuningOverride()
+        ~ScopedROCmNativeQuantisedTuningOverride()
         {
-            rocmGemv_native_vnni_reset_tuning_overrides();
+            rocmGemv_native_quantised_reset_tuning_overrides();
         }
 
-        ScopedROCmNativeVNNITuningOverride(
-            const ScopedROCmNativeVNNITuningOverride &) = delete;
-        ScopedROCmNativeVNNITuningOverride &operator=(
-            const ScopedROCmNativeVNNITuningOverride &) = delete;
+        ScopedROCmNativeQuantisedTuningOverride(
+            const ScopedROCmNativeQuantisedTuningOverride &) = delete;
+        ScopedROCmNativeQuantisedTuningOverride &operator=(
+            const ScopedROCmNativeQuantisedTuningOverride &) = delete;
     };
 
     /**
@@ -178,14 +190,14 @@ namespace
     {
     public:
         explicit ScopedROCmSerialPartitionPolicy(int n)
-            : previous_(rocmGemv_native_vnni_get_serial_partition_n())
+            : previous_(rocmGemv_native_quantised_get_serial_partition_n())
         {
-            rocmGemv_native_vnni_set_serial_partition_n(n);
+            rocmGemv_native_quantised_set_serial_partition_n(n);
         }
 
         ~ScopedROCmSerialPartitionPolicy()
         {
-            rocmGemv_native_vnni_set_serial_partition_n(previous_);
+            rocmGemv_native_quantised_set_serial_partition_n(previous_);
         }
 
         ScopedROCmSerialPartitionPolicy(
@@ -199,9 +211,9 @@ namespace
 #endif
 
     /**
-     * @brief One production-weight representative for each ROCm MoE native-VNNI codegroup.
+     * @brief One production-weight representative for each ROCm MoE native-quantised codegroup.
      *
-     * Grouped MoE verifier prefill dispatches by native-VNNI codebook id, not by
+     * Grouped MoE verifier prefill dispatches by native-quantised codebook id, not by
      * the original GGUF tensor class.  Several GGUF formats collapse to the same
      * codegroup after GPU repack, so this table intentionally keeps exactly one
      * representative per advertised grouped-prefill codebook.  The test below
@@ -471,10 +483,15 @@ namespace
     /**
      * @brief CPU reference for ROCm Q8 blockwise activation quantization.
      *
-     * The ROCm small-M NativeVNNI path uses per-32-value activation scales and
-     * quantized activation sums. This reference mirrors the GPU rounding and
-     * clamp rules so integration tests can catch workgroup/wavefront indexing
-     * errors before they become verifier-row numerical drift.
+     * The ROCm small-M NativeQuantised path uses per-32-value activation scales and
+     * quantized activation sums. This bounded normal-scale fixture independently
+     * rounds the published scale through the existing tensor binary16 converter;
+     * it does not call the device quantizer/scale implementation. Keeping an
+     * unrounded FP32 sidecar here would test a different activation format.
+     * @param input Original finite row-major fixture activations.
+     * @param M Original physical fixture rows. @param K Original source row width.
+     * @param quantized Exact signed output bytes. @param scales Widened half scales.
+     * @param sums Exact sums of the expected output bytes.
      */
     void cpuBlockwiseQuantizeWithSums(
         const std::vector<float> &input,
@@ -500,7 +517,12 @@ namespace
                 for (int k = k_start; k < k_end; ++k)
                     max_abs = std::max(max_abs, std::fabs(input[static_cast<size_t>(row) * K + k]));
 
-                const float scale = (max_abs > 0.0f) ? (max_abs / 127.0f) : 1.0f;
+                // The format publishes RN16(RN32(amax * RN32(1/127))).
+                // This fixture's scales are normal binary16 values; the tensor
+                // converter supplies an independent host RNE implementation.
+                const float unpublished_scale = (max_abs > 0.0f) ? (max_abs * 0x1.020408p-7f) : 1.0f;
+                ASSERT_TRUE(std::isfinite(unpublished_scale) && unpublished_scale>=0x1p-14f && unpublished_scale<=65504.f);
+                const float scale = fp16_to_fp32(fp32_to_fp16(unpublished_scale));
                 const float inv_scale = 1.0f / scale;
                 int32_t sum = 0;
                 for (int k = k_start; k < k_end; ++k)
@@ -581,11 +603,11 @@ namespace
         {
         case PackedPath::INT8VNNI:
             EXPECT_FALSE(packed.int8_data_vnni.empty());
-            EXPECT_TRUE(packed.native_vnni_payload.empty());
+            EXPECT_TRUE(packed.native_quantised_payload.empty());
             break;
-        case PackedPath::NativeVNNI:
-            EXPECT_FALSE(packed.native_vnni_payload.empty());
-            EXPECT_FALSE(packed.native_vnni_scales.empty());
+        case PackedPath::NativeQuantised:
+            EXPECT_FALSE(packed.native_quantised_payload.empty());
+            EXPECT_FALSE(packed.native_quantised_scales.empty());
             EXPECT_TRUE(packed.int8_data_vnni.empty());
             break;
         }
@@ -607,7 +629,7 @@ namespace
      * but low-entropy sign/high-bit fields.  That is fine for constructor smoke
      * tests, but it is too weak for the MoE grouped verifier sweep: we need every
      * codebook representative to drive nonzero gate, up, and down work through the
-     * native-VNNI repack and decode kernels.  This local fixture mirrors the ROCm
+     * native-quantised repack and decode kernels.  This local fixture mirrors the ROCm
      * repack test pattern with bounded scales so the regression remains focused on
      * grouped decode equivalence rather than on global test-data policy.
      */
@@ -709,7 +731,7 @@ namespace
     }
 
     /**
-     * @brief ROCm grouped-MoE NativeVNNI codegroups that claim verifier prefill support.
+     * @brief ROCm grouped-MoE NativeQuantised codegroups that claim verifier prefill support.
      *
      * Keep this table aligned with `groupedDecodeSupportsCodebook()` in
      * `ROCmMoEKernel.cpp` and the `LAUNCH_*_IF_PRESENT` macros in
@@ -722,7 +744,7 @@ namespace
         return {
             {"Q4_0", 0, [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
              { return TestTensorFactory::createQ4_0Random(shape, seed); }},
-            {"IQ4_XS", 4, [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
+            {"IQ4_XS", kNativeQuantisedIQ4XSSourceScaleCodebook, [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
              { return createBoundedIQ4XSForGroupedMoE(shape, seed); }},
             {"Q4_K", 5, [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
              { return TestTensorFactory::createQ4_KRandom(shape, seed); }},
@@ -750,6 +772,8 @@ namespace
              { return TestTensorFactory::createIQ1_SRandom(shape, seed); }},
             {"IQ1_M", 17, [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
              { return TestTensorFactory::createIQ1_MRandom(shape, seed); }},
+            {"MXFP4", llaminar2::kNativeQuantisedMXFP4Codebook, [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
+             { return TestTensorFactory::createMXFP4Random(shape, seed); }},
             {"Q8_0", 19, [](const std::vector<size_t> &shape, uint32_t seed) -> std::unique_ptr<TensorBase>
              { return TestTensorFactory::createQ8_0Random(shape, seed); }},
         };
@@ -923,15 +947,15 @@ namespace
                                                            ModelContextId{970000 + static_cast<uint64_t>(seed)}));
 
             auto *kernel = prepared_weights.back().kernel;
-            DeviceNativeVNNIMatrixDesc desc{};
-            const bool exported = kernel->exportNativeVNNIMatrixDesc(desc);
+            DeviceNativeQuantisedMatrixDesc desc{};
+            const bool exported = kernel->exportNativeQuantisedMatrixDesc(desc);
             EXPECT_TRUE(exported) << gateup_format.label << "/" << down_format.label << " descriptor export for "
                                   << role;
             if (!exported)
                 return nullptr;
             EXPECT_EQ(desc.codebook_id, codegroup.codebook_id)
                 << gateup_format.label << "/" << down_format.label
-                << " must exercise the intended native-VNNI codegroup for " << role;
+                << " must exercise the intended native-quantised codegroup for " << role;
             if (desc.codebook_id != codegroup.codebook_id)
                 return nullptr;
             return kernel;
@@ -958,15 +982,15 @@ namespace
             ASSERT_NE(experts[static_cast<size_t>(expert)].down, nullptr);
         }
 
-        std::vector<DeviceNativeVNNIMatrixDesc> gate_descs(num_experts);
-        std::vector<DeviceNativeVNNIMatrixDesc> up_descs(num_experts);
-        std::vector<DeviceNativeVNNIMatrixDesc> down_descs(num_experts);
+        std::vector<DeviceNativeQuantisedMatrixDesc> gate_descs(num_experts);
+        std::vector<DeviceNativeQuantisedMatrixDesc> up_descs(num_experts);
+        std::vector<DeviceNativeQuantisedMatrixDesc> down_descs(num_experts);
         for (int expert = 0; expert < num_experts; ++expert)
         {
             const auto &triplet = experts[static_cast<size_t>(expert)];
-            ASSERT_TRUE(triplet.gate->exportNativeVNNIMatrixDesc(gate_descs[static_cast<size_t>(expert)]));
-            ASSERT_TRUE(triplet.up->exportNativeVNNIMatrixDesc(up_descs[static_cast<size_t>(expert)]));
-            ASSERT_TRUE(triplet.down->exportNativeVNNIMatrixDesc(down_descs[static_cast<size_t>(expert)]));
+            ASSERT_TRUE(triplet.gate->exportNativeQuantisedMatrixDesc(gate_descs[static_cast<size_t>(expert)]));
+            ASSERT_TRUE(triplet.up->exportNativeQuantisedMatrixDesc(up_descs[static_cast<size_t>(expert)]));
+            ASSERT_TRUE(triplet.down->exportNativeQuantisedMatrixDesc(down_descs[static_cast<size_t>(expert)]));
         }
 
         const int gateup_table = moe_kernel.uploadGroupedExpertGateUpDescriptorTables(
@@ -1181,7 +1205,7 @@ namespace
     /**
      * @brief Prove grouped verifier GEMV is equivalent to serial decode GEMV.
      *
-     * This intentionally compares ROCm NativeVNNI grouped runtime-M output
+     * This intentionally compares ROCm NativeQuantised grouped runtime-M output
      * against independent M=1 executions using the same packed weights. It does not use
      * a dequantized FP32 reference, because Phase 9.8 needs the grouped verifier
      * path to publish exactly the state/logits serial decode would have produced
@@ -2260,6 +2284,11 @@ namespace
         std::unique_ptr<HIPGraphCapture> captured_graph;
         if (graph_capture)
         {
+            // Uploads are graph-external producers even on the same stream.
+            // Join both exact original events before capture, matching the
+            // production executor and this fixture's GEMM-stage boundary.
+            ASSERT_NO_THROW(TransferEngine::requireDeviceInput(gate.get(),DeviceId::rocm(0),stream));
+            ASSERT_NO_THROW(TransferEngine::requireDeviceInput(up.get(),DeviceId::rocm(0),stream));
             captured_graph = std::make_unique<HIPGraphCapture>(stream, 0);
             ScopedBackendGraphCapture capture_transaction(
                 *captured_graph,
@@ -2444,7 +2473,11 @@ namespace
         v_kernel.setGPUStream(stream);
 #endif
 
-        auto q_workspace = bindWorkspace(q_kernel, M, Nq, K);
+        // This operation launches three projections concurrently. Declare the
+        // exact fused partial bank through the same typed production contract
+        // used by the strict serial-row companion, rather than scalar scratch.
+        const std::array<int,3> fused_columns{Nq,Nk,Nv};
+        auto q_workspace = bindWorkspace(q_kernel, M, Nq, K, fused_columns);
         auto k_workspace = bindWorkspace(k_kernel, M, Nk, K);
         auto v_workspace = bindWorkspace(v_kernel, M, Nv, K);
         ASSERT_NE(q_workspace, nullptr);
@@ -2858,13 +2891,13 @@ namespace
         };
 
 #ifdef HAVE_ROCM
-        std::unique_ptr<HIPGraphCapture> captured_graph;
+        std::unique_ptr<IGPUGraphCapture> captured_graph;
         if (graph_capture)
         {
             ASSERT_TRUE(launch_fused_group());
             ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
-            captured_graph = std::make_unique<HIPGraphCapture>(stream, 0);
+            captured_graph = GPUDeviceContextPool::instance().retainAMDContext(0)->createGraphCapture(stream);
             ScopedBackendGraphCapture capture_transaction(
                 *captured_graph,
                 "runFusedQKVSmallMMatchesSeparate");
@@ -3015,13 +3048,13 @@ namespace
         }
 
 #ifdef HAVE_ROCM
-        std::unique_ptr<HIPGraphCapture> captured_graph;
+        std::unique_ptr<IGPUGraphCapture> captured_graph;
         if (graph_capture)
         {
             ASSERT_TRUE(kernels.front()->multiply_fused_tensor(input.get(), projections, M, K));
             ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
-            captured_graph = std::make_unique<HIPGraphCapture>(stream, 0);
+            captured_graph = GPUDeviceContextPool::instance().retainAMDContext(0)->createGraphCapture(stream);
             ScopedBackendGraphCapture capture_transaction(
                 *captured_graph,
                 "runFusedProjectionGroupSmallMMatchesReference");
@@ -3119,7 +3152,7 @@ namespace
             weights.push_back(createWeights[i]({static_cast<size_t>(Ns[i]), static_cast<size_t>(K)},
                                                static_cast<uint32_t>(700 + i)));
             ASSERT_TRUE(packWeightsToROCm(weights.back().get(), packed[i]));
-            expectPackedPath(packed[i], PackedPath::NativeVNNI);
+            expectPackedPath(packed[i], PackedPath::NativeQuantised);
             kernels.push_back(std::make_unique<ROCmQuantisedGemmKernel>(&packed[i], 0));
 #ifdef HAVE_ROCM
             kernels.back()->setGPUStream(stream);
@@ -3191,10 +3224,10 @@ namespace
         };
 
 #ifdef HAVE_ROCM
-        std::unique_ptr<HIPGraphCapture> captured_graph;
+        std::unique_ptr<IGPUGraphCapture> captured_graph;
         if (graph_capture)
         {
-            captured_graph = std::make_unique<HIPGraphCapture>(stream, 0);
+            captured_graph = GPUDeviceContextPool::instance().retainAMDContext(0)->createGraphCapture(stream);
             ScopedBackendGraphCapture capture_transaction(
                 *captured_graph,
                 "runMixedProjectionGroupSmallMMatchesSeparate");
@@ -3279,7 +3312,7 @@ namespace
             weights.push_back(createWeights[i]({static_cast<size_t>(Ns[i]), static_cast<size_t>(K)},
                                                static_cast<uint32_t>(8100 + i)));
             ASSERT_TRUE(packWeightsToROCm(weights.back().get(), packed[i]));
-            expectPackedPath(packed[i], PackedPath::NativeVNNI);
+            expectPackedPath(packed[i], PackedPath::NativeQuantised);
             kernels.push_back(std::make_unique<ROCmQuantisedGemmKernel>(&packed[i], 0));
 #ifdef HAVE_ROCM
             kernels.back()->setGPUStream(stream);
@@ -3449,7 +3482,7 @@ namespace
                 static_cast<uint32_t>(12100 + projection)));
             ASSERT_TRUE(packWeightsToROCm(
                 weights.back().get(), packed[projection]));
-            expectPackedPath(packed[projection], PackedPath::NativeVNNI);
+            expectPackedPath(packed[projection], PackedPath::NativeQuantised);
             kernels.push_back(std::make_unique<ROCmQuantisedGemmKernel>(
                 &packed[projection], 0));
 #ifdef HAVE_ROCM
@@ -3590,7 +3623,7 @@ namespace
 
         ROCmPackedWeights packed;
         ASSERT_TRUE(packWeightsToROCm(weights.get(), packed));
-        expectPackedPath(packed, PackedPath::NativeVNNI);
+        expectPackedPath(packed, PackedPath::NativeQuantised);
 
         hipStream_t stream = nullptr;
         ASSERT_EQ(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), hipSuccess);
@@ -3660,7 +3693,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ80M2MatchesReference)
 }
 
 /**
- * @test Prove ROCm NativeVNNI active rows are byte-invariant for the complete
+ * @test Prove ROCm NativeQuantised active rows are byte-invariant for the complete
  * finite M-totality witness inventory and every quantized format.
  *
  * This is the ROCm half of the cross-backend graph-bucket contract. The shared
@@ -3680,7 +3713,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ80M2MatchesReference)
  * the test sensitive to device arithmetic without making setup dominate the
  * integration gate.
  */
-TEST(Test__ROCmQuantisedGemmSmallM, NativeVNNIPrefillActiveRowsAllFormatsByteExactAcrossMAndBuckets)
+TEST(Test__ROCmQuantisedGemmSmallM, NativeQuantisedPrefillActiveRowsAllFormatsByteExactAcrossMAndBuckets)
 {
     if (!hasROCmDevice())
         GTEST_SKIP() << "No ROCm device available";
@@ -3690,7 +3723,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, NativeVNNIPrefillActiveRowsAllFormatsByteExa
     uint64_t geometry_index = 0;
 
     for (const auto &geometry :
-         nativeVNNIPrefillAllFormatGeometryEquivalenceCases())
+         nativeQuantisedPrefillAllFormatGeometryEquivalenceCases())
     {
         SCOPED_TRACE(geometry.label);
         ASSERT_FALSE(geometry.row_cases.empty());
@@ -3859,7 +3892,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, NativeVNNIPrefillActiveRowsAllFormatsByteExa
                 ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
                 expectBitwiseFP32RowsEqual(
-                    std::string("ROCm NativeVNNI active rows format=") +
+                    std::string("ROCm NativeQuantised active rows format=") +
                         format.label + " active M=" +
                         std::to_string(test_case.active_rows) +
                         " bucket M=" +
@@ -3869,7 +3902,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, NativeVNNIPrefillActiveRowsAllFormatsByteExa
                     active_values,
                     static_cast<size_t>(N));
                 expectBitwiseFP32RowsEqual(
-                    std::string("ROCm NativeVNNI exact M versus serial rows format=") +
+                    std::string("ROCm NativeQuantised exact M versus serial rows format=") +
                         format.label + " active M=" +
                         std::to_string(test_case.active_rows),
                     exact_host.data(),
@@ -3877,7 +3910,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, NativeVNNIPrefillActiveRowsAllFormatsByteExa
                     active_values,
                     static_cast<size_t>(N));
                 expectBitwiseFP32RowsEqual(
-                    std::string("ROCm NativeVNNI bucket active rows versus serial M=1 format=") +
+                    std::string("ROCm NativeQuantised bucket active rows versus serial M=1 format=") +
                         format.label + " active M=" +
                         std::to_string(test_case.active_rows),
                     bucket_host.data(),
@@ -3984,10 +4017,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, ProductionPreparedAllQuantizedFormatsRuntime
     uint64_t grouped_calls = 0;
     uint64_t canonical_raw_int8_calls = 0;
     for (const auto &record : PerfStatsCollector::snapshot(
-             {"kernel.rocm_native_vnni_small_m_calls"}))
+             {"kernel.rocm_native_quantised_small_m_calls"}))
     {
         if (record.domain != "kernel" ||
-            record.name != "rocm_native_vnni_small_m_calls" ||
+            record.name != "rocm_native_quantised_small_m_calls" ||
             record.kind != PerfStatRecord::Kind::Counter)
         {
             continue;
@@ -4008,7 +4041,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, ProductionPreparedAllQuantizedFormatsRuntime
         << "Every canonical quantized format and certified runtime M must execute "
            "one economical ROCm grouped small-M kernel\n"
         << PerfStatsCollector::summaryString(
-               {"kernel.rocm_native_vnni_small_m_calls"}, 100);
+               {"kernel.rocm_native_quantised_small_m_calls"}, 100);
     EXPECT_EQ(
         canonical_raw_int8_calls,
         3u * kGroupedVerifierRuntimeRows.size())
@@ -4032,9 +4065,9 @@ TEST(Test__ROCmQuantisedGemmSmallM, ProductionSerialM1RouteTelemetryMatchesResol
         GTEST_SKIP() << "No ROCm device available";
 
     ScopedEnv enable_stats("LLAMINAR_PERF_STATS_JSON", "1");
-    ScopedEnv automatic_kb("LLAMINAR_ROCM_NVNNI_GEMV_KB", "-1");
-    ScopedEnv automatic_waves("LLAMINAR_ROCM_NVNNI_GEMV_TARGET_WAVES", "-1");
-    rocmGemv_native_vnni_reset_tuning_overrides();
+    ScopedEnv automatic_kb("LLAMINAR_ROCM_NATIVE_QUANTISED_GEMV_KB", "-1");
+    ScopedEnv automatic_waves("LLAMINAR_ROCM_NATIVE_QUANTISED_GEMV_TARGET_WAVES", "-1");
+    rocmGemv_native_quantised_reset_tuning_overrides();
     PerfStatsCollector::reset();
 
     constexpr uint8_t Q8_CODEBOOK = 19;
@@ -4043,7 +4076,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, ProductionSerialM1RouteTelemetryMatchesResol
     constexpr int K = 2048;
     int expected_kb = 0;
     int expected_target_waves = 0;
-    ASSERT_TRUE(rocmGemv_native_vnni_query_serial_m1_config(
+    ASSERT_TRUE(rocmGemv_native_quantised_query_serial_m1_config(
         Q8_CODEBOOK,
         N,
         K,
@@ -4060,10 +4093,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, ProductionSerialM1RouteTelemetryMatchesResol
 
     uint64_t matching_serial_launches = 0;
     for (const auto &record : PerfStatsCollector::snapshot(
-             {"kernel.rocm_native_vnni_small_m_launch"}))
+             {"kernel.rocm_native_quantised_small_m_launch"}))
     {
         if (record.domain != "kernel" ||
-            record.name != "rocm_native_vnni_small_m_launch" ||
+            record.name != "rocm_native_quantised_small_m_launch" ||
             record.kind != PerfStatRecord::Kind::Counter ||
             record.tags.count("m") == 0 ||
             record.tags.at("m") != "1" ||
@@ -4090,7 +4123,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, ProductionSerialM1RouteTelemetryMatchesResol
         << "Each independent production M=1 oracle row must publish the exact "
            "serial resolver route\n"
         << PerfStatsCollector::summaryString(
-               {"kernel.rocm_native_vnni_small_m_launch"}, 20);
+               {"kernel.rocm_native_quantised_small_m_launch"}, 20);
 
     PerfStatsCollector::reset();
 }
@@ -4114,7 +4147,7 @@ TEST(Test__ROCmQuantisedGemmSmallM,
 
     int serial_kb = 0;
     int serial_waves = 0;
-    ASSERT_TRUE(rocmGemv_native_vnni_query_serial_m1_config(
+    ASSERT_TRUE(rocmGemv_native_quantised_query_serial_m1_config(
         IQ3_S_CODEBOOK,
         SERIAL_PARTITION_N,
         K,
@@ -4126,7 +4159,7 @@ TEST(Test__ROCmQuantisedGemmSmallM,
     {
         ScopedROCmSerialPartitionPolicy serial_partition_scope(
             SERIAL_PARTITION_N);
-        ASSERT_TRUE(rocmGemv_native_vnni_query_serial_m1_config(
+        ASSERT_TRUE(rocmGemv_native_quantised_query_serial_m1_config(
             IQ3_S_CODEBOOK,
             FULL_N,
             K,
@@ -4136,28 +4169,36 @@ TEST(Test__ROCmQuantisedGemmSmallM,
 
     EXPECT_EQ(mirrored_kb, serial_kb);
     EXPECT_EQ(mirrored_waves, serial_waves);
-    EXPECT_EQ(rocmGemv_native_vnni_get_serial_partition_n(), 0);
+    EXPECT_EQ(rocmGemv_native_quantised_get_serial_partition_n(), 0);
 }
 
 /**
- * @test The serial-partition scope overrides a genuinely distinct policy key.
+ * @test Mirrored public queries retain canonical partitions despite distinct generated requests.
  *
- * This companion uses the Qwen3.6 dense hidden width, where the generated
- * table currently distinguishes full- and half-vocabulary geometry.  It proves
- * that the scope changes selector lookup rather than merely restoring a
- * thread-local integer after an otherwise identical production selection.
+ * Use a raw generated N-boundary witness, then require the public serial
+ * selector to retain the code-owned ordered K tree for both widths. The
+ * learned requested KB may differ, but it cannot replace that arithmetic
+ * identity. The scope still publishes/restores the exact serial lookup width.
  */
 TEST(Test__ROCmQuantisedGemmSmallM,
-     MirroredLMHeadSerialPartitionOverridesDistinctGeneratedPolicy)
+     MirroredLMHeadRetainsCanonicalPartitionsForDistinctGeneratedPolicies)
 {
     constexpr uint8_t IQ3_S_CODEBOOK = 11;
     constexpr int FULL_N = 248320;
     constexpr int SERIAL_PARTITION_N = 124160;
-    constexpr int K = 5120;
+    constexpr int K = 10240;
+    llaminar2::rocm::generated::ROCmNativeQuantisedDecodeDispatchConfig raw_serial{},raw_full{};
+    ASSERT_TRUE(llaminar2::rocm::generated::selectROCmNativeQuantisedDecodeGenerated(IQ3_S_CODEBOOK,1,SERIAL_PARTITION_N,K,raw_serial));
+    ASSERT_TRUE(llaminar2::rocm::generated::selectROCmNativeQuantisedDecodeGenerated(IQ3_S_CODEBOOK,1,FULL_N,K,raw_full));
+    ASSERT_TRUE(raw_serial.kb!=raw_full.kb || raw_serial.target_waves_per_cu!=raw_full.target_waves_per_cu)
+        << "The raw generated-policy witness must remain distinct before canonical arithmetic admission";
+    ASSERT_TRUE(MoEProjectionNumericalContract::ownsOrderedKPartitionTree(IQ3_S_CODEBOOK));
+    constexpr int canonical_kb=MoEProjectionNumericalContract::orderedKPartitionsForWidth(K);
+    static_assert(canonical_kb>0);
 
     int serial_kb = 0;
     int serial_waves = 0;
-    ASSERT_TRUE(rocmGemv_native_vnni_query_serial_m1_config(
+    ASSERT_TRUE(rocmGemv_native_quantised_query_serial_m1_config(
         IQ3_S_CODEBOOK,
         SERIAL_PARTITION_N,
         K,
@@ -4166,24 +4207,24 @@ TEST(Test__ROCmQuantisedGemmSmallM,
 
     int unconstrained_kb = 0;
     int unconstrained_waves = 0;
-    ASSERT_TRUE(rocmGemv_native_vnni_query_serial_m1_config(
+    ASSERT_TRUE(rocmGemv_native_quantised_query_serial_m1_config(
         IQ3_S_CODEBOOK,
         FULL_N,
         K,
         &unconstrained_kb,
         &unconstrained_waves));
-    ASSERT_TRUE(
-        unconstrained_kb != serial_kb ||
-        unconstrained_waves != serial_waves)
-        << "The distinct-policy sentinel must be updated when generated "
-           "dispatch converges for this geometry";
+    EXPECT_EQ(serial_kb,canonical_kb);
+    EXPECT_EQ(unconstrained_kb,canonical_kb);
+    EXPECT_EQ(serial_waves,raw_serial.target_waves_per_cu);
+    EXPECT_EQ(unconstrained_waves,raw_full.target_waves_per_cu);
 
     int mirrored_kb = 0;
     int mirrored_waves = 0;
     {
         ScopedROCmSerialPartitionPolicy serial_partition_scope(
             SERIAL_PARTITION_N);
-        ASSERT_TRUE(rocmGemv_native_vnni_query_serial_m1_config(
+        EXPECT_EQ(rocmGemv_native_quantised_get_serial_partition_n(),SERIAL_PARTITION_N);
+        ASSERT_TRUE(rocmGemv_native_quantised_query_serial_m1_config(
             IQ3_S_CODEBOOK,
             FULL_N,
             K,
@@ -4191,9 +4232,10 @@ TEST(Test__ROCmQuantisedGemmSmallM,
             &mirrored_waves));
     }
 
+    EXPECT_EQ(mirrored_kb,canonical_kb);
     EXPECT_EQ(mirrored_kb, serial_kb);
     EXPECT_EQ(mirrored_waves, serial_waves);
-    EXPECT_EQ(rocmGemv_native_vnni_get_serial_partition_n(), 0);
+    EXPECT_EQ(rocmGemv_native_quantised_get_serial_partition_n(), 0);
 }
 
 /**
@@ -4221,7 +4263,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, ExplicitIQGridTrainerCandidateControlsLDSRou
     constexpr int K = 6144;
     constexpr int FORCED_KB = 3;
     constexpr int FORCED_TARGET_WAVES = 12;
-    ScopedROCmNativeVNNITuningOverride tuning(
+    ScopedROCmNativeQuantisedTuningOverride tuning(
         FORCED_KB,
         FORCED_TARGET_WAVES);
 
@@ -4231,7 +4273,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, ExplicitIQGridTrainerCandidateControlsLDSRou
     auto prepared = makeGpuPreparedGemm(
         weights.get(),
         DeviceId::rocm(0),
-        "test.rocm.native_vnni.iq_lds_explicit_candidate",
+        "test.rocm.native_quantised.iq_lds_explicit_candidate",
         ModelContextId{7319});
     auto *kernel = dynamic_cast<ROCmQuantisedGemmKernel *>(prepared.kernel);
     ASSERT_NE(kernel, nullptr);
@@ -4261,10 +4303,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, ExplicitIQGridTrainerCandidateControlsLDSRou
 
     uint64_t matching_launches = 0;
     for (const auto &record : PerfStatsCollector::snapshot(
-             {"kernel.rocm_native_vnni_small_m_launch"}))
+             {"kernel.rocm_native_quantised_small_m_launch"}))
     {
         if (record.domain != "kernel" ||
-            record.name != "rocm_native_vnni_small_m_launch" ||
+            record.name != "rocm_native_quantised_small_m_launch" ||
             record.kind != PerfStatRecord::Kind::Counter ||
             record.tags.at("m") != std::to_string(M) ||
             record.tags.at("n") != std::to_string(N) ||
@@ -4287,7 +4329,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, ExplicitIQGridTrainerCandidateControlsLDSRou
     EXPECT_EQ(matching_launches, 1u)
         << "The explicit IQ2_S candidate must produce one observable LDS launch\n"
         << PerfStatsCollector::summaryString(
-               {"kernel.rocm_native_vnni_small_m_launch"}, 20);
+               {"kernel.rocm_native_quantised_small_m_launch"}, 20);
 
     TransferEngine::publishDeviceWrite(output, DeviceId::rocm(0), stream);
     EXPECT_GT(l2Norm(output->data(), output->numel()), 1.0e-7)
@@ -4308,11 +4350,11 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ4KM2MatchesReference)
     const int N = 896;
     const int K = 1024;
     runDispatchSmallMMatchesReference(
-        "Q4_K native-VNNI",
+        "Q4_K native-quantised",
         2,
         N,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.985f);
@@ -4326,14 +4368,14 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ4KGroupedVerifierRowsMatchSerialDec
     /*
      * Qwen3.6 attention output projection shape. This catches grouped verifier
      * drift that loose FP32-reference checks can miss: grouped runtime-M must agree
-     * with the same packed ROCm native-VNNI path replayed one row at a time.
+     * with the same packed ROCm native-quantised path replayed one row at a time.
      */
     constexpr int N = 5120;
     constexpr int K = 5120;
     for (const int M : kGroupedVerifierBoundaryRows)
     {
         runGroupedSmallMMatchesSerialRows(
-            "Q4_K native-VNNI Qwen3.6 attention Wo",
+            "Q4_K native-quantised Qwen3.6 attention Wo",
             M,
             N,
             K,
@@ -4357,7 +4399,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ5KGroupedVerifierRowsMatchSerialDec
     for (const int M : kGroupedVerifierBoundaryRows)
     {
         runGroupedSmallMMatchesSerialRows(
-            "Q5_K native-VNNI Qwen3.6 GDN output",
+            "Q5_K native-quantised Qwen3.6 GDN output",
             M,
             N,
             K,
@@ -4374,14 +4416,14 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ6KGroupedVerifierRowsMatchSerialDec
     /*
      * Qwen3.6's LM head is Q6_K with K=d_model.  The production vocab dimension
      * is intentionally huge, so this regression keeps N bounded while still
-     * exercising the Q6_K grouped runtime-M NativeVNNI route with the real K.
+     * exercising the Q6_K grouped runtime-M NativeQuantised route with the real K.
      */
     constexpr int N = 16384;
     constexpr int K = 5120;
     for (const int M : kGroupedVerifierBoundaryRows)
     {
         runGroupedSmallMMatchesSerialRows(
-            "Q6_K native-VNNI Qwen3.6 LM-head-like",
+            "Q6_K native-quantised Qwen3.6 LM-head-like",
             M,
             N,
             K,
@@ -4432,7 +4474,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, LocalTPWoFloatingPointFormatsGroupedVerifier
 
     /*
      * Floating-point prepared GEMM goes through rocBLAS/hipBLAS-style kernels
-     * rather than the native-VNNI quantized dispatch.  Keep it in the same
+     * rather than the native-quantised quantized dispatch.  Keep it in the same
      * LocalTP reconstruction gate so FP32, FP16, and BF16 verifier rows cannot
      * silently drift from serial decode when models use floating-point weights.
      */
@@ -4517,7 +4559,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, ReplicatedWoFloatingPointFormatsGroupedVerif
 /**
  * @test Prove every floating ROCm projection format uses grouped verifier math.
  *
- * FP32, FP16, and BF16 weights do not enter the NativeVNNI codebook kernels.
+ * FP32, FP16, and BF16 weights do not enter the NativeQuantised codebook kernels.
  * They are uploaded through the production RAW_FP weight path and dispatched to
  * the ROCm floating GEMM implementation.  The verifier API must still execute
  * both projections as one economical device-resident group and preserve the
@@ -5442,7 +5484,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchNativeSmallMAllCodebooksMatchReferen
                 K,
                 isInt8VnniFormat(format.tensor_type)
                     ? PackedPath::INT8VNNI
-                    : PackedPath::NativeVNNI,
+                    : PackedPath::NativeQuantised,
                 format.create,
                 format.min_cosine);
         }
@@ -5459,21 +5501,21 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchPlainAsymmetricNativeSmallMUsesFresh
     for (int M : {2, 4})
     {
         runDispatchSmallMMatchesReference(
-            "Q4_1 native-VNNI asymmetric min correction",
+            "Q4_1 native-quantised asymmetric min correction",
             M,
             N,
             K,
-            PackedPath::NativeVNNI,
+            PackedPath::NativeQuantised,
             [](const std::vector<size_t> &shape, uint32_t seed)
             { return TestTensorFactory::createQ4_1Random(shape, seed); },
             0.985f);
 
         runDispatchSmallMMatchesReference(
-            "Q5_1 native-VNNI asymmetric min correction",
+            "Q5_1 native-quantised asymmetric min correction",
             M,
             N,
             K,
-            PackedPath::NativeVNNI,
+            PackedPath::NativeQuantised,
             [](const std::vector<size_t> &shape, uint32_t seed)
             { return TestTensorFactory::createQ5_1Random(shape, seed); },
             0.985f);
@@ -5496,9 +5538,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, BlockwiseQuantizeWithSumsUsesWaveLocalShuffl
     const size_t block_count = static_cast<size_t>(M) * static_cast<size_t>(blocks_per_row);
 
     /*
-     * This fixture fills all eight logical 32-thread groups in one v2
-     * quantizer workgroup. The last six groups live in later wave64 wavefronts,
-     * which used to expose the block-global shuffle-source bug.
+     * Distinct signed inputs cover eight 32-value blocks through the actual
+     * sums-producing entrypoint. Its current small-M V4 schedule owns one block
+     * per 32-thread CTA; the original V2 fixture used eight groups in one CTA.
+     * Exact bytes/scales/sums remain the public contract across those schedules.
      */
     std::vector<float> input(value_count);
     for (int row = 0; row < M; ++row)
@@ -5520,6 +5563,11 @@ TEST(Test__ROCmQuantisedGemmSmallM, BlockwiseQuantizeWithSumsUsesWaveLocalShuffl
     std::vector<float> expected_scales;
     std::vector<int32_t> expected_sums;
     cpuBlockwiseQuantizeWithSums(input, M, K, expected_q, expected_scales, expected_sums);
+    // Independent authored witness: amax 2.125 publishes half 0x2449, so -2 maps
+    // to -119. The old unrounded FP32 scale incorrectly predicted -120.
+    ASSERT_EQ(std::bit_cast<std::uint32_t>(expected_scales.front()),UINT32_C(0x3c892000));
+    ASSERT_EQ(expected_q.at(15),-119);
+    ASSERT_EQ(expected_sums.front(),8);
 
     hipStream_t stream = nullptr;
     ASSERT_EQ(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), hipSuccess);
@@ -5578,6 +5626,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, BlockwiseQuantizeWithSumsUsesWaveLocalShuffl
               hipSuccess);
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
+    ASSERT_EQ(std::bit_cast<std::uint32_t>(actual_scales.front()),UINT32_C(0x3c892000));
     for (size_t i = 0; i < value_count; ++i)
         ASSERT_EQ(actual_q[i], expected_q[i]) << "quantized byte mismatch at element " << i;
     for (size_t i = 0; i < block_count; ++i)
@@ -5606,23 +5655,23 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ4KRuntimeM16RecordsNativeRouteCount
 
     const int N = 896;
     const int K = 1024;
-    constexpr int M = kDefaultNativeVNNIVerifierRowCapacity;
+    constexpr int M = kDefaultNativeQuantisedVerifierRowCapacity;
     runGroupedSmallMMatchesSerialRows(
-        "Q4_K native-VNNI counter",
+        "Q4_K native-quantised counter",
         M,
         N,
         K,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); });
 
-    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_vnni_small_m_calls"});
+    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_quantised_small_m_calls"});
     auto route_record = std::find_if(
         records.begin(),
         records.end(),
         [M](const PerfStatRecord &record)
         {
             return record.domain == "kernel" &&
-                   record.name == "rocm_native_vnni_small_m_calls" &&
+                   record.name == "rocm_native_quantised_small_m_calls" &&
                    record.kind == PerfStatRecord::Kind::Counter &&
                    record.tags.count("m") != 0 &&
                    record.tags.at("m") == std::to_string(M);
@@ -5651,21 +5700,21 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ5KSmallMRecordsNativeRouteCounter)
     const int N = 512;
     const int K = 1024;
     runGroupedSmallMMatchesSerialRows(
-        "Q5_K native-VNNI small-M counter",
+        "Q5_K native-quantised small-M counter",
         M,
         N,
         K,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ5_KRandom(shape, seed); });
 
-    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_vnni_small_m_calls"});
+    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_quantised_small_m_calls"});
     auto route_record = std::find_if(
         records.begin(),
         records.end(),
         [M, N, K](const PerfStatRecord &record)
         {
             return record.domain == "kernel" &&
-                   record.name == "rocm_native_vnni_small_m_calls" &&
+                   record.name == "rocm_native_quantised_small_m_calls" &&
                    record.kind == PerfStatRecord::Kind::Counter &&
                    record.tags.count("m") != 0 &&
                    record.tags.at("m") == std::to_string(M) &&
@@ -5696,24 +5745,24 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedSwiGLUDownQ4KM2RecordsNativeRouteCounte
     const int N = 512;
     const int K = 1024;
     runFusedSwiGLUDownSmallMMatchesSerialRows(
-        "Q4_K native-VNNI fused SwiGLU down counter",
+        "Q4_K native-quantised fused SwiGLU down counter",
         M,
         N,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         true,
         1);
 
-    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_vnni_small_m_calls"});
+    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_quantised_small_m_calls"});
     auto route_record = std::find_if(
         records.begin(),
         records.end(),
         [M, N, K](const PerfStatRecord &record)
         {
             return record.domain == "kernel" &&
-                   record.name == "rocm_native_vnni_small_m_calls" &&
+                   record.name == "rocm_native_quantised_small_m_calls" &&
                    record.kind == PerfStatRecord::Kind::Counter &&
                    record.tags.count("source") != 0 &&
                    record.tags.at("source") == "fused_swiglu" &&
@@ -5746,24 +5795,24 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedSwiGLUDownQ5KM4RecordsNativeRouteCounte
     const int N = 512;
     const int K = 1024;
     runFusedSwiGLUDownSmallMMatchesSerialRows(
-        "Q5_K native-VNNI fused SwiGLU down counter",
+        "Q5_K native-quantised fused SwiGLU down counter",
         M,
         N,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ5_KRandom(shape, seed); },
         true,
         1);
 
-    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_vnni_small_m_calls"});
+    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_quantised_small_m_calls"});
     auto route_record = std::find_if(
         records.begin(),
         records.end(),
         [M, N, K](const PerfStatRecord &record)
         {
             return record.domain == "kernel" &&
-                   record.name == "rocm_native_vnni_small_m_calls" &&
+                   record.name == "rocm_native_quantised_small_m_calls" &&
                    record.kind == PerfStatRecord::Kind::Counter &&
                    record.tags.count("source") != 0 &&
                    record.tags.at("source") == "fused_swiglu" &&
@@ -5796,11 +5845,11 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedSwiGLUDownQ4KQwen36FFNDown
     constexpr int N = 5120;
     constexpr int K = 17408;
     runFusedSwiGLUDownSmallMMatchesSerialRows(
-        "Q4_K native-VNNI Qwen3.6 FFN down verifier shape",
+        "Q4_K native-quantised Qwen3.6 FFN down verifier shape",
         M,
         N,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         true,
@@ -5813,7 +5862,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedSwiGLUDownQ4KQwen36FFNDown
         [](const PerfStatRecord &record)
         {
             return record.domain == "kernel" &&
-                   record.name == "rocm_native_vnni_small_m_calls" &&
+                   record.name == "rocm_native_quantised_small_m_calls" &&
                    record.kind == PerfStatRecord::Kind::Counter &&
                    record.tags.count("source") != 0 &&
                    record.tags.at("source") == "fused_swiglu" &&
@@ -5835,7 +5884,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedSwiGLUDownQ4KQwen36FFNDown
     for (const auto &record : records)
     {
         if (record.domain != "kernel" ||
-            record.name != "rocm_native_vnni_small_m_launch" ||
+            record.name != "rocm_native_quantised_small_m_launch" ||
             record.kind != PerfStatRecord::Kind::Counter ||
             record.tags.count("m") == 0 ||
             record.tags.at("m") != "2" ||
@@ -5872,24 +5921,24 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedSwiGLUDownQ4KQwen36FFNDown
     constexpr int N = 5120;
     constexpr int K = 17408;
     runFusedSwiGLUDownSmallMMatchesSerialRows(
-        "Q4_K native-VNNI Qwen3.6 FFN down verifier shape",
+        "Q4_K native-quantised Qwen3.6 FFN down verifier shape",
         M,
         N,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         true,
         4);
 
-    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_vnni_small_m_calls"});
+    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_quantised_small_m_calls"});
     auto route_record = std::find_if(
         records.begin(),
         records.end(),
         [](const PerfStatRecord &record)
         {
             return record.domain == "kernel" &&
-                   record.name == "rocm_native_vnni_small_m_calls" &&
+                   record.name == "rocm_native_quantised_small_m_calls" &&
                    record.kind == PerfStatRecord::Kind::Counter &&
                    record.tags.count("source") != 0 &&
                    record.tags.at("source") == "fused_swiglu" &&
@@ -5922,24 +5971,24 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedSwiGLUDownQ4KQwen36FFNDown
     constexpr int N = 5120;
     constexpr int K = 17408;
     runFusedSwiGLUDownSmallMMatchesSerialRows(
-        "Q4_K native-VNNI Qwen3.6 FFN down shifted-prefill shape",
+        "Q4_K native-quantised Qwen3.6 FFN down shifted-prefill shape",
         M,
         N,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         true,
         4);
 
-    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_vnni_small_m_calls"});
+    const auto records = PerfStatsCollector::snapshot({"kernel.rocm_native_quantised_small_m_calls"});
     auto route_record = std::find_if(
         records.begin(),
         records.end(),
         [](const PerfStatRecord &record)
         {
             return record.domain == "kernel" &&
-                   record.name == "rocm_native_vnni_small_m_calls" &&
+                   record.name == "rocm_native_quantised_small_m_calls" &&
                    record.kind == PerfStatRecord::Kind::Counter &&
                    record.tags.count("source") != 0 &&
                    record.tags.at("source") == "fused_swiglu" &&
@@ -5971,7 +6020,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedDispatchQ4KSmallMMatchesReferen
     for (int M : {2, 3, 4})
     {
         runGraphCapturedDispatchSmallMMatchesReference(
-            "Q4_K native-VNNI",
+            "Q4_K native-quantised",
             M,
             N,
             K,
@@ -5993,7 +6042,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedDispatchIQ3SSmallMMatchesRefere
     for (int M : {3, 4})
     {
         runGraphCapturedDispatchSmallMMatchesReference(
-            "IQ3_S native-VNNI",
+            "IQ3_S native-quantised",
             M,
             N,
             K,
@@ -6027,10 +6076,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQKVM2MatchesSeparate)
 
     const int K = 1024;
     runFusedQKVSmallMMatchesSeparate(
-        "Q4_K native-VNNI",
+        "Q4_K native-quantised",
         2,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.9999f);
@@ -6045,10 +6094,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQKVRuntimeMMatchesSerialM1DecodeRows
     for (const int M : kGroupedVerifierRuntimeRows)
     {
         runFusedQKVSmallMMatchesSerialM1DecodeRows(
-            "Q4_K native-VNNI fused QKV strict serial decode",
+            "Q4_K native-quantised fused QKV strict serial decode",
             M,
             K,
-            PackedPath::NativeVNNI,
+            PackedPath::NativeQuantised,
             [](const std::vector<size_t> &shape, uint32_t seed)
             { return TestTensorFactory::createQ4_KRandom(shape, seed); });
     }
@@ -6074,10 +6123,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedIQ3SQwen36QKVRuntimeMMatchesSerialM1Dec
     for (const int M : kGroupedVerifierBoundaryRows)
     {
         runFusedQKVSmallMMatchesSerialM1DecodeRows(
-            "IQ3_S native-VNNI Qwen3.6 fused QKV strict serial decode",
+            "IQ3_S native-quantised Qwen3.6 fused QKV strict serial decode",
             M,
             K,
-            PackedPath::NativeVNNI,
+            PackedPath::NativeQuantised,
             [](const std::vector<size_t> &shape, uint32_t seed)
             { return TestTensorFactory::createIQ3_SRandom(shape, seed); },
             Nq,
@@ -6095,10 +6144,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ5KQKVSmallMMatchesSeparate)
     for (int M : {3, 4})
     {
         runFusedQKVSmallMMatchesSeparate(
-            "Q5_K native-VNNI",
+            "Q5_K native-quantised",
             M,
             K,
-            PackedPath::NativeVNNI,
+            PackedPath::NativeQuantised,
             [](const std::vector<size_t> &shape, uint32_t seed)
             { return TestTensorFactory::createQ5_KRandom(shape, seed); },
             0.9999f);
@@ -6116,10 +6165,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ5KQKVSmallMRecordsSharedQuantizedNativ
     const int M = 4;
     const int K = 1024;
     runFusedQKVSmallMMatchesSeparate(
-        "Q5_K native-VNNI shared small-M quant counter",
+        "Q5_K native-quantised shared small-M quant counter",
         M,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ5_KRandom(shape, seed); },
         0.9999f);
@@ -6151,7 +6200,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ5KQKVSmallMRecordsSharedQuantizedNativ
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == std::to_string(M) &&
@@ -6163,7 +6212,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ5KQKVSmallMRecordsSharedQuantizedNativ
             batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_projection_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_projection_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == std::to_string(M) &&
@@ -6178,7 +6227,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ5KQKVSmallMRecordsSharedQuantizedNativ
         for (const auto &record : records)
         {
             if (record.domain != "kernel" ||
-                (record.name.find("rocm_native_vnni") == std::string::npos &&
+                (record.name.find("rocm_native_quantised") == std::string::npos &&
                  record.name.find("rocm_fused") == std::string::npos))
             {
                 continue;
@@ -6214,10 +6263,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQKVM2RecordsSharedQuantizedNativeRou
 
     const int K = 1024;
     runFusedQKVSmallMMatchesSeparate(
-        "Q4_K native-VNNI shared quant counter",
+        "Q4_K native-quantised shared quant counter",
         2,
         K,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.9999f);
@@ -6247,7 +6296,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQKVM2RecordsSharedQuantizedNativeRou
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -6259,7 +6308,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQKVM2RecordsSharedQuantizedNativeRou
             batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_projection_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_projection_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -6283,10 +6332,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQwen36QKVM2MatchesSeparate)
         GTEST_SKIP() << "No ROCm device available";
 
     runFusedQKVSmallMMatchesSeparate(
-        "Q4_K native-VNNI Qwen3.6 QKV shape",
+        "Q4_K native-quantised Qwen3.6 QKV shape",
         2,
         5120,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.9999f,
@@ -6326,7 +6375,7 @@ TEST(Test__ROCmQuantisedGemmSmallM,
             {static_cast<size_t>(widths[i]), static_cast<size_t>(K)},
             static_cast<uint32_t>(2100 + i));
         ASSERT_TRUE(packWeightsToROCm(weights[i].get(), packed[i]));
-        expectPackedPath(packed[i], PackedPath::NativeVNNI);
+        expectPackedPath(packed[i], PackedPath::NativeQuantised);
         kernels[i] = std::make_unique<ROCmQuantisedGemmKernel>(&packed[i], 0);
     }
 
@@ -6425,7 +6474,7 @@ TEST(Test__ROCmQuantisedGemmSmallM,
         input_a.get(), projections_a, M, K, nullptr, workspace.get()));
     ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
 
-    auto captured_graph = std::make_unique<HIPGraphCapture>(stream, 0);
+    auto captured_graph = GPUDeviceContextPool::instance().retainAMDContext(0)->createGraphCapture(stream);
     {
         ScopedBackendGraphCapture capture_transaction(
             *captured_graph,
@@ -6534,7 +6583,7 @@ TEST(Test__ROCmQuantisedGemmSmallM,
     {
         int device = -1;
         hipStream_t stream = nullptr;
-        std::unique_ptr<HIPGraphCapture> captured_graph;
+        std::unique_ptr<IGPUGraphCapture> captured_graph;
         std::array<std::unique_ptr<Q4_0Tensor>, 3> weights;
         std::array<ROCmPackedWeights, 3> packed;
         std::array<std::unique_ptr<ROCmQuantisedGemmKernel>, 3> kernels;
@@ -6569,7 +6618,7 @@ TEST(Test__ROCmQuantisedGemmSmallM,
                 static_cast<uint32_t>(4100 + device * 10 + i));
             ASSERT_TRUE(packWeightsToROCm(
                 participant.weights[i].get(), participant.packed[i]));
-            expectPackedPath(participant.packed[i], PackedPath::NativeVNNI);
+            expectPackedPath(participant.packed[i], PackedPath::NativeQuantised);
             participant.kernels[i] =
                 std::make_unique<ROCmQuantisedGemmKernel>(
                     &participant.packed[i], device);
@@ -6663,9 +6712,7 @@ TEST(Test__ROCmQuantisedGemmSmallM,
                 return;
             }
             capture_start.arrive_and_wait();
-            participant.captured_graph = std::make_unique<HIPGraphCapture>(
-                participant.stream,
-                device);
+            participant.captured_graph = GPUDeviceContextPool::instance().retainAMDContext(device)->createGraphCapture(participant.stream);
             ScopedBackendGraphCapture capture_transaction(
                 *participant.captured_graph,
                 "ConcurrentTwoDeviceGraphCaptureQ40Qwen2TP2QKVM9MatchesSeparate");
@@ -6786,10 +6833,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36FFNGateUpM2Matche
     PerfStatsCollector::reset();
 
     runFusedProjectionGroupSmallMMatchesSeparate(
-        "Q4_K native-VNNI Qwen3.6 FFN gate/up MTP verifier group",
+        "Q4_K native-quantised Qwen3.6 FFN gate/up MTP verifier group",
         2,
         5120,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.9999f,
@@ -6805,7 +6852,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36FFNGateUpM2Matche
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -6817,7 +6864,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36FFNGateUpM2Matche
             batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_projection_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_projection_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -6845,10 +6892,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ5KQwen36FFNGateUpM2Matche
     PerfStatsCollector::reset();
 
     runFusedProjectionGroupSmallMMatchesSeparate(
-        "Q5_K native-VNNI Qwen3.6 FFN gate/up MTP verifier group",
+        "Q5_K native-quantised Qwen3.6 FFN gate/up MTP verifier group",
         2,
         5120,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ5_KRandom(shape, seed); },
         0.999f,
@@ -6864,7 +6911,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ5KQwen36FFNGateUpM2Matche
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -6876,7 +6923,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ5KQwen36FFNGateUpM2Matche
             batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_projection_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_projection_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -6915,7 +6962,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQwen36FFNGateUpM2UsesCanonicalBatche
             {static_cast<size_t>(N), static_cast<size_t>(K)},
             static_cast<uint32_t>(501 + i)));
         ASSERT_TRUE(packWeightsToROCm(weights.back().get(), packed[i]));
-        expectPackedPath(packed[i], PackedPath::NativeVNNI);
+        expectPackedPath(packed[i], PackedPath::NativeQuantised);
         kernels.push_back(std::make_unique<ROCmQuantisedGemmKernel>(&packed[i], 0));
         combined.merge(kernels.back()->getWorkspaceRequirements(M, N, K));
     }
@@ -6985,7 +7032,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQwen36FFNGateUpM2UsesCanonicalBatche
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -7025,7 +7072,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, FusedQ4KQwen36FFNGateUpM2RejectsUndersizedDe
             {static_cast<size_t>(N), static_cast<size_t>(K)},
             static_cast<uint32_t>(601 + i)));
         ASSERT_TRUE(packWeightsToROCm(weights.back().get(), packed[i]));
-        expectPackedPath(packed[i], PackedPath::NativeVNNI);
+        expectPackedPath(packed[i], PackedPath::NativeQuantised);
         kernels.push_back(std::make_unique<ROCmQuantisedGemmKernel>(&packed[i], 0));
         combined.merge(kernels.back()->getWorkspaceRequirements(M, N, K));
     }
@@ -7081,11 +7128,11 @@ TEST(Test__ROCmQuantisedGemmSmallM, DispatchQ4KQwen36GDNAlphaM1MatchesReference)
         GTEST_SKIP() << "No ROCm device available";
 
     runDispatchSmallMMatchesReference(
-        "Q4_K native-VNNI Qwen3.6 GDN alpha M=1",
+        "Q4_K native-quantised Qwen3.6 GDN alpha M=1",
         1,
         48,
         5120,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.985f);
@@ -7097,10 +7144,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36GDNDecodeM1Matche
         GTEST_SKIP() << "No ROCm device available";
 
     runFusedProjectionGroupSmallMMatchesReference(
-        "Q4_K native-VNNI Qwen3.6 dense GDN decode projection group",
+        "Q4_K native-quantised Qwen3.6 dense GDN decode projection group",
         1,
         5120,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.985f,
@@ -7612,10 +7659,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KGDNProjectionM2MatchesS
     PerfStatsCollector::reset();
 
     runFusedProjectionGroupSmallMMatchesSeparate(
-        "Q4_K native-VNNI Qwen3.6 GDN projection group",
+        "Q4_K native-quantised Qwen3.6 GDN projection group",
         2,
         5120,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.9999f,
@@ -7631,7 +7678,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KGDNProjectionM2MatchesS
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -7643,7 +7690,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KGDNProjectionM2MatchesS
             batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_projection_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_projection_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -7671,10 +7718,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KGDNProjectionM4MatchesS
     PerfStatsCollector::reset();
 
     runFusedProjectionGroupSmallMMatchesSeparate(
-        "Q4_K native-VNNI Qwen3.6 GDN projection shifted-prefill group",
+        "Q4_K native-quantised Qwen3.6 GDN projection shifted-prefill group",
         4,
         5120,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.9999f,
@@ -7690,7 +7737,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KGDNProjectionM4MatchesS
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "4" &&
@@ -7702,7 +7749,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KGDNProjectionM4MatchesS
             batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_projection_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_projection_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "4" &&
@@ -7730,10 +7777,10 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36GDNQkvZPairM2Uses
     PerfStatsCollector::reset();
 
     runFusedProjectionGroupSmallMMatchesSeparate(
-        "Q4_K native-VNNI Qwen3.6 GDN qkv/z heterogeneous-N pair",
+        "Q4_K native-quantised Qwen3.6 GDN qkv/z heterogeneous-N pair",
         2,
         5120,
-        PackedPath::NativeVNNI,
+        PackedPath::NativeQuantised,
         [](const std::vector<size_t> &shape, uint32_t seed)
         { return TestTensorFactory::createQ4_KRandom(shape, seed); },
         0.9999f,
@@ -7753,7 +7800,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36GDNQkvZPairM2Uses
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -7765,7 +7812,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36GDNQkvZPairM2Uses
             batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_bypasses" &&
+            record.name == "rocm_native_quantised_small_m_batched_bypasses" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("reason") != 0 &&
             record.tags.at("reason") == "heterogeneous_n_pair" &&
@@ -7787,7 +7834,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36GDNQkvZPairM2Uses
             shared_quant_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_projection_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_projection_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -7797,7 +7844,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedQ4KQwen36GDNQkvZPairM2Uses
             batched_projection_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_launch" &&
+            record.name == "rocm_native_quantised_small_m_launch" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "2" &&
@@ -7852,7 +7899,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedMixedCodebookGDNProjection
         { return TestTensorFactory::createQ5_KRandom(shape, seed); }};
 
     runMixedProjectionGroupSmallMMatchesSeparate(
-        "mixed Q4_K/Q5_K native-VNNI Qwen3.6 GDN projection group",
+        "mixed Q4_K/Q5_K native-quantised Qwen3.6 GDN projection group",
         4,
         5120,
         creators,
@@ -7868,7 +7915,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedMixedCodebookGDNProjection
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "4" &&
@@ -7882,7 +7929,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedMixedCodebookGDNProjection
             mixed_batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_mixed_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_mixed_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "4" &&
@@ -7894,7 +7941,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedFusedMixedCodebookGDNProjection
             mixed_batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_bypasses" &&
+            record.name == "rocm_native_quantised_small_m_batched_bypasses" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("reason") != 0 &&
             record.tags.at("reason") == "mixed_codebook" &&
@@ -7928,7 +7975,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedMixedCodebookQwen36GDNQkvZPairM
         { return TestTensorFactory::createQ4_KRandom(shape, seed); }};
 
     runMixedProjectionGroupSmallMMatchesSeparate(
-        "mixed Q5_K/Q4_K native-VNNI Qwen3.6 GDN qkv/z heterogeneous-N pair",
+        "mixed Q5_K/Q4_K native-quantised Qwen3.6 GDN qkv/z heterogeneous-N pair",
         4,
         5120,
         creators,
@@ -7945,7 +7992,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedMixedCodebookQwen36GDNQkvZPairM
     for (const auto &record : records)
     {
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_bypasses" &&
+            record.name == "rocm_native_quantised_small_m_batched_bypasses" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("reason") != 0 &&
             record.tags.at("reason") == "mixed_codebook" &&
@@ -7957,7 +8004,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedMixedCodebookQwen36GDNQkvZPairM
             mixed_bypasses += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "4" &&
@@ -7969,7 +8016,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GraphCapturedMixedCodebookQwen36GDNQkvZPairM
             batched_calls += record.value;
         }
         if (record.domain == "kernel" &&
-            record.name == "rocm_native_vnni_small_m_batched_mixed_calls" &&
+            record.name == "rocm_native_quantised_small_m_batched_mixed_calls" &&
             record.kind == PerfStatRecord::Kind::Counter &&
             record.tags.count("m") != 0 &&
             record.tags.at("m") == "4" &&
@@ -8037,7 +8084,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, MixedCodebookQwen36GDNQkvZPairRuntimeMMatche
     for (const int M : kGroupedVerifierBoundaryRows)
     {
         runMixedProjectionGroupSmallMMatchesSerialM1DecodeRows(
-            "mixed Q5_K/Q4_K native-VNNI Qwen3.6 GDN qkv/z strict serial decode",
+            "mixed Q5_K/Q4_K native-quantised Qwen3.6 GDN qkv/z strict serial decode",
             M,
             K,
             creators,
@@ -8096,7 +8143,7 @@ TEST(Test__ROCmQuantisedGemmSmallM, GDNIQ4XSQwen36MoEQkvZPairRuntimeMMatchesSeri
     for (const int M : kGroupedVerifierBoundaryRows)
     {
         runMixedProjectionGroupSmallMMatchesSerialM1DecodeRows(
-            "IQ4_XS native-VNNI Qwen3.6 MoE GDN qkv/z strict serial decode",
+            "IQ4_XS native-quantised Qwen3.6 MoE GDN qkv/z strict serial decode",
             M,
             K,
             creators,
@@ -8175,3 +8222,737 @@ TEST(Test__ROCmQuantisedGemmSmallM, ROCmMoERoutedVerifierRuntimeM_AllNativeCodeg
 
     PerfStatsCollector::reset();
 }
+
+/**
+ * @brief Prove physical half A/B and FP32 C through the actual captured GDN stage.
+ *
+ * Dyadic inputs deliberately need half-RNE rounding. The independent integer
+ * oracle rounds their numerator to the nearest multiple of four (ties even),
+ * then sums signed products in int64 before one exact FP32 publication. With
+ * K=65 every product and every possible partial sum is exactly representable
+ * in FP32 (the large-input arm has a common power-of-two factor); equality
+ * therefore does not assume any particular library tree.
+ * Non-half output values distinguish compute32/C32 from the Hgemm half-C API.
+ * A large-input replay exceeds 65504 while requiring finite FP32 output.
+ * Four GDN projections include alpha/beta, odd N/K, M1 and all relevant bucket
+ * boundaries. Changed retained replays poison both half-A and all outputs.
+ * The companion live-prefix fixture proves verifier/fixed-column serial bytes;
+ * neither source test certifies performance or library algorithm economy.
+ */
+TEST(Test__ROCmQuantisedGemmSmallM, GDNPhysicalHalfOperandsAccumulateIntoFP32Captured)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "HAVE_ROCM not enabled";
+#else
+    if (!hasROCmDevice()) GTEST_SKIP() << "No ROCm device available";
+    constexpr int K = 65;
+    constexpr int capacity = 513;
+    const std::array<int, 4> widths{73, 41, 32, 32};
+    const DeviceId device = DeviceId::rocm(0);
+    ScopedGPUStream owned_stream(device);
+    void *stream = owned_stream.get();
+    ASSERT_EQ(hipSetDevice(device.ordinal), hipSuccess);
+    ScopedEnv stats("LLAMINAR_PERF_STATS_JSON", "1");
+    PerfStatsCollector::reset();
+
+    struct PendingJoin
+    {
+        hipStream_t stream;
+        bool armed = true;
+        /** @brief Join the exact last submission before borrowed owners retire. */
+        ~PendingJoin() { if (armed) (void)hipStreamSynchronize(stream); }
+    };
+    for (const int M : {1, 8, 63, 64, 65, 448, 512})
+    {
+        SCOPED_TRACE("M=" + std::to_string(M));
+        auto input = TestTensorFactory::createFP32Zeros({capacity, K});
+        std::array<std::shared_ptr<FP16Tensor>, 4> weights;
+        std::array<std::unique_ptr<FP32Tensor>, 4> outputs;
+        std::array<std::unique_ptr<ROCmFloatingPointGemmKernel>, 4> engines;
+        // Setup DMA has its own join before the later stage/workspace exists.
+        PendingJoin setup_join{static_cast<hipStream_t>(stream)};
+        for (int p = 0; p < 4; ++p)
+        {
+            std::vector<uint16_t> words(static_cast<size_t>(widths[p]) * K);
+            for (int n = 0; n < widths[p]; ++n)
+                for (int k = 0; k < K; ++k)
+                {
+                    const int signed_numerator = n == 0 ? 48 :
+                        (((n + k + p) & 1) ? -1 : 1) * (32 + (n * 7 + k * 3 + p) % 17);
+                    words[static_cast<size_t>(n) * K + k] =
+                        canonicalPreparedHalfBits(static_cast<float>(signed_numerator) / 64.0f);
+                }
+            weights[p] = std::make_shared<FP16Tensor>(
+                std::vector<size_t>{static_cast<size_t>(widths[p]), K}, words);
+            outputs[p] = TestTensorFactory::createFP32Zeros({capacity, static_cast<size_t>(widths[p])});
+            ASSERT_TRUE(weights[p]->ensureOnDevice(device, stream));
+            ASSERT_TRUE(outputs[p]->allocateOnDevice(device, stream));
+            engines[p] = std::make_unique<ROCmFloatingPointGemmKernel>(
+                weights[p]->gpu_data_ptr(), widths[p], K, device.ordinal,
+                ROCmFloatingPointGemmKernel::Precision::FP16, weights[p],
+                FloatingActivationOperandPrecision::FP16RNE);
+        }
+        ASSERT_TRUE(input->allocateOnDevice(device, stream));
+        ASSERT_EQ(hipStreamSynchronize(static_cast<hipStream_t>(stream)), hipSuccess);
+        setup_join.armed = false;
+        // Explicit arithmetic is a physical storage/geometry contract even
+        // when callers construct the public engine directly instead of factory.
+        EXPECT_THROW((void)std::make_unique<ROCmFloatingPointGemmKernel>(
+            weights[0]->gpu_data_ptr(), widths[0], K, device.ordinal,
+            ROCmFloatingPointGemmKernel::Precision::FP16, weights[0],
+            FloatingActivationOperandPrecision::FP32), std::invalid_argument);
+        EXPECT_THROW((void)std::make_unique<ROCmFloatingPointGemmKernel>(
+            weights[0]->gpu_data_ptr(), 0, K, device.ordinal,
+            ROCmFloatingPointGemmKernel::Precision::FP32, weights[0],
+            FloatingActivationOperandPrecision::FP32), std::invalid_argument);
+        EXPECT_THROW((void)std::make_unique<ROCmFloatingPointGemmKernel>(
+            weights[0]->gpu_data_ptr(), widths[0], 0, device.ordinal,
+            ROCmFloatingPointGemmKernel::Precision::FP32, weights[0],
+            FloatingActivationOperandPrecision::FP32), std::invalid_argument);
+        EXPECT_THROW((void)std::make_unique<ROCmFloatingPointGemmKernel>(
+            weights[0]->gpu_data_ptr(), widths[0], K, device.ordinal,
+            ROCmFloatingPointGemmKernel::Precision::FP32, weights[0],
+            FloatingActivationOperandPrecision::FP16RNE), std::invalid_argument);
+        GDNProjectionStage::Params params;
+        params.device_id = device;
+        params.input = input.get(); params.m = M; params.k = K;
+        params.w_qkv = weights[0].get(); params.output_qkv = outputs[0].get();
+        params.n_qkv = widths[0]; params.gemm_qkv = engines[0].get();
+        params.w_z = weights[1].get(); params.output_z = outputs[1].get();
+        params.n_z = widths[1]; params.gemm_z = engines[1].get();
+        params.w_a = weights[2].get(); params.output_a = outputs[2].get();
+        params.n_a = widths[2]; params.gemm_a = engines[2].get();
+        params.w_b = weights[3].get(); params.output_b = outputs[3].get();
+        params.n_b = widths[3]; params.gemm_b = engines[3].get();
+        GDNProjectionStage stage(params);
+        stage.setGPUStream(stream);
+        const auto requirements = stage.getWorkspaceRequirements(M, 0, K);
+        DeviceWorkspaceManager workspace(device, requirements.total_bytes_with_alignment());
+        ASSERT_TRUE(workspace.allocate(requirements));
+        stage.bindWorkspace(&workspace);
+        ROCmDeviceContext context(device, device.ordinal);
+        std::vector<float> source(static_cast<size_t>(capacity) * K, 0.0f);
+        std::array<std::vector<float>, 4> actual;
+        for (int p = 0; p < 4; ++p) actual[p].resize(static_cast<size_t>(capacity) * widths[p]);
+        std::vector<uint16_t> half_observed(static_cast<size_t>(M) * K);
+        auto graph = std::make_unique<HIPGraphCapture>(static_cast<hipStream_t>(stream), device.ordinal);
+        // Last declared: even an ASSERT/exception after asynchronous submission
+        // joins before host DMA banks, graph, stage, workspace or weights retire.
+        PendingJoin join{static_cast<hipStream_t>(stream)};
+        ASSERT_EQ(hipMemsetAsync(input->gpu_data_ptr(), 0, source.size() * sizeof(float),
+            static_cast<hipStream_t>(stream)), hipSuccess);
+        // The first actual new GemmEx call is captured. Do not initialize a
+        // second eager projection path merely to hide library capture setup.
+        ASSERT_EQ(hipStreamSynchronize(static_cast<hipStream_t>(stream)), hipSuccess);
+        ScopedBackendGraphCapture capture(*graph, "ROCm physical-half GDN compute32");
+        ASSERT_TRUE(capture.begin());
+        const bool recorded = stage.execute(&context);
+        capture.finish();
+        ASSERT_TRUE(recorded);
+        ASSERT_TRUE(graph->instantiate());
+        for (int replay = 0; replay < 4; ++replay)
+        {
+            for (int row = 0; row < capacity; ++row)
+                for (int k = 0; k < K; ++k)
+                    source[static_cast<size_t>(row) * K + k] =
+                        static_cast<float>(4096 + ((row * 5 + k * 7 + replay * 3) % 29) * 3) / 4096.0f;
+            // The first row separately covers half-subnormal RNE ties. Only
+            // four entries are nonzero, so their products/sums remain exactly
+            // representable FP32 despite the smaller source exponent.
+            std::fill_n(source.begin(), K, 0.0f);
+            for (int k = 0; k < 4; ++k)
+                source[k] = std::ldexp(static_cast<float>(2 * k + 1 + 2 * replay), -25);
+            if (replay == 3) std::fill(source.begin(), source.end(), 2048.5f);
+            ASSERT_EQ(hipMemcpyAsync(input->gpu_data_ptr(), source.data(), source.size() * sizeof(float),
+                hipMemcpyHostToDevice, static_cast<hipStream_t>(stream)), hipSuccess);
+            void *half_bank = workspace.getBuffer(GemmWorkspaceBuffers::FULL_A_FP16);
+            ASSERT_NE(half_bank, nullptr);
+            ASSERT_EQ(hipMemsetAsync(half_bank, 0xA5, half_observed.size() * sizeof(uint16_t),
+                static_cast<hipStream_t>(stream)), hipSuccess);
+            for (int p = 0; p < 4; ++p)
+                ASSERT_EQ(hipMemsetAsync(outputs[p]->gpu_data_ptr(), 0xFF,
+                    actual[p].size() * sizeof(float), static_cast<hipStream_t>(stream)), hipSuccess);
+            ASSERT_TRUE(graph->launch());
+            for (int p = 0; p < 4; ++p)
+                ASSERT_EQ(hipMemcpyAsync(actual[p].data(), outputs[p]->gpu_data_ptr(),
+                    actual[p].size() * sizeof(float), hipMemcpyDeviceToHost,
+                    static_cast<hipStream_t>(stream)), hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(half_observed.data(), half_bank,
+                half_observed.size() * sizeof(uint16_t), hipMemcpyDeviceToHost,
+                static_cast<hipStream_t>(stream)), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(static_cast<hipStream_t>(stream)), hipSuccess);
+            bool witnessed_nonhalf_output = false;
+            bool witnessed_above_half_range = false;
+            for (int row = 0; row < M; ++row)
+            {
+                std::array<int, K> rounded{};
+                for (int k = 0; k < K; ++k)
+                {
+                    if (replay == 3)
+                    {
+                        rounded[k] = 2048 * 1024;
+                        EXPECT_EQ(half_observed[static_cast<size_t>(row) * K + k], UINT16_C(0x6800));
+                        continue;
+                    }
+                    if (row == 0)
+                    {
+                        const int numerator = k < 4 ? 2 * k + 1 + 2 * replay : 0;
+                        const int quotient = numerator / 2;
+                        rounded[k] = quotient + ((numerator & 1) && (quotient & 1) ? 1 : 0);
+                        EXPECT_EQ(half_observed[k], static_cast<uint16_t>(rounded[k]));
+                        continue;
+                    }
+                    const int numerator = 4096 + ((row * 5 + k * 7 + replay * 3) % 29) * 3;
+                    const int quotient = numerator / 4;
+                    const int remainder = numerator % 4;
+                    rounded[k] = quotient + ((remainder > 2 || (remainder == 2 && (quotient & 1))) ? 1 : 0);
+                    // Every value is in [1,2), so independent half encoding is
+                    // exponent15 plus its rounded ten-bit fractional numerator.
+                    EXPECT_EQ(half_observed[static_cast<size_t>(row) * K + k],
+                        static_cast<uint16_t>(0x3C00 + rounded[k] - 1024));
+                }
+                for (int p = 0; p < 4; ++p)
+                    for (int n = 0; n < widths[p]; ++n)
+                    {
+                        int64_t sum = 0;
+                        for (int k = 0; k < K; ++k)
+                        {
+                            const int coefficient = n == 0 ? 48 :
+                                (((n + k + p) & 1) ? -1 : 1) * (32 + (n * 7 + k * 3 + p) % 17);
+                            sum += static_cast<int64_t>(rounded[k]) * coefficient;
+                        }
+                        const float expected = std::ldexp(static_cast<float>(sum), row == 0 && replay != 3 ? -30 : -16);
+                        const float value = actual[p][static_cast<size_t>(row) * widths[p] + n];
+                        EXPECT_EQ(std::bit_cast<uint32_t>(value), std::bit_cast<uint32_t>(expected))
+                            << "projection=" << p << " row=" << row << " n=" << n << " replay=" << replay;
+                        witnessed_nonhalf_output |= canonicalPreparedHalfValue(expected) != expected;
+                        witnessed_above_half_range |= expected > 65504.0f && std::isfinite(value);
+                    }
+            }
+            EXPECT_TRUE(witnessed_nonhalf_output);
+            if (replay == 3) EXPECT_TRUE(witnessed_above_half_range);
+            for (int p = 0; p < 4; ++p)
+                for (int row = M; row < capacity; ++row)
+                    for (int n = 0; n < widths[p]; ++n)
+                        EXPECT_EQ(std::bit_cast<uint32_t>(actual[p][static_cast<size_t>(row) * widths[p] + n]),
+                            UINT32_C(0xFFFFFFFF));
+        }
+        ROCmFloatingPointGemmKernel native_input_engine(weights[1]->gpu_data_ptr(),
+            widths[1], K, device.ordinal, ROCmFloatingPointGemmKernel::Precision::FP16,
+            weights[1], FloatingActivationOperandPrecision::Native);
+        native_input_engine.setGPUStream(stream);
+        native_input_engine.bindWorkspace(&workspace);
+        const std::vector<ITensorGemm::TensorProjectionDesc> mixed_operands{
+            {engines[0].get(), outputs[0].get(), widths[0], nullptr, "qkv"},
+            {&native_input_engine, outputs[1].get(), widths[1], nullptr, "z"}};
+        EXPECT_NE(engines[0]->floatingActivationOperandPrecision(),
+            native_input_engine.floatingActivationOperandPrecision());
+        void *half_bank = workspace.getBuffer(GemmWorkspaceBuffers::FULL_A_FP16);
+        ASSERT_EQ(hipMemsetAsync(half_bank, 0xA5, half_observed.size() * sizeof(uint16_t),
+            static_cast<hipStream_t>(stream)), hipSuccess);
+        for (int p = 0; p < 4; ++p)
+            ASSERT_EQ(hipMemsetAsync(outputs[p]->gpu_data_ptr(), 0xFF,
+                actual[p].size() * sizeof(float), static_cast<hipStream_t>(stream)), hipSuccess);
+        EXPECT_THROW(engines[0]->multiply_fused_tensor(input.get(), mixed_operands,
+            M, K, nullptr, &workspace), std::invalid_argument);
+        const std::vector<ITensorGemm::TensorProjectionDesc> reversed_mixed_operands{
+            {&native_input_engine, outputs[1].get(), widths[1], nullptr, "z"},
+            {engines[0].get(), outputs[0].get(), widths[0], nullptr, "qkv"}};
+        EXPECT_THROW(native_input_engine.multiply_fused_tensor(input.get(), reversed_mixed_operands,
+            M, K, nullptr, &workspace), std::invalid_argument);
+        ASSERT_EQ(hipMemcpyAsync(half_observed.data(), half_bank,
+            half_observed.size() * sizeof(uint16_t), hipMemcpyDeviceToHost,
+            static_cast<hipStream_t>(stream)), hipSuccess);
+        for (int p = 0; p < 4; ++p)
+            ASSERT_EQ(hipMemcpyAsync(actual[p].data(), outputs[p]->gpu_data_ptr(),
+                actual[p].size() * sizeof(float), hipMemcpyDeviceToHost,
+                static_cast<hipStream_t>(stream)), hipSuccess);
+        ASSERT_EQ(hipStreamSynchronize(static_cast<hipStream_t>(stream)), hipSuccess);
+        for (const uint16_t word : half_observed) EXPECT_EQ(word, UINT16_C(0xA5A5));
+        for (const auto &projection : actual)
+            for (const float value : projection)
+                EXPECT_EQ(std::bit_cast<uint32_t>(value), UINT32_C(0xFFFFFFFF));
+        EXPECT_NO_THROW({ auto verifier = engines[0]->beginVerifierDecodeEquivalentScope(); });
+        EXPECT_NO_THROW({ auto partition = engines[0]->beginOutputPartitionEquivalenceScope(widths[0], widths[0]); });
+        stage.unbindWorkspace();
+    }
+    // Ordinary half prefill runs the fixed-K contract (#74), never hipBLAS.
+    const auto records = PerfStatsCollector::snapshot({"gemm.rocm_fixed_k_projection_calls"});
+    EXPECT_FALSE(records.empty());
+    double consumers = 0.0;
+    for (const auto &record : records)
+    {
+        consumers += record.value * std::stoi(record.tags.at("projections"));
+        EXPECT_EQ(record.tags.at("activation"), "fp16_rne");
+        EXPECT_EQ(record.tags.at("weight"), "fp16");
+        EXPECT_EQ(record.tags.at("accumulation"), "fp32");
+        EXPECT_EQ(record.tags.at("output"), "fp32");
+        EXPECT_TRUE(record.tags.at("route") == "fixed_k_wmma" || record.tags.at("route") == "fixed_k_scalar_fma");
+    }
+    const auto fixed = PerfStatsCollector::snapshot({"kernel.rocm_fp16_short_projection_group_calls"});
+    EXPECT_FALSE(fixed.empty());
+    for (const auto &record : fixed)
+    {
+        consumers += record.value * std::stoi(record.tags.at("projections"));
+        EXPECT_EQ(record.tags.at("m"), "1");
+        EXPECT_EQ(record.tags.at("projections"), "4");
+        EXPECT_EQ(record.tags.at("physical_launches"), "1");
+        EXPECT_EQ(record.tags.at("pointer_publications"), "0");
+        EXPECT_EQ(record.tags.at("route"), "fixed_order_fp16_short_group");
+        EXPECT_EQ(record.tags.at("activation"), "fp16_rne");
+        EXPECT_EQ(record.tags.at("accumulation"), "fp32");
+    }
+    const auto casts = PerfStatsCollector::snapshot({"gemm.rocm_fp16_operand_cast_calls"});
+    double producers = 0.0;
+    for (const auto &record : casts) producers += record.value;
+    EXPECT_GT(producers, 0.0);
+    // These are host construction/enqueue records, not graph replay counters.
+    EXPECT_EQ(consumers, 4.0 * producers);
+    PerfStatsCollector::reset();
+#endif
+}
+
+/**
+ * @test A real captured graph exposes registered and module-origin library
+ * kernels through the same strict public resource inventory.
+ * @details The half-operand GEMM is captured cold at the real QKV M512 geometry
+ * that reproduced invalid-device-symbol inspection; it contributes registered
+ * cast and fixed-K projection kernels (#74 retired its hipBLAS route). A native
+ * FP32 GEMM in the same capture contributes the module-origin hipBLAS SGEMM.
+ * All resource and occupancy values are checked against the representation's native typed query APIs.
+ * Changed-input retained launches prove inspection does not alter graph work.
+ * This is observability/correctness evidence, not a performance certificate.
+ */
+TEST(Test__ROCmQuantisedGemmSmallM, GraphInventoryAcceptsCapturedHostAndModuleKernels)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "HAVE_ROCM not enabled";
+#else
+    if (!hasROCmDevice()) GTEST_SKIP() << "No ROCm device available";
+    constexpr int M=512, N=8192, K=2048;
+    const DeviceId device=DeviceId::rocm(0);
+    auto &context=GPUDeviceContextPool::instance().getContext(device);
+    context.submitAndWait([&] {
+        void *stream=context.getOrCreateAuxiliaryStream("hip.inventory.host_and_module");
+        ASSERT_NE(stream,nullptr);
+        const auto hip_stream=static_cast<hipStream_t>(stream);
+        auto input=TestTensorFactory::createFP32Zeros({M,K});
+        auto output=TestTensorFactory::createFP32Zeros({M,N});
+        auto weights=std::make_shared<FP16Tensor>(std::vector<size_t>{N,K},
+            std::vector<uint16_t>(size_t(N)*K,canonicalPreparedHalfBits(1.0f/128.0f)));
+        std::fill_n(input->mutable_data(),size_t(M)*K,1.0f);
+        // Native FP32 weights still execute through hipBLAS: the module-origin witness.
+        std::shared_ptr<FP32Tensor> blas_weights=TestTensorFactory::createFP32Zeros({N,K});
+        auto blas_output=TestTensorFactory::createFP32Zeros({M,N});
+        std::fill_n(blas_weights->mutable_data(),size_t(N)*K,1.0f/128.0f);
+        std::vector<float> source(size_t(M)*K), actual(size_t(M)*N), blas_actual(size_t(M)*N);
+        std::unique_ptr<ROCmFloatingPointGemmKernel> engine, blas_engine;
+        std::unique_ptr<DeviceWorkspaceManager> workspace, blas_workspace;
+        std::unique_ptr<IGPUGraphCapture> graph;
+        struct PendingJoin
+        {
+            hipStream_t stream;
+            /** @brief Join before every graph, DMA bank, engine and weight owner retires. */
+            ~PendingJoin(){(void)hipStreamSynchronize(stream);}
+        } join{hip_stream};
+        for(auto *tensor:{static_cast<TensorBase*>(input.get()),static_cast<TensorBase*>(output.get()),
+                static_cast<TensorBase*>(weights.get()),static_cast<TensorBase*>(blas_weights.get()),
+                static_cast<TensorBase*>(blas_output.get())})
+            TransferEngine::prepareDeviceInput(tensor,device,stream);
+        ASSERT_EQ(hipStreamSynchronize(hip_stream),hipSuccess);
+        engine=std::make_unique<ROCmFloatingPointGemmKernel>(weights->gpu_data_ptr(),N,K,device.ordinal,
+            ROCmFloatingPointGemmKernel::Precision::FP16,weights,FloatingActivationOperandPrecision::FP16RNE);
+        engine->setGPUStream(stream);
+        const auto requirements=engine->getWorkspaceRequirements(M,N,K);
+        workspace=std::make_unique<DeviceWorkspaceManager>(device,requirements.total_bytes_with_alignment());
+        ASSERT_TRUE(workspace->allocate(requirements));engine->bindWorkspace(workspace.get());
+        blas_engine=std::make_unique<ROCmFloatingPointGemmKernel>(blas_weights->gpu_data_ptr(),N,K,device.ordinal,
+            ROCmFloatingPointGemmKernel::Precision::FP32,blas_weights,FloatingActivationOperandPrecision::Native);
+        blas_engine->setGPUStream(stream);
+        const auto blas_requirements=blas_engine->getWorkspaceRequirements(M,N,K);
+        blas_workspace=std::make_unique<DeviceWorkspaceManager>(device,blas_requirements.total_bytes_with_alignment());
+        ASSERT_TRUE(blas_workspace->allocate(blas_requirements));blas_engine->bindWorkspace(blas_workspace.get());
+        graph=context.createGraphCapture(stream);ASSERT_NE(graph,nullptr);
+        {
+            ScopedBackendGraphCapture capture(context,*graph,"HIP host/module kernel inventory");
+            ASSERT_TRUE(capture.begin());
+            const bool recorded=engine->multiply_tensor(input.get(),output.get(),M,N,K) &&
+                blas_engine->multiply_tensor(input.get(),blas_output.get(),M,N,K);
+            capture.finish();ASSERT_TRUE(recorded);
+        }
+        ASSERT_TRUE(graph->instantiate());
+        std::vector<GPUGraphKernelNodeInfo> observed;std::string error;
+        ASSERT_TRUE(graph->inspectKernelNodes(observed,&error))<<error;
+        ASSERT_FALSE(observed.empty());
+        auto *native=dynamic_cast<HIPGraphCapture*>(graph.get());ASSERT_NE(native,nullptr);
+        size_t host_count=0,module_count=0,kernel_count=0;
+        std::function<void(hipGraph_t,const std::string&)> verify;
+        verify=[&](hipGraph_t owner,const std::string &path) {
+            size_t count=0;ASSERT_EQ(hipGraphGetNodes(owner,nullptr,&count),hipSuccess);
+            std::vector<hipGraphNode_t> nodes(count);
+            ASSERT_EQ(hipGraphGetNodes(owner,nodes.data(),&count),hipSuccess);
+            for(size_t index=0;index<count;++index)
+            {
+                const std::string node_path=path+"/node["+std::to_string(index)+"]";
+                hipGraphNodeType type=hipGraphNodeTypeCount;
+                ASSERT_EQ(hipGraphNodeGetType(nodes[index],&type),hipSuccess);
+                if(type==hipGraphNodeTypeGraph)
+                {
+                    hipGraph_t child=nullptr;ASSERT_EQ(hipGraphChildGraphNodeGetGraph(nodes[index],&child),hipSuccess);
+                    ASSERT_NE(child,nullptr);verify(child,node_path+"/child");continue;
+                }
+                if(type!=hipGraphNodeTypeKernel)continue;
+                ++kernel_count;hipKernelNodeParams params{};
+                ASSERT_EQ(hipGraphKernelNodeGetParams(nodes[index],&params),hipSuccess);
+                ASSERT_NE(params.func,nullptr);
+                const auto record=std::find_if(observed.begin(),observed.end(),[&](const auto &item){return item.graph_path==node_path;});
+                ASSERT_NE(record,observed.end());
+                EXPECT_EQ(record->function_identity,reinterpret_cast<uintptr_t>(params.func));
+                EXPECT_EQ(record->grid_x,params.gridDim.x);EXPECT_EQ(record->grid_y,params.gridDim.y);EXPECT_EQ(record->grid_z,params.gridDim.z);
+                EXPECT_EQ(record->block_x,params.blockDim.x);EXPECT_EQ(record->block_y,params.blockDim.y);EXPECT_EQ(record->block_z,params.blockDim.z);
+                EXPECT_EQ(record->dynamic_shared_memory_bytes,params.sharedMemBytes);
+                hipFuncAttributes attributes{};const auto status=hipFuncGetAttributes(&attributes,params.func);
+                int active=0;const char *name=nullptr;
+                const int threads=int(params.blockDim.x*params.blockDim.y*params.blockDim.z);
+                if(status==hipSuccess)
+                {
+                    ++host_count;name=hipKernelNameRefByPtr(params.func,hip_stream);
+                    ASSERT_EQ(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active,params.func,threads,params.sharedMemBytes),hipSuccess);
+                }
+                else
+                {
+                    ASSERT_EQ(status,hipErrorInvalidSymbol)<<"Only native absent-host-registration identifies an admitted module node";
+                    ++module_count;
+                    const auto function=reinterpret_cast<hipFunction_t>(params.func);
+                    int shared=0,local=0,registers=0,max_threads=0;
+                    ASSERT_EQ(hipFuncGetAttribute(&shared,HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,function),hipSuccess);
+                    ASSERT_EQ(hipFuncGetAttribute(&local,HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,function),hipSuccess);
+                    ASSERT_EQ(hipFuncGetAttribute(&registers,HIP_FUNC_ATTRIBUTE_NUM_REGS,function),hipSuccess);
+                    ASSERT_EQ(hipFuncGetAttribute(&max_threads,HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,function),hipSuccess);
+                    ASSERT_GE(shared,0);ASSERT_GE(local,0);ASSERT_GE(registers,0);ASSERT_GT(max_threads,0);
+                    attributes.sharedSizeBytes=size_t(shared);attributes.localSizeBytes=size_t(local);
+                    attributes.numRegs=registers;attributes.maxThreadsPerBlock=max_threads;
+                    name=hipKernelNameRef(function);
+                    ASSERT_EQ(hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&active,function,threads,params.sharedMemBytes),hipSuccess);
+                }
+                ASSERT_NE(name,nullptr);ASSERT_NE(name[0],'\0');EXPECT_TRUE(record->name_resolved);EXPECT_EQ(record->name,name);
+                EXPECT_EQ(record->static_shared_memory_bytes,attributes.sharedSizeBytes);
+                EXPECT_EQ(record->local_memory_bytes_per_thread,attributes.localSizeBytes);
+                EXPECT_EQ(record->registers_per_thread,uint32_t(attributes.numRegs));
+                EXPECT_EQ(record->max_threads_per_block,uint32_t(attributes.maxThreadsPerBlock));
+                ASSERT_GT(active,0);EXPECT_EQ(record->max_active_blocks_per_sm,uint32_t(active));
+            }
+        };
+        verify(native->graph(),"root");
+        ASSERT_GT(host_count,0u)<<"Actual registered FP32-to-half producer and fixed-K projection missing";
+        ASSERT_GT(module_count,0u)<<"Actual captured module-origin hipBLAS SGEMM missing";
+        EXPECT_EQ(kernel_count,observed.size());
+        for(int replay=0;replay<3;++replay)
+        {
+            std::fill(source.begin(),source.end(),float(replay+1));
+            ASSERT_EQ(hipMemcpyAsync(input->gpu_data_ptr(),source.data(),source.size()*sizeof(float),hipMemcpyHostToDevice,hip_stream),hipSuccess);
+            ASSERT_EQ(hipMemsetAsync(output->gpu_data_ptr(),0xff,actual.size()*sizeof(float),hip_stream),hipSuccess);
+            ASSERT_EQ(hipMemsetAsync(blas_output->gpu_data_ptr(),0xff,blas_actual.size()*sizeof(float),hip_stream),hipSuccess);
+            void *half=workspace->getBuffer(GemmWorkspaceBuffers::FULL_A_FP16);ASSERT_NE(half,nullptr);
+            ASSERT_EQ(hipMemsetAsync(half,replay%2?0x5a:0xa5,size_t(M)*K*sizeof(uint16_t),hip_stream),hipSuccess);
+            ASSERT_TRUE(graph->launch());
+            ASSERT_EQ(hipMemcpyAsync(actual.data(),output->gpu_data_ptr(),actual.size()*sizeof(float),hipMemcpyDeviceToHost,hip_stream),hipSuccess);
+            ASSERT_EQ(hipMemcpyAsync(blas_actual.data(),blas_output->gpu_data_ptr(),blas_actual.size()*sizeof(float),hipMemcpyDeviceToHost,hip_stream),hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(hip_stream),hipSuccess);
+            for(float value:actual)ASSERT_EQ(value,16.0f*float(replay+1));
+            for(float value:blas_actual)ASSERT_EQ(value,16.0f*float(replay+1));
+        }
+    });
+#endif
+}
+
+/**
+ * @test Half serial, grouped verifier and fixed-column projections share bytes.
+ * @details Captured M64 consumes a device-owned live prefix; large/small/empty
+ * replays poison every inactive FP32/half/output cell. A separate captured M1
+ * transaction is the public diagnostic byte oracle, never production row replay.
+ */
+TEST(Test__ROCmQuantisedGemmSmallM, GDNHalfVerifierLiveRowsAndFixedColumnsMatchSerialCaptured)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "HAVE_ROCM not enabled";
+#else
+    if (!hasROCmDevice()) GTEST_SKIP() << "No ROCm device available";
+    ScopedEnv stats("LLAMINAR_PERF_STATS_JSON", "1");
+    PerfStatsCollector::reset();
+    constexpr int M=64,N=73,K=65;
+    const DeviceId device=DeviceId::rocm(0);
+    ScopedGPUStream owned_stream(device);
+    const auto stream=static_cast<hipStream_t>(owned_stream.get());
+    std::vector<uint16_t> words(N*K);
+    for(int n=0;n<N;++n)for(int k=0;k<K;++k)
+        words[n*K+k]=canonicalPreparedHalfBits(float(((n+k)&1?-1:1)*(32+(n*7+k*3)%17))/64.f);
+    auto weights=std::make_shared<FP16Tensor>(std::vector<size_t>{N,K},words);
+    auto input=TestTensorFactory::createFP32Zeros({M,K});
+    auto output=TestTensorFactory::createFP32Zeros({M,N});
+    auto serial_input=TestTensorFactory::createFP32Zeros({1,K});
+    auto serial_output=TestTensorFactory::createFP32Zeros({1,N});
+    struct SetupJoin {
+        hipStream_t stream; bool armed=true;
+        ~SetupJoin(){if(armed)(void)hipStreamSynchronize(stream);}
+    } setup_join{stream};
+    ASSERT_TRUE(weights->ensureOnDevice(device,stream));
+    ROCmFloatingPointGemmKernel grouped(weights->gpu_data_ptr(),N,K,device.ordinal,
+        ROCmFloatingPointGemmKernel::Precision::FP16,weights,FloatingActivationOperandPrecision::FP16RNE);
+    ROCmFloatingPointGemmKernel serial(weights->gpu_data_ptr(),N,K,device.ordinal,
+        ROCmFloatingPointGemmKernel::Precision::FP16,weights,FloatingActivationOperandPrecision::FP16RNE);
+    grouped.setGPUStream(stream);serial.setGPUStream(stream);
+    auto requirements=grouped.getWorkspaceRequirements(M,N,K);
+    requirements.buffers.push_back({"half_gdn_test_live_count",sizeof(int32_t),256,true});
+    DeviceWorkspaceManager bank(device,requirements.total_bytes_with_alignment());
+    ASSERT_TRUE(bank.allocate(requirements));grouped.bindWorkspace(&bank);
+    const auto serial_requirements=serial.getWorkspaceRequirements(1,N,K);
+    DeviceWorkspaceManager serial_bank(device,serial_requirements.total_bytes_with_alignment());
+    ASSERT_TRUE(serial_bank.allocate(serial_requirements));serial.bindWorkspace(&serial_bank);
+    auto *count=static_cast<int32_t *>(bank.getBuffer("half_gdn_test_live_count"));
+    ASSERT_NE(count,nullptr);
+    std::vector<float> source(M*K),observed(M*N),no_row_observed(M*N),reference(N);
+    std::vector<uint16_t> half(M*K);
+    int32_t live=M;
+    auto graph=std::make_unique<HIPGraphCapture>(stream,device.ordinal);
+    auto serial_graph=std::make_unique<HIPGraphCapture>(stream,device.ordinal);
+    auto no_row_graph=std::make_unique<HIPGraphCapture>(stream,device.ordinal);
+    struct Join {
+        hipStream_t stream;
+        ~Join(){(void)hipStreamSynchronize(stream);}
+    } join{stream}; // Every DMA bank, graph, workspace and tensor precedes this join.
+    ASSERT_TRUE(input->allocateOnDevice(device,stream));ASSERT_TRUE(output->allocateOnDevice(device,stream));
+    ASSERT_TRUE(serial_input->allocateOnDevice(device,stream));ASSERT_TRUE(serial_output->allocateOnDevice(device,stream));
+    ASSERT_EQ(hipMemcpyAsync(count,&live,sizeof(live),hipMemcpyHostToDevice,stream),hipSuccess);
+    ASSERT_EQ(hipStreamSynchronize(stream),hipSuccess);
+    setup_join.armed=false;
+    {
+        auto rows=grouped.beginVerifierDecodeEquivalentScope(DeviceRowRange::deviceCounted(M,count));
+        auto columns=grouped.beginOutputPartitionEquivalenceScope(N,17);
+        ScopedBackendGraphCapture capture(*graph,"half GDN device-prefix fixed columns");
+        ASSERT_TRUE(capture.begin());
+        ASSERT_TRUE(grouped.multiply_fused_tensor(input.get(),
+            {{&grouped,output.get(),N,nullptr,"half"}},M,K,nullptr,&bank));
+        capture.finish();
+    }
+    ASSERT_TRUE(graph->instantiate());
+    {
+        ScopedBackendGraphCapture capture(*serial_graph,"half GDN ordinary serial");
+        ASSERT_TRUE(capture.begin());
+        ASSERT_TRUE(serial.multiply_tensor(serial_input.get(),serial_output.get(),1,N,K,
+            true,1.f,0.f,nullptr,nullptr,-1,&serial_bank));
+        capture.finish();
+    }
+    ASSERT_TRUE(serial_graph->instantiate());
+    const auto fixed_count=[]() {
+        double calls=0;
+        for(const auto &record:PerfStatsCollector::snapshot({"kernel.rocm_fp16_fixed_grouped_projection_calls"}))
+            if(record.kind==PerfStatRecord::Kind::Counter) calls+=record.value;
+        return calls;
+    };
+    const double fixed_before=fixed_count();
+    {
+        // A no-row verifier token still selects the same fixed half tree.
+        // active() carries that identity independently of device row metadata.
+        auto scope=grouped.beginVerifierDecodeEquivalentScope();
+        ScopedBackendGraphCapture capture(*no_row_graph,"half GDN no-row verifier token");
+        ASSERT_TRUE(capture.begin());
+        ASSERT_TRUE(grouped.multiply_fused_tensor(input.get(),
+            {{&grouped,output.get(),N,nullptr,"half"}},M,K,nullptr,&bank));
+        capture.finish();
+    }
+    ASSERT_TRUE(no_row_graph->instantiate());
+    EXPECT_GT(fixed_count(),fixed_before);
+    int replay=0;
+    for(const int value : {64,3,0,1,63,8,64})
+    {
+        live=value;++replay;
+        std::fill(source.begin(),source.end(),std::bit_cast<float>(UINT32_C(0x7FC00001)));
+        for(int row=0;row<live;++row)for(int k=0;k<K;++k)
+            source[row*K+k]=float(4096+((row*5+k*7+replay*3)%29)*3)/4096.f;
+        ASSERT_EQ(hipMemcpyAsync(input->gpu_data_ptr(),source.data(),source.size()*sizeof(float),hipMemcpyHostToDevice,stream),hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(count,&live,sizeof(live),hipMemcpyHostToDevice,stream),hipSuccess);
+        ASSERT_EQ(hipMemsetAsync(bank.getBuffer(GemmWorkspaceBuffers::FULL_A_FP16),0xA5,half.size()*sizeof(uint16_t),stream),hipSuccess);
+        ASSERT_EQ(hipMemsetAsync(output->gpu_data_ptr(),0xFF,observed.size()*sizeof(float),stream),hipSuccess);
+        ASSERT_TRUE(graph->launch());
+        ASSERT_EQ(hipMemcpyAsync(observed.data(),output->gpu_data_ptr(),observed.size()*sizeof(float),hipMemcpyDeviceToHost,stream),hipSuccess);
+        ASSERT_EQ(hipMemcpyAsync(half.data(),bank.getBuffer(GemmWorkspaceBuffers::FULL_A_FP16),half.size()*sizeof(uint16_t),hipMemcpyDeviceToHost,stream),hipSuccess);
+        ASSERT_EQ(hipStreamSynchronize(stream),hipSuccess);
+        if(live==M)
+        {
+            ASSERT_TRUE(no_row_graph->launch());
+            ASSERT_EQ(hipMemcpyAsync(no_row_observed.data(),output->gpu_data_ptr(),no_row_observed.size()*sizeof(float),hipMemcpyDeviceToHost,stream),hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(stream),hipSuccess);
+            EXPECT_EQ(std::memcmp(no_row_observed.data(),observed.data(),observed.size()*sizeof(float)),0);
+        }
+        for(int row=live;row<M;++row)
+        {
+            for(int n=0;n<N;++n)EXPECT_EQ(std::bit_cast<uint32_t>(observed[row*N+n]),UINT32_C(0xFFFFFFFF));
+            for(int k=0;k<K;++k)EXPECT_EQ(half[row*K+k],UINT16_C(0xA5A5));
+        }
+        for(int row=0;row<live;++row)
+        {
+            ASSERT_EQ(hipMemcpyAsync(serial_input->gpu_data_ptr(),source.data()+row*K,K*sizeof(float),hipMemcpyHostToDevice,stream),hipSuccess);
+            ASSERT_EQ(hipMemsetAsync(serial_output->gpu_data_ptr(),0xFF,N*sizeof(float),stream),hipSuccess);
+            ASSERT_TRUE(serial_graph->launch());
+            ASSERT_EQ(hipMemcpyAsync(reference.data(),serial_output->gpu_data_ptr(),N*sizeof(float),hipMemcpyDeviceToHost,stream),hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(stream),hipSuccess);
+            for(int n=0;n<N;++n)EXPECT_EQ(std::bit_cast<uint32_t>(observed[row*N+n]),std::bit_cast<uint32_t>(reference[n]));
+            for(int k=0;k<K;++k)
+            {
+                const int numerator=4096+((row*5+k*7+replay*3)%29)*3;
+                const int q=numerator/4,r=numerator%4;
+                const int rounded=q+(r>2||(r==2&&(q&1)));
+                EXPECT_EQ(half[row*K+k],uint16_t(0x3C00+rounded-1024));
+            }
+        }
+    }
+    ASSERT_EQ(hipStreamSynchronize(stream),hipSuccess);
+    grouped.bindWorkspace(nullptr);serial.bindWorkspace(nullptr);
+#endif
+}
+
+/**
+ * @brief Preserve every finite half value and the legacy 256-lane FP32 tree.
+ *
+ * The public captured GEMM must execute the compact 128-thread kernel. Exact
+ * CPU FMA lane sums are independent of its packed loads and HIP shuffles.
+ * Exhaustive weight words cover signed zeros, subnormals and exponent edges;
+ * odd K, row alignment, long reductions and grouped rows cover transport and
+ * tree boundaries. Existing live-row tests separately poison inactive suffixes.
+ */
+TEST(Test__ROCmQuantisedGemmSmallM, GDNHalfPackedProjectionFixedTreeCaptured)
+{
+#ifndef HAVE_ROCM
+    GTEST_SKIP() << "HAVE_ROCM not enabled";
+#else
+    if (!hasROCmDevice()) GTEST_SKIP() << "No ROCm device available";
+    const DeviceId device = DeviceId::rocm(0);
+    ScopedGPUStream owned_stream(device);
+    const auto stream = static_cast<hipStream_t>(owned_stream.get());
+    ASSERT_EQ(hipSetDevice(device.ordinal), hipSuccess);
+    const auto word = [](size_t index) -> uint16_t {
+        index %= 63488;
+        return uint16_t(index < 31744 ? index : ((index - 31744) | 0x8000u));
+    };
+    const auto expand = [](uint16_t bits) -> float {
+        const int exponent = (bits >> 10) & 31;
+        const int mantissa = bits & 1023;
+        const float magnitude = exponent
+            ? std::ldexp(float(1024 + mantissa), exponent - 25)
+            : std::ldexp(float(mantissa), -24);
+        return std::copysign(magnitude, (bits & 0x8000u) ? -1.0f : 1.0f);
+    };
+
+    /**
+     * @brief Capture and compare one geometry, including output capacity guards.
+     * @param M Live rows. @param N Output columns. @param K Reduction width.
+     * @param exhaustive_weights Enumerate every finite half as a scalar weight.
+     */
+    const auto prove = [&](int M, int N, int K, bool exhaustive_weights) {
+        SCOPED_TRACE("M=" + std::to_string(M) + " N=" + std::to_string(N) +
+                     " K=" + std::to_string(K));
+        std::vector<uint16_t> words(size_t(N) * K);
+        for (size_t i = 0; i < words.size(); ++i)
+            words[i] = word(exhaustive_weights ? i : i * 193 + 17);
+        auto weights = std::make_shared<FP16Tensor>(
+            std::vector<size_t>{size_t(N), size_t(K)}, words);
+        auto input = TestTensorFactory::createFP32Zeros({size_t(M), size_t(K)});
+        auto output = TestTensorFactory::createFP32Zeros({size_t(M + 1), size_t(N)});
+        std::vector<float> source(size_t(M) * K), observed(size_t(M + 1) * N);
+        std::unique_ptr<ROCmFloatingPointGemmKernel> engine;
+        std::unique_ptr<DeviceWorkspaceManager> workspace;
+        std::unique_ptr<HIPGraphCapture> graph;
+        struct PendingJoin {
+            hipStream_t stream;
+            /** @brief Retire pending work before every borrowed owner unwinds. */
+            ~PendingJoin() { (void)hipStreamSynchronize(stream); }
+        } join{stream};
+        TransferEngine::prepareDeviceInput(weights.get(), device, stream);
+        TransferEngine::prepareDeviceInput(input.get(), device, stream);
+        TransferEngine::prepareDeviceOutput(output.get(), device, stream);
+        ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+        engine = std::make_unique<ROCmFloatingPointGemmKernel>(
+            weights->gpu_data_ptr(), N, K, device.ordinal,
+            ROCmFloatingPointGemmKernel::Precision::FP16, weights,
+            FloatingActivationOperandPrecision::FP16RNE);
+        engine->setGPUStream(stream);
+        const auto requirements = engine->getWorkspaceRequirements(M, N, K);
+        workspace = std::make_unique<DeviceWorkspaceManager>(
+            device, requirements.total_bytes_with_alignment());
+        ASSERT_TRUE(workspace->allocate(requirements));
+        engine->bindWorkspace(workspace.get());
+        graph = std::make_unique<HIPGraphCapture>(stream, device.ordinal);
+        {
+            auto verifier = engine->beginVerifierDecodeEquivalentScope();
+            ScopedBackendGraphCapture capture(*graph, "packed half fixed-tree regression");
+            ASSERT_TRUE(capture.begin());
+            const bool recorded = engine->multiply_fused_tensor(input.get(),
+                {{engine.get(), output.get(), N, nullptr, "packed_half"}},
+                M, K, nullptr, workspace.get());
+            capture.finish();
+            ASSERT_TRUE(recorded);
+        }
+        ASSERT_TRUE(graph->instantiate());
+        std::vector<GPUGraphKernelNodeInfo> nodes;
+        std::string error;
+        ASSERT_TRUE(graph->inspectKernelNodes(nodes, &error)) << error;
+        const auto projection = std::find_if(nodes.begin(), nodes.end(), [](const auto &node) {
+            return node.name.find("fp16_packed_batched_projection_kernel") != std::string::npos;
+        });
+        ASSERT_NE(projection, nodes.end());
+        EXPECT_EQ(projection->block_x, 128u);
+        EXPECT_EQ(projection->grid_x, unsigned(N));
+        EXPECT_EQ(projection->grid_y, unsigned(M));
+        EXPECT_EQ(projection->local_memory_bytes_per_thread, 0u);
+
+        for (int replay = 0; replay < 2; ++replay) {
+            for (size_t i = 0; i < source.size(); ++i)
+                source[i] = exhaustive_weights ? (replay ? -1.0f : 1.0f)
+                    : expand(word(i * 73 + 1 + replay * 113));
+            ASSERT_EQ(hipMemcpyAsync(input->gpu_data_ptr(), source.data(),
+                source.size() * sizeof(float), hipMemcpyHostToDevice, stream), hipSuccess);
+            ASSERT_EQ(hipMemsetAsync(output->gpu_data_ptr(), 0xFF,
+                observed.size() * sizeof(float), stream), hipSuccess);
+            ASSERT_TRUE(graph->launch());
+            ASSERT_EQ(hipMemcpyAsync(observed.data(), output->gpu_data_ptr(),
+                observed.size() * sizeof(float), hipMemcpyDeviceToHost, stream), hipSuccess);
+            ASSERT_EQ(hipStreamSynchronize(stream), hipSuccess);
+            for (int row = 0; row < M; ++row) {
+                for (int n = 0; n < N; ++n) {
+                    std::array<float, 256> sums{};
+                    for (int lane = 0; lane < 256; ++lane)
+                        for (int k = lane; k < K; k += 256)
+                            sums[lane] = std::fma(source[size_t(row) * K + k],
+                                expand(words[size_t(n) * K + k]), sums[lane]);
+                    for (int stride = 128; stride; stride >>= 1)
+                        for (int lane = 0; lane < stride; ++lane)
+                            sums[lane] += sums[lane + stride];
+                    ASSERT_EQ(std::bit_cast<uint32_t>(observed[size_t(row) * N + n]),
+                              std::bit_cast<uint32_t>(sums[0]))
+                        << "row=" << row << " n=" << n << " replay=" << replay;
+                }
+            }
+            for (int n = 0; n < N; ++n)
+                ASSERT_EQ(std::bit_cast<uint32_t>(observed[size_t(M) * N + n]), UINT32_C(0xFFFFFFFF));
+        }
+    };
+    prove(1, 63488, 1, true);
+    if (HasFatalFailure()) return;
+    for (const int K : {1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 2047, 2048, 2049, 4095, 4096, 4097}) {
+        for (const int M : {1, 8, 64}) {
+            prove(M, 17, K, false);
+            if (HasFatalFailure()) return;
+        }
+    }
+#endif
+}
+
+#ifdef HAVE_ROCM
+/** @test All original native sources retain per-leaf policy and physical extents in captured ordinary/grouped QKV. */
+TEST(Test__ROCmQuantisedGemmSmallM, CapturedOriginalOutputSliceAllNativeFormats)
+{
+    if (!hasROCmDevice()) GTEST_SKIP() << "No ROCm device available";
+    ASSERT_NO_THROW(original_output_slice_native::prove(DeviceId::rocm(0)));
+}
+#endif

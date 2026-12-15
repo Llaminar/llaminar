@@ -68,13 +68,14 @@ public:
     {
         STAGE_PARAMS_COMMON_FIELDS;
         IBackend *backend = nullptr; ///< Backend of the explicit owning GPU.
-        float *logits = nullptr; ///< Fresh full-vocabulary rows; stochastic penalties consume them in place.
+        const float *logits = nullptr; ///< Canonical full-vocabulary model rows; samplers never modify them.
         int vocab_size = 0;
         int logits_row_stride = 0;
         std::variant<Greedy, Stochastic> policy = Greedy{};
         Workspace workspace;
         sampling_math::OrdinaryGenerationPublication publication;
         const MTPGreedyPenaltyPolicy *penalties = nullptr; ///< Optional shared request policy; null explicitly admits no penalty transform.
+        int compact_shard_argmax_tp_size = 0; ///< When >0 (greedy penalty-free TP decode), `logits` holds gathered `[tp_size, 1, 2]` `(val, id)` pairs.
         /** @return Complete pointer, geometry and sampling-law identity. */
         bool operator==(const Params &) const = default;
     };

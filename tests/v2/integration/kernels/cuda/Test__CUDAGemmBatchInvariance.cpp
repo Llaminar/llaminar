@@ -6,12 +6,17 @@
  * points with identical inputs, production launch policy, explicit streams,
  * persistent workspace, and both serial and concurrent projection schedules.
  * Every retained schedule must reproduce the same output bytes across repeats.
+ * Dirty-workspace regressions poison reusable partials before each replay and
+ * require complete live overwrite without a native graph clear. Unused output
+ * capacity remains poisoned, so allocation size cannot substitute for live M.
  *
  * These cases localize failures among kernel arithmetic, side-stream event
  * ordering, and workspace partition ownership. They deliberately use the real
  * optimized path; there is no alternate deterministic prefill implementation.
  */
 
+#include "backends/GPUDeviceProcessLifetime.h"
+#include "utils/MPISessionOwner.h"
 #include <gtest/gtest.h>
 
 #include "tensors/Tensors.h"
@@ -19,6 +24,8 @@
 #include "kernels/KernelFactory.h"
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #include "backends/ComputeBackend.h"
+#include "backends/GPUDeviceContextPool.h"
+#include "backends/IGPUGraphCapture.h"
 #include "execution/local_execution/device/DeviceContext.h"
 #include "execution/local_execution/coherence/GpuCoherence.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -33,11 +40,13 @@
 #include "utils/MPIContext.h"
 #ifdef HAVE_CUDA
 #include "backends/cuda/CUDABackend.h"
+#include "kernels/cuda/gemm/CUDANativeQuantisedPrefillDiagnostics.h"
 #include <cuda_runtime.h>
 #endif
 
 #include "../../../utils/CUDATestUtils.h"
 #include "../../../utils/GpuPreparedGemmHarness.h"
+#include "../../../utils/OriginalOutputSliceNativeFixture.h"
 #include "../../../utils/TestTensorFactory.h"
 #include "../../../utils/ScopedGPUStream.h"
 #include "../../../utils/QuantizedVerifierFormats.h"
@@ -61,13 +70,13 @@ using TensorProjectionDesc = llaminar2::ITensorGemm::TensorProjectionDesc;
 #ifdef HAVE_CUDA
 extern "C"
 {
-    void cudaNativeVNNIPrefill_setBK256Mode(int mode);
-    int cudaNativeVNNIPrefill_getBK256Mode();
-    void cudaNativeVNNIPrefill_setCanonicalKPartitionMode(bool enabled);
-    bool cudaNativeVNNIPrefill_getCanonicalKPartitionMode();
-    void cudaNativeVNNIPrefill_setExactOverlayEnabled(bool enabled);
-    bool cudaNativeVNNIPrefill_getExactOverlayEnabled();
-    bool cudaNativeVNNIPrefill_getWorkspacePlan(
+    void cudaNativeQuantisedPrefill_setBK256Mode(int mode);
+    int cudaNativeQuantisedPrefill_getBK256Mode();
+    void cudaNativeQuantisedPrefill_setCanonicalKPartitionMode(bool enabled);
+    bool cudaNativeQuantisedPrefill_getCanonicalKPartitionMode();
+    void cudaNativeQuantisedPrefill_setExactOverlayEnabled(bool enabled);
+    bool cudaNativeQuantisedPrefill_getExactOverlayEnabled();
+    bool cudaNativeQuantisedPrefill_getWorkspacePlan(
         uint8_t codebook_id,
         int M,
         int N,
@@ -75,7 +84,7 @@ extern "C"
         int cuda_device_id,
         size_t *canonical_kpart_partials_bytes,
         int *planned_k_partitions);
-    bool cudaNativeVNNIPrefill_getWorkspaceEnvelope(
+    bool cudaNativeQuantisedPrefill_getWorkspaceEnvelope(
         uint8_t codebook_id,
         int max_M,
         int N,
@@ -84,15 +93,15 @@ extern "C"
         size_t *canonical_kpart_partials_bytes,
         int *planned_k_partitions,
         int *planned_rows);
-    void cudaNativeVNNIPrefill_setForceTile(int tile_id);
-    void cudaNativeVNNIPrefill_getForceTile(int *tile_id);
-    void cudaNativeVNNIPrefill_getLastLaunchSelection(
+    void cudaNativeQuantisedPrefill_setForceTile(int tile_id);
+    void cudaNativeQuantisedPrefill_getForceTile(int *tile_id);
+    void cudaNativeQuantisedPrefill_getLastLaunchSelection(
         int *tile_id,
         int *k_partitions,
         int *used_bk256,
         int *used_canonical_kpart);
-    int cudaNativeVNNIPrefill_getLastLaunchUsedExactOverlay();
-    bool cudaNativeVNNIGemvTuned_queryCanonicalM1Schedule(
+    int cudaNativeQuantisedPrefill_getLastLaunchUsedExactOverlay();
+    bool cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
         uint8_t codebook_id,
         int n,
         int k,
@@ -112,22 +121,22 @@ namespace
     {
     public:
         ScopedCudaPrefillModes()
-            : bk256_(cudaNativeVNNIPrefill_getBK256Mode()),
+            : bk256_(cudaNativeQuantisedPrefill_getBK256Mode()),
               canonical_kpart_(
-                  cudaNativeVNNIPrefill_getCanonicalKPartitionMode()),
+                  cudaNativeQuantisedPrefill_getCanonicalKPartitionMode()),
               exact_overlay_enabled_(
-                  cudaNativeVNNIPrefill_getExactOverlayEnabled())
+                  cudaNativeQuantisedPrefill_getExactOverlayEnabled())
         {
-            cudaNativeVNNIPrefill_getForceTile(&force_tile_);
+            cudaNativeQuantisedPrefill_getForceTile(&force_tile_);
         }
 
         ~ScopedCudaPrefillModes()
         {
-            cudaNativeVNNIPrefill_setForceTile(force_tile_);
-            cudaNativeVNNIPrefill_setBK256Mode(bk256_);
-            cudaNativeVNNIPrefill_setCanonicalKPartitionMode(
+            cudaNativeQuantisedPrefill_setForceTile(force_tile_);
+            cudaNativeQuantisedPrefill_setBK256Mode(bk256_);
+            cudaNativeQuantisedPrefill_setCanonicalKPartitionMode(
                 canonical_kpart_);
-            cudaNativeVNNIPrefill_setExactOverlayEnabled(
+            cudaNativeQuantisedPrefill_setExactOverlayEnabled(
                 exact_overlay_enabled_);
         }
 
@@ -830,17 +839,17 @@ TEST_F(Test__CUDAGemmBatchInvariance, SingleKernel_SelfConsistency)
     }
 }
 
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_SelfConsistency)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantised_SelfConsistency)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
 #else
-    // NativeVNNI is now the sole CUDA GEMM path. Verify it produces
+    // NativeQuantised is now the sole CUDA GEMM path. Verify it produces
     // bitwise-identical results across repeated invocations.
     ScopedCudaPrefillModes mode_guard;
 
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
 
     const int M = 9;
     const int N = 896;
@@ -902,24 +911,24 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_SelfConsistency)
         }
     }
 
-    std::cout << "NativeVNNI self-consistency: min_cos=" << std::fixed << std::setprecision(6) << min_cos
+    std::cout << "NativeQuantised self-consistency: min_cos=" << std::fixed << std::setprecision(6) << min_cos
               << " max_diffs=" << max_diffs
               << " max_abs=" << std::scientific << max_abs << "\n";
 
-    EXPECT_EQ(max_diffs, 0u) << "NativeVNNI path changed bitwise across repeats";
-    EXPECT_FLOAT_EQ(max_abs, 0.0f) << "NativeVNNI path drift should be zero";
-    EXPECT_GE(min_cos, 0.999999) << "NativeVNNI path should be deterministic";
+    EXPECT_EQ(max_diffs, 0u) << "NativeQuantised path changed bitwise across repeats";
+    EXPECT_FLOAT_EQ(max_abs, 0.0f) << "NativeQuantised path drift should be zero";
+    EXPECT_GE(min_cos, 0.999999) << "NativeQuantised path should be deterministic";
 
     int selected_tile = -1;
     int selected_k_partitions = 0;
     int used_bk256 = 0;
     int used_canonical_kpart = 0;
-    cudaNativeVNNIPrefill_getLastLaunchSelection(
+    cudaNativeQuantisedPrefill_getLastLaunchSelection(
         &selected_tile,
         &selected_k_partitions,
         &used_bk256,
         &used_canonical_kpart);
-    std::cout << "NativeVNNI final auto selection: tile=" << selected_tile
+    std::cout << "NativeQuantised final auto selection: tile=" << selected_tile
               << " k_partitions=" << selected_k_partitions
               << " bk256=" << used_bk256
               << " canonical_kpart=" << used_canonical_kpart << "\n";
@@ -928,15 +937,15 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_SelfConsistency)
 #endif
 }
 
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_GroupedSmallMProductionScheduleIsStable)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantised_GroupedSmallMProductionScheduleIsStable)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
 #else
     ScopedCudaPrefillModes mode_guard;
 
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
 
     const int M = 72;
     const int N = 4864;
@@ -992,12 +1001,12 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_GroupedSmallMProductionSchedule
     int selected_k_partitions = 0;
     int used_bk256 = 0;
     int used_canonical_kpart = 0;
-    cudaNativeVNNIPrefill_getLastLaunchSelection(
+    cudaNativeQuantisedPrefill_getLastLaunchSelection(
         &selected_tile,
         &selected_k_partitions,
         &used_bk256,
         &used_canonical_kpart);
-    std::cout << "NativeVNNI grouped-small-M production selection: tile=" << selected_tile
+    std::cout << "NativeQuantised grouped-small-M production selection: tile=" << selected_tile
               << " k_partitions=" << selected_k_partitions
               << " bk256=" << used_bk256
               << " canonical_kpart=" << used_canonical_kpart << "\n";
@@ -1010,7 +1019,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_GroupedSmallMProductionSchedule
 }
 
 /**
- * @test Prove ordinary CUDA NativeVNNI prefill remains total below overlays.
+ * @test Prove ordinary CUDA NativeQuantised prefill remains total below overlays.
  *
  * Exact cells are additive and must never substitute for a total generic
  * format/geometry policy. This test explicitly bypasses installed cells, then
@@ -1019,7 +1028,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_GroupedSmallMProductionSchedule
  * publishes the generic selection. An unseen shape must therefore neither fail
  * dispatch nor silently suppress route telemetry.
  */
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36DensePromptPrefillUsesTotalHeuristic)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantised_Qwen36DensePromptPrefillUsesTotalHeuristic)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
@@ -1029,9 +1038,9 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36DensePromptPrefillUsesTot
     PerfStatsCollector::reset();
     ASSERT_TRUE(PerfStatsCollector::isEnabled());
 
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
-    cudaNativeVNNIPrefill_setExactOverlayEnabled(false);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setExactOverlayEnabled(false);
 
     struct Shape
     {
@@ -1114,7 +1123,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36DensePromptPrefillUsesTot
         int selected_k_partitions = 0;
         int used_bk256 = 0;
         int used_canonical_kpart = 0;
-        cudaNativeVNNIPrefill_getLastLaunchSelection(
+        cudaNativeQuantisedPrefill_getLastLaunchSelection(
             &selected_tile,
             &selected_k_partitions,
             &used_bk256,
@@ -1130,7 +1139,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36DensePromptPrefillUsesTot
         bool found = false;
         for (const auto &record : records)
         {
-            if (record.name != "cuda_native_vnni_prefill_calls")
+            if (record.name != "cuda_native_quantised_prefill_calls")
                 continue;
 
             auto tag = [&](const char *name) -> std::string
@@ -1153,7 +1162,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36DensePromptPrefillUsesTot
                 EXPECT_EQ(tag("bk256"), "0");
                 EXPECT_EQ(tag("canonical_kpart"), "0");
                 EXPECT_EQ(tag("sums_a"), "1")
-                    << "Qwen3.6 dense asymmetric NativeVNNI prefill must consume the "
+                    << "Qwen3.6 dense asymmetric NativeQuantised prefill must consume the "
                        "workspace-owned activation block sums instead of recomputing them "
                        "inside every output tile.";
                 EXPECT_EQ(record.device, "cuda:" + std::to_string(gpu_device_.ordinal));
@@ -1161,7 +1170,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36DensePromptPrefillUsesTot
                 break;
             }
         }
-        EXPECT_TRUE(found) << "NativeVNNI heuristic prefill dispatch must emit structured route counters for "
+        EXPECT_TRUE(found) << "NativeQuantised heuristic prefill dispatch must emit structured route counters for "
                            << shape.name << "\n"
                            << PerfStatsCollector::summaryString({"kernel"}, 0);
 
@@ -1174,13 +1183,13 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36DensePromptPrefillUsesTot
 #endif
 }
 
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNICanonicalKpartDeclaresPersistentWorkspaceScratch)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantisedCanonicalKpartDeclaresPersistentWorkspaceScratch)
 {
 #ifdef HAVE_CUDA
     ScopedCudaPrefillModes modes;
-    cudaNativeVNNIPrefill_setForceTile(/*T64x128_w2x2=*/1);
-    cudaNativeVNNIPrefill_setBK256Mode(-1);
-    cudaNativeVNNIPrefill_setCanonicalKPartitionMode(true);
+    cudaNativeQuantisedPrefill_setForceTile(/*T64x128_w2x2=*/1);
+    cudaNativeQuantisedPrefill_setBK256Mode(-1);
+    cudaNativeQuantisedPrefill_setCanonicalKPartitionMode(true);
 
     constexpr int M = 32;
     constexpr int N = 512;
@@ -1197,7 +1206,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNICanonicalKpartDeclaresPersistent
         cudaSuccess);
     int uses_ordered_reducer = 0;
     int canonical_k_partitions = 0;
-    ASSERT_TRUE(cudaNativeVNNIGemvTuned_queryCanonicalM1Schedule(
+    ASSERT_TRUE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
         /*Q4_0=*/0,
         N,
         K,
@@ -1228,7 +1237,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNICanonicalKpartDeclaresPersistent
     for (const auto &buf : reqs.buffers)
     {
         if (buf.name ==
-            GemmWorkspaceBuffers::CUDA_NATIVE_VNNI_PREFILL_CANONICAL_KPART_PARTIALS)
+            GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS)
         {
             found_canonical_kpart = true;
             EXPECT_GE(buf.size_bytes, expected_canonical_bytes);
@@ -1271,7 +1280,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNICanonicalKpartDeclaresPersistent
     int selected_k_partitions = 0;
     int used_bk256 = 0;
     int used_canonical_kpart = 0;
-    cudaNativeVNNIPrefill_getLastLaunchSelection(
+    cudaNativeQuantisedPrefill_getLastLaunchSelection(
         &selected_tile,
         &selected_k_partitions,
         &used_bk256,
@@ -1301,16 +1310,246 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNICanonicalKpartDeclaresPersistent
  * ordinary production policy controls throughout; forcing a tile would bypass
  * the installed overlay and would therefore fail to test the real path.
  */
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36Q6ExactOverlayMatchesWorkspacePlan)
+/**
+ * @brief Every production prefill format consumes fully overwritten dirty scratch.
+ *
+ * Capture the real prepared projection and retain large/small row graphs over
+ * one workspace. The untimed exact-M output is the arithmetic oracle; the
+ * broader all-format GEMM gates independently compare that arithmetic with
+ * serial decode. Native graph inspection separately rejects redundant clears.
+ * The two actual dense FFN-down shapes keep installed Auto dispatch enabled.
+ */
+TEST_F(Test__CUDAGemmBatchInvariance, CapturedCanonicalPartialsOverwriteAllFormats)
+{
+#ifndef HAVE_CUDA
+    GTEST_SKIP() << "CUDA build required";
+#else
+    ScopedCudaPrefillModes modes;
+    const auto stream = static_cast<cudaStream_t>(explicitProducerStream());
+    ASSERT_EQ(cudaSetDevice(gpu_device_.ordinal), cudaSuccess);
+    int sm_count = 0;
+    ASSERT_EQ(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
+                                    gpu_device_.ordinal), cudaSuccess);
+    auto verify = [&](const QuantizedVerifierFormatCase &format, int n, int k,
+                      bool installed_auto, bool require_empty_partition = false)
+    {
+        SCOPED_TRACE(::testing::Message() << format.label << " n=" << n
+            << " k=" << k << " installed_auto=" << installed_auto);
+        constexpr int max_rows = 65;
+        int ordered = 0, partitions = 0;
+        ASSERT_TRUE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+            format.device_execution_codebook_id, n, k, sm_count, &ordered, &partitions));
+        cudaNativeQuantisedPrefill_setForceTile(-1);
+        cudaNativeQuantisedPrefill_setBK256Mode(installed_auto ? 0 : -1);
+        cudaNativeQuantisedPrefill_setExactOverlayEnabled(installed_auto);
+        cudaNativeQuantisedPrefill_setCanonicalKPartitionMode(!installed_auto && ordered && partitions > 1);
+        auto weight = format.create({size_t(n), size_t(k)}, 92721);
+        auto prepared = makeGpuPreparedGemm(weight.get(), gpu_device_,
+            std::string("test.overwrite.") + format.label + "." + std::to_string(k));
+        auto *kernel = prepared.kernel;
+        ASSERT_NE(kernel, nullptr);
+        kernel->setGPUStream(stream);
+        auto *consumer = dynamic_cast<IWorkspaceConsumer *>(kernel);
+        ASSERT_NE(consumer, nullptr);
+        const auto requirements = consumer->getWorkspaceRequirements(max_rows, n, k);
+        DeviceWorkspaceManager workspace(gpu_device_, requirements.total_bytes_with_alignment() + 4096);
+        ASSERT_TRUE(workspace.allocate(requirements));
+        consumer->bindWorkspace(&workspace);
+        FP32Tensor input({size_t(max_rows), size_t(k)}), output({size_t(max_rows), size_t(n)});
+        for (size_t i = 0; i < input.numel(); ++i)
+            input.mutable_data()[i] = 0.015625f * float(int((i * 17 + 9) % 47) - 23);
+        ASSERT_TRUE(input.ensureOnDevice(gpu_device_, stream));
+        ASSERT_TRUE(output.ensureOnDevice(gpu_device_, stream));
+        const auto launch = [&](int rows)
+        {
+            return kernel->multiply_tensor(&input, &output, rows, n, k,
+                true, 1.0f, 0.0f, nullptr, nullptr, gpu_device_.ordinal, &workspace);
+        };
+        std::array<int, 3> row_counts{65, 17, 64};
+        std::array<std::vector<float>, 3> expected;
+        std::array<int, 3> empty_partition_begin{};
+        std::array<int, 3> captured_partition_counts{};
+        std::array<cudaGraph_t, 3> graphs{};
+        std::array<cudaGraphExec_t, 3> executables{};
+        struct Retirement
+        {
+            cudaStream_t stream;
+            IWorkspaceConsumer *consumer;
+            std::array<cudaGraph_t, 3> &graphs;
+            std::array<cudaGraphExec_t, 3> &executables;
+            /** @brief Join diagnostic work before unbinding or releasing graph storage. */
+            ~Retirement()
+            {
+                (void)cudaStreamSynchronize(stream);
+                for (auto executable : executables) if (executable) (void)cudaGraphExecDestroy(executable);
+                for (auto graph : graphs) if (graph) (void)cudaGraphDestroy(graph);
+                consumer->unbindWorkspace();
+            }
+        } retirement{stream, consumer, graphs, executables};
+        bool exercised_partition_writer = false;
+        bool exercised_empty_partition = false;
+        for (size_t index = 0; index < row_counts.size(); ++index)
+        {
+            const int rows = row_counts[index];
+            expected[index].resize(size_t(rows) * n);
+            ASSERT_TRUE(launch(rows));
+            ASSERT_EQ(cudaMemcpyAsync(expected[index].data(), output.gpu_data_ptr(),
+                expected[index].size() * sizeof(float), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), cudaSuccess);
+            bool launched = false;
+            {
+                GraphCaptureGuard guard;
+                launched = launch(rows);
+            }
+            const auto ended = cudaStreamEndCapture(stream, &graphs[index]);
+            ASSERT_TRUE(launched);
+            ASSERT_EQ(ended, cudaSuccess);
+            int tile = -1, count = 0, bk256 = 0, canonical = 0;
+            cudaNativeQuantisedPrefill_getLastLaunchSelection(&tile, &count, &bk256, &canonical);
+            exercised_partition_writer |= canonical != 0;
+            captured_partition_counts[index] = count;
+            size_t node_count = 0;
+            ASSERT_EQ(cudaGraphGetNodes(graphs[index], nullptr, &node_count), cudaSuccess);
+            std::vector<cudaGraphNode_t> nodes(node_count);
+            ASSERT_EQ(cudaGraphGetNodes(graphs[index], nodes.data(), &node_count), cudaSuccess);
+            size_t clears = 0;
+            for (auto node : nodes)
+            {
+                cudaGraphNodeType type;
+                ASSERT_EQ(cudaGraphNodeGetType(node, &type), cudaSuccess);
+                clears += type == cudaGraphNodeTypeMemset;
+            }
+            EXPECT_EQ(clears, 0u) << "complete projection writers must not capture a scratch clear";
+            if (require_empty_partition)
+            {
+                // This diagnostic changes the retained producer/reducer
+                // partition count together, never installed policy. One fewer
+                // plane preserves complete K coverage and creates empty tail
+                // planes without requiring more scratch. Match both exact
+                // core symbols before editing their typed launch arguments.
+                ASSERT_NE(canonical, 0);
+                ASSERT_GT(count, 2);
+                const int diagnostic_count = count - 1;
+                captured_partition_counts[index] = diagnostic_count;
+                CUDADensePrefillKernelResources producer_resources{}, reducer_resources{};
+                ASSERT_TRUE(cudaNativeQuantisedPrefill_queryLastLaunchResources(
+                    format.device_execution_codebook_id, n, k, gpu_device_.ordinal,
+                    &producer_resources, &reducer_resources));
+                bool changed_producer = false, changed_reducer = false;
+                for (auto node : nodes)
+                {
+                    cudaGraphNodeType type;
+                    ASSERT_EQ(cudaGraphNodeGetType(node, &type), cudaSuccess);
+                    if (type != cudaGraphNodeTypeKernel) continue;
+                    cudaKernelNodeParams params{};
+                    ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &params), cudaSuccess);
+                    ASSERT_NE(params.kernelParams, nullptr);
+                    if (params.func == reducer_resources.kernel_symbol)
+                    {
+                        constexpr int reducer_partition_argument = 6;
+                        ASSERT_EQ(*static_cast<const int *>(params.kernelParams[reducer_partition_argument]), count);
+                        params.kernelParams[reducer_partition_argument] = const_cast<int *>(&diagnostic_count);
+                        ASSERT_EQ(cudaGraphKernelNodeSetParams(node, &params), cudaSuccess);
+                        changed_reducer = true;
+                        continue;
+                    }
+                    if (params.func != producer_resources.kernel_symbol) continue;
+                    // A, payload, metadata planes, C, scales_A, sums_A, C_existing,
+                    // bias, M, N, K, alpha, beta, geometry, ordered-reducer flag.
+                    constexpr int geometry_argument = 13;
+                    auto geometry = *static_cast<const llaminar2::cuda::prefill::CanonicalM1PartitionGeometry *>(
+                        params.kernelParams[geometry_argument]);
+                    ASSERT_EQ(geometry.count, count);
+                    geometry.count = diagnostic_count;
+                    geometry.blocks_per_partition = (k / 32 + diagnostic_count - 1) / diagnostic_count;
+                    params.kernelParams[geometry_argument] = &geometry;
+                    params.gridDim.z = diagnostic_count;
+                    ASSERT_EQ(cudaGraphKernelNodeSetParams(node, &params), cudaSuccess);
+                    empty_partition_begin[index] =
+                        (k / 32 + geometry.blocks_per_partition - 1) / geometry.blocks_per_partition;
+                    ASSERT_LT(empty_partition_begin[index], diagnostic_count);
+                    changed_producer = true;
+                }
+                ASSERT_TRUE(changed_producer);
+                ASSERT_TRUE(changed_reducer);
+                exercised_empty_partition = true;
+            }
+            ASSERT_EQ(cudaGraphInstantiate(&executables[index], graphs[index], nullptr, nullptr, 0), cudaSuccess);
+            if (require_empty_partition)
+            {
+                // Exact-M arithmetic oracle for this diagnostic partition
+                // geometry. Ordinary/Auto geometry above retains its original
+                // oracle and independent serial-decode certification gates.
+                ASSERT_EQ(cudaGraphLaunch(executables[index], stream), cudaSuccess);
+                ASSERT_EQ(cudaMemcpyAsync(expected[index].data(), output.gpu_data_ptr(),
+                    expected[index].size() * sizeof(float), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+                ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            }
+        }
+        if (installed_auto || (ordered && partitions > 1))
+            EXPECT_TRUE(exercised_partition_writer) << "the real canonical-partition producer must run";
+        if (require_empty_partition)
+            EXPECT_TRUE(exercised_empty_partition) << "the producer must define trailing empty K planes";
+        // Poison all mutable projection scratch, including currently dormant
+        // buffers. Immutable codebooks and prepared weights remain untouched.
+        const std::array scratch_names{
+            GemmWorkspaceBuffers::QUANT_A, GemmWorkspaceBuffers::SCALES_A,
+            GemmWorkspaceBuffers::SCALES_A_BLOCKWISE, GemmWorkspaceBuffers::SUMS_A_BLOCKWISE,
+            GemmWorkspaceBuffers::ACC_INT32, GemmWorkspaceBuffers::TEMP_C_FP32,
+            GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS};
+        std::vector<uint32_t> actual(output.numel());
+        for (int replay = 0; replay < 20; ++replay)
+        {
+            const size_t index = size_t(replay) % row_counts.size();
+            SCOPED_TRACE(::testing::Message() << "replay=" << replay << " rows=" << row_counts[index]);
+            for (const auto *name : scratch_names)
+            {
+                const size_t bytes = workspace.getBufferSize(name);
+                if (bytes) ASSERT_EQ(cudaMemsetAsync(workspace.getBuffer(name), 0xff, bytes, stream), cudaSuccess);
+            }
+            ASSERT_EQ(cudaMemsetAsync(output.gpu_data_ptr(), 0xff, output.size_bytes(), stream), cudaSuccess);
+            ASSERT_EQ(cudaGraphLaunch(executables[index], stream), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(actual.data(), output.gpu_data_ptr(), output.size_bytes(),
+                                     cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            std::vector<uint32_t> empty_planes;
+            if (require_empty_partition)
+            {
+                const auto plane_elements = size_t(row_counts[index]) * n;
+                empty_planes.resize(size_t(captured_partition_counts[index] - empty_partition_begin[index]) * plane_elements);
+                const auto *partials = static_cast<const float *>(workspace.getBuffer(
+                    GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS));
+                ASSERT_EQ(cudaMemcpyAsync(empty_planes.data(),
+                    partials + size_t(empty_partition_begin[index]) * plane_elements,
+                    empty_planes.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream), cudaSuccess);
+            }
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            ASSERT_EQ(std::memcmp(actual.data(), expected[index].data(), expected[index].size() * sizeof(float)), 0)
+                << "dirty workspace changed exact-M output bytes";
+            for (size_t element = expected[index].size(); element < actual.size(); ++element)
+                ASSERT_EQ(actual[element], 0xffffffffu) << "writer touched unused output capacity";
+            for (const auto bits : empty_planes)
+                ASSERT_EQ(bits, 0u) << "an empty K plane must completely overwrite poison with +0";
+        }
+    };
+    for (const auto &format : quantizedVerifierFormats()) verify(format, 512, 2048, false);
+    for (const auto &format : quantizedVerifierFormats())
+        if (format.tensor_type == TensorType::IQ4_XS)
+            for (const int k : {17408, 8704}) verify(format, 5120, k, true);
+    for (const auto &format : quantizedVerifierFormats()) verify(format, 512, 2048, false, true);
+#endif
+}
+
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantised_Qwen36Q6ExactOverlayMatchesWorkspacePlan)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
 #else
     ScopedCudaPrefillModes mode_guard;
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
-    cudaNativeVNNIPrefill_setCanonicalKPartitionMode(false);
-    cudaNativeVNNIPrefill_setExactOverlayEnabled(true);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setCanonicalKPartitionMode(false);
+    cudaNativeQuantisedPrefill_setExactOverlayEnabled(true);
 
     struct OverlayCase
     {
@@ -1369,7 +1608,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36Q6ExactOverlayMatchesWork
                 test_case.m, test_case.n, test_case.k);
         const auto *canonical_partials = requirements.find(
             GemmWorkspaceBuffers::
-                CUDA_NATIVE_VNNI_PREFILL_CANONICAL_KPART_PARTIALS);
+                CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS);
         if (test_case.expected_canonical_kpart)
         {
             ASSERT_NE(canonical_partials, nullptr)
@@ -1423,13 +1662,13 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36Q6ExactOverlayMatchesWork
         int selected_k_partitions = 0;
         int used_bk256 = 0;
         int used_canonical_kpart = 0;
-        cudaNativeVNNIPrefill_getLastLaunchSelection(
+        cudaNativeQuantisedPrefill_getLastLaunchSelection(
             &selected_tile,
             &selected_k_partitions,
             &used_bk256,
             &used_canonical_kpart);
 
-        EXPECT_EQ(cudaNativeVNNIPrefill_getLastLaunchUsedExactOverlay(), 1);
+        EXPECT_EQ(cudaNativeQuantisedPrefill_getLastLaunchUsedExactOverlay(), 1);
         EXPECT_EQ(selected_tile, test_case.expected_tile);
         EXPECT_EQ(used_bk256, 0);
         EXPECT_EQ(
@@ -1445,7 +1684,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36Q6ExactOverlayMatchesWork
          * all other production controls unchanged so provenance alone proves
          * that the explicit profiler scope owns selection.
          */
-        cudaNativeVNNIPrefill_setExactOverlayEnabled(false);
+        cudaNativeQuantisedPrefill_setExactOverlayEnabled(false);
         ASSERT_TRUE(kernel->multiply_tensor(
             &input,
             &output,
@@ -1460,9 +1699,9 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36Q6ExactOverlayMatchesWork
             gpu_device_.ordinal,
             workspace_.get()));
         ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-        EXPECT_EQ(cudaNativeVNNIPrefill_getLastLaunchUsedExactOverlay(), 0)
+        EXPECT_EQ(cudaNativeQuantisedPrefill_getLastLaunchUsedExactOverlay(), 0)
             << "Profiler bypass must expose the generic AUTO policy";
-        cudaNativeVNNIPrefill_setExactOverlayEnabled(true);
+        cudaNativeQuantisedPrefill_setExactOverlayEnabled(true);
 
         workspace_consumer->unbindWorkspace();
         workspace_.reset();
@@ -1487,7 +1726,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36Q6ExactOverlayMatchesWork
  * cached request rather than returning stale policy state.
  */
 TEST_F(Test__CUDAGemmBatchInvariance,
-       NativeVNNIPrefillWorkspaceEnvelopeCoversAllCodebooksAndBuckets)
+       NativeQuantisedPrefillWorkspaceEnvelopeCoversAllCodebooksAndBuckets)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
@@ -1495,10 +1734,10 @@ TEST_F(Test__CUDAGemmBatchInvariance,
     ScopedCudaPrefillModes mode_guard;
     ScopedDebugEnvOverride concurrent_env(
         "LLAMINAR_CUDA_CONCURRENT_PREFILL", "1");
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
-    cudaNativeVNNIPrefill_setCanonicalKPartitionMode(false);
-    cudaNativeVNNIPrefill_setExactOverlayEnabled(true);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setCanonicalKPartitionMode(false);
+    cudaNativeQuantisedPrefill_setExactOverlayEnabled(true);
 
     constexpr std::array<uint8_t, 16> codebooks = {
         0, 4, 5, 6, 7, 8, 9, 10,
@@ -1519,7 +1758,7 @@ TEST_F(Test__CUDAGemmBatchInvariance,
                 break;
             size_t bucket_bytes = 0;
             int bucket_partitions = 1;
-            ASSERT_TRUE(cudaNativeVNNIPrefill_getWorkspacePlan(
+            ASSERT_TRUE(cudaNativeQuantisedPrefill_getWorkspacePlan(
                 codebook,
                 bucket,
                 kN,
@@ -1533,7 +1772,7 @@ TEST_F(Test__CUDAGemmBatchInvariance,
         size_t envelope_bytes = 0;
         int envelope_partitions = 1;
         int envelope_rows = 0;
-        ASSERT_TRUE(cudaNativeVNNIPrefill_getWorkspaceEnvelope(
+        ASSERT_TRUE(cudaNativeQuantisedPrefill_getWorkspaceEnvelope(
             codebook,
             kMaxM,
             kN,
@@ -1550,7 +1789,7 @@ TEST_F(Test__CUDAGemmBatchInvariance,
     size_t q8_envelope_bytes = 0;
     int q8_partitions = 1;
     int q8_rows = 0;
-    ASSERT_TRUE(cudaNativeVNNIPrefill_getWorkspaceEnvelope(
+    ASSERT_TRUE(cudaNativeQuantisedPrefill_getWorkspaceEnvelope(
         /*Q8_0=*/19,
         kMaxM,
         kN,
@@ -1578,24 +1817,24 @@ TEST_F(Test__CUDAGemmBatchInvariance,
         workspace_consumer->getWorkspaceRequirements(kMaxM, kN, kK);
     const auto *exact_partials = exact_requirements.find(
         GemmWorkspaceBuffers::
-            CUDA_NATIVE_VNNI_PREFILL_CANONICAL_KPART_PARTIALS);
+            CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS);
     ASSERT_NE(exact_partials, nullptr);
     EXPECT_EQ(exact_partials->size_bytes, q8_envelope_bytes * 4u)
         << "Concurrent QKV-style replay owns four disjoint reducer slots";
 
-    cudaNativeVNNIPrefill_setExactOverlayEnabled(false);
+    cudaNativeQuantisedPrefill_setExactOverlayEnabled(false);
     const WorkspaceRequirements generic_requirements =
         workspace_consumer->getWorkspaceRequirements(kMaxM, kN, kK);
     EXPECT_EQ(
         generic_requirements.find(
             GemmWorkspaceBuffers::
-                CUDA_NATIVE_VNNI_PREFILL_CANONICAL_KPART_PARTIALS),
+                CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS),
         nullptr)
         << "The workspace cache key must include exact-overlay policy state";
 #endif
 }
 
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36QKVConcurrentPrefillUsesCanonicalKpartScratchSlots)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantised_Qwen36QKVConcurrentPrefillUsesCanonicalKpartScratchSlots)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
@@ -1603,9 +1842,9 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36QKVConcurrentPrefillUsesC
     ScopedCudaPrefillModes mode_guard;
     ScopedDebugEnvOverride concurrent_env(
         "LLAMINAR_CUDA_CONCURRENT_PREFILL", "1");
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
-    cudaNativeVNNIPrefill_setCanonicalKPartitionMode(true);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setCanonicalKPartitionMode(true);
 
     constexpr int M = 600;
     constexpr int N = 1024;
@@ -1621,7 +1860,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36QKVConcurrentPrefillUsesC
         cudaSuccess);
     int uses_ordered_reducer = 0;
     int canonical_k_partitions = 0;
-    ASSERT_TRUE(cudaNativeVNNIGemvTuned_queryCanonicalM1Schedule(
+    ASSERT_TRUE(cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
         /*Q4_K=*/5,
         N,
         K,
@@ -1661,7 +1900,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36QKVConcurrentPrefillUsesC
     reqs.merge(v_ws->getWorkspaceRequirements(M, N, K));
 
     const auto *canonical_kpart = reqs.find(
-        GemmWorkspaceBuffers::CUDA_NATIVE_VNNI_PREFILL_CANONICAL_KPART_PARTIALS);
+        GemmWorkspaceBuffers::CUDA_NATIVE_QUANTISED_PREFILL_CANONICAL_KPART_PARTIALS);
     ASSERT_NE(canonical_kpart, nullptr);
     EXPECT_GE(
         canonical_kpart->size_bytes,
@@ -1712,7 +1951,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36QKVConcurrentPrefillUsesC
     int selected_k_partitions = 0;
     int used_bk256 = 0;
     int used_canonical_kpart = 0;
-    cudaNativeVNNIPrefill_getLastLaunchSelection(
+    cudaNativeQuantisedPrefill_getLastLaunchSelection(
         &selected_tile,
         &selected_k_partitions,
         &used_bk256,
@@ -1729,14 +1968,14 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36QKVConcurrentPrefillUsesC
 #endif
 }
 
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36IQ3SQKVConcurrentPrefillLaunches)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantised_Qwen36IQ3SQKVConcurrentPrefillLaunches)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
 #else
     ScopedCudaPrefillModes mode_guard;
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
 
     constexpr int M = 600;
     constexpr int N = 1024;
@@ -1817,14 +2056,14 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36IQ3SQKVConcurrentPrefillL
 #endif
 }
 
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36MoEMixedQKVConcurrentDecodeBindsGemvWorkspace)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantised_Qwen36MoEMixedQKVConcurrentDecodeBindsGemvWorkspace)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
 #else
     ScopedCudaPrefillModes mode_guard;
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
 
     constexpr int M = 1;
     constexpr int N_Q = 8192;
@@ -1957,7 +2196,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNI_Qwen36MoEMixedQKVConcurrentDeco
 #endif
 }
 
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNIConcurrentPrefillRepeatsBitwise)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantisedConcurrentPrefillRepeatsBitwise)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
@@ -1969,8 +2208,8 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNIConcurrentPrefillRepeatsBitwise)
     ASSERT_TRUE(debugEnv().gemm.deterministic);
     EXPECT_TRUE(debugEnv().gemm.cuda_concurrent_prefill);
 
-    cudaNativeVNNIPrefill_setForceTile(/*T64x128_w4x2=*/4);
-    cudaNativeVNNIPrefill_setBK256Mode(-1);
+    cudaNativeQuantisedPrefill_setForceTile(/*T64x128_w4x2=*/4);
+    cudaNativeQuantisedPrefill_setBK256Mode(-1);
 
     constexpr int M = 72;
     constexpr int N = 1024;
@@ -2018,7 +2257,7 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNIConcurrentPrefillRepeatsBitwise)
         int selected_k_partitions = 0;
         int used_bk256 = 0;
         int used_canonical_kpart = 0;
-        cudaNativeVNNIPrefill_getLastLaunchSelection(
+        cudaNativeQuantisedPrefill_getLastLaunchSelection(
             &selected_tile,
             &selected_k_partitions,
             &used_bk256,
@@ -2192,11 +2431,12 @@ TEST_F(Test__CUDAGemmBatchInvariance,
         {std::move(stage_plan)},
         "CUDA concurrent QKV bias regression");
 
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t graph_exec = nullptr;
-    ASSERT_EQ(
-        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
-        cudaSuccess);
+    // The exact worker generation owns shared projection side streams for
+    // the whole native capture, not only each multiply_fused_tensor call.
+    auto capture_owner = GPUDeviceContextPool::instance().retainNvidiaContext(gpu_device_.ordinal);
+    auto graph = capture_owner->createGraphCapture(root_stream);
+    ASSERT_NE(graph, nullptr);
+    ASSERT_TRUE(graph->beginCapture());
     bool capture_body_ok = false;
     std::string capture_error;
     try
@@ -2212,16 +2452,13 @@ TEST_F(Test__CUDAGemmBatchInvariance,
     {
         capture_error = error.what();
     }
-    const cudaError_t capture_end = cudaStreamEndCapture(stream, &graph);
+    const bool capture_end = graph->endCapture();
     ASSERT_TRUE(capture_error.empty()) << capture_error;
     ASSERT_TRUE(capture_body_ok);
-    ASSERT_EQ(capture_end, cudaSuccess);
-    ASSERT_NE(graph, nullptr);
-    ASSERT_EQ(
-        cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0),
-        cudaSuccess);
-    ASSERT_NE(graph_exec, nullptr);
-    ASSERT_EQ(cudaGraphLaunch(graph_exec, stream), cudaSuccess);
+    ASSERT_TRUE(capture_end);
+    ASSERT_TRUE(graph->instantiate());
+    ASSERT_TRUE(graph->hasExecutable());
+    ASSERT_TRUE(graph->launchOnStream(root_stream));
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
 
     std::vector<float> actual_q(expected_q.size());
@@ -2245,8 +2482,7 @@ TEST_F(Test__CUDAGemmBatchInvariance,
     expectBitwiseEqual(actual_k, expected_k, "captured concurrent K bias");
     expectBitwiseEqual(actual_v, expected_v, "captured concurrent V bias");
 
-    ASSERT_EQ(cudaGraphExecDestroy(graph_exec), cudaSuccess);
-    ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    graph.reset(); // Retire captured workspace pointers before unbinding their owner.
     cleanupSharedWorkspace({q_kernel, k_kernel, v_kernel});
     llaminar::v2::kernels::KernelFactory::clearCacheFor(wq.get());
     llaminar::v2::kernels::KernelFactory::clearCacheFor(wk.get());
@@ -2254,7 +2490,7 @@ TEST_F(Test__CUDAGemmBatchInvariance,
 #endif
 }
 
-TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNIConcurrentDecodeRepeatsBitwise)
+TEST_F(Test__CUDAGemmBatchInvariance, NativeQuantisedConcurrentDecodeRepeatsBitwise)
 {
 #ifndef HAVE_CUDA
     GTEST_SKIP() << "CUDA build required";
@@ -2266,8 +2502,8 @@ TEST_F(Test__CUDAGemmBatchInvariance, NativeVNNIConcurrentDecodeRepeatsBitwise)
     ASSERT_FALSE(debugEnv().gemm.deterministic);
     EXPECT_TRUE(debugEnv().gemm.cuda_concurrent_decode);
 
-    cudaNativeVNNIPrefill_setForceTile(-1);
-    cudaNativeVNNIPrefill_setBK256Mode(0);
+    cudaNativeQuantisedPrefill_setForceTile(-1);
+    cudaNativeQuantisedPrefill_setBK256Mode(0);
 
     constexpr int M = 1;
     constexpr int N_Q = 512;
@@ -2481,9 +2717,12 @@ TEST_F(Test__CUDAGemmBatchInvariance,
         };
         GraphCaptureDependencyLedger ledger(
             gpu_device_, stream, {std::move(stage_plan)}, "merged workspace regression");
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t executable = nullptr;
-        ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), cudaSuccess);
+        // Retain the actual context from lookup through native capture and
+        // every dirty replay; standalone capture cannot own its shared streams.
+        auto capture_owner = GPUDeviceContextPool::instance().retainNvidiaContext(gpu_device_.ordinal);
+        auto graph = capture_owner->createGraphCapture(stream);
+        ASSERT_NE(graph, nullptr);
+        ASSERT_TRUE(graph->beginCapture());
         bool recorded = false;
         std::string error;
         try
@@ -2498,17 +2737,18 @@ TEST_F(Test__CUDAGemmBatchInvariance,
         {
             error = failure.what();
         }
-        const auto capture_end = cudaStreamEndCapture(stream, &graph);
+        const bool capture_end = graph->endCapture();
         ASSERT_TRUE(error.empty()) << error;
         ASSERT_TRUE(recorded);
-        ASSERT_EQ(capture_end, cudaSuccess);
-        ASSERT_EQ(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), cudaSuccess);
+        ASSERT_TRUE(capture_end);
+        ASSERT_TRUE(graph->instantiate());
+        ASSERT_TRUE(graph->hasExecutable());
         for (int replay = 0; replay < 20; ++replay)
         {
             for (size_t i = 0; i < outputs.size(); ++i)
                 ASSERT_EQ(cudaMemsetAsync(outputs[i]->gpu_data_ptr(), 0xff,
                     columns[i] * sizeof(float), stream), cudaSuccess);
-            ASSERT_EQ(cudaGraphLaunch(executable, stream), cudaSuccess);
+            ASSERT_TRUE(graph->launchOnStream(stream));
             for (size_t i = 0; i < outputs.size(); ++i)
             {
                 std::vector<float> actual(columns[i]);
@@ -2518,8 +2758,7 @@ TEST_F(Test__CUDAGemmBatchInvariance,
                 expectBitwiseEqual(actual, expected[i], format.label);
             }
         }
-        ASSERT_EQ(cudaGraphExecDestroy(executable), cudaSuccess);
-        ASSERT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+        graph.reset(); // Captured pointers retire before shared workspace/cache cleanup.
         cleanupSharedWorkspace(kernels);
         for (auto &weight : weights)
             llaminar::v2::kernels::KernelFactory::clearCacheFor(weight.get());
@@ -2555,10 +2794,23 @@ TEST_F(Test__CUDAGemmBatchInvariance,
 
 int main(int argc, char **argv)
 {
+    if (auto terminal = llaminar2::MPISessionOwner::enterProcess(argc, argv))
+        return *terminal;
+    llaminar2::GPUDeviceProcessLifetime gpu_process_lifetime;
+
     int provided;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
     ::testing::InitGoogleTest(&argc, argv);
     int result = RUN_ALL_TESTS();
+    llaminar2::GPUDeviceProcessLifetime::retireActive();
     MPI_Finalize();
     return result;
 }
+
+#ifdef HAVE_CUDA
+/** @test All original native sources preserve Q and exact source-slice bytes in captured ordinary/grouped QKV. */
+TEST_F(Test__CUDAGemmBatchInvariance, CapturedOriginalOutputSliceAllNativeFormats)
+{
+    ASSERT_NO_THROW(original_output_slice_native::prove(gpu_device_));
+}
+#endif

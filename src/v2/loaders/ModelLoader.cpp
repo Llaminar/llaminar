@@ -9,25 +9,87 @@
  * and admitted MPI sample reception; adding a format must not create a second
  * name/size catalog in the distributed planner. Native owned/borrowed payload
  * factories preserve bytes rather than dequantizing them for transport.
+ * Original expert projections compact exact K blocks/N rows in the same final
+ * storage owner; they neither reinterpret a full-parent stride nor requantize.
  */
 
+#include "memory/CPUStorageRoot.h"
+#include <string_view>
+#include "planning/PhysicalMemoryAuthority.h"
 #include "../utils/Logger.h"
 #include "../utils/WeightLoadingProfiler.h"
+#include "../utils/PerfStatsCollector.h"
 #include "../utils/OpenMPUtils.h"
 #include "ModelLoader.h"
+#include "BoundedGPUExpertSource.h"
+#include "PredictorQ4_0Repack.h"
+#include "PreparedWeightRepresentationContract.h"
+#include "WeightIdentity.h"
+#include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
 #include "../tensors/Tensors.h"
 #include "../tensors/TensorFactory.h"
 #include "../utils/MPIContext.h"
+#include <array>
+#include <cerrno>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
+#include <unordered_set>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace llaminar2
 {
     namespace
     {
+        /** Bounded per-thread batch buffer for strided K-slice pread() calls. */
+        constexpr size_t kStridedPreadScratchBytes = 256u * 1024u;
+
+#if !defined(_WIN32)
+        int openReadOnlyDescriptor(const std::string &path)
+        {
+            const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0)
+            {
+                throw std::runtime_error(
+                    "[ModelLoader] Failed to open read descriptor for '" + path +
+                    "' errno=" + std::to_string(errno));
+            }
+#ifdef POSIX_FADV_SEQUENTIAL
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+            return fd;
+        }
+
+        void preadExact(int fd, std::byte *out, size_t bytes, uint64_t offset, const std::string &name)
+        {
+            size_t completed = 0;
+            while (completed < bytes)
+            {
+                ssize_t got = -1;
+                do
+                {
+                    got = ::pread(
+                        fd,
+                        out + completed,
+                        bytes - completed,
+                        static_cast<off_t>(offset + completed));
+                } while (got < 0 && errno == EINTR);
+                if (got <= 0)
+                {
+                    throw std::runtime_error(
+                        "Short/error buffered pread of original native weight source: " + name);
+                }
+                completed += static_cast<size_t>(got);
+            }
+        }
+#endif
+
         /** Minimum selected payload that repays one OpenMP team launch. */
         constexpr size_t kParallelExpertSelectionCopyBytes =
             8u * 1024u * 1024u;
@@ -129,6 +191,10 @@ namespace llaminar2
                 return std::make_shared<IQ1_STensor>(shape, std::move(raw));
             case TensorType::IQ1_M:
                 return std::make_shared<IQ1_MTensor>(shape, std::move(raw));
+            case TensorType::MXFP4:
+                return std::make_shared<MXFP4Tensor>(shape, std::move(raw));
+            case TensorType::Q2_0:
+                return std::make_shared<Q2_0Tensor>(shape, std::move(raw));
             default:
                 throw std::runtime_error(
                     "ModelLoader cannot materialize selected experts for tensor type " +
@@ -140,6 +206,83 @@ namespace llaminar2
     // =============================================================================
     // GGUF VALUE ACCESSORS
     // =============================================================================
+
+    namespace
+    {
+        /**
+         * @brief Decode fixed-width integers without float conversion or unaligned loads.
+         * @tparam Destination Exact signed or unsigned 64-bit result type.
+         * @tparam Source On-disk integer element type.
+         * @param value Retained metadata payload.
+         * @param count Number of expected elements.
+         * @return Losslessly widened elements.
+         * @throws std::invalid_argument If payload size or integer range is invalid.
+         */
+        template <typename Destination, typename Source>
+        std::vector<Destination> decodeMetadataIntegers(const GGUFValue &value, uint64_t count)
+        {
+            if (count > std::numeric_limits<size_t>::max() / sizeof(Source) ||
+                value.data.size() != static_cast<size_t>(count) * sizeof(Source))
+                throw std::invalid_argument("GGUF integer metadata payload length mismatch");
+            std::vector<Destination> result;
+            result.reserve(static_cast<size_t>(count));
+            for (size_t i = 0; i < static_cast<size_t>(count); ++i)
+            {
+                Source source;
+                std::memcpy(&source, value.data.data() + i * sizeof(Source), sizeof(Source));
+                if constexpr (std::is_signed_v<Source> && !std::is_signed_v<Destination>)
+                {
+                    if (source < 0)
+                        throw std::invalid_argument("Negative GGUF integer cannot become uint64");
+                }
+                if constexpr (!std::is_signed_v<Source> && std::is_signed_v<Destination>)
+                {
+                    if (static_cast<uint64_t>(source) > static_cast<uint64_t>(INT64_MAX))
+                        throw std::invalid_argument("GGUF unsigned integer exceeds int64 range");
+                }
+                result.push_back(static_cast<Destination>(source));
+            }
+            return result;
+        }
+
+        /** @brief Dispatch only true GGUF integer subtypes to the exact decoder. */
+        template <typename Destination>
+        std::vector<Destination> metadataIntegers(
+            const GGUFValue &value, GGUFValueType element_type, uint64_t count)
+        {
+            switch (element_type)
+            {
+            case GGUFValueType::UINT8: return decodeMetadataIntegers<Destination, uint8_t>(value, count);
+            case GGUFValueType::INT8: return decodeMetadataIntegers<Destination, int8_t>(value, count);
+            case GGUFValueType::UINT16: return decodeMetadataIntegers<Destination, uint16_t>(value, count);
+            case GGUFValueType::INT16: return decodeMetadataIntegers<Destination, int16_t>(value, count);
+            case GGUFValueType::UINT32: return decodeMetadataIntegers<Destination, uint32_t>(value, count);
+            case GGUFValueType::INT32: return decodeMetadataIntegers<Destination, int32_t>(value, count);
+            case GGUFValueType::UINT64: return decodeMetadataIntegers<Destination, uint64_t>(value, count);
+            case GGUFValueType::INT64: return decodeMetadataIntegers<Destination, int64_t>(value, count);
+            default: throw std::invalid_argument("GGUF metadata requires an integer subtype");
+            }
+        }
+    }
+
+    uint64_t GGUFValue::asUInt64Checked() const
+    {
+        return metadataIntegers<uint64_t>(*this, type, 1).front();
+    }
+
+    std::vector<uint64_t> GGUFValue::asUInt64Array() const
+    {
+        if (type != GGUFValueType::ARRAY || !array_element_type)
+            throw std::invalid_argument("GGUF integer array requires its retained element subtype");
+        return metadataIntegers<uint64_t>(*this, *array_element_type, array_length);
+    }
+
+    std::vector<int64_t> GGUFValue::asInt64Array() const
+    {
+        if (type != GGUFValueType::ARRAY || !array_element_type)
+            throw std::invalid_argument("GGUF integer array requires its retained element subtype");
+        return metadataIntegers<int64_t>(*this, *array_element_type, array_length);
+    }
 
     uint32_t GGUFValue::asUInt32() const
     {
@@ -310,6 +453,10 @@ namespace llaminar2
             return TensorType::IQ1_S;
         case GGUFTensorType::IQ1_M:
             return TensorType::IQ1_M;
+        case GGUFTensorType::MXFP4:
+            return TensorType::MXFP4;
+        case GGUFTensorType::Q2_0:
+            return TensorType::Q2_0;
         default:
             throw std::invalid_argument(
                 "[ModelLoader] Unsupported GGUF tensor type " +
@@ -341,6 +488,8 @@ namespace llaminar2
         case GGUFTensorType::IQ2_S:
         case GGUFTensorType::IQ4_XS:
         case GGUFTensorType::IQ1_M:
+        case GGUFTensorType::MXFP4:
+        case GGUFTensorType::Q2_0:
             return true;
         default:
             return false;
@@ -378,7 +527,7 @@ namespace llaminar2
         case GGUFTensorType::Q6_K:
             return 210;
         case GGUFTensorType::Q8_K:
-            return 288;
+            return sizeof(Q8_KBlock);
         case GGUFTensorType::IQ2_XXS:
             return 66;
         case GGUFTensorType::IQ2_XS:
@@ -397,6 +546,10 @@ namespace llaminar2
             return 136; // IQ4_XS uses 256-element super-blocks (136 bytes), not 32-element blocks
         case GGUFTensorType::IQ1_M:
             return 56;
+        case GGUFTensorType::MXFP4:
+            return 17;
+        case GGUFTensorType::Q2_0:
+            return sizeof(Q2_0Block); // 18 bytes per 64 elements
         default:
             return 0;
         }
@@ -412,7 +565,10 @@ namespace llaminar2
         case GGUFTensorType::Q5_1:
         case GGUFTensorType::Q8_0:
         case GGUFTensorType::IQ4_NL:
+        case GGUFTensorType::MXFP4:
             return 32;
+        case GGUFTensorType::Q2_0:
+            return Q2_0Block::BLOCK_SIZE; // 64 elements per block
         case GGUFTensorType::IQ4_XS: // IQ4_XS uses 256-element super-blocks like K-quants
         case GGUFTensorType::Q2_K:
         case GGUFTensorType::Q3_K:
@@ -433,9 +589,243 @@ namespace llaminar2
         }
     }
 
+    namespace
+    {
+        /**
+         * @brief Normalize llama.cpp fused 2D row-concatenated Qwen4Exp GGUF tensors into
+         *        exact disjoint canonical row-slice directory entries without copying bytes.
+         *
+         * Upstream llama.cpp Qwen4Exp exports (e.g. IQ4_NL) pack four adjacent 2D projections
+         * contiguously along the output-row axis:
+         *   - blk.<L>.hc_attn_down_inject.weight -> [0:R) hc_attn_down + [R:R+B) hc_attn_inject
+         *   - blk.<L>.hc_ffn_down_inject.weight  -> [0:R) hc_ffn_down  + [R:R+B) hc_ffn_inject
+         *   - blk.<L>.attn_qkv_gate.weight       -> [0:N_qkv) attn_qkv + [N_qkv:N_qkv+N_z) attn_gate
+         *   - blk.<L>.ssm_beta_alpha.weight      -> [0:n_v) ssm_beta   + [n_v:2*n_v) ssm_alpha
+         *
+         * Row counts are derived strictly from authenticated GGUF metadata (no hardcoded
+         * constants). Dimension, byte-extent, alignment, or duplicate-name mismatches fail
+         * closed with std::invalid_argument.
+         */
+        void normalizeQwen4ExpFusedTensors(GGUFModel &model)
+        {
+            if (model.architecture != "qwen4exp")
+                return;
+
+            struct FusedPairSpec
+            {
+                std::string_view fused_suffix;
+                std::string_view first_suffix;
+                std::string_view second_suffix;
+                uint64_t first_rows = 0;
+                uint64_t second_rows = 0;
+            };
+
+            auto parseBlockPrefixAndSuffix = [](std::string_view name,
+                                                std::string_view &prefix,
+                                                std::string_view &suffix) -> bool {
+                if (!name.starts_with("blk."))
+                    return false;
+                const size_t dot = name.find('.', 4);
+                if (dot == std::string_view::npos || dot == 4)
+                    return false;
+                for (size_t i = 4; i < dot; ++i)
+                {
+                    if (name[i] < '0' || name[i] > '9')
+                        return false;
+                }
+                prefix = name.substr(0, dot + 1);
+                suffix = name.substr(dot + 1);
+                return true;
+            };
+
+            auto isFusedSuffix = [](std::string_view suffix) noexcept -> bool {
+                return suffix == "hc_attn_down_inject.weight" ||
+                       suffix == "hc_ffn_down_inject.weight" ||
+                       suffix == "attn_qkv_gate.weight" ||
+                       suffix == "ssm_beta_alpha.weight";
+            };
+
+            bool has_any_fused = false;
+            for (const auto &t : model.tensors)
+            {
+                std::string_view prefix, suffix;
+                if (parseBlockPrefixAndSuffix(t.name, prefix, suffix) && isFusedSuffix(suffix))
+                {
+                    has_any_fused = true;
+                    break;
+                }
+            }
+            if (!has_any_fused)
+                return;
+
+            auto requirePositiveMeta = [&](const std::string &key) -> uint64_t {
+                const auto it = model.metadata.find(key);
+                if (it == model.metadata.end())
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor normalization requires metadata key: " + key);
+                }
+                const uint64_t v = it->second.asUInt64Checked();
+                if (v == 0)
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor normalization requires positive metadata key: " + key);
+                }
+                return v;
+            };
+
+            const uint64_t low_rank = requirePositiveMeta("qwen4exp.hyper_connection.low_rank");
+            const uint64_t hc_branches = requirePositiveMeta("qwen4exp.hyper_connection.count");
+            const uint64_t ssm_k_heads = requirePositiveMeta("qwen4exp.ssm.group_count");
+            const uint64_t ssm_state = requirePositiveMeta("qwen4exp.ssm.state_size");
+            const uint64_t ssm_inner = requirePositiveMeta("qwen4exp.ssm.inner_size");
+            const uint64_t ssm_v_heads = requirePositiveMeta("qwen4exp.ssm.time_step_rank");
+
+            if (ssm_k_heads > std::numeric_limits<uint64_t>::max() / 2u ||
+                (2u * ssm_k_heads) > std::numeric_limits<uint64_t>::max() / ssm_state ||
+                (2u * ssm_k_heads * ssm_state) > std::numeric_limits<uint64_t>::max() - ssm_inner)
+            {
+                throw std::invalid_argument(
+                    "[ModelLoader] qwen4exp fused GDN metadata dimensions overflow uint64");
+            }
+            const uint64_t qkv_rows = 2u * ssm_k_heads * ssm_state + ssm_inner;
+
+            const std::array<FusedPairSpec, 4> specs = {{
+                {"hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight", low_rank, hc_branches},
+                {"hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight", low_rank, hc_branches},
+                {"attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", qkv_rows, ssm_inner},
+                {"ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight", ssm_v_heads, ssm_v_heads},
+            }};
+
+            std::unordered_set<std::string> seen_names;
+            seen_names.reserve(model.tensors.size() * 2u);
+            for (const auto &t : model.tensors)
+                seen_names.insert(t.name);
+
+            std::vector<GGUFTensorInfo> expanded;
+            expanded.reserve(model.tensors.size() + 256u);
+            size_t split_count = 0;
+
+            for (const auto &t : model.tensors)
+            {
+                std::string_view prefix, suffix;
+                const FusedPairSpec *matched = nullptr;
+                if (parseBlockPrefixAndSuffix(t.name, prefix, suffix))
+                {
+                    for (const auto &spec : specs)
+                    {
+                        if (suffix == spec.fused_suffix)
+                        {
+                            matched = &spec;
+                            break;
+                        }
+                    }
+                }
+                if (!matched)
+                {
+                    expanded.push_back(t);
+                    continue;
+                }
+
+                if (t.dimensions.size() != 2u)
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor '" + t.name + "' must be 2D");
+                }
+                const uint64_t rows = t.dimensions[0];
+                const uint64_t cols = t.dimensions[1];
+                const uint64_t expected_rows = matched->first_rows + matched->second_rows;
+                if (rows != expected_rows || cols == 0)
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor '" + t.name + "' row count " +
+                        std::to_string(rows) + " disagrees with metadata split " +
+                        std::to_string(matched->first_rows) + "+" + std::to_string(matched->second_rows));
+                }
+
+                const uint64_t block_size = t.isQuantized() ? static_cast<uint64_t>(t.getBlockSize()) : 1u;
+                const uint64_t type_size = static_cast<uint64_t>(t.getTypeSize());
+                if (block_size == 0 || type_size == 0 || (cols % block_size) != 0)
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor '" + t.name +
+                        "' columns (" + std::to_string(cols) + ") are not aligned to block size " +
+                        std::to_string(block_size));
+                }
+                const uint64_t blocks_per_row = cols / block_size;
+                if (blocks_per_row > std::numeric_limits<uint64_t>::max() / type_size)
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor '" + t.name + "' row byte stride overflows");
+                }
+                const uint64_t row_bytes = blocks_per_row * type_size;
+                if (rows > std::numeric_limits<uint64_t>::max() / row_bytes ||
+                    rows * row_bytes != t.size_bytes)
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor '" + t.name +
+                        "' byte extent disagrees with row_bytes * rows");
+                }
+
+                const uint64_t first_bytes = matched->first_rows * row_bytes;
+                const uint64_t second_bytes = matched->second_rows * row_bytes;
+                if (t.offset > std::numeric_limits<uint64_t>::max() - first_bytes)
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor '" + t.name + "' slice offset overflows");
+                }
+
+                std::string name_a(prefix);
+                name_a.append(matched->first_suffix);
+                std::string name_b(prefix);
+                name_b.append(matched->second_suffix);
+                if (seen_names.count(name_a) != 0 || seen_names.count(name_b) != 0)
+                {
+                    throw std::invalid_argument(
+                        "[ModelLoader] qwen4exp fused tensor '" + t.name +
+                        "' collides with existing canonical tensor '" + name_a + "' or '" + name_b + "'");
+                }
+                seen_names.insert(name_a);
+                seen_names.insert(name_b);
+
+                GGUFTensorInfo slice_a = t;
+                slice_a.name = std::move(name_a);
+                slice_a.dimensions = {matched->first_rows, cols};
+                slice_a.offset = t.offset;
+                slice_a.size_bytes = first_bytes;
+
+                GGUFTensorInfo slice_b = t;
+                slice_b.name = std::move(name_b);
+                slice_b.dimensions = {matched->second_rows, cols};
+                slice_b.offset = t.offset + first_bytes;
+                slice_b.size_bytes = second_bytes;
+
+                expanded.push_back(std::move(slice_a));
+                expanded.push_back(std::move(slice_b));
+                ++split_count;
+            }
+
+            model.tensors = std::move(expanded);
+            model.tensor_count = model.tensors.size();
+            LOG_INFO("[ModelLoader] Normalized " << split_count
+                     << " fused qwen4exp GGUF tensors into exact disjoint canonical row slices (total tensors="
+                     << model.tensors.size() << ")");
+        }
+    } // namespace
+
     // =============================================================================
     // GGUF MODEL HELPERS
     // =============================================================================
+
+    void GGUFModel::rebuildTensorIndex()
+    {
+        tensor_index.clear();
+        tensor_index.reserve(tensors.size());
+        for (size_t i = 0; i < tensors.size(); ++i)
+        {
+            tensor_index.emplace(tensors[i].name, i);
+        }
+    }
 
     bool GGUFModel::hasMetadata(const std::string &key) const
     {
@@ -444,6 +834,16 @@ namespace llaminar2
 
     GGUFTensorInfo *GGUFModel::findTensor(const std::string &name)
     {
+        if (tensor_index.size() == tensors.size())
+        {
+            const auto it = tensor_index.find(name);
+            if (it != tensor_index.end() && it->second < tensors.size() &&
+                tensors[it->second].name == name)
+            {
+                return &tensors[it->second];
+            }
+            return nullptr;
+        }
         for (auto &t : tensors)
         {
             if (t.name == name)
@@ -454,6 +854,16 @@ namespace llaminar2
 
     const GGUFTensorInfo *GGUFModel::findTensor(const std::string &name) const
     {
+        if (tensor_index.size() == tensors.size())
+        {
+            const auto it = tensor_index.find(name);
+            if (it != tensor_index.end() && it->second < tensors.size() &&
+                tensors[it->second].name == name)
+            {
+                return &tensors[it->second];
+            }
+            return nullptr;
+        }
         for (const auto &t : tensors)
         {
             if (t.name == name)
@@ -482,9 +892,171 @@ namespace llaminar2
         }
     }
 
+    ModelLoader::~ModelLoader()
+    {
+        closeReadFds();
+    }
+
+    void ModelLoader::closeReadFds() noexcept
+    {
+#if !defined(_WIN32)
+        for (const int fd : read_fds_)
+        {
+            if (fd >= 0)
+                ::close(fd);
+        }
+#endif
+        read_fds_.clear();
+    }
+
+    void ModelLoader::bindSharedPredictor(
+        const SharedPredictorGGUFSource &source,
+        SharedPredictorMaterialization materialization,
+        bool repack_q4_0)
+    {
+        std::lock_guard lock(source_mutex_);
+        if (!loaded_ || predictor_loader_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
+            throw std::logic_error("Shared predictor binding requires one loaded, unbound, unmaterialized target");
+        if (materialization != SharedPredictorMaterialization::Active && materialization != SharedPredictorMaterialization::Inactive)
+            throw std::invalid_argument("Unknown shared predictor materialization policy");
+        auto candidate = std::make_unique<ModelLoader>(factory_);
+        candidate->setUseMmap(use_mmap_);
+        candidate->setSkipMmapCacheEviction(skip_mmap_cache_eviction_);
+        // Parsing authenticates metadata only; predictor payload is admitted by the existing weight owner.
+        candidate->setPayloadAccessPattern(payload_access_pattern_ == ModelPayloadAccessPattern::DenseCpuResident
+            ? ModelPayloadAccessPattern::SparseSelection : payload_access_pattern_);
+        candidate->loadModel(source.path());
+        auto manifest = std::make_unique<Qwen4ExpSidecarManifest>(model_, candidate->getModel());
+        repacked_q4_0_tensor_infos_.clear();
+        if (repack_q4_0)
+        {
+            for (const auto &entry : manifest->sources())
+            {
+                if (entry.source == Qwen4ExpTensorSource::Predictor &&
+                    PreparedWeightRepresentationContract::isPredictorQ4_0RepackCandidate(
+                        entry.tensor.name, ggufToTensorType(entry.tensor.type), entry.consumed, true))
+                {
+                    GGUFTensorInfo repacked = entry.tensor;
+                    repacked.type = GGUFTensorType::Q4_0;
+                    size_t total_elements = 1;
+                    for (const auto dim : repacked.dimensions)
+                        total_elements *= static_cast<size_t>(dim);
+                    repacked.size_bytes = predictorQ4_0ByteSize(total_elements);
+                    repacked_q4_0_tensor_infos_.emplace(repacked.name, std::move(repacked));
+                }
+            }
+        }
+        predictor_materialization_ = materialization;
+        predictor_repack_q4_0_ = repack_q4_0;
+        predictor_manifest_ = std::move(manifest);
+        predictor_loader_ = std::move(candidate);
+    }
+
+    std::shared_ptr<TensorBase> ModelLoader::maybeRepackQ8ToQ4_0(
+        const std::string &tensor_name,
+        std::shared_ptr<TensorBase> loaded,
+        WeightPrecision requested_precision)
+    {
+        if (!loaded)
+            return loaded;
+        const auto info_it = repacked_q4_0_tensor_infos_.find(tensor_name);
+        if (info_it == repacked_q4_0_tensor_infos_.end())
+            return loaded;
+        if (loaded->native_type() != TensorType::Q8_0)
+            throw std::logic_error(
+                "[ModelLoader] Predictor Q4_0 repack expected native Q8_0 source for " + tensor_name);
+        const size_t src_bytes = loaded->size_bytes();
+        if (src_bytes % sizeof(Q8_0Block) != 0u)
+            throw std::logic_error(
+                "[ModelLoader] Predictor Q4_0 repack byte count is not block-aligned for " + tensor_name);
+        const size_t num_blocks = src_bytes / sizeof(Q8_0Block);
+        const size_t dst_bytes = num_blocks * sizeof(Q4_0Block);
+        std::vector<uint8_t> q4_raw(dst_bytes);
+        transcodeQ8_0BlocksToQ4_0(
+            reinterpret_cast<const Q8_0Block *>(loaded->raw_data()),
+            reinterpret_cast<Q4_0Block *>(q4_raw.data()),
+            num_blocks);
+        const auto shape = loaded->shape();
+        switch (requested_precision)
+        {
+        case WeightPrecision::CONVERT_TO_FP32:
+            return dequantizeToFP32(&info_it->second, shape, q4_raw);
+        case WeightPrecision::CONVERT_TO_INT8:
+            return dequantizeToINT8(&info_it->second, shape, q4_raw);
+        default:
+            if (factory_)
+                return factory_->createQuantized(TensorType::Q4_0, shape, q4_raw);
+            return std::make_shared<Q4_0Tensor>(shape, q4_raw);
+        }
+    }
+
+    void ModelLoader::sealTensorSources()
+    {
+        std::lock_guard lock(source_mutex_);
+        tensor_sources_sealed_.store(true, std::memory_order_release);
+    }
+
+    ModelLoader *ModelLoader::sealAndSelectTensorSource(const std::string &name)
+    {
+        if (!tensor_sources_sealed_.load(std::memory_order_acquire))
+        {
+            std::lock_guard lock(source_mutex_);
+            tensor_sources_sealed_.store(true, std::memory_order_release);
+        }
+        if (predictor_loader_ && predictor_loader_->hasTensor(name))
+        {
+            if (predictor_materialization_ != SharedPredictorMaterialization::Active)
+                throw std::logic_error("Inactive shared predictor is metadata-only and cannot materialize tensor " + name);
+            return predictor_loader_.get();
+        }
+        return nullptr;
+    }
+
+    void ModelLoader::requireSharedPredictorSource(
+        const std::optional<SharedPredictorGGUFSource>& requested,
+        SharedPredictorMaterialization materialization,
+        bool repack_q4_0) const
+    {
+        std::lock_guard lock(source_mutex_);
+        if(bool(predictor_loader_)!=requested.has_value() ||
+           (predictor_loader_ && predictor_loader_->file_path_!=requested->path()))
+            throw std::invalid_argument("Preloaded ModelContext shared predictor source does not match --mtp-model");
+        if(predictor_loader_ && predictor_materialization_!=materialization)
+            throw std::invalid_argument("Preloaded ModelContext shared predictor materialization policy does not match active MTP");
+        if(predictor_loader_ && predictor_repack_q4_0_!=repack_q4_0)
+            throw std::invalid_argument("Preloaded ModelContext shared predictor Q4_0 repack policy does not match --mtp-draft-q4-predictor");
+    }
+
+    const GGUFModel *ModelLoader::ggufPredictorDirectory() const noexcept
+    {
+        return predictor_loader_ ? &predictor_loader_->getModel() : nullptr;
+    }
+
+    const Qwen4ExpSidecarManifest *ModelLoader::predictorManifest() const noexcept
+    {
+        return predictor_manifest_.get();
+    }
+
+    std::vector<std::string> ModelLoader::artifactPaths() const
+    {
+        auto paths = model_.split_paths;
+        if (paths.empty() && !file_path_.empty()) paths.push_back(file_path_);
+        if (predictor_loader_)
+        {
+            const auto predictor_paths = predictor_loader_->artifactPaths();
+            paths.insert(paths.end(), predictor_paths.begin(), predictor_paths.end());
+        }
+        return paths;
+    }
+
     bool ModelLoader::loadModel(const std::string &file_path)
     {
+        std::lock_guard lock(source_mutex_);
+        if (predictor_loader_ || tensor_sources_sealed_.load(std::memory_order_relaxed))
+            throw std::logic_error("Cannot replace model source after predictor binding or tensor materialization");
         // Close any existing file
+        closeReadFds();
+        model_.tensor_index.clear();
         if (file_stream_.is_open())
         {
             file_stream_.close();
@@ -496,6 +1068,9 @@ namespace llaminar2
         {
             throw std::runtime_error("[ModelLoader] Failed to open GGUF file: " + file_path);
         }
+#if !defined(_WIN32)
+        read_fds_.assign(1u, openReadOnlyDescriptor(file_path));
+#endif
 
         file_path_ = file_path;
 
@@ -556,6 +1131,8 @@ namespace llaminar2
                 throw std::runtime_error("[ModelLoader] Failed to load split files for multi-part GGUF: " + file_path);
             }
         }
+        normalizeQwen4ExpFusedTensors(model_);
+        model_.rebuildTensorIndex();
 
         LOG_DEBUG("[ModelLoader] Loaded " << file_path);
         LOG_DEBUG("  Architecture: " << model_.architecture);
@@ -569,27 +1146,21 @@ namespace llaminar2
             LOG_DEBUG("  Split files: " << model_.split_count);
         }
 
-        // Memory-map the file for zero-syscall tensor loading.
-        // Pass NUMA node so mmap pages are bound to the correct socket,
-        // avoiding cross-NUMA bandwidth penalties during GEMV decode.
-        // Device staging does not retain host payload pages, so binding that
-        // transient mapping to one socket provides no ownership benefit.
-        // Sparse CPU selection does retain its selected output tensors on the
-        // factory's NUMA node, but the source mapping still stays lazy: mbind
-        // applies to pages that are actually read without first-touching the
-        // unrelated remainder of the GGUF.
-        const bool device_staging =
-            payload_access_pattern_ ==
-            ModelPayloadAccessPattern::DeviceStaging;
-        const bool demand_paged =
-            payload_access_pattern_ !=
-            ModelPayloadAccessPattern::DenseCpuResident;
-        const int mmap_numa_node =
-            device_staging ? -1
-                           : (factory_ ? factory_->getNumaNode() : -1);
-        const MmapRegion::PrefaultPolicy mmap_prefault_policy =
-            demand_paged ? MmapRegion::PrefaultPolicy::DemandPaged
-                         : MmapRegion::PrefaultPolicy::Auto;
+        // The merged original directory is available before any source mmap.
+        // A separately owned row table forbids whole-source prefault even when
+        // ordinary CPU weights retain borrowed source pages for inference.
+        for (const auto &tensor : model_.tensors)
+            payload_access_pattern_ = resolveModelPayloadAccessPattern(
+                payload_access_pattern_, inferWeightRole(tensor.name));
+
+        // Source mappings retain only original address/file provenance. Final
+        // CPU population now has an admitted consumer root and bounded reads;
+        // no socket count, dense role or source access hint may prefault the
+        // complete GGUF before that owner exists. SSD row-table final mappings
+        // are a separate explicit storage policy, not these source views.
+        const bool device_staging = payload_access_pattern_ == ModelPayloadAccessPattern::DeviceStaging;
+        const int mmap_numa_node = device_staging ? -1 : (factory_ ? factory_->getNumaNode() : -1);
+        constexpr auto mmap_prefault_policy = MmapRegion::PrefaultPolicy::DemandPaged;
         if (use_mmap_)
         {
             mmap_region_ = MmapRegion::create(
@@ -708,13 +1279,23 @@ namespace llaminar2
         LOG_DEBUG("[ModelLoader] Initialized test model (no file loaded)");
     }
 
+    const GGUFTensorInfo *ModelLoader::tensorInfo(const std::string &name) const
+    {
+        if (const auto *info = model_.findTensor(name)) return info;
+        if (const auto it = repacked_q4_0_tensor_infos_.find(name);
+            it != repacked_q4_0_tensor_infos_.end())
+            return &it->second;
+        return predictor_loader_ ? predictor_loader_->tensorInfo(name) : nullptr;
+    }
+
     bool ModelLoader::hasTensor(const std::string &tensor_name) const
     {
         if (!loaded_)
         {
             return false;
         }
-        return model_.findTensor(tensor_name) != nullptr;
+        return model_.findTensor(tensor_name) != nullptr ||
+               (predictor_loader_ && predictor_loader_->hasTensor(tensor_name));
     }
 
     std::optional<std::vector<size_t>> ModelLoader::getTensorShape(const std::string &name) const
@@ -724,6 +1305,7 @@ namespace llaminar2
             return std::nullopt;
         }
         const GGUFTensorInfo *info = model_.findTensor(name);
+        if (!info && predictor_loader_) return predictor_loader_->getTensorShape(name);
         if (!info)
         {
             return std::nullopt;
@@ -735,6 +1317,16 @@ namespace llaminar2
                                                         DeviceId device,
                                                         WeightPrecision weight_precision)
     {
+        if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(tensor_name))
+                return maybeRepackQ8ToQ4_0(
+                    tensor_name,
+                    source->loadTensor(tensor_name, device, WeightPrecision::NATIVE),
+                    weight_precision);
+            return source->loadTensor(tensor_name, device, weight_precision);
+        }
+
         if (!loaded_)
         {
             LOG_ERROR("[ModelLoader] Model not loaded");
@@ -1058,6 +1650,13 @@ namespace llaminar2
             }
             break;
 
+        case GGUFTensorType::MXFP4:
+            if (factory_)
+                tensor = factory_->createQuantized(TensorType::MXFP4, shape, raw);
+            else
+                tensor = std::make_shared<MXFP4Tensor>(shape, raw);
+            break;
+
         // Simple quantization formats (8-bit, 4-bit)
         case GGUFTensorType::Q8_0:
             if (factory_)
@@ -1181,6 +1780,17 @@ namespace llaminar2
             }
             break;
 
+        case GGUFTensorType::Q2_0:
+            if (factory_)
+            {
+                tensor = factory_->createQuantized(TensorType::Q2_0, shape, raw);
+            }
+            else
+            {
+                tensor = std::make_shared<Q2_0Tensor>(shape, raw);
+            }
+            break;
+
         default:
             LOG_ERROR("[ModelLoader] Unsupported tensor type: "
                       << static_cast<int>(info->type) << " for tensor: " << tensor_name);
@@ -1200,6 +1810,16 @@ namespace llaminar2
         DeviceId device,
         WeightPrecision weight_precision)
     {
+        if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(tensor_name))
+                return maybeRepackQ8ToQ4_0(
+                    tensor_name,
+                    source->loadTensorRowSlice(tensor_name, row_start, row_end, device, WeightPrecision::NATIVE),
+                    weight_precision);
+            return source->loadTensorRowSlice(tensor_name, row_start, row_end, device, weight_precision);
+        }
+
         if (!loaded_)
         {
             LOG_ERROR("[ModelLoader] Model not loaded");
@@ -1634,6 +2254,24 @@ namespace llaminar2
             }
             break;
 
+        case GGUFTensorType::MXFP4:
+            if (factory_)
+                tensor = factory_->createQuantized(TensorType::MXFP4, slice_shape, raw);
+            else
+                tensor = std::make_shared<MXFP4Tensor>(slice_shape, raw);
+            break;
+
+        case GGUFTensorType::Q2_0:
+            if (factory_)
+            {
+                tensor = factory_->createQuantized(TensorType::Q2_0, slice_shape, raw);
+            }
+            else
+            {
+                tensor = std::make_shared<Q2_0Tensor>(slice_shape, raw);
+            }
+            break;
+
         default:
             LOG_ERROR("[ModelLoader] Unsupported tensor type for row slicing: "
                       << static_cast<int>(info->type));
@@ -1657,6 +2295,16 @@ namespace llaminar2
         DeviceId device,
         WeightPrecision weight_precision)
     {
+        if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(tensor_name))
+                return maybeRepackQ8ToQ4_0(
+                    tensor_name,
+                    source->loadTensorExpertSlice(tensor_name, expert_start, expert_end, device, WeightPrecision::NATIVE),
+                    weight_precision);
+            return source->loadTensorExpertSlice(tensor_name, expert_start, expert_end, device, weight_precision);
+        }
+
         const GGUFTensorInfo *info = loaded_ ? model_.findTensor(tensor_name) : nullptr;
         if (!info || info->dimensions.size() != 3u ||
             expert_start >= expert_end || expert_end > info->dimensions[2])
@@ -1685,13 +2333,238 @@ namespace llaminar2
         DeviceId device,
         WeightPrecision weight_precision)
     {
+        return loadTensorExpertSelectionImpl(tensor_name,expert_ids,nullptr,device,weight_precision);
+    }
+
+    /** @copydoc IModelLoader::loadTensorExpertProjectionSlice */
+    std::shared_ptr<TensorBase> ModelLoader::loadTensorExpertProjectionSlice(
+        const std::string &tensor_name,const WeightSliceSpec &slice,
+        DeviceId device,WeightPrecision weight_precision)
+    {
+        if (weight_precision != WeightPrecision::NATIVE || slice.inner_is_presliced ||
+            !slice.source_rows || !slice.source_cols || !slice.row_count || !slice.col_count ||
+            !slice.expert_count || slice.row_start > slice.source_rows ||
+            slice.row_count > slice.source_rows-slice.row_start || slice.col_start > slice.source_cols ||
+            slice.col_count > slice.source_cols-slice.col_start)
+            throw std::invalid_argument("Original native expert projection requires complete bounded GGUF source coordinates");
+        return loadTensorExpertSelectionImpl(tensor_name,{},&slice,device,weight_precision);
+    }
+
+    /** @copydoc IModelLoader::nativeWeightSourcePlacement */
+    CPUStoragePlacement ModelLoader::nativeWeightSourcePlacement() const
+    {
+        if (!factory_)
+            throw std::logic_error("Native source placement requires its original CPU tensor factory");
+        const int node = factory_->getNumaNode();
+        return node >= 0 ? CPUStoragePlacement::onNode(node) : CPUStoragePlacement::local();
+    }
+
+    /** @copydoc IModelLoader::nativeWeightSourceGeometry */
+    NativeWeightSourceGeometry ModelLoader::nativeWeightSourceGeometry(const std::string &name)
+    {
+        if (auto *source = sealAndSelectTensorSource(name))
+        {
+            auto geometry = source->nativeWeightSourceGeometry(name);
+            if (repacked_q4_0_tensor_infos_.count(name))
+            {
+                if (geometry.original_type != TensorType::Q8_0)
+                    throw std::logic_error(
+                        "[ModelLoader] Predictor Q4_0 repack geometry expected Q8_0 source for " + name);
+                geometry.original_type = TensorType::Q4_0;
+                geometry.native_group_elements = Q4_0Block::BLOCK_SIZE;
+                geometry.native_group_bytes = sizeof(Q4_0Block);
+            }
+            return geometry;
+        }
+        const auto *info = loaded_ ? model_.findTensor(name) : nullptr;
+        if (!info || info->dimensions.empty() || !info->getTypeSize())
+            throw std::invalid_argument("Native weight source geometry requires an original tensor: " + name);
+        NativeWeightSourceGeometry result{
+            .original_shape = {},
+            .original_type = ggufToTensorType(info->type),
+            .native_group_elements = std::max(size_t(1), info->getBlockSize()),
+            .native_group_bytes = info->getTypeSize()};
+        for (auto dimension : info->dimensions) {
+            if (!dimension || dimension > std::numeric_limits<size_t>::max())
+                throw std::invalid_argument("Native weight source has an invalid original dimension");
+            result.original_shape.push_back(size_t(dimension));
+        }
+        // The GGUF parser normalizes only rank-two descriptors to runtime
+        // [N,K]. Source windows always retain actual on-disk [K,N] axes.
+        if (result.original_shape.size() == 2)
+            std::swap(result.original_shape[0], result.original_shape[1]);
+        if (result.original_shape.front() % result.native_group_elements)
+            throw std::invalid_argument("Native weight source K extent splits an original encoded group");
+        return result;
+    }
+
+    /** @copydoc IModelLoader::readNativeWeightSourceWindow */
+    void ModelLoader::readNativeWeightSourceWindow(
+        const std::string &name, const NativeWeightSourceWindow &window,
+        std::span<std::byte> destination)
+    {
+        if (auto *source = sealAndSelectTensorSource(name))
+        {
+            if (!repacked_q4_0_tensor_infos_.count(name))
+                return source->readNativeWeightSourceWindow(name, window, destination);
+            if (window.first_column % Q4_0Block::BLOCK_SIZE != 0u ||
+                window.columns % Q4_0Block::BLOCK_SIZE != 0u)
+                throw std::invalid_argument(
+                    "[ModelLoader] Predictor Q4_0 repack window splits a 32-element block for " + name);
+            const size_t blocks_per_row = window.columns / Q4_0Block::BLOCK_SIZE;
+            if (window.native_row_bytes != blocks_per_row * sizeof(Q4_0Block) ||
+                (!destination.data() && window.nativeBytes() > 0u) ||
+                destination.size() != window.nativeBytes())
+                throw std::invalid_argument(
+                    "[ModelLoader] Predictor Q4_0 repack window disagrees with Q4_0 destination geometry for " + name);
+            if (window.rows == 0u || blocks_per_row == 0u)
+                return;
+            NativeWeightSourceWindow q8_window = window;
+            q8_window.native_row_bytes = blocks_per_row * sizeof(Q8_0Block);
+            std::vector<std::byte> q8_tmp(q8_window.nativeBytes());
+            source->readNativeWeightSourceWindow(name, q8_window, q8_tmp);
+            const size_t total_blocks = window.rows * blocks_per_row;
+            transcodeQ8_0BlocksToQ4_0(
+                reinterpret_cast<const Q8_0Block *>(q8_tmp.data()),
+                reinterpret_cast<Q4_0Block *>(destination.data()),
+                total_blocks);
+            return;
+        }
+        if (!loaded_)
+            throw std::logic_error("Native source read requires a loaded original directory");
+        const auto *info = model_.findTensor(name);
+        if (!info || info->dimensions.empty())
+            throw std::invalid_argument("Native source read has no original tensor: " + name);
+        const auto multiply = [](size_t a, size_t b) {
+            if (b && a > std::numeric_limits<size_t>::max() / b)
+                throw std::overflow_error("Native source coordinate extent overflows");
+            return a * b;
+        };
+        const size_t columns = info->dimensions.size() == 2 ? info->dimensions[1] : info->dimensions[0];
+        const size_t rows = info->dimensions.size() == 2 ? info->dimensions[0] :
+            info->dimensions.size() > 1 ? info->dimensions[1] : 1;
+        size_t outer = 1;
+        for (size_t axis = 2; axis < info->dimensions.size(); ++axis)
+            outer = multiply(outer, info->dimensions[axis]);
+        const size_t group = std::max(size_t(1), info->getBlockSize());
+        const size_t block_bytes = info->getTypeSize();
+        if (!columns || !rows || !outer || !block_bytes || columns % group ||
+            window.original_expert >= outer || window.first_row > rows ||
+            window.rows > rows - window.first_row || window.first_column > columns ||
+            window.columns > columns - window.first_column ||
+            window.first_column % group || window.columns % group ||
+            window.native_row_bytes != multiply(window.columns / group, block_bytes) ||
+            (!destination.data() || destination.size() != window.nativeBytes()))
+            throw std::invalid_argument("Native source window disagrees with original coordinates/format: " + name);
+        const size_t row_bytes = multiply(columns / group, block_bytes);
+        const size_t outer_bytes = multiply(rows, row_bytes);
+        if (multiply(outer, outer_bytes) != info->size_bytes)
+            throw std::invalid_argument("Native source directory byte extent disagrees with its original format: " + name);
+        const size_t outer_offset = multiply(window.original_expert, outer_bytes);
+        const size_t row_offset = multiply(window.first_row, row_bytes);
+        const size_t column_offset = multiply(window.first_column / group, block_bytes);
+        if (row_offset > std::numeric_limits<size_t>::max() - outer_offset ||
+            column_offset > std::numeric_limits<size_t>::max() - outer_offset - row_offset)
+            throw std::overflow_error("Native source window offset overflows");
+        const size_t source_offset = outer_offset + row_offset + column_offset;
+        uint64_t base = model_.data_offset;
+        uint16_t split_idx = 0;
+        if (model_.split_count > 1) {
+            if (info->split_idx >= model_.split_count)
+                throw std::invalid_argument("Native source window has a foreign split index");
+            base = model_.split_data_offsets[info->split_idx];
+            split_idx = info->split_idx;
+        }
+        if (info->offset > std::numeric_limits<uint64_t>::max() - base ||
+            source_offset > std::numeric_limits<uint64_t>::max() - base - info->offset ||
+            base + info->offset + source_offset > uint64_t(std::numeric_limits<std::streamoff>::max()))
+            throw std::overflow_error("Native source file offset exceeds stream extent");
+        const uint64_t file_offset = base + info->offset + source_offset;
+        const size_t gap = row_bytes - window.native_row_bytes;
+#if !defined(_WIN32)
+        // Lock-free POSIX pread() lets every GPU staging lane read concurrently
+        // without contending on file_mutex_, without faulting mmap_region_ pages,
+        // and without paying libstdc++ 8 KiB filebuf seekg/ignore syscall storms.
+        if (split_idx >= read_fds_.size() || read_fds_[split_idx] < 0)
+            throw std::runtime_error("Native source window has no open read descriptor: " + name);
+        const int fd = read_fds_[split_idx];
+        if (!gap || window.rows <= 1u) {
+            preadExact(fd, destination.data(), destination.size(), file_offset, name);
+        } else if (row_bytes <= kStridedPreadScratchBytes) {
+            // Bounded per-thread scratch batches consecutive strided rows into
+            // one contiguous pread(), then extracts exact K-slice columns in L2.
+            thread_local std::unique_ptr<std::byte[]> strided_scratch;
+            if (!strided_scratch)
+                strided_scratch = std::make_unique<std::byte[]>(kStridedPreadScratchBytes);
+            const size_t batch_rows = std::min(window.rows, kStridedPreadScratchBytes / row_bytes);
+            const size_t copy_bytes = window.native_row_bytes;
+            for (size_t row = 0; row < window.rows; row += batch_rows) {
+                const size_t n = std::min(batch_rows, window.rows - row);
+                const size_t span_bytes = (n - 1u) * row_bytes + copy_bytes;
+                preadExact(fd, strided_scratch.get(), span_bytes,
+                    file_offset + static_cast<uint64_t>(row) * row_bytes, name);
+                std::byte *dst = destination.data() + row * copy_bytes;
+                const std::byte *src = strided_scratch.get();
+                for (size_t i = 0; i < n; ++i) {
+                    std::memcpy(dst, src, copy_bytes);
+                    dst += copy_bytes;
+                    src += row_bytes;
+                }
+            }
+        } else {
+            const size_t copy_bytes = window.native_row_bytes;
+            for (size_t row = 0; row < window.rows; ++row) {
+                preadExact(fd, destination.data() + row * copy_bytes, copy_bytes,
+                    file_offset + static_cast<uint64_t>(row) * row_bytes, name);
+            }
+        }
+#else
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        auto *stream = &file_stream_;
+        if (split_idx) stream = &split_streams_[split_idx - 1];
+        stream->clear();
+        stream->seekg(std::streamoff(file_offset), std::ios::beg);
+        if (!*stream) throw std::runtime_error("Cannot seek original native weight source: " + name);
+        const auto read = [&](std::byte *out, size_t bytes) {
+            if (bytes > size_t(std::numeric_limits<std::streamsize>::max()) ||
+                !stream->read(reinterpret_cast<char *>(out), std::streamsize(bytes)))
+                throw std::runtime_error("Short/error buffered read of original native weight source: " + name);
+        };
+        if (!gap) read(destination.data(), destination.size());
+        else {
+            if (gap > size_t(std::numeric_limits<std::streamsize>::max()))
+                throw std::overflow_error("Native source row gap exceeds stream extent");
+            for (size_t row = 0; row < window.rows; ++row) {
+                read(destination.data() + row * window.native_row_bytes, window.native_row_bytes);
+                if (row + 1 < window.rows) {
+                    stream->ignore(std::streamsize(gap));
+                    if (!*stream || stream->gcount() != std::streamsize(gap))
+                        throw std::runtime_error("Short/error buffered gap in original native weight source: " + name);
+                }
+            }
+        }
+#endif
+    }
+
+    /** @copydoc ModelLoader::loadTensorExpertSelectionImpl */
+    std::shared_ptr<TensorBase> ModelLoader::loadTensorExpertSelectionImpl(
+        const std::string &tensor_name,const std::vector<size_t> &selection,
+        const WeightSliceSpec *projection,DeviceId device,WeightPrecision weight_precision)
+    {
+        if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            const WeightPrecision source_precision =
+                repacked_q4_0_tensor_infos_.count(tensor_name)
+                    ? WeightPrecision::NATIVE : weight_precision;
+            auto loaded = projection
+                ? source->loadTensorExpertProjectionSlice(tensor_name, *projection, device, source_precision)
+                : source->loadTensorExpertSelection(tensor_name, selection, device, source_precision);
+            return maybeRepackQ8ToQ4_0(tensor_name, std::move(loaded), weight_precision);
+        }
+
         if (!loaded_)
             throw std::runtime_error(
                 "[ModelLoader] Explicit expert selection requires a loaded model");
-        if (expert_ids.empty())
-            throw std::invalid_argument(
-                "[ModelLoader] Explicit expert selection cannot be empty");
-
         const GGUFTensorInfo *info = model_.findTensor(tensor_name);
         if (!info)
             throw std::invalid_argument(
@@ -1703,6 +2576,35 @@ namespace llaminar2
         const size_t ne0 = info->dimensions[0];
         const size_t ne1 = info->dimensions[1];
         const size_t ne2 = info->dimensions[2];
+        if (!ne0 || !ne1 || !ne2)
+            throw std::invalid_argument("Expert selection requires nonempty original GGUF axes");
+        std::vector<size_t> projected_ids;
+        if (projection)
+        {
+            if (projection->expert_count>ne2)
+                throw std::invalid_argument("Expert projection exceeds original expert inventory");
+            if (!projection->expert_ids.empty())
+            {
+                if (projection->expert_count!=projection->expert_ids.size())
+                    throw std::invalid_argument("Expert projection count disagrees with explicit original IDs");
+                projected_ids.reserve(projection->expert_count);
+                for (int id:projection->expert_ids)
+                {
+                    if (id<0) throw std::invalid_argument("Expert projection has a negative original expert ID");
+                    projected_ids.push_back(static_cast<size_t>(id));
+                }
+            }
+            else
+            {
+                if (projection->expert_start>ne2 || projection->expert_count>ne2-projection->expert_start)
+                    throw std::invalid_argument("Expert projection interval exceeds original expert inventory");
+                projected_ids.reserve(projection->expert_count);
+                for (size_t i=0;i<projection->expert_count;++i) projected_ids.push_back(projection->expert_start+i);
+            }
+        }
+        const auto &expert_ids=projection ? projected_ids : selection;
+        if (expert_ids.empty())
+            throw std::invalid_argument("Explicit expert selection cannot be empty");
         for (size_t index = 0; index < expert_ids.size(); ++index)
         {
             if (expert_ids[index] >= ne2 ||
@@ -1725,19 +2627,34 @@ namespace llaminar2
                 "[ModelLoader] Expert columns are not aligned to the tensor block size for " +
                 tensor_name);
         }
-        const size_t bytes_per_row = block_size > 0u
-                                         ? (ne0 / block_size) * type_size
-                                         : ne0 * type_size;
+        const size_t row_units=block_size ? ne0/block_size : ne0;
+        if (!type_size || row_units>std::numeric_limits<size_t>::max()/type_size)
+            throw std::overflow_error("Expert selection original row-byte geometry overflows size_t");
+        const size_t bytes_per_row=row_units*type_size;
+        if (bytes_per_row==0 || ne1 > std::numeric_limits<size_t>::max()/bytes_per_row ||
+            ne2 > std::numeric_limits<size_t>::max()/(ne1*bytes_per_row))
+            throw std::overflow_error("Expert projection original source extent overflows size_t");
         const size_t bytes_per_expert = ne1 * bytes_per_row;
+        const size_t first_k=projection ? projection->row_start : 0;
+        const size_t local_k=projection ? projection->row_count : ne0;
+        const size_t first_n=projection ? projection->col_start : 0;
+        const size_t local_n=projection ? projection->col_count : ne1;
+        if (projection && (projection->source_rows!=ne0 || projection->source_cols!=ne1 ||
+            (block_size && (first_k%block_size || local_k%block_size))))
+            throw std::invalid_argument("Expert projection differs from original GGUF shape or native block boundaries");
+        const bool complete_projection=first_k==0 && local_k==ne0 && first_n==0 && local_n==ne1;
+        const size_t local_row_bytes=block_size ? local_k/block_size*type_size : local_k*type_size;
+        const size_t first_k_bytes=block_size ? first_k/block_size*type_size : first_k*type_size;
+        const size_t local_expert_bytes=local_n*local_row_bytes;
         if (bytes_per_expert == 0u ||
-            expert_ids.size() > std::numeric_limits<size_t>::max() / bytes_per_expert)
+            expert_ids.size() > std::numeric_limits<size_t>::max() / local_expert_bytes)
         {
             throw std::overflow_error(
                 "[ModelLoader] Explicit expert selection byte size overflow for " + tensor_name);
         }
 
-        const size_t packed_byte_count = expert_ids.size() * bytes_per_expert;
-        const std::vector<size_t> packed_shape = {ne0, ne1, expert_ids.size()};
+        const size_t packed_byte_count = expert_ids.size() * local_expert_bytes;
+        const std::vector<size_t> packed_shape = {local_k, local_n, expert_ids.size()};
         if (mmap_region_)
         {
             // Validate before pointer arithmetic or allocation. The final selected
@@ -1750,7 +2667,7 @@ namespace llaminar2
                     (owner->size() - data_offset - info->offset) / bytes_per_expert)
                 throw std::runtime_error(
                     "[ModelLoader] Expert selection exceeds mapped file: " + tensor_name);
-            if (contiguous && info->isQuantized() &&
+            if (complete_projection && contiguous && info->isQuantized() &&
                 weight_precision == WeightPrecision::NATIVE && factory_)
                 return factory_->createQuantizedZeroCopy(
                     ggufToTensorType(info->type), packed_shape,
@@ -1765,6 +2682,9 @@ namespace llaminar2
         AlignedVector<uint16_t> fp16_storage;
         AlignedVector<uint16_t> bf16_storage;
         uint8_t *packed_destination = nullptr;
+        const auto allocate_native = [&]<typename T>(AlignedVector<T> &storage,size_t count) {
+            storage.resize_uninitialized(count);
+        };
         {
             ScopedWeightLoadDetailTimer timer(
                 "weights.expert_selection.allocate");
@@ -1774,8 +2694,7 @@ namespace llaminar2
                 if (packed_byte_count % sizeof(float) != 0u)
                     throw std::runtime_error(
                         "[ModelLoader] Invalid FP32 expert-selection byte count for " + tensor_name);
-                fp32_storage.resize_uninitialized(
-                    packed_byte_count / sizeof(float));
+                allocate_native(fp32_storage, packed_byte_count / sizeof(float));
                 packed_destination = reinterpret_cast<uint8_t *>(
                     fp32_storage.data());
                 break;
@@ -1783,8 +2702,7 @@ namespace llaminar2
                 if (packed_byte_count % sizeof(uint16_t) != 0u)
                     throw std::runtime_error(
                         "[ModelLoader] Invalid FP16 expert-selection byte count for " + tensor_name);
-                fp16_storage.resize_uninitialized(
-                    packed_byte_count / sizeof(uint16_t));
+                allocate_native(fp16_storage, packed_byte_count / sizeof(uint16_t));
                 packed_destination = reinterpret_cast<uint8_t *>(
                     fp16_storage.data());
                 break;
@@ -1792,8 +2710,7 @@ namespace llaminar2
                 if (packed_byte_count % sizeof(uint16_t) != 0u)
                     throw std::runtime_error(
                         "[ModelLoader] Invalid BF16 expert-selection byte count for " + tensor_name);
-                bf16_storage.resize_uninitialized(
-                    packed_byte_count / sizeof(uint16_t));
+                allocate_native(bf16_storage, packed_byte_count / sizeof(uint16_t));
                 packed_destination = reinterpret_cast<uint8_t *>(
                     bf16_storage.data());
                 break;
@@ -1804,7 +2721,7 @@ namespace llaminar2
                     // The GGUF copy first-touches the exact final tensor pages.
                     // Avoid zeroing tens of gigabytes that are immediately
                     // overwritten, and retain the allocation through packing.
-                    quantized_storage.resize_uninitialized(packed_byte_count);
+                    allocate_native(quantized_storage,packed_byte_count);
                     packed_destination = quantized_storage.data();
                 }
                 else
@@ -1827,7 +2744,7 @@ namespace llaminar2
         copy_runs.reserve(expert_ids.size());
         {
             size_t packed_begin = 0u;
-            while (packed_begin < expert_ids.size())
+            while (complete_projection && packed_begin < expert_ids.size())
             {
                 size_t packed_end = packed_begin + 1u;
                 while (packed_end < expert_ids.size() &&
@@ -1855,7 +2772,59 @@ namespace llaminar2
                     run.byte_count);
         };
 
-        if (mmap_region_)
+        if (!complete_projection)
+        {
+            // Compact each exact original K-block interval into its final row.
+            // There is no full-parent copy, requantization or per-row run vector.
+            const auto copy_expert=[&](size_t packed,const auto &copy_row)
+            {
+                for (size_t row=0;row<local_n;++row)
+                    copy_row(expert_ids[packed]*bytes_per_expert+(first_n+row)*bytes_per_row+first_k_bytes,
+                             packed*local_expert_bytes+row*local_row_bytes,local_row_bytes);
+            };
+            ScopedWeightLoadDetailTimer timer("weights.expert_projection.source_copy");
+            if (mmap_region_)
+            {
+                const uint8_t *base=getMmapPtr(info);
+                if (!base) throw std::runtime_error("Expert projection lost original mapped source");
+                const auto copy=[&](size_t packed) {
+                    copy_expert(packed,[&](size_t source,size_t destination,size_t bytes) {
+                        std::memcpy(packed_destination+destination,base+source,bytes);
+                    });
+                };
+                if (omp_in_parallel() || packed_byte_count<kParallelExpertSelectionCopyBytes)
+                    for (size_t i=0;i<expert_ids.size();++i) copy(i);
+                else
+                {
+                    auto work=[&]() {
+#pragma omp for schedule(static)
+                        for (size_t i=0;i<expert_ids.size();++i) copy(i);
+                    };
+                    OMP_WORKSHARE_REGION(work);
+                }
+            }
+            else
+            {
+                std::lock_guard<std::mutex> lock(file_mutex_);
+                auto *stream=&file_stream_;
+                uint64_t data_offset=model_.data_offset;
+                if (model_.split_count>1)
+                {
+                    if (info->split_idx>=model_.split_count)
+                        throw std::runtime_error("Expert projection has invalid original shard index");
+                    data_offset=model_.split_data_offsets[info->split_idx];
+                    if (info->split_idx) stream=&split_streams_[info->split_idx-1];
+                }
+                for (size_t i=0;i<expert_ids.size();++i)
+                    copy_expert(i,[&](size_t source,size_t destination,size_t bytes) {
+                        stream->clear();stream->seekg(data_offset+info->offset+source,std::ios::beg);
+                        if (!*stream || !stream->read(reinterpret_cast<char *>(packed_destination+destination),
+                                                     static_cast<std::streamsize>(bytes)))
+                            throw std::runtime_error("Failed reading original native expert projection");
+                    });
+            }
+        }
+        else if (mmap_region_)
         {
             const uint8_t *tensor_base = getMmapPtr(info);
             if (!tensor_base)
@@ -2004,6 +2973,16 @@ namespace llaminar2
         DeviceId device,
         WeightPrecision weight_precision)
     {
+        if (auto *source = sealAndSelectTensorSource(tensor_name))
+        {
+            if (repacked_q4_0_tensor_infos_.count(tensor_name))
+                return maybeRepackQ8ToQ4_0(
+                    tensor_name,
+                    source->loadTensorColumnSlice(tensor_name, col_start, col_end, device, WeightPrecision::NATIVE),
+                    weight_precision);
+            return source->loadTensorColumnSlice(tensor_name, col_start, col_end, device, weight_precision);
+        }
+
         if (!loaded_)
         {
             LOG_ERROR("[ModelLoader] Model not loaded");
@@ -2040,6 +3019,14 @@ namespace llaminar2
         size_t slice_cols = col_end - col_start;
         size_t block_size = info->getBlockSize();
         size_t type_size = info->getTypeSize();
+
+        // GPU preparation selects exact logical K32 blocks from an original
+        // source-aligned cover. Only the existing bounded upload ring reads
+        // those native bytes; no host dequantization or requantization occurs.
+        if (device.is_gpu() && weight_precision == WeightPrecision::NATIVE && block_size > 32 &&
+            (col_start % block_size || col_end % block_size))
+            return BoundedGPUExpertSource::declareColumns(*this, tensor_name,
+                nativeWeightSourceGeometry(tensor_name), col_start, slice_cols, device);
 
         // For quantized tensors, validate block alignment
         if (block_size > 0)
@@ -2459,6 +3446,24 @@ namespace llaminar2
             }
             break;
 
+        case GGUFTensorType::MXFP4:
+            if (factory_)
+                tensor = factory_->createQuantized(TensorType::MXFP4, slice_shape, raw);
+            else
+                tensor = std::make_shared<MXFP4Tensor>(slice_shape, raw);
+            break;
+
+        case GGUFTensorType::Q2_0:
+            if (factory_)
+            {
+                tensor = factory_->createQuantized(TensorType::Q2_0, slice_shape, raw);
+            }
+            else
+            {
+                tensor = std::make_shared<Q2_0Tensor>(slice_shape, raw);
+            }
+            break;
+
         default:
             LOG_ERROR("[ModelLoader] Unsupported tensor type for column slicing: "
                       << static_cast<int>(info->type));
@@ -2546,6 +3551,7 @@ namespace llaminar2
         // Actually read the array data (don't skip it!)
         value.type = GGUFValueType::ARRAY;
         value.array_length = array_len; // Store array length
+        value.array_element_type = static_cast<GGUFValueType>(elem_type);
 
         // Determine element size
         size_t elem_size = 0;
@@ -2973,6 +3979,9 @@ namespace llaminar2
 
         // Load additional split files (1 to split_count-1)
         split_streams_.resize(model_.split_count - 1);
+#if !defined(_WIN32)
+        read_fds_.resize(model_.split_count, -1);
+#endif
 
         for (uint16_t idx = 1; idx < model_.split_count; ++idx)
         {
@@ -2987,6 +3996,9 @@ namespace llaminar2
             {
                 throw std::runtime_error("[ModelLoader] Failed to open split file: " + split_path);
             }
+#if !defined(_WIN32)
+            read_fds_[idx] = openReadOnlyDescriptor(split_path);
+#endif
 
             // Parse split header to get tensor info
             std::ifstream &stream = split_streams_[idx - 1];
@@ -3264,6 +4276,12 @@ namespace llaminar2
             case GGUFTensorType::IQ1_M:
                 temp_unique = factory_->createQuantized(TensorType::IQ1_M, shape, raw);
                 break;
+            case GGUFTensorType::MXFP4:
+                temp_unique = factory_->createQuantized(TensorType::MXFP4, shape, raw);
+                break;
+            case GGUFTensorType::Q2_0:
+                temp_unique = factory_->createQuantized(TensorType::Q2_0, shape, raw);
+                break;
             default:
                 LOG_ERROR("[ModelLoader] INT8 dequantization not supported for type: "
                           << static_cast<int>(info->type));
@@ -3334,6 +4352,12 @@ namespace llaminar2
                 break;
             case GGUFTensorType::IQ1_M:
                 temp_unique = std::make_unique<IQ1_MTensor>(shape, raw);
+                break;
+            case GGUFTensorType::MXFP4:
+                temp_unique = std::make_unique<MXFP4Tensor>(shape, raw);
+                break;
+            case GGUFTensorType::Q2_0:
+                temp_unique = std::make_unique<Q2_0Tensor>(shape, raw);
                 break;
             default:
                 LOG_ERROR("[ModelLoader] INT8 dequantization not supported for type: "
@@ -3554,6 +4578,20 @@ namespace llaminar2
             break;
         }
 
+        case GGUFTensorType::MXFP4:
+        {
+            auto temp_tensor = std::make_shared<MXFP4Tensor>(shape, raw);
+            temp_tensor->to_fp32(fp32_data.data());
+            break;
+        }
+
+        case GGUFTensorType::Q2_0:
+        {
+            auto temp_tensor = std::make_shared<Q2_0Tensor>(shape, raw);
+            temp_tensor->to_fp32(fp32_data.data());
+            break;
+        }
+
         default:
             LOG_ERROR("[ModelLoader] FP32 dequantization not supported for type: "
                       << static_cast<int>(info->type));
@@ -3622,7 +4660,29 @@ namespace llaminar2
         {
             names.push_back(t.name);
         }
+        if (predictor_loader_)
+        {
+            auto extra = predictor_loader_->tensorNames();
+            names.insert(names.end(), extra.begin(), extra.end());
+        }
         return names;
+    }
+
+    std::vector<std::string> ModelLoader::materializationNames() const
+    {
+        std::vector<std::string> names;
+        names.reserve(tensorCount());
+        for (const auto &tensor : model_.tensors) names.push_back(tensor.name);
+        if (predictor_manifest_ && predictor_materialization_ == SharedPredictorMaterialization::Active)
+            for (const auto &source : predictor_manifest_->sources())
+                if (source.source == Qwen4ExpTensorSource::Predictor && source.consumed)
+                    names.push_back(source.tensor.name);
+        return names;
+    }
+
+    size_t ModelLoader::tensorCount() const
+    {
+        return model_.tensors.size() + (predictor_loader_ ? predictor_loader_->tensorCount() : 0u);
     }
 
     size_t ModelLoader::totalBytes() const
@@ -3630,9 +4690,14 @@ namespace llaminar2
         size_t total = 0;
         for (const auto &t : model_.tensors)
         {
+            if (t.size_bytes > std::numeric_limits<size_t>::max() - total)
+                throw std::overflow_error("GGUF native tensor byte total overflow");
             total += t.size_bytes;
         }
-        return total;
+        const auto predictor_bytes = predictor_loader_ ? predictor_loader_->totalBytes() : 0u;
+        if (predictor_bytes > std::numeric_limits<size_t>::max() - total)
+            throw std::overflow_error("Shared predictor native tensor byte total overflow");
+        return total + predictor_bytes;
     }
 
     int ModelLoader::getInt(const std::string &key, int default_val) const
@@ -3669,6 +4734,40 @@ namespace llaminar2
         }
 
         return default_val;
+    }
+
+    uint64_t ggufFeedForwardLength(const GGUFModel &model)
+    {
+        // Same scalar lookup as ModelLoader::getUInt64: architecture-prefixed
+        // key first, then the unprefixed key, accepting only unsigned scalars.
+        const auto scalar = [&](const std::string &key) -> uint64_t
+        {
+            for (const std::string &name : {model.architecture + "." + key, key})
+            {
+                const auto it = model.metadata.find(name);
+                if (it == model.metadata.end())
+                    continue;
+                if (it->second.type == GGUFValueType::UINT64)
+                    return it->second.asUInt64();
+                if (it->second.type == GGUFValueType::UINT32)
+                    return static_cast<uint64_t>(it->second.asUInt32());
+            }
+            return 0;
+        };
+        for (const char *key : {"feed_forward_length", "expert_shared_feed_forward_length",
+                                "expert_feed_forward_length"})
+            if (const uint64_t width = scalar(key))
+                return width;
+        const auto ends_with = [](const std::string &name, std::string_view suffix)
+        {
+            return name.size() >= suffix.size() &&
+                   name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        for (const auto &tensor : model.tensors)
+            if (tensor.dimensions.size() == 2 &&
+                (ends_with(tensor.name, ".ffn_gate.weight") || ends_with(tensor.name, ".ffn_up.weight")))
+                return tensor.dimensions[0];
+        return 0;
     }
 
     uint64_t ModelLoader::getUInt64(const std::string &key, uint64_t default_val) const

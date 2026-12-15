@@ -6,9 +6,12 @@
  * ordered readiness exchange, immutable profile installation, and routing
  * evidence rebase. A cold-format price remains missing until a real
  * participant-local measurement supplies it.
+ * Stage service coordinates stay model-global; only compact vector offsets
+ * subtract the authenticated first model layer.
  */
 
 #include "MoEOverlayEconomyCertificationController.h"
+#include "MoEOverlayAsyncContentionPolicy.h"
 
 #include "../../utils/FNV1a.h"
 #include "utils/Logger.h"
@@ -130,6 +133,19 @@ namespace llaminar2
         if (config_.perf_device.empty())
             config_.perf_device = "expert_overlay";
 
+        if(config_.prepared_target_service_plan) {
+            const auto& plan=config_.prepared_target_service_plan;
+            const auto snapshot=config_.authority->snapshot();
+            if(!plan->authenticates(plan) || plan->snapshot().get()!=snapshot.get() ||
+                plan->snapshot().owner_before(snapshot) || snapshot.owner_before(plan->snapshot()) ||
+                plan->catalog().get()!=config_.layer_catalog.get() || plan->catalog().owner_before(config_.layer_catalog) ||
+                config_.layer_catalog.owner_before(plan->catalog()) || plan->topology()!=config_.production_topology ||
+                !config_.prepared_service_measurements.empty() || config_.prepared_service_world_rank<0 ||
+                (config_.evidence_exchange && config_.prepared_service_world_rank!=config_.evidence_exchange->worldRank()))
+                throw std::invalid_argument("Prepared target certification has foreign source/provenance or mixed live input");
+            plan->requireLocalSamples(config_.prepared_target_service_measurements,config_.prepared_service_world_rank);
+        }else if(!config_.prepared_target_service_measurements.empty())
+            throw std::invalid_argument("Prepared target observations omitted original declarations");
         if (!config_.prepared_service_measurements.empty())
         {
             (void)config_.layer_catalog->serviceEvidenceGaps(
@@ -140,10 +156,13 @@ namespace llaminar2
 
         const auto snapshot = config_.authority->snapshot();
         if (!snapshot || !snapshot->valid() ||
+            config_.model_metadata.first_model_layer != snapshot->firstModelLayer() ||
+            config_.production_topology.firstModelLayer() != config_.model_metadata.first_model_layer ||
+            config_.layer_catalog->firstModelLayer() != config_.model_metadata.first_model_layer ||
             config_.model_metadata.num_layers !=
-                snapshot->layered_ownership.layerCount() ||
+                snapshot->layerCount() ||
             config_.model_metadata.num_experts !=
-                snapshot->layered_ownership.expertCount() ||
+                snapshot->expertCount() ||
             config_.production_topology.layerCount() !=
                 static_cast<std::size_t>(
                     config_.model_metadata.num_layers) ||
@@ -155,8 +174,8 @@ namespace llaminar2
         }
 
         std::vector<int> global_participants;
-        global_participants.reserve(snapshot->owner_map.participants().size());
-        for (const auto &participant : snapshot->owner_map.participants())
+        global_participants.reserve(snapshot->placementOwnerMap().participants().size());
+        for (const auto &participant : snapshot->placementOwnerMap().participants())
             global_participants.push_back(participant.participant_id);
         std::sort(global_participants.begin(), global_participants.end());
         if (!config_.evidence_exchange &&
@@ -176,7 +195,7 @@ namespace llaminar2
                     "Distributed ExpertOverlay certification requires valid evidence-exchange membership");
             }
             for (const auto &participant :
-                 snapshot->owner_map.participants())
+                 snapshot->placementOwnerMap().participants())
             {
                 if (!participant.world_rank_known ||
                     participant.world_rank < 0 ||
@@ -204,7 +223,7 @@ namespace llaminar2
         }
         if (local_readiness ==
                 MoEOverlayServiceEvidenceReadiness::Ready &&
-            !ready_local_service_evidence_)
+            !ready_local_service_evidence_ && !config_.prepared_target_service_plan)
         {
             throw std::logic_error(
                 "ExpertOverlay ready service round requires a retained local snapshot");
@@ -349,8 +368,14 @@ namespace llaminar2
                     throw std::logic_error(
                         "Completed ExpertOverlay calibration omitted its sealed evidence");
                 }
-                expanded_migration_measurements_ =
-                    config_.layer_catalog->expand(*representatives);
+                const auto expand_snapshot =
+                    config_.prepared_target_service_plan
+                        ? config_.prepared_target_service_plan->snapshot()
+                        : config_.authority->snapshot();
+                expanded_migration_measurements_ = expand_snapshot
+                    ? config_.layer_catalog->expand(
+                          *representatives, expand_snapshot)
+                    : config_.layer_catalog->expand(*representatives);
                 next_service_readiness_attempt_ = {};
                 state_.store(
                     MoEOverlayEconomyCertificationState::
@@ -406,13 +431,16 @@ namespace llaminar2
                 }
                 if (global_readiness !=
                     MoEOverlayServiceEvidenceReadiness::Ready ||
-                    !ready_local_service_evidence_)
+                    (!ready_local_service_evidence_ && !config_.prepared_target_service_plan))
                 {
                     throw std::logic_error(
                         "ExpertOverlay ready service round omitted its retained local snapshot");
                 }
-                if (!config_.evidence_exchange->beginService(
-                        *ready_local_service_evidence_, &error))
+                const bool began=config_.prepared_target_service_plan
+                    ?config_.evidence_exchange->beginPreparedService(config_.prepared_target_service_plan,
+                        config_.prepared_target_service_measurements,&error)
+                    :config_.evidence_exchange->beginService(*ready_local_service_evidence_,&error);
+                if (!began)
                 {
                     throw std::runtime_error(
                         error.empty()
@@ -430,6 +458,14 @@ namespace llaminar2
                 MoEOverlayEconomyCertificationState::
                     ExchangingServiceEvidence)
             {
+                if(config_.prepared_target_service_plan) {
+                    std::vector<MoEOverlayPreparedTargetServiceTotals> complete;
+                    std::string error;const auto progress=config_.evidence_exchange->pollPreparedService(&complete,&error);
+                    if(progress==MoEOverlayResidencyWaveProgress::Pending)return;
+                    if(progress!=MoEOverlayResidencyWaveProgress::Ready)
+                        throw std::runtime_error(error.empty()?"Prepared target service exchange failed":error);
+                    composePreparedTargetEvidence(std::move(complete));return;
+                }
                 std::vector<MoEOverlayParticipantLayerServiceTotals>
                     complete_service;
                 std::string error;
@@ -453,9 +489,9 @@ namespace llaminar2
                 }
                 std::vector<int> global_participant_ids;
                 global_participant_ids.reserve(
-                    snapshot->owner_map.participants().size());
+                    snapshot->placementOwnerMap().participants().size());
                 for (const auto &participant :
-                     snapshot->owner_map.participants())
+                     snapshot->placementOwnerMap().participants())
                 {
                     global_participant_ids.push_back(
                         participant.participant_id);
@@ -503,6 +539,15 @@ namespace llaminar2
                         MoEOverlayEconomyCertificationState::Stopped,
                         std::memory_order_release);
                 }
+                return;
+            }
+
+            if(config_.prepared_target_service_plan) {
+                // One immutable setup corpus; never snapshot or fill with live
+                // packet totals whose ingress/return boundary is different.
+                if(config_.evidence_exchange)
+                    beginServiceReadinessRound(MoEOverlayServiceEvidenceReadiness::Ready);
+                else composePreparedTargetEvidence(config_.prepared_target_service_measurements);
                 return;
             }
 
@@ -698,6 +743,12 @@ namespace llaminar2
                 "ExpertOverlay certification lost its expanded migration evidence");
         }
 
+        const auto snapshot = config_.authority->snapshot();
+        if (!snapshot || !snapshot->valid() || !snapshot->placement_plan)
+        {
+            throw std::logic_error(
+                "ExpertOverlay authority lost its initial snapshot before economy installation");
+        }
         MoEOverlayEconomyMeasurements measurements;
         measurements.service_measurement_identity =
             serviceMeasurementIdentity(raw_service);
@@ -709,27 +760,78 @@ namespace llaminar2
                 normalizeEquivalentServiceTotals(
                     std::move(raw_service),
                     config_.production_topology,
-                    *config_.layer_catalog);
+                    *config_.layer_catalog,
+                    snapshot.get());
+        // Service certification still requires complete whole-participant costs.
+        // Typed cohort rows cannot be priced as one representative member.
         measurements.directed_migration =
-            MoEOverlayEconomyProfileComposer::normalizeMigrationMeasurements(
-                expanded_migration_measurements_->rows);
+            MoEOverlayEconomyProfileComposer::checkedWholeMigrationCosts(
+                MoEOverlayEconomyProfileComposer::normalizeMigrationMeasurements(
+                    expanded_migration_measurements_->rows));
 
-        const auto snapshot = config_.authority->snapshot();
-        if (!snapshot || !snapshot->valid() || !snapshot->placement_plan)
-        {
-            throw std::logic_error(
-                "ExpertOverlay authority lost its initial snapshot before economy installation");
-        }
         auto profiles = MoEOverlayEconomyProfileComposer::compose(
             *snapshot->placement_plan,
             config_.model_metadata,
             snapshot->owner_map,
             std::move(measurements),
             config_.economy_policy);
+        completeProfiles(std::move(profiles));
+    }
+
+    void MoEOverlayEconomyCertificationController::composePreparedTargetEvidence(
+        std::vector<MoEOverlayPreparedTargetServiceTotals> rows)
+    {
+        if(!config_.prepared_target_service_plan || !expanded_migration_measurements_ || !expanded_migration_measurements_->valid())
+            throw std::logic_error("Prepared target composition lost complete original movement/service declarations");
+        auto service=MoEOverlayEconomyProfileComposer::composePreparedService(config_.prepared_target_service_plan,rows);
+        auto movement=std::make_shared<MoEOverlayMigrationCostProfile>();
+        movement->identity=expanded_migration_measurements_->identity;
+        movement->costs=MoEOverlayEconomyProfileComposer::normalizeMigrationMeasurements(expanded_migration_measurements_->rows);
+        completeProfiles({std::move(service),std::move(movement),config_.economy_policy});
+    }
+
+    void MoEOverlayEconomyCertificationController::completeProfiles(MoEOverlayCertifiedEconomyProfiles profiles)
+    {
+        const auto snapshot=config_.authority->snapshot();
+        if(!snapshot || !snapshot->valid())throw std::logic_error("Economy profile completion lost original snapshot");
         if (!profiles.valid())
         {
             throw std::logic_error(
                 "ExpertOverlay economy composer returned incomplete certified profiles");
+        }
+        // Track 100: when caller leaves token_period_ns == 0 on certified production
+        // profiles, derive a strictly conservative decode token period from calibrated
+        // per-layer decode service costs (floored at 1 ms) so async lag pricing activates
+        // symmetrically across both DetachedDeviceAuthority and ResidencyAuthority.
+        if (profiles.policy.token_period_ns == 0u && profiles.service)
+        {
+            std::map<int, std::uint64_t> min_decode_ns_by_layer;
+            for (const auto &row : profiles.service->costs)
+            {
+                const std::uint64_t c = row.nanoseconds_per_activation[
+                    static_cast<std::size_t>(ExpertHistogramSource::DecodeToken)];
+                if (c == 0u)
+                    continue;
+                auto [it, inserted] = min_decode_ns_by_layer.emplace(row.layer, c);
+                if (!inserted && c < it->second)
+                    it->second = c;
+            }
+            std::uint64_t sum_layer_ns = 0u;
+            for (const auto &[layer_idx, min_ns] : min_decode_ns_by_layer)
+            {
+                (void)layer_idx;
+                sum_layer_ns =
+                    (std::numeric_limits<std::uint64_t>::max() - sum_layer_ns < min_ns)
+                        ? std::numeric_limits<std::uint64_t>::max()
+                        : sum_layer_ns + min_ns;
+            }
+            profiles.policy.token_period_ns =
+                std::max<std::uint64_t>(sum_layer_ns, 1'000'000u);
+            if (profiles.policy.publish_fence_ns == 0u)
+            {
+                profiles.policy.publish_fence_ns =
+                    moe_rebalance_policy::kDefaultCertifiedPublishFenceNs;
+            }
         }
         profiles_composed_.fetch_add(1, std::memory_order_relaxed);
         recordCertifiedServiceEconomy(
@@ -783,7 +885,7 @@ namespace llaminar2
             config_.perf_device,
             {{"blocking_inference", "false"},
              {"layer_equivalence", config_.layer_catalog->identity()},
-             {"service_source", "live_prepared_experts"},
+             {"service_source", config_.prepared_target_service_plan?"prepared_input_to_canonical_output":"live_prepared_experts"},
              {"movement_source", "real_non_publishable_waves"},
              {"distributed",
               config_.evidence_exchange ? "true" : "false"},
@@ -808,27 +910,43 @@ namespace llaminar2
                 "ExpertOverlay crossover diagnostics received incomplete service geometry");
         }
 
-        const std::size_t participant_count =
-            profile.participant_costs.empty()
-                ? 0u
-                : profile.participant_costs.size() / layer_count;
-        if (participant_count == 0u ||
-            profile.participant_costs.size() !=
-                participant_count * layer_count)
+        if (profile.target_costs.empty())
         {
             throw std::invalid_argument(
                 "ExpertOverlay service diagnostics received incomplete participant geometry");
         }
-        for (const auto &row : profile.participant_costs)
+        const auto snapshot_for_diag = config_.authority->snapshot();
+        const auto target_active_on_layer =
+            [&](MoEOverlayRouteTarget target, int model_layer) -> bool
         {
-            if (row.participant_id < 0 || row.layer < 0 ||
-                static_cast<std::size_t>(row.participant_id) >=
-                    participant_count ||
-                static_cast<std::size_t>(row.layer) >= layer_count)
+            if (target.isCohort())
+            {
+                const int tier =
+                    static_cast<int>(-static_cast<std::int64_t>(target.word()) - 2);
+                return tier >= 0 &&
+                       plan.tierHasFrozenResidencyForLayer(
+                           static_cast<std::size_t>(tier), model_layer);
+            }
+            if (!snapshot_for_diag)
+                return true;
+            const auto *participant =
+                snapshot_for_diag->placementOwnerMap().participantForId(
+                    target.word());
+            if (!participant || participant->tier_idx < 0)
+                return true;
+            return plan.tierHasFrozenResidencyForLayer(
+                static_cast<std::size_t>(participant->tier_idx), model_layer);
+        };
+        for (const auto &row : profile.target_costs)
+        {
+            if (row.target.isAbsent() || row.layer < config_.model_metadata.first_model_layer ||
+                static_cast<std::size_t>(row.layer - config_.model_metadata.first_model_layer) >= layer_count)
             {
                 throw std::invalid_argument(
                     "ExpertOverlay service diagnostics received an invalid participant coordinate");
             }
+            if (!target_active_on_layer(row.target, row.layer))
+                continue;
             for (std::size_t phase = 0;
                  phase < kExpertHistogramProductionSourceCount;
                  ++phase)
@@ -845,12 +963,12 @@ namespace llaminar2
                 }
                 PerfStatsCollector::addCounter(
                     "moe_overlay_residency",
-                    "certified_participant_service_ns_per_activation",
+                    row.target.isCohort()?"certified_target_service_ns_per_activation":"certified_participant_service_ns_per_activation",
                     static_cast<double>(cost),
                     "maintenance",
                     config_.perf_device,
-                    {{"participant",
-                      std::to_string(row.participant_id)},
+                    {{row.target.isCohort()?"target":"participant",
+                      std::to_string(row.target.word())},
                      {"layer", std::to_string(row.layer)},
                      {"source", serviceSourceName(phase)},
                      {"service_profile", profile.identity}});
@@ -861,16 +979,16 @@ namespace llaminar2
             profile.costs.size(), nullptr);
         for (const auto &row : profile.costs)
         {
-            if (row.tier_index < 0 || row.layer < 0 ||
+            if (row.tier_index < 0 || row.layer < config_.model_metadata.first_model_layer ||
                 static_cast<std::size_t>(row.tier_index) >= tier_count ||
-                static_cast<std::size_t>(row.layer) >= layer_count)
+                static_cast<std::size_t>(row.layer - config_.model_metadata.first_model_layer) >= layer_count)
             {
                 throw std::invalid_argument(
                     "ExpertOverlay crossover diagnostics received an invalid service coordinate");
             }
             const std::size_t offset =
                 static_cast<std::size_t>(row.tier_index) * layer_count +
-                static_cast<std::size_t>(row.layer);
+                static_cast<std::size_t>(row.layer - config_.model_metadata.first_model_layer);
             if (rows[offset] != nullptr)
             {
                 throw std::invalid_argument(
@@ -900,7 +1018,7 @@ namespace llaminar2
                  ++phase)
             {
                 if (!profile.production_topology.requiresServiceEvidence(
-                        static_cast<int>(layer), phase))
+                        config_.model_metadata.first_model_layer + static_cast<int>(layer), phase))
                     continue;
                 for (std::size_t rank = 1;
                      rank < priority_order.size();
@@ -908,6 +1026,16 @@ namespace llaminar2
                 {
                     const int preferred = priority_order[rank - 1];
                     const int candidate = priority_order[rank];
+                    const int model_layer =
+                        config_.model_metadata.first_model_layer +
+                        static_cast<int>(layer);
+                    if (!plan.tierHasFrozenResidencyForLayer(
+                            static_cast<std::size_t>(preferred), model_layer) ||
+                        !plan.tierHasFrozenResidencyForLayer(
+                            static_cast<std::size_t>(candidate), model_layer))
+                    {
+                        continue;
+                    }
                     const auto preferred_cost =
                         rows[static_cast<std::size_t>(preferred) *
                                  layer_count +
@@ -927,7 +1055,7 @@ namespace llaminar2
                         1.0,
                         "maintenance",
                         config_.perf_device,
-                        {{"layer", std::to_string(layer)},
+                        {{"layer", std::to_string(config_.model_metadata.first_model_layer + static_cast<int>(layer))},
                          {"source", serviceSourceName(phase)},
                          {"preferred_tier", std::to_string(preferred)},
                          {"preferred_priority",
@@ -1000,7 +1128,7 @@ namespace llaminar2
         // The catalog owns coverage for preparation and certification alike.
         // Keep the first-gap diagnostic without a second set of coverage rules.
         const auto gaps = config_.layer_catalog->serviceEvidenceGaps(
-            rows, participant_ids, config_.production_topology);
+            rows, participant_ids, config_.production_topology, snapshot.get());
         if (gaps.empty())
             return {.complete = true};
         const auto &gap = gaps.front();
@@ -1018,8 +1146,8 @@ namespace llaminar2
     {
         std::uint64_t hash = kFNV1a64OffsetBasis;
         hashString(hash, config_.layer_catalog->identity());
-        for (int layer = 0;
-             layer < config_.model_metadata.num_layers;
+        for (int layer = config_.model_metadata.first_model_layer;
+             layer < config_.model_metadata.first_model_layer + config_.model_metadata.num_layers;
              ++layer)
         {
             for (const bool reachable :
@@ -1156,16 +1284,22 @@ namespace llaminar2
             .phase = certificationStateName(observed_state),
         };
 
-        if (observed_state !=
+        const bool ready_for_inference =
+            observed_state !=
                 MoEOverlayEconomyCertificationState::CalibratingMovement &&
             observed_state != MoEOverlayEconomyCertificationState::Failed &&
-            observed_state != MoEOverlayEconomyCertificationState::Stopped)
+            observed_state != MoEOverlayEconomyCertificationState::Stopped &&
+            (!hasPreparedTargetService() ||
+             observed_state == MoEOverlayEconomyCertificationState::Complete);
+        if (ready_for_inference)
         {
             /*
-             * Physical topology profiling is the only setup gate. Prepared
-             * expert service telemetry is accumulated by ordinary requests;
-             * until it is complete the movement authority remains dormant,
-             * but inference is fully valid and must not be delayed.
+             * When startup prepared-target service evidence is present, all
+             * exchange and composition states complete autonomously without
+             * live requests, so readiness stays Calibrating until Complete.
+             * Otherwise movement profiling is the only setup gate and ordinary
+             * requests accumulate live service telemetry while movement
+             * remains dormant.
              */
             readiness.state = InferenceMeasurementReadinessState::Ready;
             return readiness;

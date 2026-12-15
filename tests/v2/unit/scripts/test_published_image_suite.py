@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+## @file test_published_image_suite.py
+# @brief Device-free contracts for immutable-image E2E, PR, and release publication.
 """Device-free contracts for immutable-image E2E, PR, and release publication.
 
 Fixtures model metadata only. Real HTTP/math evidence remains the canonical
@@ -11,6 +13,7 @@ from copy import deepcopy
 from contextlib import nullcontext
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -22,8 +25,9 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
+from run_qfn_source_admission import SOURCE_ADMISSION_REPORT_SCHEMA
 import run_published_image_suite as suite
-import wait_for_develop_image_gate as image_wait
+import wait_for_master_image_gate as image_wait
 import publish_master_release as master_release
 import apply_master_ruleset as master_ruleset
 import post_pr_benchmark_rag as benchmark_rag
@@ -41,30 +45,44 @@ def image_pair():
     images = {}
     for index, isa in enumerate(suite.ISAS, 1):
         images[isa] = {"id": "sha256:" + str(index) * 64, "layers": [f"layer-{isa}"],
-            "tag": suite.runtime_tag("ghcr.io/llaminar/llaminar:develop", isa),
+            "tag": suite.runtime_tag("ghcr.io/llaminar/llaminar:master", isa),
             "registry_ref": "ghcr.io/llaminar/llaminar@sha256:" + str(index) * 64,
             "labels": {"org.opencontainers.image.revision": source["revision"],
                 "org.llaminar.source_tree": source["tree"], "org.llaminar.build_type": "Release",
                 "org.llaminar.cpu_isa": isa, "org.llaminar.image_role": "runtime",
                 "org.llaminar.cuda": "ON", "org.llaminar.rocm": "ON"}}
     return {"schema": 1, "source": source, "images": images,
-            "repository": "Llaminar/llaminar", "branch": "develop", "workflow_revision": "c" * 40}
+            "repository": "Llaminar/llaminar", "branch": "master", "workflow_revision": "c" * 40}
 
 
-def inventory_image(source):
+def inventory_image(source, isa="AVX2"):
     """Describe an exact full-matrix test companion already in local Docker."""
     role = suite.pipeline.ImageRole.TEST_RUNNER
-    tag = suite.pipeline.source_image_tag(source, "AVX2", role)
-    identity = "sha256:" + "3" * 64
+    tag = suite.pipeline.source_image_tag(source, isa, role)
+    identity = "sha256:" + ("3" if isa == "AVX2" else "4") * 64
     return {"tag": tag, "id": identity, "layers": ["test-layer"], "labels": {
         "org.opencontainers.image.revision": source["revision"],
         "org.llaminar.source_tree": source["tree"],
-        "org.llaminar.build_type": "Release", "org.llaminar.cpu_isa": "AVX2",
+        "org.llaminar.build_type": "Release", "org.llaminar.cpu_isa": isa,
         "org.llaminar.cuda": "ON", "org.llaminar.rocm": "ON",
         "org.llaminar.image_role": role.value,
         "org.llaminar.integration_skipped": "0",
         "org.llaminar.test_runner_inventory": suite.pipeline.TestRunnerInventory.FULL_MATRIX.value,
     }}
+
+
+def prerequisite_evidence(pair):
+    """Bind complete model-free reports to both source/ISA test companions."""
+    return {isa: {"test_runner_image": inventory_image(pair["source"], isa),
+                  "runtime_image": pair["images"][isa]["id"],
+                  "report": {"preflight_return_code": 0,
+                             "preflight_qualification": {"schema": 1,
+                                "registered": ["V2_Unit_Contract", "V2_Integration_Preflight"],
+                                "selected": ["V2_Unit_Contract", "V2_Integration_Preflight"],
+                                "requirements": {}, "hardware": None, "unqualified": {}},
+                             "preflight_tests": ["V2_Unit_Contract", "V2_Integration_Preflight"],
+                             "preflight_test_count": 2}}
+            for isa in suite.ISAS}
 
 
 def full_inventory():
@@ -80,6 +98,23 @@ def full_inventory():
     return {"schema": 1, "source_revision": "a" * 40, "scope": "all", "cells": [row, untagged]}
 
 
+def write_preflight_bundle(root, pair=None):
+    """Synthetic prerequisite metadata, explicitly independent of HTTP outcomes."""
+    pair = pair or image_pair()
+    inventory = full_inventory()
+    manifest = suite.pipeline.e2e_projection(inventory, pair['source']['revision'])
+    write_json(root / 'images.json', pair)
+    write_json(root / 'all-cells.json', inventory)
+    write_json(root / 'manifest.json', manifest)
+    prerequisites = prerequisite_evidence(pair)
+    for isa in suite.ISAS:
+        write_json(root / 'prerequisites' / isa.lower() / 'prerequisites/prerequisites.json', prerequisites[isa]['report'])
+    write_json(root / 'preflight-receipt.json', dict(schema='llaminar.release-prerequisites.v1', complete=True,
+        images_digest=digest(pair), manifest_digest=digest(manifest), prerequisites=prerequisites,
+        qfn_source_admission_required=True, qfn_source_admission_reports={isa:'synthetic-source-boundary' for isa in suite.ISAS}))
+    return manifest
+
+
 def write_e2e_bundle(root, pair=None):
     """Write compact successful evidence using the canonical validation shape."""
     pair = pair or image_pair()
@@ -89,7 +124,8 @@ def write_e2e_bundle(root, pair=None):
     write_json(root / "all-cells.json", inventory)
     write_json(root / "manifest.json", manifest)
     receipt = {"schema": 1, "complete": True, "images_digest": digest(pair),
-               "manifest_digest": digest(manifest), "reports": {}}
+               "manifest_digest": digest(manifest), "reports": {},
+               "prerequisites": prerequisite_evidence(pair)}
     for isa in suite.ISAS:
         report = {"schema": 1, "image": pair["images"][isa]["id"],
             "source_revision": pair["source"]["revision"], "manifest_digest": digest(manifest),
@@ -97,6 +133,29 @@ def write_e2e_bundle(root, pair=None):
             "cells": [{**row, "outcome": "passed", "return_code": 0} for row in manifest["cells"]]}
         write_json(root / isa.lower() / "e2e.json", report)
         receipt["reports"][isa] = digest(report)
+    receipt.update(qfn_source_admission_required=True, qfn_source_admission_reports={})
+    for isa in suite.ISAS:
+        admission = {'schema': SOURCE_ADMISSION_REPORT_SCHEMA, 'complete': True, 'passed': True, 'all_resources_retired': True,
+                     'selected_cases': ['Source.CandidateSourceAdmission/Opaque'], 'selected': 1,
+                     'discovered': 1, 'hardware_ineligible': 0, 'unqualified': {},
+                     'attempted': 1, 'passed_cells': 1, 'failed_cells': 0, 'unexecuted_selected': 0,
+                     'inventory_digest': digest({'inventory': 'fixture'}), 'hardware_digest': digest({'hardware': 'fixture'}),
+                     'results': {'Source.CandidateSourceAdmission/Opaque': {
+                         'passed': True, 'retirement_proved': True, 'runner_retirement_proved': True, 'qualification': 'native-source-admission', 'contract': 'positive-source-admission'}}}
+        binding = {'schema': 1, 'source': pair['source'], 'cpu_isa': isa,
+                   'test_runner_image': 'companion-' + isa, 'runtime_image': pair['images'][isa]['id'],
+                   'report_digest': digest(admission), 'container_retired': True, 'prefix_cleanup_complete': True}
+        companion = inventory_image(pair['source'])
+        companion['labels']['org.llaminar.cpu_isa'] = isa
+        companion['id'] = binding['test_runner_image']
+        binding['test_runner_identity'] = companion
+        lane = root / isa.lower() / 'source-admission'
+        write_json(lane / 'admission/source-admission.json', admission)
+        driver_evidence = clean_driver_evidence(lane)
+        write_json(lane / 'source.driver-diagnostics.json', driver_evidence)
+        binding['driver_report_digest'] = digest(driver_evidence)
+        write_json(lane / 'image-binding.json', binding)
+        receipt['qfn_source_admission_reports'][isa] = digest(binding)
     write_json(root / "e2e-receipt.json", receipt)
     return manifest
 
@@ -140,7 +199,7 @@ def public_release_bundle(root, tag="2026-09-24.1"):
     benchmark_root.mkdir()
     manifest = write_e2e_bundle(e2e_root, pair)
     result = {"source": pair["source"], "images": pair["images"],
-              "repository": pair["repository"], "branch": "develop", "passed": True,
+              "repository": pair["repository"], "branch": "master", "passed": True,
               "scope": "full-http-e2e-and-benchmarks", "full_image_certification": False,
               "recorded_at_utc": "2026-09-24T00:00:00+00:00", "variants": {}}
     for isa in suite.ISAS:
@@ -155,7 +214,13 @@ def public_release_bundle(root, tag="2026-09-24.1"):
             "workload": {"decode_tokens": 256}}
     write_json(benchmark_root / "results.json", result)
     (benchmark_root / "benchmarks.svg").write_text(chart.render_chart(result))
-    paths = master_release.release_assets(e2e_root, benchmark_root, root)
+    # Historical releases predate coding certification. Their display fixture
+    # uses the publisher's common asset inventory without minting new proof.
+    assets = root / 'assets'
+    assets.mkdir()
+    for name, source in master_release.release_asset_sources(e2e_root, benchmark_root).items():
+        (assets / name).write_bytes(source.read_bytes())
+    paths = list(assets.iterdir())
     metadata = {"id": int(tag.split(".")[1]), "tag_name": tag,
                 "draft": False, "prerelease": False,
                 "published_at": "2026-09-24T00:00:00Z",
@@ -166,6 +231,82 @@ def public_release_bundle(root, tag="2026-09-24.1"):
 
 class PublicDocumentationTests(unittest.TestCase):
     """Published pages retain complete certificates and cannot invent a pass."""
+
+    def test_rc_release_assets_round_trip_and_reject_changed_accuracy_csv(self):
+        from test_release_accuracy_panels import write_panel
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);preflight=root/'preflight';accuracy=root/'accuracy'
+            pair,manifest,inventory,_=write_panel(accuracy/'avx512/panel','AVX512')
+            write_panel(accuracy/'avx2/panel','AVX2')
+            write_preflight_bundle(preflight,pair)
+            write_json(preflight/'all-cells.json',inventory);write_json(preflight/'manifest.json',manifest)
+            receipt=json.loads((preflight/'preflight-receipt.json').read_text())
+            receipt['manifest_digest']=digest(manifest);write_json(preflight/'preflight-receipt.json',receipt)
+            prerequisites={isa:receipt['prerequisites'][isa]['report'] for isa in suite.ISAS}
+            reports={isa:json.loads((accuracy/isa.lower()/'panel/panel.json').read_text()) for isa in suite.ISAS}
+            numerical={'complete':True,'images_digest':digest(pair),'manifest_digest':digest(manifest),
+                       'reports':{isa:digest(reports[isa]) for isa in suite.ISAS}}
+            write_json(accuracy/'accuracy-receipt.json',numerical)
+            coding={'complete':True,'passed':True,'expected_jobs':len(manifest['cells']),
+                    'jobs':[{'case':row['case'],'cpu_isa':'AVX512'} for row in manifest['cells']]}
+            write_json(root/'coding/opencode.json',coding)
+            source={'source_revision':pair['source']['revision'], 'source_tree': pair['source']['tree'], 'master_revision': pair['source']['revision']}
+            write_json(root/'source/source.json',source)
+            result={'source':pair['source'],'images':pair['images'],'repository':pair['repository'],'branch':pair['branch'],
+                    'scope':'release-preflight-and-benchmarks','recorded_at_utc':'2026-11-13T00:00:00Z',
+                    'passed':True,'full_image_certification':False,'variants':{}}
+            benchmarks={}
+            for isa in suite.ISAS:
+                report=benchmark_report(pair,manifest,prerequisites[isa],isa)
+                report['prerequisites_digest']=report.pop('e2e_report_digest');benchmarks[isa]=report
+                for row in report['cells']:row['prefill_tokens']=512
+                write_json(root/'benchmarks'/isa.lower()/'benchmarks.json',report)
+                result['variants'][isa]={'report_digest':digest(report),'prerequisites_digest':digest(prerequisites[isa]),
+                                        'comparisons':report['comparisons'],'cells':report['cells'],'workload':{'decode_tokens':256}}
+                write_json(accuracy/isa.lower()/'outer-cleanup.json',{'synthetic_retirement_boundary':True})
+            write_json(root/'benchmarks/results.json',result)
+            (root/'benchmarks/benchmarks.svg').write_text(chart.render_chart(result))
+            proof={'release_source':source,'pair':pair,'manifest':manifest,'prerequisites':prerequisites,
+                   'preflight_receipt':receipt,'accuracy_receipt':numerical,'accuracy':reports,'coding':coding,'result':result}
+            write_json(root/'eligible/release-certificate.json',master_release.release_certificate(proof))
+            (root/'release').mkdir()
+            paths=master_release.release_assets(preflight,root/'benchmarks',root/'coding',accuracy,
+                root/'source',root/'eligible',root/'release')
+            assets=root/'release/assets'
+            write_json(assets/'test-run.json',{'source_sha':pair['source']['revision'],'master_sha':pair['source']['revision']})
+            self.assertEqual({p.name for p in paths}|{'test-run.json'},set(master_release.release_asset_names()))
+            metadata={'tag_name':'2026-11-13.1','draft':False,'prerelease':False,'published_at':'2026-11-13T00:00:00Z',
+                      'assets':[{'name':p.name} for p in assets.iterdir()]}
+            self.assertNotIn('Full HTTP E2E', (assets/'benchmarks.svg').read_text())
+            observed=public_docs.load_evidence(pair['repository'],metadata,assets)
+            self.assertEqual(observed.e2e,{})
+            self.assertEqual(observed.accuracy,reports)
+            public_docs.render_release(observed,root/'page')
+            self.assertIn('five-phase OpenCode',(root/'page/index.md').read_text())
+            (assets/'accuracy-rows-avx2.csv').write_text('changed numerical evidence')
+            with self.assertRaisesRegex(ValueError,'CSV changed'):
+                public_docs.load_evidence(pair['repository'],metadata,assets)
+
+    def test_rc_publication_assets_and_pages_do_not_claim_http_results(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);assets=root/'assets';assets.mkdir()
+            (assets/'accuracy-rows-avx512.csv').write_text('synthetic compact rows')
+            metadata={'tag_name':'2026-11-13.1','body':'RC accuracy evidence','published_at':'2026-11-13T00:00:00Z'}
+            pair=image_pair();manifest={'cells':[]}
+            evidence=public_docs.PublishedEvidence(metadata,assets,pair,manifest,{},
+                {isa:{'cells':[]} for isa in suite.ISAS},{},preflight={isa:{} for isa in suite.ISAS},
+                accuracy={isa:{} for isa in suite.ISAS},coding={'expected_jobs':0})
+            public_docs.render_release(evidence,root/'page')
+            text='\n'.join(path.read_text() for path in (root/'page').glob('*.md'))
+            self.assertIn('five-phase OpenCode',text)
+            self.assertIn('accuracy-rows-avx512.csv',text)
+            self.assertNotIn('HTTP end-to-end suite',text)
+            self.assertNotIn('e2e-avx512.json',text)
+            names=master_release.release_asset_names()
+            self.assertEqual(len(names),len(set(names)))
+            self.assertIn('preflight-receipt.json',names)
+            self.assertIn('accuracy-rows-avx2.csv',names)
+            self.assertNotIn('e2e-receipt.json',names)
 
     def test_release_reports_render_both_isas_and_keep_original_downloads(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -281,6 +422,95 @@ class PublicDocumentationTests(unittest.TestCase):
 
 
 class PublishedImageSuiteTests(unittest.TestCase):
+    def test_release_preflight_launches_no_standalone_http_suite(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);pair=image_pair();manifest=write_preflight_bundle(root,pair)
+            with patch.object(suite,'run_e2e_prerequisites',return_value=prerequisite_evidence(pair)) as prerequisites, \
+                 patch.object(suite,'run_source_pair') as source, \
+                 patch.object(suite,'validate_source_admission'), patch.object(suite,'run_in_driver') as http:
+                suite.run_preflight(SimpleNamespace(),pair,manifest,root)
+                self.assertEqual(suite.admit_preflight(root,pair)[0],manifest)
+            prerequisites.assert_called_once()
+            source.assert_not_called()
+            http.assert_not_called()
+            self.assertFalse((root/'e2e-receipt.json').exists())
+
+    def test_release_preflight_admission_rejects_partial_or_changed_native_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);pair=image_pair();write_preflight_bundle(root,pair)
+            with patch.object(suite,'validate_source_admission'):
+                suite.admit_preflight(root,pair)
+                path=root/'prerequisites/avx2/prerequisites/prerequisites.json'
+                original=json.loads(path.read_text());write_json(path,{**original,'preflight_return_code':1})
+                with self.assertRaisesRegex(ValueError,'sealed receipt'):suite.admit_preflight(root,pair)
+                write_json(path,original)
+                receipt=json.loads((root/'preflight-receipt.json').read_text())
+                write_json(root/'preflight-receipt.json',{**receipt,'complete':False})
+                with self.assertRaisesRegex(ValueError,'completion'):suite.admit_preflight(root,pair)
+
+    def test_release_prerequisites_execute_both_exact_companions_before_http(self):
+        """Published runtimes must no longer inherit tests from develop builds."""
+        pair = image_pair()
+        events = []
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            args = SimpleNamespace(models=root, model_ramdisk_root=root)
+
+            def companion(build_args, source, work):
+                self.assertEqual(source, pair["source"])
+                events.append(("build", build_args.cpu_isa))
+                return {"test-runner": inventory_image(source, build_args.cpu_isa)}
+
+            def run(images, command, build_args, work, log):
+                isa = build_args.cpu_isa
+                self.assertEqual(images["test-runner"], inventory_image(pair["source"], isa))
+                self.assertEqual(command, ["python3", "scripts/ci/run_production_prerequisites.py",
+                    "--build-dir", "build_v2_integration", "--installed-build-receipt",
+                    "/src/installed-tests.json", "--output", "/ci-results/prerequisites"])
+                events.append(("tests", isa))
+                write_json(work / "prerequisites/prerequisites.json", prerequisite_evidence(pair)[isa]["report"])
+
+            with patch.object(suite, "inventory_companion", side_effect=companion), \
+                 patch.object(suite.pipeline, "run_test_runner", side_effect=run):
+                proof = suite.run_e2e_prerequisites(args, pair, root)
+            self.assertEqual(events, [(phase, isa) for isa in suite.ISAS for phase in ("build", "tests")])
+            suite.validate_e2e_prerequisites(proof, pair)
+
+    def test_failed_release_prerequisites_prevent_http_driver_start(self):
+        """A missing production gate cannot be compensated by green HTTP cells."""
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(suite, "run_e2e_prerequisites", side_effect=RuntimeError("preflight red")), \
+                 patch.object(suite, "build_driver") as driver:
+                with self.assertRaisesRegex(RuntimeError, "preflight red"):
+                    suite.run_e2e(SimpleNamespace(), image_pair(), {}, Path(temporary))
+            driver.assert_not_called()
+
+    def test_benchmark_admission_rejects_missing_failed_or_misbound_prerequisites(self):
+        """Replay preserved E2E evidence with each production prerequisite broken."""
+        for defect in ("absent", "partial", "failed", "runtime", "isa", "unit-only"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                pair = image_pair()
+                write_e2e_bundle(root, pair)
+                path = root / "e2e-receipt.json"
+                receipt = json.loads(path.read_text())
+                proof = receipt["prerequisites"]
+                if defect == "absent":
+                    del receipt["prerequisites"]
+                elif defect == "partial":
+                    del proof["AVX2"]
+                elif defect == "failed":
+                    proof["AVX2"]["report"]["preflight_return_code"] = 1
+                elif defect == "runtime":
+                    proof["AVX2"]["runtime_image"] = pair["images"]["AVX512"]["id"]
+                elif defect == "isa":
+                    proof["AVX2"]["test_runner_image"] = proof["AVX512"]["test_runner_image"]
+                else:
+                    proof["AVX2"]["test_runner_image"]["labels"]["org.llaminar.test_runner_inventory"] = "unit-only"
+                write_json(path, receipt)
+                with self.assertRaises(ValueError):
+                    suite.admit_e2e(root, pair)
+
     """Wrong provenance or incomplete evidence cannot publish a convincing chart."""
 
     def test_e2e_runner_collects_failed_timeout_and_passing_cells(self):
@@ -315,7 +545,7 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 code = next(outcomes)
                 if code == 0:
                     write_json(Path(environment["LLAMINAR_E2E_LOG_DIR"]) / "cell.driver-diagnostics.json",
-                               clean_driver_evidence())
+                               clean_driver_evidence(Path(environment["LLAMINAR_E2E_LOG_DIR"])))
                     write_json(Path(environment["LLAMINAR_E2E_LOG_DIR"]) / "tool_calling_results.json",
                                {"schema": 1, "complete": True,
                                 "results": [row_for(probe) for probe in tools.PROBES]})
@@ -379,7 +609,8 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 if failed:
                     raise subprocess.CalledProcessError(1, "HTTP E2E")
 
-            with patch.object(suite, "build_driver", return_value="tools") as build, \
+            with patch.object(suite, "run_e2e_prerequisites", return_value=prerequisite_evidence(pair)), \
+                 patch.object(suite, "build_driver", return_value="tools") as build, \
                  patch.object(suite, "run_in_driver", side_effect=drive) as run:
                 with self.assertRaisesRegex(ValueError, "cell failures remain"):
                     suite.run_e2e(SimpleNamespace(model_ramdisk_root=root), pair,
@@ -407,7 +638,8 @@ class PublishedImageSuiteTests(unittest.TestCase):
                                                "correctness_passed": False, "cells": []})
                 raise subprocess.CalledProcessError(1, "driver")
 
-            with patch.object(suite, "build_driver", return_value="tools"), \
+            with patch.object(suite, "run_e2e_prerequisites", return_value=prerequisite_evidence(pair)), \
+                 patch.object(suite, "build_driver", return_value="tools"), \
                  patch.object(suite, "run_in_driver", side_effect=interrupted) as run:
                 with self.assertRaisesRegex(ValueError, "complete selected inventory"):
                     suite.run_e2e(SimpleNamespace(model_ramdisk_root=root), pair,
@@ -416,6 +648,62 @@ class PublishedImageSuiteTests(unittest.TestCase):
             receipt = json.loads((root / "e2e-receipt.json").read_text())
             self.assertFalse(receipt["complete"])
             self.assertEqual(receipt["reports"], {})
+
+    def test_published_accuracy_collects_both_isas_before_reporting_red_panel(self):
+        """A red AVX512 numerical panel still runs AVX2 and seals both retirements.
+
+        This exercises the real run_accuracy collector, not admission: the first
+        ISA's panel fails, yet the second ISA is still attempted, its evidence is
+        collected, both outer-driver retirements are validated and sealed into
+        the receipt, and the phase failure is raised only after both ISAs ran.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pair = image_pair()
+            write_preflight_bundle(root, pair)
+            prior = json.loads((root / "preflight-receipt.json").read_text())
+            companions = {isa: prior["prerequisites"][isa]["test_runner_image"] for isa in suite.ISAS}
+            accuracy = root / "accuracy"
+            accuracy.mkdir()
+
+            def companion(build_args, source, work):
+                return {"test-runner": companions[work.name.upper()]}
+
+            def panels(_args, _driver, _command, lane, _log):
+                isa = lane.name.upper()
+                # The outer driver always retires before a panel failure surfaces.
+                write_json(lane / "outer-cleanup.json", {
+                    "complete": True, "passed": True, "errors": [], "unexpected_live": [],
+                    "owner": "llaminar-suite-driver-" + "0" * 32,
+                    "driver_retirement": {"Running": False, "Pid": 0, "Status": "absent"},
+                    "retired": {"f" * 64: {"Running": False, "Pid": 0, "Status": "exited"}}})
+                if isa == suite.ISAS[0]:
+                    raise subprocess.CalledProcessError(1, "numerical panel")
+                write_json(lane / "panel/panel.json", {"synthetic_panel": isa, "rows": []})
+
+            with patch.object(suite, "build_driver", return_value="tools") as build, \
+                 patch.object(suite, "inventory_companion", side_effect=companion), \
+                 patch.object(suite, "run_in_driver", side_effect=panels) as run, \
+                 patch.object(suite, "admit_accuracy") as admit:
+                with self.assertRaisesRegex(ValueError, "release accuracy panel failures"):
+                    suite.run_accuracy(SimpleNamespace(preflight_bundle=root, models=root / "models",
+                                                       model_ramdisk_root=root), pair, accuracy)
+            build.assert_called_once()
+            # Both ISAs were attempted; the failure was raised only after both.
+            self.assertEqual([call.args[3].name for call in run.call_args_list],
+                             [isa.lower() for isa in suite.ISAS])
+            admit.assert_not_called()
+            receipt = json.loads((accuracy / "accuracy-receipt.json").read_text())
+            self.assertFalse(receipt["complete"])
+            self.assertEqual(set(receipt["failures"]), {suite.ISAS[0]})
+            # Both outer-driver retirements are validated and sealed, including
+            # the red ISA's, before the phase failure is reported.
+            self.assertEqual(set(receipt["retirement_reports"]), set(suite.ISAS))
+            self.assertEqual(set(receipt["test_companions"]), set(suite.ISAS))
+            # The green second ISA's panel evidence is still collected.
+            self.assertEqual(set(receipt["reports"]), {suite.ISAS[1]})
+            self.assertEqual(json.loads((accuracy / suite.ISAS[1].lower() / "panel" / "panel.json").read_text())["synthetic_panel"],
+                             suite.ISAS[1])
 
     def test_model_free_gate_cannot_shadow_full_matrix_inventory_tag(self):
         """Same source and ISA still have disjoint typed test-runner identities."""
@@ -485,18 +773,18 @@ class PublishedImageSuiteTests(unittest.TestCase):
         build.assert_not_called()
 
     def test_canonical_tags(self):
-        base = suite.branch_image("Llaminar/llaminar", "develop")
-        self.assertEqual(base, "ghcr.io/llaminar/llaminar:develop")
+        base = suite.branch_image("Llaminar/llaminar", "master")
+        self.assertEqual(base, "ghcr.io/llaminar/llaminar:master")
         self.assertEqual(suite.runtime_tag(base, "AVX2"), base + "-avx2")
         with self.assertRaises(ValueError):
             suite.branch_image("Llaminar/llaminar", "feature/ambiguous")
 
     def test_pr_pair_rejects_a_different_published_source_revision(self):
         pair = image_pair()
-        base = "ghcr.io/llaminar/llaminar:develop-" + pair["source"]["revision"]
+        base = "ghcr.io/llaminar/llaminar:master-" + pair["source"]["revision"]
         identities = {suite.runtime_tag(base, isa): pair["images"][isa]
                       for isa in suite.ISAS}
-        args = SimpleNamespace(image=base, branch="develop",
+        args = SimpleNamespace(image=base, branch="master",
                                repository="Llaminar/llaminar",
                                expected_source_revision="f" * 40)
         with tempfile.TemporaryDirectory() as temporary:
@@ -946,42 +1234,45 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 suite.readme_with_results(text, benchmark_result())
 
     def test_workflows_are_manual_only_and_share_device_concurrency(self):
-        # BaseLoader preserves the YAML `on` key instead of treating it as a
-        # YAML-1.1 boolean. These are workflow policy tests, not source scans
-        # standing in for runtime provenance/phase tests above.
         import yaml
         for name in ("production-e2e.yml", "production-benchmarks.yml"):
             workflow = yaml.load((ROOT / ".github/workflows" / name).read_text(), Loader=yaml.BaseLoader)
             self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
-            self.assertEqual(workflow["concurrency"]["group"], "llaminar-develop-image-gate")
+            self.assertEqual(workflow["concurrency"]["group"], "llaminar-xeon-gpu-gate")
             self.assertEqual(workflow["concurrency"]["cancel-in-progress"], "false")
 
-    def test_master_pr_uses_exact_develop_ref_and_requires_e2e_before_benchmarks(self):
+    def test_release_certification_uses_exact_master_ref_and_requires_phases_in_order(self):
         import yaml
-        workflow = yaml.load((ROOT / ".github/workflows/master-pr-certification.yml").read_text(),
+        workflow = yaml.load((ROOT / ".github/workflows/release-certification.yml").read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["on"]), {"pull_request"})
-        self.assertEqual(workflow["on"]["pull_request"]["branches"], ["master"])
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
         jobs = workflow["jobs"]
-        self.assertEqual(jobs["e2e"]["needs"], "source")
-        self.assertEqual(jobs["benchmarks"]["needs"], "e2e")
-        self.assertEqual(jobs["e2e"]["concurrency"]["group"], "llaminar-develop-image-gate")
-        self.assertEqual(jobs["benchmarks"]["concurrency"]["group"], "llaminar-develop-image-gate")
-        self.assertEqual(jobs["benchmarks"]["permissions"]["pull-requests"], "write")
-        text = (ROOT / ".github/workflows/master-pr-certification.yml").read_text()
+        self.assertEqual(jobs["source"]["if"], "github.ref == 'refs/heads/master'")
+        self.assertEqual(jobs["preflight"]["needs"], ["source"])
+        self.assertEqual(jobs["benchmarks"]["needs"], ["source", "coding"])
+        for job, subcommand in (("preflight", "preflight"), ("benchmarks", "benchmarks")):
+            commands = [step["run"] for step in jobs[job]["steps"]
+                        if f"run_published_image_suite.py {subcommand} " in step.get("run", "")]
+            self.assertEqual(len(commands), 1)
+            tokens = shlex.split(commands[0].split("exec ", 1)[1].replace("\\\n", ""))
+            self.assertEqual(tokens.count("--qfn-source-admission"), 0)
+
+        self.assertEqual(jobs["preflight"]["concurrency"]["group"], "llaminar-xeon-gpu-gate")
+        self.assertEqual(jobs["benchmarks"]["concurrency"]["group"], "llaminar-xeon-gpu-gate")
+        text = (ROOT / ".github/workflows/release-certification.yml").read_text()
         self.assertIn("--expected-source-revision \"$HEAD_SHA\"", text)
-        self.assertIn(":develop-$HEAD_SHA", text)
-        self.assertIn("--e2e-bundle", text)
-        self.assertIn("scripts/ci/post_pr_benchmark_rag.py", text)
+        self.assertIn(":master-$HEAD_SHA", text)
+        self.assertNotIn(":develop", text)
+        self.assertIn("--preflight-bundle", text)
         self.assertNotIn("--publish", text)
 
-    def test_pr_wait_accepts_only_exact_successful_develop_push(self):
+    def test_wait_accepts_only_exact_successful_master_push(self):
         revision = "a" * 40
         branch = {"commit": {"sha": revision}}
         response = {"workflow_runs": [
-            {"id": 7, "head_sha": "b" * 40, "head_branch": "develop",
+            {"id": 7, "head_sha": "b" * 40, "head_branch": "master",
              "event": "push", "status": "completed", "conclusion": "success"},
-            {"id": 8, "head_sha": revision, "head_branch": "develop",
+            {"id": 8, "head_sha": revision, "head_branch": "master",
              "event": "push", "status": "completed", "conclusion": "success"},
         ]}
         with patch.object(image_wait, "github_json", side_effect=[branch, response]) as github:
@@ -992,8 +1283,42 @@ class PublishedImageSuiteTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "without publishing both ISAs"):
                 image_wait.wait_for_image_gate("Llaminar/llaminar", revision, 1)
         with patch.object(image_wait, "github_json", return_value={"commit": {"sha": "b" * 40}}):
-            with self.assertRaisesRegex(ValueError, "no longer the current develop"):
+            with self.assertRaisesRegex(ValueError, "no longer the current master"):
                 image_wait.wait_for_image_gate("Llaminar/llaminar", revision, 1)
+
+    def test_wait_accepts_exact_manual_image_publication_after_skipped_ci(self):
+        """An explicit master CI run must pass before its exact pair is admitted."""
+        revision = "a" * 40
+        branch = {"commit": {"sha": revision}}
+        complete = {"id": 9, "head_sha": revision, "head_branch": "master",
+                    "event": "workflow_dispatch", "status": "completed", "conclusion": "success"}
+        response = {"workflow_runs": [complete]}
+        self.assertEqual(image_wait.matching_ci_runs(response, revision), [complete])
+        active = {"workflow_runs": [{**complete, "status": "in_progress", "conclusion": None}]}
+        with patch.object(image_wait, "github_json", side_effect=[branch, active, response]) as github, \
+                patch.object(image_wait.time, "sleep") as sleep:
+            self.assertEqual(image_wait.wait_for_image_gate("Llaminar/llaminar", revision, 1), 9)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(github.call_count, 3)
+        self.assertNotIn("event=push", github.call_args.args)
+
+    def test_wait_rejects_red_manual_image_publication_and_unrelated_events(self):
+        """Manual admission retains exact-source, master-only and success requirements."""
+        revision = "a" * 40
+        branch = {"commit": {"sha": revision}}
+        candidate = {"id": 9, "head_sha": revision, "head_branch": "master",
+                     "event": "workflow_dispatch", "status": "completed", "conclusion": "success"}
+        unrelated = [{**candidate, "head_sha": "b" * 40},
+                     {**candidate, "head_branch": "feature/other"},
+                     {**candidate, "event": "pull_request"},
+                     {**candidate, "event": "workflow_run"}]
+        self.assertEqual(image_wait.matching_ci_runs({"workflow_runs": unrelated}, revision), [])
+        for conclusion in ("failure", "cancelled", "timed_out", "skipped"):
+            with self.subTest(conclusion=conclusion), \
+                    patch.object(image_wait, "github_json", side_effect=[branch, {
+                        "workflow_runs": [{**candidate, "conclusion": conclusion}]}]):
+                with self.assertRaisesRegex(ValueError, "without publishing both ISAs"):
+                    image_wait.wait_for_image_gate("Llaminar/llaminar", revision, 1)
 
     def test_master_release_dates_and_ref_tags_are_unambiguous(self):
         day = "2026-09-23"
@@ -1017,27 +1342,23 @@ class PublishedImageSuiteTests(unittest.TestCase):
         self.assertEqual(master_release.master_image_tags("Llaminar/llaminar", master,
                          day + ".2", "AVX2"), (
                          "ghcr.io/llaminar/llaminar:2026-09-23.2-avx2",
-                         "ghcr.io/llaminar/llaminar:master-avx2-" + master,
+                         "ghcr.io/llaminar/llaminar:master-" + master + "-avx2",
                          "ghcr.io/llaminar/llaminar:master-avx2"))
 
-    def test_master_release_finds_squash_pr_when_commit_index_is_empty(self):
-        """A squash merge may be visible on the PR before GitHub's commit index."""
+    def test_master_release_finds_exact_certification_run_for_master_sha(self):
+        """Release publication requires a completed green release-certification run."""
         master = "d" * 40
-        pr = {"number": 9, "merged_at": "2026-09-24T08:03:08Z",
-              "merge_commit_sha": master,
-              "head": {"ref": "develop", "repo": {"full_name": "Llaminar/llaminar"}},
-              "base": {"ref": "master"}}
-        unrelated = {**pr, "merge_commit_sha": "e" * 40}
+        run = {"id": 99, "display_title": f"release certification — {master}",
+               "event": "workflow_dispatch", "head_branch": "master",
+               "status": "completed", "conclusion": "success"}
+        unrelated = {**run, "id": 98, "display_title": "release certification — " + "e" * 40}
         with patch.object(master_release, "github_json",
-                          side_effect=[[], [unrelated, pr]]) as github:
-            self.assertEqual(master_release.merged_develop_pr("Llaminar/llaminar", master), pr)
-        self.assertEqual(github.call_count, 2)
-        self.assertEqual(github.call_args_list[1].args[0],
-                         "repos/Llaminar/llaminar/pulls")
+                          return_value={"workflow_runs": [unrelated, run]}):
+            self.assertEqual(master_release.certified_release_run("Llaminar/llaminar", master), run)
         with patch.object(master_release, "github_json",
-                          side_effect=[[], [unrelated]]):
-            with self.assertRaisesRegex(ValueError, "not one merged"):
-                master_release.merged_develop_pr("Llaminar/llaminar", master)
+                          return_value={"workflow_runs": [unrelated]}):
+            with self.assertRaisesRegex(ValueError, "no successful release-certification"):
+                master_release.certified_release_run("Llaminar/llaminar", master)
 
     def test_master_release_never_rewrites_conflicting_immutable_image(self):
         image = {"id": "sha256:" + "a" * 64,
@@ -1056,7 +1377,7 @@ class PublishedImageSuiteTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][:4],
                              ["docker", "buildx", "imagetools", "create"])
 
-    def test_master_aliases_move_only_after_proof_assets_are_uploaded(self):
+    def test_release_tags_promote_immutably_before_upload_and_publish_last(self):
         pair = image_pair()
         events = []
 
@@ -1075,43 +1396,57 @@ class PublishedImageSuiteTests(unittest.TestCase):
         upload = next(index for index, event in enumerate(events)
                       if event[0] == "gh" and event[1][:3] == ["gh", "release", "upload"])
         self.assertTrue(all(event[1] for event in events[:upload] if event[0] == "tag"))
-        self.assertTrue(all(not event[1] for event in events[upload + 1:] if event[0] == "tag"))
         self.assertEqual(events[-1], ("gh", ["gh", "release", "edit"]))
 
-    def test_release_revalidates_every_attached_e2e_and_benchmark_report(self):
+    @patch.object(master_release, 'admit_accuracy', return_value={isa: {'synthetic_accuracy_boundary': isa} for isa in suite.ISAS})
+    @patch.object(master_release.release_source, 'validate', return_value='a' * 40)
+    @patch.object(master_release, 'validate_coding_matrix', return_value={'expected_jobs': 2})
+    @patch.object(suite, "validate_source_admission")
+    def test_release_revalidates_every_attached_e2e_and_benchmark_report(self, source_admission, coding_validator, source_validator, accuracy_validator):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             e2e_root, benchmark_root = root / "e2e", root / "benchmarks"
             e2e_root.mkdir()
             benchmark_root.mkdir()
+            coding_root = root / 'opencode'
+            source_root = root / 'source'
+            write_json(source_root / 'source.json', {'synthetic_source_boundary': True})
+            write_json(root/'accuracy/accuracy-receipt.json', {'synthetic_accuracy_receipt_boundary': True})
+            write_json(coding_root / 'opencode.json', {'scope': 'coding-boundary-fixture'})
             pair = image_pair()
             pair["workflow_revision"] = pair["source"]["revision"]
-            manifest = write_e2e_bundle(e2e_root, pair)
+            manifest = write_preflight_bundle(e2e_root, pair)
             write_json(benchmark_root / "images.json", pair)
             write_json(benchmark_root / "manifest.json", manifest)
             result = {"source": pair["source"], "images": pair["images"],
-                      "repository": pair["repository"], "branch": "develop",
+                      "repository": pair["repository"], "branch": "master",
                       "passed": True,
                       "regression_threshold_pct": 10,
-                      "scope": "full-http-e2e-and-benchmarks",
-                      "full_image_certification": False, "variants": {}}
+                      "scope": "release-preflight-and-benchmarks",
+                      "full_image_certification": False, "variants": {},
+                      "release_predecessors": {"accuracy_reports": {isa: digest({"synthetic_accuracy_boundary":isa}) for isa in suite.ISAS}, "opencode_digest":digest({"expected_jobs":2})}}
             for isa in suite.ISAS:
-                e2e = json.loads((e2e_root / isa.lower() / "e2e.json").read_text())
+                e2e = prerequisite_evidence(pair)[isa]["report"]
                 report = benchmark_report(pair, manifest, e2e, isa)
+                report["prerequisites_digest"] = report.pop("e2e_report_digest")
                 write_json(benchmark_root / isa.lower() / "benchmarks.json", report)
                 result["variants"][isa] = {"report_digest": digest(report),
-                    "e2e_report_digest": digest(e2e),
+                    "prerequisites_digest": digest(e2e),
                     "comparisons": report["comparisons"], "cells": report["cells"]}
             write_json(benchmark_root / "results.json", result)
             admitted = master_release.validate_proof(
                 e2e_root, benchmark_root, pair["repository"],
-                pair["source"]["revision"], pair["source"]["tree"])
+                pair["source"]["revision"], pair["source"]["tree"], coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root)
             self.assertEqual(admitted["pair"], pair)
+            coding_validator.assert_called_once_with({'scope': 'coding-boundary-fixture'},
+                pair, manifest, admitted['prerequisites'], admitted['accuracy'])
+            self.assertEqual(admitted['coding'], {'expected_jobs': 2})
             initial = master_release.release_notes("2026-09-23.1", None, [], admitted,
                 pair["repository"], "https://github.com/example/actions/runs/1", "d" * 40)
-            self.assertIn("Initial dated release", initial)
-            self.assertIn("e2e-avx512.json", initial)
+            self.assertIn("Initial vetted release", initial)
+            self.assertIn("production-preflight-avx512.json", initial)
             self.assertIn("benchmark-results.json", initial)
+            self.assertIn('opencode.json', initial)
             self.assertNotIn("- 123abc", initial)
             later = master_release.release_notes("2026-09-23.2", "2026-09-23.1",
                 ["123abc fix: restore prefix"], admitted, pair["repository"],
@@ -1119,54 +1454,92 @@ class PublishedImageSuiteTests(unittest.TestCase):
             self.assertIn("123abc fix: restore prefix", later)
             with self.assertRaisesRegex(ValueError, "master tree"):
                 master_release.validate_proof(e2e_root, benchmark_root, pair["repository"],
-                                              pair["source"]["revision"], "f" * 40)
+                                              pair["source"]["revision"], "f" * 40, coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root)
+            coding_validator.side_effect = ValueError('coding audit failed')
+            with self.assertRaisesRegex(ValueError, 'coding audit failed'):
+                master_release.validate_proof(e2e_root, benchmark_root, pair['repository'],
+                    pair['source']['revision'], pair['source']['tree'], coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root)
+            coding_validator.side_effect = None
             result["variants"]["AVX2"]["report_digest"] = "wrong"
             write_json(benchmark_root / "results.json", result)
             with self.assertRaisesRegex(ValueError, "compact benchmark numbers"):
                 master_release.validate_proof(e2e_root, benchmark_root, pair["repository"],
-                                              pair["source"]["revision"], pair["source"]["tree"])
+                                              pair["source"]["revision"], pair["source"]["tree"],
+                                              coding_directory=coding_root, accuracy_directory=root/'accuracy', source_directory=source_root)
 
-    def test_master_ruleset_requires_source_and_both_phase_checks(self):
+    def test_master_guard_requires_pr_and_scoped_admin_and_release_key_bypasses(self):
         current = {"name": "master", "target": "branch", "enforcement": "disabled",
                    "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-                   "bypass_actors": [], "rules": [{"type": "pull_request", "parameters": {
-                       "allowed_merge_methods": ["squash"]}},
-                       {"type": "required_status_checks", "parameters": {
-                           "required_status_checks": [{"context": "CI complete"}]}}]}
-        proposed = master_ruleset.proposed_ruleset(current)
-        self.assertEqual(proposed["enforcement"], "active")
-        self.assertEqual(proposed["rules"][0], current["rules"][0])
-        checks = proposed["rules"][1]["parameters"]["required_status_checks"]
-        self.assertEqual([check["context"] for check in checks], list(master_ruleset.REQUIRED_CHECKS))
-        self.assertTrue(all(check["integration_id"] == 15368 for check in checks))
-
-    def test_develop_guard_requires_pr_and_only_dedicated_release_key_bypasses(self):
-        current = {"name": "develop", "target": "branch", "enforcement": "disabled",
-                   "conditions": {"ref_name": {"include": ["refs/heads/develop"], "exclude": []}},
                    "bypass_actors": [], "rules": [{"type": "deletion"},
                                                   {"type": "non_fast_forward"},
                                                   {"type": "required_linear_history"}]}
-        proposed = master_ruleset.proposed_develop_ruleset(current)
+        proposed = master_ruleset.proposed_master_ruleset(current)
         self.assertEqual(proposed["enforcement"], "active")
         self.assertEqual({rule["type"] for rule in proposed["rules"]},
-                         {"deletion", "non_fast_forward", "pull_request",
-                          "required_status_checks"})
+                         {"deletion", "non_fast_forward", "required_linear_history",
+                          "pull_request", "required_status_checks"})
         self.assertEqual(proposed["bypass_actors"], [
-            {"actor_id": None, "actor_type": "DeployKey", "bypass_mode": "always"}])
+            {"actor_id": None, "actor_type": "DeployKey", "bypass_mode": "always"},
+            {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request"}])
         checks = next(rule for rule in proposed["rules"]
                       if rule["type"] == "required_status_checks")["parameters"]
         self.assertTrue(checks["strict_required_status_checks_policy"])
         self.assertEqual(checks["required_status_checks"], [
-            {"context": "Unit + ProductionTestPreflight (AVX512)",
+            {"context": "PR / Unit + hardware preflight (AVX2)",
+             "integration_id": 15368},
+            {"context": "PR / Unit + host (AVX512)",
+             "integration_id": 15368},
+            {"context": "ARM64 build and Unit + host",
              "integration_id": 15368}])
-        self.assertEqual(master_ruleset.proposed_develop_ruleset(proposed), proposed)
+        self.assertEqual(master_ruleset.proposed_master_ruleset(proposed), proposed)
+        for previous in ([], master_ruleset.RELEASE_DEPLOY_KEY_BYPASS,
+                         list(reversed(proposed["bypass_actors"]))):
+            with self.subTest(previous=previous):
+                migrated = deepcopy(proposed)
+                migrated["bypass_actors"] = previous
+                self.assertEqual(master_ruleset.proposed_master_ruleset(migrated), proposed)
         current["rules"].append({"type": "creation"})
         with self.assertRaisesRegex(ValueError, "unknown or missing guard"):
-            master_ruleset.proposed_develop_ruleset(current)
-        proposed["bypass_actors"] = [
-            {"actor_id": 15368, "actor_type": "Integration", "bypass_mode": "always"}]
-        with self.assertRaisesRegex(ValueError, "unrelated bypass actor"):
-            master_ruleset.proposed_develop_ruleset(proposed)
+            master_ruleset.proposed_master_ruleset(current)
+        for actor in (
+                {"actor_id": 15368, "actor_type": "Integration", "bypass_mode": "always"},
+                {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"},
+                {"actor_id": 4, "actor_type": "RepositoryRole", "bypass_mode": "pull_request"}):
+            with self.subTest(actor=actor):
+                proposed["bypass_actors"] = [actor]
+                with self.assertRaisesRegex(ValueError, "unrelated bypass actor"):
+                    master_ruleset.proposed_master_ruleset(proposed)
+
+    def test_master_only_install_checks_the_live_required_contexts(self):
+        """Verify the actual ruleset readback on trunk master."""
+        endpoint = f"repos/Llaminar/llaminar/rulesets/{master_ruleset.MASTER_RULESET_ID}"
+        proposed = master_ruleset.proposed_master_ruleset({
+            "name": "master", "target": "branch", "enforcement": "active",
+            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+            "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}],
+        })
+        without_arm = deepcopy(proposed)
+        checks = next(rule["parameters"]["required_status_checks"] for rule in without_arm["rules"]
+                      if rule["type"] == "required_status_checks")
+        checks[:] = [check for check in checks if check["context"] != "ARM64 build and Unit + host"]
+        for installed in (proposed, without_arm):
+            with self.subTest(installed=installed is proposed), \
+                 patch("builtins.print"), \
+                 patch.object(master_ruleset, "github_json",
+                              side_effect=[without_arm, installed]) as request, \
+                 patch.object(master_ruleset, "require_dedicated_release_key"), \
+                 patch.object(master_ruleset.subprocess, "run") as put:
+                if installed is proposed:
+                    self.assertEqual(master_ruleset.main(["--master-only", "--apply"]), 0)
+                else:
+                    with self.assertRaisesRegex(ValueError, "installed policy differs from master"):
+                        master_ruleset.main(["--master-only", "--apply"])
+                self.assertEqual([call.args for call in request.call_args_list],
+                                 [(endpoint,), (endpoint,)])
+                put.assert_called_once()
+                self.assertEqual(put.call_args.args[0],
+                                 ["gh", "api", "--method", "PUT", endpoint, "--input", "-"])
+                self.assertEqual(json.loads(put.call_args.kwargs["input"]), proposed)
 
     def test_release_bypass_rejects_any_other_writable_deploy_key(self):
         with patch.object(master_ruleset, "github_json", return_value=[
@@ -1191,22 +1564,20 @@ class PublishedImageSuiteTests(unittest.TestCase):
         for name in ("apply-rulesets.sh", "apply-branch-protection.sh"):
             self.assertFalse((ROOT / ".github/scripts" / name).exists())
 
-    def test_master_release_workflow_promotes_only_after_pr_artifact_validation(self):
+    def test_master_release_workflow_promotes_only_after_certification_validation(self):
         import yaml
         workflow = yaml.load((ROOT / ".github/workflows/release.yml").read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["on"]), {"pull_request_target", "workflow_dispatch"})
-        self.assertEqual(workflow["on"]["pull_request_target"]["branches"], ["master"])
-        self.assertEqual(workflow["on"]["pull_request_target"]["types"], ["closed"])
+        self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
+        self.assertIn("v*", workflow["on"]["push"]["tags"])
         self.assertEqual(set(workflow["jobs"]), {"promote", "high_water", "documentation"})
         self.assertEqual(workflow["jobs"]["documentation"]["needs"], "promote")
         self.assertEqual(workflow["jobs"]["documentation"]["uses"], "./.github/workflows/docs.yml")
         self.assertEqual(workflow["jobs"]["promote"]["concurrency"]["group"],
-                         "llaminar-develop-image-gate")
+                         "llaminar-xeon-gpu-gate")
         self.assertEqual(workflow["jobs"]["high_water"]["needs"], "promote")
         text = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("github.event.pull_request.merged == true", text)
-        self.assertIn("github.event.pull_request.merge_commit_sha", text)
+        self.assertIn("startsWith(github.ref, 'refs/tags/')", text)
         self.assertIn("github.ref == 'refs/heads/master'", text)
         self.assertIn("scripts/ci/publish_master_release.py", text)
         self.assertIn("scripts/ci/publish_pr_high_water.py", text)
@@ -1214,16 +1585,17 @@ class PublishedImageSuiteTests(unittest.TestCase):
         self.assertIn("gh api meta --jq '.ssh_keys[]'", text)
         self.assertIn('--push-url "git@github.com:${REPOSITORY}.git"', text)
         self.assertNotIn("release-please", text)
+        self.assertNotIn(":develop", text)
+        self.assertNotIn("rc/", text)
 
-    def test_pr_workflow_run_title_pins_number_and_exact_source(self):
+    def test_certification_workflow_run_title_pins_exact_master_source(self):
         import yaml
-        workflow = yaml.load((ROOT / ".github/workflows/master-pr-certification.yml").read_text(),
+        workflow = yaml.load((ROOT / ".github/workflows/release-certification.yml").read_text(),
                              Loader=yaml.BaseLoader)
         self.assertEqual(workflow["run-name"],
-                         "master PR #${{ github.event.pull_request.number }} — "
-                         "${{ github.event.pull_request.head.sha }}")
+                         "release certification — ${{ inputs.revision || github.sha }}")
 
-    def test_post_merge_high_water_combines_both_isas_and_uses_skip_ci(self):
+    def test_post_release_high_water_combines_both_isas_and_uses_skip_ci(self):
         pair = image_pair()
         baseline = {"schema": 1, "regression_threshold_pct": 10, "entries": {}}
         with tempfile.TemporaryDirectory() as temporary:
@@ -1239,50 +1611,37 @@ class PublishedImageSuiteTests(unittest.TestCase):
                         "benchmarks": {isa: {"baseline_digest": digest(baseline),
                                             "cells": rows[isa]} for isa in suite.ISAS}}
             with patch.object(high_water, "git_file", return_value=(ROOT / "README.md").read_bytes()):
-                payloads = high_water.proposed_payloads(evidence, baseline)
+                payloads = high_water.proposed_payloads(evidence, baseline, "a" * 40, baseline)
             self.assertEqual(len(json.loads(payloads[high_water.HIGH_WATER])["entries"]), 2)
             self.assertEqual(payloads[str(suite.REPORT_DIRECTORY / "benchmarks.svg")], b"<svg/>")
             evidence["benchmarks"]["AVX2"]["baseline_digest"] = "stale"
             with self.assertRaisesRegex(ValueError, "different source high-water"):
-                high_water.proposed_payloads(evidence, baseline)
+                high_water.proposed_payloads(evidence, baseline, "a" * 40, baseline)
 
-    def test_high_water_commit_joins_identical_master_tree_without_other_changes(self):
+    def test_high_water_commit_fast_forwards_master_from_certified_ancestor(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "master", str(root)], check=True)
             (root / "high_water.json").write_text("old\n")
             subprocess.run(["git", "add", "high_water.json"], cwd=root, check=True)
             subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
                             "commit", "-qm", "base"], cwd=root, check=True)
             parent = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
                                              text=True).strip()
-            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                            "commit", "-qm", "squashed master", "--allow-empty"], cwd=root,
-                           check=True)
-            master = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
-                                             text=True).strip()
             with patch.object(high_water, "ROOT", root):
-                committed = high_water.commit_payloads(parent, master,
-                                                       {"high_water.json": b"new\n"}, 7)
+                committed = high_water.commit_payloads(parent, {"high_water.json": b"new\n"}, parent)
                 self.assertEqual(high_water.git("rev-parse", f"{committed}^1"), parent)
-                self.assertEqual(high_water.git("rev-parse", f"{committed}^2"), master)
                 self.assertIn("[skip ci]", high_water.git("log", "-1", "--format=%s", committed))
                 self.assertEqual(high_water.git_file(committed, "high_water.json"), b"new\n")
-                unchanged = high_water.commit_payloads(parent, master,
-                                                       {"high_water.json": b"old\n"}, 7)
-                self.assertNotEqual(unchanged, parent)
-                self.assertEqual(high_water.git("rev-parse", f"{unchanged}^2"), master)
-                (root / "high_water.json").write_text("unrelated master tree\n")
-                subprocess.run(["git", "add", "high_water.json"], cwd=root, check=True)
+                # Unrelated orphan commit cannot be accepted as ancestor.
+                subprocess.run(["git", "checkout", "-q", "--orphan", "other"], cwd=root, check=True)
                 subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                                "commit", "-qm", "different master tree"], cwd=root,
-                               check=True)
-                different = high_water.git("rev-parse", "HEAD")
-                with self.assertRaisesRegex(ValueError, "trees differ"):
-                    high_water.commit_payloads(parent, different,
-                                               {"high_water.json": b"new\n"}, 7)
+                                "commit", "-qm", "orphan"], cwd=root, check=True)
+                orphan = high_water.git("rev-parse", "HEAD")
+                with self.assertRaisesRegex(ValueError, "does not descend"):
+                    high_water.commit_payloads(parent, {"high_water.json": b"new\n"}, orphan)
 
-    def test_post_merge_publication_fast_forwards_develop_and_retries_idempotently(self):
+    def test_post_release_publication_fast_forwards_master_and_retries_idempotently(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             remote, checkout = root / "remote.git", root / "checkout"
@@ -1293,7 +1652,7 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 return subprocess.check_output(["git", *args], cwd=checkout,
                                                text=True).strip()
 
-            command("switch", "-q", "-c", "develop")
+            command("switch", "-q", "-c", "master")
             (checkout / "benchmarks/production").mkdir(parents=True)
             baseline = {"schema": 1, "regression_threshold_pct": 10, "entries": {}}
             write_json(checkout / high_water.HIGH_WATER, baseline)
@@ -1301,16 +1660,11 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 "intro\n" + suite.README_BEGIN + "\nold\n" + suite.README_END + "\n")
             command("add", ".")
             command("-c", "user.name=Test", "-c", "user.email=test@example.com",
-                    "commit", "-qm", "develop source")
-            source = command("rev-parse", "HEAD")
-            tree = command("rev-parse", "HEAD^{tree}")
-            command("push", "-q", "origin", "develop")
-            command("switch", "-q", "-c", "master")
-            command("-c", "user.name=Test", "-c", "user.email=test@example.com",
-                    "commit", "-qm", "master squash", "--allow-empty")
+                    "commit", "-qm", "master source")
             master = command("rev-parse", "HEAD")
-            self.assertEqual(command("rev-parse", "HEAD^{tree}"), tree)
-            source_identity = {"revision": source, "tree": tree, "dirty": False}
+            tree = command("rev-parse", "HEAD^{tree}")
+            command("push", "-q", "origin", "master")
+            source_identity = {"revision": master, "tree": tree, "dirty": False}
             result = benchmark_result()
             result["source"] = source_identity
             rows = {isa: [{"case": "Suite/Tiny.ProductionParity/ROCm",
@@ -1323,12 +1677,12 @@ class PublishedImageSuiteTests(unittest.TestCase):
             benchmark_directory = root / "benchmarks"
             benchmark_directory.mkdir()
             (benchmark_directory / "benchmarks.svg").write_text("<svg/>")
-            with patch.object(high_water, "ROOT", checkout), \
-                 patch.object(master_release, "merged_develop_pr",
-                              return_value={"head": {"sha": source}, "number": 7}), \
-                 patch.object(master_release, "certified_pr_run", return_value={"id": 99}), \
+            write_json(root/'eligible/release-certificate.json', {'synthetic_certificate_boundary': True})
+            with patch.object(master_release, 'release_certificate', return_value={'synthetic_certificate_boundary': True}), \
+                 patch.object(high_water, "ROOT", checkout), \
+                 patch.object(master_release, "certified_release_run", return_value={"id": 99}), \
                  patch.object(master_release, "download_proof",
-                              return_value=(root / "e2e", benchmark_directory)), \
+                              return_value={'preflight': root/'preflight', 'benchmarks': benchmark_directory, 'opencode': root/'opencode', 'accuracy': root/'accuracy', 'source': root/'source', 'release-eligibility': root/'eligible'}), \
                  patch.object(master_release, "validate_proof", return_value=evidence):
                 first = high_water.publish("Llaminar/llaminar", master, root / "proof",
                                            str(remote))
@@ -1336,13 +1690,11 @@ class PublishedImageSuiteTests(unittest.TestCase):
                                             str(remote))
             self.assertFalse(first["reused"])
             self.assertTrue(second["reused"])
-            self.assertEqual(first["develop_sha"], second["develop_sha"])
-            self.assertEqual(command("rev-parse", "FETCH_HEAD"), first["develop_sha"])
-            self.assertIn("[skip ci]", command("log", "-1", "--format=%s", first["develop_sha"]))
-            self.assertEqual(command("rev-parse", f"{first['develop_sha']}^1"), source)
-            self.assertEqual(command("rev-parse", f"{first['develop_sha']}^2"), master)
-            self.assertEqual(command("merge-base", master, first["develop_sha"]), master)
-            marks = json.loads(command("show", f"{first['develop_sha']}:{high_water.HIGH_WATER}"))
+            self.assertEqual(first["head_sha"], second["head_sha"])
+            self.assertEqual(command("rev-parse", "FETCH_HEAD"), first["head_sha"])
+            self.assertIn("[skip ci]", command("log", "-1", "--format=%s", first["head_sha"]))
+            self.assertEqual(command("rev-parse", f"{first['head_sha']}^1"), master)
+            marks = json.loads(command("show", f"{first['head_sha']}:{high_water.HIGH_WATER}"))
             self.assertEqual(len(marks["entries"]), 2)
 
     def test_workflows_keep_generated_evidence_out_of_the_checkout(self):
@@ -1359,8 +1711,8 @@ class PublishedImageSuiteTests(unittest.TestCase):
                 self.assertLess(text.index("Retire legacy checkout evidence"),
                                 text.index("actions/checkout@v6"))
                 self.assertIn("exec python3 scripts/ci/run_published_image_suite.py", text)
-        pr = (ROOT / ".github/workflows/master-pr-certification.yml").read_text()
-        self.assertEqual(pr.count("exec python3 scripts/ci/run_published_image_suite.py"), 2)
+        cert = (ROOT / ".github/workflows/release-certification.yml").read_text()
+        self.assertEqual(cert.count("exec python3 scripts/ci/run_published_image_suite.py"), 4)
 
     def test_metadata_companion_does_not_build_a_replacement_runtime(self):
         from types import SimpleNamespace

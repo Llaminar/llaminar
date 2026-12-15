@@ -5,6 +5,9 @@
  *
  * Like Q8_1 but with 256× more precision (int16 vs int8). Designed for residual stream
  * where quantization error accumulation is critical.
+ * Native CPU storage adoption moves the actual aligned backing, including its
+ * physical allocation lease, without initializing or copying a second payload.
+ * Exact CPU home identity and native extent are validated before publication.
  */
 
 // Suppress deprecation warnings for internal usage of mutable_q16_1_blocks()
@@ -13,6 +16,7 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 #include "TensorClasses.h"
+#include "../utils/OpenMPUtils.h"
 #include "../utils/Logger.h"
 #include "../utils/Assertions.h"
 #include "../kernels/cpu/ops/CPURoPEKernelT.h"
@@ -37,6 +41,27 @@ namespace llaminar2
 
     // ===== Constructors =====
 
+    Q16_1Tensor::Q16_1Tensor(const std::vector<size_t> &shape, AlignedVector<uint8_t> storage,
+        DeviceId device, Q16BlockSize block_size)
+        : shape_(shape), is_view_(false), raw_data_(std::move(storage)), raw_data_ptr_(nullptr),
+          view_byte_offset_(0), parent_(nullptr), device_(device), device_blocks_(nullptr),
+          is_mutable_(true), cache_dirty_(false), block_size_(block_size)
+    {
+        if (!device.is_valid() || !device.is_cpu() || shape.size() != 2)
+            throw std::invalid_argument("Q16_1Tensor owned CPU storage requires a matrix and exact CPU home device");
+        size_t block_bytes = 0;
+        switch (block_size)
+        {
+        case Q16BlockSize::BLOCK_32: block_bytes = sizeof(Q16_1Block); break;
+        case Q16BlockSize::BLOCK_64: block_bytes = sizeof(Q16_1Block_64); break;
+        case Q16BlockSize::BLOCK_128: block_bytes = sizeof(Q16_1Block_128); break;
+        default: throw std::invalid_argument("Q16_1Tensor owned storage has unsupported block geometry");
+        }
+        const size_t expected = nativeMatrixExtent(shape[0], shape[1], static_cast<size_t>(block_size), block_bytes);
+        if (raw_data_.size() != expected)
+            throw std::invalid_argument("Q16_1Tensor owned storage does not match native matrix extent");
+    }
+
     Q16_1Tensor::Q16_1Tensor(const std::vector<size_t> &shape, const std::vector<uint8_t> &raw_data)
         : shape_(shape), is_view_(false), raw_data_(raw_data), raw_data_ptr_(nullptr),
           view_byte_offset_(0), parent_(nullptr), device_(DeviceId::cpu()), device_blocks_(nullptr),
@@ -57,9 +82,8 @@ namespace llaminar2
 
         const size_t rows = shape[0];
         const size_t cols = shape[1];
-        const size_t blocks_per_row = (cols + Q16_1Block::BLOCK_SIZE - 1) / Q16_1Block::BLOCK_SIZE;
-        const size_t n_blocks = rows * blocks_per_row;
-        const size_t expected_bytes = n_blocks * sizeof(Q16_1Block);
+        const size_t expected_bytes =
+            nativeMatrixExtent(rows, cols, Q16_1Block::BLOCK_SIZE, sizeof(Q16_1Block));
 
         if (raw_data_.size() < expected_bytes)
         {
@@ -85,8 +109,9 @@ namespace llaminar2
 
         const size_t rows = shape[0];
         const size_t cols = shape[1];
-        const size_t blocks_per_row_ = (cols + Q16_1Block::BLOCK_SIZE - 1) / Q16_1Block::BLOCK_SIZE;
-        const size_t expected_blocks = rows * blocks_per_row_;
+        const size_t required_bytes =
+            nativeMatrixExtent(rows, cols, Q16_1Block::BLOCK_SIZE, sizeof(Q16_1Block));
+        const size_t expected_blocks = required_bytes / sizeof(Q16_1Block);
 
         if (num_blocks < expected_blocks)
         {
@@ -95,7 +120,6 @@ namespace llaminar2
                                         std::to_string(expected_blocks) + ")");
         }
 
-        const size_t required_bytes = expected_blocks * sizeof(Q16_1Block);
         raw_data_.resize(required_bytes);
         std::memcpy(raw_data_.data(), blocks, required_bytes);
 
@@ -106,18 +130,20 @@ namespace llaminar2
     Q16_1Tensor::Q16_1Tensor(const Q16_1Tensor &other)
         : shape_(other.shape_), is_view_(false), raw_data_(other.raw_data_), raw_data_ptr_(nullptr),
           view_byte_offset_(0), parent_(nullptr), device_(other.device_), device_blocks_(nullptr),
-          is_mutable_(other.is_mutable_), cache_dirty_(false)
+          is_mutable_(other.is_mutable_), cache_dirty_(false), block_size_(other.block_size_)
     {
         if (other.is_view_)
         {
             const size_t rows = shape_[0];
             const size_t cols = shape_[1];
-            const size_t blocks_per_row_ = (cols + Q16_1Block::BLOCK_SIZE - 1) / Q16_1Block::BLOCK_SIZE;
-            const size_t n_blocks = rows * blocks_per_row_;
-            const size_t required_bytes = n_blocks * sizeof(Q16_1Block);
+            const size_t block_bytes = block_size_ == Q16BlockSize::BLOCK_32 ? sizeof(Q16_1Block)
+                : block_size_ == Q16BlockSize::BLOCK_64 ? sizeof(Q16_1Block_64) : sizeof(Q16_1Block_128);
+            const size_t required_bytes = nativeMatrixExtent(rows, cols, static_cast<size_t>(block_size_), block_bytes);
 
-            raw_data_.resize(required_bytes);
-            std::memcpy(raw_data_.data(), other.raw_data_ptr_ + other.view_byte_offset_, required_bytes);
+            const auto root = std::dynamic_pointer_cast<Q16_1Tensor>(other.parent_);
+            if (!root || root->is_view_)
+                throw std::logic_error("Q16_1 view copy requires its original physical backing owner");
+            raw_data_ = root->raw_data_.copySubrange(other.view_byte_offset_, required_bytes);
         }
 
         if (!other.dequant_cache_.empty())
@@ -145,9 +171,9 @@ namespace llaminar2
 
         const size_t rows = shape[0];
         const size_t cols = shape[1];
-        const size_t blocks_per_row_ = (cols + Q16_1Block::BLOCK_SIZE - 1) / Q16_1Block::BLOCK_SIZE;
-        const size_t n_blocks = rows * blocks_per_row_;
-        const size_t required_bytes = n_blocks * sizeof(Q16_1Block);
+        const size_t required_bytes =
+            nativeMatrixExtent(rows, cols, Q16_1Block::BLOCK_SIZE, sizeof(Q16_1Block));
+        const size_t n_blocks = required_bytes / sizeof(Q16_1Block);
 
         raw_data_.resize(required_bytes, 0);
 
@@ -172,8 +198,6 @@ namespace llaminar2
         const size_t rows = shape[0];
         const size_t cols = shape[1];
         const size_t bs = static_cast<size_t>(block_size);
-        const size_t blocks_per_row_ = (cols + bs - 1) / bs;
-        const size_t n_blocks = rows * blocks_per_row_;
 
         // Calculate bytes based on block size
         size_t block_bytes = 0;
@@ -189,7 +213,10 @@ namespace llaminar2
             block_bytes = sizeof(Q16_1Block_128);
             break;
         }
-        const size_t required_bytes = n_blocks * block_bytes;
+        // Checked authority: a wrapped extent would size a buffer far smaller
+        // than the published shape.
+        const size_t required_bytes = nativeMatrixExtent(rows, cols, bs, block_bytes);
+        const size_t n_blocks = required_bytes / block_bytes;
 
         raw_data_.resize(required_bytes, 0);
 
@@ -203,12 +230,13 @@ namespace llaminar2
                              size_t byte_offset,
                              std::shared_ptr<TensorBase> parent)
         : shape_(shape), is_view_(true), raw_data_(), raw_data_ptr_(parent_raw_data),
-          view_byte_offset_(byte_offset), parent_(parent), device_(DeviceId::cpu()), device_blocks_(nullptr),
+          view_byte_offset_(byte_offset), parent_(parent), device_(parent ? parent->home_device() : DeviceId::cpu()), device_blocks_(nullptr),
           is_mutable_(false), cache_dirty_(false)
     {
         if (auto parent_q16_1 = std::dynamic_pointer_cast<Q16_1Tensor>(parent))
         {
             is_mutable_ = parent_q16_1->is_mutable_;
+            block_size_ = parent_q16_1->block_size_;
         }
 
         LOG_TRACE("[Q16_1Tensor] Creating VIEW tensor shape=[" << shape[0] << "," << shape[1]
@@ -271,7 +299,8 @@ namespace llaminar2
             dequant_cache_.assign(total_elements, 0.0f);
         }
 
-        const uint8_t *data_ptr = is_view_ ? (raw_data_ptr_ + view_byte_offset_) : raw_data_.data();
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Q16_1 tensor raw source was retired");
         const size_t bs = static_cast<size_t>(block_size_);
         const size_t blocks_per_row = (cols + bs - 1) / bs;
 
@@ -281,6 +310,7 @@ namespace llaminar2
         case Q16BlockSize::BLOCK_32:
         {
             const Q16_1Block *blocks = reinterpret_cast<const Q16_1Block *>(data_ptr);
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for collapse(2) if (total_elements > 10000)
             for (size_t r = 0; r < rows; ++r)
             {
@@ -304,6 +334,7 @@ namespace llaminar2
         case Q16BlockSize::BLOCK_64:
         {
             const Q16_1Block_64 *blocks = reinterpret_cast<const Q16_1Block_64 *>(data_ptr);
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for collapse(2) if (total_elements > 10000)
             for (size_t r = 0; r < rows; ++r)
             {
@@ -327,6 +358,7 @@ namespace llaminar2
         case Q16BlockSize::BLOCK_128:
         {
             const Q16_1Block_128 *blocks = reinterpret_cast<const Q16_1Block_128 *>(data_ptr);
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for collapse(2) if (total_elements > 10000)
             for (size_t r = 0; r < rows; ++r)
             {
@@ -380,8 +412,8 @@ namespace llaminar2
         {
             raw_data_.clear();
             raw_data_.shrink_to_fit();
-            raw_data_released_ = true;
         }
+        raw_data_released_ = true;
     }
 
     // ============================================================================
@@ -409,7 +441,8 @@ namespace llaminar2
     {
         const size_t bs = static_cast<size_t>(block_size_);
         const size_t blocks_per_row_ = (shape_[1] + bs - 1) / bs;
-        const uint8_t *data_ptr = is_view_ ? (raw_data_ptr_ + view_byte_offset_) : raw_data_.data();
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Q16_1 tensor raw source was retired");
 
         switch (block_size_)
         {
@@ -438,7 +471,8 @@ namespace llaminar2
     {
         const size_t bs = static_cast<size_t>(block_size_);
         const size_t blocks_per_row_ = (shape_[1] + bs - 1) / bs;
-        const uint8_t *data_ptr = is_view_ ? (raw_data_ptr_ + view_byte_offset_) : raw_data_.data();
+        const auto *data_ptr = static_cast<const uint8_t *>(raw_host_data_ptr());
+        if (!data_ptr) throw std::runtime_error("Q16_1 tensor raw source was retired");
 
         switch (block_size_)
         {
@@ -504,6 +538,7 @@ namespace llaminar2
 
         Q16_1Block *blocks = mutable_q16_1_blocks();
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (n_blocks > 4)
         for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
         {
@@ -609,9 +644,9 @@ namespace llaminar2
         }
 
         // Calculate byte offset
-        size_t blocks_per_row_ = (K + Q16_1Block::BLOCK_SIZE - 1) / Q16_1Block::BLOCK_SIZE;
-        size_t block_offset = start_row * blocks_per_row_;
-        size_t byte_offset = block_offset * sizeof(Q16_1Block);
+        const size_t block_bytes = block_size_ == Q16BlockSize::BLOCK_32 ? sizeof(Q16_1Block)
+            : block_size_ == Q16BlockSize::BLOCK_64 ? sizeof(Q16_1Block_64) : sizeof(Q16_1Block_128);
+        const size_t byte_offset = nativeMatrixExtent(start_row, K, static_cast<size_t>(block_size_), block_bytes);
 
         // Determine root parent
         const uint8_t *root_data_ptr;
@@ -787,6 +822,7 @@ namespace llaminar2
         // Then quantize FP32 to Q16_1
         Q16_1Block *blocks = mutable_q16_1_blocks();
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (total_blocks > 4)
         for (size_t block_idx = 0; block_idx < total_blocks; ++block_idx)
         {
@@ -833,7 +869,8 @@ namespace llaminar2
             block.sum_qs = static_cast<int32_t>(sum_i64);
         }
 
-        dequant_cache_.clear();
+        if (!dequant_cache_.empty())
+            OMP_SINGLE([&]() { dequant_cache_.clear(); });
         return true;
     }
 
@@ -861,6 +898,7 @@ namespace llaminar2
         // Then quantize FP32 to Q8_1
         Q8_1Block *out_blocks = static_cast<Q8_1Block *>(q8_1_buffer);
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (n_blocks > 4)
         for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
         {
@@ -922,6 +960,7 @@ namespace llaminar2
 
         Q16_1Block *blocks = mutable_q16_1_blocks();
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (n_blocks > 4)
         for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
         {
@@ -980,6 +1019,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -993,6 +1033,7 @@ namespace llaminar2
         std::vector<float> temp_fp32(count);
         to_fp32(temp_fp32.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t i = 0; i < count; ++i)
         {
@@ -1008,6 +1049,7 @@ namespace llaminar2
 
         const size_t num_blocks = (total_elements + block_size - 1) / block_size;
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx)
         {
@@ -1098,6 +1140,7 @@ namespace llaminar2
         // Quantize FP32 to Q8_1
         Q8_1Block *out_blocks = q8_1_tensor->mutable_typed_data();
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (n_blocks > 4)
         for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
         {
@@ -1242,6 +1285,7 @@ namespace llaminar2
         std::vector<uint8_t> raw_data(total_bytes);
         Q16_1Block *blocks = reinterpret_cast<Q16_1Block *>(raw_data.data());
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for
         for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
         {
@@ -1320,6 +1364,7 @@ namespace llaminar2
 
         Q16_1Block *blocks = mutable_q16_1_blocks();
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (n_blocks > 4)
         for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
         {
@@ -1371,7 +1416,8 @@ namespace llaminar2
             block.sum_qs = static_cast<int32_t>(sum_i64);
         }
 
-        dequant_cache_.clear();
+        if (!dequant_cache_.empty())
+            OMP_SINGLE([&]() { dequant_cache_.clear(); });
         return true;
     }
 
@@ -1387,8 +1433,7 @@ namespace llaminar2
             constexpr size_t BLOCK_SIZE = BlockType::BLOCK_SIZE;
             BlockType *blocks = static_cast<BlockType *>(dst_blocks);
 
-#pragma omp parallel for if (n_blocks > 4)
-            for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+            auto quantize_one = [&](size_t block_idx) noexcept
             {
                 const size_t offset = block_idx * BLOCK_SIZE;
                 const size_t count = std::min(BLOCK_SIZE, total_elements - offset);
@@ -1432,7 +1477,22 @@ namespace llaminar2
                 }
 
                 block.sum_qs = static_cast<int32_t>(sum_i64);
+            };
+
+            if (n_blocks <= 4 && !::llaminar::v2::inLexicalWorkshare())
+            {
+                for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+                    quantize_one(block_idx);
+                return;
             }
+
+            auto do_work = [&]()
+            {
+#pragma omp for schedule(static)
+                for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
+                    quantize_one(block_idx);
+            };
+            OMP_WORKSHARE_REGION(do_work);
         }
     } // anonymous namespace
 
@@ -1465,7 +1525,8 @@ namespace llaminar2
             return false;
         }
 
-        dequant_cache_.clear();
+        if (!dequant_cache_.empty())
+            OMP_SINGLE([&]() { dequant_cache_.clear(); });
         return true;
     }
 
@@ -1508,6 +1569,7 @@ namespace llaminar2
             std::atomic<size_t> total_processed{0};
 #endif
 
+::llaminar::v2::noteOpenMPTeamFork();
 #pragma omp parallel for if (n_blocks > 4)
             for (size_t block_idx = 0; block_idx < n_blocks; ++block_idx)
             {
@@ -1665,7 +1727,8 @@ namespace llaminar2
             return false;
         }
 
-        dequant_cache_.clear();
+        if (!dequant_cache_.empty())
+            OMP_SINGLE([&]() { dequant_cache_.clear(); });
         return true;
     }
 
@@ -1730,7 +1793,8 @@ namespace llaminar2
             return false;
         }
 
-        dequant_cache_.clear();
+        if (!dequant_cache_.empty())
+            OMP_SINGLE([&]() { dequant_cache_.clear(); });
         return true;
     }
 

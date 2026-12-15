@@ -5,10 +5,21 @@
  * Logical participants are joined to physical memory through typed rank/device
  * keys before the pure byte resolver runs.  All policy decisions come from
  * scoped enums and integer priorities. Opaque tier and domain labels are used
- * solely for identity and diagnostics.
+ * solely for identity and diagnostics. A pipeline's bounded cache search uses
+ * complete joint candidates, preserving one CPU/GPU admission certificate for
+ * all stages even when one participant limits its local replica grant.
+ * Tensor-sharded domains contribute their original source-native local manifests:
+ * CPU cohorts retain per-socket MPI ownership, and homogeneous GPU cohorts retain
+ * their original rank-local native collective and each physical device budget.
+ * Automatic transport intent uses the existing backend selector after physical
+ * membership is bound; it does not weaken native scope or ownership validation.
  */
 
 #include "MoEOverlayCapacityAdmission.h"
+#include "MoEOverlayNoPeerResidency.h"
+#include "MoEOverlayPhysicalLaneDemand.h"
+#include "config/BackendSelector.h"
+#include "utils/VramBillOfMaterials.h"
 
 #include <algorithm>
 #include <limits>
@@ -73,16 +84,23 @@ namespace llaminar2
             {
             case RoutedExpertComputePolicy::Apportioned:
                 return MoEOverlayTierCopyPolicy::Apportioned;
+            case RoutedExpertComputePolicy::GateUpOwnedDownColumns:
+                return MoEOverlayTierCopyPolicy::GateUpOwnedDownColumns;
             case RoutedExpertComputePolicy::Replicated:
                 return MoEOverlayTierCopyPolicy::Replicated;
             case RoutedExpertComputePolicy::TensorSharded:
-                throw std::invalid_argument(
-                    "ExpertOverlay exact whole-expert capacity does not yet "
-                    "admit tensor-sharded routed domain '" + domain.name + "'");
+                // A degree-one CPU tensor policy owns the complete matrix.
+                // GPU domains retain their explicit fragment ownership even
+                // at degree one; multi-member CPU domains require cohorts.
+                // The authored public compute policy remains unchanged.
+                if (domain.participants.size() == 1 && domain.participants.front().isCPU())
+                    return MoEOverlayTierCopyPolicy::Apportioned;
+                return MoEOverlayTierCopyPolicy::TensorSharded;
             case RoutedExpertComputePolicy::Unspecified:
+            case RoutedExpertComputePolicy::Automatic:
                 throw std::invalid_argument(
                     "ExpertOverlay capacity domain '" + domain.name +
-                    "' has an unspecified routed compute policy");
+                    "' has an unresolved routed compute policy");
             }
             throw std::logic_error(
                 "Unknown routed-expert compute policy during capacity admission");
@@ -141,7 +159,7 @@ namespace llaminar2
             for (; admitted < num_experts; ++admitted)
             {
                 std::size_t next = 0;
-                if (policy == MoEOverlayTierCopyPolicy::Apportioned)
+                if (policy != MoEOverlayTierCopyPolicy::Replicated)
                 {
                     const auto participant =
                         static_cast<std::size_t>(admitted) %
@@ -181,6 +199,13 @@ namespace llaminar2
             throw std::invalid_argument(
                 "Dynamic ExpertOverlay migration storage requires a normalized authority plan");
         }
+
+        // The frozen full-residency proof is sealed after quota resolution.
+        // Geometry already proves there is no second payload endpoint to price.
+        if (MoEOverlayNoPeerResidency::hasNoPeerTopology(plan))
+            return MoEOverlayMigrationStorageKind::NoPeer;
+        if (hasStationaryTensorShardTopology(plan))
+            return MoEOverlayMigrationStorageKind::StationaryTensorShard;
 
         if (plan.authority_execution !=
                 MoEOverlayAuthorityExecutionKind::DeviceResident ||
@@ -287,11 +312,26 @@ namespace llaminar2
         return result;
     }
 
+    std::map<DeviceId,std::size_t> MoEOverlayCapacityAdmission::executionStreamCounts(
+        const MoERoutedExpertPlacementPlan &plan,int world_rank,std::size_t maximum_execution_streams)
+    {
+        if(world_rank<0 || !maximum_execution_streams)
+            throw std::invalid_argument("Movement execution streams require an original rank and positive width");
+        std::map<DeviceId,std::size_t> result;
+        for(const auto& member:boundParticipants(plan))if(member.world_rank==world_rank && member.device.is_gpu()) {
+            auto& count=result[member.device];
+            count=checkedAdd(count,maximum_execution_streams,"original shared execution stream population");
+        }
+        return result;
+    }
+
     std::vector<MoEOverlayTransferStagingCharge>
     MoEOverlayCapacityAdmission::transferStagingBOM(
         const MoERoutedExpertPlacementPlan &plan,
         int world_size,
-        const MoEOverlayCapacityAdmissionPolicy &policy)
+        const MoEOverlayCapacityAdmissionPolicy &policy,
+        const std::vector<MoEOverlayLayerWeightManifest>& original_manifest,
+        int original_experts)
     {
         if (!policy.usesPhysicalResidencyFabric())
             return {};
@@ -313,152 +353,38 @@ namespace llaminar2
                 "ExpertOverlay migration fabric requires positive capacities and a communicator-consistent distributed policy");
         }
 
-        constexpr std::size_t kProjectionCount = 3;
-        constexpr std::size_t kRemoteRolesPerGpu = 2;
-        constexpr std::size_t kBlobSlots = 2;
-        constexpr std::size_t kPinnedRegionsPerBlobSlot = 2;
-
-        const auto participants = boundParticipants(plan);
-        std::map<int, std::map<DeviceId, std::size_t>>
-            participant_multiplicity_by_rank;
-        for (const auto &participant : participants)
-        {
-            if (participant.world_rank < 0 ||
-                participant.world_rank >= world_size)
-            {
-                throw std::invalid_argument(
-                    "ExpertOverlay participant rank lies outside the overlay communicator");
-            }
-            ++participant_multiplicity_by_rank[participant.world_rank]
-                                               [participant.device];
-        }
-
-        std::map<PhysicalKey, std::size_t> bytes_by_resource;
-        const auto addChunks = [&](
-            int world_rank,
-            DeviceId device,
-            std::size_t chunks,
-            const char *what)
-        {
-            const std::size_t bytes = checkedMultiply(
-                chunks, policy.staging_capacity_bytes, what);
-            auto &total = bytes_by_resource[PhysicalKey{world_rank, device}];
-            total = checkedAdd(total, bytes, what);
+        const auto demand=configuredMoEOverlayLaneDemand(plan,original_manifest,original_experts,
+            world_size,policy.maximum_concurrent_cycles,policy.maximum_cycles_per_layer);
+        const auto counts=demand.materializedCounts();
+        std::map<PhysicalKey,std::size_t> bytes_by_resource;
+        const auto add=[&](int rank,DeviceId device,size_t count) {
+            const auto bytes=checkedMultiply(count,policy.staging_capacity_bytes,"physical piece staging chunks");
+            auto& total=bytes_by_resource[{rank,device}];total=checkedAdd(total,bytes,"physical piece staging BOM");
         };
-
-        for (int world_rank = 0; world_rank < world_size; ++world_rank)
-        {
-            const auto found = participant_multiplicity_by_rank.find(
-                world_rank);
-            const std::map<DeviceId, std::size_t> empty;
-            const auto &devices = found ==
-                    participant_multiplicity_by_rank.end()
-                ? empty
-                : found->second;
-
-            /*
-             * A closed cycle visits a logical participant at most once. Thus
-             * one physical edge can carry at most the smaller endpoint
-             * multiplicity per cycle. Materialize that exact upper bound for
-             * every admitted cycle so software never queues one independent
-             * move behind another.
-             */
-            for (const auto &[source, source_multiplicity] : devices)
-            {
-                for (const auto &[destination, destination_multiplicity] :
-                     devices)
-                {
-                    if (source == destination)
-                        continue;
-                    const std::size_t edge_lanes = checkedMultiply(
-                        policy.maximum_concurrent_cycles,
-                        std::min(
-                            source_multiplicity,
-                            destination_multiplicity),
-                        "local parallel migration lanes");
-                    if ((source.is_cpu() && destination.is_gpu()) ||
-                        (source.is_gpu() && destination.is_cpu()))
-                    {
-                        const DeviceId gpu =
-                            source.is_gpu() ? source : destination;
-                        addChunks(
-                            world_rank,
-                            gpu,
-                            checkedMultiply(
-                                kProjectionCount,
-                                edge_lanes,
-                                "local GPU/CPU projection lanes"),
-                            "local GPU/CPU device staging");
-                        addChunks(
-                            world_rank,
-                            DeviceId::cpu(),
-                            checkedMultiply(
-                                kProjectionCount,
-                                edge_lanes,
-                                "local GPU/CPU projection lanes"),
-                            "local GPU/CPU pinned staging");
-                    }
-                    else if (source.is_gpu() && destination.is_gpu() &&
-                             source.type != destination.type)
-                    {
-                        /* Two slots, each with source- and destination-runtime pinned storage. */
-                        addChunks(
-                            world_rank,
-                            DeviceId::cpu(),
-                            checkedMultiply(
-                                kProjectionCount,
-                                checkedMultiply(
-                                    edge_lanes,
-                                    kBlobSlots *
-                                        kPinnedRegionsPerBlobSlot,
-                                    "heterogeneous GPU parallel lanes"),
-                                "heterogeneous GPU blob staging chunks"),
-                            "heterogeneous GPU blob pinned staging");
-                    }
+        for(const auto& [key,count]:counts) {
+            switch(key.kind) {
+            case MoEOverlayPhysicalLaneKind::LocalDevice:
+                if(key.source.is_cpu()!=key.destination.is_cpu()) {
+                    add(key.world_rank,key.source.is_gpu()?key.source:key.destination,count);
+                    add(key.world_rank,DeviceId::cpu(),count);
+                } else if(key.source.is_gpu() && key.destination.is_gpu() && key.source.type!=key.destination.type)
+                    add(key.world_rank,DeviceId::cpu(),checkedMultiply(count,4,"two runtime-pinned regions per double-buffered blob"));
+                break;
+            case MoEOverlayPhysicalLaneKind::RemoteSource:
+            case MoEOverlayPhysicalLaneKind::RemoteDestination:
+                if(policy.distributed_transport) {
+                    add(key.world_rank,key.kind==MoEOverlayPhysicalLaneKind::RemoteSource?key.source:key.destination,count);
+                    add(key.world_rank,DeviceId::cpu(),count);
                 }
+                break;
+            case MoEOverlayPhysicalLaneKind::RemoteProjectionDirectory:
+                if(policy.distributed_transport)for(int rank=0;rank<world_size;++rank)add(rank,DeviceId::cpu(),count);
+                break;
+            case MoEOverlayPhysicalLaneKind::LocalCPUWorker:
+                // Existing NUMA workers copy admitted final roots directly;
+                // neither a rectangle nor a compact tail adds CPU scratch.
+                break;
             }
-
-            if (!policy.distributed_transport)
-                continue;
-
-            for (const auto &[device, multiplicity] : devices)
-            {
-                if (!device.is_gpu())
-                    continue;
-                const std::size_t remote_chunks = checkedMultiply(
-                    checkedMultiply(
-                        kProjectionCount,
-                        kRemoteRolesPerGpu,
-                        "remote GPU projection roles"),
-                    checkedMultiply(
-                        policy.maximum_concurrent_cycles,
-                        multiplicity,
-                        "remote GPU parallel lanes"),
-                    "remote GPU staging chunks");
-                addChunks(
-                    world_rank,
-                    device,
-                    remote_chunks,
-                    "remote GPU device staging");
-                addChunks(
-                    world_rank,
-                    DeviceId::cpu(),
-                    remote_chunks,
-                    "remote GPU pinned staging");
-            }
-
-            /* The MPI data plane retains one host payload per global projection lane. */
-            addChunks(
-                world_rank,
-                DeviceId::cpu(),
-                checkedMultiply(
-                    participants.size(),
-                    checkedMultiply(
-                        kProjectionCount,
-                        policy.maximum_concurrent_cycles,
-                        "remote MPI concurrent projection lanes"),
-                    "remote MPI projection lanes"),
-                "remote MPI payload staging");
         }
 
         std::vector<MoEOverlayTransferStagingCharge> result;
@@ -494,17 +420,28 @@ namespace llaminar2
             throw std::invalid_argument(
                 "ExpertOverlay capacity admission requires positive model geometry");
         }
+        if (plan.first_model_layer != layer_weight_manifest.front().layer_idx)
+            throw std::invalid_argument(
+                "ExpertOverlay capacity admission received another stage's layer manifest");
         if (policy.overlay_world_size <= 0 ||
             (policy.migration_storage !=
                  MoEOverlayMigrationStorageKind::Disabled &&
              policy.migration_storage !=
                  MoEOverlayMigrationStorageKind::DeviceTransferDirectory &&
              policy.migration_storage !=
-                 MoEOverlayMigrationStorageKind::PhysicalResidencyFabric))
+                 MoEOverlayMigrationStorageKind::PhysicalResidencyFabric &&
+             policy.migration_storage != MoEOverlayMigrationStorageKind::NoPeer &&
+             policy.migration_storage != MoEOverlayMigrationStorageKind::StationaryTensorShard))
         {
             throw std::invalid_argument(
                 "ExpertOverlay capacity admission received an invalid migration storage policy");
         }
+        if (policy.migration_storage == MoEOverlayMigrationStorageKind::NoPeer &&
+            !MoEOverlayNoPeerResidency::hasNoPeerTopology(plan))
+            throw std::invalid_argument("No-peer admission cannot exempt a movable topology");
+        if (policy.migration_storage == MoEOverlayMigrationStorageKind::StationaryTensorShard &&
+            !hasStationaryTensorShardTopology(plan))
+            throw std::invalid_argument("Stationary sharded admission cannot exempt a movable topology");
         if (policy.usesPhysicalResidencyFabric() &&
             (policy.shadow_slots_per_endpoint_layer == 0 ||
              policy.staging_capacity_bytes == 0 ||
@@ -561,7 +498,7 @@ namespace llaminar2
 
         const auto bound_participants = boundParticipants(plan);
         const auto staging_bom = transferStagingBOM(
-            plan, policy.overlay_world_size, policy);
+            plan, policy.overlay_world_size, policy,layer_weight_manifest,num_experts);
         std::map<PhysicalKey, std::size_t> staging_by_key;
         std::map<PhysicalKey, std::size_t> workspace_by_key;
         for (const auto &charge : staging_bom)
@@ -570,6 +507,7 @@ namespace llaminar2
                 PhysicalKey{charge.world_rank, charge.device},
                 charge.bytes);
         }
+        std::optional<DeviceMoETransferSlotDirectory::AllocationBOM> family_bom;
         if (policy.usesDeviceTransferDirectory())
         {
             if (plan.routed_tiers.size() != 1u ||
@@ -584,12 +522,14 @@ namespace llaminar2
             const auto profile =
                 DeviceMoETransferSlotDirectory::
                     profileForLayerWeightManifest(
-                        layer_weight_manifest);
-            const auto directory_bom =
+                        layer_weight_manifest,
+                        moeOverlayMovableProjections(copyPolicy(
+                            requireDomain(plan, plan.routed_tiers.front()))));
+            family_bom =
                 DeviceMoETransferSlotDirectory::allocationBOM(
                     policy.device_transfer_directory_capacity,
                     profile);
-            const auto &workspace_capacity =
+            auto workspace_capacity =
                 *policy.device_rebalance_workspace_capacity;
             if (workspace_capacity.num_layers != layer_count ||
                 workspace_capacity.num_experts !=
@@ -606,6 +546,7 @@ namespace llaminar2
                 throw std::invalid_argument(
                     "Device transfer-directory workspace capacity disagrees with its admitted topology or directory");
             }
+            workspace_capacity.local_transfer_slot_count = family_bom->total_slots;
             const DeviceMoERebalanceWorkspaceBinding workspace_binding{
                 .capacity = workspace_capacity,
                 .collective_payload_slot_bytes =
@@ -626,12 +567,6 @@ namespace llaminar2
                     throw std::invalid_argument(
                         "Device transfer-directory admission requires one rank-local homogeneous GPU domain");
                 }
-                auto &bytes = staging_by_key[PhysicalKey{
-                    participant.world_rank, participant.device}];
-                bytes = checkedAdd(
-                    bytes,
-                    directory_bom.total_bytes,
-                    "device transfer-directory storage");
                 auto &workspace = workspace_by_key[PhysicalKey{
                     participant.world_rank, participant.device}];
                 workspace = checkedAdd(
@@ -672,6 +607,19 @@ namespace llaminar2
             complete_builder.add(
                 PhysicalMemoryOwner::ExpertMigrationStaging,
                 canonical_staging);
+            if (family_bom && workspace_by_key.contains(key))
+            {
+                for (size_t family = 0; family < family_bom->families.size(); ++family)
+                {
+                    const auto &quote = family_bom->families[family];
+                    complete_builder.add(PhysicalMemoryOwner::ExpertMigrationStaging, quote.totalBytes());
+                    logVramBomLine("moe_device_transfer_slot_family_admission",
+                        "device=" + budget.device().to_string() + " rank=" + std::to_string(budget.worldRank()) +
+                        " family=" + std::to_string(family) + " payload_bytes=" + std::to_string(quote.payload_bytes) +
+                        " descriptor_bytes=" + std::to_string(quote.descriptor_bytes));
+                }
+                complete_builder.add(PhysicalMemoryOwner::ExpertMigrationStaging, family_bom->layer_range_bytes);
+            }
             const auto workspace = workspace_by_key.find(key);
             complete_builder.add(
                 PhysicalMemoryOwner::ExecutionWorkspace,
@@ -739,6 +687,10 @@ namespace llaminar2
             request.priority = tier.priority;
             request.fallback = tier.fallback;
             request.copy_policy = copyPolicy(domain);
+            if (request.copy_policy == MoEOverlayTierCopyPolicy::GateUpOwnedDownColumns &&
+                (plan.routed_tiers.size() != 1u || policy.usesPhysicalResidencyFabric()))
+                throw std::invalid_argument(
+                    "Gate/up-owned down columns require a single native GPU domain; cross-tier slice publication is not implemented");
             request.quota_mode =
                 tier.resolved_live_experts_per_layer.empty()
                     ? MoEOverlayLiveQuotaMode::Automatic
@@ -795,8 +747,64 @@ namespace llaminar2
                 participant_devices.push_back(device);
             }
 
+            if (request.copy_policy == MoEOverlayTierCopyPolicy::TensorSharded)
+            {
+                const bool cpu = domain.participants.front().isCPU();
+                if (cpu)
+                {
+                    if (domain.scope != ExecutionDomainScope::NODE_LOCAL ||
+                        domain.world_ranks.size() != domain.participants.size())
+                        throw std::invalid_argument(
+                            "CPU tensor-shard admission requires original node-local ranks");
+                }
+                else
+                {
+                    // Saved automatic plans retain AUTO transport intent. Use
+                    // the same selector as the collective BOM on these already
+                    // bound devices, preserving explicit backend constraints.
+                    const auto backend = BackendSelector::resolve(domain.backend, participant_devices);
+                    const bool native = domain.participants.front().isCUDA()
+                        ? backend == CollectiveBackendType::NCCL
+                        : domain.participants.front().isROCm() && backend == CollectiveBackendType::RCCL;
+                    const bool identity = domain.participants.size() == 1 &&
+                        backend == CollectiveBackendType::HOST;
+                    if (domain.scope != ExecutionDomainScope::RANK_LOCAL ||
+                        domain.owner_rank < 0 || (!native && !identity))
+                        throw std::invalid_argument(
+                            "GPU tensor-shard admission requires its original rank-local native domain");
+                }
+                std::vector<MoEExpertShardCohort::Participant> members;
+                members.reserve(domain.participants.size());
+                for (std::size_t p = 0; p < domain.participants.size(); ++p)
+                {
+                    if (!cpu && boundParticipantWorldRank(domain, p) != domain.owner_rank)
+                        throw std::invalid_argument(
+                            "GPU tensor-shard admission cannot cross original MPI rank ownership");
+                    members.push_back({request.participants[p].participant_id,
+                        boundParticipantWorldRank(domain, p), domain.participants[p]});
+                }
+                // The original source factory owns both native block alignment
+                // and layer rotation. Admission only prices its local manifests;
+                // it must not invent a second F partition or full-copy charge.
+                for (const auto &layer : layer_weight_manifest)
+                    request.shard_cohorts.push_back(
+                        std::make_shared<const MoEExpertShardCohort>(
+                            cpu ? MoEExpertShardCohort::checked(layer, num_experts, members,
+                                      MoEExpertShardCohort::balancedIntervals(
+                                          layer, static_cast<int>(members.size())))
+                                : MoEExpertShardCohort::checkedRankLocalGPU(layer, num_experts, members,
+                                      MoEExpertShardCohort::gpuIntervals(
+                                          layer, static_cast<int>(members.size()), layer.layer_idx,
+                                          preferredIntermediateGrain(plan.gpu_expert_intermediate_tiling)))));
+                if (tier.memory_budget_bytes != 0)
+                    throw std::invalid_argument(
+                        "Tensor-sharded tiers require physical PMA budgets, not an ambiguous aggregate tier byte cap");
+            }
             request.max_live_experts_per_layer.assign(
                 layer_count, num_experts);
+            const auto tier_footprints =
+                MoEOverlayCapacityResolver::preparedFootprints(
+                    layer_weight_manifest, moeOverlayMovableProjections(request.copy_policy));
             for (std::size_t layer = 0; layer < layer_count; ++layer)
             {
                 int maximum = num_experts;
@@ -813,7 +821,7 @@ namespace llaminar2
                         layer,
                         request.copy_policy,
                         participant_devices,
-                        footprints));
+                        tier_footprints));
                 request.max_live_experts_per_layer[layer] = maximum;
             }
             input.tiers.push_back(std::move(request));
@@ -830,91 +838,135 @@ namespace llaminar2
         const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &physical_budgets,
         const MoEOverlayCapacityAdmissionPolicy &policy)
     {
-        // Validate the complete requested geometry before searching. In
-        // particular a missing workspace is not an out-of-memory condition.
-        if (policy.usesDeviceTransferDirectory() &&
-            !policy.device_rebalance_workspace_capacity)
-            throw std::invalid_argument("Native replica admission requires its workspace capacity");
+        const MoEOverlayStageCapacityRequest stage{
+            plan, num_experts, layer_weight_manifest, physical_budgets, policy};
+        auto result = resolvePipelineCapacity(std::span(&stage, 1u));
+        return std::move(result.front());
+    }
 
-        const auto resolve_exact = [&](const MoEOverlayCapacityAdmissionPolicy &candidate)
+    std::vector<MoEOverlayResolvedCapacityPlan>
+    MoEOverlayCapacityAdmission::resolvePipelineCapacity(
+        std::span<const MoEOverlayStageCapacityRequest> stages)
+    {
+        return resolvePipelineCapacityDraft(stages).admit();
+    }
+
+    MoEOverlayCapacityDraft MoEOverlayCapacityAdmission::resolveCapacityDraft(
+        const MoERoutedExpertPlacementPlan &plan,int num_experts,
+        const std::vector<MoEOverlayLayerWeightManifest> &manifest,
+        const std::vector<MoEOverlayBoundPhysicalMemoryBudget> &budgets,
+        const MoEOverlayCapacityAdmissionPolicy &policy)
+    {
+        const MoEOverlayStageCapacityRequest stage{plan,num_experts,manifest,budgets,policy};
+        return resolvePipelineCapacityDraft(std::span(&stage,1u));
+    }
+
+    MoEOverlayCapacityDraft MoEOverlayCapacityAdmission::resolvePipelineCapacityDraft(
+        std::span<const MoEOverlayStageCapacityRequest> stages)
+    {
+        if (stages.empty())
+            throw std::invalid_argument("ExpertOverlay pipeline admission requires at least one stage");
+
+        std::vector<std::uint32_t> requested(stages.size(), 0u);
+        std::vector<std::uint32_t> minimum(stages.size(), 0u);
+        for (std::size_t index = 0; index < stages.size(); ++index)
         {
-            return MoEOverlayCapacityResolver::resolve(buildResolverInput(
-                plan, num_experts, layer_weight_manifest, physical_budgets, candidate));
-        };
-        if (!policy.usesDeviceTransferDirectory())
-            return resolve_exact(policy);
-
-        const auto &requested_workspace = *policy.device_rebalance_workspace_capacity;
-        const auto maximum = requested_workspace.max_hot_replicas_per_participant;
-        if (maximum > static_cast<std::uint32_t>(std::max(0, num_experts)))
-            throw std::invalid_argument("Replica-cache upper bound exceeds the model expert count");
-        const auto &directory = policy.device_transfer_directory_capacity;
-        if (directory.active_slots !=
-                static_cast<std::uint64_t>(requested_workspace.num_layers) * std::max(1u, maximum) ||
-            static_cast<std::uint64_t>(directory.active_slots) + directory.staging_slots != directory.total_slots ||
-            requested_workspace.local_transfer_slot_count != directory.total_slots)
-            throw std::invalid_argument("Replica admission requires exact requested directory geometry");
-
-        const auto resolve_replica_count = [&](std::uint32_t count)
-        {
-            auto candidate = policy;
-            auto &workspace = *candidate.device_rebalance_workspace_capacity;
-            workspace.max_hot_replicas_per_participant = count;
-            // The rolling staging pool is independent of persistent replica
-            // residency. Resize only active slots, never transfer parallelism.
-            candidate.device_transfer_directory_capacity =
-                DeviceMoETransferSlotDirectory::planBufferedCapacity(
-                    static_cast<std::uint64_t>(workspace.num_layers) *
-                        std::max(1u, count),
-                    policy.device_transfer_directory_capacity.staging_slots,
-                    /*one already-combined staging pool=*/1u);
-            workspace.local_transfer_slot_count =
-                candidate.device_transfer_directory_capacity.total_slots;
-            workspace.collective_payload_slot_capacity = std::min(
-                requested_workspace.collective_payload_slot_capacity,
-                workspace.local_transfer_slot_count);
-            auto result = resolve_exact(candidate);
-            result.replica_cache_capacity = plan.replica_cache_capacity
-                ? plan.replica_cache_capacity
-                : std::optional<MoEOverlayReplicaCacheCapacity>{
-                      std::in_place, static_cast<int>(maximum), static_cast<int>(count)};
-            return result;
-        };
-
-        // Retained runners reuse their exact grant; a new free-memory sample
-        // must not renegotiate geometry embedded in retained prepared state.
-        if (plan.replica_cache_capacity)
-        {
-            if (maximum != static_cast<std::uint32_t>(plan.replica_cache_capacity->admitted()))
-                throw std::logic_error("Retained replica-cache policy differs from its admitted grant");
-            return resolve_replica_count(maximum);
+            const auto &stage = stages[index];
+            if (!stage.policy.usesDeviceTransferDirectory()) continue;
+            if (!stage.policy.device_rebalance_workspace_capacity)
+                throw std::invalid_argument("Native replica admission requires its workspace capacity");
+            const auto &workspace = *stage.policy.device_rebalance_workspace_capacity;
+            const auto maximum = workspace.max_hot_replicas_per_participant;
+            if (maximum > static_cast<std::uint32_t>(std::max(0, stage.num_experts)))
+                throw std::invalid_argument("Replica-cache upper bound exceeds the model expert count");
+            const auto &directory = stage.policy.device_transfer_directory_capacity;
+            if (directory.active_slots != std::max<uint64_t>(directory.minimum_active_slots,
+                    static_cast<std::uint64_t>(workspace.num_layers) * std::max(1u, maximum)) ||
+                static_cast<std::uint64_t>(directory.active_slots) + directory.staging_slots != directory.total_slots ||
+                workspace.local_transfer_slot_count != directory.total_slots)
+                throw std::invalid_argument("Replica admission requires exact requested directory geometry");
+            requested[index] = maximum;
+            if (stage.plan.replica_cache_capacity)
+            {
+                if (maximum != static_cast<std::uint32_t>(stage.plan.replica_cache_capacity->admitted()))
+                    throw std::logic_error("Retained replica-cache policy differs from its admitted grant");
+                minimum[index] = maximum;
+            }
+            else
+                minimum[index] = std::min(1u, maximum);
         }
+
+        // Every candidate is a complete pipeline BOM. Failed candidates own no
+        // allocations, and a successful result has one certificate for all stages.
+        const auto resolve_exact = [&](const std::vector<std::uint32_t> &grants)
+        {
+            std::vector<MoEOverlayCapacityResolverInput> inputs;
+            inputs.reserve(stages.size());
+            for (std::size_t index = 0; index < stages.size(); ++index)
+            {
+                const auto &stage = stages[index];
+                auto candidate = stage.policy;
+                if (candidate.usesDeviceTransferDirectory())
+                {
+                    auto &workspace = *candidate.device_rebalance_workspace_capacity;
+                    workspace.max_hot_replicas_per_participant = grants[index];
+                    // Persistent replicas scale independently of the admitted
+                    // rolling transfer pool and its actual communication extent.
+                    DeviceMoERebalanceConfig config;
+                    config.num_layers = workspace.num_layers;
+                    config.max_hot_replicas_per_participant = grants[index];
+                    candidate.device_transfer_directory_capacity = DeviceMoETransferSlotDirectory::planRuntimeCapacity(
+                        config, stage.policy.device_transfer_directory_capacity.minimum_active_slots,
+                        stage.policy.device_transfer_directory_capacity.staging_slots,
+                        /*one already-combined staging pool=*/1u);
+                    workspace.local_transfer_slot_count = candidate.device_transfer_directory_capacity.total_slots;
+                }
+                inputs.push_back(buildResolverInput(stage.plan, stage.num_experts,
+                    stage.layer_weight_manifest, stage.physical_budgets, candidate));
+            }
+            auto result = MoEOverlayCapacityResolver::resolvePipelineDraft(inputs);
+            std::vector<std::optional<MoEOverlayReplicaCacheCapacity>> admitted(stages.size());
+            for (std::size_t index=0;index<stages.size();++index)
+                if(stages[index].policy.usesDeviceTransferDirectory())
+                    admitted[index]=stages[index].plan.replica_cache_capacity
+                        ? stages[index].plan.replica_cache_capacity
+                        : std::optional<MoEOverlayReplicaCacheCapacity>{std::in_place,requested[index],grants[index]};
+            return result.withReplicaGrants(admitted);
+        };
+
         try
         {
-            return resolve_replica_count(maximum);
+            return resolve_exact(requested);
         }
         catch (const MoEOverlayCapacityExhausted &)
         {
-            if (maximum <= 1u)
-                throw;
+            if (requested == minimum) throw;
         }
-
-        // An enabled cache always keeps at least one slot per layer. Prove
-        // that floor first: failure here is fatal, never static/off execution.
-        auto best = resolve_replica_count(1u);
-        std::uint32_t low = 2u;
-        std::uint32_t high = maximum - 1u;
-        while (low <= high)
+        // An enabled cache keeps its minimum on every stage. This is a capacity
+        // search within the selected mode, never a change of execution policy.
+        auto grants = minimum;
+        auto best = resolve_exact(grants);
+        for (std::size_t index = 0; index < stages.size(); ++index)
         {
-            const auto middle = low + (high - low) / 2u;
-            try
+            if (requested[index] == minimum[index]) continue;
+            std::uint32_t low = minimum[index] + 1u;
+            std::uint32_t high = requested[index];
+            while (low <= high)
             {
-                best = resolve_replica_count(middle);
-                low = middle + 1u;
-            }
-            catch (const MoEOverlayCapacityExhausted &)
-            {
-                high = middle - 1u;
+                const auto middle = low + (high - low) / 2u;
+                auto candidate = grants;
+                candidate[index] = middle;
+                try
+                {
+                    auto admitted = resolve_exact(candidate);
+                    grants = std::move(candidate);
+                    best = std::move(admitted);
+                    low = middle + 1u;
+                }
+                catch (const MoEOverlayCapacityExhausted &)
+                {
+                    high = middle - 1u;
+                }
             }
         }
         return best;

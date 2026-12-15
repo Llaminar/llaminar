@@ -13,6 +13,8 @@
  * - Edge cases: single element, uniform distribution, all-negative, all-same
  * - Real-world: Qwen2 vocab size (151936), realistic logit distributions
  * - Device-resident MTP request-batch input composition and first publication
+ * - Direct MTP history/frontier dirty replay with exact policy/prompt-bit preservation
+ *   and opt-in retained native-event measurement, separate from functional CI
  *
  * **GPU API Model**:
  * - allocate() → hostToDevice() → argmaxF32/topKF32 → free()
@@ -42,6 +44,9 @@
 #include "execution/mtp/MTPRejectionSampler.h"
 #include "execution/mtp/MTPVerifierOutcomeGraph.h"
 #include "execution/compute_stages/stages/MTPDraftTokenPublicationStage.h"
+#include "execution/compute_stages/stages/MTPDirectTokenHistoryPublicationStage.h"
+#include "execution/local_execution/graph/GraphCaptureGuard.h"
+#include "execution/compute_stages/stages/MTPStochasticOutcomeStage.h"
 #include "execution/compute_stages/stages/MTPStochasticTargetDistributionStage.h"
 #include "execution/compute_stages/stages/MTPVerifierPreparationStage.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -64,6 +69,11 @@
 #include <limits>
 #include <array>
 #include <cstring>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <nlohmann/json.hpp>
 
 using namespace llaminar2;
 
@@ -551,6 +561,486 @@ namespace
 
         for (void *allocation : allocations)
             backend_->free(allocation, device_id_);
+    }
+
+    /**
+     * @brief Reproduce dynamic probability-rejection carry crossing the live depth.
+     *
+     * The same graph executable is replayed twice without changing any node
+     * parameters.  Only the persistent generation-controller row changes.  A
+     * captured capacity exceeds the controller's live depth. A carried row
+     * must never grant permission to consume an inactive draft or capacity bonus.
+     * Byte-for-byte comparison with SamplingMath proves both CUDA and ROCm read
+     * the controller at replay time instead of capturing a stale host scalar.
+     */
+    TEST_P(
+        GPUSamplingTest,
+        DynamicProbabilityRejectionSummaryUsesLiveDepthWithCarriedRows)
+    {
+        using namespace sampling_math;
+
+        constexpr int row_count = 3;
+        constexpr int output_capacity = row_count + 1;
+        const std::array<int32_t, row_count> verify_tokens = {101, 102, 103};
+        const std::array<int32_t, output_capacity> draft_tokens = {
+            55, 101, 102, 103};
+        const std::array<int32_t, kSpeculativeBatchMaxStopTokens> stop_tokens = {
+            -1, -1, -1, -1, -1, -1, -1, -1};
+        const int32_t bonus_token = 104;
+
+        auto make_control = [](int leading_count)
+        {
+            std::array<int, kDeviceGenerationControlCount> control{};
+            EXPECT_TRUE(initialize_device_generation_control(
+                /*max_new_tokens=*/8,
+                /*response_capacity=*/8,
+                [] {
+                    DeviceGenerationPolicy policy;
+                    policy.mode = DeviceGenerationPolicyMode::Dynamic;
+                    policy.initial_depth = 1;
+                    policy.minimum_depth = 1;
+                    policy.maximum_depth = row_count;
+                    return policy;
+                }(),
+                control.data()));
+            control[kDeviceGenerationControlTransactionCommitBudget] = 2;
+            control[kDeviceGenerationControlNextLeadingCommittedOutputCount] =
+                leading_count;
+            return control;
+        };
+        auto make_expected = [&](int leading_count)
+        {
+            std::pair<
+                std::array<int32_t, output_capacity>,
+                std::array<int, kSpeculativeBatchMetaCount>> expected;
+            expected.first.fill(-1);
+            expected.second.fill(0);
+            summarize_speculative_verify_batch_at_commit_boundary(
+                draft_tokens[0],
+                verify_tokens.data(),
+                /*row_accepted=*/nullptr,
+                /*active_draft_depth=*/1,
+                stop_tokens.data(),
+                static_cast<int>(stop_tokens.size()),
+                /*active_bonus_token=*/verify_tokens[1],
+                /*has_bonus_ready_token=*/1,
+                /*max_state_commit_rows=*/2,
+                expected.first.data(),
+                output_capacity,
+                expected.second.data(),
+                draft_tokens.data(),
+                leading_count);
+            return expected;
+        };
+
+        const auto control_without_carry = make_control(0);
+        const auto control_with_carry = make_control(1);
+        const auto expected_without_carry = make_expected(0);
+        const auto expected_with_carry = make_expected(1);
+        ASSERT_EQ(expected_without_carry.first, expected_with_carry.first);
+
+        void *d_verify_tokens = backend_->allocate(
+            sizeof(verify_tokens), device_id_);
+        void *d_draft_tokens = backend_->allocate(
+            sizeof(draft_tokens), device_id_);
+        void *d_stop_tokens = backend_->allocate(
+            sizeof(stop_tokens), device_id_);
+        void *d_bonus_token = backend_->allocate(
+            sizeof(bonus_token), device_id_);
+        void *d_control = backend_->allocate(
+            sizeof(control_without_carry), device_id_);
+        void *d_output = backend_->allocate(
+            sizeof(int32_t) * output_capacity, device_id_);
+        void *d_meta = backend_->allocate(
+            sizeof(int) * kSpeculativeBatchMetaCount, device_id_);
+        const std::array<void *, 7> allocations = {
+            d_verify_tokens,
+            d_draft_tokens,
+            d_stop_tokens,
+            d_bonus_token,
+            d_control,
+            d_output,
+            d_meta};
+        for (void *allocation : allocations)
+            ASSERT_NE(allocation, nullptr);
+
+        std::array<int32_t, output_capacity> actual_without_carry{};
+        std::array<int, kSpeculativeBatchMetaCount> meta_without_carry{};
+        std::array<int32_t, output_capacity> actual_with_carry{};
+        std::array<int, kSpeculativeBatchMetaCount> meta_with_carry{};
+
+        auto run_capture = [&](IWorkerGPUContext &ctx)
+        {
+            ctx.submitAndWait([&]()
+            {
+                void *stream = ctx.defaultStream();
+                ASSERT_NE(stream, nullptr);
+                ASSERT_TRUE(copyHostToDevice(
+                    d_verify_tokens, verify_tokens.data(), sizeof(verify_tokens),
+                    device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(
+                    d_draft_tokens, draft_tokens.data(), sizeof(draft_tokens),
+                    device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(
+                    d_stop_tokens, stop_tokens.data(), sizeof(stop_tokens),
+                    device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(
+                    d_bonus_token, &bonus_token, sizeof(bonus_token),
+                    device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(
+                    d_control, control_without_carry.data(),
+                    sizeof(control_without_carry), device_id_, stream));
+                ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
+
+                EXPECT_FALSE(
+                    backend_->enqueueSummarizeSpeculativeVerifyBatchDeviceGenerationControls(
+                        d_verify_tokens,
+                        /*verify_accepted_device=*/nullptr,
+                        d_draft_tokens,
+                        row_count,
+                        d_draft_tokens,
+                        d_stop_tokens,
+                        d_bonus_token,
+                        /*has_bonus_token=*/true,
+                        d_control,
+                        device_id_,
+                        /*stream=*/nullptr,
+                        output_capacity,
+                        d_output,
+                        d_meta));
+
+                auto capture = ctx.createGraphCapture(stream);
+                ASSERT_NE(capture, nullptr);
+                ASSERT_TRUE(capture->beginCapture());
+                ASSERT_TRUE(
+                    backend_->enqueueSummarizeSpeculativeVerifyBatchDeviceGenerationControls(
+                        d_verify_tokens,
+                        /*verify_accepted_device=*/nullptr,
+                        d_draft_tokens,
+                        row_count,
+                        d_draft_tokens,
+                        d_stop_tokens,
+                        d_bonus_token,
+                        /*has_bonus_token=*/true,
+                        d_control,
+                        device_id_,
+                        stream,
+                        output_capacity,
+                        d_output,
+                        d_meta));
+                ASSERT_TRUE(capture->endCapture());
+                ASSERT_TRUE(capture->instantiate());
+
+                ASSERT_TRUE(capture->launch());
+                ASSERT_TRUE(copyDeviceToHost(
+                    actual_without_carry.data(), d_output,
+                    sizeof(actual_without_carry), device_id_, stream));
+                ASSERT_TRUE(copyDeviceToHost(
+                    meta_without_carry.data(), d_meta,
+                    sizeof(meta_without_carry), device_id_, stream));
+
+                ASSERT_TRUE(copyHostToDevice(
+                    d_control, control_with_carry.data(),
+                    sizeof(control_with_carry), device_id_, stream));
+                ASSERT_TRUE(capture->launch());
+                ASSERT_TRUE(copyDeviceToHost(
+                    actual_with_carry.data(), d_output,
+                    sizeof(actual_with_carry), device_id_, stream));
+                ASSERT_TRUE(copyDeviceToHost(
+                    meta_with_carry.data(), d_meta,
+                    sizeof(meta_with_carry), device_id_, stream));
+                ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
+            });
+        };
+
+        if (GetParam() == "CUDA")
+        {
+            auto &ctx =
+                GPUDeviceContextPool::instance().getNvidiaContext(device_id_);
+            run_capture(ctx);
+        }
+        else
+        {
+            auto &ctx = GPUDeviceContextPool::instance().getAMDContext(device_id_);
+            run_capture(ctx);
+        }
+
+        EXPECT_EQ(actual_without_carry, expected_without_carry.first);
+        EXPECT_EQ(meta_without_carry, expected_without_carry.second);
+        EXPECT_EQ(actual_with_carry, expected_with_carry.first);
+        EXPECT_EQ(meta_with_carry, expected_with_carry.second);
+
+        for (void *allocation : allocations)
+            backend_->free(allocation, device_id_);
+    }
+
+    /**
+     * @brief Reject impossible verifier counts before captured response publication.
+     *
+     * Learning is optional in fixed and budget-limited modes; count validation
+     * is mandatory. One retained production commit kernel consumes adversarial
+     * persistent inputs at every depth, policy, carry and budget boundary.
+     */
+    TEST_P(GPUSamplingTest, InvalidVerifierCountsFailBeforeCapturedPublicationInEveryMode)
+    {
+        using namespace sampling_math;
+        constexpr int slots = 16, poison = -777;
+        std::array<int32_t, slots> tokens{}, response{};
+        std::array<int, kDeviceGenerationControlCount> control{};
+        std::array<int, kSpeculativeBatchMetaCount> meta{};
+        const int base = 37;
+        tokens.fill(42);
+        const std::array<size_t, 11> sizes = {
+            sizeof(tokens), sizeof(meta), sizeof(base), sizeof(response), sizeof(control),
+            sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int)};
+        std::array<void *, sizes.size()> buffers{};
+        for (size_t index = 0; index < sizes.size(); ++index)
+        {
+            buffers[index] = backend_->allocate(sizes[index], device_id_);
+            ASSERT_NE(buffers[index], nullptr);
+        }
+        auto run = [&](IWorkerGPUContext &worker)
+        {
+            worker.submitAndWait([&]
+            {
+                void *stream = worker.defaultStream();
+                ASSERT_NE(stream, nullptr);
+                ASSERT_TRUE(copyHostToDevice(buffers[0], tokens.data(), sizeof(tokens), device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(buffers[2], &base, sizeof(base), device_id_, stream));
+                ASSERT_TRUE(backend_->memset(buffers[1], 0, sizeof(meta), device_id_, stream));
+                ASSERT_TRUE(backend_->memset(buffers[4], 0, sizeof(control), device_id_, stream));
+                auto capture = worker.createGraphCapture(stream);
+                ASSERT_NE(capture, nullptr);
+                ASSERT_TRUE(capture->beginCapture());
+                ASSERT_TRUE(backend_->enqueueCommitDeviceGenerationAndDeriveSpeculativePublicationMetadata(
+                    buffers[0], slots, buffers[1], kSpeculativeBatchMetaCount, buffers[2], 1, slots,
+                    buffers[3], slots, buffers[4], kDeviceGenerationControlCount, device_id_, stream,
+                    buffers[5], buffers[6], buffers[7], buffers[8], buffers[9],
+                    nullptr, nullptr, nullptr, nullptr, buffers[10]));
+                ASSERT_TRUE(capture->endCapture());
+                ASSERT_TRUE(capture->instantiate());
+                for (const auto mode : {DeviceGenerationPolicyMode::Fixed,
+                                        DeviceGenerationPolicyMode::Observe,
+                                        DeviceGenerationPolicyMode::Dynamic})
+                for (int depth = 1; depth <= 15; ++depth)
+                for (const int carry : {0, 1})
+                for (const int budget : {2, slots})
+                for (const int field : {kSpecBatchMetaAcceptedSpeculativePrefix,
+                                        kSpecBatchMetaConsumedVerifierRows,
+                                        kSpecBatchMetaTargetVerifierStateCommitCount})
+                {
+                    SCOPED_TRACE(::testing::Message() << "mode=" << static_cast<int>(mode)
+                                 << " depth=" << depth << " carry=" << carry
+                                 << " budget=" << budget << " field=" << field);
+                    auto policy = DeviceGenerationPolicy::fixed(depth);
+                    policy.mode = mode;
+                    if (mode != DeviceGenerationPolicyMode::Fixed)
+                    {
+                        policy.minimum_depth = 1;
+                        policy.maximum_depth = 15;
+                    }
+                    ASSERT_TRUE(initialize_device_generation_control(slots, slots, policy, control.data()));
+                    control[kDeviceGenerationControlNextLeadingCommittedOutputCount] = carry;
+                    control[kDeviceGenerationControlTransactionCommitBudget] = budget;
+                    meta.fill(0);
+                    meta[kSpecBatchMetaOk] = 1;
+                    meta[kSpecBatchMetaOutputCount] = field == kSpecBatchMetaTargetVerifierStateCommitCount ? slots : 2;
+                    meta[kSpecBatchMetaLeadingCommittedOutputCount] = carry;
+                    meta[kSpecBatchMetaTargetVerifierStateCommitCount] = 1;
+                    meta[kSpecBatchMetaConsumedVerifierRows] = 1;
+                    meta[field] = field == kSpecBatchMetaAcceptedSpeculativePrefix ? depth + 1 : depth + 2;
+                    response.fill(poison);
+                    ASSERT_TRUE(copyHostToDevice(buffers[1], meta.data(), sizeof(meta), device_id_, stream));
+                    ASSERT_TRUE(copyHostToDevice(buffers[3], response.data(), sizeof(response), device_id_, stream));
+                    ASSERT_TRUE(copyHostToDevice(buffers[4], control.data(), sizeof(control), device_id_, stream));
+                    ASSERT_TRUE(capture->launch());
+                    int publication_ok = -1;
+                    ASSERT_TRUE(copyDeviceToHost(response.data(), buffers[3], sizeof(response), device_id_, stream));
+                    ASSERT_TRUE(copyDeviceToHost(control.data(), buffers[4], sizeof(control), device_id_, stream));
+                    ASSERT_TRUE(copyDeviceToHost(&publication_ok, buffers[8], sizeof(publication_ok), device_id_, stream));
+                    ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
+                    EXPECT_TRUE(std::all_of(response.begin(), response.end(), [poison](int token) { return token == poison; }));
+                    EXPECT_EQ(publication_ok, 0);
+                    EXPECT_EQ(control[kDeviceGenerationControlOk], 0);
+                    EXPECT_EQ(control[kDeviceGenerationControlRequestComplete], 1);
+                    const auto expected_error = field == kSpecBatchMetaTargetVerifierStateCommitCount && depth == 15
+                        ? DeviceGenerationError::InvalidPublicationMetadata : DeviceGenerationError::InvalidVerifierCounts;
+                    EXPECT_EQ(control[kDeviceGenerationControlErrorCode], static_cast<int>(expected_error));
+                    EXPECT_EQ(control[kDeviceGenerationControlResponseTokenCount], 0);
+                    EXPECT_EQ(control[kDeviceGenerationControlRemainingTokenCount], slots);
+                    EXPECT_EQ(control[kDeviceGenerationControlTransactionCount], 0);
+                }
+            });
+        };
+        if (GetParam() == "CUDA")
+            run(GPUDeviceContextPool::instance().getNvidiaContext(device_id_));
+        else
+            run(GPUDeviceContextPool::instance().getAMDContext(device_id_));
+        for (void *buffer : buffers) backend_->free(buffer, device_id_);
+    }
+
+    /**
+     * @brief Stress the production unseeded stochastic stage at every live depth.
+     *
+     * A retained graph sees depth, carry, budget and rejection transitions only
+     * through persistent device inputs. Its live bonus and complete compact
+     * bytes must match serial-width probability rejection; inactive decisions
+     * retain poison. Large-to-small replays reproduce the OpenCode failure.
+     */
+    TEST_P(GPUSamplingTest, ProbabilityRejectionStageReplaysEveryModeDepthAndCarry)
+    {
+        using namespace sampling_math;
+        constexpr int max_depth = 15, slots = 16, poison = -777;
+        constexpr uint64_t seed = 0xA57E5EED1234ull;
+        const int position = 37;
+        std::array<int32_t, slots> ids{}, drafts{}, sampled{}, output{};
+        std::array<float, slots> probabilities{};
+        std::array<int32_t, max_depth> accepted{};
+        std::array<int32_t, kSpeculativeBatchMaxStopTokens> stops{};
+        std::array<int, kDeviceGenerationControlCount> control{};
+        std::array<int, kSpeculativeBatchMetaCount> meta{};
+        for (int row = 0; row < slots; ++row) ids[row] = 100 + row;
+        probabilities.fill(1.0F);
+        stops.fill(-1);
+        const std::array<size_t, 11> sizes = {
+            sizeof(ids), sizeof(probabilities), sizeof(drafts), sizeof(stops),
+            sizeof(position), sizeof(control), sizeof(sampled), sizeof(accepted),
+            sizeof(output), sizeof(meta), sizeof(seed)};
+        std::array<void *, sizes.size()> allocations{};
+        for (size_t index = 0; index < sizes.size(); ++index)
+        {
+            allocations[index] = backend_->allocate(sizes[index], device_id_);
+            ASSERT_NE(allocations[index], nullptr);
+        }
+        auto run = [&](IWorkerGPUContext &worker)
+        {
+            worker.submitAndWait([&]
+            {
+                auto execution_context = IDeviceContext::create(
+                    GetParam() == "CUDA" ? DeviceId::cuda(device_id_) : DeviceId::rocm(device_id_));
+                void *const stream = worker.defaultStream();
+                ASSERT_NE(stream, nullptr);
+                ASSERT_TRUE(copyHostToDevice(allocations[0], ids.data(), sizeof(ids), device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(allocations[1], probabilities.data(), sizeof(probabilities), device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(allocations[4], &position, sizeof(position), device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(allocations[10], &seed, sizeof(seed), device_id_, stream));
+                ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
+                for (const auto verification : {MTPStochasticOutcomeStage::Verification::OneHotProbabilityRejection,
+                                                 MTPStochasticOutcomeStage::Verification::SerialEquivalent})
+                for (int retained = 1; retained <= max_depth; ++retained)
+                {
+                    MTPStochasticOutcomeStage::Params params;
+                    params.device_id = GetParam() == "CUDA" ? DeviceId::cuda(device_id_) : DeviceId::rocm(device_id_);
+                    params.backend = backend_;
+                    params.verification = verification;
+                    params.vocabulary_size = 512;
+                    params.target_token_ids_device = static_cast<int32_t *>(allocations[0]);
+                    params.target_probs_device = static_cast<float *>(allocations[1]);
+                    params.target_distribution_row_stride = params.top_k = 1;
+                    params.verifier_input_tokens_device = static_cast<int32_t *>(allocations[2]);
+                    params.verifier_input_token_stride = slots;
+                    params.stop_tokens_device = static_cast<int32_t *>(allocations[3]);
+                    params.threshold_base_positions_device = static_cast<int32_t *>(allocations[4]);
+                    params.threshold_seeds_device = static_cast<const uint64_t *>(allocations[10]);
+                    params.generation_control_device = static_cast<int *>(allocations[5]);
+                    params.generation_control_stride = control.size();
+                    params.verifier_row_capacity = retained + 1;
+                    params.sampled_target_tokens_device = static_cast<int32_t *>(allocations[6]);
+                    params.sampled_target_token_stride = slots;
+                    params.accepted_rows_device = static_cast<int32_t *>(allocations[7]);
+                    params.accepted_row_stride = max_depth;
+                    params.output_tokens_device = static_cast<int32_t *>(allocations[8]);
+                    params.output_token_stride = slots;
+                    params.output_meta_device = static_cast<int *>(allocations[9]);
+                    params.output_meta_stride = meta.size();
+                    params.request_count = 1;
+                    params.comparison_rows_per_request = retained;
+                    MTPStochasticOutcomeStage stage(params);
+                    stage.setGPUStream(stream);
+                    auto capture = worker.createGraphCapture(stream);
+                    ASSERT_TRUE(capture->beginCapture());
+                    const bool enqueued = stage.execute(execution_context.get());
+                    ASSERT_TRUE(capture->endCapture());
+                    ASSERT_TRUE(enqueued);
+                    ASSERT_EQ(capture->nodeCount(), verification == MTPStochasticOutcomeStage::Verification::OneHotProbabilityRejection ? 2U : 1U);
+                    ASSERT_TRUE(capture->instantiate());
+                    for (const auto mode : {DeviceGenerationPolicyMode::Fixed,
+                                            DeviceGenerationPolicyMode::Observe,
+                                            DeviceGenerationPolicyMode::Dynamic})
+                    for (int replay = 0; replay < (retained == max_depth ? 20 : 1); ++replay)
+                        for (int depth = retained; depth >= 1; --depth)
+                            for (int carry : {0, 1})
+                                for (int rejection : {-1, 0, depth - 1})
+                                    for (int budget : {1, depth + 1})
+                                    {
+                                        SCOPED_TRACE(::testing::Message() << "retained=" << retained
+                                            << " depth=" << depth << " carry=" << carry
+                                            << " rejection=" << rejection << " budget=" << budget
+                                            << " replay=" << replay);
+                                        DeviceGenerationPolicy policy;
+                                        policy.mode = mode;
+                                        policy.initial_depth = depth;
+                                        policy.minimum_depth = mode == DeviceGenerationPolicyMode::Fixed ? depth : 1;
+                                        policy.maximum_depth = mode == DeviceGenerationPolicyMode::Fixed ? depth : retained;
+                                        ASSERT_TRUE(initialize_device_generation_control(
+                                            256, 256, policy, control.data(), carry
+                                                ? DeviceGenerationLeadingRowDisposition::AlreadyEmitted
+                                                : DeviceGenerationLeadingRowDisposition::PendingResponse));
+                                        control[kDeviceGenerationControlTransactionCommitBudget] = budget;
+                                        drafts.fill(poison);
+                                        drafts[0] = 99;
+                                        for (int row = 0; row < depth; ++row)
+                                            drafts[row + 1] = row == rejection ? 511 : ids[row];
+                                        sampled.fill(poison);
+                                        accepted.fill(poison);
+                                        stops.fill(-1);
+                                        if (replay % 3 == 1) stops[0] = ids[depth - 1];
+                                        ASSERT_TRUE(copyHostToDevice(allocations[2], drafts.data(), sizeof(drafts), device_id_, stream));
+                                        ASSERT_TRUE(copyHostToDevice(allocations[3], stops.data(), sizeof(stops), device_id_, stream));
+                                        ASSERT_TRUE(copyHostToDevice(allocations[5], control.data(), sizeof(control), device_id_, stream));
+                                        ASSERT_TRUE(copyHostToDevice(allocations[6], sampled.data(), sizeof(sampled), device_id_, stream));
+                                        ASSERT_TRUE(copyHostToDevice(allocations[7], accepted.data(), sizeof(accepted), device_id_, stream));
+                                        ASSERT_TRUE(capture->launch());
+                                        ASSERT_TRUE(copyDeviceToHost(sampled.data(), allocations[6], sizeof(sampled), device_id_, stream));
+                                        ASSERT_TRUE(copyDeviceToHost(accepted.data(), allocations[7], sizeof(accepted), device_id_, stream));
+                                        ASSERT_TRUE(copyDeviceToHost(output.data(), allocations[8], sizeof(output), device_id_, stream));
+                                        ASSERT_TRUE(copyDeviceToHost(meta.data(), allocations[9], sizeof(meta), device_id_, stream));
+                                        ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
+                                        std::array<int, slots> expected_tokens{}, expected_decisions{};
+                                        for (int row = 0; row < depth; ++row)
+                                            speculative_verify_with_thresholds_one_hot_draft_vllm_recovered(
+                                                ids.data() + row, probabilities.data() + row, 1, 512,
+                                                drafts[row + 1], mtp_spec_threshold_from_seed(seed, position + 1 + row, 1),
+                                                seed, position + 1 + row, &expected_tokens[row],
+                                                &expected_decisions[row], nullptr, nullptr);
+                                        const int bonus = sample_distribution_with_threshold(
+                                            ids.data() + depth, probabilities.data() + depth, 1,
+                                            mtp_spec_threshold_from_seed(seed, position + 1 + depth, 0));
+                                        std::array<int32_t, slots> expected_output{};
+                                        std::array<int, kSpeculativeBatchMetaCount> expected_meta{};
+                                        summarize_speculative_verify_batch_at_commit_boundary(
+                                            drafts[0], expected_tokens.data(), expected_decisions.data(), depth,
+                                            stops.data(), stops.size(), bonus, 1, budget,
+                                            expected_output.data(), slots, expected_meta.data(), nullptr, carry);
+                                        ASSERT_EQ(output, expected_output);
+                                        ASSERT_EQ(meta, expected_meta);
+                                        EXPECT_EQ(sampled[depth], bonus);
+                                        for (int row = depth + 1; row < slots; ++row)
+                                            EXPECT_EQ(sampled[row], verification == MTPStochasticOutcomeStage::Verification::SerialEquivalent && row <= retained ? -1 : poison);
+                                        for (int row = verification == MTPStochasticOutcomeStage::Verification::SerialEquivalent ? 0 : depth; row < max_depth; ++row)
+                                            EXPECT_EQ(accepted[row], poison);
+                                        std::array<int32_t, 256> response{};
+                                        ASSERT_TRUE(append_speculative_outcome_to_device_generation(
+                                            output.data(), slots, meta.data(), meta.size(),
+                                            response.data(), response.size(), control.data()));
+                                        EXPECT_EQ(control[kDeviceGenerationControlOk], 1);
+                                    }
+                }
+            });
+        };
+        if (GetParam() == "CUDA") run(GPUDeviceContextPool::instance().getNvidiaContext(device_id_));
+        else run(GPUDeviceContextPool::instance().getAMDContext(device_id_));
+        for (void *allocation : allocations) backend_->free(allocation, device_id_);
     }
 
     /**
@@ -2389,10 +2879,11 @@ namespace
         ASSERT_TRUE(copyDeviceToHost(
             &diagnostic, d_diagnostic, sizeof(diagnostic), device_id_));
 
-        EXPECT_TRUE(std::all_of(
-            sampled_target_tokens.begin(),
-            sampled_target_tokens.end(),
-            [](int32_t token) { return token == -1; }));
+        // The kernel owns only the declared row_count + 1 sample slots: it
+        // publishes -1 there and must leave a neighbouring request's slots
+        // (still the host sentinel) untouched.
+        for (int row = 0; row < output_capacity; ++row)
+            EXPECT_EQ(sampled_target_tokens[row], row < sample_rows ? -1 : 0x13579BDF) << "sample slot " << row;
         EXPECT_TRUE(std::all_of(
             output_tokens.begin(),
             output_tokens.end(),
@@ -5530,6 +6021,227 @@ namespace
     }
 
     /**
+     * @test The retained direct-history operation normalizes only its successor frontier.
+     *
+     * One production stage records the existing scalar kernel. Dirty inputs at
+     * the same addresses prove prompt/count bits and every immutable policy
+     * field survive while the new output increments once and clears the prior
+     * carried-frontier bit. The ordinary backend entrypoint remains an actual
+     * unchanged control. Functional CI has no timing threshold. Explicit timing
+     * mode records64 serial complete operations in the same retained graph,
+     * restores fixed inputs outside every interval, and reports raw native-event
+     * samples plus a final byte check; this is isolated replay, not request TPS.
+     */
+    TEST_P(GPUSamplingTest, DirectMTPHistoryFrontierCapturedReplayPreservesPolicyAndPromptBits)
+    {
+        constexpr int vocab = 257;
+        constexpr int warmups = 5, samples = 20;
+        const char *timing_flag = std::getenv("LLAMINAR_TEST_MTP_DIRECT_HISTORY_EVENT_TIMING");
+        if (timing_flag) ASSERT_STREQ(timing_flag, "1");
+        const bool timing = timing_flag != nullptr;
+        const int operations = timing ? 64 : 1;
+        auto run = [&](IWorkerGPUContext &worker)
+        {
+            const auto release = [&](void *pointer) { if (pointer) backend_->free(pointer, device_id_); };
+            const auto allocate = [&](size_t bytes) {
+                return std::unique_ptr<void, decltype(release)>(backend_->allocate(bytes, device_id_), release);
+            };
+            auto token_device = allocate(sizeof(int32_t));
+            auto counts_device = allocate(vocab * sizeof(int32_t));
+            auto policy_device = allocate(sizeof(MTPGreedyPenaltyPolicy));
+            ASSERT_TRUE(token_device && counts_device && policy_device);
+            worker.submitAndWait([&]
+            {
+                const auto device = GetParam() == "CUDA" ? DeviceId::cuda(device_id_) : DeviceId::rocm(device_id_);
+                auto execution = IDeviceContext::create(device);
+                ASSERT_NE(execution, nullptr);
+                void *const stream = worker.defaultStream();
+                ASSERT_NE(stream, nullptr);
+                std::array<int32_t, vocab> initial{}, expected{}, actual{};
+                MTPGreedyPenaltyPolicy input{.presence_penalty = 1.5F, .frequency_penalty = 0.125F,
+                    .repetition_penalty = 1.125F, .first_token_already_in_history = 1, .enabled = 1};
+                int32_t token = 17;
+                const auto restore = [&]
+                {
+                    ASSERT_TRUE(copyHostToDevice(token_device.get(), &token, sizeof(token), device_id_, stream));
+                    ASSERT_TRUE(copyHostToDevice(counts_device.get(), initial.data(), sizeof(initial), device_id_, stream));
+                    ASSERT_TRUE(copyHostToDevice(policy_device.get(), &input, sizeof(input), device_id_, stream));
+                };
+                const auto check = [&](int increments, bool clears_frontier)
+                {
+                    expected = initial;
+                    expected[size_t(token)] += increments;
+                    MTPGreedyPenaltyPolicy expected_policy, actual_policy;
+                    std::memcpy(&expected_policy, &input, sizeof(input));
+                    if (clears_frontier) expected_policy.first_token_already_in_history = 0;
+                    int32_t observed_token = -1;
+                    ASSERT_TRUE(copyDeviceToHost(actual.data(), counts_device.get(), sizeof(actual), device_id_, stream));
+                    ASSERT_TRUE(copyDeviceToHost(&actual_policy, policy_device.get(), sizeof(actual_policy), device_id_, stream));
+                    ASSERT_TRUE(copyDeviceToHost(&observed_token, token_device.get(), sizeof(observed_token), device_id_, stream));
+                    EXPECT_EQ(actual, expected);
+                    EXPECT_EQ(std::memcmp(&actual_policy, &expected_policy, sizeof(expected_policy)), 0);
+                    EXPECT_EQ(observed_token, token);
+                };
+                restore();
+                ASSERT_FALSE(HasFailure());
+                // Every incomplete host binding rejects before enqueue. No
+                // device token/count observation is used to select a path.
+                EXPECT_FALSE(backend_->enqueueCommitMTPDirectTokenHistoryDevice(nullptr, vocab,
+                    counts_device.get(), policy_device.get(), device_id_, stream));
+                EXPECT_FALSE(backend_->enqueueCommitMTPDirectTokenHistoryDevice(token_device.get(), 0,
+                    counts_device.get(), policy_device.get(), device_id_, stream));
+                EXPECT_FALSE(backend_->enqueueCommitMTPDirectTokenHistoryDevice(token_device.get(), -1,
+                    counts_device.get(), policy_device.get(), device_id_, stream));
+                EXPECT_FALSE(backend_->enqueueCommitMTPDirectTokenHistoryDevice(token_device.get(), vocab,
+                    nullptr, policy_device.get(), device_id_, stream));
+                EXPECT_FALSE(backend_->enqueueCommitMTPDirectTokenHistoryDevice(token_device.get(), vocab,
+                    counts_device.get(), nullptr, device_id_, stream));
+                EXPECT_FALSE(backend_->enqueueCommitMTPDirectTokenHistoryDevice(token_device.get(), vocab,
+                    counts_device.get(), policy_device.get(), device_id_, nullptr));
+                MTPDirectTokenHistoryPublicationStage::Params params;
+                params.device_id = device;
+                params.backend = backend_;
+                params.token_device = static_cast<const int32_t *>(token_device.get());
+                params.counts_device = static_cast<int32_t *>(counts_device.get());
+                params.policy_device = static_cast<MTPGreedyPenaltyPolicy *>(policy_device.get());
+                params.vocab_size = vocab;
+                MTPDirectTokenHistoryPublicationStage stage(params);
+                EXPECT_THROW(stage.execute(execution.get()), std::logic_error);
+                stage.setGPUStream(stream);
+                auto incomplete = params;
+                incomplete.policy_device = nullptr;
+                MTPDirectTokenHistoryPublicationStage incomplete_stage(incomplete);
+                incomplete_stage.setGPUStream(stream);
+                EXPECT_FALSE(incomplete_stage.execute(execution.get()));
+                check(0, false);
+                ASSERT_FALSE(HasFailure());
+                auto graph = worker.createGraphCapture(stream);
+                ASSERT_NE(graph, nullptr);
+                {
+                    ScopedBackendGraphCapture capture(worker, *graph, "direct_mtp_history_frontier_replay");
+                    ASSERT_TRUE(capture.begin());
+                    bool queued = true;
+                    for (int operation = 0; operation < operations; ++operation)
+                        queued = stage.execute(execution.get()) && queued;
+                    capture.finish();
+                    ASSERT_TRUE(queued);
+                }
+                ASSERT_EQ(graph->nodeCount(), size_t(operations));
+                std::vector<GPUGraphKernelNodeInfo> nodes;
+                std::string inspection_error;
+                ASSERT_TRUE(graph->inspectKernelNodes(nodes, &inspection_error)) << inspection_error;
+                ASSERT_EQ(nodes.size(), size_t(operations));
+                for (const auto &node : nodes)
+                {
+                    EXPECT_NE(node.function_identity, uintptr_t{0});
+                    EXPECT_EQ(node.function_identity, nodes.front().function_identity);
+                    EXPECT_EQ(node.grid_x, 1u); EXPECT_EQ(node.grid_y, 1u); EXPECT_EQ(node.grid_z, 1u);
+                    EXPECT_EQ(node.block_x, 1u); EXPECT_EQ(node.block_y, 1u); EXPECT_EQ(node.block_z, 1u);
+                    EXPECT_EQ(node.dynamic_shared_memory_bytes, 0u);
+                    if (node.name_resolved)
+                        EXPECT_NE(node.name.find("commit_generation_token_history_kernel"), std::string::npos);
+                }
+                ASSERT_TRUE(graph->instantiate());
+                if (timing)
+                {
+                    // One fixed cache-hot state trajectory, restored before
+                    // every warmup/sample. Transfers and byte checks are never
+                    // enclosed by the native measurement events.
+                    for (size_t index = 0; index < initial.size(); ++index)
+                        initial[index] = int32_t(index % 7) |
+                            (index % 3 == 0 ? sampling_math::TokenPenaltyHistory::prompt_bit : 0);
+                    for (int warm = 0; warm < warmups; ++warm)
+                    {
+                        restore();
+                        ASSERT_FALSE(HasFailure());
+                        ASSERT_TRUE(graph->launch());
+                    }
+                    check(operations, true);
+                    ASSERT_FALSE(HasFailure());
+                    const auto release_event = [&](void *event) { if (event) backend_->destroyEvent(event, device_id_); };
+                    std::unique_ptr<void, decltype(release_event)> start(backend_->createTimingEvent(device_id_), release_event);
+                    std::unique_ptr<void, decltype(release_event)> stop(backend_->createTimingEvent(device_id_), release_event);
+                    ASSERT_TRUE(start && stop);
+                    std::array<float, samples> elapsed{};
+                    for (int sample = 0; sample < samples; ++sample)
+                    {
+                        restore();
+                        ASSERT_FALSE(HasFailure());
+                        ASSERT_TRUE(backend_->recordEvent(start.get(), device_id_, stream));
+                        ASSERT_TRUE(graph->launch());
+                        ASSERT_TRUE(backend_->recordEvent(stop.get(), device_id_, stream));
+                        ASSERT_TRUE(backend_->waitForEvent(stop.get(), device_id_));
+                        ASSERT_TRUE(backend_->eventElapsedTimeMs(start.get(), stop.get(), device_id_, &elapsed[size_t(sample)]));
+                        ASSERT_TRUE(std::isfinite(elapsed[size_t(sample)]));
+                        ASSERT_GE(elapsed[size_t(sample)], 0.0F);
+                    }
+                    check(operations, true);
+                    ASSERT_FALSE(HasFailure());
+                    std::ostringstream record;
+                    record << std::setprecision(std::numeric_limits<float>::max_digits10)
+                        << "{\"schema\":\"llaminar.test.mtp_direct_history_native_events.v1\",\"backend\":\"" << GetParam()
+                        << "\",\"vocab\":" << vocab << ",\"count_bytes\":" << sizeof(initial)
+                        << ",\"policy_bytes\":" << sizeof(input) << ",\"token\":" << token
+                        << ",\"operations_per_graph\":" << operations << ",\"warmups\":" << warmups
+                        << ",\"cache\":\"fixed_cache_hot_trajectory\",\"scope\":\"amortized_captured_operation_including_native_scheduling\""
+                        << ",\"final_byte_check\":true,\"graph_elapsed_ms\":[";
+                    for (size_t sample = 0; sample < elapsed.size(); ++sample)
+                        record << (sample ? "," : "") << elapsed[sample];
+                    record << "],\"operation_elapsed_ms\":[";
+                    for (size_t sample = 0; sample < elapsed.size(); ++sample)
+                        record << (sample ? "," : "") << elapsed[sample] / float(operations);
+                    record << "]}";
+                    std::cout << "[MTPDirectHistoryNativeEvents] " << record.str() << '\n';
+                    RecordProperty("mtp_direct_history_native_events", record.str());
+                    return;
+                }
+                for (int replay = 0; replay < 20; ++replay)
+                {
+                    SCOPED_TRACE(::testing::Message() << "dirty replay=" << replay);
+                    token = std::array<int32_t, 3>{0, 17, vocab - 1}[size_t(replay % 3)];
+                    for (size_t index = 0; index < initial.size(); ++index)
+                        initial[index] = int32_t((index + size_t(replay)) % 11) |
+                            (index % 3 == 0 ? sampling_math::TokenPenaltyHistory::prompt_bit : 0);
+                    input.presence_penalty = 1.5F + float(replay) / 64.0F;
+                    input.frequency_penalty = 0.125F;
+                    input.repetition_penalty = 1.125F;
+                    input.first_token_already_in_history = 1; // Poison prior carried frontier.
+                    input.enabled = replay % 2;
+                    restore();
+                    ASSERT_FALSE(HasFailure());
+                    for (int publication = 1; publication <= 3; ++publication)
+                    {
+                        // A real new write at the same scalar address, even
+                        // when its value is unchanged, precedes each replay.
+                        ASSERT_TRUE(copyHostToDevice(token_device.get(), &token, sizeof(token), device_id_, stream));
+                        ASSERT_TRUE(graph->launch());
+                        check(publication, true);
+                        ASSERT_FALSE(HasFailure());
+                    }
+                }
+                // Request reset restores the same bank, including prompt flags.
+                initial.fill(0);
+                initial[17] = sampling_math::TokenPenaltyHistory::prompt_bit | 3;
+                token = 17;
+                input.first_token_already_in_history = 1;
+                input.enabled = 1;
+                restore();
+                ASSERT_TRUE(graph->launch());
+                check(1, true);
+                ASSERT_FALSE(HasFailure());
+                // Ordinary forced output still uses the existing null-policy
+                // internal kernel arm and cannot normalize an MTP frontier.
+                restore();
+                ASSERT_TRUE(backend_->enqueueCommitGenerationTokenHistoryDevice(token_device.get(), vocab,
+                    counts_device.get(), device_id_, stream));
+                check(1, false);
+            });
+        };
+        if (GetParam() == "CUDA") run(GPUDeviceContextPool::instance().getNvidiaContext(device_id_));
+        else run(GPUDeviceContextPool::instance().getAMDContext(device_id_));
+    }
+
+    /**
      * @brief Forced policy tokens join penalty history on their producer stream.
      *
      * A reasoning-budget close bypasses the sampler, but the next captured
@@ -7108,6 +7820,7 @@ namespace
         constexpr int vocab_size = 248320;
         constexpr float presence_penalty = 0.37f;
         constexpr float frequency_penalty = 0.13f;
+        constexpr float repetition_penalty = 1.05f;
         constexpr std::array<int, 5> row_cases = {1, 2, 4, 8, 16};
 
         auto run_case = [&](IWorkerGPUContext &ctx,
@@ -7163,8 +7876,9 @@ namespace
                     float penalty = 0.0f;
                     penalty += presence_penalty;
                     penalty += frequency_penalty * static_cast<float>(count);
-                    expected[static_cast<size_t>(row) * vocab_size + token] -=
-                        penalty;
+                    auto &value = expected[static_cast<size_t>(row) * vocab_size + token];
+                    volatile float scaled = value < 0 ? value * repetition_penalty : value / repetition_penalty;
+                    value = scaled - penalty;
                 }
             }
 
@@ -7214,7 +7928,7 @@ namespace
                         frequency_penalty,
                         first_token_already_in_history,
                         device_id_,
-                        stream));
+                        stream, repetition_penalty));
                 ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
 
                 auto capture = ctx.createGraphCapture(stream);
@@ -7306,20 +8020,23 @@ namespace
         GPUSamplingTest,
         CapturedStochasticTargetPreparationIsProductionByteExactAcrossDepths)
     {
-        constexpr int vocab_size = 4096;
-        constexpr int output_stride = 32;
+        constexpr int output_stride = 256;
         constexpr float presence_penalty = 0.31F;
         constexpr float frequency_penalty = 0.17F;
         constexpr float top_p = 0.91F;
         constexpr float temperature = 0.73F;
-        const std::array<int, 4> row_cases = {2, 4, 8, 16};
-        const std::array<int, 4> top_k_cases = {1, 7, 20, 32};
+        const std::array<int, 9> row_cases = {2, 4, 8, 16, 3, 5, 9, 15, 16};
+        const std::array<int, 9> top_k_cases = {1, 7, 20, 32, 40, 64, 65, 128, 256};
 
         auto run_case = [&](IWorkerGPUContext &ctx,
                             int rows,
                             int top_k,
-                            bool first_token_already_in_history)
+                            bool first_token_already_in_history,
+                            bool enabled, int vocabulary = 4099)
         {
+            const int vocab_size = vocabulary;
+            const float selected_presence = enabled ? presence_penalty : 0.0f;
+            const float selected_frequency = enabled ? frequency_penalty : 0.0f;
             const size_t logit_count =
                 static_cast<size_t>(rows) * vocab_size;
             const size_t output_count =
@@ -7342,7 +8059,7 @@ namespace
             for (int row = 0; row < rows; ++row)
             {
                 verifier_tokens[static_cast<size_t>(row)] =
-                    37 + (row * 53) % (vocab_size - 37);
+                    37 + ((row / 2) * 53) % (vocab_size - 37);
                 for (int token = 0; token < vocab_size; ++token)
                 {
                     logits[static_cast<size_t>(row) * vocab_size + token] =
@@ -7352,11 +8069,20 @@ namespace
                             113.0F;
                 }
             }
+            // Force both prompt-only repetition and generated/branch penalties
+            // into the selected candidates; an unpenalized selector must fail.
+            for (int row = 0; row < rows; ++row)
+            {
+                logits[static_cast<size_t>(row) * vocab_size + 37] = 12.0f;
+                logits[static_cast<size_t>(row) * vocab_size + 11] = 11.5f;
+                logits[static_cast<size_t>(row) * vocab_size + 3] = 10.5f;
+            }
             for (int token : {3, 37, 101, 997, 2047, 4095})
             {
                 generated_counts[static_cast<size_t>(token)] =
                     1 + token % 4;
             }
+            generated_counts[11] = sampling_math::TokenPenaltyHistory::withPrompt(0);
             if (first_token_already_in_history)
             {
                 ++generated_counts[static_cast<size_t>(
@@ -7482,19 +8208,19 @@ namespace
                 ASSERT_TRUE(
                     backend_->enqueueConfigureMTPGreedyPenaltyPolicyDevice(
                         d_reference_policy,
-                        presence_penalty,
-                        frequency_penalty,
+                        selected_presence,
+                        selected_frequency,
                         first_token_already_in_history,
                         device_id_,
-                        stream));
+                        stream, enabled ? 1.25f : 1.0f));
                 ASSERT_TRUE(
                     backend_->enqueueConfigureMTPGreedyPenaltyPolicyDevice(
                         d_captured_policy,
-                        presence_penalty,
-                        frequency_penalty,
+                        selected_presence,
+                        selected_frequency,
                         first_token_already_in_history,
                         device_id_,
-                        stream));
+                        stream, enabled ? 1.25f : 1.0f));
                 ASSERT_TRUE(
                     backend_->enqueueApplyMTPPenaltiesToF32RowsDevice(
                         d_reference_logits,
@@ -7572,10 +8298,11 @@ namespace
                     stage.execute(execution_context.get());
                 ASSERT_TRUE(capture->endCapture());
                 ASSERT_TRUE(stage_enqueued);
-                ASSERT_GE(capture->nodeCount(), 3U)
-                    << "target preparation capture omitted required kernels";
+                ASSERT_EQ(capture->nodeCount(), 2U)
+                    << "History must stay fused into selection plus normalization";
                 ASSERT_TRUE(capture->instantiate());
-                ASSERT_TRUE(capture->launch());
+                for (int replay = 0; replay < 3; ++replay)
+                    ASSERT_TRUE(capture->launch());
                 ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
 
                 /*
@@ -7590,6 +8317,12 @@ namespace
                         static_cast<float>((index * 29 + rows * 41) % 1237) /
                             127.0F;
                 }
+                for (int row = 0; row < rows; ++row)
+                {
+                    logits[static_cast<size_t>(row) * vocab_size + 37] = 15.0f;
+                    logits[static_cast<size_t>(row) * vocab_size + 11] = 13.0f;
+                    logits[static_cast<size_t>(row) * vocab_size + 3] = 14.0f;
+                }
                 for (size_t token = 0;
                      token < generated_counts.size();
                      ++token)
@@ -7598,6 +8331,7 @@ namespace
                         token % 509 == 0 ? 1 + static_cast<int>(token % 5)
                                          : 0;
                 }
+                generated_counts[11] = sampling_math::TokenPenaltyHistory::withPrompt(0);
                 if (first_token_already_in_history)
                 {
                     ++generated_counts[static_cast<size_t>(
@@ -7624,11 +8358,11 @@ namespace
                 ASSERT_TRUE(
                     backend_->enqueueConfigureMTPGreedyPenaltyPolicyDevice(
                         d_reference_policy,
-                        presence_penalty,
-                        frequency_penalty,
+                        selected_presence,
+                        selected_frequency,
                         first_token_already_in_history,
                         device_id_,
-                        stream));
+                        stream, enabled ? 1.25f : 1.0f));
                 ASSERT_TRUE(
                     backend_->enqueueApplyMTPPenaltiesToF32RowsDevice(
                         d_reference_logits,
@@ -7657,11 +8391,11 @@ namespace
                         d_reference_scratch_values,
                         d_reference_scratch_indices,
                         scratch_capacity));
-                ASSERT_TRUE(capture->launch());
+                for (int replay = 0; replay < 3; ++replay)
+                    ASSERT_TRUE(capture->launch());
                 ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
             });
 
-            std::vector<float> reference_logits(logit_count);
             std::vector<float> captured_logits(logit_count);
             std::vector<int32_t> reference_ids(output_count);
             std::vector<int32_t> captured_ids(output_count);
@@ -7669,11 +8403,6 @@ namespace
             std::vector<float> captured_probs(output_count);
             MTPGreedyPenaltyPolicy reference_policy{};
             MTPGreedyPenaltyPolicy captured_policy{};
-            ASSERT_TRUE(copyDeviceToHost(
-                reference_logits.data(),
-                d_reference_logits,
-                logit_count * sizeof(float),
-                device_id_));
             ASSERT_TRUE(copyDeviceToHost(
                 captured_logits.data(),
                 d_captured_logits,
@@ -7729,34 +8458,34 @@ namespace
                 << ", enabled=" << captured_policy.enabled << "}";
 
             const auto first_logit_mismatch = std::mismatch(
-                reference_logits.begin(),
-                reference_logits.end(),
+                logits.begin(),
+                logits.end(),
                 captured_logits.begin(),
                 [](float lhs, float rhs)
                 {
                     return std::memcmp(&lhs, &rhs, sizeof(float)) == 0;
                 });
-            if (first_logit_mismatch.first != reference_logits.end())
+            if (first_logit_mismatch.first != logits.end())
             {
                 const size_t index = static_cast<size_t>(
-                    first_logit_mismatch.first - reference_logits.begin());
+                    first_logit_mismatch.first - logits.begin());
                 const size_t token = index % static_cast<size_t>(vocab_size);
                 ADD_FAILURE()
                     << "first captured logit mismatch at row="
                     << index / static_cast<size_t>(vocab_size)
                     << " token=" << token
                     << " history_count=" << generated_counts[token]
-                    << " reference=" << *first_logit_mismatch.first
+                    << " raw_expected=" << *first_logit_mismatch.first
                     << " captured=" << *first_logit_mismatch.second;
             }
 
             EXPECT_EQ(
                 std::memcmp(
-                    reference_logits.data(),
+                    logits.data(),
                     captured_logits.data(),
                     logit_count * sizeof(float)),
                 0)
-                << "captured penalty bytes differ at rows=" << rows;
+                << "captured raw logits were mutated at rows=" << rows;
             EXPECT_EQ(
                 std::memcmp(
                     reference_ids.data(),
@@ -7788,8 +8517,14 @@ namespace
                 ctx,
                 row_cases[case_index],
                 top_k_cases[case_index],
-                case_index % 2 != 0);
+                case_index % 2 != 0, true);
+            run_case(ctx, row_cases[case_index], top_k_cases[case_index],
+                     case_index % 2 != 0, false);
         }
+        IWorkerGPUContext &generic_ctx = GetParam() == "CUDA"
+            ? GPUDeviceContextPool::instance().getNvidiaContext(device_id_)
+            : GPUDeviceContextPool::instance().getAMDContext(device_id_);
+        run_case(generic_ctx, 2, 7, true, true, 600019);
     }
 
     /**
@@ -7985,19 +8720,21 @@ namespace
             const bool stage_enqueued = stage.execute(execution_context.get());
             ASSERT_TRUE(capture->endCapture());
             ASSERT_TRUE(stage_enqueued);
-            ASSERT_GE(capture->nodeCount(), 3U);
+            ASSERT_EQ(capture->nodeCount(), 2U)
+                << "Resident row masking must preserve the two-kernel target preparation";
             ASSERT_TRUE(capture->instantiate());
 
-            std::vector<float> reference_logits(logit_count);
             std::vector<float> captured_logits(logit_count);
             std::vector<int32_t> reference_ids(output_count);
             std::vector<int32_t> captured_ids(output_count);
             std::vector<float> reference_probs(output_count);
             std::vector<float> captured_probs(output_count);
 
-            for (int active_rows = 2;
-                 active_rows <= physical_rows;
-                 ++active_rows)
+            std::vector<int> active_cases;
+            for (int active = 0; active <= physical_rows; ++active)
+                active_cases.push_back(active);
+            active_cases.insert(active_cases.end(), {16, 2, 0, 1});
+            for (int active_rows : active_cases)
             {
                 ASSERT_TRUE(copyHostToDevice(
                     d_reference_logits,
@@ -8042,42 +8779,38 @@ namespace
                     device_id_,
                     stream));
 
-                ASSERT_TRUE(
-                    backend_->enqueueApplyMTPPenaltiesToF32RowsDevice(
-                        d_reference_logits,
-                        active_rows,
-                        vocab_size,
-                        vocab_size,
-                        d_tokens,
-                        d_counts,
-                        d_reference_policy,
-                        device_id_,
-                        stream));
-                ASSERT_TRUE(
-                    backend_->enqueueBuildTopKTopPDistributionsF32Device(
-                        d_reference_logits,
-                        active_rows,
-                        vocab_size,
-                        vocab_size,
-                        top_k,
-                        top_p,
-                        temperature,
-                        device_id_,
-                        stream,
-                        d_reference_ids,
-                        output_stride,
-                        d_reference_probs,
-                        d_reference_scratch_values,
-                        d_reference_scratch_indices,
-                        scratch_capacity));
+                if (active_rows > 0)
+                {
+                    ASSERT_TRUE(
+                        backend_->enqueueApplyMTPPenaltiesToF32RowsDevice(
+                            d_reference_logits,
+                            active_rows,
+                            vocab_size,
+                            vocab_size,
+                            d_tokens,
+                            d_counts,
+                            d_reference_policy,
+                            device_id_,
+                            stream));
+                    ASSERT_TRUE(
+                        backend_->enqueueBuildTopKTopPDistributionsF32Device(
+                            d_reference_logits,
+                            active_rows,
+                            vocab_size,
+                            vocab_size,
+                            top_k,
+                            top_p,
+                            temperature,
+                            device_id_,
+                            stream,
+                            d_reference_ids,
+                            output_stride,
+                            d_reference_probs,
+                            d_reference_scratch_values,
+                            d_reference_scratch_indices,
+                            scratch_capacity));
+                }
                 ASSERT_TRUE(capture->launch());
-
-                ASSERT_TRUE(copyDeviceToHost(
-                    reference_logits.data(),
-                    d_reference_logits,
-                    logit_count * sizeof(float),
-                    device_id_,
-                    stream));
                 ASSERT_TRUE(copyDeviceToHost(
                     captured_logits.data(),
                     d_captured_logits,
@@ -8112,11 +8845,11 @@ namespace
 
                 EXPECT_EQ(
                     std::memcmp(
-                        reference_logits.data(),
+                        logits.data(),
                         captured_logits.data(),
                         logit_count * sizeof(float)),
                     0)
-                    << "maximum target graph changed inactive logits at M="
+                    << "maximum target graph mutated raw logits at M="
                     << active_rows;
                 EXPECT_EQ(
                     std::memcmp(
@@ -8142,6 +8875,305 @@ namespace
             if (allocation)
                 backend_->free(allocation, device_id_);
         }
+    }
+
+    /**
+     * @brief Compare native history selection with its original destructive reference.
+     *
+     * Each interval contains exactly one retained preparation graph. The same
+     * raw logits are restored on the original stream BEFORE both arms' start
+     * events; repeated legacy penalties therefore cannot accumulate. Byte
+     * oracles, input reset and terminal observations are outside every interval.
+     * This is cache-hot component timing, not model throughput or an absolute
+     * hardware performance gate. No attached CUDA/HIP profiler is required.
+     */
+    TEST_P(GPUSamplingTest, StochasticHistorySelectorNativeEvents)
+    {
+        constexpr int vocab = 248320;
+        constexpr int top_k = 40;
+        constexpr int partial_entries_per_row = 128 * 64;
+        constexpr int warmups = 5;
+        constexpr size_t samples = 20;
+        enum class Path { LegacyTransform, ReadOnlyCandidates };
+        auto &pool = GPUDeviceContextPool::instance();
+        auto &worker = GetParam() == "CUDA"
+            ? pool.getNvidiaContext(device_id_) : pool.getAMDContext(device_id_);
+        worker.submitAndWait([&]
+        {
+            const auto device = GetParam() == "CUDA"
+                ? DeviceId::cuda(device_id_) : DeviceId::rocm(device_id_);
+            auto execution = IDeviceContext::create(device);
+            ASSERT_NE(execution, nullptr);
+            void *const stream = worker.defaultStream();
+            ASSERT_NE(stream, nullptr);
+            const auto free_buffer = [&](void *pointer)
+            {
+                if (pointer)
+                    backend_->free(pointer, device_id_);
+            };
+            const auto allocate = [&](size_t bytes)
+            {
+                return std::unique_ptr<void, decltype(free_buffer)>(
+                    backend_->allocate(bytes, device_id_), free_buffer);
+            };
+            const auto free_event = [&](void *event)
+            {
+                if (event)
+                    backend_->destroyEvent(event, device_id_);
+            };
+            for (int rows : {1, 4, 16})
+            {
+                SCOPED_TRACE(::testing::Message() << GetParam() << " rows=" << rows);
+                const size_t logit_elements = static_cast<size_t>(rows) * vocab;
+                const size_t logit_bytes = logit_elements * sizeof(float);
+                const size_t compact_elements = static_cast<size_t>(rows) * top_k;
+                const int partial_capacity = rows * partial_entries_per_row;
+                std::vector<float> raw(logit_elements);
+                std::vector<int32_t> counts(vocab);
+                std::vector<int32_t> branch(static_cast<size_t>(rows));
+                for (int token = 0; token < vocab; ++token)
+                {
+                    counts[token] = token % 509 == 0 ? token % 5 + 1 : 0;
+                    if (token % 127 == 0)
+                        counts[token] = sampling_math::TokenPenaltyHistory::withPrompt(counts[token]);
+                }
+                counts[11] = sampling_math::TokenPenaltyHistory::withPrompt(0);
+                counts[37] = 2;
+                for (int row = 0; row < rows; ++row)
+                {
+                    branch[row] = 37 + (row / 2) * 53;
+                    for (int token = 0; token < vocab; ++token)
+                        raw[static_cast<size_t>(row) * vocab + token] =
+                            -8.0f + static_cast<float>((token * 19 + row * 71) % 1009) / 113.0f;
+                    raw[static_cast<size_t>(row) * vocab + 37] = 12.0f;
+                    raw[static_cast<size_t>(row) * vocab + 11] = 11.5f;
+                }
+                const MTPGreedyPenaltyPolicy policy{
+                    .presence_penalty = 0.31f, .frequency_penalty = 0.17f,
+                    .repetition_penalty = 1.25f, .first_token_already_in_history = 1, .enabled = 1};
+                auto original = allocate(logit_bytes);
+                auto working = allocate(logit_bytes);
+                auto history = allocate(counts.size() * sizeof(int32_t));
+                auto tokens = allocate(branch.size() * sizeof(int32_t));
+                auto controls = allocate(sizeof(policy));
+                auto active = allocate(sizeof(rows));
+                auto ids = allocate(compact_elements * sizeof(int32_t));
+                auto probabilities = allocate(compact_elements * sizeof(float));
+                auto partial_values = allocate(static_cast<size_t>(partial_capacity) * sizeof(float));
+                auto partial_indices = allocate(static_cast<size_t>(partial_capacity) * sizeof(int32_t));
+                ASSERT_TRUE(original && working && history && tokens && controls && active && ids &&
+                            probabilities && partial_values && partial_indices);
+                std::unique_ptr<void, decltype(free_event)> start(
+                    backend_->createTimingEvent(device_id_), free_event);
+                std::unique_ptr<void, decltype(free_event)> stop(
+                    backend_->createTimingEvent(device_id_), free_event);
+                ASSERT_TRUE(start && stop);
+                std::unique_ptr<IGPUGraphCapture> legacy_graph;
+                std::unique_ptr<IGPUGraphCapture> readonly_graph;
+                // On failure, drain this diagnostic stream before graph/event/
+                // buffer owners unwind. This terminal fence is never timed.
+                const auto drain = [&](void *)
+                {
+                    if (!backend_->synchronizeStream(stream, device_id_))
+                        std::terminate();
+                };
+                std::unique_ptr<void, decltype(drain)> terminal_drain(stream, drain);
+                ASSERT_TRUE(copyHostToDevice(original.get(), raw.data(), logit_bytes, device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(history.get(), counts.data(), counts.size() * sizeof(int32_t), device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(tokens.get(), branch.data(), branch.size() * sizeof(int32_t), device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(controls.get(), &policy, sizeof(policy), device_id_, stream));
+                ASSERT_TRUE(copyHostToDevice(active.get(), &rows, sizeof(rows), device_id_, stream));
+
+                MTPStochasticTargetDistributionStage::Params params;
+                params.device_id = device;
+                params.backend = backend_;
+                params.logits_device = static_cast<const float *>(working.get());
+                params.row_count = rows;
+                params.vocab_size = vocab;
+                params.logits_row_stride = vocab;
+                params.active_rows_device = static_cast<const int32_t *>(active.get());
+                params.apply_penalties = true;
+                params.verifier_input_tokens_device = static_cast<const int32_t *>(tokens.get());
+                params.generated_token_counts_device = static_cast<const int32_t *>(history.get());
+                params.penalty_policy_device = controls.get();
+                params.top_k = top_k;
+                params.top_p = 0.9f;
+                params.temperature = 0.7f;
+                params.target_token_ids_device = static_cast<int32_t *>(ids.get());
+                params.target_probs_device = static_cast<float *>(probabilities.get());
+                params.target_row_stride = top_k;
+                params.topk_partial_values_device = static_cast<float *>(partial_values.get());
+                params.topk_partial_indices_device = static_cast<int32_t *>(partial_indices.get());
+                params.topk_partial_capacity = static_cast<size_t>(partial_capacity);
+                MTPStochasticTargetDistributionStage stage(params);
+                stage.setGPUStream(stream);
+                const auto enqueue = [&](Path path)
+                {
+                    if (path == Path::ReadOnlyCandidates)
+                        return stage.execute(execution.get());
+                    return backend_->enqueueApplyMTPPenaltiesToF32RowsDevice(
+                               working.get(), rows, vocab, vocab, tokens.get(), history.get(),
+                               controls.get(), device_id_, stream, active.get()) &&
+                           backend_->enqueueBuildTopKTopPDistributionsF32Device(
+                               working.get(), rows, vocab, vocab, top_k, 0.9f, 0.7f, device_id_, stream,
+                               ids.get(), top_k, probabilities.get(), partial_values.get(),
+                               partial_indices.get(), partial_capacity, active.get());
+                };
+                const auto reset = [&]
+                {
+                    ASSERT_TRUE(backend_->deviceCopyAsync(
+                        working.get(), original.get(), logit_bytes, device_id_, stream));
+                };
+                const auto capture = [&](Path path, std::unique_ptr<IGPUGraphCapture> &graph,
+                                         std::vector<GPUGraphKernelNodeInfo> &nodes)
+                {
+                    graph = worker.createGraphCapture(stream);
+                    ASSERT_NE(graph, nullptr);
+                    ScopedBackendGraphCapture recording(worker, *graph, "stochastic_history_native_events");
+                    ASSERT_TRUE(recording.begin());
+                    const bool queued = enqueue(path);
+                    recording.finish();
+                    ASSERT_TRUE(queued);
+                    ASSERT_EQ(graph->nodeCount(), path == Path::LegacyTransform ? 3u : 2u);
+                    std::string error;
+                    ASSERT_TRUE(graph->inspectKernelNodes(nodes, &error)) << error;
+                    ASSERT_EQ(nodes.size(), path == Path::LegacyTransform ? 3u : 2u);
+                    for (const auto &node : nodes)
+                    {
+                        ASSERT_TRUE(node.valid());
+                        EXPECT_EQ(node.local_memory_bytes_per_thread, 0u) << node.name;
+                    }
+                    ASSERT_TRUE(graph->instantiate());
+                };
+                std::vector<GPUGraphKernelNodeInfo> legacy_nodes, readonly_nodes;
+                ASSERT_NO_FATAL_FAILURE(capture(Path::LegacyTransform, legacy_graph, legacy_nodes));
+                ASSERT_NO_FATAL_FAILURE(capture(Path::ReadOnlyCandidates, readonly_graph, readonly_nodes));
+                ASSERT_EQ(std::count_if(readonly_nodes.begin(), readonly_nodes.end(), [&](const auto &node)
+                {
+                    return node.grid_x == 64 && node.grid_y == static_cast<uint32_t>(rows) &&
+                           node.block_x == 256 && node.block_y == 1;
+                }), 1) << "Timing requires the original default QFN K40 cooperative geometry";
+
+                std::vector<int32_t> reference_ids(compact_elements), actual_ids(compact_elements);
+                std::vector<float> reference_probs(compact_elements), actual_probs(compact_elements);
+                std::vector<float> observed_raw(logit_elements);
+                const auto read_distribution = [&](std::vector<int32_t> &out_ids, std::vector<float> &out_probs)
+                {
+                    ASSERT_TRUE(copyDeviceToHost(out_ids.data(), ids.get(), compact_elements * sizeof(int32_t), device_id_, stream));
+                    ASSERT_TRUE(copyDeviceToHost(out_probs.data(), probabilities.get(), compact_elements * sizeof(float), device_id_, stream));
+                };
+                ASSERT_NO_FATAL_FAILURE(reset());
+                ASSERT_TRUE(legacy_graph->launch());
+                ASSERT_NO_FATAL_FAILURE(read_distribution(reference_ids, reference_probs));
+                ASSERT_TRUE(copyDeviceToHost(observed_raw.data(), working.get(), logit_bytes, device_id_, stream));
+                ASSERT_NE(std::memcmp(raw.data(), observed_raw.data(), logit_bytes), 0)
+                    << "Reference must actually apply nonneutral history penalties";
+                const auto check_readonly = [&]
+                {
+                    ASSERT_NO_FATAL_FAILURE(reset());
+                    ASSERT_TRUE(readonly_graph->launch());
+                    ASSERT_NO_FATAL_FAILURE(read_distribution(actual_ids, actual_probs));
+                    ASSERT_TRUE(copyDeviceToHost(observed_raw.data(), working.get(), logit_bytes, device_id_, stream));
+                    ASSERT_EQ(std::memcmp(raw.data(), observed_raw.data(), logit_bytes), 0);
+                    ASSERT_EQ(std::memcmp(reference_ids.data(), actual_ids.data(), compact_elements * sizeof(int32_t)), 0);
+                    ASSERT_EQ(std::memcmp(reference_probs.data(), actual_probs.data(), compact_elements * sizeof(float)), 0);
+                };
+                ASSERT_NO_FATAL_FAILURE(check_readonly());
+                for (int warmup = 0; warmup < warmups; ++warmup)
+                {
+                    ASSERT_NO_FATAL_FAILURE(reset());
+                    ASSERT_TRUE(legacy_graph->launch());
+                    ASSERT_NO_FATAL_FAILURE(reset());
+                    ASSERT_TRUE(readonly_graph->launch());
+                }
+                std::array<float, samples> legacy_ms{}, readonly_ms{};
+                const auto measure = [&](IGPUGraphCapture &graph, float &elapsed)
+                {
+                    ASSERT_NO_FATAL_FAILURE(reset());
+                    ASSERT_TRUE(backend_->recordEvent(start.get(), device_id_, stream));
+                    ASSERT_TRUE(graph.launch());
+                    ASSERT_TRUE(backend_->recordEvent(stop.get(), device_id_, stream));
+                    ASSERT_TRUE(backend_->waitForEvent(stop.get(), device_id_));
+                    ASSERT_TRUE(backend_->eventElapsedTimeMs(start.get(), stop.get(), device_id_, &elapsed));
+                    ASSERT_TRUE(std::isfinite(elapsed));
+                    ASSERT_GT(elapsed, 0.0f);
+                };
+                for (size_t sample = 0; sample < samples; ++sample)
+                {
+                    if (sample % 2 == 0)
+                    {
+                        ASSERT_NO_FATAL_FAILURE(measure(*legacy_graph, legacy_ms[sample]));
+                        ASSERT_NO_FATAL_FAILURE(measure(*readonly_graph, readonly_ms[sample]));
+                    }
+                    else
+                    {
+                        ASSERT_NO_FATAL_FAILURE(measure(*readonly_graph, readonly_ms[sample]));
+                        ASSERT_NO_FATAL_FAILURE(measure(*legacy_graph, legacy_ms[sample]));
+                    }
+                }
+                // Reuse both retained executables after the timed repetitions.
+                ASSERT_NO_FATAL_FAILURE(reset());
+                ASSERT_TRUE(legacy_graph->launch());
+                ASSERT_NO_FATAL_FAILURE(read_distribution(actual_ids, actual_probs));
+                ASSERT_EQ(std::memcmp(reference_ids.data(), actual_ids.data(), compact_elements * sizeof(int32_t)), 0);
+                ASSERT_EQ(std::memcmp(reference_probs.data(), actual_probs.data(), compact_elements * sizeof(float)), 0);
+                ASSERT_NO_FATAL_FAILURE(check_readonly());
+                std::vector<int32_t> observed_counts(counts.size()), observed_branch(branch.size());
+                MTPGreedyPenaltyPolicy observed_policy{};
+                int observed_rows = 0;
+                ASSERT_TRUE(copyDeviceToHost(observed_counts.data(), history.get(), counts.size() * sizeof(int32_t), device_id_, stream));
+                ASSERT_TRUE(copyDeviceToHost(observed_branch.data(), tokens.get(), branch.size() * sizeof(int32_t), device_id_, stream));
+                ASSERT_TRUE(copyDeviceToHost(&observed_policy, controls.get(), sizeof(policy), device_id_, stream));
+                ASSERT_TRUE(copyDeviceToHost(&observed_rows, active.get(), sizeof(rows), device_id_, stream));
+                ASSERT_EQ(observed_counts, counts);
+                ASSERT_EQ(observed_branch, branch);
+                ASSERT_EQ(std::memcmp(&observed_policy, &policy, sizeof(policy)), 0);
+                ASSERT_EQ(observed_rows, rows);
+                const auto node_records = [](const auto &nodes)
+                {
+                    auto result = nlohmann::json::array();
+                    for (const auto &node : nodes)
+                        result.push_back({{"name", node.name}, {"name_resolved", node.name_resolved},
+                            {"function_identity", node.function_identity},
+                            {"grid", {node.grid_x, node.grid_y, node.grid_z}},
+                            {"block", {node.block_x, node.block_y, node.block_z}},
+                            {"registers", node.registers_per_thread},
+                            {"static_shared_bytes", node.static_shared_memory_bytes},
+                            {"dynamic_shared_bytes", node.dynamic_shared_memory_bytes},
+                            {"local_bytes_per_thread", node.local_memory_bytes_per_thread},
+                            {"max_active_blocks_per_sm", node.max_active_blocks_per_sm}});
+                    return result;
+                };
+                const auto median = [](auto values)
+                {
+                    std::sort(values.begin(), values.end());
+                    const size_t middle = values.size() / 2;
+                    return 0.5 * (static_cast<double>(values[middle - 1]) + values[middle]);
+                };
+                const double legacy_median = median(legacy_ms);
+                const double readonly_median = median(readonly_ms);
+                const nlohmann::json record{
+                    {"schema", "llaminar.test.stochastic_history_native_events.v1"},
+                    {"backend", GetParam()}, {"device_ordinal", device_id_}, {"rows", rows},
+                    {"physical_rows", rows}, {"active_rows", rows},
+                    {"vocab", vocab}, {"top_k", top_k}, {"top_p", 0.9f}, {"temperature", 0.7f},
+                    {"logit_row_stride", vocab}, {"compact_row_stride", top_k},
+                    {"partial_entries_per_row", partial_entries_per_row}, {"scratch_capacity", partial_capacity},
+                    {"history_policy", {{"presence", policy.presence_penalty}, {"frequency", policy.frequency_penalty},
+                        {"repetition", policy.repetition_penalty}, {"first_in_history", policy.first_token_already_in_history}}},
+                    {"warmups", warmups}, {"samples", samples}, {"operations_per_interval", 1},
+                    {"scope", "captured_preparation_including_native_scheduling"},
+                    {"input_reset", "same_stream_outside_both_event_intervals"},
+                    {"byte_exact_tables", true}, {"readonly_raw_input", true},
+                    {"retained_input_reset_byte_check", true}, {"history_unchanged", true},
+                    {"legacy_nodes", node_records(legacy_nodes)}, {"readonly_nodes", node_records(readonly_nodes)},
+                    {"legacy_elapsed_ms", legacy_ms}, {"readonly_elapsed_ms", readonly_ms},
+                    {"legacy_median_ms", legacy_median}, {"readonly_median_ms", readonly_median},
+                    {"readonly_over_legacy_median", readonly_median / legacy_median}};
+                std::cout << "[StochasticHistoryNativeEvents] " << record.dump() << '\n';
+                RecordProperty("stochastic_history_native_events_rows_" + std::to_string(rows), record.dump());
+            }
+        });
     }
 
     /**
@@ -8957,6 +9989,7 @@ namespace
         constexpr int vocab_size = 248320;
         constexpr float presence_penalty = 0.37f;
         constexpr float frequency_penalty = 0.13f;
+        constexpr float repetition_penalty = 1.1f;
         constexpr int maximum_prior_drafts = 15;
         constexpr int first_condition_token = 19;
 
@@ -9000,8 +10033,14 @@ namespace
                 float penalty = 0.0f;
                 penalty += presence_penalty;
                 penalty += frequency_penalty * static_cast<float>(count);
-                expected[static_cast<size_t>(token)] -= penalty;
+                auto &value = expected[static_cast<size_t>(token)];
+                volatile float scaled = value < 0 ? value * repetition_penalty : value / repetition_penalty;
+                value = scaled - penalty;
             }
+
+            // Prompt-only token is repeated without a generated presence count.
+            counts[127] = sampling_math::TokenPenaltyHistory::withPrompt(0);
+            expected[127] = input[127] < 0 ? input[127] * repetition_penalty : input[127] / repetition_penalty;
 
             void *d_logits = backend_->allocate(
                 input.size() * sizeof(float), device_id_);
@@ -9053,7 +10092,7 @@ namespace
                         frequency_penalty,
                         first_token_already_in_history,
                         device_id_,
-                        stream));
+                        stream, repetition_penalty));
                 ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
 
                 auto capture = ctx.createGraphCapture(stream);
@@ -10255,6 +11294,64 @@ namespace
         freeDevice(d_ptr);
     }
 
+    TEST_P(GPUSamplingTest, TopK_ShortShardClampsAndClearsTailSlots)
+    {
+        // Reproduces the short-shard buffer-reuse witness:
+        // k = 3 on [20, 19, 18, 17] followed by k = 3 on [0] reusing the same
+        // host output buffers must clear tail slots [1..2] to (-inf, -1) rather
+        // than leaving stale (19, 1) / (18, 2) behind.
+        const std::vector<float> wide = {20.0f, 19.0f, 18.0f, 17.0f};
+        const std::vector<float> single = {0.0f};
+        void *d_wide = uploadLogits(wide);
+        void *d_single = uploadLogits(single);
+        ASSERT_NE(d_wide, nullptr);
+        ASSERT_NE(d_single, nullptr);
+
+        constexpr int k = 3;
+        std::vector<float> values(k, 0.0f);
+        std::vector<int> indices(k, -1);
+
+        ASSERT_TRUE(topKF32(d_wide, static_cast<int>(wide.size()),
+                            k, device_id_, values.data(), indices.data()));
+        EXPECT_FLOAT_EQ(values[0], 20.0f);
+        EXPECT_FLOAT_EQ(values[1], 19.0f);
+        EXPECT_FLOAT_EQ(values[2], 18.0f);
+        EXPECT_EQ(indices[0], 0);
+        EXPECT_EQ(indices[1], 1);
+        EXPECT_EQ(indices[2], 2);
+
+        ASSERT_TRUE(topKF32(d_single, static_cast<int>(single.size()),
+                            k, device_id_, values.data(), indices.data()));
+        EXPECT_FLOAT_EQ(values[0], 0.0f);
+        EXPECT_EQ(indices[0], 0);
+        EXPECT_TRUE(std::isinf(values[1]) && values[1] < 0.0f);
+        EXPECT_EQ(indices[1], -1);
+        EXPECT_TRUE(std::isinf(values[2]) && values[2] < 0.0f);
+        EXPECT_EQ(indices[2], -1);
+
+        freeDevice(d_single);
+        freeDevice(d_wide);
+    }
+
+    TEST_P(GPUSamplingTest, TopK_InvalidArgumentsRejected)
+    {
+        void *d_ptr = uploadLogits(standard_logits_);
+        ASSERT_NE(d_ptr, nullptr);
+
+        std::vector<float> values(4, 0.0f);
+        std::vector<int> indices(4, -1);
+        const int n = static_cast<int>(standard_logits_.size());
+
+        EXPECT_FALSE(topKF32(d_ptr, n, 0, device_id_, values.data(), indices.data()));
+        EXPECT_FALSE(topKF32(d_ptr, n, -1, device_id_, values.data(), indices.data()));
+        EXPECT_FALSE(topKF32(d_ptr, n, sampling_math::kMaxTopK + 1,
+                             device_id_, values.data(), indices.data()));
+        EXPECT_FALSE(topKF32(d_ptr, n, 2, device_id_, nullptr, indices.data()));
+        EXPECT_FALSE(topKF32(d_ptr, n, 2, device_id_, values.data(), nullptr));
+
+        freeDevice(d_ptr);
+    }
+
     // =========================================================================
     // REAL-WORLD SCENARIO TESTS
     // =========================================================================
@@ -11148,17 +12245,22 @@ namespace
 
     // Helper: apply CPU penalties in-place (same as Sampler::apply_penalties)
     static void applyCpuPenalties(std::vector<float> &logits,
-                                  const std::vector<LogitPenalty> &penalties)
+                                  const LogitPenaltyBatch &penalties)
     {
         for (const auto &entry : penalties)
-            logits[entry.token_id] -= entry.penalty;
+        {
+            auto &value = logits[entry.token_id];
+            if (penalties.repetitionPenalty() != 1.0f)
+                value = value < 0 ? value * penalties.repetitionPenalty() : value / penalties.repetitionPenalty();
+            value -= entry.penalty;
+        }
     }
 
     // Helper: apply GPU penalties, download result
     static std::vector<float> applyGpuPenalties(
         IBackend *backend, int device_id,
         const std::vector<float> &logits,
-        const std::vector<LogitPenalty> &penalties,
+        const LogitPenaltyBatch &penalties,
         void *stream)
     {
         size_t bytes = logits.size() * sizeof(float);
@@ -11182,7 +12284,7 @@ namespace
             ok = backend->applyLogitPenaltiesF32(
                 d_ptr, token_ids.data(), penalty_vals.data(),
                 static_cast<int>(penalties.size()),
-                static_cast<int>(logits.size()), device_id, stream);
+                static_cast<int>(logits.size()), device_id, stream, penalties.repetitionPenalty());
             EXPECT_TRUE(ok);
         }
 
@@ -11191,6 +12293,155 @@ namespace
                                      stream);
         backend->free(d_ptr, device_id);
         return result;
+    }
+
+    /**
+     * @test One retained graph honors repetition, prompt membership and live row changes.
+     *
+     * The independent oracle separates prompt membership from generated counts.
+     * Exercise positive/negative/zero logits, all verifier widths, carried first
+     * tokens, neutral request reset, sparse prompt admission and poisoned tails.
+     */
+    TEST_P(GPUSamplingTest, RepetitionPenaltyCapturedHistoryAndAllLiveWidths)
+    {
+        constexpr int vocab = 257, capacity = 16, partial_capacity = 4096;
+        auto run = [&](IWorkerGPUContext &ctx)
+        {
+            const auto release = [&](void *p) { if (p) backend_->free(p, device_id_); };
+            const auto allocate = [&](size_t bytes) {
+                return std::unique_ptr<void, decltype(release)>(backend_->allocate(bytes, device_id_), release);
+            };
+            auto data = allocate(capacity * vocab * sizeof(float));
+            auto counts = allocate(vocab * sizeof(int));
+            auto policy = allocate(sizeof(MTPGreedyPenaltyPolicy));
+            auto tokens = allocate(capacity * sizeof(int));
+            auto active = allocate(sizeof(int));
+            auto values = allocate(capacity * sizeof(float));
+            auto indices = allocate(capacity * sizeof(int));
+            auto partial_values = allocate(partial_capacity * sizeof(float));
+            auto partial_indices = allocate(partial_capacity * sizeof(int));
+            ASSERT_TRUE(data && counts && policy && tokens && active && values && indices && partial_values && partial_indices);
+            std::array<int32_t, capacity> branch{};
+            for (int i = 0; i < capacity; ++i) branch[i] = 2 + i % 5;
+            const std::vector<int32_t> prompt = {0, 2, 19, 128, 256};
+            std::vector<float> input(capacity * vocab);
+            for (size_t i = 0; i < input.size(); ++i) input[i] = (static_cast<int>((i * 13) % 79) - 39) / 8.0f;
+            // Seen negative/zero values and unpenalized positive competitors.
+            input[0] = 5.0f; input[1] = 4.875f; input[2] = -2.0f; input[19] = 0.0f;
+            ctx.submitAndWait([&]
+            {
+                void *stream = ctx.defaultStream();
+                ASSERT_TRUE(copyHostToDevice(tokens.get(), branch.data(), sizeof(branch), device_id_, stream));
+                for (bool speculative : {false, true})
+                {
+                    auto graph = ctx.createGraphCapture(stream);
+                    ASSERT_TRUE(graph && graph->beginCapture());
+                    const int rows = speculative ? capacity : 1;
+                    const auto history = speculative
+                        ? GenerationPenaltyHistory::speculative(counts.get(), policy.get(), tokens.get(), active.get())
+                        : GenerationPenaltyHistory::committed(counts.get(), policy.get());
+                    ASSERT_TRUE(backend_->enqueueArgmaxF32RowsWithHistoryDevice(data.get(), rows, vocab,
+                        history, device_id_, stream, values.get(), indices.get(),
+                        partial_values.get(), partial_indices.get(), partial_capacity));
+                    ASSERT_TRUE(backend_->enqueueApplyMTPPenaltiesToF32RowsDevice(data.get(), rows, vocab, vocab,
+                        speculative ? tokens.get() : nullptr, counts.get(), policy.get(), device_id_, stream,
+                        speculative ? active.get() : nullptr));
+                    ASSERT_TRUE(graph->endCapture() && graph->instantiate());
+                    for (float repetition : {1.05f, 1.1f, 0.5f, 2.0f, 1.0f})
+                    for (bool additive : {false, true})
+                    for (bool carried : {false, true})
+                    for (bool prompt_present : {true, false})
+                    {
+                        const float presence = additive ? 0.75f : 0.0f;
+                        const float frequency = additive ? 0.125f : 0.0f;
+                        ASSERT_TRUE(backend_->enqueueConfigureMTPGreedyPenaltyPolicyDevice(policy.get(),
+                            presence, frequency, carried, device_id_, stream, repetition));
+                        for (int live = speculative ? capacity : 1; live >= (speculative ? 0 : 1); --live)
+                        {
+                            SCOPED_TRACE(::testing::Message() << repetition << '/' << additive << '/' << carried
+                                << '/' << prompt_present << '/' << speculative << '/' << live);
+                            std::vector<int32_t> host_counts(vocab, 0);
+                            host_counts[1] = 3; host_counts[2] = carried ? 3 : 2; host_counts[7] = 1;
+                            ASSERT_TRUE(copyHostToDevice(counts.get(), host_counts.data(), vocab * sizeof(int), device_id_, stream));
+                            if (prompt_present)
+                                ASSERT_TRUE(backend_->initializePromptRepetitionHistory(counts.get(), prompt.data(),
+                                    prompt.size(), vocab, device_id_, stream));
+                            ASSERT_TRUE(copyHostToDevice(data.get(), input.data(), input.size() * sizeof(float), device_id_, stream));
+                            ASSERT_TRUE(copyHostToDevice(active.get(), &live, sizeof(live), device_id_, stream));
+                            std::array<int, capacity> poison{};
+                            poison.fill(-77);
+                            ASSERT_TRUE(copyHostToDevice(indices.get(), poison.data(), sizeof(poison), device_id_, stream));
+                            ASSERT_TRUE(graph->launch());
+                            ASSERT_TRUE(backend_->synchronizeStream(stream, device_id_));
+                            std::vector<float> actual(input.size()), expected = input;
+                            std::array<int, capacity> selected{};
+                            ASSERT_TRUE(copyDeviceToHost(actual.data(), data.get(), actual.size() * sizeof(float), device_id_, stream));
+                            ASSERT_TRUE(copyDeviceToHost(selected.data(), indices.get(), sizeof(selected), device_id_, stream));
+                            for (int row = 0; row < live; ++row)
+                            {
+                                for (int token = 0; token < vocab; ++token)
+                                {
+                                    int count = host_counts[token];
+                                    if (speculative)
+                                        for (int prior = carried ? 1 : 0; prior <= row; ++prior) count += branch[prior] == token;
+                                    const bool seen_prompt = prompt_present && std::binary_search(prompt.begin(), prompt.end(), token);
+                                    if (!count && !seen_prompt) continue;
+                                    auto &value = expected[row * vocab + token];
+                                    volatile float scaled = value < 0 ? value * repetition : value / repetition;
+                                    const float penalty = count ? presence + frequency * count : 0.0f;
+                                    value = scaled - penalty;
+                                }
+                                const auto first = expected.begin() + row * vocab;
+                                EXPECT_EQ(selected[row], std::max_element(first, first + vocab) - first);
+                            }
+                            for (int row = live; row < capacity; ++row) EXPECT_EQ(selected[row], -77);
+                            EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+                        }
+                    }
+                }
+                // The packed prompt flag survives ordinary committed output.
+                const std::vector<int32_t> empty(vocab, 0);
+                ASSERT_TRUE(copyHostToDevice(counts.get(), empty.data(), vocab * sizeof(int), device_id_, stream));
+                ASSERT_TRUE(backend_->initializePromptRepetitionHistory(counts.get(), prompt.data(), prompt.size(), vocab, device_id_, stream));
+                ASSERT_TRUE(backend_->enqueueCommitGenerationTokenHistoryDevice(tokens.get(), vocab, counts.get(), device_id_, stream));
+                std::vector<int32_t> observed(vocab);
+                ASSERT_TRUE(copyDeviceToHost(observed.data(), counts.get(), vocab * sizeof(int), device_id_, stream));
+                EXPECT_EQ(sampling_math::TokenPenaltyHistory::generatedCount(observed[2]), 1);
+                EXPECT_TRUE(sampling_math::TokenPenaltyHistory::inPrompt(observed[2]));
+                const int32_t duplicates[] = {2, 2};
+                EXPECT_FALSE(backend_->initializePromptRepetitionHistory(counts.get(), duplicates, 2, vocab, device_id_, stream));
+                EXPECT_FALSE(backend_->initializePromptRepetitionHistory(counts.get(), prompt.data(), prompt.size(), vocab, device_id_, nullptr));
+            });
+        };
+        auto &pool = GPUDeviceContextPool::instance();
+        if (GetParam() == "CUDA") run(pool.getNvidiaContext(device_id_));
+        else run(pool.getAMDContext(device_id_));
+    }
+
+    /** @test Sparse host/device entry points apply the same Qwen repetition law. */
+    TEST_P(GPUSamplingTest, RepetitionPenaltySparseMatchesIndependentOracle)
+    {
+        const std::vector<float> logits = {4.0f, -2.0f, 0.0f, 1.5f, -0.5f, 3.0f};
+        for (float repetition : {0.5f, 1.0f, 1.05f, 1.1f, 2.0f})
+        {
+            Sampler sampler(1);
+            sampler.record_prompt_token(0);
+            for (int token : {1, 1, 2, 3}) sampler.record_token(token);
+            SamplingParams params;
+            params.repetition_penalty = repetition;
+            params.presence_penalty = 0.75f;
+            params.frequency_penalty = 0.125f;
+            const auto batch = sampler.compute_penalty_map(params, logits.size());
+            const int counts[] = {0, 2, 1, 1, 0, 0};
+            std::vector<float> expected = logits;
+            for (int token = 0; token < 4; ++token)
+            {
+                volatile float scaled = logits[token] < 0 ? logits[token] * repetition : logits[token] / repetition;
+                expected[token] = scaled - (counts[token] ? 0.75f + 0.125f * counts[token] : 0.0f);
+            }
+            const auto actual = applyGpuPenalties(backend_, device_id_, logits, batch, stream_);
+            EXPECT_EQ(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), 0);
+        }
     }
 
     TEST_P(GPUSamplingTest, LogitPenaltyDeviceInputsAreGraphCapturable)
@@ -18492,6 +19743,165 @@ namespace
 
         backend_->destroyStream(scheduler_stream, device_id_);
         backend_->free(controller_device, device_id_);
+    }
+
+    /**
+     * @test CUDA and ROCm mapped host dispatch ticket publication matches device ticket bit-for-bit inside captured graphs.
+     */
+    TEST_P(GPUSamplingTest, PublishDeviceGenerationDispatchTicketToMappedHostMatchesDeviceReplay)
+    {
+        using namespace llaminar2::sampling_math;
+
+        ASSERT_TRUE(backend_->supportsMappedHostDispatchTicketPublication())
+            << "Backend " << GetParam()
+            << " must support mapped host dispatch ticket publication";
+
+        constexpr uint64_t session_epoch = 0x1122334455667788ull;
+        constexpr uint64_t workspace_generation = 0x8877665544332211ull;
+
+        void *control_device = backend_->allocate(
+            sizeof(int) * kDeviceGenerationControlCount, device_id_);
+        void *maintenance_due_device =
+            backend_->allocate(sizeof(uint32_t), device_id_);
+        void *ticket_device = backend_->allocate(
+            sizeof(DeviceGenerationDispatchTicket), device_id_);
+        void *mapped_ticket_device_alias = nullptr;
+        void *mapped_ticket_host = backend_->allocateMapped(
+            sizeof(DeviceGenerationDispatchTicket),
+            device_id_,
+            &mapped_ticket_device_alias);
+        ASSERT_NE(control_device, nullptr);
+        ASSERT_NE(maintenance_due_device, nullptr);
+        ASSERT_NE(ticket_device, nullptr);
+        ASSERT_NE(mapped_ticket_host, nullptr);
+        ASSERT_NE(mapped_ticket_device_alias, nullptr);
+
+        std::array<int, kDeviceGenerationControlCount> control{};
+        DeviceGenerationPolicy policy{};
+        policy.mode = DeviceGenerationPolicyMode::Dynamic;
+        policy.initial_depth = 7;
+        policy.minimum_depth = 1;
+        policy.maximum_depth = DeviceGenerationPolicy::kMaximumSupportedDraftDepth;
+        ASSERT_TRUE(policy.valid());
+        ASSERT_TRUE(initialize_device_generation_control(
+            /*max_new_tokens=*/64,
+            /*response_capacity=*/64,
+            policy,
+            control.data()));
+
+        ASSERT_TRUE(copyHostToDevice(
+            control_device,
+            control.data(),
+            sizeof(control),
+            device_id_,
+            stream_));
+        ASSERT_TRUE(backend_->enqueueInitializeDeviceGenerationDispatchTicket(
+            session_epoch,
+            workspace_generation,
+            control_device,
+            kDeviceGenerationControlCount,
+            /*request_count=*/1,
+            ticket_device,
+            device_id_,
+            stream_));
+        ASSERT_TRUE(backend_->synchronizeStream(stream_, device_id_));
+
+        const DeviceId device =
+            GetParam() == "CUDA" ? DeviceId::cuda(device_id_)
+                                 : DeviceId::rocm(device_id_);
+        auto &context = GPUDeviceContextPool::instance().getContext(device);
+        auto publication = context.createGraphCapture(stream_);
+        ASSERT_NE(publication, nullptr);
+        ASSERT_TRUE(publication->beginCapture());
+        ASSERT_TRUE(backend_->enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+            control_device,
+            kDeviceGenerationControlCount,
+            /*request_count=*/1,
+            maintenance_due_device,
+            ticket_device,
+            mapped_ticket_device_alias,
+            device_id_,
+            stream_));
+        ASSERT_TRUE(publication->endCapture());
+        ASSERT_TRUE(publication->instantiate());
+
+        void *const replay_stream = backend_->createStream(device_id_);
+        ASSERT_NE(replay_stream, nullptr);
+        void *const ready_event = backend_->createEvent(device_id_);
+        ASSERT_NE(ready_event, nullptr);
+
+        struct ReplayStep
+        {
+            int tx_count;
+            int response_tokens;
+            int draft_depth;
+            int complete;
+            uint32_t maintenance_due;
+        };
+        const std::array<ReplayStep, 3> steps = {{
+            {.tx_count = 4, .response_tokens = 11, .draft_depth = 7, .complete = 0, .maintenance_due = 0u},
+            {.tx_count = 12, .response_tokens = 37, .draft_depth = 15, .complete = 0, .maintenance_due = 1u},
+            {.tx_count = 19, .response_tokens = 64, .draft_depth = 0, .complete = 1, .maintenance_due = 0u},
+        }};
+
+        for (const auto &step : steps)
+        {
+            std::memset(mapped_ticket_host, 0xA5, sizeof(DeviceGenerationDispatchTicket));
+            control[kDeviceGenerationControlTransactionCount] = step.tx_count;
+            control[kDeviceGenerationControlResponseTokenCount] = step.response_tokens;
+            control[kDeviceGenerationControlCurrentDraftDepth] = step.draft_depth;
+            control[kDeviceGenerationControlActiveVerifierRowCount] = step.draft_depth + 1;
+            control[kDeviceGenerationControlRequestComplete] = step.complete;
+
+            ASSERT_TRUE(copyHostToDevice(
+                control_device,
+                control.data(),
+                sizeof(control),
+                device_id_,
+                replay_stream));
+            ASSERT_TRUE(copyHostToDevice(
+                maintenance_due_device,
+                &step.maintenance_due,
+                sizeof(step.maintenance_due),
+                device_id_,
+                replay_stream));
+            ASSERT_TRUE(publication->launchOnStream(replay_stream));
+            ASSERT_TRUE(backend_->recordEvent(ready_event, device_id_, replay_stream));
+            ASSERT_TRUE(backend_->waitForEvent(ready_event, device_id_));
+
+            DeviceGenerationDispatchTicket mapped_observed{};
+            std::memcpy(
+                &mapped_observed,
+                mapped_ticket_host,
+                sizeof(mapped_observed));
+
+            DeviceGenerationDispatchTicket device_observed{};
+            ASSERT_TRUE(copyDeviceToHost(
+                &device_observed,
+                ticket_device,
+                sizeof(device_observed),
+                device_id_,
+                replay_stream));
+
+            EXPECT_EQ(
+                std::memcmp(&mapped_observed, &device_observed, sizeof(DeviceGenerationDispatchTicket)),
+                0)
+                << "Mapped host ticket must match device ticket bit-for-bit on " << GetParam();
+            EXPECT_TRUE(mapped_observed.matchesLifecycle(session_epoch, workspace_generation));
+            EXPECT_EQ(mapped_observed.transaction_count, step.tx_count);
+            EXPECT_EQ(mapped_observed.committed_output_tokens, step.response_tokens);
+            EXPECT_EQ(mapped_observed.next_draft_depth, step.draft_depth);
+            EXPECT_EQ(mapped_observed.complete, step.complete);
+            EXPECT_EQ(mapped_observed.maintenance_due, static_cast<int>(step.maintenance_due));
+            EXPECT_EQ(mapped_observed.healthy, 1);
+        }
+
+        backend_->destroyEvent(ready_event, device_id_);
+        backend_->destroyStream(replay_stream, device_id_);
+        backend_->freeMapped(mapped_ticket_host, device_id_);
+        backend_->free(ticket_device, device_id_);
+        backend_->free(maintenance_due_device, device_id_);
+        backend_->free(control_device, device_id_);
     }
 
 } // anonymous namespace

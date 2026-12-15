@@ -9,6 +9,7 @@
  */
 
 #pragma once
+#include "execution/mtp/MTPShiftedCacheOrigin.h"
 
 #include "../IBackend.h"
 #include <memory>
@@ -40,6 +41,12 @@ namespace llaminar2
     class ROCmBackend : public IBackend
     {
     public:
+        /** @copydoc IBackend::validateNativeCountedAllGatherFrame */
+        bool validateNativeCountedAllGatherFrame(void *memory, std::size_t degree,
+            ncclLlaminarCompletionAuthority original, int device_id, void *stream) override;
+        /** @copydoc IBackend::enqueueNativeCountedAllGatherFrame */
+        bool enqueueNativeCountedAllGatherFrame(void *memory, std::size_t degree,
+            std::uint64_t table, std::uint64_t admission, NativeCountedAllGatherPreparation preparation, int device_id, void *stream, unsigned long long *outgoing) override;
         ROCmBackend();
         ~ROCmBackend() override;
 
@@ -88,6 +95,53 @@ namespace llaminar2
             void *partial_idxs = nullptr,
             int partial_capacity = 0,
             int output_stride = 1) override;
+        bool enqueueArgmaxF32RowsShardLocalToPairsDevice(
+            const void *local_logits_device,
+            int rows,
+            int local_cols,
+            int vocab_offset,
+            const void *verifier_input_tokens_device,
+            const void *generated_token_counts_device,
+            const void *penalty_policy_device,
+            const void *active_rows_device,
+            void *out_pairs_device,
+            void *partial_vals,
+            void *partial_idxs,
+            int partial_capacity,
+            int device_id,
+            void *stream) override;
+        bool enqueuePackShardTop2ConfidenceFromPartialsDevice(
+            void *pairs_output_device,
+            const void *partial_vals_device,
+            const void *partial_idxs_device,
+            int scan_count,
+            int vocab_offset,
+            bool indices_are_local,
+            int device_id,
+            void *stream) override;
+        bool enqueueFinalizeShardArgmaxPublishMTPChainDevice(
+            const void *gathered_pairs_device,
+            int participants,
+            void *out_value_device,
+            void *out_index_device,
+            void *chain_condition_token_device,
+            void *chain_position_id_device,
+            int chain_position_increment,
+            int device_id,
+            void *stream,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0,
+            int pair_stride = 2) override;
+        bool enqueueFinalizeShardArgmaxRowsDevice(
+            const void *gathered_pairs_device,
+            int rows,
+            int participants,
+            const void *active_rows_device,
+            void *out_values_device,
+            void *out_indices_device,
+            int device_id,
+            void *stream,
+            int output_stride = 1) override;
         bool enqueueArgmaxF32BatchedRowsAndPublishMTPChainDevice(
             const void *data_device,
             int rows,
@@ -102,7 +156,9 @@ namespace llaminar2
             void *partial_vals,
             void *partial_idxs,
             int partial_capacity,
-            int output_stride = 1) override;
+            int output_stride = 1,
+            void *generation_control_device = nullptr,
+            int draft_slot = 0) override;
         bool enqueueRetainMTPFirstTransactionDraftBoundaryDevice(
             const void *data_words_device,
             int word_count,
@@ -121,7 +177,7 @@ namespace llaminar2
             float frequency_penalty,
             bool first_token_already_in_history,
             int device_id,
-            void *stream) override;
+            void *stream, float repetition_penalty = 1.0f) override;
         bool enqueueArgmaxF32RowsWithHistoryDevice(
             const void *data_device,
             int rows,
@@ -173,6 +229,17 @@ namespace llaminar2
             void *generated_token_counts_device,
             int device_id,
             void *stream) override;
+        /** @copydoc IBackend::enqueueNativePipelineByteFrame */
+        bool enqueueNativePipelineByteFrame(const NativePipelineByteInvocation &invocation,
+            NativePipelineByteOperation operation, int device_id, void *stream) override;
+        /** @copydoc IBackend::enqueueCommitMTPDirectTokenHistoryDevice */
+        bool enqueueCommitMTPDirectTokenHistoryDevice(
+            const void *token_device,
+            int vocab_size,
+            void *generated_token_counts_device,
+            void *penalty_policy_device,
+            int device_id,
+            void *stream) override;
 
         // GPU-side top-k selection for sampling
         bool topKF32(const void *data_device, int n, int k, int device_id,
@@ -217,6 +284,24 @@ namespace llaminar2
             void *scratch_indices_device = nullptr,
             int scratch_capacity = 0,
             const void *active_rows_device = nullptr) override;
+        /** @copydoc IBackend::enqueueBuildTopKTopPDistributionsF32WithHistoryDevice */
+        bool enqueueBuildTopKTopPDistributionsF32WithHistoryDevice(
+            const void *data_device,
+            int row_count,
+            int n,
+            int row_stride,
+            int top_k,
+            float top_p,
+            float temperature,
+            int device_id,
+            void *stream,
+            void *out_token_ids_device,
+            int out_stride,
+            void *out_probs_device,
+            void *scratch_values_device,
+            void *scratch_indices_device,
+            int scratch_capacity,
+            const GenerationPenaltyHistory &history) override;
         bool enqueueBuildTopKTopPProcessedLogitsF32Device(
             const void *data_device,
             int row_count,
@@ -386,7 +471,9 @@ namespace llaminar2
             int inverse_sample_first_logical_position = 0,
             int inverse_sample_vocab_size = 0,
             const void *threshold_base_position_device = nullptr,
-            int threshold_position_offset = 0) override;
+            int threshold_position_offset = 0,
+            const int *generation_control_device = nullptr,
+            const uint64_t *threshold_seed_device = nullptr) override;
         bool enqueueSpeculativeVerifyProcessedLogitsF32DeviceThresholdsBatchDeviceTokens(
             const void *target_logits_device,
             const void *draft_logits_device,
@@ -525,7 +612,8 @@ namespace llaminar2
             void *sampled_target_tokens_device,
             void *out_tokens_device,
             void *out_meta_device,
-            void *first_transaction_diagnostic_device = nullptr) override;
+            void *first_transaction_diagnostic_device = nullptr,
+            const uint64_t *threshold_seed_device = nullptr) override;
         bool enqueueSummarizeGreedySpeculativeVerifyBatch(
             const void *verify_tokens_device,
             const void *draft_tokens_device,
@@ -606,7 +694,8 @@ namespace llaminar2
             int control_stride,
             void *control_device,
             int device_id,
-            void *stream) override;
+            void *stream,
+            const sampling_math::DeviceGenerationInitialization &initialization = {}) override;
         /** @copydoc IBackend::enqueuePublishOrdinaryGenerationSample */
         bool enqueuePublishOrdinaryGenerationSample(
             const sampling_math::OrdinaryGenerationPublication &publication,
@@ -620,12 +709,67 @@ namespace llaminar2
             void *dispatch_tickets_device,
             int device_id,
             void *stream) override;
+        bool enqueueInitializeDeviceGenerationDispatchTicketWithSuffix(
+            uint64_t session_epoch,
+            uint64_t workspace_generation,
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            int device_id,
+            void *stream) override;
+        [[nodiscard]] bool supportsMappedHostDispatchTicketPublication() const noexcept override
+        {
+            return true;
+        }
+        bool enqueuePublishDeviceGenerationDispatchTicketsToMappedHost(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream) override;
+        bool enqueuePublishDeviceGenerationDispatchTicketsWithSuffix(
+            void *control_device,
+            int control_stride,
+            int request_count,
+            const void *maintenance_due_device,
+            const void *next_suffix_active_device,
+            void *dispatch_tickets_device,
+            void *mapped_host_tickets_device,
+            int device_id,
+            void *stream) override;
         bool enqueuePublishDeviceGenerationDispatchTickets(
             void *control_device,
             int control_stride,
             int request_count,
             const void *maintenance_due_device,
             void *dispatch_tickets_device,
+            int device_id,
+            void *stream) override;
+        bool enqueueInitializePromptSuffixAfterAdmission(
+            void *sam_base_device,
+            const void *first_condition_token_device,
+            const void *generation_control_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
+            bool append_first_condition_token,
+            bool is_continue_response,
+            bool allow_initial_probe,
+            int initial_draft_depth,
+            int device_id,
+            void *stream) override;
+        bool enqueueCommitAndProbePromptSuffix(
+            void *sam_base_device,
+            const void *response_tokens_device,
+            int response_token_capacity,
+            const void *generation_control_device,
+            const void *outcome_meta_device,
+            void *draft_tokens_device,
+            int draft_token_capacity,
             int device_id,
             void *stream) override;
         bool enqueuePublishMoECurrentBatchLLEPEvidenceToGenerationControl(
@@ -646,6 +790,7 @@ namespace llaminar2
             void *decode_boundary_advanced_device,
             int device_id,
             void *stream) override;
+        /** @copydoc IBackend::enqueueCommitDeviceGenerationAndDeriveSpeculativePublicationMetadata */
         bool enqueueCommitDeviceGenerationAndDeriveSpeculativePublicationMetadata(
             const void *output_tokens_device,
             int output_token_stride,
@@ -672,7 +817,8 @@ namespace llaminar2
             void *out_next_verifier_condition_tokens_device = nullptr,
             const void *verifier_input_tokens_device = nullptr,
             int verifier_input_token_stride = 0,
-            void *out_committed_verifier_identity_device = nullptr) override;
+            void *out_committed_verifier_identity_device = nullptr,
+            sampling_math::MTPDepthTransactionTrace *depth_transaction_trace_device = nullptr) override;
         bool enqueueDeriveSpeculativePublicationMetadata(
             const void *meta_device,
             int meta_stride,
@@ -702,7 +848,8 @@ namespace llaminar2
             void *stream,
             void *out_target_cached_tokens_device,
             void *out_accepted_state_counts_device,
-            void *out_ok_device) override;
+            void *out_ok_device,
+            MTPShiftedCacheOrigin origin=MTPShiftedCacheOrigin::SuccessorPairsOnly) override;
         bool enqueuePrepareSpeculativeShiftedKVTokens(
             const void *meta_device,
             int meta_stride,
@@ -769,16 +916,30 @@ namespace llaminar2
         bool prepareLogitPenaltyWorkspace(
             int vocab_size,
             int device_id) override;
+        /**
+         * @brief Admit immutable prompt membership into the device-owned token history.
+         * @param counts_device Persistent packed history row, already reset on its producer.
+         * @param unique_tokens Sorted unique host token IDs; only this live extent is transferred.
+         * @param token_count Number of unique prompt tokens.
+         * @param vocab_size Logical vocabulary size and preallocated sparse workspace bound.
+         * @param device_id Owning GPU ordinal.
+         * @param stream Exact non-null admission stream; no capture or synchronization.
+         * @return Whether the complete copy, transform and reuse publication were enqueued.
+         */
+        bool initializePromptRepetitionHistory(
+            void *counts_device, const int32_t *unique_tokens, int token_count,
+            int vocab_size, int device_id, void *stream) override;
+
         bool applyLogitPenaltiesF32(void *logits_device,
                                     const int *token_ids_host,
                                     const float *penalties_host,
                                     int num_penalties, int vocab_size,
-                                    int device_id, void *stream) override;
+                                    int device_id, void *stream, float repetition_penalty = 1.0f) override;
         bool enqueueLogitPenaltiesF32Device(void *logits_device,
                                             const void *token_ids_device,
                                             const void *penalties_device,
                                             int num_penalties, int vocab_size,
-                                            int device_id, void *stream) override;
+                                            int device_id, void *stream, float repetition_penalty = 1.0f) override;
 
         // Event operations (fine-grained synchronization)
         void *createEvent(int device_id) override;
@@ -796,7 +957,18 @@ namespace llaminar2
 
         // Memory allocation operations
         void *allocate(size_t bytes, int device_id) override;
+        /** @copydoc IBackend::allocatePeerCoherent */
+        void *allocatePeerCoherent(size_t bytes, int device_id) override;
+
         void free(void *ptr, int device_id) override;
+    private:
+        /** @brief Shared canonical allocation path supporting standard or uncached peer-coherent VRAM. */
+        void *allocateWithCoherence(size_t bytes, int device_id, bool peer_coherent);
+    public:
+
+        /** @copydoc IBackend::retainNativeAllocation */
+        NativeAllocationCaptureLease retainNativeAllocation(
+            const void* pointer, size_t bytes, int device_id) override;
         bool memset(void *ptr, int value, size_t bytes, int device_id, void *stream) override;
         bool enqueuePreparePrefillChunkView(
             const void *request_token_ids_device,
@@ -806,6 +978,7 @@ namespace llaminar2
             int request_row_capacity,
             int bucket_seq_len,
             int pad_token_id,
+            bool require_exact_rows,
             int device_id,
             void *stream,
             void *out_token_ids_device,
@@ -935,9 +1108,21 @@ namespace llaminar2
         bool prepareMappedHostCopyKernels(int device_id) override;
         /** @copydoc IBackend::prepareCapturedTransferChannelKernels */
         bool prepareCapturedTransferChannelKernels(int device_id, int timeout_ms, std::uint64_t *timeout_ticks) override;
-        /** @copydoc IBackend::enqueueCapturedTransferChannelBoundary */
-        bool enqueueCapturedTransferChannelBoundary(const CapturedTransferChannelDeviceBinding &binding,
-            CapturedTransferBoundaryOperation operation, int device_id, void *stream) override;
+        /** @copydoc IBackend::enqueueCapturedTransferChannelBatch */
+        bool enqueueCapturedTransferChannelBatch(const CapturedTransferChannelBatch &batch,
+            int device_id, void *stream) override;
+
+        /** @copydoc IBackend::enqueueCapturedTransferChannelPacked */
+        bool enqueueCapturedTransferChannelPacked(const CapturedTransferPackedMessage &packet,
+            int device_id, void *stream) override;
+
+        /** @copydoc IBackend::enqueuePipelineActivationFanoutValidation */
+        bool enqueuePipelineActivationFanoutValidation(const PipelineActivationFanoutValidation &binding,
+            int device_id, void *stream) override;
+
+        /** @copydoc IBackend::enqueueCapturedTransferChannel */
+        bool enqueueCapturedTransferChannel(const CapturedTransferChannelDeviceBinding &binding,
+            void *destination, const void *source, int device_id, void *stream) override;
 
         /** @copydoc IBackend::enqueueBackgroundMappedCopyOnStream */
         bool enqueueBackgroundMappedCopyOnStream(
@@ -950,6 +1135,14 @@ namespace llaminar2
             void *dst,
             const void *src,
             size_t bytes,
+            int device_id,
+            void *stream) override;
+        /** @copydoc IBackend::copyDeviceVisibleRegionsAndPublishByKernelOnStream */
+        bool copyDeviceVisibleRegionsAndPublishByKernelOnStream(
+            const MappedHostCopySegment *segments,
+            size_t segment_count,
+            uint64_t *publication_signal,
+            uint64_t publication_value,
             int device_id,
             void *stream) override;
         /** @copydoc IBackend::enqueueMappedTransferProgressClaims */

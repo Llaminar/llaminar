@@ -10,13 +10,27 @@
  *
  * The actual RankOrchestrator is exercised with injected participant runners,
  * including prefix admission/restore, MTP, and collective ownership contracts.
+ * Snapshot regressions check producer-owned column partitions and complete
+ * publications independently of a model schema's default partial-sum layout.
+ * Main host output capacity is checked independently of context length; the
+ * all-position verifier owns a separate, explicitly requested output surface.
+ * Explicit query-KV regressions use real passive DGO graph configuration and
+ * retained mock publications to verify original-head subset assembly for1..8.
+ * Resident-condition regressions also prove that diagnostic host logits belong
+ * to the completed forward, while device-only execution performs no gather.
+ * Global pipeline completion replay proves failed native family construction
+ * or stage ownership cannot publish the shared model gate or release sources.
  */
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "../../../SourceShardReader.h"
 #include "execution/local_execution/orchestrators/IInferenceRunner.h"
 #include "execution/local_execution/orchestrators/RankOrchestrator.h"
 #include "execution/debug/TPSnapshot.h"
+#include "execution/local_execution/orchestrators/DeviceGraphOrchestrator.h"
+#include "models/qwen/QwenStandardGraph.h"
+#include "execution/config/KVHeadConsumerGeometry.h"
 #include "execution/moe/MoEOverlayInferenceTransactionService.h"
 #include "execution/moe/MoERoutedExpertPlacementPlan.h"
 #include "execution/mtp/MTPSpecStateContract.h"
@@ -25,6 +39,8 @@
 #include "config/OrchestrationConfig.h"
 #include "tensors/Tensors.h"
 #include "loaders/PreparedWeightStore.h"
+#include "execution/runner/PreparedPipelineGraphMaterialization.h"
+#include "mocks/MockModelLoader.h"
 #include "utils/DebugEnv.h"
 #include "mocks/MockModelContext.h"
 #include "utils/TestTensorFactory.h"
@@ -37,16 +53,35 @@
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
+#include <set>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 #include <memory>
 #include <stdexcept>
 #include <utility>
+#include <type_traits>
 
 using namespace llaminar2;
+
+/** @test Native rank addresses stay stable while unique ownership remains transferable. */
+TEST(RankOrchestratorOwnershipContract, NativeOwnerHasStableAddress)
+{
+    static_assert(!std::is_copy_constructible_v<RankOrchestrator>);
+    static_assert(!std::is_copy_assignable_v<RankOrchestrator>);
+    static_assert(!std::is_move_constructible_v<RankOrchestrator>);
+    static_assert(!std::is_move_assignable_v<RankOrchestrator>);
+    static_assert(std::is_move_constructible_v<std::unique_ptr<RankOrchestrator>>);
+    static_assert(std::is_move_assignable_v<std::unique_ptr<RankOrchestrator>>);
+    EXPECT_FALSE(std::is_move_constructible_v<RankOrchestrator>);
+    EXPECT_FALSE(std::is_move_assignable_v<RankOrchestrator>);
+    EXPECT_TRUE(std::is_move_constructible_v<std::unique_ptr<RankOrchestrator>>);
+    EXPECT_TRUE(std::is_move_assignable_v<std::unique_ptr<RankOrchestrator>>);
+}
 
 struct ForwardMTPRendezvous
 {
@@ -105,12 +140,7 @@ struct DeviceMoETicketProtocolProbe
  */
 std::string readSourceFileForRankOrchestratorTest(const std::string &path)
 {
-    std::ifstream input(path);
-    if (!input.good())
-        return {};
-    std::ostringstream buffer;
-    buffer << input.rdbuf();
-    return buffer.str();
+    return llaminar2::test_support::readSourceFileOrFamily(path);
 }
 
 // =============================================================================
@@ -179,9 +209,11 @@ public:
         snapshot.architecture = config_.architecture;
         snapshot.execution_path = "mock-device-graph";
         snapshot.primary_device = device_id_;
+        snapshot.moe_runtime_movement_epoch = PrefixMovementEpochSnapshot::leaf(moe_placement_epoch_);
         snapshot.current_position = *prefix_probe_position_override_;
         snapshot.positions = {*prefix_probe_position_override_};
         snapshot.sequence_lengths = {*prefix_probe_position_override_};
+        snapshot.mtp_observed_verifier_condition_token = prefix_probe_verifier_condition_token_;
         snapshot.mtp_observed_verifier_draft_tokens =
             prefix_probe_verifier_draft_tokens_;
         if (!prefix_probe_verifier_draft_tokens_.empty())
@@ -280,7 +312,7 @@ public:
         return supports_device_resident_mtp_spec_state_publication_;
     }
 
-    bool usesMirroredMTPHeadForVerifier() const override
+    bool publishesFullVocabularyMTPLogits() const override
     {
         return uses_mirrored_localtp_mtp_head_for_verifier_;
     }
@@ -1196,7 +1228,7 @@ public:
     }
 
     bool applyPenaltiesOnDevice(
-        const std::vector<LogitPenalty> &penalties,
+        const LogitPenaltyBatch &penalties,
         int vocab_size) override
     {
         ++apply_penalties_on_device_calls_;
@@ -1206,7 +1238,7 @@ public:
     }
 
     bool applyPenaltiesToMTPLogitsOnDevice(
-        const std::vector<LogitPenalty> &penalties,
+        const LogitPenaltyBatch &penalties,
         int vocab_size) override
     {
         ++apply_penalties_to_mtp_logits_calls_;
@@ -1217,7 +1249,7 @@ public:
 
     bool applyPenaltiesToAllPositionLogitsOnDeviceRow(
         int row,
-        const std::vector<LogitPenalty> &penalties,
+        const LogitPenaltyBatch &penalties,
         int vocab_size) override
     {
         ++apply_penalties_to_all_position_row_calls_;
@@ -1405,7 +1437,7 @@ public:
                 &resident_outcome_ready_event_token_,
                 [](void *) {});
         out_handle->sampling_mode = DeviceGenerationSamplingMode::Greedy;
-        out_handle->mirrored_local_tp_locally_complete =
+        out_handle->local_tp_participant_complete =
             uses_mirrored_localtp_mtp_head_for_verifier_;
         attachMockResidentMTPTransaction(out_handle, /*request_count=*/1);
         return out_handle->valid();
@@ -1890,7 +1922,7 @@ public:
                 &resident_outcome_ready_event_token_,
                 [](void *) {});
         out_handle->sampling_mode = DeviceGenerationSamplingMode::Stochastic;
-        out_handle->mirrored_local_tp_locally_complete =
+        out_handle->local_tp_participant_complete =
             uses_mirrored_localtp_mtp_head_for_verifier_;
         attachMockResidentMTPTransaction(out_handle, request_count);
         return out_handle->valid();
@@ -2055,6 +2087,19 @@ public:
         ++prefix_lookup_calls_;
         prefix_lookup_tokens_ = tokens;
         return prefix_lookup_result_;
+    }
+
+    /** @brief Retain the participant identity received by early archive preparation. */
+    bool preparePrefixHarvest(
+        const PrefixLookupResult &admission,
+        const std::vector<int32_t> &tokens,
+        const PrefixHarvestSchedule &schedule) override
+    {
+        prepared_prefix_fingerprint_ = admission.fingerprint_key;
+        prepared_prefix_tokens_ = tokens;
+        prepared_prefix_checkpoints_ = schedule.reusableCheckpoints();
+        prepared_prefix_block_count_ = admission.blocks.size();
+        return true;
     }
 
     bool populatePrefix(const PrefixLookupResult &hit, int seq_idx = 0) override
@@ -2317,6 +2362,14 @@ public:
     void set_prefix_probe_verifier_draft_tokens(std::vector<int32_t> tokens)
     {
         prefix_probe_verifier_draft_tokens_ = std::move(tokens);
+        prefix_probe_verifier_condition_token_ = prefix_probe_verifier_draft_tokens_.empty()
+            ? std::nullopt : std::optional<int32_t>{17};
+    }
+    /** @brief Override the observed condition for malformed/mirrored trace tests.
+     * @param token Recorded condition or absence for an incomplete observation. */
+    void set_prefix_probe_verifier_condition(std::optional<int32_t> token)
+    {
+        prefix_probe_verifier_condition_token_ = token;
     }
     /**
      * @brief Seed the mock's device-owned pre-verifier sequence position.
@@ -2368,6 +2421,14 @@ public:
     }
     const std::vector<int> &terminal_restored_tokens() const { return terminal_restored_tokens_; }
     const std::vector<int32_t> &prefix_lookup_tokens() const { return prefix_lookup_tokens_; }
+    /** @return Child-owned identity authenticated by early archive preparation. */
+    uint64_t prepared_prefix_fingerprint() const { return prepared_prefix_fingerprint_; }
+    /** @return Prompt payload received by the prepared child, excluding padding. */
+    const std::vector<int32_t> &prepared_prefix_tokens() const { return prepared_prefix_tokens_; }
+    /** @return The coordinated recurrent boundary forwarded without recomputation. */
+    std::vector<int> prepared_prefix_checkpoints() const { return prepared_prefix_checkpoints_; }
+    /** @return Archive owners forwarded after the restoration frontier. */
+    size_t prepared_prefix_block_count() const { return prepared_prefix_block_count_; }
     const std::vector<int32_t> &harvested_prefix_tokens() const { return harvested_prefix_tokens_; }
     int harvested_prompt_token_count() const { return harvested_prompt_token_count_; }
     size_t forward_mtp_call_count() const { return forward_mtp_calls_.load(std::memory_order_relaxed); }
@@ -2750,6 +2811,10 @@ private:
     std::shared_ptr<MTPPublicationRendezvous> mtp_publication_rendezvous_;
     std::shared_ptr<ChainedMTPRendezvous> chained_mtp_rendezvous_;
     PrefixLookupResult prefix_lookup_result_;
+    uint64_t prepared_prefix_fingerprint_ = 0u;
+    std::vector<int32_t> prepared_prefix_tokens_;
+    std::vector<int> prepared_prefix_checkpoints_;
+    size_t prepared_prefix_block_count_ = 0u;
     DeviceId device_id_ = DeviceId::cpu();
     DeviceMoERebalanceMaintenanceExecutionPolicy device_moe_ticket_policy_ =
         DeviceMoERebalanceMaintenanceExecutionPolicy::Inactive;
@@ -2768,6 +2833,7 @@ private:
     std::optional<int> prefix_probe_position_override_;
     mutable PrefixProbeCapturePolicy observed_prefix_probe_policy_;
     std::vector<int32_t> prefix_probe_verifier_draft_tokens_;
+    std::optional<int32_t> prefix_probe_verifier_condition_token_;
     bool prefix_populate_ok_ = true;
     bool prefix_harvest_ok_ = true;
     bool prefix_terminal_restore_ok_ = true;
@@ -3572,6 +3638,105 @@ struct HostedTicketObservationRendezvous
     std::mutex mutex;
     std::condition_variable cv;
 };
+
+/** @brief Closed host rendezvous for actual Rank admission fan-out, without native permits. */
+struct RankAdmissionFanoutReplay final
+{
+    explicit RankAdmissionFanoutReplay(int participants) : expected(participants) {}
+    int expected;
+    int arrived=0;
+    std::atomic<int> completed{0};
+    std::mutex mutex;
+    std::condition_variable ready;
+    /** @return True only when every original callback has entered before any can finish. */
+    bool enter()
+    {
+        std::unique_lock lock(mutex);
+        ++arrived;
+        ready.notify_all();
+        return ready.wait_for(lock,std::chrono::seconds(2),[&]{return arrived==expected;});
+    }
+};
+
+/** @brief Existing runner spy exercising only the original Rank host admission boundary. */
+class RankAdmissionFanoutParticipant final : public MockDeviceGraphOrchestrator
+{
+public:
+    enum class Result {Success,Reject,Throw};
+    /** @brief Retain the same closed host callback rendezvous and one authored result. */
+    RankAdmissionFanoutParticipant(std::shared_ptr<RankAdmissionFanoutReplay> replay,Result result)
+        :replay_(std::move(replay)),result_(result){}
+    /** @brief Model a peer setup enqueue that cannot complete before all peers enter.
+     * @param request The unchanged production admission request.
+     * @return Authored success/rejection after every callback has entered.
+     * @throws std::runtime_error For the deliberate originating participant failure.
+     */
+    bool beginDeviceResidentGeneration(const DeviceGenerationAdmissionRequest& request)override
+    {
+        const bool all_entered=request.valid() && replay_->enter();
+        ++replay_->completed;
+        if(!all_entered)return false;
+        if(result_==Result::Throw)throw std::runtime_error("original admission enqueue failed");
+        return result_==Result::Success;
+    }
+private:
+    std::shared_ptr<RankAdmissionFanoutReplay> replay_;
+    Result result_;
+};
+
+/** @test Full-prefix-hit admission fans out ordinary and fixed1 without relying on earlier main-forward callbacks. */
+TEST(Test__RankOrchestratorDeviceGeneration, AdmissionEntersAllOriginalParticipantsBeforeJoiningReplay)
+{
+    for(const auto backend:{DeviceType::CUDA,DeviceType::ROCm})
+        for(const int count:{1,2,4,8})
+            for(const bool speculative:{false,true})
+                for(int replay=0;replay<20;++replay) {
+                    SCOPED_TRACE(::testing::Message()<<"backend="<<int(backend)<<" count="<<count<<" speculative="<<speculative<<" replay="<<replay);
+                    auto shared=std::make_shared<RankAdmissionFanoutReplay>(count);
+                    std::vector<std::unique_ptr<IInferenceRunner>> runners;
+                    for(int i=0;i<count;++i) {
+                        auto runner=std::make_unique<RankAdmissionFanoutParticipant>(shared,RankAdmissionFanoutParticipant::Result::Success);
+                        runner->set_primary_device_id(DeviceId{backend,i});
+                        runners.push_back(std::move(runner));
+                    }
+                    auto rank=RankOrchestrator::createForTest(llaminar2::test::MockModelContext::createMinimal(),
+                        std::move(runners),makeTPContextForRunnerCount(count),makeRankConfigForRunnerCount(count));
+                    ASSERT_TRUE(rank);
+                    DeviceGenerationAdmissionRequest request;
+                    request.request_count=1;request.max_new_tokens=3;
+                    request.depth_policy=speculative?sampling_math::DeviceGenerationPolicy::fixed(1):sampling_math::DeviceGenerationPolicy::ordinary();
+                    request.initial_leading_row_disposition=sampling_math::DeviceGenerationLeadingRowDisposition::AlreadyEmitted;
+                    ASSERT_TRUE(request.valid());
+                    ASSERT_TRUE(rank->beginDeviceResidentGeneration(request));
+                    EXPECT_EQ(shared->arrived,count);EXPECT_EQ(shared->completed.load(),count);
+                }
+}
+
+/** @test Every entered callback drains before rejection/primary exception can unwind original source admission. */
+TEST(Test__RankOrchestratorDeviceGeneration, AdmissionDrainsAllCallbacksBeforeFailureReplay)
+{
+    for(const auto result:{RankAdmissionFanoutParticipant::Result::Reject,RankAdmissionFanoutParticipant::Result::Throw})
+        for(int replay=0;replay<20;++replay) {
+            auto shared=std::make_shared<RankAdmissionFanoutReplay>(2);
+            std::vector<std::unique_ptr<IInferenceRunner>> runners;
+            for(int i=0;i<2;++i) {
+                auto runner=std::make_unique<RankAdmissionFanoutParticipant>(shared,
+                    i==0?result:RankAdmissionFanoutParticipant::Result::Success);
+                runner->set_primary_device_id(DeviceId::cuda(i));runners.push_back(std::move(runner));
+            }
+            auto rank=RankOrchestrator::createForTest(llaminar2::test::MockModelContext::createMinimal(),
+                std::move(runners),makeTPContextForRunnerCount(2),makeRankConfigForRunnerCount(2));
+            ASSERT_TRUE(rank);
+            DeviceGenerationAdmissionRequest request;request.request_count=1;request.max_new_tokens=3;
+            request.depth_policy=sampling_math::DeviceGenerationPolicy::ordinary();
+            if(result==RankAdmissionFanoutParticipant::Result::Reject)EXPECT_FALSE(rank->beginDeviceResidentGeneration(request));
+            else {
+                try {rank->beginDeviceResidentGeneration(request);FAIL()<<"Original participant error was lost";}
+                catch(const std::runtime_error& error){EXPECT_STREQ(error.what(),"original admission enqueue failed");}
+            }
+            EXPECT_EQ(shared->arrived,2);EXPECT_EQ(shared->completed.load(),2);
+        }
+}
 
 /**
  * @brief Device-free publisher supporting rank-level overlay admission tests.
@@ -6051,6 +6216,49 @@ TEST_F(Test__RankOrchestrator, OwnershipArrivalSnapshotKeepsTransferMaskSeparate
         << "expert 3 moved from participant 0 to participant 1";
 }
 
+/** @brief TP inside PP retains every leaf publisher; enumeration never collapses to the primary device. */
+TEST_F(Test__RankOrchestrator, PrefixTelemetryEnumeratesNestedTPAndPP)
+{
+    class ObservedParticipant final : public MockDeviceGraphOrchestrator
+    {
+    public:
+        std::shared_ptr<PrefixCacheTelemetry> publisher = std::make_shared<PrefixCacheTelemetry>();
+        /** @return One stable metadata publisher, with no fake device execution. */
+        PrefixCacheTelemetrySources prefixCacheTelemetrySources() const override
+        {
+            return {{.participant = "fixture", .ram_enabled = true, .ram_capacity_bytes = 100,
+                     .publisher = publisher}};
+        }
+    };
+    std::vector<std::shared_ptr<PrefixCacheTelemetry>> expected;
+    const auto participant = [&]() -> std::unique_ptr<IInferenceRunner> {
+        auto runner = std::make_unique<ObservedParticipant>();
+        expected.push_back(runner->publisher);
+        return runner;
+    };
+    std::vector<std::unique_ptr<IInferenceRunner>> children;
+    children.push_back(participant());
+    children.push_back(participant());
+    auto tp = RankOrchestrator::createForTest(
+        llaminar2::test::MockModelContext::createMinimal(), std::move(children),
+        makeTPContextForRunnerCount(2), makeRankConfigForRunnerCount(2));
+    const auto tp_sources = tp->prefixCacheTelemetrySources();
+    ASSERT_EQ(tp_sources.size(), 2u);
+    std::vector<std::unique_ptr<IInferenceRunner>> stages;
+    stages.push_back(std::move(tp));
+    stages.push_back(participant());
+    auto pp = RankOrchestrator::createForTestWithPipelineStages(
+        llaminar2::test::MockModelContext::createMinimal(), std::move(stages), makeRankConfigForRunnerCount(2));
+    const auto sources = pp->prefixCacheTelemetrySources();
+    ASSERT_EQ(sources.size(), 3u);
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_EQ(sources[i].publisher, expected[i]);
+    auto ram = std::make_shared<PrefixCacheTierTelemetry>(100);
+    expected[2]->bind(ram, nullptr);
+    ram->publishUsage(37, 1);
+    EXPECT_EQ(sources[2].publisher->sources().ram->snapshot().used_bytes, 37u);
+}
+
 /**
  * @brief Clamp payload coverage while retaining the epochs actually looked up.
  *
@@ -6062,6 +6270,8 @@ TEST_F(Test__RankOrchestrator, PrefixLookupClampsToCommonLocalTPMinimum)
     auto runner0 = std::make_unique<MockDeviceGraphOrchestrator>();
     auto *runner0_ptr = runner0.get();
     auto lookup0 = makePrefixHit(/*cached_tokens=*/4, /*terminal_logits=*/true);
+    lookup0.fingerprint_key = 101u;
+    lookup0.checkpoint_policy = PrefixCheckpointPolicy::ReusableBoundary;
     lookup0.placement_epochs = PrefixPlacementEpochSpan::at(7);
     runner0_ptr->set_prefix_lookup_result(lookup0);
     runner0_ptr->set_moe_placement_epoch(77);
@@ -6069,6 +6279,7 @@ TEST_F(Test__RankOrchestrator, PrefixLookupClampsToCommonLocalTPMinimum)
     auto runner1 = std::make_unique<MockDeviceGraphOrchestrator>();
     auto *runner1_ptr = runner1.get();
     auto lookup1 = makePrefixHit(/*cached_tokens=*/2, /*terminal_logits=*/false);
+    lookup1.fingerprint_key = 202u;
     lookup1.placement_epochs = PrefixPlacementEpochSpan::at(19);
     runner1_ptr->set_prefix_lookup_result(lookup1);
     runner1_ptr->set_moe_placement_epoch(99);
@@ -6098,6 +6309,24 @@ TEST_F(Test__RankOrchestrator, PrefixLookupClampsToCommonLocalTPMinimum)
     ASSERT_TRUE(orchestrator->populatePrefix(hit));
     EXPECT_EQ(runner0_ptr->populated_prefix_tokens(), std::vector<int>({2}));
     EXPECT_EQ(runner1_ptr->populated_prefix_tokens(), std::vector<int>({2}));
+    const auto schedule = PrefixHarvestSchedule::forPrefill(hit, 4, 2);
+    ASSERT_TRUE(orchestrator->preparePrefixHarvest(hit, prompt, schedule));
+    EXPECT_EQ(runner0_ptr->prepared_prefix_fingerprint(), 101u);
+    EXPECT_EQ(runner1_ptr->prepared_prefix_fingerprint(), 202u);
+    EXPECT_EQ(runner0_ptr->prepared_prefix_tokens(), prompt);
+    EXPECT_EQ(runner1_ptr->prepared_prefix_tokens(), prompt);
+    EXPECT_EQ(runner0_ptr->prepared_prefix_checkpoints(), schedule.reusableCheckpoints());
+    EXPECT_EQ(runner1_ptr->prepared_prefix_checkpoints(), schedule.reusableCheckpoints());
+
+    auto history = prompt;
+    history.resize(8193, 3);
+    const auto longer_hit = orchestrator->lookupPrefix(history);
+    const auto sparse = PrefixHarvestSchedule::forPrefill(longer_hit, history.size(), 2);
+    ASSERT_EQ(sparse.reusableCheckpoints(), std::vector<int>({4096, 8192}));
+    ASSERT_TRUE(orchestrator->preparePrefixHarvest(longer_hit, history, sparse));
+    EXPECT_EQ(runner0_ptr->prepared_prefix_checkpoints(), sparse.reusableCheckpoints());
+    EXPECT_EQ(runner1_ptr->prepared_prefix_checkpoints(), sparse.reusableCheckpoints());
+
 }
 
 TEST_F(Test__RankOrchestrator, PopulatePrefixPropagatesModelRuntimeRestorePolicyToChildren)
@@ -6372,6 +6601,41 @@ TEST_F(Test__RankOrchestrator, PrefixLookupChildMissClampsAllChildrenToZero)
     EXPECT_FALSE(hit.supported);
     EXPECT_EQ(hit.cached_tokens, 0);
     EXPECT_EQ(runner1_ptr->prefix_lookup_call_count(), 1u);
+}
+
+/** @test Harvest retains only the selected terminal owner after a complete TP or PP restore. */
+TEST_F(Test__RankOrchestrator, PrefixHarvestReleasesRestoredBlockChain)
+{
+    for (const bool pipeline : {false, true})
+        for (const int blocks : {2, 17, 256})
+        {
+            std::vector<std::unique_ptr<IInferenceRunner>> children;
+            std::vector<MockDeviceGraphOrchestrator *> observed;
+            for (int participant = 0; participant < 2; ++participant)
+            {
+                auto child = std::make_unique<MockDeviceGraphOrchestrator>();
+                child->set_prefix_lookup_result(makePrefixHit(blocks * 2, true, true, true));
+                observed.push_back(child.get());
+                children.push_back(std::move(child));
+            }
+            auto model = llaminar2::test::MockModelContext::createMinimal();
+            auto orchestrator = pipeline
+                ? RankOrchestrator::createForTestWithPipelineStages(
+                    std::move(model), std::move(children), makeRankConfigForRunnerCount(2))
+                : RankOrchestrator::createForTest(std::move(model), std::move(children),
+                    makeTPContextForRunnerCount(2), makeRankConfigForRunnerCount(2));
+            const std::vector<int32_t> tokens(blocks * 2, 1);
+            const auto admission = orchestrator->lookupPrefix(tokens);
+            ASSERT_TRUE(orchestrator->populatePrefix(admission));
+            const auto schedule = PrefixHarvestSchedule::forPrefill(admission, blocks * 2, blocks * 2);
+            ASSERT_TRUE(orchestrator->preparePrefixHarvest(admission, tokens, schedule));
+            for (const auto *child : observed)
+            {
+                EXPECT_EQ(child->populated_prefix_tokens(), std::vector<int>({blocks * 2}));
+                EXPECT_EQ(child->prepared_prefix_block_count(), 1u);
+            }
+            EXPECT_TRUE(orchestrator->restorePrefixTerminalState(admission));
+        }
 }
 
 TEST_F(Test__RankOrchestrator, PrefixTerminalRestoreRunsOnAllChildrenAtCommonLength)
@@ -7679,7 +7943,7 @@ TEST_F(Test__RankOrchestrator,
 
     ASSERT_TRUE(orchestrator->supportsGreedyAllPositionBatchOutcomeOnDevice());
     ASSERT_TRUE(orchestrator->supportsDeviceResidentMTPSpecStatePublication());
-    ASSERT_TRUE(orchestrator->usesMirroredMTPHeadForVerifier());
+    ASSERT_TRUE(orchestrator->publishesFullVocabularyMTPLogits());
 
     const std::array<int32_t, 2> draft_tokens = {10, 4};
     DeviceSpeculativeOutcomeHandle handle;
@@ -7834,7 +8098,7 @@ TEST_F(Test__RankOrchestrator,
     ASSERT_NE(end, std::string::npos);
     const std::string body = source.substr(begin, end - begin);
 
-    EXPECT_NE(body.find("mirrored_local_tp_locally_complete"),
+    EXPECT_NE(body.find("local_tp_participant_complete"),
               std::string::npos);
     EXPECT_EQ(body.find("collectiveSidebandsMultiOnStreams("),
               std::string::npos);
@@ -7870,7 +8134,7 @@ TEST_F(Test__RankOrchestrator,
     const std::string body = source.substr(begin, end - begin);
 
     EXPECT_NE(
-        body.find("mirrored_local_tp_locally_complete"),
+        body.find("local_tp_participant_complete"),
         std::string::npos);
     EXPECT_EQ(
         body.find(
@@ -8024,7 +8288,7 @@ TEST_F(Test__RankOrchestrator, LocalTPMirroredStochasticOutcomePublishesEveryPar
         << "Mirrored LocalTP stochastic support requires every child to expose "
            "full-vocab resident stochastic verification.";
     ASSERT_TRUE(orchestrator->supportsDeviceResidentMTPSpecStatePublication());
-    ASSERT_TRUE(orchestrator->usesMirroredMTPHeadForVerifier());
+    ASSERT_TRUE(orchestrator->publishesFullVocabularyMTPLogits());
     ASSERT_TRUE(orchestrator->supportsMTPSidecarLogitsStreamHandoff());
     ASSERT_TRUE(orchestrator->supportsMTPDeviceDraftTokenInput());
 
@@ -8128,7 +8392,7 @@ TEST_F(Test__RankOrchestrator, LocalTPMirroredStochasticOutcomePublishesEveryPar
         /*inverse_sample_first_logical_position=*/64,
         /*use_vllm_probability_rejection=*/true));
     ASSERT_TRUE(handle.valid());
-    EXPECT_TRUE(handle.mirrored_local_tp_locally_complete);
+    EXPECT_TRUE(handle.local_tp_participant_complete);
     EXPECT_EQ(tp_ctx_ptr->collective_sideband_call_count(), 2u)
         << "The one still-sharded main-target broadcast enters the mock "
            "collective once per participant; draft samples and compact verifier "
@@ -8250,7 +8514,7 @@ TEST_F(Test__RankOrchestrator, LocalTPMirroredDeferredStochasticDraftSamplesEver
         makeRankConfigForRunnerCount(2));
 
     ASSERT_TRUE(orchestrator->supportsDeviceStochasticMTPVerification());
-    ASSERT_TRUE(orchestrator->usesMirroredMTPHeadForVerifier());
+    ASSERT_TRUE(orchestrator->publishesFullVocabularyMTPLogits());
     ASSERT_TRUE(orchestrator->supportsMTPDeviceDraftTokenInput());
 
     SamplingParams params;
@@ -8593,6 +8857,27 @@ TEST_F(Test__RankOrchestrator,
         << "Observation must not mutate the scheduler-owned parent cursor.";
 }
 
+/** @brief The real PP probe must observe movement below another stage's maximum. */
+TEST_F(Test__RankOrchestrator, PipelinePrefixProbeDetectsMovementBelowSiblingMaximum)
+{
+    auto first = std::make_unique<MockDeviceGraphOrchestrator>();
+    first->set_prefix_probe_position_override(7);
+    first->set_moe_placement_epoch(100);
+    auto second = std::make_unique<MockDeviceGraphOrchestrator>();
+    second->set_prefix_probe_position_override(7);
+    second->set_moe_placement_epoch(1);
+    auto *second_observer = second.get();
+    std::vector<std::unique_ptr<IInferenceRunner>> stages;
+    stages.push_back(std::move(first));
+    stages.push_back(std::move(second));
+    auto pipeline = RankOrchestrator::createForTestWithPipelineStages(
+        llaminar2::test::MockModelContext::createMinimal(), std::move(stages), makeRankConfigForRunnerCount(2));
+    const auto before = pipeline->prefixStateProbe();
+    second_observer->set_moe_placement_epoch(2);
+    const auto after = pipeline->prefixStateProbe();
+    EXPECT_NE(before.moe_runtime_movement_epoch, after.moe_runtime_movement_epoch);
+}
+
 /**
  * @brief Aggregate the immutable verifier row instead of proposal scratch.
  *
@@ -8629,9 +8914,16 @@ TEST_F(Test__RankOrchestrator,
 
     const PrefixRuntimeStateSnapshot snapshot =
         orchestrator->prefixStateProbe();
+    EXPECT_EQ(snapshot.mtp_observed_verifier_condition_token, std::optional<int32_t>{17});
     EXPECT_EQ(
         snapshot.mtp_observed_verifier_draft_tokens,
         committed_drafts);
+    runner0_ptr->set_prefix_probe_verifier_draft_tokens({});
+    runner1_ptr->set_prefix_probe_verifier_draft_tokens({});
+    const auto reset = orchestrator->prefixStateProbe();
+    EXPECT_FALSE(reset.mtp_observed_verifier_condition_token);
+    EXPECT_TRUE(reset.mtp_observed_verifier_draft_tokens.empty());
+    EXPECT_EQ(reset.mtp_observed_verifier_transaction_count, 0);
 }
 
 /**
@@ -8641,6 +8933,37 @@ TEST_F(Test__RankOrchestrator,
  * transaction-coherence failure and must never be silently attributed to one
  * participant.
  */
+/** @test Equal draft suffixes cannot hide missing, invalid or divergent original row-zero inputs. */
+TEST_F(Test__RankOrchestrator, PrefixStateProbeRejectsMissingOrDivergentVerifierCondition)
+{
+    auto a = std::make_unique<MockDeviceGraphOrchestrator>();
+    auto *first = a.get();
+    auto b = std::make_unique<MockDeviceGraphOrchestrator>();
+    auto *second = b.get();
+    first->set_primary_device_id(DeviceId::cuda(0));
+    second->set_primary_device_id(DeviceId::cuda(1));
+    for (auto *runner : {first, second})
+    {
+        runner->set_prefix_probe_position_override(64);
+        runner->set_prefix_probe_verifier_draft_tokens({41, 73, 109});
+    }
+    std::vector<std::unique_ptr<IInferenceRunner>> runners;
+    runners.push_back(std::move(a));
+    runners.push_back(std::move(b));
+    auto orchestrator = RankOrchestrator::createForTest(
+        llaminar2::test::MockModelContext::createMinimal(), std::move(runners),
+        makeTPContextForRunnerCount(2), makeRankConfigForRunnerCount(2));
+    for (const auto condition : {std::optional<int32_t>{}, std::optional<int32_t>{-1},
+                                 std::optional<int32_t>{19}})
+    {
+        second->set_prefix_probe_verifier_condition(condition);
+        EXPECT_THROW(static_cast<void>(orchestrator->prefixStateProbe()), std::runtime_error);
+    }
+    second->set_prefix_probe_verifier_condition(17);
+    EXPECT_EQ(orchestrator->prefixStateProbe().mtp_observed_verifier_condition_token,
+              std::optional<int32_t>{17});
+}
+
 TEST_F(Test__RankOrchestrator,
        PrefixStateProbeRejectsDivergentCommittedVerifierDraftIdentity)
 {
@@ -8780,6 +9103,67 @@ TEST_F(Test__RankOrchestrator, AllPositionLogitToggleRunsOnEveryLocalTPChild)
     EXPECT_FALSE(runner1_ptr->compute_all_position_logits());
     EXPECT_EQ(runner0_ptr->set_all_position_logits_call_count(), 2u);
     EXPECT_EQ(runner1_ptr->set_all_position_logits_call_count(), 2u);
+}
+
+/** @brief Large KV horizons must not allocate a host logit row for every token. */
+TEST_F(Test__RankOrchestrator, TerminalHostLogitsStorageIsIndependentOfContext)
+{
+    for (const DeviceId device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
+    for (const size_t context : {32u, 32768u, 262144u})
+    for (const bool mtp_enabled : {false, true})
+    for (const bool pipeline : {false, true})
+    {
+        SCOPED_TRACE(::testing::Message() << device.toString() << " context=" << context
+                     << " mtp=" << mtp_enabled << " pipeline=" << pipeline);
+        MockDeviceGraphOrchestrator::Config child_config;
+        child_config.vocab_size = 4;
+        std::vector<std::unique_ptr<IInferenceRunner>> children;
+        for (int participant = 0; participant < 2; ++participant)
+        {
+            auto child = std::make_unique<MockDeviceGraphOrchestrator>(child_config);
+            child->set_primary_device_id(device);
+            child->set_mock_logits({1.0f, 2.0f, 3.0f, 4.0f});
+            if (!pipeline)
+                child->set_mock_logits_local(2, participant == 0
+                    ? std::vector<float>{1.0f, 2.0f} : std::vector<float>{3.0f, 4.0f});
+            child->set_prefix_lookup_result(makePrefixHit(
+                4, true, true, false, false, true, false));
+            children.push_back(std::move(child));
+        }
+        auto model = llaminar2::test::MockModelContextBuilder()
+            .usePreset(llaminar2::test::ModelPreset::MINIMAL).setVocabSize(4).build();
+        auto config = makeRankConfigForRunnerCount(2);
+        config.max_seq_len = context;
+        config.resident_graph_rows = static_cast<int>(std::min(context, size_t{256}));
+        config.mtp.enabled = mtp_enabled;
+        config.mtp.draft_tokens = 15;
+        auto rank = pipeline
+            ? RankOrchestrator::createForTestWithPipelineStages(
+                std::move(model), std::move(children), config)
+            : RankOrchestrator::createForTest(
+                std::move(model), std::move(children), makeTPContextForRunnerCount(2), config);
+
+        if (pipeline)
+        {
+            EXPECT_EQ(rank->mainHostLogitsStorageBytes(), 0u);
+            const auto hit = rank->lookupPrefix({1, 2, 3, 4});
+            ASSERT_TRUE(hit.has_terminal_logits);
+            ASSERT_TRUE(rank->restorePrefixTerminalState(hit));
+        }
+        else
+        {
+            const int token = 7;
+            ASSERT_TRUE(rank->forwardPrefill(&token, 1));
+            ASSERT_NE(rank->logits(), nullptr);
+            EXPECT_FLOAT_EQ(rank->logits()[3], 4.0f);
+            ASSERT_TRUE(rank->forward(&token, 1));
+            EXPECT_FLOAT_EQ(rank->logits()[0], 1.0f);
+        }
+        EXPECT_EQ(rank->mainHostLogitsStorageBytes(), 4u * sizeof(float));
+        rank->setSkipLogitsGatherPrefill(true);
+        rank->setSkipLogitsGatherDecode(true);
+        EXPECT_EQ(rank->mainHostLogitsStorageBytes(), 4u * sizeof(float));
+    }
 }
 
 TEST_F(Test__RankOrchestrator, LogitsGatherSkipPolicyPropagatesToEveryLocalTPChild)
@@ -10364,6 +10748,485 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_PhaseSplitDecodeTreatsDenseOutputsAsRe
 }
 
 /**
+ * @brief Main decode publishes full FA/GDN replicas; explicit prefill remains TP.
+ *
+ * Every participant and every dense intermediate is observed through production
+ * getTPSnapshot/computeCombined. Device identities are inert mock placements:
+ * these tests never create CUDA/HIP contexts or execute device work. Identical
+ * one-row prefill/decode shapes deliberately require the typed forward phase.
+ */
+TEST_F(Test__RankOrchestrator, TPSnapshot_PhaseSplitAttentionUsesTypedMainPhase)
+{
+    struct StageCase
+    {
+        const char *name;
+        size_t columns;
+        size_t packed_groups;
+    };
+    const std::vector<StageCase> stages = {
+        {"Q_PROJECTION", 16, 0}, {"K_PROJECTION", 8, 0}, {"V_PROJECTION", 8, 0},
+        {"Q_NORM", 8, 0}, {"K_NORM", 8, 0}, {"Q_ROPE", 8, 0}, {"K_ROPE", 8, 0},
+        {"FA_GATE", 8, 0}, {"ATTENTION_CONTEXT", 8, 0}, {"ATTENTION_CONTEXT_GATED", 8, 0},
+        {"QKV_PROJECTION", 32, 4}, {"GDN_Z_PROJECTION", 16, 2},
+        {"GDN_ALPHA", 8, 2}, {"GDN_BETA", 8, 2}, {"GDN_CONV1D_OUTPUT", 32, 4},
+        {"GDN_RECURRENCE", 16, 2}, {"GDN_DELTA_RULE_OUTPUT", 16, 2},
+        {"GATED_RMSNORM", 16, 2}, {"GDN_NORM_GATE_OUTPUT", 16, 2},
+    };
+    for (const auto backend : {DeviceType::CPU, DeviceType::CUDA, DeviceType::ROCm})
+    for (const int degree : {2, 4})
+    for (const bool declared_replication : {false, true})
+    {
+        SCOPED_TRACE(::testing::Message() << static_cast<int>(backend) << "/TP" << degree
+                                         << "/replicated=" << declared_replication);
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        std::vector<MockDeviceGraphOrchestrator *> participants;
+        RankOrchestrator::Config config;
+        for (int participant = 0; participant < degree; ++participant)
+        {
+            auto runner = std::make_unique<MockDeviceGraphOrchestrator>();
+            participants.push_back(runner.get());
+            runners.push_back(std::move(runner));
+            config.devices.push_back(backend == DeviceType::CUDA ? GlobalDeviceAddress::cuda(participant) :
+                backend == DeviceType::ROCm ? GlobalDeviceAddress::rocm(participant) : GlobalDeviceAddress::cpu(participant));
+            config.weights.push_back(1.0f / degree);
+        }
+        auto model = llaminar2::test::MockModelContext::createMinimal();
+        model->setArchitecture("qwen35moe");
+        model->setHeadCountKV(4); // No independent replicated-GQA override at TP2/4.
+        model->mockLoader().setIntParam("qwen35moe.ssm.group_count", 4);
+        model->mockLoader().setIntParam("qwen35moe.ssm.time_step_rank", 8);
+        model->mockLoader().setIntParam("qwen35moe.ssm.state_size", 2);
+        auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
+        plan->enabled = true;
+        plan->topology = RoutedExpertPlacementTopology::TieredOverlay;
+        plan->continuation_domain_spec.dense_tp_enabled = true;
+        plan->continuation_domain_spec.dense_decode_replicated = declared_replication;
+        plan->continuation_domain_spec.refreshDensePolicyFromFlags();
+        config.moe_routed_expert_plan = plan;
+        config.mtp.enabled = true;
+        config.mtp.draft_tokens = 3;
+        config.mtp.sidecar_dense_policy = MTPSidecarDensePolicy::TensorParallel;
+        MockLocalTPContext::Config tp_config;
+        tp_config.devices = config.devices;
+        tp_config.weights = config.weights;
+        auto rank = RankOrchestrator::createForTest(model, std::move(runners),
+            std::make_unique<MockLocalTPContext>(tp_config), config);
+
+        const auto expectedValues = [](const StageCase &stage, size_t rows)
+        {
+            std::vector<float> expected(rows * stage.columns);
+            for (size_t row = 0; row < rows; ++row)
+            for (size_t column = 0; column < stage.columns; ++column)
+                expected[row * stage.columns + column] = static_cast<float>(1000 * row + column + 1);
+            return expected;
+        };
+        const auto publish = [&](const std::string &prefix, size_t rows, bool replicas)
+        {
+            for (const auto &stage : stages)
+            for (int participant = 0; participant < degree; ++participant)
+            {
+                const size_t columns = replicas ? stage.columns : stage.columns / degree;
+                std::vector<float> values(rows * columns);
+                for (size_t row = 0; row < rows; ++row)
+                for (size_t column = 0; column < columns; ++column)
+                {
+                    size_t global_column = column;
+                    if (!replicas && stage.packed_groups)
+                    {
+                        const size_t local_group = columns / stage.packed_groups;
+                        global_column = (column / local_group) * (stage.columns / stage.packed_groups) +
+                                        participant * local_group + column % local_group;
+                    }
+                    else if (!replicas)
+                        global_column += participant * columns;
+                    values[row * columns + column] = static_cast<float>(1000 * row + global_column + 1);
+                }
+                participants[participant]->set_mock_snapshot(prefix + stage.name, rows, columns, std::move(values));
+            }
+        };
+        const auto verify = [&](const std::string &prefix, size_t rows, bool replicas)
+        {
+            for (const auto &stage : stages)
+            {
+                const std::string key = prefix + stage.name;
+                SCOPED_TRACE(key);
+                auto snapshot = rank->getTPSnapshot(key);
+                EXPECT_EQ(snapshot.mode, replicas ? SnapshotShardingMode::REPLICATED :
+                    stage.packed_groups ? SnapshotShardingMode::PACKED_COLUMN_PARALLEL : SnapshotShardingMode::COLUMN_PARALLEL);
+                EXPECT_EQ(snapshot.device_data.size(), static_cast<size_t>(degree));
+                EXPECT_EQ(snapshot.column_groups.empty(), replicas || !stage.packed_groups);
+                ASSERT_TRUE(snapshot.computeCombined());
+                EXPECT_EQ(snapshot.combined_rows, rows);
+                EXPECT_EQ(snapshot.combined_cols, stage.columns);
+                EXPECT_EQ(snapshot.combined_data, expectedValues(stage, rows));
+            }
+        };
+        // Same one-row shape first means explicit Prefill, then ordinary Decode.
+        // Returning through a multirow prefill also proves no stale decode mode.
+        const int tokens[] = {42, 43, 44};
+        for (const int transaction : {0, 1, 2, 0, 1})
+        {
+            const bool decode = transaction == 1;
+            const size_t rows = transaction == 2 ? 3 : 1;
+            const bool replicas = decode && declared_replication;
+            publish("layer0_", rows, replicas);
+            if (decode)
+                ASSERT_TRUE(rank->forward(tokens, 1));
+            else
+                ASSERT_TRUE(rank->forwardPrefill(tokens, static_cast<int>(rows)));
+            verify("layer0_", rows, replicas);
+            // Retained prefill values keep their original sharding even when
+            // the most recent transaction switched to replicated decode.
+            publish("PREFILL_CHUNK_0_layer0_", 3, false);
+            verify("PREFILL_CHUNK_0_layer0_", 3, false);
+            for (const std::string stage : {"EMBEDDING", "layer0_ATTENTION_OUTPUT", "layer0_GDN_OUTPUT"})
+            {
+                const std::string key = "PREFILL_CHUNK_0_" + stage;
+                for (auto *participant : participants)
+                    participant->set_mock_snapshot(key, 1, 8,
+                        std::vector<float>(8, 4.0f / degree));
+                auto snapshot = rank->getTPSnapshot(key);
+                EXPECT_EQ(snapshot.mode, SnapshotShardingMode::ROW_PARALLEL);
+                ASSERT_TRUE(snapshot.computeCombined());
+                EXPECT_EQ(snapshot.combined_data, std::vector<float>(8, 4.0f));
+            }
+            // An explicit complete producer remains authoritative after the
+            // scope is resolved; the schema's gathered head is not a shard.
+            for (auto *participant : participants)
+                participant->set_mock_snapshot("PREFILL_CHUNK_0_LM_HEAD", 1, 8,
+                    std::vector<float>(8, 7.0f), SnapshotPublication::CompleteValue);
+            auto head = rank->getTPSnapshot("PREFILL_CHUNK_0_LM_HEAD");
+            EXPECT_EQ(head.mode, SnapshotShardingMode::REPLICATED);
+            ASSERT_TRUE(head.computeCombined());
+            EXPECT_EQ(head.combined_data, std::vector<float>(8, 7.0f));
+        }
+        // A grouped TensorParallel MTP depth retains packed/column assembly.
+        publish("MTP0_", 3, false);
+        verify("MTP0_", 3, false);
+        // Condition scopes retain their schema classifications independently of
+        // the latest main phase. Their separate grouped capture/publication
+        // plumbing is outside this ordinary-decode assembly regression.
+        for (const std::string prefix : {"MTP_SCALAR_CONDITION_layer0_",
+                                         "MTP_REQUEST_BATCH_CONDITION_layer0_"})
+        {
+            publish(prefix, 3, false);
+            const auto classified = rank->getSnapshotKeysWithSharding();
+            for (const auto &stage : stages)
+            {
+                const std::string key = prefix + stage.name;
+                const auto found = std::find_if(classified.begin(), classified.end(),
+                    [&](const auto &entry) { return entry.first == key; });
+                ASSERT_NE(found, classified.end());
+                EXPECT_EQ(found->second, stage.packed_groups ?
+                    SnapshotShardingMode::PACKED_COLUMN_PARALLEL : SnapshotShardingMode::COLUMN_PARALLEL);
+            }
+        }
+        if (declared_replication)
+        {
+            auto divergent = expectedValues(stages[9], 1);
+            divergent.front() += 1.0f;
+            participants.back()->set_mock_snapshot("layer0_ATTENTION_CONTEXT_GATED", 1, 8, std::move(divergent));
+            auto snapshot = rank->getTPSnapshot("layer0_ATTENTION_CONTEXT_GATED");
+            EXPECT_EQ(snapshot.mode, SnapshotShardingMode::REPLICATED);
+            EXPECT_FALSE(snapshot.computeCombined())
+                << "Every full participant must be compared before selecting the replicated result";
+        }
+    }
+}
+
+/**
+ * @brief Actual resident/target transactions publish Decode only on completion.
+ *
+ * The mocked children expose stable typed device mailbox handles and execute
+ * the real rank fan-out, adoption and retirement paths without native work.
+ * Pending publication, rejected input, failed fan-out and one-token Prefill
+ * cannot masquerade as a completed Decode. Full FA/GDN and row-output replicas
+ * are checked through production getTPSnapshot and computeCombined.
+ */
+TEST_F(Test__RankOrchestrator, TPSnapshot_ResidentMainConditionPublishesDecodePhase)
+{
+    struct StageCase { const char *name; size_t columns; size_t groups; bool row; };
+    const std::vector<StageCase> stages={
+        {"Q_PROJECTION",16,0,false},{"K_PROJECTION",8,0,false},{"V_PROJECTION",8,0,false},
+        {"Q_NORM",8,0,false},{"K_NORM",8,0,false},{"Q_ROPE",8,0,false},{"K_ROPE",8,0,false},
+        {"FA_GATE",8,0,false},{"ATTENTION_CONTEXT",8,0,false},{"ATTENTION_CONTEXT_GATED",8,0,false},
+        {"QKV_PROJECTION",32,4,false},{"GDN_Z_PROJECTION",16,2,false},
+        {"GDN_ALPHA",8,2,false},{"GDN_BETA",8,2,false},{"GDN_CONV1D_OUTPUT",32,4,false},
+        {"GDN_RECURRENCE",16,2,false},{"GDN_DELTA_RULE_OUTPUT",16,2,false},
+        {"GATED_RMSNORM",16,2,false},{"GDN_NORM_GATE_OUTPUT",16,2,false},
+        {"ATTENTION_OUTPUT",8,0,true},{"FFN_DOWN",8,0,true},{"GDN_OUTPUT",8,0,true},
+        {"MOE_SHARED_EXPERT_OUTPUT",8,0,true},{"MOE_SHARED_GATE_OUTPUT",8,0,true}};
+    /** @brief Inert mailbox owner whose public advances publish the actual stage values. */
+    class Participant final : public MockDeviceGraphOrchestrator
+    {
+    public:
+        /** @brief Bind checked geometry without creating a backend context. */
+        Participant(const std::vector<StageCase> &stages,int participant,int degree,bool replicated)
+            : stages_(stages),participant_(participant),degree_(degree),replicated_(replicated) {}
+        /** @brief Publish the declared sharded or replicated producer bytes. */
+        void publishSnapshots(bool decode)
+        {
+            std::vector<float> logits(8);
+            for (size_t column = 0; column < logits.size(); ++column)
+                logits[column] = float((decode ? advances * 100 : 0) + column + 1);
+            set_mock_logits(logits);
+            if (!replicated_)
+            {
+                const size_t width = logits.size() / degree_;
+                set_mock_logits_local(static_cast<int>(width),
+                    std::vector<float>(logits.begin() + participant_ * width,
+                                       logits.begin() + (participant_ + 1) * width));
+            }
+            const bool replicas=decode&&replicated_;
+            for (const auto &stage:stages_)
+            {
+                const size_t columns=stage.row||replicas?stage.columns:stage.columns/degree_;
+                std::vector<float> values(columns);
+                for (size_t column=0;column<columns;++column)
+                {
+                    size_t global=column;
+                    if (!stage.row&&!replicas)
+                    {
+                        if (stage.groups)
+                        {
+                            const size_t local_group=columns/stage.groups;
+                            global=(column/local_group)*(stage.columns/stage.groups)+
+                                participant_*local_group+column%local_group;
+                        }
+                        else global+=participant_*columns;
+                    }
+                    values[column]=float(global+1)/(stage.row&&!replicas?degree_:1);
+                }
+                set_mock_snapshot(std::string("layer0_")+stage.name,1,columns,std::move(values));
+            }
+        }
+        /** @brief Token publication owns a mailbox, but does not forward a row. */
+        bool publishForcedDeviceResidentConditionToken(int32_t token,int slot) override
+        {
+            if (slot<0) return false;
+            words_[0]=token;ready_=true;++generation_;return true;
+        }
+        /** @brief Expose stable typed mock storage; native code never dereferences it. */
+        DeviceResidentLogicalSequenceStateHandle deviceResidentLogicalSequenceState() const override
+        {
+            if (!ready_) return {};
+            DeviceResidentLogicalSequenceStateHandle state;
+            state.target_positions_device=words_.data();
+            state.target_sequence_lengths_device=words_.data()+1;
+            state.accepted_state_counts_device=words_.data()+2;
+            state.next_condition_tokens_device=words_.data()+3;
+            state.all_drafts_accepted_flags_device=words_.data()+4;
+            state.stopped_flags_device=words_.data()+5;
+            state.publication_ok_flags_device=words_.data()+6;
+            state.request_count=1;state.device=primaryDeviceId();
+            state.stream=const_cast<int *>(&stream_);state.ready_event=const_cast<int *>(&event_);
+            state.live_state_epoch=1;state.publication_generation=generation_;
+            return state;
+        }
+        /** @brief Complete the ordinary main condition using its exact current mailbox. */
+        bool advanceOrdinaryMainConditionFromDeviceResidentLogicalState(
+            int32_t,const DeviceResidentLogicalSequenceStateHandle &state,int request_index) override
+        { return complete(state.sameMailboxAs(deviceResidentLogicalSequenceState())&&request_index==0); }
+        /** @brief Complete either explicitly declared MTP main-condition purpose. */
+        bool advanceMTPMainConditionFromDeviceResidentLogicalState(
+            int32_t,const DeviceResidentLogicalSequenceStateHandle &state,
+            MTPConditionForwardPurpose,int request_index) override
+        { return complete(state.sameMailboxAs(deviceResidentLogicalSequenceState())&&request_index==0); }
+        /** @brief Complete a main condition from an already published target slot. */
+        bool advanceMTPMainConditionFromDeviceTargetSample(
+            int32_t,int slot,MTPConditionForwardPurpose) override
+        { return complete(ready_&&slot==0); }
+        /** @brief Count explicit host observations of a replicated vocabulary. */
+        const float *logits() const override
+        {
+            ++host_observations;
+            return MockDeviceGraphOrchestrator::logits();
+        }
+        /** @brief Count explicit host observations of an actual vocabulary shard. */
+        LogitsLocalInfo consumeLogitsLocalInfoForHostGather() override
+        {
+            ++host_observations;
+            return getLogitsLocalInfo();
+        }
+        bool advance_ok=true;
+        int advances=0;
+        mutable int host_observations=0;
+    private:
+        /** @brief Publish snapshots only when this real child transaction succeeds. */
+        bool complete(bool valid)
+        {
+            ++advances;
+            if (!valid||!advance_ok) return false;
+            publishSnapshots(true);ready_=false;return true;
+        }
+        const std::vector<StageCase> &stages_;
+        int participant_,degree_;
+        bool replicated_,ready_=false;
+        std::array<int32_t,7> words_{};
+        int stream_=1,event_=2;
+        uint64_t generation_=0;
+    };
+    for (const auto backend:{DeviceType::CUDA,DeviceType::ROCm})
+    for (const int degree:{2,4})
+    for (const bool replicated:{false,true})
+    for (const int route:{0,1,2,3,4})
+    for (const bool observe_decode:{false,true})
+    {
+        SCOPED_TRACE(::testing::Message()<<static_cast<int>(backend)<<"/TP"<<degree
+                     <<"/replicated="<<replicated<<"/route="<<route
+                     <<"/observe_decode="<<observe_decode);
+        RankOrchestrator::Config config;
+        std::vector<std::unique_ptr<IInferenceRunner>> children;
+        std::vector<Participant *> participants;
+        for (int index=0;index<degree;++index)
+        {
+            auto child=std::make_unique<Participant>(stages,index,degree,replicated);
+            child->set_vocab_size(8);
+            child->set_primary_device_id(backend==DeviceType::CUDA?DeviceId::cuda(index):DeviceId::rocm(index));
+            participants.push_back(child.get());children.push_back(std::move(child));
+            config.devices.push_back(backend==DeviceType::CUDA?GlobalDeviceAddress::cuda(index):GlobalDeviceAddress::rocm(index));
+            config.weights.push_back(1.f/degree);
+        }
+        auto model=llaminar2::test::MockModelContext::createMinimal();
+        model->setVocabSize(8);
+        model->setArchitecture("qwen35moe");model->setHeadCountKV(4);
+        model->mockLoader().setIntParam("qwen35moe.ssm.group_count",4);
+        model->mockLoader().setIntParam("qwen35moe.ssm.time_step_rank",8);
+        model->mockLoader().setIntParam("qwen35moe.ssm.state_size",2);
+        auto plan=std::make_shared<MoERoutedExpertPlacementPlan>();
+        plan->enabled=true;plan->topology=RoutedExpertPlacementTopology::TieredOverlay;
+        plan->continuation_domain_spec.dense_tp_enabled=true;
+        plan->continuation_domain_spec.dense_decode_replicated=replicated;
+        plan->continuation_domain_spec.refreshDensePolicyFromFlags();config.moe_routed_expert_plan=plan;
+        MockLocalTPContext::Config tp;tp.devices=config.devices;tp.weights=config.weights;
+        auto rank=RankOrchestrator::createForTest(model,std::move(children),
+            std::make_unique<MockLocalTPContext>(tp),config);
+        rank->setSkipLogitsGatherPrefill(false);
+        rank->setSkipLogitsGatherDecode(!observe_decode);
+        const auto verify_logits = [&](int offset)
+        {
+            const float *logits = rank->logits();
+            ASSERT_NE(logits, nullptr);
+            for (int column = 0; column < 8; ++column)
+                EXPECT_FLOAT_EQ(logits[column], float(offset + column + 1));
+        };
+        const auto observation_count = [&]()
+        {
+            int count = 0;
+            for (const auto *child : participants) count += child->host_observations;
+            return count;
+        };
+        const auto verify=[&](bool decode)
+        {
+            for (const auto &stage:stages)
+            {
+                auto snap=rank->getTPSnapshot(std::string("layer0_")+stage.name);
+                const auto mode=decode&&replicated?SnapshotShardingMode::REPLICATED:
+                    stage.row?SnapshotShardingMode::ROW_PARALLEL:
+                    stage.groups?SnapshotShardingMode::PACKED_COLUMN_PARALLEL:SnapshotShardingMode::COLUMN_PARALLEL;
+                EXPECT_EQ(snap.mode,mode)<<stage.name;
+                ASSERT_TRUE(snap.computeCombined())<<stage.name;
+                ASSERT_EQ(snap.combined_rows,1u);ASSERT_EQ(snap.combined_cols,stage.columns);
+                for (size_t column=0;column<stage.columns;++column)
+                    EXPECT_FLOAT_EQ(snap.combined_data[column],float(column+1))<<stage.name;
+            }
+        };
+        const auto advance=[&](int argument)
+        {
+            const auto state=rank->deviceResidentLogicalSequenceState();
+            const auto purpose=route==1||route==3?MTPConditionForwardPurpose::SpeculativeContinuation:
+                MTPConditionForwardPurpose::CommittedSerialToken;
+            if (route==0) return rank->advanceOrdinaryMainConditionFromDeviceResidentLogicalState(42,state,argument);
+            if (route<=2) return rank->advanceMTPMainConditionFromDeviceResidentLogicalState(42,state,purpose,argument);
+            return rank->advanceMTPMainConditionFromDeviceTargetSample(42,argument,purpose);
+        };
+        const int token=42;
+        for (auto *child:participants) child->publishSnapshots(false);
+        ASSERT_TRUE(rank->forwardPrefill(&token,1));verify(false);verify_logits(0);
+        const int prefill_observations = observation_count();
+        ASSERT_TRUE(rank->publishForcedDeviceResidentConditionToken(token,0));
+        verify(false);verify_logits(0); // Pending input has not forwarded a row.
+        ASSERT_FALSE(advance(-1));verify(false);verify_logits(0);
+        EXPECT_EQ(observation_count(), prefill_observations);
+        for (auto *child:participants) EXPECT_EQ(child->advances,0);
+        ASSERT_TRUE(advance(0));verify(true);
+        if (observe_decode)
+        {
+            verify_logits(100);
+            EXPECT_EQ(observation_count(), prefill_observations + (replicated ? 1 : degree));
+        }
+        else
+        {
+            EXPECT_THROW(rank->logits(), std::logic_error);
+            EXPECT_EQ(observation_count(), prefill_observations);
+        }
+        for (auto *child:participants) EXPECT_EQ(child->advances,1);
+        if (replicated)
+        {
+            // A correct phase never permits silently selecting one full replica.
+            participants.back()->set_mock_snapshot("layer0_MOE_SHARED_EXPERT_OUTPUT",1,8,
+                std::vector<float>(8,99.f));
+            auto bad=rank->getTPSnapshot("layer0_MOE_SHARED_EXPERT_OUTPUT");
+            EXPECT_EQ(bad.mode,SnapshotShardingMode::REPLICATED);EXPECT_FALSE(bad.computeCombined());
+        }
+        // Reset into explicit one-token prefill, then fail every actual child
+        // advance: no successful completion means no new phase publication.
+        for (auto *child:participants) child->publishSnapshots(false);
+        ASSERT_TRUE(rank->forwardPrefill(&token,1));verify(false);verify_logits(0);
+        ASSERT_TRUE(rank->publishForcedDeviceResidentConditionToken(token,0));verify(false);verify_logits(0);
+        for (auto *child:participants) child->advance_ok=false;
+        EXPECT_FALSE(advance(0));verify(false);
+        EXPECT_THROW(rank->logits(), std::logic_error)
+            << "A failed participant transaction must retire the preceding host row";
+        // Partial success is equally terminal: a mixture of old and new shards
+        // cannot be published as one complete vocabulary.
+        for (auto *child:participants)
+        {
+            child->publishSnapshots(false);
+            child->advance_ok=true;
+        }
+        ASSERT_TRUE(rank->forwardPrefill(&token,1));verify_logits(0);
+        ASSERT_TRUE(rank->publishForcedDeviceResidentConditionToken(token,0));
+        participants.back()->advance_ok=false;
+        const int observations_before_failure=observation_count();
+        EXPECT_FALSE(advance(0));
+        EXPECT_THROW(rank->logits(), std::logic_error);
+        EXPECT_EQ(observation_count(), observations_before_failure);
+    }
+}
+
+/** @brief Every full replica, including a sole primary, must contain finite values. */
+TEST_F(Test__RankOrchestrator, TPSnapshot_ReplicatedRejectsEveryNonfiniteParticipant)
+{
+    for (const int degree : {1, 2, 4})
+    for (int invalid_participant = 0; invalid_participant < degree; ++invalid_participant)
+    for (const float invalid : {std::numeric_limits<float>::quiet_NaN(),
+                               std::numeric_limits<float>::infinity(),
+                               -std::numeric_limits<float>::infinity()})
+    {
+        SCOPED_TRACE(::testing::Message() << "TP" << degree << "/participant=" << invalid_participant
+                                         << "/invalid=" << invalid);
+        TPSnapshot snapshot;
+        snapshot.mode = SnapshotShardingMode::REPLICATED;
+        snapshot.tp_degree = degree;
+        for (int participant = 0; participant < degree; ++participant)
+        {
+            DeviceSnapshotData data;
+            data.device_index = participant;
+            data.rows = 1;
+            data.cols = 4;
+            data.data = {1.0f, -2.0f, 3.0f, 4.0f};
+            snapshot.device_data.push_back(std::move(data));
+        }
+        ASSERT_TRUE(snapshot.computeCombined());
+        snapshot.device_data[static_cast<size_t>(invalid_participant)].data[2] = invalid;
+        EXPECT_FALSE(snapshot.computeCombined());
+        EXPECT_FALSE(snapshot.combined_valid);
+        EXPECT_TRUE(snapshot.combined_data.empty());
+    }
+}
+
+/**
  * @brief Replicated GQA owns one complete K/V checkpoint, not one per TP device.
  *
  * The Qwen3.5 122B topology has two KV heads and may use four TP participants.
@@ -10636,6 +11499,71 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_CompletePublicationOwnsAssembly)
     }
 }
 
+/**
+ * @brief Explicit column publications override expert partial sums at TP 1..8.
+ *
+ * Unequal shard widths prove that assembly uses captured geometry, not a hidden
+ * degree-specific split. Missing/mixed participants must not shrink or reorder
+ * the diagnostic tensor. Device-free mocks exercise every backend identity.
+ */
+TEST_F(Test__RankOrchestrator, TPSnapshot_ExplicitColumnPartitionsOwnAssembly)
+{
+    enum class Fault { None, MissingParticipant, MixedPublication };
+    constexpr size_t rows = 6; // Three logical tokens, two route slots each.
+    for (const std::string key : {"layer0_MOE_ROUTE_CONTRIBUTIONS",
+                                 "MTP15_MOE_ROUTE_CONTRIBUTIONS"})
+    for (const auto backend : {DeviceType::CPU, DeviceType::CUDA, DeviceType::ROCm})
+    for (int degree = 1; degree <= 8; ++degree)
+    for (const auto fault : {Fault::None, Fault::MissingParticipant, Fault::MixedPublication})
+    {
+        if (degree == 1 && fault != Fault::None) continue;
+        SCOPED_TRACE(::testing::Message() << key << " backend=" << static_cast<int>(backend)
+            << " degree=" << degree << " fault=" << static_cast<int>(fault));
+        RankOrchestrator::Config config;
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        const size_t columns = degree * (degree + 1) / 2;
+        std::vector<float> expected(rows * columns);
+        size_t offset = 0;
+        for (int i = 0; i < degree; ++i)
+        {
+            config.devices.push_back(backend == DeviceType::CPU ? GlobalDeviceAddress::cpu(i) :
+                backend == DeviceType::CUDA ? GlobalDeviceAddress::cuda(i) : GlobalDeviceAddress::rocm(i));
+            config.weights.push_back(1.0f / degree);
+            auto runner = std::make_unique<MockDeviceGraphOrchestrator>();
+            const size_t local_columns = i + 1;
+            std::vector<float> shard(rows * local_columns);
+            for (size_t row = 0; row < rows; ++row)
+                for (size_t col = 0; col < local_columns; ++col)
+                    shard[row * local_columns + col] = expected[row * columns + offset + col] =
+                        static_cast<float>(1 + row * columns + offset + col);
+            if (i != degree - 1 || fault != Fault::MissingParticipant)
+                runner->set_mock_snapshot(key, rows, local_columns, shard,
+                    i == degree - 1 && fault == Fault::MixedPublication
+                        ? SnapshotPublication::SchemaPartition : SnapshotPublication::ColumnPartition);
+            runners.push_back(std::move(runner));
+            offset += local_columns;
+        }
+        auto model = llaminar2::test::MockModelContext::createMinimal();
+        model->setArchitecture("qwen35moe");
+        MockLocalTPContext::Config tp;
+        tp.devices = config.devices;
+        tp.weights = config.weights;
+        auto orchestrator = RankOrchestrator::createForTest(model, std::move(runners),
+            std::make_unique<MockLocalTPContext>(tp), config);
+        if (fault != Fault::None)
+        {
+            EXPECT_THROW(orchestrator->getTPSnapshot(key), std::runtime_error);
+            continue;
+        }
+        auto snapshot = orchestrator->getTPSnapshot(key);
+        EXPECT_EQ(snapshot.mode, SnapshotShardingMode::COLUMN_PARALLEL);
+        ASSERT_TRUE(snapshot.computeCombined());
+        EXPECT_EQ(snapshot.combined_rows, rows);
+        EXPECT_EQ(snapshot.combined_cols, columns);
+        EXPECT_EQ(snapshot.combined_data, expected);
+    }
+}
+
 TEST_F(Test__RankOrchestrator, TPSnapshot_PhaseSplitDecodeKeepsMoECombinedOutputReplicated)
 {
     auto runner0 = std::make_unique<MockDeviceGraphOrchestrator>();
@@ -10809,6 +11737,39 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_MTPQualifiersPreserveSchemaLayout)
         SnapshotShardingMode::REPLICATED);
 }
 
+/** @brief Numbered chunk scopes preserve stage layout and reject malformed keys. */
+TEST_F(Test__RankOrchestrator, TPSnapshot_PrefillChunkScopePreservesSchemaLayout)
+{
+    const StageShardingConfig sharding = {
+        {"FINAL_NORM", SnapshotShardingMode::REPLICATED},
+        {"LM_HEAD", SnapshotShardingMode::GATHERED},
+        {"GDN_OUTPUT", SnapshotShardingMode::ROW_PARALLEL},
+        {"QKV_PROJECTION", SnapshotShardingMode::PACKED_COLUMN_PARALLEL},
+    };
+    for (const std::string chunk : {"0", "12", "184467440737095516160"})
+    {
+        const std::string prefix = "PREFILL_CHUNK_" + chunk + "_";
+        for (const auto &[stage, mode] : sharding)
+        {
+            EXPECT_EQ(getStageShardingMode(prefix + stage, sharding), mode);
+            EXPECT_EQ(getStageShardingMode(prefix + "layer17_" + stage, sharding), mode);
+            EXPECT_EQ(getStageShardingMode(prefix + "LAYER17_" + stage, sharding), mode);
+        }
+        EXPECT_EQ(getStageShardingMode(prefix + "UNKNOWN_STAGE", sharding),
+                  SnapshotShardingMode::UNKNOWN);
+    }
+    for (const std::string malformed : {
+             "PREFILL_CHUNK_FINAL_NORM", "PREFILL_CHUNK__FINAL_NORM",
+             "PREFILL_CHUNK_-1_FINAL_NORM", "PREFILL_CHUNK_1x_FINAL_NORM",
+             "PREFILL_CHUNK_1", "PREFILL_CHUNK_1_",
+             "prefix_PREFILL_CHUNK_1_FINAL_NORM", "prefill_chunk_1_FINAL_NORM"})
+    {
+        EXPECT_EQ(prefillChunkSnapshotSemanticStageOffset(malformed), std::string_view::npos);
+        EXPECT_EQ(extractStageType(malformed), malformed);
+        EXPECT_EQ(getStageShardingMode(malformed, sharding), SnapshotShardingMode::UNKNOWN);
+    }
+}
+
 /**
  * @brief Capture spelling must not change a layer checkpoint's TP contract.
  */
@@ -10971,4 +11932,1111 @@ TEST_F(Test__RankOrchestrator, TPSnapshot_Replicated_RejectsDivergentReplicaPayl
     EXPECT_TRUE(snapshot.combined_data.empty());
     EXPECT_EQ(snapshot.combined_rows, 0);
     EXPECT_EQ(snapshot.combined_cols, 0);
+}
+
+/**
+ * @brief Main decode full-vocabulary embedding snapshots retain one complete row.
+ *
+ * Full dense replication and embedding-only mirroring are independent declared
+ * policies. Same-shaped one-token Prefill and ordinary sharded TP stay additive.
+ * Backend tags are inert mock identities; this regression never opens a GPU.
+ */
+TEST_F(Test__RankOrchestrator, TPSnapshot_PhaseSplitEmbeddingUsesTypedMainNamespace)
+{
+    enum class Placement { Sharded, ReplicatedDense, MirroredEmbeddingOnly, TPDisabled };
+    const std::vector<float> expected{1.25f, -2.5f, 3.75f, -4.0f};
+    for (const auto backend : {DeviceType::CUDA, DeviceType::ROCm})
+    for (const int degree : {2, 4})
+    for (const bool mtp_enabled : {false, true})
+    for (const auto placement : {Placement::Sharded, Placement::ReplicatedDense,
+                                Placement::MirroredEmbeddingOnly, Placement::TPDisabled})
+    {
+        const bool dense_tp = placement != Placement::TPDisabled;
+        const bool replicated_dense = placement == Placement::ReplicatedDense || placement == Placement::TPDisabled;
+        const bool mirrored_embedding_only = placement == Placement::MirroredEmbeddingOnly;
+        const bool full_embedding = dense_tp && (replicated_dense || mirrored_embedding_only);
+        SCOPED_TRACE(::testing::Message() << "backend=" << static_cast<int>(backend)
+            << " degree=" << degree << " mtp_enabled=" << mtp_enabled
+            << " placement=" << static_cast<int>(placement));
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        std::vector<MockDeviceGraphOrchestrator *> participants;
+        RankOrchestrator::Config config;
+        for (int participant = 0; participant < degree; ++participant)
+        {
+            auto runner = std::make_unique<MockDeviceGraphOrchestrator>();
+            participants.push_back(runner.get());
+            runners.push_back(std::move(runner));
+            config.devices.push_back(backend == DeviceType::CUDA
+                ? GlobalDeviceAddress::cuda(participant) : GlobalDeviceAddress::rocm(participant));
+            config.weights.push_back(1.0f / degree);
+        }
+        auto model = llaminar2::test::MockModelContext::createMinimal();
+        model->setArchitecture("qwen35moe");
+        model->setHeadCountKV(4);
+        auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
+        plan->enabled = true;
+        plan->topology = RoutedExpertPlacementTopology::TieredOverlay;
+        plan->continuation_domain_spec.dense_tp_enabled = dense_tp;
+        plan->continuation_domain_spec.dense_decode_replicated = replicated_dense;
+        plan->continuation_domain_spec.dense_decode_mirrored_embedding = mirrored_embedding_only;
+        plan->continuation_domain_spec.refreshDensePolicyFromFlags();
+        config.moe_routed_expert_plan = plan;
+        // Disabled uses the actual campaign default; enabled additionally covers
+        // the admitted MTP envelope without changing ordinary-main semantics.
+        config.mtp.enabled = mtp_enabled;
+        if (mtp_enabled)
+        {
+            config.mtp.draft_tokens = 3;
+            config.mtp.sidecar_dense_policy = MTPSidecarDensePolicy::ReplicatedPerParticipant;
+        }
+        MockLocalTPContext::Config tp_config;
+        tp_config.devices = config.devices;
+        tp_config.weights = config.weights;
+        auto rank = RankOrchestrator::createForTest(model, std::move(runners),
+            std::make_unique<MockLocalTPContext>(tp_config), config);
+        /**
+         * @brief Publish actual replica or vocabulary-partial mock bytes.
+         * @param key Exact semantic namespace under test.
+         * @param replicas Whether every participant owns the full value.
+         * @param publication Explicit finalizer authority, if one exists.
+         */
+        const auto publish = [&](const std::string &key, bool replicas,
+            SnapshotPublication publication = SnapshotPublication::SchemaPartition)
+        {
+            for (auto *participant : participants)
+            {
+                auto values = expected;
+                if (!replicas)
+                    for (auto &value : values) value /= degree;
+                participant->set_mock_snapshot(key, 1, expected.size(), std::move(values), publication);
+            }
+        };
+        /**
+         * @brief Exercise real typed assembly and require each element exactly once.
+         * @param key Published checkpoint whose producer authority is under test.
+         * @param replicas Expected typed assembly mode.
+         */
+        const auto verify = [&](const std::string &key, bool replicas)
+        {
+            auto snapshot = rank->getTPSnapshot(key);
+            EXPECT_EQ(snapshot.mode, replicas ? SnapshotShardingMode::REPLICATED
+                                             : SnapshotShardingMode::ROW_PARALLEL);
+            EXPECT_EQ(snapshot.device_data.size(), static_cast<size_t>(degree));
+            ASSERT_TRUE(snapshot.computeCombined());
+            EXPECT_EQ(snapshot.combined_rows, 1u);
+            EXPECT_EQ(snapshot.combined_cols, expected.size());
+            EXPECT_EQ(snapshot.combined_data, expected);
+        };
+        const int token = 42;
+        // Same shape, alternating actual phases: stale Decode must not change Prefill1.
+        for (const bool decode : {false, true, false, true})
+        {
+            publish("EMBEDDING", decode && full_embedding);
+            if (decode) ASSERT_TRUE(rank->forward(&token, 1));
+            else ASSERT_TRUE(rank->forwardPrefill(&token, 1));
+            verify("EMBEDDING", decode && full_embedding);
+        }
+        if (full_embedding)
+        {
+            // Compare every nonprimary replica; selecting rank0 would hide these errors.
+            for (int peer = 1; peer < degree; ++peer)
+            {
+                publish("EMBEDDING", true);
+                auto divergent = expected;
+                divergent.front() += 1.0f;
+                participants[peer]->set_mock_snapshot("EMBEDDING", 1, expected.size(), std::move(divergent));
+                auto snapshot = rank->getTPSnapshot("EMBEDDING");
+                EXPECT_EQ(snapshot.mode, SnapshotShardingMode::REPLICATED);
+                EXPECT_FALSE(snapshot.computeCombined());
+            }
+        }
+        // A mirrored embedding alone must not reclassify dense attention partials.
+        publish("layer0_ATTENTION_OUTPUT", replicated_dense && dense_tp);
+        verify("layer0_ATTENTION_OUTPUT", replicated_dense && dense_tp);
+        // The exact ordinary main global namespace is the only new policy target.
+        // MTP vocabulary and request/scalar condition snapshots keep their schema.
+        for (const std::string key : {"MTP0_EMBEDDING", "MTP2_EMBEDDING",
+                "MTP_SCALAR_CONDITION_EMBEDDING", "MTP_REQUEST_BATCH_CONDITION_EMBEDDING",
+                "MTP_SCALAR_CONDITION_MTP0_EMBEDDING", "layer0_EMBEDDING"})
+        {
+            publish(key, false);
+            verify(key, false);
+        }
+        // A real prefill allreduce finalizer remains complete in either placement.
+        ASSERT_TRUE(rank->forwardPrefill(&token, 1));
+        publish("EMBEDDING", true, SnapshotPublication::CompleteValue);
+        verify("EMBEDDING", true);
+    }
+}
+
+/**
+ * @brief Retained heads use historical ownership and never current decode logits.
+ *
+ * Mock children own real CPU FP32 local tensors; production forward fills the
+ * rank's ordinary gatherer with deliberately different values. No device API
+ * or model weights are needed to reproduce the temporal ownership defect.
+ */
+TEST_F(Test__RankOrchestrator, TPSnapshot_RetainedPrefillHeadNeverUsesCurrentGatherer)
+{
+    for (const int degree : {2, 4})
+    for (const SnapshotPublication publication : {
+             SnapshotPublication::CompleteValue,
+             SnapshotPublication::ColumnPartition,
+             SnapshotPublication::SchemaPartition})
+    for (const auto policy : {MTPTerminalHeadPolicy::VocabularySharded,
+                              MTPTerminalHeadPolicy::MirroredFullVocabulary})
+    {
+        SCOPED_TRACE(::testing::Message() << "TP" << degree << "/publication="
+            << static_cast<int>(publication) << "/policy=" << static_cast<int>(policy));
+        MockDeviceGraphOrchestrator::Config child_config;
+        child_config.vocab_size = 4;
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        std::vector<MockDeviceGraphOrchestrator *> children;
+        const std::vector<float> historical{101.0f, 102.0f, 103.0f, 104.0f};
+        const std::string key = "PREFILL_CHUNK_3_LM_HEAD";
+        for (int participant = 0; participant < degree; ++participant)
+        {
+            auto child = std::make_unique<MockDeviceGraphOrchestrator>(child_config);
+            child->set_primary_device_id(DeviceId::cuda(participant));
+            child->set_mock_logits_local(4 / degree, std::vector<float>(4 / degree, 1.0f));
+            const size_t columns = publication == SnapshotPublication::ColumnPartition
+                ? 4 / degree : 4;
+            const size_t offset = publication == SnapshotPublication::ColumnPartition
+                ? participant * columns : 0;
+            child->set_mock_snapshot(key, 1, columns,
+                std::vector<float>(historical.begin() + offset,
+                                   historical.begin() + offset + columns), publication);
+            children.push_back(child.get());
+            runners.push_back(std::move(child));
+        }
+        auto model = llaminar2::test::MockModelContextBuilder()
+            .usePreset(llaminar2::test::ModelPreset::MINIMAL).setVocabSize(4).build();
+        model->setArchitecture("qwen35moe");
+        auto config = makeRankConfigForRunnerCount(degree);
+        config.mtp.terminal_head_policy = policy;
+        auto rank = RankOrchestrator::createForTest(std::move(model), std::move(runners),
+            makeTPContextForRunnerCount(degree), config);
+        rank->setSkipLogitsGatherDecode(false);
+        const int32_t token = 17;
+        for (const float current : {7.0f, 19.0f})
+        {
+            for (auto *child : children)
+                child->set_mock_logits_local(4 / degree, std::vector<float>(4 / degree, current));
+            ASSERT_TRUE(rank->forward(&token, 1));
+            // Preserve the existing unscoped API: it exposes the CURRENT gather.
+            auto live = rank->getTPSnapshot("LM_HEAD");
+            ASSERT_TRUE(live.computeCombined());
+            EXPECT_EQ(live.combined_data, std::vector<float>(4, current));
+            if (publication == SnapshotPublication::SchemaPartition &&
+                policy == MTPTerminalHeadPolicy::VocabularySharded)
+            {
+                EXPECT_THROW(rank->getTPSnapshot(key), std::runtime_error);
+                continue;
+            }
+            auto retained = rank->getTPSnapshot(key);
+            EXPECT_EQ(retained.mode, publication == SnapshotPublication::ColumnPartition
+                ? SnapshotShardingMode::COLUMN_PARALLEL : SnapshotShardingMode::REPLICATED);
+            EXPECT_EQ(retained.device_data.size(), static_cast<size_t>(degree));
+            ASSERT_TRUE(retained.computeCombined());
+            EXPECT_EQ(retained.combined_rows, 1u);
+            EXPECT_EQ(retained.combined_cols, 4u);
+            EXPECT_EQ(retained.combined_data, historical);
+        }
+        if (publication == SnapshotPublication::SchemaPartition &&
+            policy == MTPTerminalHeadPolicy::MirroredFullVocabulary)
+        {
+            // Declared replication never licenses omission or disagreement.
+            children.back()->set_mock_snapshot(key, 1, 4, std::vector<float>(4, -9.0f));
+            auto disagreement = rank->getTPSnapshot(key);
+            EXPECT_FALSE(disagreement.computeCombined());
+            children.back()->set_mock_snapshot(key, 0, 0, {});
+            EXPECT_THROW(rank->getTPSnapshot(key), std::runtime_error);
+        }
+    }
+}
+
+namespace
+{
+/** @brief Host-only DGO fixture retaining the actual graph configuration used by production snapshot dispatch. */
+class QueryKVSnapshotOwner final : public DeviceGraphOrchestrator
+{
+public:
+    /**
+     * @brief Retain producer geometry without initialization, weights, backend access or cache allocation.
+     * @param config Actual graph metadata used by Rank snapshot geometry dispatch.
+     * @param member Original physical participant identity.
+     */
+    QueryKVSnapshotOwner(const GraphConfig &config, DeviceId member)
+        : DeviceGraphOrchestrator(std::make_shared<QwenStandardGraph>(config)), member_(member) {}
+    /** @return Original participant identity independently of any GPU execution state. */
+    DeviceId primaryDeviceId() const override { return member_; }
+    /**
+     * @brief Read the retained host fixture publication without observing execution state.
+     * @param key Original semantic transaction key.
+     * @return Exact immutable publication, or an absent result.
+     */
+    SnapshotInfo getSnapshotWithShape(const std::string &key) const override
+    {
+        const auto it = values.find(key);
+        if (it == values.end()) return {};
+        return {.data = it->second.data(), .size = it->second.size(), .rows = 3,
+            .cols = it->second.size() / 3, .publication = publication};
+    }
+    std::unordered_map<std::string, std::vector<float>> values;
+    SnapshotPublication publication = SnapshotPublication::SchemaPartition;
+private:
+    DeviceId member_;
+};
+/** @brief Retained source owner and original participant handles used by adversarial snapshot regressions. */
+struct QueryKVSnapshotRank
+{
+    std::unique_ptr<RankOrchestrator> rank;
+    std::vector<QueryKVSnapshotOwner *> owners;
+};
+/**
+ * @brief Construct the real rank consumer with nonordinal members and original producer head intervals.
+ * @param degree Canonical participant count1..8.
+ * @param first_layer Absolute first owned PP layer; default0 is the original full test model.
+ * @param local_layers Actual number of owned layers.
+ * @param total_layers Original global source layer count.
+ * @return Real orchestration owner plus borrowed host-only producer handles.
+ */
+QueryKVSnapshotRank makeQueryKVSnapshotRank(int degree, int first_layer = 0, int local_layers = 4, int total_layers = 4)
+{
+    RankOrchestrator::Config rank_config;
+    std::vector<DeviceId> members;
+    for (int rank = 0; rank < degree; ++rank)
+    {
+        members.push_back(DeviceId::rocm(degree - 1 - rank));
+        rank_config.devices.push_back(GlobalDeviceAddress::rocm(degree - 1 - rank));
+        rank_config.weights.push_back(1.f / degree);
+    }
+    rank_config.mtp.enabled = true; rank_config.mtp.draft_tokens = 1;
+    rank_config.mtp.sidecar_dense_policy = MTPSidecarDensePolicy::ReplicatedPerParticipant;
+    auto tp = std::make_shared<TensorParallelConfig>(TensorParallelConfig::equalSplit(degree, 24, 2, 10240, 248320,
+        members, KVHeadCoveragePolicy::QueryInterval,
+        QueryHeadPartitionDeclaration::fromOriginalConsumers(24, {{16, 48}})));
+    QueryKVSnapshotRank result;
+    std::vector<std::unique_ptr<IInferenceRunner>> runners;
+    for (int participant = 0; participant < degree; ++participant)
+    {
+        const auto &a = tp->forRank(participant);
+        GraphConfig config; config.tp_config = tp; config.local_rank = participant; config.tp_device_idx = participant;
+        config.n_heads = 24; config.n_kv_heads = 2; config.head_dim = 2;
+        config.n_layers = local_layers; config.total_n_layers = total_layers; config.pp_layer_offset = first_layer;
+        config.layer_head_dim = std::vector<int>(static_cast<size_t>(total_layers), 2);
+        if (first_layer > 0) config.layer_head_dim[static_cast<size_t>(first_layer - 1)] = 4; // Wrong local rebasing must fail.
+
+        config.head_start = a.head_start; config.local_n_heads = a.head_count; config.local_n_kv_heads = a.kv_head_count;
+        auto owner = std::make_unique<QueryKVSnapshotOwner>(config, members[participant]);
+        for (const auto stage : {"K_PROJECTION", "V_PROJECTION", "K_NORM", "K_ROPE", "KV_APPEND_SOURCE_K", "KV_APPEND_SOURCE_V",
+                                "KV_CACHE_K", "KV_CACHE_V", "ATTENTION_EFFECTIVE_K", "ATTENTION_EFFECTIVE_V", "ATTENTION_EFFECTIVE_K_ROW0"})
+        {
+            std::vector<float> data;
+            for (int row = 0; row < 3; ++row) for (int head = a.kv_head_start; head < a.kvHeadEnd(); ++head)
+            { data.push_back(float(100 * row + 10 * head + 1)); data.push_back(float(100 * row + 10 * head + 2)); }
+            const auto key = "layer3_" + std::string(stage);
+            owner->values[key] = data;
+            owner->values["PREFILL_CHUNK_0_" + key] = data;
+            owner->values["MTP_SCALAR_CONDITION_" + key] = data;
+        }
+        owner->values["MTP0_K_PROJECTION"] = {1,2,11,12,101,102,111,112,201,202,211,212};
+        result.owners.push_back(owner.get()); runners.push_back(std::move(owner));
+    }
+    auto model = llaminar2::test::MockModelContext::createMinimal();
+    model->setArchitecture("qwen35moe"); model->setHeadCountKV(2);
+    MockLocalTPContext::Config context; context.devices = rank_config.devices; context.weights = rank_config.weights;
+    result.rank = RankOrchestrator::createForTest(model, std::move(runners), std::make_unique<MockLocalTPContext>(context), rank_config);
+    return result;
+}
+}
+/** @test Real rank assembly checks each subset replica and reconstructs original full heads for every count1..8. */
+TEST_F(Test__RankOrchestrator, TPSnapshot_QueryKVUsesActualProducerIntervalsEveryDegree)
+{
+    const std::vector<float> expected = {1,2,11,12,101,102,111,112,201,202,211,212};
+    for (int degree = 1; degree <= 8; ++degree)
+    {
+        SCOPED_TRACE(degree);
+        auto fixture = makeQueryKVSnapshotRank(degree);
+        for (const auto stage : {"K_PROJECTION", "V_PROJECTION", "K_NORM", "K_ROPE", "KV_APPEND_SOURCE_K", "KV_APPEND_SOURCE_V",
+                                "KV_CACHE_K", "KV_CACHE_V", "ATTENTION_EFFECTIVE_K", "ATTENTION_EFFECTIVE_V", "ATTENTION_EFFECTIVE_K_ROW0"})
+        for (const auto prefix : {"", "PREFILL_CHUNK_0_", "MTP_SCALAR_CONDITION_"})
+        {
+            const auto key = std::string(prefix) + "layer3_" + stage;
+            SCOPED_TRACE(key);
+            auto value = fixture.rank->getTPSnapshot(key);
+            EXPECT_EQ(value.mode, SnapshotShardingMode::PACKED_COLUMN_PARALLEL);
+            ASSERT_EQ(value.column_groups.size(), 2u);
+            for (int participant = 0; participant < degree; ++participant)
+            {
+                EXPECT_EQ(value.device_data[participant].device_index, participant);
+                EXPECT_EQ(value.device_data[participant].device_id.local_device_id, degree - 1 - participant);
+            }
+            ASSERT_TRUE(value.computeCombined());
+            EXPECT_EQ(value.combined_data, expected);
+        }
+        auto full = fixture.rank->getTPSnapshot("MTP0_K_PROJECTION");
+        ASSERT_TRUE(full.computeCombined()); EXPECT_EQ(full.combined_data, expected);
+        for (const auto &group : full.column_groups) EXPECT_EQ(group.mode, degree > 1
+            ? SnapshotColumnGroupMode::REPLICATED : SnapshotColumnGroupMode::SUBSET_REPLICATED);
+    }
+}
+/** @test Missing/malformed retained producers never shrink, concatenate, or bypass replica agreement. */
+TEST_F(Test__RankOrchestrator, TPSnapshot_QueryKVRejectsMissingConflictingAndDivergentPublications)
+{
+    auto fixture = makeQueryKVSnapshotRank(4);
+    const auto original = fixture.owners[3]->values["layer3_K_PROJECTION"];
+    fixture.owners[3]->values["layer3_K_PROJECTION"][0] += 1.f;
+    auto diverged = fixture.rank->getTPSnapshot("layer3_K_PROJECTION");
+    EXPECT_FALSE(diverged.computeCombined()); // Both original head1 replicas must agree.
+    fixture.owners[3]->values["layer3_K_PROJECTION"] = original;
+    fixture.owners[3]->values.erase("layer3_K_PROJECTION");
+    EXPECT_THROW(fixture.rank->getTPSnapshot("layer3_K_PROJECTION"), std::invalid_argument);
+    fixture.owners[3]->values["layer3_K_PROJECTION"] = original;
+    fixture.owners[3]->publication = SnapshotPublication::ColumnPartition;
+    EXPECT_THROW(fixture.rank->getTPSnapshot("layer3_K_PROJECTION"), std::runtime_error);
+    fixture.owners[3]->publication = SnapshotPublication::CompleteValue;
+    fixture.owners[3]->values["layer3_K_PROJECTION"] = {1,2,11,12,101,102,111,112,201,202,211,212};
+    auto complete = fixture.rank->getTPSnapshot("layer3_K_PROJECTION");
+    EXPECT_EQ(complete.mode, SnapshotShardingMode::REPLICATED);
+    ASSERT_TRUE(complete.computeCombined()); EXPECT_EQ(complete.combined_data, fixture.owners[3]->values["layer3_K_PROJECTION"]);
+}
+
+/** @test Original absolute PP bounds and historical source names are checked before any default geometry lookup. */
+TEST_F(Test__RankOrchestrator, TPSnapshot_QueryKVRejectsForeignLayersAndKeepsAbsolutePPSource)
+{
+    auto fixture = makeQueryKVSnapshotRank(4, 4, 4, 12);
+    for (auto *owner : fixture.owners)
+    {
+        const auto data = owner->values.at("layer3_K_PROJECTION");
+        for (const auto key : {"layer7_K_PROJECTION", "PREFILL_CHUNK_2_layer7_K_PROJECTION",
+            "MTP_SCALAR_CONDITION_layer7_K_PROJECTION", "layer3_K_PROJECTION", "layer8_K_PROJECTION",
+            "layer12_K_PROJECTION", "layer2147483648_K_PROJECTION", "K_PROJECTION"})
+            owner->values[key] = data;
+    }
+    const std::vector<float> expected = {1,2,11,12,101,102,111,112,201,202,211,212};
+    for (const auto key : {"layer7_K_PROJECTION", "PREFILL_CHUNK_2_layer7_K_PROJECTION", "MTP_SCALAR_CONDITION_layer7_K_PROJECTION"})
+    {
+        auto value = fixture.rank->getTPSnapshot(key);
+        ASSERT_TRUE(value.computeCombined()); EXPECT_EQ(value.combined_data, expected);
+    }
+    for (const auto key : {"layer3_K_PROJECTION", "layer8_K_PROJECTION", "layer12_K_PROJECTION",
+                           "layer2147483648_K_PROJECTION", "K_PROJECTION"})
+        EXPECT_THROW(fixture.rank->getTPSnapshot(key), std::invalid_argument);
+    // A finalizer publishes the complete immutable value; obsolete/missing
+    // partial source layers must not be looked up before this authority wins.
+    fixture.owners[3]->publication = SnapshotPublication::CompleteValue;
+    fixture.owners[3]->values["layer999_K_PROJECTION"] = expected;
+    auto complete = fixture.rank->getTPSnapshot("layer999_K_PROJECTION");
+    EXPECT_EQ(complete.mode, SnapshotShardingMode::REPLICATED);
+    ASSERT_TRUE(complete.computeCombined()); EXPECT_EQ(complete.combined_data, expected);
+}
+
+namespace
+{
+/** @brief Passive setup owner; it records the real Rank call without running model arithmetic. */
+class HostServingMaterializationWitness final : public MockDeviceGraphOrchestrator
+{
+public:
+    /** @brief Retain a literal fixture participant and observable lifetime, not a hardware placement. */
+    HostServingMaterializationWitness(int participant,std::shared_ptr<std::atomic<int>> owners)
+        : logical_participant(participant),live_owners_(std::move(owners)) { ++*live_owners_; }
+    /** @brief Retire the injected owner after its real Rank and worker pool leave. */
+    ~HostServingMaterializationWitness() override { --*live_owners_; }
+    /** @return Actual CPU lifecycle unless a negative deliberately supplies a wrong declaration. */
+    ServingGraphPreparationKind servingGraphPreparationKind() const noexcept override
+    {
+        return declared_kind ? *declared_kind : MockDeviceGraphOrchestrator::servingGraphPreparationKind();
+    }
+    /** @brief Record every exact setup plan and the persistent worker that delivered it. */
+    bool materializeServingGraphFamilyWithoutLaunch(const ServingGraphFamilyMaterializationPlan &plan) override
+    {
+        plans.push_back(plan);
+        workers.push_back(std::this_thread::get_id());
+        if (throw_failure) throw std::runtime_error("literal CPU materialization failure");
+        if (fail || !plan.valid()) return false;
+        if (sealed && !sealed->sameCaptureIdentity(plan)) return false;
+        sealed=plan;
+        return true;
+    }
+    int logical_participant;
+    std::vector<ServingGraphFamilyMaterializationPlan> plans;
+    std::vector<std::thread::id> workers;
+    std::optional<ServingGraphPreparationKind> declared_kind;
+    bool fail=false,throw_failure=false;
+private:
+    std::shared_ptr<std::atomic<int>> live_owners_;
+    std::optional<ServingGraphFamilyMaterializationPlan> sealed;
+};
+/** @brief Distinct logical NUMA endpoints, with no native inventory or model allocation. */
+struct HostServingMaterializationFixture
+{
+    std::shared_ptr<std::atomic<int>> live=std::make_shared<std::atomic<int>>(0);
+    std::vector<std::unique_ptr<IInferenceRunner>> children;
+    std::vector<HostServingMaterializationWitness *> observed;
+    std::unique_ptr<MockLocalTPContext> context;
+    RankOrchestrator::Config config;
+    /** @brief Freeze the original declared order, including reversed physical-locality labels. */
+    explicit HostServingMaterializationFixture(int count,bool reverse=false)
+    {
+        MockLocalTPContext::Config local;
+        config.mode=RankOrchestrator::ParallelismMode::TP;
+        config.backend=CollectiveBackendType::HOST;
+        for(int index=0;index<count;++index)
+        {
+            const int endpoint=reverse ? count-index-1 : index;
+            local.devices.push_back(GlobalDeviceAddress::cpu(endpoint));
+            local.weights.push_back(1.0f/count);
+            auto child=std::make_unique<HostServingMaterializationWitness>(index,live);
+            observed.push_back(child.get());children.push_back(std::move(child));
+        }
+        config.devices=local.devices;config.weights=local.weights;
+        context=std::make_unique<MockLocalTPContext>(local);
+    }
+    /** @return The actual production Rank with passive children; no materialization is bypassed. */
+    std::unique_ptr<RankOrchestrator> build()
+    {
+        return RankOrchestrator::createForTest(llaminar2::test::MockModelContext::createMinimal(),
+            std::move(children),std::move(context),config);
+    }
+};
+/** @return An exact positive frozen setup plan; it contains no inference request or seed. */
+ServingGraphFamilyMaterializationPlan hostServingPlan(TensorBase *ingress=nullptr)
+{
+    return {.prefill_bucket_rows={1,4,16},.prefill_pad_token_id=3,
+        .main_decode_graph=ServingMainDecodeGraphKind::HistoryBearingSerial,.pipeline_hidden_input=ingress};
+}
+}
+/** @test Actual Rank forwards the exact CPU family to1/2/4/8 owners with stable worker binding. */
+TEST(RankServingHostMaterialization, ExactPlanRepeatAndLogicalParticipantWorkersWithoutInference)
+{
+    for(int count:{1,2,4,8})
+    for(bool reverse:{false,true})
+    {
+        SCOPED_TRACE(::testing::Message()<<"count="<<count<<" reverse="<<reverse);
+        HostServingMaterializationFixture fixture(count,reverse);
+        const auto members=fixture.config.devices;
+        FP32Tensor ingress({1,4});
+        const auto plan=hostServingPlan(&ingress);
+        auto rank=fixture.build();
+        ASSERT_EQ(rank->servingGraphPreparationKind(),ServingGraphPreparationKind::EagerHostGraph);
+        const auto caller=std::this_thread::get_id();
+        for(int repeat=0;repeat<3;++repeat)
+            ASSERT_TRUE(rank->materializeServingGraphFamilyWithoutLaunch(plan));
+        ASSERT_NE(rank->localTPContext(),nullptr);
+        EXPECT_EQ(rank->localTPContext()->devices(),members);
+        std::set<std::thread::id> workers;
+        for(int index=0;index<count;++index)
+        {
+            const auto *child=fixture.observed[index];
+            EXPECT_EQ(child->logical_participant,index);
+            ASSERT_EQ(child->plans.size(),3u);
+            ASSERT_EQ(child->workers.size(),3u);
+            for(size_t call=0;call<3;++call)
+            {
+                EXPECT_TRUE(child->plans[call].sameCaptureIdentity(plan));
+                EXPECT_EQ(child->workers[call],child->workers.front());
+            }
+            workers.insert(child->workers.front());
+            EXPECT_EQ(child->forward_call_count(),0u);
+            EXPECT_EQ(child->clear_cache_call_count(),0u);
+            EXPECT_EQ(child->servingGraphPreparationKind(),ServingGraphPreparationKind::EagerHostGraph);
+            if(count==1)EXPECT_EQ(child->workers.front(),caller);
+            else EXPECT_NE(child->workers.front(),caller);
+        }
+        EXPECT_EQ(workers.size(),size_t(count));
+        rank.reset();
+        EXPECT_EQ(fixture.live->load(),0);
+    }
+}
+/** @test An invalid plan is rejected before any materializer or model operation. */
+TEST(RankServingHostMaterialization, InvalidFrozenPlanDoesNotReachChildren)
+{
+    HostServingMaterializationFixture fixture(2);auto rank=fixture.build();
+    for(int fault:{0,1,2})
+    {
+        auto invalid=hostServingPlan();
+        if(fault==0)invalid.prefill_bucket_rows.clear();
+        if(fault==1)invalid.prefill_bucket_rows={0};
+        if(fault==2)invalid.main_decode_graph=ServingMainDecodeGraphKind::Unspecified;
+        EXPECT_FALSE(rank->materializeServingGraphFamilyWithoutLaunch(invalid));
+    }
+    for(const auto *child:fixture.observed)
+    { EXPECT_TRUE(child->plans.empty());EXPECT_EQ(child->forward_call_count(),0u); }
+}
+/** @test Missing owner and context/cardinality faults cannot produce a successful group. */
+TEST(RankServingHostMaterialization, MissingOwnerOrLocalTPAuthorityDoesNotPartiallyMaterialize)
+{
+    for(int fault:{0,1,2})
+    {
+        HostServingMaterializationFixture fixture(2);
+        if(fault==0)
+        {
+            fixture.children[1].reset();fixture.observed[1]=nullptr;
+            // The existing authority query rejects an absent participant
+            // during construction. Failed construction retires every moved
+            // owner; the observation pointers must never be dereferenced.
+            EXPECT_THROW(fixture.build(),std::logic_error);
+            EXPECT_EQ(fixture.live->load(),0);
+            continue;
+        }
+        if(fault==1)fixture.context.reset();
+        if(fault==2)
+        {
+            MockLocalTPContext::Config single;single.devices={GlobalDeviceAddress::cpu(0)};single.weights={1.0f};
+            fixture.context=std::make_unique<MockLocalTPContext>(single);
+        }
+        auto rank=fixture.build();
+        EXPECT_FALSE(rank->materializeServingGraphFamilyWithoutLaunch(hostServingPlan()));
+        for(const auto *child:fixture.observed)if(child)EXPECT_TRUE(child->plans.empty());
+    }
+}
+/** @test CPU cannot claim a native-GPU lifecycle or silently join an unresolved/mixed family. */
+TEST(RankServingHostMaterialization, WrongOrUnresolvedPreparationLocusFailsBeforeDispatch)
+{
+    for(int fault:{0,1,2})
+    {
+        HostServingMaterializationFixture fixture(2);
+        if(fault==0)fixture.observed[1]->declared_kind=ServingGraphPreparationKind::Unresolved;
+        if(fault==1)
+            for(auto *child:fixture.observed)child->declared_kind=ServingGraphPreparationKind::NativeDeviceExecutableFamily;
+        if(fault==2)fixture.observed[1]->set_primary_device_id(DeviceId::cuda(7));
+        auto rank=fixture.build();
+        EXPECT_FALSE(rank->materializeServingGraphFamilyWithoutLaunch(hostServingPlan()));
+        for(const auto *child:fixture.observed)EXPECT_TRUE(child->plans.empty());
+    }
+}
+/** @test False and exceptional child setup are never converted to successful materialization. */
+TEST(RankServingHostMaterialization, ChildFailureAndExceptionRemainFatalAfterCompleteFanout)
+{
+    for(bool throwing:{false,true})
+    {
+        HostServingMaterializationFixture fixture(2);
+        fixture.observed[1]->fail=!throwing;fixture.observed[1]->throw_failure=throwing;
+        auto rank=fixture.build();const auto plan=hostServingPlan();
+        if(throwing)EXPECT_THROW(rank->materializeServingGraphFamilyWithoutLaunch(plan),std::runtime_error);
+        else EXPECT_FALSE(rank->materializeServingGraphFamilyWithoutLaunch(plan));
+        for(const auto *child:fixture.observed)
+        {
+            ASSERT_EQ(child->plans.size(),1u);
+            EXPECT_TRUE(child->plans.front().sameCaptureIdentity(plan));
+            EXPECT_EQ(child->forward_call_count(),0u);
+        }
+    }
+}
+/** @test A repeated child seals its own exact plan; Rank never rewrites a changed identity to make it pass. */
+TEST(RankServingHostMaterialization, ChangedSealedPlanIsForwardedExactlyAndRejectedByOwner)
+{
+    HostServingMaterializationFixture fixture(2);auto rank=fixture.build();
+    const auto original=hostServingPlan();
+    ASSERT_TRUE(rank->materializeServingGraphFamilyWithoutLaunch(original));
+    auto changed=original;changed.prefill_pad_token_id=4;
+    EXPECT_FALSE(rank->materializeServingGraphFamilyWithoutLaunch(changed));
+    for(const auto *child:fixture.observed)
+    {
+        ASSERT_EQ(child->plans.size(),2u);
+        EXPECT_TRUE(child->plans[0].sameCaptureIdentity(original));
+        EXPECT_TRUE(child->plans[1].sameCaptureIdentity(changed));
+        EXPECT_EQ(child->workers[0],child->workers[1]);
+        EXPECT_EQ(child->forward_call_count(),0u);
+    }
+}
+
+/**
+ * @brief Preserve original rank condition ownership across the existing packed TP probe.
+ * Distinct native child generations must authenticate locally, while logical
+ * pending values agree. No GPU mailbox pointer is dereferenced by this replay.
+ */
+TEST_F(Test__RankOrchestrator, PrefixStateProbeRetainsOriginalMirroredPendingCondition)
+{
+    class Participant final : public MockDeviceGraphOrchestrator
+    {
+    public:
+        /** @brief Publish one existing typed mock mailbox through the actual rank adoption entrypoint. */
+        bool publishForcedDeviceResidentConditionToken(int32_t token,int slot) override
+        {
+            if (slot != 0) return false;
+            pending_token = token;
+            ready = true;
+            ++generation;
+            return true;
+        }
+        /** @brief Return stable participant-local addresses and its independent publication identity. */
+        DeviceResidentLogicalSequenceStateHandle deviceResidentLogicalSequenceState() const override
+        {
+            if (!ready) return {};
+            DeviceResidentLogicalSequenceStateHandle state;
+            state.target_positions_device = words.data();
+            state.target_sequence_lengths_device = words.data()+1;
+            state.accepted_state_counts_device = words.data()+2;
+            state.next_condition_tokens_device = words.data()+3;
+            state.all_drafts_accepted_flags_device = words.data()+4;
+            state.stopped_flags_device = words.data()+5;
+            state.publication_ok_flags_device = words.data()+6;
+            state.request_count = 1;
+            state.device = primaryDeviceId();
+            state.stream = const_cast<int*>(&stream);
+            state.ready_event = const_cast<int*>(&event);
+            state.live_state_epoch = epoch;
+            state.publication_generation = generation;
+            return state;
+        }
+        /** @brief Attach the existing scalar packed observation to the real mock prefix snapshot. */
+        PrefixRuntimeStateSnapshot prefixStateProbe(const PrefixProbeCapturePolicy& policy) const override
+        {
+            auto snapshot = MockDeviceGraphOrchestrator::prefixStateProbe(policy);
+            const auto current = deviceResidentLogicalSequenceState();
+            if (policy.capture_device_logical_state && current.valid() && !omit)
+            {
+                snapshot.resident_condition = altered.value_or(PrefixResidentConditionProbe{
+                    .device=current.device,
+                    .publication_generation=current.publication_generation,
+                    .live_state_epoch=current.live_state_epoch,
+                    .target_position=snapshot.current_position,
+                    .next_condition_token=pending_token,
+                    .publication_ok=true,
+                    .stopped=false});
+            }
+            if (during_probe) during_probe();
+            return snapshot;
+        }
+        std::function<void()> during_probe;
+        bool ready = false, omit = false;
+        int pending_token = 760;
+        std::uint64_t epoch = 1, generation = 100;
+        std::optional<PrefixResidentConditionProbe> altered;
+    private:
+        std::array<int32_t,7> words{};
+        int stream=1,event=2;
+    };
+    for (const auto backend : {DeviceType::CUDA,DeviceType::ROCm})
+    for (const int degree : {2,4,8})
+    {
+        SCOPED_TRACE(::testing::Message()<<static_cast<int>(backend)<<"/TP"<<degree);
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        std::vector<Participant*> children(static_cast<std::size_t>(degree));
+        auto config = makeRankConfigForRunnerCount(degree);
+        for (std::size_t index=0;index<children.size();++index)
+        {
+            auto child=std::make_unique<Participant>();
+            child->set_primary_device_id({backend,static_cast<int>(index)});
+            child->set_prefix_probe_position_override(30);
+            child->generation += index*100;
+            child->epoch += index*10;
+            children[index]=child.get();
+            runners.push_back(std::move(child));
+            config.devices[index]=backend==DeviceType::CUDA
+                ?GlobalDeviceAddress::cuda(static_cast<int>(index))
+                :GlobalDeviceAddress::rocm(static_cast<int>(index));
+        }
+        MockLocalTPContext::Config tp;
+        tp.devices=config.devices;
+        tp.weights=config.weights;
+        auto rank=RankOrchestrator::createForTest(
+            llaminar2::test::MockModelContext::createMinimal(),std::move(runners),
+            std::make_unique<MockLocalTPContext>(tp),config);
+        ASSERT_TRUE(rank->publishForcedDeviceResidentConditionToken(760,0));
+        const auto owner=rank->deviceResidentLogicalSequenceState();
+        ASSERT_TRUE(owner.valid());
+        PrefixProbeCapturePolicy policy;
+        policy.capture_device_logical_state=true;
+        const auto observed=rank->prefixStateProbe(policy);
+        ASSERT_TRUE(observed.resident_condition);
+        EXPECT_EQ(observed.current_position,30);
+        EXPECT_EQ(observed.resident_condition->device,owner.device);
+        EXPECT_EQ(observed.resident_condition->publication_generation,owner.publication_generation);
+        EXPECT_EQ(observed.resident_condition->live_state_epoch,owner.live_state_epoch);
+        EXPECT_EQ(observed.resident_condition->next_condition_token,760);
+        EXPECT_FALSE(observed.resident_condition->response_disposition);
+        EXPECT_NE(children[0]->generation,children[1]->generation);
+        EXPECT_NE(children[0]->epoch,children[1]->epoch);
+        children[1]->omit=true;
+        EXPECT_THROW(static_cast<void>(rank->prefixStateProbe(policy)),std::runtime_error);
+        children[1]->omit=false;
+        auto actual=*children[1]->prefixStateProbe(policy).resident_condition;
+        for (int defect=0;defect<7;++defect)
+        {
+            auto wrong=actual;
+            if(defect==0)wrong.device={backend,7};
+            if(defect==1)++wrong.publication_generation;
+            if(defect==2)++wrong.live_state_epoch;
+            if(defect==3)++wrong.target_position;
+            if(defect==4)++wrong.next_condition_token;
+            if(defect==5)wrong.publication_ok=false;
+            if(defect==6)wrong.stopped=true;
+            children[1]->altered=wrong;
+            EXPECT_THROW(static_cast<void>(rank->prefixStateProbe(policy)),std::runtime_error)<<defect;
+        }
+        children[1]->altered.reset();
+        // The final participant still returns its own exact observation. Its
+        // hook changes an ALREADY validated peer, so only the existing final
+        // aggregate-owner revalidation can reject this interleaving.
+        for (const bool replacement : {false,true})
+        {
+            children.back()->during_probe=[&]{
+                if (replacement) ++children.front()->generation;
+                else children.front()->ready=false;
+            };
+            try
+            {
+                static_cast<void>(rank->prefixStateProbe(policy));
+                FAIL()<<"Replaced/retired owner survived the completed probe";
+            }
+            catch (const std::runtime_error& error)
+            {
+                EXPECT_STREQ(error.what(),"Rank prefix-state diagnostics rejected a replaced logical condition owner");
+            }
+            children.back()->during_probe={};
+            ASSERT_TRUE(rank->publishForcedDeviceResidentConditionToken(760,0));
+            ASSERT_TRUE(rank->prefixStateProbe(policy).resident_condition);
+        }
+        children[1]->ready=false;
+        EXPECT_FALSE(rank->deviceResidentLogicalSequenceState().valid());
+        EXPECT_FALSE(rank->prefixStateProbe(policy).resident_condition);
+        ASSERT_TRUE(rank->publishForcedDeviceResidentConditionToken(760,0));
+        const auto successor=rank->deviceResidentLogicalSequenceState();
+        ASSERT_TRUE(successor.valid());
+        EXPECT_FALSE(successor.sameMailboxAs(owner));
+        const auto after_reset=rank->prefixStateProbe(policy);
+        ASSERT_TRUE(after_reset.resident_condition);
+        EXPECT_EQ(after_reset.resident_condition->publication_generation,successor.publication_generation);
+        EXPECT_EQ(after_reset.resident_condition->next_condition_token,760);
+        policy.capture_device_logical_state=false;
+        EXPECT_FALSE(rank->prefixStateProbe(policy).resident_condition);
+    }
+}
+
+namespace
+{
+    /** @brief Faults at the two real graph-completion boundaries, without device work. */
+    enum class PreparedPipelineCompletionOutcome { Complete, PartialFamily, CaptureThrows, OwnershipThrows };
+
+    /** @brief Replay the production boundary against an observable actual WeightManager. */
+    class PreparedPipelineCompletionWeights final : public WeightManager
+    {
+    public:
+        /** @param loader Empty source fixture; no prepared device state is advertised. */
+        explicit PreparedPipelineCompletionWeights(IModelLoader &loader) : WeightManager(loader) {}
+        /** @return Actual typed release count, observing its required lifecycle ordering. */
+        size_t releaseAllHostWeightData() override
+        {
+            EXPECT_TRUE(lifecycleGates().canReleaseHostData());
+            events.push_back("release");
+            return WeightManager::releaseAllHostWeightData();
+        }
+        std::vector<std::string> events;
+    };
+
+    /** @brief Stateful graph witness injected only at the public inference-runner interface. */
+    class PreparedPipelineCompletionRunner final : public MockDeviceGraphOrchestrator
+    {
+    public:
+        /** @brief Replay completion or an actual materializer failure before ownership validation. */
+        bool materializeServingGraphFamilyWithoutLaunch(const ServingGraphFamilyMaterializationPlan &plan) override
+        {
+            events->push_back("materialize");
+            EXPECT_TRUE(plan.valid());
+            EXPECT_FALSE(weights->lifecycleGates().graph_materialization_complete);
+            if (outcome == PreparedPipelineCompletionOutcome::CaptureThrows)
+                throw std::runtime_error("recorded capture failure");
+            return outcome != PreparedPipelineCompletionOutcome::PartialFamily;
+        }
+        /** @brief Fail before model publication when any actual stage owner remains incomplete. */
+        void requireMoEPipelineRuntimeOwnership(MoEPipelineOwnershipValidation frontier) const override
+        {
+            EXPECT_EQ(frontier, MoEPipelineOwnershipValidation::ServingMaterialized);
+            EXPECT_FALSE(weights->lifecycleGates().graph_materialization_complete);
+            events->push_back("ownership");
+            if (outcome == PreparedPipelineCompletionOutcome::OwnershipThrows)
+                throw std::logic_error("recorded incomplete stage ownership");
+        }
+        PreparedPipelineCompletionOutcome outcome = PreparedPipelineCompletionOutcome::Complete;
+        PreparedPipelineCompletionWeights *weights = nullptr;
+        std::vector<std::string> *events = nullptr;
+    };
+
+    /** @brief Partial preparation cannot even enter graph construction or release shared source bytes. */
+    TEST(PreparedPipelineGraphCompletion, RejectsIncompletePreparedSourceBeforeMaterialization)
+    {
+        for (const auto [materialized, prepared] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}})
+        {
+            llaminar2::test::MockModelLoader loader;
+            PreparedPipelineCompletionWeights weights(loader);
+            if (materialized) weights.markMaterializationComplete();
+            if (prepared) weights.markDevicePreparationComplete();
+            PreparedPipelineCompletionRunner runner;
+            runner.weights = &weights;
+            runner.events = &weights.events;
+            EXPECT_THROW(materializePreparedPipelineGraphFamily(runner, weights,
+                {.prefill_bucket_rows={32}, .main_decode_graph=ServingMainDecodeGraphKind::HistoryBearingSerial}), std::logic_error);
+            EXPECT_TRUE(weights.events.empty());
+            EXPECT_FALSE(weights.lifecycleGates().graph_materialization_complete);
+            EXPECT_FALSE(weights.lifecycleGates().canReleaseHostData());
+        }
+    }
+
+    /** @brief Repeated failed materialization/proof never publishes completion or releases shared sources. */
+    TEST(PreparedPipelineGraphCompletion, ReplaysPartialCaptureAndOwnershipFailureWithoutPublication)
+    {
+        for (const auto outcome : {PreparedPipelineCompletionOutcome::PartialFamily,
+                 PreparedPipelineCompletionOutcome::CaptureThrows, PreparedPipelineCompletionOutcome::OwnershipThrows})
+        {
+            SCOPED_TRACE(static_cast<int>(outcome));
+            llaminar2::test::MockModelLoader loader;
+            PreparedPipelineCompletionWeights weights(loader);
+            weights.markMaterializationComplete();
+            weights.markDevicePreparationComplete();
+            PreparedPipelineCompletionRunner runner;
+            runner.outcome = outcome;
+            runner.weights = &weights;
+            runner.events = &weights.events;
+            for (int replay = 0; replay < 3; ++replay)
+            {
+                weights.events.clear();
+                const ServingGraphFamilyMaterializationPlan plan{.prefill_bucket_rows={32},
+                    .main_decode_graph=ServingMainDecodeGraphKind::HistoryBearingSerial};
+                if (outcome == PreparedPipelineCompletionOutcome::PartialFamily)
+                    EXPECT_FALSE(materializePreparedPipelineGraphFamily(runner, weights, plan));
+                else
+                    EXPECT_THROW(materializePreparedPipelineGraphFamily(runner, weights, plan), std::exception);
+                const std::vector<std::string> expected = outcome == PreparedPipelineCompletionOutcome::OwnershipThrows
+                    ? std::vector<std::string>{"materialize", "ownership"} : std::vector<std::string>{"materialize"};
+                EXPECT_EQ(weights.events, expected);
+                EXPECT_FALSE(weights.lifecycleGates().graph_materialization_complete);
+                EXPECT_FALSE(weights.lifecycleGates().canReleaseHostData());
+            }
+        }
+    }
+
+    /** @brief Fresh/reset replay publishes only after the actual complete graph and ownership frontier. */
+    TEST(PreparedPipelineGraphCompletion, CompleteFamilyPublishesAfterOwnershipProof)
+    {
+        for (int replay = 0; replay < 3; ++replay)
+        {
+            llaminar2::test::MockModelLoader loader;
+            PreparedPipelineCompletionWeights weights(loader);
+            weights.markMaterializationComplete();
+            weights.markDevicePreparationComplete();
+            PreparedPipelineCompletionRunner runner;
+            runner.weights = &weights;
+            runner.events = &weights.events;
+            ASSERT_TRUE(materializePreparedPipelineGraphFamily(runner, weights,
+                {.prefill_bucket_rows={32}, .main_decode_graph=ServingMainDecodeGraphKind::HistoryBearingSerial}));
+            EXPECT_EQ(weights.events, (std::vector<std::string>{"materialize", "ownership", "release"}));
+            EXPECT_TRUE(weights.lifecycleGates().graph_materialization_complete);
+            EXPECT_TRUE(weights.lifecycleGates().canReleaseHostData());
+        }
+    }
+}
+
+/** @test PP diagnostics project only the original terminal child's acquired logical position across reset/replay. */
+TEST_F(Test__RankOrchestrator, PipelinePrefixProbeProjectsOriginalTerminalLogicalState)
+{
+    /** @brief Device-free immutable diagnostic publication independent of host scheduler metadata. */
+    class PublishedStage final : public MockDeviceGraphOrchestrator {
+    public:
+        PrefixRuntimeStateSnapshot publication;
+        mutable int observations=0;
+        /** @return Recorded original child observation; never a native probe or host cursor. */
+        PrefixRuntimeStateSnapshot prefixStateProbe(const PrefixProbeCapturePolicy&) const override
+        { ++observations;return publication; }
+    };
+    for(const auto backend:{DeviceType::CPU,DeviceType::CUDA,DeviceType::ROCm}) {
+        auto head=std::make_unique<PublishedStage>();auto tail=std::make_unique<PublishedStage>();
+        auto *first=head.get();auto *terminal=tail.get();
+        first->set_mock_device_position(9);terminal->set_mock_device_position(9);
+        std::vector<std::unique_ptr<IInferenceRunner>> stages;
+        stages.push_back(std::move(head));stages.push_back(std::move(tail));
+        auto pipeline=RankOrchestrator::createForTestWithPipelineStages(
+            llaminar2::test::MockModelContext::createMinimal(),std::move(stages),makeRankConfigForRunnerCount(2));
+        PrefixProbeCapturePolicy policy;policy.capture_device_logical_state=true;
+        // Tail observations cover first decode, repeated/partial work,
+        // truncation, full reset and restore. The head is deliberately newer
+        // on some calls: a max/head projection would corrupt terminal truth.
+        for(const int position:{10,11,11,4,0,9,10}) {
+            first->publication={};first->publication.initialized=true;
+            first->publication.primary_device={backend,0};first->publication.current_position=position+7;
+            first->publication.positions={position+7};first->publication.sequence_lengths={position+7};
+            terminal->publication={};terminal->publication.initialized=true;
+            terminal->publication.primary_device={backend,1};terminal->publication.current_position=position;
+            terminal->publication.positions={position,position+2};
+            terminal->publication.sequence_lengths={position,position+2};
+            const auto before_first=first->observations,before_terminal=terminal->observations;
+            const auto observed=pipeline->prefixStateProbe(policy);
+            EXPECT_EQ(observed.current_position,position);
+            EXPECT_EQ(observed.positions,terminal->publication.positions);
+            EXPECT_EQ(observed.sequence_lengths,terminal->publication.sequence_lengths);
+            EXPECT_EQ(first->observations,before_first+1);EXPECT_EQ(terminal->observations,before_terminal+1);
+            EXPECT_EQ(pipeline->get_position(),9)<<"Diagnostics cannot mutate host scheduler state";
+        }
+        terminal->publication.initialized=false;
+        EXPECT_THROW((void)pipeline->prefixStateProbe(policy),std::runtime_error)
+            <<"A partial pipeline cannot borrow the head's unrelated publication";
+    }
+}
+
+/** @test Replay-preserving RankOrchestrator::resetInferenceState executes sibling TP participants concurrently across tp_worker_pool_. */
+TEST_F(Test__RankOrchestrator, ResetInferenceStateRunsSiblingTPParticipantsInParallelWhenPreservingReplay)
+{
+    struct ConcurrentResetBarrier
+    {
+        explicit ConcurrentResetBarrier(int target) : target_count(target) {}
+        int target_count = 0;
+        std::mutex mu;
+        std::condition_variable cv;
+        int arrived = 0;
+        bool timed_out = false;
+        std::atomic<int> total_resets{0};
+
+        void arrive()
+        {
+            total_resets.fetch_add(1, std::memory_order_relaxed);
+            std::unique_lock<std::mutex> lock(mu);
+            ++arrived;
+            if (arrived >= target_count)
+            {
+                cv.notify_all();
+                return;
+            }
+            if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return arrived >= target_count; }))
+            {
+                timed_out = true;
+            }
+        }
+    };
+
+    class ParallelResetParticipant final : public MockDeviceGraphOrchestrator
+    {
+    public:
+        ParallelResetParticipant(std::shared_ptr<ConcurrentResetBarrier> barrier, bool should_throw = false)
+            : barrier_(std::move(barrier)), should_throw_(should_throw) {}
+
+        void resetInferenceState(const InferenceStateResetRequest &request) override
+        {
+            last_preserve_flag = request.preserve_replay_safe_graphs;
+            if (request.preserve_replay_safe_graphs && barrier_)
+            {
+                barrier_->arrive();
+            }
+            else if (barrier_)
+            {
+                barrier_->total_resets.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (should_throw_)
+            {
+                throw std::runtime_error("injected participant reset failure");
+            }
+        }
+
+        bool last_preserve_flag = false;
+
+    private:
+        std::shared_ptr<ConcurrentResetBarrier> barrier_;
+        bool should_throw_ = false;
+    };
+
+    // 4-way TP replay-preserving reset must reach the 4-way barrier concurrently
+    // (a serial loop would time out on participant 0).
+    {
+        constexpr int kTP = 4;
+        auto barrier = std::make_shared<ConcurrentResetBarrier>(kTP);
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        for (int i = 0; i < kTP; ++i)
+        {
+            auto runner = std::make_unique<ParallelResetParticipant>(barrier);
+            runner->set_primary_device_id(DeviceId::rocm(i));
+            runners.push_back(std::move(runner));
+        }
+        auto rank = RankOrchestrator::createForTest(
+            llaminar2::test::MockModelContext::createMinimal(),
+            std::move(runners),
+            makeTPContextForRunnerCount(kTP),
+            makeRankConfigForRunnerCount(kTP));
+        ASSERT_NE(rank, nullptr);
+
+        rank->resetInferenceState(InferenceStateResetRequest::requestBoundary("parallel-reset-test"));
+        EXPECT_FALSE(barrier->timed_out) << "Sibling TP participants did not execute resetInferenceState concurrently";
+        EXPECT_EQ(barrier->total_resets.load(), kTP);
+
+        // Non-replay-preserving reset (preserve_replay_safe_graphs == false) is
+        // rejected at the RankOrchestrator boundary.
+        InferenceStateResetRequest non_preserving = InferenceStateResetRequest::requestBoundary("hard-reset-test");
+        non_preserving.preserve_replay_safe_graphs = false;
+        EXPECT_THROW(rank->resetInferenceState(non_preserving), std::invalid_argument);
+        EXPECT_EQ(barrier->total_resets.load(), kTP);
+    }
+
+    // Worker exception during parallel reset must propagate to the caller.
+    {
+        constexpr int kTP = 2;
+        auto barrier = std::make_shared<ConcurrentResetBarrier>(kTP);
+        std::vector<std::unique_ptr<IInferenceRunner>> runners;
+        for (int i = 0; i < kTP; ++i)
+        {
+            auto runner = std::make_unique<ParallelResetParticipant>(barrier, /*should_throw=*/i == 1);
+            runner->set_primary_device_id(DeviceId::cuda(i));
+            runners.push_back(std::move(runner));
+        }
+        auto rank = RankOrchestrator::createForTest(
+            llaminar2::test::MockModelContext::createMinimal(),
+            std::move(runners),
+            makeTPContextForRunnerCount(kTP),
+            makeRankConfigForRunnerCount(kTP));
+        ASSERT_NE(rank, nullptr);
+        EXPECT_THROW(
+            rank->resetInferenceState(InferenceStateResetRequest::requestBoundary("parallel-reset-throw")),
+            std::runtime_error);
+    }
+}
+
+/** @test PipelineDomainTail ordinary greedy decode enables compact 8B shard argmax rather than gathering full logits. */
+TEST_F(Test__RankOrchestrator, PipelineDomainTailEnablesCompactShardArgmaxContract)
+{
+    const std::string source = readSourceFileForRankOrchestratorTest(
+        "src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorGeneration.cpp");
+    ASSERT_FALSE(source.empty());
+    const auto pos = source.find("const bool use_compact_shard_argmax =");
+    ASSERT_NE(pos, std::string::npos);
+    const auto end = source.find(';', pos);
+    ASSERT_NE(end, std::string::npos);
+    const std::string expr = source.substr(pos, end - pos);
+    EXPECT_NE(expr.find("greedy && !law.has_penalties()"), std::string::npos);
+    EXPECT_NE(expr.find("lm_head_column_parallel"), std::string::npos);
+    EXPECT_NE(expr.find("hasNativeLocalVocabularyGather()"), std::string::npos);
+    EXPECT_EQ(expr.find("!pipeline_domain_tail"), std::string::npos)
+        << "PipelineDomainTail must permit compact 8B shard argmax on greedy penalty-free TP decode";
+}
+
+/** @test Local PP adopts pre-created MeasuredDomain stage TP contexts and rejects ambiguous dual TP ownership. */
+TEST_F(Test__RankOrchestrator, LocalPPPrecreatedStageTPContextOwnershipContract)
+{
+    auto model_ctx = llaminar2::test::MockModelContext::createMinimal();
+    auto single_tp = makeTPContextForRunnerCount(2);
+    std::unordered_map<int, std::unique_ptr<ILocalTPContext>> stage_ctxs;
+    stage_ctxs.emplace(0, makeTPContextForRunnerCount(2));
+    auto config = makeRankConfigForRunnerCount(2);
+
+    EXPECT_THROW(
+        (void)RankOrchestrator(model_ctx, config, std::move(single_tp), &stage_ctxs),
+        std::invalid_argument);
+
+    const std::string runner_src = readSourceFileForRankOrchestratorTest(
+        "src/v2/execution/runner/OrchestrationRunner.cpp");
+    ASSERT_FALSE(runner_src.empty());
+    const auto setup_pos = runner_src.find("bool OrchestrationRunner::setupLocalTPContext()");
+    ASSERT_NE(setup_pos, std::string::npos);
+    const auto setup_end = runner_src.find("bool OrchestrationRunner::setupLocalPPContext()", setup_pos);
+    ASSERT_NE(setup_end, std::string::npos);
+    const std::string setup_body = runner_src.substr(setup_pos, setup_end - setup_pos);
+    EXPECT_NE(setup_body.find("requiresNamedDomainGlobalGraph(config_) || plan_.usesLocalPP()"), std::string::npos)
+        << "Local PP must pre-create MeasuredDomain stage TP contexts before PMA capacity sealing";
+    EXPECT_NE(setup_body.find("RankOrderedQuotePolicy::MeasuredDomain"), std::string::npos);
+
+    const auto build_pp_pos = runner_src.find("bool OrchestrationRunner::buildLocalPPComputeGraph()");
+    ASSERT_NE(build_pp_pos, std::string::npos);
+    const auto build_pp_end = runner_src.find("bool OrchestrationRunner::buildSingleDeviceComputeGraph()", build_pp_pos);
+    ASSERT_NE(build_pp_end, std::string::npos);
+    const std::string build_pp_body = runner_src.substr(build_pp_pos, build_pp_end - build_pp_pos);
+    EXPECT_NE(build_pp_body.find("&pipeline_stage_local_tp_ctxs_"), std::string::npos)
+        << "buildLocalPPComputeGraph must transfer pre-created stage TP contexts into RankOrchestrator";
 }

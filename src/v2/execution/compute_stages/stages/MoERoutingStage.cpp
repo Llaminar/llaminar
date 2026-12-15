@@ -8,7 +8,13 @@
  * heterogeneous ticket boundary; no host readback is introduced here.
  */
 
+#ifdef HAVE_ROCM
+#include "kernels/rocm/moe/ROCmMoEKernel.h"
+#endif
 #include "MoERoutingStage.h"
+#include "../../../memory/CPURouterQ8StorageLayout.h"
+#include "../../../kernels/cpu/moe/CPUMoEKernel.h"
+#include "../../../execution/local_execution/graph/GraphCaptureGuard.h"
 #include "MoEDeviceRebalanceStage.h"
 #include "../../../kernels/KernelFactory.h"
 #include "../../../kernels/IMoEKernel.h"
@@ -84,6 +90,23 @@ namespace llaminar2
     MoERoutingStage::MoERoutingStage(Params params)
         : IComputeStage(params.device_id), params_(std::move(params))
     {
+        // A device count can be zero on any captured replay. Host token-window
+        // bookkeeping cannot infer that live extent; GPU demand remains in the
+        // runtime ledger and is admitted/drained through its device authority.
+        if (params_.device_id.is_gpu() && params_.active_row_count_device && params_.decode_histogram)
+            throw std::invalid_argument("Counted GPU routing requires device-owned histogram boundaries");
+        if (params_.owned_rows)
+        {
+            const auto &owned = *params_.owned_rows;
+            if (!params_.device_id.is_gpu() || !owned.layout.valid() ||
+                owned.layout.capacity != params_.seq_len || owned.layout.top_k != params_.top_k ||
+                !owned.packet || owned.packet->size_bytes() < owned.layout.packetBytes() ||
+                !owned.selected_bytes || !params_.active_row_count_device ||
+                params_.force_decode_equivalent_verifier_prefill ||
+                params_.grouped_verifier_histogram_role != MoEGroupedVerifierHistogramRole::NotOwner ||
+                params_.decode_histogram || params_.device_rebalance_route_apply)
+                throw std::invalid_argument("Owned router rows require complete ordinary-prefill bindings");
+        }
         if (params_.moe_runtime_table && params_.layer_idx >= 0)
             moe_runtime_layer_ = params_.moe_runtime_table->deviceLayerState(params_.layer_idx);
         if (params_.decode_histogram)
@@ -141,7 +164,7 @@ namespace llaminar2
         kernel->clearGPUStreamBinding();
     }
 
-    IMoEKernel *MoERoutingStage::ensureMoEKernel() const
+    IMoEKernel *MoERoutingStage::acquireMoEKernelObject() const
     {
         if (!moe_kernel_)
         {
@@ -160,6 +183,14 @@ namespace llaminar2
                 moe_kernel_ = owned_moe_kernel_.get();
             }
         }
+
+        return moe_kernel_;
+    }
+
+    IMoEKernel *MoERoutingStage::ensureMoEKernel() const
+    {
+        if (!acquireMoEKernelObject())
+            return nullptr;
 
         if (params_.device_id.is_gpu() &&
             params_.routed_pipeline_kernel_owner)
@@ -308,6 +339,20 @@ namespace llaminar2
         return true;
     }
 
+    uint64_t MoERoutingStage::graphCaptureVariantSignature() const
+    {
+        if(params_.verifier_kernel_policy!=LocalGPUExpertKernelPolicy::Generic)
+            return 0x47524f5550524f55ULL ^ static_cast<std::uint64_t>(params_.verifier_kernel_policy);
+        const auto owner=params_.routed_pipeline_kernel_owner;
+        if(!owner||!owner->router_q8_publication||!owner->router_q8_publication->requiredOriginalM1Source())return 0;
+        if(moe_kernel_)(void)moe_kernel_->originalM1HiddenQ8BindingSignature();
+        std::uint64_t signature=0x4d315138524f5554ULL;
+        for(const auto word:{reinterpret_cast<std::uintptr_t>(owner->router_q8_publication.get()),
+                reinterpret_cast<std::uintptr_t>(params_.input),static_cast<std::uintptr_t>(params_.d_model),
+                static_cast<std::uintptr_t>(params_.seq_len)})signature=(signature^word)*1099511628211ULL;
+        return signature?signature:1;
+    }
+
     bool MoERoutingStage::prepareGraphLaunch(IDeviceContext *ctx, void *stream)
     {
         (void)ctx;
@@ -381,6 +426,18 @@ namespace llaminar2
                 return false;
             }
 
+            const auto owner=params_.routed_pipeline_kernel_owner;
+            if(owner&&owner->router_q8_publication&&owner->router_q8_publication->requiredOriginalM1Source()) {
+                // This candidate certifies the prepared FP16 router; its Q8
+                // publication reads original FP32 hidden values independently.
+                // Other router precision/basis modes retain their own controls.
+                if(launch_plan.kind!=MoERouteLaunchKind::RuntimeDecode||params_.seq_len!=1||params_.active_row_count_device||
+                   !params_.gate_weights||params_.gate_weights->native_type()!=TensorType::FP16)
+                    throw std::invalid_argument("Original M1 hidden Q8 requires the fully-active prepared FP16 runtime router");
+                if(!kernel->prepareOriginalM1HiddenQ8Publication(params_.input,DeviceRowRange::fullyActive(1)))
+                    throw std::logic_error("Original M1 hidden Q8 router preparation failed");
+            }
+
             /*
              * Snapshot topology is finalized after launch preparation and
              * before beginCapture(). Require the diagnostic descriptor to
@@ -400,7 +457,7 @@ namespace llaminar2
             }
         }
 
-        if (params_.seq_len > 1 && params_.active_row_count_device &&
+        if (params_.device_id.is_gpu() && params_.active_row_count_device &&
             PerfStatsCollector::isDomainEnabled("moe"))
         {
             PerfStatsCollector::addCounter(
@@ -532,7 +589,20 @@ namespace llaminar2
              * backend verifier contract so every runtime-M row uses serial-row
              * math while the backend still performs one grouped publication.
              */
-            if (!kernel->routeVerifierRowsDecodeEquivalent(
+            const auto route=[&](auto... operands) {
+                if(params_.verifier_kernel_policy!=LocalGPUExpertKernelPolicy::Generic) {
+#ifdef HAVE_ROCM
+                    auto* native=dynamic_cast<ROCmMoEKernel*>(kernel);
+                    if(!params_.device_id.is_rocm() || !native)
+                        throw std::logic_error("Qualified verifier router lost its original ROCm owner");
+                    return native->routeGroupedVerifierWithPolicy(params_.verifier_kernel_policy,operands...);
+#else
+                    throw std::logic_error("Qualified verifier router requires ROCm compilation");
+#endif
+                }
+                return kernel->routeVerifierRowsDecodeEquivalent(operands...);
+            };
+            if (!route(
                     full_input,
                     params_.gate_weights,
                     seq_len,
@@ -657,6 +727,20 @@ namespace llaminar2
                 << " expected=" << publication_stream);
             return false;
         }
+        // Accepted-state publication owns its table stream independently of
+        // the verifier's compute stream. Cold retained widths may never execute
+        // before this child is recorded. Acquire only object ownership here;
+        // native enqueue below receives its exact stream explicitly.
+        if (isGraphCaptureActive())
+        {
+            LOG_ERROR("[MoERoutingStage] Histogram kernel preparation must precede native capture");
+            return false;
+        }
+        if (!acquireMoEKernelObject())
+        {
+            LOG_ERROR("[MoERoutingStage] Histogram publication could not prepare its graph-owned kernel");
+            return false;
+        }
         try
         {
             params_.moe_runtime_table->prepareDecodeHistogramProducerStream(
@@ -728,7 +812,10 @@ namespace llaminar2
                 << " layer=" << params_.layer_idx);
             return false;
         }
-        if (!producer_stream ||
+        // The accepted-state graph borrows the table-owned publication stream,
+        // even when no asynchronous histogram drain is currently installed.
+        void *const publication_stream = groupedVerifierHistogramPublicationStream();
+        if (!producer_stream || !publication_stream || producer_stream != publication_stream ||
             !accepted_state_counts_device ||
             !publication_ok_flags_device ||
             request_count <= 0 ||
@@ -752,6 +839,19 @@ namespace llaminar2
                 << " layer=" << params_.layer_idx);
             return false;
         }
+        // Preparation established this immutable object before capture. Do not
+        // bind the verifier's compute stream or construct a kernel here: the
+        // accepted-state transaction supplies its table-owned launch stream.
+        IMoEKernel *const kernel = moe_kernel_;
+        if (!kernel)
+        {
+            LOG_ERROR(
+                "[MoERoutingStage] Committed overlay-verifier publication "
+                "requires its graph-owned kernel prepared before capture"
+                << " layer=" << params_.layer_idx);
+            return false;
+        }
+
         try
         {
             params_.moe_runtime_table->recordDecodeHistogramProducerStream(
@@ -764,16 +864,6 @@ namespace llaminar2
                 "not prepared before enqueue"
                 << " layer=" << params_.layer_idx
                 << " reason=" << error.what());
-            return false;
-        }
-
-        IMoEKernel *kernel = ensureMoEKernel();
-        if (!kernel)
-        {
-            LOG_ERROR(
-                "[MoERoutingStage] Committed overlay-verifier publication "
-                "could not resolve its graph-owned kernel"
-                << " layer=" << params_.layer_idx);
             return false;
         }
 
@@ -798,6 +888,29 @@ namespace llaminar2
             return false;
         }
         return true;
+    }
+
+    std::optional<MoEGroupedVerifierHistogramBatchBinding>
+    MoERoutingStage::groupedVerifierHistogramBatchBinding() const noexcept
+    {
+        if (groupedVerifierHistogramRole() !=
+                MoEGroupedVerifierHistogramRole::DeferredAcceptedRows ||
+            !hasCompleteOverlayVerifierLedgerBinding() ||
+            !moe_kernel_ ||
+            !params_.moe_runtime_table ||
+            !moe_runtime_layer_)
+        {
+            return std::nullopt;
+        }
+        return MoEGroupedVerifierHistogramBatchBinding{
+            .kernel = moe_kernel_,
+            .runtime_table = params_.moe_runtime_table,
+            .runtime_layer = moe_runtime_layer_,
+            .workspace = bound_workspace_,
+            .seq_len = params_.seq_len,
+            .num_experts = params_.num_experts,
+            .top_k = params_.top_k,
+        };
     }
 
     bool MoERoutingStage::execute(IDeviceContext *ctx)
@@ -834,6 +947,20 @@ namespace llaminar2
         //      host_result populated via D2H for CPU-side expert dispatch.
         //      No intermediate H2D transfers.
         IMoEKernel *kernel = ensureMoEKernel();
+
+        if (params_.owned_rows)
+        {
+            const auto &owned = *params_.owned_rows;
+            const bool ok = kernel->routeOwnedRowsWithTensors(
+                params_.input, params_.gate_weights, owned.layout, d_model, num_experts,
+                params_.norm_topk_prob, owned.packet, owned.selected_bytes, params_.active_row_count_device);
+            if (ok)
+                PerfStatsCollector::addCounter("moe", "routing_owned_rows_execute", 1.0, "prefill",
+                    params_.device_id.toString(), {{"physical_rows", std::to_string(seq_len)},
+                    {"participant", std::to_string(owned.layout.partition.participant())},
+                    {"participants", std::to_string(owned.layout.partition.participants())}});
+            return ok;
+        }
 
         if (isRuntimeTableDecodeGraphCapturable())
         {
@@ -873,6 +1000,12 @@ namespace llaminar2
                 if (params_.device_rebalance_workspace_name.empty() ||
                     params_.device_rebalance_plan_capacity == 0 ||
                     params_.device_rebalance_command_buffer_count == 0 ||
+                    params_.device_rebalance_config.num_layers !=
+                        static_cast<uint32_t>(params_.moe_runtime_table->layerCount()) ||
+                    params_.device_rebalance_config.num_experts !=
+                        static_cast<uint32_t>(params_.num_experts) ||
+                    params_.device_rebalance_config.top_k !=
+                        static_cast<uint32_t>(params_.top_k) ||
                     !validateDeviceMoERebalanceConfig(params_.device_rebalance_config))
                 {
                     LOG_ERROR("[MoERoutingStage] Device rebalance route-apply has an invalid binding"
@@ -907,7 +1040,16 @@ namespace llaminar2
                     return ptr;
                 };
 
-                auto *runtime_layers = params_.moe_runtime_table->deviceLayerState(0);
+                // Kernel command rows address compact stage storage; public
+                // table lookups and graph parameters retain global model IDs.
+                auto *runtime_layers = params_.moe_runtime_table->deviceLayerState(
+                    params_.moe_runtime_table->firstModelLayer());
+                const int requested_model_layer =
+                    params_.device_rebalance_apply_layer_idx == -2
+                        ? params_.layer_idx : params_.device_rebalance_apply_layer_idx;
+                const int apply_storage_row = requested_model_layer == -1 ? -1 :
+                    static_cast<int>(params_.moe_runtime_table->storageIndexForModelLayer(
+                        requested_model_layer));
                 auto *plan_entries = static_cast<DeviceMoERebalancePlanEntry *>(
                     requireWorkspaceBuffer(
                         MoEDeviceRebalanceStage::WS_TRANSFER_PLAN,
@@ -956,12 +1098,11 @@ namespace llaminar2
                     params_.device_rebalance_config,
                     apply_status,
                     controller_state,
-                    params_.device_rebalance_apply_layer_idx == -2
-                        ? params_.layer_idx
-                        : params_.device_rebalance_apply_layer_idx,
+                    apply_storage_row,
                     params_.device_rebalance_command_buffer_count,
                     params_.absolute_position_ids_device,
-                    params_.routed_row_execution_policy);
+                    params_.routed_row_execution_policy,
+                    params_.active_row_count_device);
             }
             else
             {
@@ -980,7 +1121,8 @@ namespace llaminar2
                     /*write_legacy_outputs=*/true,
                     params_.collect_device_runtime_histogram,
                     params_.absolute_position_ids_device,
-                    params_.routed_row_execution_policy);
+                    params_.routed_row_execution_policy,
+                    params_.active_row_count_device);
             }
 
             if (!routed)
@@ -1051,25 +1193,24 @@ namespace llaminar2
         }
 
         if (params_.device_id.is_gpu() && params_.seq_len == 1 &&
-            !isDeviceRoutedDecodeGraphCapturable())
+            !isDeviceRoutedDecodeGraphCapturable() &&
+            !isDeviceRoutedPrefillExecutionSupported())
         {
             /*
-             * Every GPU decode topology, including partial expert owners and
-             * depth-scoped MTP sidecars, must publish through a mask-aware
-             * device runtime table. routeWithTensors() is the grouped prefill
-             * primitive; admitting it here would create an eager-only decode
-             * contract outside the captured graph and split ownership of live
-             * route state.
+             * Decode still requires its runtime/ticket authority. A declared
+             * grouped-prefill M=1 has the same cold prepared router resources
+             * and tensor publication as wider prefill; physical row count
+             * alone cannot reclassify that explicit phase as decode.
              */
             LOG_ERROR("[MoERoutingStage] GPU single-row MoE routing requires "
-                      "either the runtime-table device path or an explicit "
-                      "fixed-capacity ExpertOverlay ticket on "
+                      "the runtime-table decode path, a declared grouped-prefill "
+                      "policy, or an explicit fixed-capacity ExpertOverlay ticket on "
                       << params_.device_id.toString());
             return false;
         }
 
         const int32_t *device_active_rows =
-            params_.device_id.is_gpu() && seq_len > 1
+            params_.device_id.is_gpu()
                 ? params_.active_row_count_device
                 : nullptr;
         if (device_active_rows &&
@@ -1529,6 +1670,12 @@ namespace llaminar2
         StageBufferRequirements reqs;
         if (params_.input)
             reqs.addInput("input", params_.input->shape(), toBufferTensorType(params_.input->native_type()));
+        if (params_.owned_rows)
+        {
+            auto *packet = params_.owned_rows->packet;
+            reqs.addOutput("router_packet", packet->shape(), toBufferTensorType(packet->native_type()));
+            return reqs;
+        }
         if (params_.output_indices)
             reqs.addOutput("output_indices", params_.output_indices->shape(), toBufferTensorType(params_.output_indices->native_type()));
         if (params_.output_weights)
@@ -1541,8 +1688,13 @@ namespace llaminar2
         auto contract = StageBufferContract::build();
 
         contract.addInput(params_.input_buffer_id);
-        contract.addOutput(params_.output_indices_buffer_id);
-        contract.addOutput(params_.output_weights_buffer_id);
+        if (params_.owned_rows)
+            contract.addOutput(params_.owned_rows->packet_id);
+        else
+        {
+            contract.addOutput(params_.output_indices_buffer_id);
+            contract.addOutput(params_.output_weights_buffer_id);
+        }
 
         // Gate weights are model weights, not arena-managed
         if (params_.gate_weights)
@@ -1567,9 +1719,17 @@ namespace llaminar2
          * publishes the interface-level probability contract after routing.
          */
         if (router_logits_device_view_)
+        {
             info.addOutput("router_logits", router_logits_device_view_.get(),
-                           static_cast<size_t>(params_.seq_len),
+                           router_logits_device_view_->rows(),
                            static_cast<size_t>(params_.num_experts));
+            if (params_.owned_rows)
+                info.outputs.back().row_layout = SnapshotCompactRows{
+                    params_.owned_rows->layout.partition, params_.seq_len};
+            else if (params_.probability_snapshot_partition)
+                info.outputs.back().row_layout = SnapshotCompactRows{
+                    *params_.probability_snapshot_partition, params_.seq_len, SnapshotRowStorage::CompleteReplicated};
+        }
         else if (!router_logits_.empty())
             info.addOutput("router_logits", router_logits_.data(),
                            static_cast<size_t>(params_.seq_len),
@@ -1584,11 +1744,11 @@ namespace llaminar2
                            static_cast<size_t>(params_.top_k));
 
         // Output tensors
-        if (params_.output_indices)
+        if (params_.output_indices && !params_.owned_rows)
             info.addOutput("output_indices_tensor", params_.output_indices,
                            static_cast<size_t>(params_.seq_len),
                            static_cast<size_t>(params_.top_k));
-        if (params_.output_weights)
+        if (params_.output_weights && !params_.owned_rows)
             info.addOutput("output_weights_tensor", params_.output_weights,
                            static_cast<size_t>(params_.seq_len),
                            static_cast<size_t>(params_.top_k));
@@ -1603,6 +1763,14 @@ namespace llaminar2
         int,
         int) const
     {
+        if (params_.device_id.is_cpu())
+        {
+            WorkspaceRequirements reqs;
+            reqs.cpu_router_q8_storage = std::make_shared<const CPURouterQ8StorageLayout>(
+                CPURouterQ8StorageLayout::declare(
+                    std::max({1,m,params_.seq_len}),params_.d_model,params_.device_id));
+            return reqs;
+        }
         if (!params_.device_id.is_cuda() && !params_.device_id.is_rocm())
             return WorkspaceRequirements{};
 
@@ -1625,7 +1793,14 @@ namespace llaminar2
                 : MoEWorkspaceBuffers::cudaRouting(
                       workspace_rows,
                       params_.d_model,
-                      params_.num_experts);
+                      params_.num_experts,
+                      // Only an FP32 prepared gate binds the Q8 gate cache;
+                      // an unbound gate keeps the conservative declaration.
+                      !params_.gate_weights ||
+                              (params_.gate_weights->native_type() == TensorType::FP32 &&
+                               debugEnv().gemm.cuda_moe_router_q8)
+                          ? MoEWorkspaceBuffers::CUDARouterGateCache::Q8
+                          : MoEWorkspaceBuffers::CUDARouterGateCache::None);
 
         if (params_.device_rebalance_route_apply)
         {
@@ -1676,14 +1851,34 @@ namespace llaminar2
         /*
          * The view must never outlive the workspace address it describes.
          * Drop it before replacing either the workspace or the backend
-         * kernel's scratch binding.
+         * kernel's scratch binding. Null is the interface's explicit unbind:
+         * retain backing owners while revoking manager and device-view borrows.
          */
+        if (params_.device_id.is_cpu() && workspace)
+        {
+            const auto requested = std::make_shared<const CPURouterQ8StorageLayout>(
+                CPURouterQ8StorageLayout::declare(
+                    std::max(1,params_.seq_len),params_.d_model,params_.device_id));
+            workspace->requireCPURouterQ8Storage(requested);
+            const auto storage = workspace->cpuRouterQ8Storage();
+            if (!storage)
+                throw std::logic_error("CPU router requires declared publication storage");
+            auto *kernel = dynamic_cast<CPUMoEKernel *>(acquireMoEKernelObject());
+            if (!kernel)
+                throw std::logic_error("CPU router has no CPU kernel");
+            kernel->bindRouterQ8HiddenStorage(storage);
+        }
         router_logits_device_view_.reset();
         bound_workspace_ = workspace;
         if (moe_kernel_)
         {
             if (auto *consumer = dynamic_cast<IWorkspaceConsumer *>(moe_kernel_))
-                consumer->bindWorkspace(workspace);
+            {
+                if (workspace)
+                    consumer->bindWorkspace(workspace);
+                else
+                    consumer->unbindWorkspace();
+            }
         }
 
         if (!bindRouterLogitsDeviceView() && workspace && params_.device_id.is_gpu())
@@ -1710,7 +1905,9 @@ namespace llaminar2
             return false;
         }
 
-        const size_t rows = static_cast<size_t>(params_.seq_len);
+        const size_t rows = params_.owned_rows
+            ? static_cast<size_t>(params_.owned_rows->layout.partition.capacityFor(params_.seq_len))
+            : static_cast<size_t>(params_.seq_len);
         const size_t experts = static_cast<size_t>(params_.num_experts);
         if (rows > std::numeric_limits<size_t>::max() / experts ||
             rows * experts > std::numeric_limits<size_t>::max() / sizeof(float))

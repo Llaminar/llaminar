@@ -45,6 +45,8 @@
 #include "tensors/TensorKernels.h"
 #include "memory/BufferId.h"
 #include "../../../mocks/MockModelContext.h"
+#include "../../../mocks/MockLocalTPContext.h"
+#include "../../../mocks/MockMPIContext.h"
 #include "../../../utils/TestTensorFactory.h"
 
 using namespace llaminar2;
@@ -1666,6 +1668,52 @@ TEST(Test__Qwen35Schema, ResolverConfig_AttnOutputDim_WithTP)
 }
 
 /**
+ * @brief Local vocabulary shards retain a complete condition/verifier output bank.
+ *
+ * The restored-prefix MTP condition graph binds gathered logits even when its
+ * participants share one rank. Storage ownership follows the output layout,
+ * not the presence of a GlobalTP collective. This device-free test checks the
+ * production resolver for all backends and retained depths without inference.
+ */
+TEST_F(Qwen35GraphBuildTest, ShardedMTPGatherCapacityIsIndependentOfRankScope)
+{
+    for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
+    for (const int degree : {2, 4, 8})
+    for (const int depth : {1, 3, 15})
+    for (const bool global : {false, true})
+    for (const bool enabled : {false, true})
+    for (const auto policy : {MTPTerminalHeadPolicy::VocabularySharded,
+                              MTPTerminalHeadPolicy::MirroredFullVocabulary})
+    {
+        SCOPED_TRACE(device.toString() + "/" + std::to_string(degree) + "/" +
+                     std::to_string(depth) + "/" + std::to_string(global) + "/" + std::to_string(enabled));
+        MockLocalTPContext local_tp;
+        std::vector<GlobalDeviceAddress> devices;
+        for (int index = 0; index < degree; ++index)
+            devices.push_back(device.is_cuda() ? GlobalDeviceAddress::cuda(index) :
+                device.is_rocm() ? GlobalDeviceAddress::rocm(index) : GlobalDeviceAddress::cpu(index));
+        local_tp.setDevices(std::move(devices));
+        config_.default_device = device;
+        config_.tp_ctx = global ? nullptr : &local_tp;
+        config_.lm_head_column_parallel = true;
+        config_.vocab_size = 256;
+        config_.vocab_local = config_.vocab_size / degree;
+        config_.mtp.enabled = enabled;
+        config_.mtp.draft_tokens = depth;
+        config_.mtp.graph_capacity_draft_tokens = depth;
+        config_.mtp.terminal_head_policy = policy;
+
+        const auto mpi = std::make_shared<MockMPIContext>(0, global ? degree : 1);
+        const auto resolver = Qwen35Graph(config_, mpi).getResolverConfig(1);
+        const bool sharded = policy == MTPTerminalHeadPolicy::VocabularySharded;
+        EXPECT_EQ(resolver.custom_formulas.at("mtp_gather_rows"),
+                  sharded ? static_cast<size_t>(resolveMTPMaxTargetQueryRows(config_.mtp)) : 1u);
+        EXPECT_EQ(resolver.custom_formulas.at("mtp_gather_vocab"),
+                  sharded ? static_cast<size_t>(config_.vocab_size) : 1u);
+    }
+}
+
+/**
  * @brief A full-width decode arena must not inherit the participant's TP head offset.
  *
  * The second and later TP participants once combined their nonzero prefill
@@ -1698,6 +1746,109 @@ TEST_F(Qwen35GraphBuildTest, PhaseSplitDenseDecodeUsesFullGDNResolverGeometryOnE
         EXPECT_EQ(replicated.local_n_heads, config_.n_heads);
         EXPECT_EQ(replicated.custom_formulas.at("gdn_inner_size"), 128u);
         EXPECT_EQ(replicated.custom_formulas.at("gdn_time_step_rank"), 8u);
+    }
+}
+
+/**
+ * @brief Full decode reservation must not widen the sharded prefill gate.
+ *
+ * The same retained activation backing serves the actual phase-split production
+ * builders. Raw context, split gate and gated context must publish one identical
+ * live extent even when the shared GDN/decode arena is wider than both phases.
+ */
+TEST_F(Qwen35GraphBuildTest, PhaseSplitFAGateUsesActualHeadsInsteadOfRetainedCapacity)
+{
+    // The sharded prefill hands full KV state to replicated decode through
+    // the same explicit CPU LocalTP domain as production.
+    MockLocalTPContext local_tp;
+    local_tp.setDevices({GlobalDeviceAddress::cpu(0), GlobalDeviceAddress::cpu(1)});
+    local_tp.setBackend(CollectiveBackendType::HOST);
+    config_.tp_ctx = &local_tp;
+    config_.qkv_column_parallel = true;
+    config_.dense_tp_enabled = true;
+    config_.dense_tp_decode_replicated = true;
+    config_.local_n_heads = 2;
+    config_.local_n_kv_heads = 1;
+    constexpr size_t capacity_rows = 5;
+    const size_t d = static_cast<size_t>(config_.d_model);
+    const size_t capacity_columns = static_cast<size_t>(config_.gdn.inner_size);
+    Qwen35Graph builder(config_, nullptr);
+    ModelWeightBindings decode_source;
+    // Construction-only source declaration, as in the existing phase-split
+    // fixtures. Each phase below supplies its actual shaped raw FA weights.
+    decode_source.get_layer_weights = [](int) { return LayerWeightBindings{}; };
+    builder.setDecodeReplicatedDenseWeightBindings(decode_source);
+    EXPECT_EQ(builder.getResolverConfig(3).local_n_heads, config_.n_heads);
+
+    auto hidden = TestTensorFactory::createFP32({capacity_rows, d});
+    auto normalized = TestTensorFactory::createFP32({capacity_rows, d});
+    auto q_raw = TestTensorFactory::createFP32({capacity_rows, capacity_columns * 2});
+    auto gate = TestTensorFactory::createFP32({capacity_rows, capacity_columns});
+    auto q = TestTensorFactory::createFP32({capacity_rows, capacity_columns});
+    auto k = TestTensorFactory::createFP32({capacity_rows, capacity_columns});
+    auto v = TestTensorFactory::createFP32({capacity_rows, capacity_columns});
+    const size_t full_kv_width = static_cast<size_t>(config_.n_kv_heads * config_.head_dim);
+    auto k_full = TestTensorFactory::createFP32({capacity_rows, full_kv_width});
+    auto v_full = TestTensorFactory::createFP32({capacity_rows, full_kv_width});
+    auto context = TestTensorFactory::createFP32({capacity_rows, capacity_columns});
+    auto projected = TestTensorFactory::createFP32({capacity_rows, d});
+    ActivationBuffers buffers;
+    buffers.current_hidden = hidden.get();
+    buffers.normalized = normalized.get();
+    buffers.Q = q.get();
+    buffers.K = k.get();
+    buffers.V = v.get();
+    buffers.K_full_prefill = k_full.get();
+    buffers.V_full_prefill = v_full.get();
+    buffers.attn_output = context.get();
+    buffers.attn_proj = projected.get();
+    buffers.extensions[BufferId::FA_Q_RAW] = q_raw.get();
+    buffers.extensions[BufferId::FA_GATE] = gate.get();
+
+    for (const bool decode : {false, true})
+    {
+        SCOPED_TRACE(decode ? "full decode" : "sharded prefill");
+        const int rows = decode ? 1 : 3;
+        const int heads = decode ? config_.n_heads : config_.local_n_heads;
+        const int kv_heads = decode ? config_.n_kv_heads : config_.local_n_kv_heads;
+        const size_t width = static_cast<size_t>(heads * config_.head_dim);
+        const size_t kv_width = static_cast<size_t>(kv_heads * config_.head_dim);
+        auto wq = TestTensorFactory::createFP32({width * 2, d});
+        auto wk = TestTensorFactory::createFP32({kv_width, d});
+        auto wv = TestTensorFactory::createFP32({kv_width, d});
+        auto wo = TestTensorFactory::createFP32({d, width});
+        LayerWeights layer;
+        layer.attn_norm = norm_weight_.get();
+        layer.wq = wq.get();
+        layer.wk = wk.get();
+        layer.wv = wv.get();
+        layer.wo = wo.get();
+
+        auto graph = builder.buildAttentionGraph(layer, buffers, 3, rows, 1,
+                                                 stub_cache_.get(), nullptr, DeviceId::cpu());
+        EXPECT_EQ(graph.getNode("layer3_tp_kv_state_allgather") != nullptr, !decode);
+        const auto *gate_node = graph.getNode("layer3_attn_output_gate");
+        const auto *split_node = graph.getNode("layer3_q_gate_split");
+        const auto *context_node = graph.getNode("layer3_attention");
+        ASSERT_NE(gate_node, nullptr);
+        ASSERT_NE(split_node, nullptr);
+        ASSERT_NE(context_node, nullptr);
+        const auto *gate_stage = dynamic_cast<const AttentionOutputGateStage *>(gate_node->stage.get());
+        ASSERT_NE(gate_stage, nullptr);
+        EXPECT_EQ(gate_stage->getParams().feature_dim, static_cast<int>(width));
+        EXPECT_LT(width, capacity_columns);
+        const auto gated_dump = gate_stage->buildDumpInfoImpl();
+        const auto split_dump = split_node->stage->getDumpInfo();
+        const auto raw_dump = context_node->stage->getDumpInfo();
+        ASSERT_EQ(gated_dump.outputs.size(), 1u);
+        ASSERT_EQ(split_dump.outputs.size(), 2u);
+        ASSERT_GE(raw_dump.outputs.size(), 1u);
+        for (const auto *entry : {&gated_dump.outputs[0], &split_dump.outputs[1], &raw_dump.outputs[0]})
+        {
+            EXPECT_EQ(entry->rows, static_cast<size_t>(rows));
+            EXPECT_EQ(entry->cols, width);
+            EXPECT_EQ(entry->byte_size, static_cast<size_t>(rows) * width * sizeof(float));
+        }
     }
 }
 
@@ -1867,4 +2018,24 @@ TEST(Test__IGraphBuilder_ResetState, DefaultImplementation_IsNoOp)
     // ensureGDNStates() is a no-op, states are empty
     Qwen35Graph graph(config, nullptr);
     EXPECT_NO_THROW(graph.resetState());
+}
+
+/** @test A QFN-only diagnostic selection cannot change ordinary Qwen GDN projection arithmetic. */
+TEST_F(Qwen35GraphBuildTest, QFNOutputPolicyCannotAlterOrdinaryGDNGraph)
+{
+    config_.qfn_gdn_output_activation = QuantizedActivationOperandPrecision::TwoTermQ8;
+    ASSERT_EQ(config_.flash_next, nullptr);
+    Qwen35Graph builder(config_, nullptr);
+    auto graph = builder.buildAttentionGraph(layer_, buffers_, 0, 2, 1,
+        stub_cache_.get(), nullptr, DeviceId::cpu());
+    const auto *output = graph.getNode("layer0_gdn_out_proj");
+    ASSERT_NE(output, nullptr);
+    const auto *stage = dynamic_cast<const GEMMStage *>(output->stage.get());
+    ASSERT_NE(stage, nullptr);
+    EXPECT_EQ(stage->getParams().quantized_operand_precision, QuantizedActivationOperandPrecision::SingleQ8);
+    EXPECT_EQ(stage->getParams().B, ssm_out_weight_.get());
+    EXPECT_EQ(stage->getParams().k, config_.gdn.inner_size);
+    EXPECT_EQ(stage->getParams().n, config_.d_model);
+    EXPECT_EQ(stage->getParams().alpha, 1.0f);
+    EXPECT_EQ(stage->getParams().beta, 0.0f);
 }

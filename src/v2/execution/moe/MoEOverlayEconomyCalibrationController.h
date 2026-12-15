@@ -123,7 +123,11 @@ namespace llaminar2
         /** @brief Advance at most one non-blocking transfer/profile edge. */
         void poll() noexcept;
 
-        /** @brief Stop admission and asynchronously reap owned work. */
+        /**
+         * @brief Stop process-local calibration and asynchronously reap owned work.
+         * Distributed calibration must retire its common finite schedule before
+         * the parent certification controller joins the typed topology stop vote.
+         */
         void requestStop() noexcept;
 
         /** @return Current release-published profiler state. */
@@ -177,13 +181,13 @@ namespace llaminar2
         /** @brief One reciprocal physical endpoint pair at one weight geometry. */
         struct PairJob
         {
-            int first_participant = -1;
-            int second_participant = -1;
+            MoEOverlayRouteTarget first_target;
+            MoEOverlayRouteTarget second_target;
             int layer = -1;
         };
 
         /** @return Stable directed coordinate naming the current reciprocal job. */
-        [[nodiscard]] MoEOverlayMigrationMeasurementCoordinate
+        [[nodiscard]] MoEOverlayMigrationTargetCoordinate
         currentCoordinate() const noexcept;
 
         /** @brief Reserve and launch the next reversible production transfer. */
@@ -228,6 +232,8 @@ namespace llaminar2
         std::uint64_t next_profile_sequence_ = 0;
         std::uint64_t active_profile_sequence_ = 0;
         std::unique_ptr<IMoEOverlayResidencyWave> active_wave_;
+        /** Original metadata survives physical abort cleanup until evidence is consumed. */
+        std::shared_ptr<const MoEOverlayMigrationEvidenceContext> measurement_context_;
         std::vector<MoEOverlayCompletedMigrationMeasurement> local_rows_;
         bool stage_completed_ = false;
         bool evidence_exchange_active_ = false;

@@ -12,6 +12,8 @@
  *
  * All GPU API calls are issued from the device context's worker thread
  * via submitAndWait() to maintain thread safety.
+ * Native dependency reduction receives the same captured fork/join and
+ * retained-parent byte-equivalence proof as CUDA.
  */
 
 #include <gtest/gtest.h>
@@ -19,16 +21,20 @@
 #include "backends/IWorkerGPUContext.h"
 #include "backends/IGPUGraphCapture.h"
 #include "backends/BackendManager.h"
+#include "backends/rocm/HIPGraphCapture.h"
 #include "MTPTerminalScratchCaptureProof.h"
 #include "MTPMainForwardReadRetirementProof.h"
 #include "GPUGraphMemoryContractProof.h"
 #include "NativeTimelineImportProof.h"
+#include "NativeDependencyReductionProof.h"
+#include "NativeCaptureStreamReentryProof.h"
 
 #include <hip/hip_runtime.h>
 
 #include <array>
 #include <memory>
 #include <string>
+#include <vector>
 
 using namespace llaminar2;
 
@@ -55,6 +61,14 @@ protected:
     }
 };
 
+/** @test A legal non-origin stream reentry survives native membership-cycle retirement. */
+TEST_F(Test__HIPGraphCapture, StreamMembershipCycleRetiresAcyclicCapture)
+{
+    auto* backend=getROCmBackend();
+    ASSERT_NE(backend,nullptr);
+    ctx().submitAndWait([&]{test::proveNativeCaptureStreamReentry(ctx(),*backend,DeviceId::rocm(0));});
+}
+
 // ===========================================================================
 // Factory Tests
 // ===========================================================================
@@ -65,6 +79,24 @@ TEST_F(Test__HIPGraphCapture, OrderedTimelineImportsRetainedNativeWork)
     auto *backend = getROCmBackend();
     ASSERT_NE(backend, nullptr);
     ctx().submitAndWait([&] { test::proveNativeTimelineImports(ctx(), *backend); });
+}
+
+/** @test HIP's shared dependency compiler preserves both captured branch writers. */
+TEST_F(Test__HIPGraphCapture, DependencyReductionPreservesCapturedForkJoin)
+{
+    auto *backend = getROCmBackend();
+    ASSERT_NE(backend, nullptr);
+    ctx().submitAndWait([&] {
+        const auto count = [](IGPUGraphCapture &owner) {
+            auto graph = dynamic_cast<HIPGraphCapture &>(owner).graph();
+            std::size_t edges = 0;
+            test::requireNativeDependencyProof(
+                hipGraphGetEdges(graph, nullptr, nullptr, &edges) == hipSuccess,
+                "HIP reduction proof edge count");
+            return edges;
+        };
+        test::proveNativeDependencyReduction(ctx(), *backend, count);
+    });
 }
 
 /** @test Scratch invalidation preserves in-flight readers and accepted bytes. */
@@ -98,6 +130,14 @@ TEST_F(Test__HIPGraphCapture, MTPForcedTokenWaitsForCurrentForward)
     auto *backend = getROCmBackend();
     ASSERT_NE(backend, nullptr);
     ctx().submitAndWait([&] { test::proveMTPForcedTokenForwardBoundary(ctx(), *backend, DeviceId::rocm(0)); });
+}
+
+/** @test Cached-prefix admission reaches the retained follower verifier's exact stream. */
+TEST_F(Test__HIPGraphCapture, PipelineVerifierWaitsForAdmissionOnExecutionStream)
+{
+    auto *backend = getROCmBackend();
+    ASSERT_NE(backend, nullptr);
+    ctx().submitAndWait([&] { test::provePipelineVerifierAdmissionStream(ctx(), *backend, DeviceId::rocm(0)); });
 }
 
 /** @test General control metadata must not receive a bounded helper charge. */
@@ -169,6 +209,50 @@ TEST_F(Test__HIPGraphCapture, EmptyCaptureInstantiate)
         EXPECT_TRUE(capture->instantiate());
         EXPECT_TRUE(capture->hasExecutable());
         EXPECT_TRUE(capture->launch());
+    });
+}
+
+/**
+ * @test Kernel inspection rejects both ordinary and same-code prior errors.
+ *
+ * Both API-negative controls are safe host registry/argument queries. Their
+ * precise error is consumed only by this test after inspection has returned;
+ * no kernel, invalid device access or asynchronous failure is injected. The
+ * existing four-original-source GDN bundle separately covers real module-node
+ * resource inspection followed by corrected native launches.
+ */
+TEST_F(Test__HIPGraphCapture, InspectionPreservesPreExistingAPIError)
+{
+    ctx().submitAndWait([&] {
+        ASSERT_EQ(hipPeekAtLastError(), hipSuccess);
+        auto capture = ctx().createGraphCapture();
+        ASSERT_NE(capture, nullptr);
+        ASSERT_TRUE(capture->beginCapture());
+        ASSERT_TRUE(capture->endCapture());
+        for (bool same_code : {false, true})
+        {
+            hipFuncAttributes attributes{};
+            const int unregistered_host_symbol = 0;
+            const hipError_t injected = same_code
+                ? hipFuncGetAttributes(&attributes, &unregistered_host_symbol)
+                : hipFuncGetAttributes(nullptr, nullptr);
+            const hipError_t expected = same_code ? hipErrorInvalidSymbol : hipErrorInvalidValue;
+            std::vector<GPUGraphKernelNodeInfo> nodes;
+            std::string error;
+            const bool inspected = capture->inspectKernelNodes(nodes, &error);
+            // Retire this intentional error before any assertion can return.
+            const hipError_t retained = hipGetLastError();
+            EXPECT_EQ(injected, expected);
+            EXPECT_FALSE(inspected);
+            EXPECT_TRUE(nodes.empty());
+            EXPECT_NE(error.find("pre-existing error"), std::string::npos);
+            EXPECT_EQ(retained, expected);
+            EXPECT_EQ(hipPeekAtLastError(), hipSuccess);
+            EXPECT_TRUE(capture->inspectKernelNodes(nodes, &error));
+            EXPECT_TRUE(nodes.empty());
+            EXPECT_TRUE(error.empty());
+            EXPECT_EQ(hipPeekAtLastError(), hipSuccess);
+        }
     });
 }
 

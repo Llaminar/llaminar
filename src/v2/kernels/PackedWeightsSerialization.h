@@ -23,13 +23,14 @@
 
 #include "IPackedWeights.h"
 #include "cpu/gemm/CPUPackedWeights.h"
-#include "cpu/gemm/CPUNativeVNNIWeightPacker.h"
 #include "utils/Logger.h"
 
 #include <array>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -43,10 +44,18 @@ namespace llaminar2 {
 /// Magic bytes identifying a packed weights blob: "LPWT"
 static constexpr uint32_t PACKED_WEIGHTS_MAGIC = 0x5457504C; // "LPWT" in little-endian
 
-/// Version 3 requires lossless native multi-scale preparation. Version-2
-/// archives may contain lossy expanded experts with otherwise valid metadata;
-/// reject them rather than accepting stale arithmetic from an older producer.
-static constexpr uint32_t PACKED_WEIGHTS_VERSION = 3;
+/// Version 5 additionally retains original IQ2_S bases and coefficient bytes.
+/// Version-4 IQ2_S archives narrowed both derived factors to half. Their
+/// same-sized words have different semantics and must be rejected before any
+/// payload is adopted. Q6_K's version-4 lossless representation is unchanged.
+/// Version-3 Q6 and version-2 expanded multi-scale archives also remain rejected.
+/// Version6 preserves IQ4_XS original half bases and encoded signed coefficients.
+/// Version5 and earlier archives are rejected before any section is adopted.
+/// Version 7 used the now-reserved CPU encoding 5 for IQ3_S.
+/// Version 9 uses exact-density CPU units, including native MXFP4 exponent
+/// bytes and coded source metadata instead of expanded per-block words.
+/// Earlier archives are rejected before any payload is adopted.
+static constexpr uint32_t PACKED_WEIGHTS_VERSION = 9;
 
 #pragma pack(push, 1)
 
@@ -63,7 +72,7 @@ struct PackedWeightsHeader
     uint8_t  codebook_id;              //  1B
     uint8_t  payload_bytes;            //  1B
     uint8_t  is_asymmetric;            //  1B
-    uint8_t  prepared_encoding;        //  1B  CPUNativeVNNIEncoding
+    uint8_t  prepared_encoding;        //  1B  CPUNativeQuantisedEncoding
     uint8_t  is_superblock;            //  1B
     uint8_t  has_native_blocks;        //  1B
     int32_t  data_stride;              //  4B
@@ -97,29 +106,107 @@ inline constexpr size_t PACKED_WEIGHT_SECTION_COUNT = 4;
 /**
  * @brief Decode and validate the prepared CPU encoding stored on the wire.
  *
- * The wire byte is not trusted merely because the surrounding codebook is
- * known: preparation may legitimately choose a different physical encoding
- * after activation rotation. Rejecting unknown ordinals here prevents a
- * transferred expert from reaching a kernel with guessed metadata offsets.
+ * This decodes the ordinal only. Receive admission separately checks the
+ * source identity and the resident CPU unit before allocating any sections.
  */
-inline cpu::native_vnni::CPUNativeVNNIEncoding decodePreparedEncoding(
+inline cpu::native_quantised::CPUNativeQuantisedEncoding decodePreparedEncoding(
     uint8_t value)
 {
-    using Encoding = cpu::native_vnni::CPUNativeVNNIEncoding;
+    using Encoding = cpu::native_quantised::CPUNativeQuantisedEncoding;
     switch (value)
     {
+    case static_cast<uint8_t>(Encoding::NibbleLUTSourceScale):
+        return Encoding::NibbleLUTSourceScale;
     case static_cast<uint8_t>(Encoding::NibbleLUT):
         return Encoding::NibbleLUT;
-    case static_cast<uint8_t>(Encoding::ExpandedInt8):
-        return Encoding::ExpandedInt8;
+    case static_cast<uint8_t>(Encoding::SignedInt8SingleScale):
+        return Encoding::SignedInt8SingleScale;
     case static_cast<uint8_t>(Encoding::Q6KNativeDualScale):
         return Encoding::Q6KNativeDualScale;
     case static_cast<uint8_t>(Encoding::CompactMultiScale):
         return Encoding::CompactMultiScale;
+    case static_cast<uint8_t>(Encoding::Q4KSuperblockCoded):
+        return Encoding::Q4KSuperblockCoded;
+    case static_cast<uint8_t>(Encoding::Q5NativeSingleScale):
+        return Encoding::Q5NativeSingleScale;
     default:
         throw std::invalid_argument(
             "Packed-weight transfer received an unknown prepared encoding");
     }
+}
+
+/**
+ * @brief Reject retired CPU layouts before serializing or materializing a v9 record.
+ * @param header Source, encoding, logical geometry and declared unit stride.
+ * @param sections Actual serialized section extents.
+ * @throws std::invalid_argument If the encoding or its inline weight-sum plane is retired.
+ */
+inline void requireAdmittedCPUArchiveEncoding(const PackedWeightsHeader &header,
+    const PackedWeightsSectionTable &sections)
+{
+    using namespace cpu::native_quantised;
+    const auto encoding = static_cast<CPUNativeQuantisedEncoding>(header.prepared_encoding);
+    requireAdmittedCPUPreparedEncoding(encoding, header.codebook_id);
+    if (encoding != CPUNativeQuantisedEncoding::SignedInt8SingleScale)
+        return;
+    if (header.interleaved_block_stride > 0)
+        rejectLegacyQ8WeightSumExtent(encoding, header.codebook_id, uint64_t(header.interleaved_block_stride), 1);
+    if (header.N > 0 && header.K > 0)
+    {
+        // Check the extent independently of the sender's redundant stride.
+        const auto chunks = (uint64_t(header.N) + 63) / 64;
+        const auto blocks = (uint64_t(header.K) + 31) / 32;
+        rejectLegacyQ8WeightSumExtent(encoding, header.codebook_id, sections.interleaved_size, chunks * blocks);
+    }
+}
+
+/** @brief Validate the IQ4_XS source tuple before adopting CPU sections.
+ * @param header Archive or direct-transfer scalar header.
+ * @return Whether encoding4 identifies exactly the IQ4_XS or IQ3_S source tuple, and
+ *         ordinary IQ4_XS does not claim the retired derived-half nibble encoding.
+ */
+inline bool validNativeSourceScaleTupleHeader(const PackedWeightsHeader &header) noexcept
+{
+    using Encoding = cpu::native_quantised::CPUNativeQuantisedEncoding;
+    if (header.prepared_encoding == static_cast<uint8_t>(Encoding::NibbleLUTSourceScale))
+        return ((header.codebook_id == 4 && header.payload_bytes == 16) ||
+                (header.codebook_id == 11 && (header.payload_bytes == 13 || header.payload_bytes == 16))) &&
+               header.is_superblock == 1 &&
+               header.is_asymmetric == 0 &&
+               header.data_stride == static_cast<int32_t>(cpu::native_quantised::preparedDataStride(
+                   Encoding::NibbleLUTSourceScale, header.codebook_id)) &&
+               header.interleaved_block_stride == static_cast<int32_t>(
+                   cpu::native_quantised::preparedInterleavedBlockStride(Encoding::NibbleLUTSourceScale, false, header.codebook_id)) &&
+               header.has_native_blocks == 0;
+    return !(header.codebook_id == 4 && header.is_superblock != 0 &&
+             header.prepared_encoding == static_cast<uint8_t>(Encoding::NibbleLUT));
+}
+
+/** @brief Validate the exact resident section of a density-exact CPU archive before allocating or borrowing it.
+ * @param header Serialized source, encoding and geometry.
+ * @param sections Serialized resident and optional source section extents.
+ * @return Whether density-sensitive units agree with their canonical layout.
+ */
+inline bool validDensityCPUSection(const PackedWeightsHeader &header, const PackedWeightsSectionTable &sections) noexcept
+{
+    using namespace cpu::native_quantised;
+    const auto encoding = static_cast<CPUNativeQuantisedEncoding>(header.prepared_encoding);
+    if (!preparedSuperblockCoded(encoding) && encoding != CPUNativeQuantisedEncoding::SignedInt8SingleScale)
+        return true;
+    const auto *source = native_quantised_formats::forSourceIdentity(header.codebook_id, header.is_superblock == 1);
+    if (!source || header.is_superblock != uint8_t(source->is_superblock) || header.is_asymmetric != uint8_t(source->is_asymmetric) ||
+        header.payload_bytes != source->payload_bytes || preparedEncodingForSource(*source) != encoding ||
+        header.N <= 0 || header.K <= 0 || header.has_native_blocks ||
+        sections.native_blocks_size || sections.payload_size || sections.int8_flat_size)
+        return false;
+    const auto chunks = (uint64_t(header.N) + 63) / 64;
+    const auto blocks = (uint64_t(header.K) + 31) / 32;
+    const auto geometry = preparedBlockGeometry(encoding, source->is_asymmetric, source->codebook_id, blocks);
+    return uint64_t(header.N_padded) == chunks * 64 && uint64_t(header.blocks_per_row) == blocks &&
+        uint64_t(header.data_stride) == preparedDataStride(encoding, source->codebook_id) &&
+        uint64_t(header.interleaved_block_stride) == geometry.block_stride &&
+        chunks <= std::numeric_limits<size_t>::max() / geometry.rowBytes() &&
+        sections.interleaved_size == geometry.matrixBytes(chunks);
 }
 
 /**
@@ -192,45 +279,25 @@ inline void resizeDirectReceiveSection(
 /**
  * @brief Describe prepared weights without copying their bulk data.
  *
- * @param weights Prepared CPU NativeVNNI weights.
+ * @param weights Prepared CPU NativeQuantised weights.
  * @param descriptor Self-describing scalar metadata and section lengths.
  * @param views Native read-only section addresses.
  * @return `true` when the concrete format is directly transferable.
  */
 inline bool describeTransfer(
-    const IPackedWeights &weights,
+    const cpu::native_quantised::CPUNativeQuantisedPackedWeights &packed,
     PackedWeightsTransferDescriptor &descriptor,
-    PackedWeightsConstSectionViews &views)
+    PackedWeightsConstSectionViews &views,
+    std::span<const uint8_t> native_blocks = {},
+    size_t native_block_size = 0)
 {
-    descriptor = PackedWeightsTransferDescriptor{};
-    views = PackedWeightsConstSectionViews{};
-
-    if (weights.format() != PackedWeightsFormat::CPU_NATIVE_VNNI)
-    {
-        LOG_WARN("[PackedWeightsSerialization] Cannot describe format "
-                 << static_cast<int>(weights.format())
-                 << " (only CPU_NATIVE_VNNI supported)");
-        return false;
-    }
-
-    const auto *cpu_pw =
-        dynamic_cast<const cpu::native_vnni::CPUPackedWeights *>(&weights);
-    if (!cpu_pw)
-    {
-        LOG_WARN("[PackedWeightsSerialization] dynamic_cast to CPUPackedWeights failed");
-        return false;
-    }
-
-    const auto &packed = cpu_pw->packed();
-    const auto *with_nb =
-        dynamic_cast<const cpu::native_vnni::CPUPackedWeightsWithNativeBlocks *>(
-            &weights);
-
+    descriptor = {};
+    views = {};
     auto &header = descriptor.header;
     header.magic = PACKED_WEIGHTS_MAGIC;
     header.version = PACKED_WEIGHTS_VERSION;
     header.format =
-        static_cast<uint32_t>(PackedWeightsFormat::CPU_NATIVE_VNNI);
+        static_cast<uint32_t>(PackedWeightsFormat::CPU_NATIVE_QUANTISED);
     header.N = packed.N;
     header.K = packed.K;
     header.N_padded = packed.N_padded;
@@ -240,24 +307,35 @@ inline bool describeTransfer(
     header.is_asymmetric = packed.is_asymmetric ? 1 : 0;
     header.prepared_encoding = static_cast<uint8_t>(packed.encoding);
     header.is_superblock = packed.is_superblock ? 1 : 0;
-    header.has_native_blocks = with_nb ? 1 : 0;
+    header.has_native_blocks = !native_blocks.empty() ? 1 : 0;
     header.data_stride = packed.data_stride;
     header.interleaved_block_stride = packed.interleaved_block_stride;
     header.native_block_size =
-        with_nb ? static_cast<int32_t>(with_nb->nativeBlockSize()) : 0;
+        static_cast<int32_t>(native_block_size);
     std::memset(header.reserved, 0, sizeof(header.reserved));
 
     auto &sections = descriptor.sections;
     sections.interleaved_size = packed.native_interleaved.size();
     sections.payload_size = packed.payload.size();
     sections.int8_flat_size = packed.int8_flat.size();
-    sections.native_blocks_size = with_nb ? with_nb->nativeBlocks().size() : 0;
+    sections.native_blocks_size = native_blocks.size();
+    try
+    {
+        requireAdmittedCPUArchiveEncoding(header, sections);
+    }
+    catch (const std::invalid_argument &error)
+    {
+        LOG_WARN("[PackedWeightsSerialization] " << error.what());
+        return false;
+    }
+    if (!validDensityCPUSection(header, sections))
+        return false;
 
     views.data = {
         packed.native_interleaved.data(),
         packed.payload.data(),
         reinterpret_cast<const uint8_t *>(packed.int8_flat.data()),
-        with_nb ? with_nb->nativeBlocks().data() : nullptr,
+        native_blocks.data(),
     };
     views.sizes = {
         static_cast<size_t>(sections.interleaved_size),
@@ -266,6 +344,25 @@ inline bool describeTransfer(
         static_cast<size_t>(sections.native_blocks_size),
     };
     return true;
+}
+
+/** @brief Describe an owning packed object while borrowing its immutable sections. */
+inline bool describeTransfer(
+    const IPackedWeights &weights,
+    PackedWeightsTransferDescriptor &descriptor,
+    PackedWeightsConstSectionViews &views)
+{
+    descriptor = {};
+    views = {};
+    if (weights.format() != PackedWeightsFormat::CPU_NATIVE_QUANTISED)
+        return false;
+    const auto *cpu = dynamic_cast<const cpu::native_quantised::CPUPackedWeights *>(&weights);
+    if (!cpu)
+        return false;
+    const auto *native = dynamic_cast<const cpu::native_quantised::CPUPackedWeightsWithNativeBlocks *>(&weights);
+    return describeTransfer(cpu->packed(), descriptor, views,
+        native ? std::span<const uint8_t>(native->nativeBlocks().data(), native->nativeBlocks().size()) : std::span<const uint8_t>{},
+        native ? native->nativeBlockSize() : 0);
 }
 
 /**
@@ -280,18 +377,21 @@ inline bool describeTransfer(
  * @throws std::length_error when a section cannot be represented locally.
  */
 inline PackedWeightsReceiveTarget allocateTransferTarget(
-    const PackedWeightsTransferDescriptor &descriptor)
+    const PackedWeightsTransferDescriptor &descriptor,
+    std::optional<CPUWeightStoragePlacement> placement = std::nullopt)
 {
     const auto &header = descriptor.header;
     const auto &sections = descriptor.sections;
     if (header.magic != PACKED_WEIGHTS_MAGIC ||
         header.version != PACKED_WEIGHTS_VERSION ||
-        header.format !=
-            static_cast<uint32_t>(PackedWeightsFormat::CPU_NATIVE_VNNI))
+        header.format != static_cast<uint32_t>(PackedWeightsFormat::CPU_NATIVE_QUANTISED))
     {
         throw std::invalid_argument(
             "Direct packed-weight transfer received invalid format metadata");
     }
+    requireAdmittedCPUArchiveEncoding(header, sections);
+    if (!validNativeSourceScaleTupleHeader(header) || !validDensityCPUSection(header, sections))
+        throw std::invalid_argument("Direct packed-weight transfer received invalid format metadata");
     if (header.N <= 0 || header.K <= 0 || header.N_padded < header.N ||
         header.blocks_per_row <= 0 || header.data_stride <= 0 ||
         header.interleaved_block_stride <= 0)
@@ -322,7 +422,7 @@ inline PackedWeightsReceiveTarget allocateTransferTarget(
         }
     }
 
-    cpu::native_vnni::CPUNativeVNNIPackedWeights packed;
+    cpu::native_quantised::CPUNativeQuantisedPackedWeights packed;
     packed.N = header.N;
     packed.K = header.K;
     packed.N_padded = header.N_padded;
@@ -336,18 +436,26 @@ inline PackedWeightsReceiveTarget allocateTransferTarget(
     packed.interleaved_block_stride = header.interleaved_block_stride;
     packed.workspace_data_ = nullptr;
 
-    resizeDirectReceiveSection(
-        packed.native_interleaved,
-        static_cast<size_t>(sections.interleaved_size));
-    resizeDirectReceiveSection(
-        packed.payload,
-        static_cast<size_t>(sections.payload_size));
-    resizeDirectReceiveSection(
-        packed.int8_flat,
-        static_cast<size_t>(sections.int8_flat_size));
+    if (placement)
+    {
+        packed.native_interleaved.replace(placement->allocate<uint8_t>(sections.interleaved_size));
+        packed.payload = placement->allocate<uint8_t>(sections.payload_size);
+        packed.int8_flat = placement->allocate<int8_t>(sections.int8_flat_size);
+    }
+    else
+    {
+        {
+            AlignedVector<uint8_t> interleaved;
+            resizeDirectReceiveSection(interleaved, sections.interleaved_size);
+            packed.native_interleaved.replace(std::move(interleaved));
+        }
+        resizeDirectReceiveSection(packed.payload, sections.payload_size);
+        resizeDirectReceiveSection(packed.int8_flat, sections.int8_flat_size);
+    }
 
     PackedWeightsReceiveTarget target;
-    target.data[0] = packed.native_interleaved.data();
+    // The receive writes this generation; attachment admits it after completion.
+    target.data[0] = packed.native_interleaved.beginRewrite().data();
     target.data[1] = packed.payload.data();
     target.data[2] =
         reinterpret_cast<uint8_t *>(packed.int8_flat.data());
@@ -360,11 +468,10 @@ inline PackedWeightsReceiveTarget allocateTransferTarget(
 
     if (header.has_native_blocks != 0)
     {
-        std::vector<uint8_t> native_blocks(
-            static_cast<size_t>(sections.native_blocks_size));
+        auto native_blocks = placement.value_or(CPUWeightStoragePlacement::local()).allocate<uint8_t>(sections.native_blocks_size);
         target.data[3] = native_blocks.data();
         target.weights = std::make_unique<
-            cpu::native_vnni::CPUPackedWeightsWithNativeBlocks>(
+            cpu::native_quantised::CPUPackedWeightsWithNativeBlocks>(
             std::move(packed),
             std::move(native_blocks),
             static_cast<size_t>(header.native_block_size));
@@ -372,7 +479,7 @@ inline PackedWeightsReceiveTarget allocateTransferTarget(
     else
     {
         target.weights =
-            std::make_unique<cpu::native_vnni::CPUPackedWeights>(
+            std::make_unique<cpu::native_quantised::CPUPackedWeights>(
                 std::move(packed));
     }
     return target;
@@ -385,14 +492,17 @@ inline PackedWeightsReceiveTarget allocateTransferTarget(
  * zeroes immediately before the serializer overwrites every byte.  Ordinary
  * `std::vector` callers retain their existing behavior.
  *
+ * @tparam WeightView Borrowed native packed storage or owning packed object.
  * @tparam ByteBuffer Contiguous byte container with `data()`, `clear()`, and
  *         either `resize()` or `resize_uninitialized()`.
- * @param weights Prepared CPU NativeVNNI weights.
+ * @param weights Prepared CPU NativeQuantised weights.
  * @param buffer Destination buffer, replaced with one complete wire record.
+ * @param placement Optional admitted final wire allocation; retained by aligned storage.
  * @return `true` when the format was serialized completely.
  */
-template <typename ByteBuffer>
-inline bool serializeInto(const IPackedWeights& weights, ByteBuffer& buffer)
+template <typename WeightView, typename ByteBuffer>
+inline bool serializeInto(const WeightView& weights, ByteBuffer& buffer,
+    std::optional<CPUWeightStoragePlacement> placement = std::nullopt)
 {
     PackedWeightsTransferDescriptor descriptor;
     PackedWeightsConstSectionViews views;
@@ -415,10 +525,15 @@ inline bool serializeInto(const IPackedWeights& weights, ByteBuffer& buffer)
     if constexpr (requires(ByteBuffer &candidate, size_t bytes)
                   { candidate.resize_uninitialized(bytes); })
     {
-        buffer.resize_uninitialized(total);
+        if (placement)
+            buffer = placement->template allocate<uint8_t>(total);
+        else
+            buffer.resize_uninitialized(total);
     }
     else
     {
+        if (placement)
+            throw std::invalid_argument("Accounted serialization requires allocation-owning aligned storage");
         buffer.resize(total);
     }
     uint8_t* dst = buffer.data();
@@ -490,15 +605,28 @@ inline std::unique_ptr<IPackedWeights> deserialize(
         return nullptr;
     }
 
-    if (header.format != static_cast<uint32_t>(PackedWeightsFormat::CPU_NATIVE_VNNI))
+    if (header.format != static_cast<uint32_t>(PackedWeightsFormat::CPU_NATIVE_QUANTISED))
     {
         LOG_WARN("[PackedWeightsSerialization] Unsupported format: " << header.format);
         return nullptr;
     }
 
-    // Read section table.
+    // Read section metadata and reject retired layouts before allocating any receive storage.
     PackedWeightsSectionTable sections;
     std::memcpy(&sections, data + sizeof(header), sizeof(sections));
+    cpu::native_quantised::CPUNativeQuantisedEncoding encoding;
+    try
+    {
+        requireAdmittedCPUArchiveEncoding(header, sections);
+        encoding = decodePreparedEncoding(header.prepared_encoding);
+    }
+    catch (const std::invalid_argument &error)
+    {
+        LOG_WARN("[PackedWeightsSerialization] " << error.what());
+        return nullptr;
+    }
+    if (!validNativeSourceScaleTupleHeader(header) || !validDensityCPUSection(header, sections))
+        return nullptr;
 
     // Validate total size.
     const size_t expected_size = MIN_SIZE
@@ -514,8 +642,8 @@ inline std::unique_ptr<IPackedWeights> deserialize(
         return nullptr;
     }
 
-    // Reconstruct CPUNativeVNNIPackedWeights from header + data sections.
-    cpu::native_vnni::CPUNativeVNNIPackedWeights packed;
+    // Reconstruct CPUNativeQuantisedPackedWeights from header + data sections.
+    cpu::native_quantised::CPUNativeQuantisedPackedWeights packed;
     packed.N                        = header.N;
     packed.K                        = header.K;
     packed.N_padded                 = header.N_padded;
@@ -523,15 +651,7 @@ inline std::unique_ptr<IPackedWeights> deserialize(
     packed.codebook_id              = header.codebook_id;
     packed.payload_bytes            = header.payload_bytes;
     packed.is_asymmetric            = header.is_asymmetric != 0;
-    try
-    {
-        packed.encoding = decodePreparedEncoding(header.prepared_encoding);
-    }
-    catch (const std::invalid_argument &error)
-    {
-        LOG_WARN("[PackedWeightsSerialization] " << error.what());
-        return nullptr;
-    }
+    packed.encoding                 = encoding;
     packed.is_superblock            = header.is_superblock != 0;
     packed.data_stride              = header.data_stride;
     packed.interleaved_block_stride = header.interleaved_block_stride;
@@ -544,8 +664,8 @@ inline std::unique_ptr<IPackedWeights> deserialize(
     {
         // Establish the final CPU destination before copying the eager wire
         // representation. Never migrate or repack it after engine publication.
-        packed.native_interleaved = placement.allocate<uint8_t>(sections.interleaved_size);
-        std::memcpy(packed.native_interleaved.data(), src, sections.interleaved_size);
+        packed.native_interleaved.replace(placement.allocate<uint8_t>(sections.interleaved_size));
+        std::memcpy(packed.native_interleaved.beginRewrite().data(), src, sections.interleaved_size);
         src += sections.interleaved_size;
     }
 
@@ -568,16 +688,16 @@ inline std::unique_ptr<IPackedWeights> deserialize(
     // Read native_blocks if present.
     if (header.has_native_blocks && sections.native_blocks_size > 0)
     {
-        std::vector<uint8_t> native_blocks(sections.native_blocks_size);
+        auto native_blocks = placement.allocate<uint8_t>(sections.native_blocks_size);
         std::memcpy(native_blocks.data(), src, sections.native_blocks_size);
 
-        return std::make_unique<cpu::native_vnni::CPUPackedWeightsWithNativeBlocks>(
+        return std::make_unique<cpu::native_quantised::CPUPackedWeightsWithNativeBlocks>(
             std::move(packed),
             std::move(native_blocks),
             static_cast<size_t>(header.native_block_size));
     }
 
-    return std::make_unique<cpu::native_vnni::CPUPackedWeights>(std::move(packed));
+    return std::make_unique<cpu::native_quantised::CPUPackedWeights>(std::move(packed));
 }
 
 } // namespace packed_weights_serialization

@@ -3,7 +3,10 @@
  * @brief CUDA ownership, composition, replay, and metadata inspection for native graphs.
  *
  * The capture owns CUDA graph and executable handles but borrows one exact,
- * non-default execution stream. It also exposes read-only recursive kernel
+ * non-default execution stream. Context-factory captures retain their exact
+ * context through graph lifetime and lease its projection streams across the
+ * complete native recording interval. Standalone captures cannot borrow that
+ * shared resource set. It also exposes read-only recursive kernel
  * inventory so orchestration diagnostics can attribute captured production work
  * without replaying a second path or involving device memory.
  */
@@ -13,16 +16,26 @@
 #ifdef HAVE_CUDA
 
 #include "../IGPUGraphCapture.h"
+#include "../IEarlyPacketPublication.h"
+#include "CUDADeferredKernelLaunch.h"
+#include "../NativeParallelGraphBranch.h"
+#include "../IWorkerGPUContext.h"
+#include <optional>
 #include <cuda_runtime.h>
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace llaminar2
 {
+    class CUDAGraphCapture;
+    class NvidiaDeviceContext;
+    class DeviceToMappedHostCopy;
 
     /**
      * @brief Splice one mapped 64-bit wait into an active CUDA stream capture.
@@ -63,7 +76,119 @@ namespace llaminar2
         void *signal,
         std::uint64_t value) noexcept;
 
+    /**
+     * @brief Own one early packet's native producer and consumer dependencies.
+     *
+     * The original route prefix, its independent packet readers and local FFN
+     * share one native capture. The packet reads after prefix retirement while
+     * the FFN suffix runs. Both completions join at the original graph cut.
+     * This object retains graph construction metadata for one reader chain.
+     */
+    class CUDAEarlyPacketPublication final : public IEarlyPacketPublication
+    {
+    public:
+        /** @brief Bind the original capture stream before recording. @param stream Exact setup stream. */
+        void prepare(void* stream) override;
+
+        /**
+         * @brief Record a fully published route prefix from the current native capture.
+         * @param stream Exact stream immediately after recording the producer node.
+         */
+        void recordCompletedProducer(void* stream) override;
+
+        /**
+         * @brief Record an original packet side branch and join its completion with local arithmetic.
+         * @param stream Exact native capture stream bound to the producer.
+         * @param record Construction-only packet submission. Its inputs depend on the recorded producer.
+         * @return True when the packet and arithmetic completion edges are joined.
+         */
+        bool recordConsumer(void* stream, const std::function<bool()>& record) override;
+
+    private:
+        cudaGraph_t graph_ = nullptr;
+        cudaStream_t stream_ = nullptr;
+        unsigned long long capture_id_ = 0;
+        std::vector<cudaGraphNode_t> producer_frontier_;
+        std::vector<cudaGraphNode_t> packet_frontier_;
+    };
+
 #if CUDART_VERSION >= 12030
+    /**
+     * @brief Register a manually added CUDA conditional node with the graph's
+     *        compute-node budget verifier.
+     *
+     * CUDA exposes conditional body graphs (`phGraph_out`) only at node creation
+     * time (`cudaGraphAddNode`). Production code uses `CUDAActiveCaptureConditional`
+     * and `CUDAGraphCapture` builders which register automatically; raw
+     * `cudaGraphAddNode` callers (such as unit/integration graph fixtures) must
+     * register their conditional node here so the budget verifier inspects its
+     * bodies instead of failing closed.
+     */
+    void registerCUDAConditionalGraphNode(
+        cudaGraph_t owner_graph,
+        cudaGraphNode_t node,
+        const cudaConditionalNodeParams &params);
+
+    /**
+     * @brief Bind the recording thread to a fragment of its final native timeline.
+     *
+     * CUDA conditional handles cannot be cloned into a parent graph. Kernel
+     * launchers can add them to an ordered timeline only while the backend is
+     * recording directly into that timeline's native definition. This lexical
+     * scope authenticates the backend's existing ownership and exact stream.
+     */
+    class ScopedCUDAFinalTimelineRecording final
+    {
+    public:
+        /**
+         * @brief Open the recording-thread scope immediately after beginCapture().
+         * @param capture Active backend graph capture. An independent capture
+         *                cannot authorize an ordered-timeline conditional.
+         */
+        explicit ScopedCUDAFinalTimelineRecording(const IGPUGraphCapture &capture) noexcept;
+        /** @brief Restore the surrounding recording authority. */
+        ~ScopedCUDAFinalTimelineRecording();
+
+        ScopedCUDAFinalTimelineRecording(const ScopedCUDAFinalTimelineRecording &) = delete;
+        ScopedCUDAFinalTimelineRecording &operator=(const ScopedCUDAFinalTimelineRecording &) = delete;
+
+        /**
+         * @brief Check whether the exact CUDA stream records in the final definition.
+         * @param stream Native stream on which a conditional would be appended.
+         * @return True while the owner records an in-place timeline fragment on this stream.
+         */
+        [[nodiscard]] static bool admitsConditionalOn(cudaStream_t stream) noexcept;
+
+#if CUDART_VERSION >= 12080
+        /**
+         * @brief Bind device-updatable nodes to their final, uploadable definition.
+         * @param stream Exact in-place recording stream.
+         * @return The graph that will directly own the sole executable.
+         * @throws std::logic_error For a stream whose fragment would need cloning.
+         */
+        [[nodiscard]] static cudaGraph_t requireDeviceGridOn(cudaStream_t stream);
+#endif
+
+    private:
+        const CUDAGraphCapture *previous_; ///< Surrounding scope on the recording thread.
+    };
+
+#if CUDART_VERSION >= 12080
+    /**
+     * @brief Append arithmetic nodes whose exact live grids are set by their device plan.
+     * @param stream Exact non-default stream in the final in-place timeline.
+     * @param launches Ordered native arithmetic nodes with their immutable operands.
+     * @param publish Record the device plan using the ordered node handles. Before publishing
+     *                completion it must set each positive grid and disable each empty node.
+     * @throws std::exception If the original timeline, plan frontier or any native node is invalid.
+     * @details Nothing runs during capture. The original planner's native completion edge
+     *          gates the arithmetic, and the native executable uploads on its original stream.
+     */
+    void appendCUDADeviceSizedKernels(cudaStream_t stream,
+        std::span<const cudaKernelNodeParams> launches,
+        const std::function<bool(std::span<const cudaGraphDeviceNode_t>)>& publish);
+#endif
+
     /**
      * @brief Body identity for one native CUDA conditional transaction.
      *
@@ -91,6 +216,13 @@ namespace llaminar2
     {
         IfOnly, ///< One non-zero body; zero executes no child graph.
         IfElse, ///< Non-zero and zero each own a non-empty body.
+    };
+
+    /** @brief Native grid semantics for a node recorded inside a CUDA conditional body. */
+    enum class CUDACapturedKernelGrid : std::uint8_t
+    {
+        Ordinary,
+        Cooperative,
     };
 
     /**
@@ -224,6 +356,29 @@ namespace llaminar2
             const char *semantic_name);
 
         /**
+         * @brief Append a kernel with its admitted native grid semantics.
+         * @param branch Device-condition branch receiving the kernel.
+         * @param params Complete immutable kernel launch parameters.
+         * @param semantic_name Stable producer role used in fatal diagnostics.
+         * @param grid Exact grid semantics of the loaded kernel.
+         * @return True when the complete native launch is bound to the branch.
+         */
+        bool appendKernel(
+            CUDAActiveCaptureConditionalBranch branch,
+            const cudaKernelNodeParams &params,
+            const char *semantic_name,
+            CUDACapturedKernelGrid grid);
+
+        /**
+         * @brief Append the exact live copy into a registered host packet.
+         * @param branch Device condition that owns the transfer's live extent.
+         * @param copy Original source and destination bound by TransferEngine.
+         * @return True when the native branch owns the copy completion.
+         */
+        bool appendMappedHostCopy(
+            CUDAActiveCaptureConditionalBranch branch, const DeviceToMappedHostCopy &copy);
+
+        /**
          * @brief Seal non-empty branches and publish the conditional as the stream tail.
          * @return True only when subsequent captured operations are ordered after
          *         the complete conditional transaction.
@@ -297,11 +452,15 @@ namespace llaminar2
     class CUDAGraphCapture : public IGPUGraphCapture
     {
     public:
+        /// @brief Standalone native capture; shared projection borrowing is rejected.
         /// @param stream The explicit CUDA stream to capture on. Must remain
         ///               valid for the lifetime of this object.
         /// @param device_ordinal CUDA device that owns @p stream and every graph
         ///                       resource composed into this capture.
         CUDAGraphCapture(cudaStream_t stream, int device_ordinal);
+        /** @brief Bind shared projection submission to this exact worker context. */
+        CUDAGraphCapture(cudaStream_t stream, int device_ordinal, NvidiaDeviceContext &owner);
+
         ~CUDAGraphCapture() override;
 
         // Move-only (graph handles are not copyable)
@@ -311,6 +470,9 @@ namespace llaminar2
         bool beginCapture() override;
         bool endCapture() override;
         bool instantiate() override;
+        /** @copydoc IGPUGraphCapture::prepareRuntimeContextStorage */
+        bool prepareRuntimeContextStorage(
+            const std::shared_ptr<PhysicalMemoryAuthority> &memory) override;
         bool launch() override;
         [[nodiscard]] bool launchOnStream(void *stream) const override;
         [[nodiscard]] bool supportsDeviceControlledWhileLoop() const noexcept override
@@ -349,6 +511,14 @@ namespace llaminar2
                 GPUOrderedTimelineInstrumentation::Disabled) override;
         [[nodiscard]] GPUOrderedTimelineTimingSnapshot
         consumeOrderedTimelineTiming() override;
+        /** @copydoc IGPUGraphCapture::appendFiniteBodySiblings */
+        bool appendFiniteBodySiblings(std::span<const IGPUGraphCapture* const> siblings)override;
+        /** @copydoc IGPUGraphCapture::appendFiniteBodyAfterCapturedFragment */
+        [[nodiscard]] bool appendFiniteBodyAfterCapturedFragment(
+            const IGPUGraphCapture& producer, const IGPUGraphCapture& body) override;
+        /** @brief Join exact original main and already appended finite-body frontiers; see base contract. */
+        [[nodiscard]] bool appendFiniteBodyAfterCapturedFragment(
+            std::span<const IGPUGraphCapture* const> producers, const IGPUGraphCapture& body) override;
         /** @copydoc IGPUGraphCapture::appendParallelBranch */
         [[nodiscard]] bool appendParallelBranch(
             const GPUCapturedParallelBranch &branch) override;
@@ -368,7 +538,7 @@ namespace llaminar2
         GraphUpdateResult tryUpdate() override;
         [[nodiscard]] bool supportsExecutableUpdate() const noexcept override
         {
-            return recording_role_ == RecordingRole::Owner && !timeline_recording_;
+            return recording_role_ == RecordingRole::Owner && !timeline_recording_ && deferred_launches_.empty() && lowered_live_launch_sites_ == 0u;
         }
         bool hasExecutable() const override;
         [[nodiscard]] std::size_t residentMemoryBytes() const noexcept override
@@ -376,6 +546,10 @@ namespace llaminar2
             return resident_memory_bytes_;
         }
         size_t nodeCount() const override;
+        [[nodiscard]] std::size_t computeNodeCount() const override { return compute_node_count_; }
+        /** @copydoc IGPUGraphCapture::inspectFlatGraphStructure */
+        bool inspectFlatGraphStructure(const GPUFlatGraphLimits& limits,std::span<std::byte> scratch,
+            GPUFlatGraphStructure& observed,std::string* error=nullptr)const override;
         bool inspectKernelNodes(
             std::vector<GPUGraphKernelNodeInfo> &kernel_nodes,
             std::string *error = nullptr) const override;
@@ -384,14 +558,72 @@ namespace llaminar2
         void reset() override;
         const char *backendName() const override { return "CUDA"; }
 
-        /// @return The underlying CUDA graph (may be nullptr)
-        cudaGraph_t graph() const { return graph_; }
+        /// @return The unbound cloneable definition, never an in-place lowered native owner.
+        cudaGraph_t graph() const { return definition_consumed_ ? nullptr : graph_; }
         /// @return The underlying CUDA graph executable (may be nullptr)
         cudaGraphExec_t executable() const { return exec_; }
         /// @return The immutable CUDA device owning this capture.
         int deviceOrdinal() const noexcept { return device_ordinal_; }
 
+        /** @return Incremental pool quote for the actual final-owner import inventory. */
+        [[nodiscard]] std::size_t liveLaunchReservationBytes() const;
+        /** @return Distinct native update bindings authenticated during instantiation of this executable. */
+        [[nodiscard]] std::size_t loweredLiveLaunchSiteCount() const noexcept { return lowered_live_launch_sites_; }
+
+        /** @brief Import a template into an exact native scope of this unfinished owner. */
+        [[nodiscard]] cudaError_t importKernelLaunchTemplate(cudaGraphNode_t *node, cudaGraph_t destination,
+            const cudaGraphNode_t *dependencies, std::size_t count, const CUDAGraphCapture &source);
+
     private:
+        friend class ScopedCUDAFinalTimelineRecording;
+
+        /** @copydoc IGPUGraphCapture::appendActiveCaptureChild */
+        [[nodiscard]] bool appendActiveCaptureChild(const IGPUGraphCapture &child) override;
+
+        friend cudaError_t appendCUDADeferredKernelLaunch(cudaStream_t,
+            const cudaKernelNodeParams &, std::size_t, const cudaKernelNodeParams &);
+
+        /** @brief One authenticated child path, relative to a root or a native conditional body. */
+        struct DeferredLaunchSite
+        {
+            cudaGraph_t scope;
+            std::vector<cudaGraphNode_t> path;
+            std::size_t control_argument_count;
+        };
+
+        /** @return Deferred sites owned with the native graph definition, including timeline views. */
+        std::vector<DeferredLaunchSite> &deferredLaunchSites() noexcept;
+        /** @return Immutable deferred launch sites for a reusable source definition. */
+        const std::vector<DeferredLaunchSite> &deferredLaunchSites() const noexcept;
+        /** @brief Translate the exact child path through a native CUDA clone. */
+        static cudaError_t mapDeferredLaunchSite(const DeferredLaunchSite &site,
+            cudaGraph_t destination, DeferredLaunchSite &mapped);
+        /** @brief Instantiate and upload a complete graph with fresh, owner-local update bindings. */
+        cudaError_t instantiateDeferredLaunches();
+        /** @brief Move the exact thread-local active registration along with a capture. */
+        void moveActiveCaptureRegistration(CUDAGraphCapture &source) noexcept;
+
+        std::vector<DeferredLaunchSite> deferred_launches_;
+        std::size_t lowered_live_launch_sites_ = 0u; ///< Native update bindings on the current executable.
+        bool definition_consumed_ = false; ///< Conditional-containing graphs are lowered in their original native scope.
+
+        /** Unique cold recording lifetime, invalidated by reset/re-recording. */
+        mutable std::shared_ptr<const void> definition_scope_;
+        /** @return This exact cold native definition lifetime, created before its first import. */
+        const std::shared_ptr<const void>& definitionScope() const
+        {
+            if(!definition_scope_)definition_scope_=std::make_shared<const std::byte>();
+            return definition_scope_;
+        }
+        /** Exact original fragment exits in THIS composed parent, not live inference state. */
+        detail::NativeCapturedFragmentFrontiers<cudaGraph_t,cudaGraphNode_t> fragment_frontiers_;
+        /** Native capture, not software stage guards, owns shared side streams. */
+        NvidiaDeviceContext *projection_owner_ = nullptr;
+        std::shared_ptr<IWorkerGPUContext> projection_context_lifetime_;
+        std::optional<GPUProjectionSubmission> projection_submission_;
+        bool native_capture_active_ = false;
+        /** @brief Prove native capture closed before releasing shared resources. */
+        void releaseNativeCaptureSubmission();
         /** @brief Shared native definition; fragments cannot outlive its storage. */
         struct OrderedTimelineRecording;
         /** @brief Distinguish executable owners from non-executable recording views. */
@@ -429,11 +661,17 @@ namespace llaminar2
         /** @brief Destroy every setup-owned timing event without touching graph work. */
         void destroyOrderedTimelineTimingEvents() noexcept;
 
+        /** @brief Enforce Layer-1 compute-node budget on `graph_`, resetting before rethrow. */
+        std::size_t enforceComputeNodeBudgetOrReset(
+            const char *operation,
+            std::span<const cudaGraphNode_t> selected_nodes = {});
+
         cudaStream_t stream_ = nullptr;       ///< Non-owned stream
         int device_ordinal_ = -1;             ///< Immutable owner of stream/graph
         cudaGraph_t graph_ = nullptr;         ///< Owned directly or by timeline_recording_.
         cudaGraphExec_t exec_ = nullptr;      ///< Instantiated executable (owned)
         size_t node_count_ = 0;               ///< Cached node count from last capture
+        std::size_t compute_node_count_ = 0u; ///< Cached compute (kernel) node count from last capture/composition
         std::size_t resident_memory_bytes_ = 0u; ///< Setup-observed opaque driver VRAM.
         std::vector<OrderedTimelineTimingEvents>
             ordered_timeline_timing_events_; ///< Empty on the uninstrumented path.

@@ -12,6 +12,7 @@
 
 #include "RCCLBackend.h"
 #include "../coordinators/RCCLCoordinator.h"
+#include "collective/RankOrderedPeerPushOptIn.h"
 #include "../../utils/Logger.h"
 
 #include <algorithm>
@@ -334,8 +335,8 @@ namespace llaminar2
     // Constructor / Destructor
     // =========================================================================
 
-    RCCLBackend::RCCLBackend(std::shared_ptr<IMPIContext> mpi_ctx)
-        : mpi_ctx_(std::move(mpi_ctx))
+    RCCLBackend::RCCLBackend(std::shared_ptr<IMPIContext> mpi_ctx, RankOrderedQuotePolicy peer_quote)
+        : mpi_ctx_(std::move(mpi_ctx)), peer_quote_(peer_quote)
     {
         LOG_DEBUG("RCCLBackend: Created" << (mpi_ctx_ ? " with MPI context (world_size=" + std::to_string(mpi_ctx_->world_size()) + ")" : ""));
     }
@@ -561,7 +562,8 @@ namespace llaminar2
                 device_ordinals_.push_back(device.ordinal);
             }
 
-            // Create and initialize the coordinator (or reuse from pool)
+            const auto peer_request = rankOrderedPeerPushRequest(peer_quote_);
+            // The immutable admission choice is part of the original communicator identity.
             {
                 std::lock_guard<std::mutex> pool_lock(coordinator_pool_mutex_);
                 const std::string pool_key = makePoolKey(device_ordinals_);
@@ -569,7 +571,8 @@ namespace llaminar2
                     coordinator_pool_.begin(),
                     coordinator_pool_.end(),
                     [&](const PooledCoordinatorEntry &entry)
-                    { return entry.device_ordinals == device_ordinals_; });
+                    { return entry.device_ordinals == device_ordinals_ && entry.coordinator &&
+                             entry.coordinator->rankOrderedPushRequest() == peer_request; });
                 if (pooled != coordinator_pool_.end() &&
                     pooled->coordinator)
                 {
@@ -580,7 +583,7 @@ namespace llaminar2
             }
             if (!coordinator_)
             {
-                coordinator_ = std::make_shared<RCCLCoordinator>();
+                coordinator_ = std::make_shared<RCCLCoordinator>(peer_request);
                 if (!coordinator_->initialize(device_ordinals_))
                 {
                     last_error_ = "RCCLCoordinator initialization failed: " + coordinator_->lastError();
@@ -620,6 +623,14 @@ namespace llaminar2
         }
     }
 
+    void RCCLBackend::retireRankOrderedAttachmentAfterGraphRelease() noexcept
+    {
+#ifdef HAVE_RCCL
+        if (coordinator_)
+            coordinator_->retireRankOrderedAttachmentAfterGraphRelease();
+#endif
+    }
+
     void RCCLBackend::shutdown()
     {
 #ifdef HAVE_RCCL
@@ -644,6 +655,13 @@ namespace llaminar2
             // instances reuse it without an init/destroy cycle.
             if (coordinator_)
             {
+                if (!coordinator_->rankOrderedAttachmentAllowsPooling())
+                {
+                    // Unretired or failed attachment lifetimes cannot cross
+                    // to a different model. Use the existing abort owner.
+                    abort();
+                    return;
+                }
                 std::lock_guard<std::mutex> pool_lock(coordinator_pool_mutex_);
                 const std::string pool_key = makePoolKey(device_ordinals_);
                 unregisterActiveCoordinatorOwnerLocked();
@@ -1611,13 +1629,61 @@ namespace llaminar2
 #endif
     }
 
+    bool RCCLBackend::supportsFusedFP32ViaFP16AllreduceMultiOnStreams() const noexcept
+    {
+#ifdef HAVE_RCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsFusedFP32ViaFP16AllreduceMultiOnStreams();
+#else
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::allreduceFP32ViaFP16MultiOnStreams(
+        const std::vector<void *> &buffers,
+        size_t count,
+        const std::vector<void *> &streams,
+        const std::vector<NativeCollectiveRows> &live_rows)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !is_multi_gpu_single_process_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not ready for fused FP32-via-FP16 allreduce";
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        if (buffers.size() != static_cast<size_t>(num_ranks_) ||
+            streams.size() != static_cast<size_t>(num_ranks_))
+        {
+            last_error_ = "Buffer/stream count does not match GPU count";
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        if (!coordinator_->allreduceFP32ViaFP16MultiOnStreams(buffers, count, streams, live_rows))
+        {
+            last_error_ = "RCCLCoordinator allreduceFP32ViaFP16MultiOnStreams failed: " + coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)buffers;
+        (void)count;
+        (void)streams;
+        (void)live_rows;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
     bool RCCLBackend::allreduceWithSidebandsMultiOnStreams(
         const std::vector<void *> &buffers,
         size_t count,
         CollectiveDataType dtype,
         CollectiveOp op,
         const std::vector<CollectiveSidebandMultiOnStreamsOp> &sidebands,
-        const std::vector<void *> &streams)
+        const std::vector<void *> &streams,
+        const std::vector<NativeCollectiveRows> &live_rows)
     {
 #ifdef HAVE_RCCL
         if (!initialized_)
@@ -1650,7 +1716,7 @@ namespace llaminar2
         }
 
         if (!coordinator_->allreduceWithSidebandsMultiOnStreams(
-                buffers, count, dtype, op, sidebands, streams))
+                buffers, count, dtype, op, sidebands, streams, live_rows))
         {
             last_error_ = "RCCLCoordinator allreduceWithSidebandsMultiOnStreams failed: " +
                           coordinator_->lastError();
@@ -1879,6 +1945,156 @@ namespace llaminar2
 #endif
     }
 
+    /** @copydoc ICollectiveBackend::signalNativeCompletionAbort */
+    bool RCCLBackend::signalNativeCompletionAbort()
+    {
+#ifdef HAVE_RCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ && coordinator_->signalNativeCompletionAbort();
+#else
+        return false;
+#endif
+    }
+
+    /** @copydoc ICollectiveBackend::nativeCompletionAuthority */
+    NativeCompletionAuthority RCCLBackend::nativeCompletionAuthority(int participant)
+    {
+#ifdef HAVE_RCCL
+        if (initialized_ && coordinator_ && is_multi_gpu_single_process_)
+            return coordinator_->nativeCompletionAuthority(participant);
+#else
+        (void)participant;
+#endif
+        return {};
+    }
+
+    /** @copydoc ICollectiveBackend::nativeTransferBytesOnStream */
+    NativeCollectiveEnqueueResult RCCLBackend::nativeTransferBytesOnStream(void* payload,const NativeCollectiveBytes& bytes, NativeByteEdge edge, int participant, void* stream)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_ || !is_multi_gpu_single_process_)
+            return NativeCollectiveEnqueueResult::failure(
+                "RCCL native addressed bytes requires its initialized original local communicator");
+        auto result = coordinator_->nativeTransferBytesOnStream(payload, bytes, edge, participant, stream);
+        if (!result)
+            return NativeCollectiveEnqueueResult::failure("RCCL native addressed bytes failed: " + result.message());
+        return result;
+#else
+        (void)payload; (void)bytes; (void)edge; (void)participant; (void)stream;
+        return NativeCollectiveEnqueueResult::failure("RCCL not available");
+#endif
+    }
+
+    /** @copydoc ICollectiveBackend::nativeBroadcastBytesOnStream */
+    NativeCollectiveEnqueueResult RCCLBackend::nativeBroadcastBytesOnStream(const void* send, void* receive,
+        const NativeCollectiveBytes& bytes, int root, int participant, void* stream)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_ || !is_multi_gpu_single_process_)
+            return NativeCollectiveEnqueueResult::failure(
+                "RCCL native byte Broadcast requires its initialized original local communicator");
+        auto result = coordinator_->nativeBroadcastBytesOnStream(send, receive, bytes, root, participant, stream);
+        if (!result)
+            return NativeCollectiveEnqueueResult::failure("RCCL native byte Broadcast failed: " + result.message());
+        return result;
+#else
+        (void)send; (void)receive; (void)bytes; (void)root; (void)participant; (void)stream;
+        return NativeCollectiveEnqueueResult::failure("RCCL not available");
+#endif
+    }
+
+    bool RCCLBackend::hasRankOrderedPeerPush() const noexcept
+    {
+#ifdef HAVE_RCCL
+        return coordinator_ && coordinator_->hasRankOrderedPeerPush();
+#else
+        return false;
+#endif
+    }
+
+    std::vector<RankOrderedNativeResources> RCCLBackend::rankOrderedResources() const
+    {
+#ifdef HAVE_RCCL
+        return coordinator_ ? coordinator_->rankOrderedResources() : std::vector<RankOrderedNativeResources>{};
+#else
+        return {};
+#endif
+    }
+
+    bool RCCLBackend::prepareRankOrderedResources(const std::shared_ptr<PhysicalMemoryAuthority> &memory)
+    {
+#ifdef HAVE_RCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ && coordinator_->prepareRankOrderedResources(memory);
+#else
+        (void)memory;
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::rankOrderedFP32OnStream(const void *send, void *banks, void *output,
+        const NativeCollectiveRows &rows, int participant, void *stream)
+    {
+#ifdef HAVE_RCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+            coordinator_->rankOrderedFP32OnStream(send, banks, output, rows, participant, stream);
+#else
+        (void)send; (void)banks; (void)output; (void)rows; (void)participant; (void)stream;
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::nativeRowsOnStream(
+        NativeRowCollective operation, const void *send, void *receive,
+        const NativeCollectiveRows &rows, CollectiveDataType dtype,
+        CollectiveOp reduction, int participant, void *stream, unsigned long long *payload_bytes)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_ || !is_multi_gpu_single_process_)
+        {
+            last_error_ = "RCCL live rows require an initialized rank-local communicator";
+            return false;
+        }
+        if (!coordinator_->nativeRowsOnStream(operation, send, receive, rows, dtype,
+                reduction, participant, stream, payload_bytes))
+        {
+            last_error_ = "RCCL live-row enqueue failed: " + coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)operation; (void)send; (void)receive; (void)rows; (void)dtype;
+        (void)reduction; (void)participant; (void)stream; (void)payload_bytes;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::reduceScatterSingleDeviceOnStream(
+        const void *send_buf, void *recv_buf, size_t receive_count,
+        CollectiveDataType dtype, int device_idx, void *stream)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_ || !is_multi_gpu_single_process_)
+        {
+            last_error_ = "RCCL native reduce-scatter requires an initialized rank-local communicator";
+            return false;
+        }
+        // The coordinator records directly on this participant's exact stream;
+        // its worker queue and private streams do not participate in capture.
+        if (!coordinator_->reduceScatterSingleDeviceOnStream(
+                send_buf, recv_buf, receive_count, dtype, device_idx, stream))
+        {
+            last_error_ = "RCCL reduce-scatter enqueue failed: " + coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)receive_count;
+        (void)dtype; (void)device_idx; (void)stream;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
     bool RCCLBackend::allgatherSingleDeviceOnStream(
         const void *send_buf,
         void *recv_buf,
@@ -1981,6 +2197,200 @@ namespace llaminar2
 #ifdef HAVE_RCCL
         return initialized_ && coordinator_ && is_multi_gpu_single_process_;
 #else
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_RCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsFusedFP32ViaFP16BroadcastSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::broadcastFP32ViaFP16SingleDeviceOnStream(
+        const void *send_buf,
+        void *recv_buf,
+        size_t count,
+        int root,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not initialized for fused FP32-via-FP16 broadcast";
+            return false;
+        }
+        if (!coordinator_->broadcastFP32ViaFP16SingleDeviceOnStream(
+                send_buf, recv_buf, count, root, device_idx, stream))
+        {
+            last_error_ = "RCCLCoordinator broadcastFP32ViaFP16SingleDeviceOnStream failed: " +
+                          coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf;
+        (void)recv_buf;
+        (void)count;
+        (void)root;
+        (void)device_idx;
+        (void)stream;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::supportsPackedBroadcastSingleDeviceOnStream() const
+    {
+#ifdef HAVE_RCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsPackedBroadcastSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::supportsPeerPushRowShardedSingleDeviceOnStream() const noexcept
+    {
+#ifdef HAVE_RCCL
+        return initialized_ && coordinator_ && is_multi_gpu_single_process_ &&
+               coordinator_->supportsPeerPushRowShardedSingleDeviceOnStream();
+#else
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::exportPeerPushBinding(int device_idx, PeerPushBinding &out_binding) const noexcept
+    {
+#ifdef HAVE_RCCL
+        if (!supportsPeerPushRowShardedSingleDeviceOnStream())
+            return false;
+        return coordinator_->exportPeerPushBinding(device_idx, out_binding);
+#else
+        (void)device_idx;
+        (void)out_binding;
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::peerPushReduceScatterRowsSingleDeviceOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns, bool via_fp16,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not initialized for row-sharded PeerPush ReduceScatter";
+            return false;
+        }
+        if (!coordinator_->peerPushReduceScatterRowsSingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, via_fp16, device_idx, stream,
+                payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+        (void)via_fp16; (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::peerPushAllGatherRowsFP32SingleDeviceOnStream(
+        const float *send_buf, float *recv_buf, const std::int32_t *live_rows,
+        std::size_t rows, std::size_t columns,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not initialized for row-sharded PeerPush AllGather";
+            return false;
+        }
+        if (!coordinator_->peerPushAllGatherRowsFP32SingleDeviceOnStream(
+                send_buf, recv_buf, live_rows, rows, columns, device_idx, stream,
+                payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)send_buf; (void)recv_buf; (void)live_rows; (void)rows; (void)columns;
+        (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+        const float *trunk_shard, float *trunk_row0, std::size_t trunk_cols,
+        const float *gates_shard, float *gates_row0, std::size_t gate_cols,
+        const std::int32_t *live_rows, std::size_t rows,
+        int device_idx, void *stream,
+        unsigned long long *payload_bytes, unsigned long long *metadata_bytes)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not initialized for row-sharded PeerPush LastRow broadcast";
+            return false;
+        }
+        if (!coordinator_->peerPushBroadcastLastRowFP32SingleDeviceOnStream(
+                trunk_shard, trunk_row0, trunk_cols, gates_shard, gates_row0, gate_cols,
+                live_rows, rows, device_idx, stream, payload_bytes, metadata_bytes))
+        {
+            last_error_ = coordinator_->lastError();
+            return false;
+        }
+        return true;
+#else
+        (void)trunk_shard; (void)trunk_row0; (void)trunk_cols; (void)gates_shard;
+        (void)gates_row0; (void)gate_cols; (void)live_rows; (void)rows;
+        (void)device_idx; (void)stream; (void)payload_bytes; (void)metadata_bytes;
+        last_error_ = "RCCL not available";
+        return false;
+#endif
+    }
+
+    bool RCCLBackend::broadcastPackedSingleDeviceOnStream(
+        const PeerPushPackedBroadcastPacket &packet,
+        int root,
+        int device_idx,
+        void *stream)
+    {
+#ifdef HAVE_RCCL
+        if (!initialized_ || !coordinator_)
+        {
+            last_error_ = "RCCLBackend not initialized for packed broadcast";
+            return false;
+        }
+        if (!coordinator_->broadcastPackedSingleDeviceOnStream(packet, root, device_idx, stream))
+        {
+            last_error_ = "RCCLCoordinator broadcastPackedSingleDeviceOnStream failed: " +
+                          coordinator_->lastError();
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        return true;
+#else
+        (void)packet;
+        (void)root;
+        (void)device_idx;
+        (void)stream;
+        last_error_ = "RCCL not available";
         return false;
 #endif
     }

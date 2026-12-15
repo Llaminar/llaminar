@@ -8,6 +8,7 @@
  * before the next request overwrites it on the same exact stream.
  */
 #include "OrdinaryGenerationSamplingStage.h"
+#include "NativeVocabularyAllGatherStage.h"
 #include "../../../backends/IBackend.h"
 #include "../../../memory/BufferId.h"
 
@@ -40,6 +41,13 @@ void OrdinaryGenerationSamplingStage::validate() const
         publication.sampled_tokens == publication.frontier.stopped_flags ||
         publication.sampled_tokens == publication.frontier.publication_ok_flags)
         throw std::invalid_argument("OrdinaryGenerationSamplingStage: incomplete or aliased resident binding");
+    if (p.compact_shard_argmax_tp_size < 0 ||
+        p.compact_shard_argmax_tp_size == 1 ||
+        (p.compact_shard_argmax_tp_size >= 2 &&
+         (!std::holds_alternative<Greedy>(p.policy) || p.penalties != nullptr ||
+          publication.request_count != 1 ||
+          publication.source != sampling_math::OrdinaryGenerationSampleSource::DecodeLogits)))
+        throw std::invalid_argument("OrdinaryGenerationSamplingStage: invalid compact shard-argmax binding");
     if (const auto *policy = std::get_if<Stochastic>(&p.policy))
     {
         if (policy->top_k <= 0 || policy->top_k > sampling_math::kMaxTopK ||
@@ -70,18 +78,20 @@ bool OrdinaryGenerationSamplingStage::execute(IDeviceContext *ctx)
             static_cast<size_t>(request) * publication.history.request_stride;
         if (const auto *policy = std::get_if<Stochastic>(&p.policy))
         {
-            // A forward owns fresh logits for this transaction. Consume them
-            // once with the canonical penalty arithmetic; never reapply the
-            // transform to already-processed logits or reconstruct history on
-            // the host. Null verifier tokens means durable history only.
-            if (p.penalties && !p.backend->enqueueApplyMTPPenaltiesToF32RowsDevice(
-                    logits, 1, p.vocab_size, p.logits_row_stride, nullptr,
-                    history, p.penalties, p.device_id.gpu_ordinal(), stream))
-                return false;
-            if (!p.backend->enqueueBuildTopKTopPDistributionF32Device(
-                    logits, p.vocab_size, policy->top_k, policy->top_p, policy->temperature,
-                    p.device_id.gpu_ordinal(), stream, w.indices, w.values,
-                    w.partial_values, w.partial_indices, w.partial_capacity))
+            // Canonical model logits are read-only. Apply durable history while
+            // loading candidates, before the unchanged Top-K/Top-P reduction.
+            const bool built = p.penalties
+                ? p.backend->enqueueBuildTopKTopPDistributionsF32WithHistoryDevice(
+                      logits, 1, p.vocab_size, p.logits_row_stride,
+                      policy->top_k, policy->top_p, policy->temperature,
+                      p.device_id.gpu_ordinal(), stream, w.indices, w.capacity, w.values,
+                      w.partial_values, w.partial_indices, w.partial_capacity,
+                      GenerationPenaltyHistory::committed(history, p.penalties))
+                : p.backend->enqueueBuildTopKTopPDistributionF32Device(
+                      logits, p.vocab_size, policy->top_k, policy->top_p, policy->temperature,
+                      p.device_id.gpu_ordinal(), stream, w.indices, w.values,
+                      w.partial_values, w.partial_indices, w.partial_capacity);
+            if (!built)
                 return false;
             // The prefill frontier already names its logits. Decode has just
             // consumed the pending condition, so its logits name position + 1.
@@ -101,6 +111,15 @@ bool OrdinaryGenerationSamplingStage::execute(IDeviceContext *ctx)
                     logits, 1, p.vocab_size, GenerationPenaltyHistory::committed(history, p.penalties),
                     p.device_id.gpu_ordinal(), stream, w.values, samples + request,
                     w.partial_values, w.partial_indices, w.partial_capacity))
+                return false;
+        }
+        else if (p.compact_shard_argmax_tp_size >= 2)
+        {
+            const float *gathered_pairs =
+                logits + NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(1);
+            if (!p.backend->enqueueFinalizeShardArgmaxRowsDevice(
+                    gathered_pairs, 1, p.compact_shard_argmax_tp_size, nullptr,
+                    w.values, samples + request, p.device_id.gpu_ordinal(), stream))
                 return false;
         }
         else if (!p.backend->enqueueArgmaxF32BatchedRowsDevice(
@@ -129,8 +148,6 @@ StageBufferContract OrdinaryGenerationSamplingStage::bufferContract() const
     if (params_.penalties)
     {
         contract.addInput(BufferId::MTP_GREEDY_PENALTY_POLICY);
-        if (std::holds_alternative<Stochastic>(params_.policy))
-            contract.addOutput(BufferId::LOGITS);
     }
     if (std::holds_alternative<Stochastic>(params_.policy))
         contract.addInput(BufferId::SAMPLING_REQUEST_SEEDS);

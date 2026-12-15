@@ -12,13 +12,16 @@
 #include "backends/DeviceId.h"
 #include "config/TensorParallelConfig.h"
 #include "execution/local_execution/graph/GraphSchema.h"
+#include "loaders/WeightIdentity.h"
 #include <cstddef>
 #include <optional>
 
 namespace llaminar2
 {
+    class PlanningClassifiedTensor;
     struct ModelMemoryProfile;
     struct TensorSizeInfo;
+    class MoEExpertProjectionOwnership;
 
     /** @brief Exact logical matrix shape, before native packing or padding. */
     struct WeightShardMatrix
@@ -29,6 +32,18 @@ namespace llaminar2
         /** @brief Value comparison includes the independent expert axis. */
         bool operator==(const WeightShardMatrix &) const = default;
     };
+
+    /**
+     * @brief Identify the original shared intermediate axis of one source matrix.
+     * @param role Original schema weight role.
+     * @param rows Complete logical output dimension.
+     * @param columns Complete logical input dimension.
+     * @param native_shared_ffn_width Axis authenticated by the original native TP binder, if present.
+     * @return Native axis for a bound shared projection, or no override for a logical FFN interval.
+     * @throws std::invalid_argument If a shared source matrix disagrees with the bound axis.
+     */
+    [[nodiscard]] std::optional<int> originalSharedFFNWidth(WeightRole role, size_t rows, size_t columns,
+        std::optional<int> native_shared_ffn_width);
 
     /** @brief Validated participant-local geometry, with no memory-admission authority. */
     class WeightShardGeometry final
@@ -46,6 +61,9 @@ namespace llaminar2
         size_t elements_;
         std::optional<WeightShardMatrix> matrix_;
     };
+
+    /** @brief Original source identity is distinct from equal logical matrix dimensions. */
+    enum class WeightSourceStorageView { WholeOriginal, DeclaredSlice };
 
     /**
      * @brief Participant-bound compiler that resolves schema rules once, not per tensor.
@@ -81,7 +99,44 @@ namespace llaminar2
          */
         WeightShardGeometry resolve(const TensorSizeInfo &tensor,
             std::optional<size_t> resident_experts = {}) const;
+        /**
+         * @brief Resolve one source-bound retained classification without parsing its name again.
+         * @param tensor View minted only by the exact immutable metadata profile borrowed by this resolver.
+         * @param resident_experts Same explicit residency contract as the original source API.
+         * @return Canonical schema-directed geometry, byte-identical to original source resolution.
+         * @throws std::invalid_argument for a view from another metadata authority.
+         */
+        WeightShardGeometry resolve(const PlanningClassifiedTensor &tensor,
+            std::optional<size_t> resident_experts = {}) const;
+        /**
+         * @brief Resolve an explicit projection layout without applying TP twice.
+         * @param tensor Complete original routed projection inventory.
+         * @param ownership Immutable source/slice contract used by preparation.
+         * @param owned_experts Exact owner count, not a count of down replicas.
+         * @return Local N/K and the role's independently resolved expert cardinality.
+         * @throws std::invalid_argument when source metadata and the contract disagree.
+         */
+        WeightShardGeometry resolve(const TensorSizeInfo &tensor,
+            const MoEExpertProjectionOwnership &ownership, size_t owned_experts) const;
+        /** @brief Apply original projection ownership using a role sealed by this same immutable source. */
+        WeightShardGeometry resolve(const PlanningClassifiedTensor &tensor,
+            const MoEExpertProjectionOwnership &ownership,size_t owned_experts) const;
+        /**
+         * @brief Project the actual schema's source-loading declaration, not just shape equality.
+         * @param tensor Original source whose TP policy is being resolved.
+         * @return Whole original source for an unsharded/replicated view, otherwise a declared slice.
+         *
+         * A full coordinate range under a slicing policy may still carry
+         * presliced runtime metadata and cannot donate a full-source alias.
+         */
+        WeightSourceStorageView sourceStorageView(const TensorSizeInfo &tensor) const;
     private:
+        /** @brief Shared canonical arithmetic; callers supply either original inference or sealed source classification. */
+        WeightShardGeometry resolveClassified(const TensorSizeInfo &tensor,WeightRole role,
+            std::optional<size_t> resident_experts) const;
+        /** @brief Shared original projection arithmetic after role/source authentication. */
+        WeightShardGeometry resolveProjectionClassified(const TensorSizeInfo &tensor,WeightRole role,
+            const MoEExpertProjectionOwnership &ownership,size_t owned_experts) const;
         const ModelMemoryProfile &profile_;
         int shard_index_, total_shards_;
         std::optional<DeviceShardingAssignment> assignment_;

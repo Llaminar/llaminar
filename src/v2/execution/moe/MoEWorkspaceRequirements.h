@@ -1,8 +1,19 @@
+/**
+ * @file MoEWorkspaceRequirements.h
+ * @brief Canonical named-byte requirements for routing and expert programs.
+ *
+ * These declarations feed the same PhysicalMemoryAuthority-backed estimator
+ * and runtime workspace planner. Disposable arithmetic scratch may overlay
+ * serial participants; initialize-once completion epochs explicitly retain
+ * SerialGraphFamily stored-byte lifetime through every intervening graph.
+ */
 #pragma once
 
+#include "kernels/common/NativeTileCompletion.h"
 #include "../local_execution/device/WorkspaceDescriptor.h"
+#include "MoEGroupedWorkspaceGeometry.h"
 #include "../../tensors/TensorKernels.h"
-#include "../../kernels/common/NativeVNNIGroupedDecodePolicy.h"
+#include "../../kernels/common/NativeQuantisedGroupedDecodePolicy.h"
 #include "../../kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.h"
 
 #include <algorithm>
@@ -39,6 +50,9 @@ namespace llaminar2
         constexpr const char *DECODE_HIDDEN_SCALES = "moe_decode_hidden_scales";
         constexpr const char *GATEUP_GATE_PARTIALS = "moe_grouped_gateup_gate_partials";
         constexpr const char *GATEUP_UP_PARTIALS = "moe_grouped_gateup_up_partials";
+        constexpr const char *GATEUP_TILE_COMPLETION = "moe_gateup_tile_completion";
+        constexpr const char *NATIVE_LAYOUT_BARRIER = "moe_native_layout_barrier";
+        constexpr const char *DOWN_TILE_COMPLETION = "moe_down_tile_completion";
         constexpr const char *DOWN_PARTIALS = "moe_grouped_down_partials";
         constexpr const char *DECODE_SWIGLU_INT8 = "moe_decode_swiglu_int8";
         constexpr const char *DECODE_SWIGLU_SCALES = "moe_decode_swiglu_scales";
@@ -68,11 +82,11 @@ namespace llaminar2
 
         constexpr const char *ROCM_SHARED_GATE = "rocm_moe_shared_gate";
         constexpr const char *ROCM_ROUTE_LOGITS_PARTIALS = "rocm_moe_route_logits_partials";
+        constexpr const char *ROCM_ROUTER_FP16_HIDDEN = "rocm_moe_router_fp16_hidden";
         constexpr const char *ROCM_ROUTER_Q8_HIDDEN = "rocm_moe_router_q8_hidden";
         constexpr const char *ROCM_ROUTER_Q8_SCALES = "rocm_moe_router_q8_scales";
         constexpr const char *ROCM_ROUTER_Q8_GATE_WEIGHTS = "rocm_moe_router_q8_gate_weights";
         constexpr const char *ROCM_ROUTER_Q8_GATE_SCALES = "rocm_moe_router_q8_gate_scales";
-        constexpr const char *ROCM_ROUTER_FP16_GATE_WEIGHTS = "rocm_moe_router_fp16_gate_weights";
         constexpr const char *ROCM_GROUP_MAX_TOKENS = "rocm_moe_group_max_tokens";
         constexpr const char *ROCM_DECODE_GATE_PTRS = "rocm_moe_decode_gate_ptrs";
         constexpr const char *ROCM_DECODE_UP_PTRS = "rocm_moe_decode_up_ptrs";
@@ -85,6 +99,8 @@ namespace llaminar2
         constexpr const char *ROCM_RUNTIME_PREFILL_GATE_DESC_TABLE = "rocm_moe_runtime_prefill_gate_desc_table";
         constexpr const char *ROCM_RUNTIME_PREFILL_UP_DESC_TABLE = "rocm_moe_runtime_prefill_up_desc_table";
         constexpr const char *ROCM_RUNTIME_PREFILL_DOWN_DESC_TABLE = "rocm_moe_runtime_prefill_down_desc_table";
+        /** One classifier publication, consumed unchanged by both projection roles. */
+        constexpr const char *ROCM_GROUPED_POPULATION_SELECTION = "rocm_moe_grouped_population_selection";
         constexpr const char *ROCM_PREFILL_WORK_DIRECTORY =
             "rocm_moe_prefill_work_directory";
 
@@ -151,39 +167,19 @@ namespace llaminar2
             return (value + divisor - 1) / divisor;
         }
 
-        /**
-         * @brief Return persistent words for the adaptive ROCm prefill planner.
-         *
-         * The directory owns two device-published count words followed by
-         * independent conservative TM12 and TM16 spans. Each populated expert
-         * contributes at most one partially filled tile, which bounds a span by
-         * `active_experts + ceil(total_slots / tile_rows)`. Clamping each span
-         * to total route slots keeps the contract valid for very small models
-         * without reserving a dense expert-by-row rectangle.
-         */
-        inline std::size_t rocmAdaptivePrefillDirectoryWords(
-            std::size_t total_slots,
-            std::size_t num_experts)
-        {
-            total_slots = std::max<std::size_t>(1, total_slots);
-            num_experts = std::max<std::size_t>(1, num_experts);
-            const std::size_t active_experts =
-                std::min(total_slots, num_experts);
-            const auto capacity = [=](std::size_t tile_rows)
-            {
-                return std::min(
-                    total_slots,
-                    active_experts +
-                        (total_slots + tile_rows - 1) / tile_rows);
-            };
-            return 2u + capacity(12u) + capacity(16u);
-        }
 
-        inline void add(WorkspaceRequirements &reqs, const char *name, std::size_t bytes)
+
+        /**
+         * @brief Declare one exact named region with its stored-byte lifetime.
+         * @param reqs Canonical requirement owner. @param name Stable workspace ABI name.
+         * @param bytes Exact physical byte count. @param lifetime Whether bytes survive serial participants.
+         */
+        inline void add(WorkspaceRequirements &reqs,const char *name,std::size_t bytes,
+            WorkspaceContentLifetime lifetime=WorkspaceContentLifetime::ParticipantExecution)
         {
             if (bytes == 0)
                 return;
-            reqs.buffers.push_back({name, bytes, 256, true});
+            reqs.buffers.push_back({name,bytes,256,true,WorkspaceExecutionRegime::Any,lifetime});
         }
 
         inline WorkspaceRequirements routing(int max_seq_len, int num_experts)
@@ -206,10 +202,26 @@ namespace llaminar2
          * expert stage to happen to request them makes capture readiness depend
          * on graph ordering instead of the router's own contract.
          */
+        /**
+         * @brief Whether a CUDA router owns the immutable Q8 copy of its gate.
+         *
+         * The Q8 decode/verifier router quantizes only an FP32 prepared gate
+         * (CUDAMoEKernel::getOrCreateQ8RouterGateCache). BF16/FP16 gates are
+         * consumed natively and never bind the cache, so declaring it for them
+         * reserved kRouterGateCacheSlots x experts x d_model bytes of dead
+         * device memory (144 MiB for 256 experts at d_model 4096).
+         */
+        enum class CUDARouterGateCache : bool
+        {
+            None, ///< Prepared gate is BF16/FP16, or the Q8 router is disabled.
+            Q8,   ///< FP32 prepared gate with the Q8 router enabled.
+        };
+
         inline WorkspaceRequirements cudaRouting(
             int max_seq_len,
             int d_model,
-            int num_experts)
+            int num_experts,
+            CUDARouterGateCache gate_cache = CUDARouterGateCache::Q8)
         {
             WorkspaceRequirements reqs =
                 routing(max_seq_len, num_experts);
@@ -224,6 +236,8 @@ namespace llaminar2
             add(reqs, DECODE_HIDDEN_SCALES,
                 static_cast<std::size_t>(max_seq_len) *
                     static_cast<std::size_t>(d_model_blocks) * sizeof(float));
+            if (gate_cache == CUDARouterGateCache::None)
+                return reqs;
             add(reqs, CUDA_ROUTER_Q8_GATE_WEIGHTS,
                 static_cast<std::size_t>(kRouterGateCacheSlots) *
                     static_cast<std::size_t>(num_experts) *
@@ -283,9 +297,9 @@ namespace llaminar2
             add(reqs, PREFILL_UP, total_slots * static_cast<std::size_t>(intermediate) * sizeof(float));
 
             constexpr int kMaxGateUpPartitions =
-                NativeVNNIGroupedDecodePolicy::maximum_k_partitions;
+                NativeQuantisedGroupedDecodePolicy::maximum_k_partitions;
             constexpr int kMaxDownPartitions =
-                NativeVNNIGroupedDecodePolicy::maximum_k_partitions;
+                NativeQuantisedGroupedDecodePolicy::maximum_k_partitions;
             const std::size_t decode_slots = static_cast<std::size_t>(top_k);
             const std::size_t verifier_splitk_slots =
                 static_cast<std::size_t>(std::min(max_seq_len, kVerifierSplitKTileRows)) *
@@ -349,16 +363,17 @@ namespace llaminar2
             int d_model,
             int intermediate,
             int num_experts,
-            int top_k)
+            int top_k,
+            CUDARouterGateCache gate_cache = CUDARouterGateCache::Q8)
         {
             WorkspaceRequirements reqs =
-                cudaRouting(max_seq_len, d_model, num_experts);
+                cudaRouting(max_seq_len, d_model, num_experts, gate_cache);
             reqs.merge(expertExecution(max_seq_len, d_model, intermediate, num_experts, top_k));
             num_experts = std::max(1, num_experts);
             const std::size_t table_descs =
                 static_cast<std::size_t>(kGroupedDescriptorTableSlots) *
                 static_cast<std::size_t>(num_experts) *
-                sizeof(DeviceNativeVNNIMatrixDesc);
+                sizeof(DeviceNativeQuantisedMatrixDesc);
             add(reqs, CUDA_GROUPED_GATE_DESC_TABLES, table_descs);
             add(reqs, CUDA_GROUPED_UP_DESC_TABLES, table_descs);
             add(reqs, CUDA_GROUPED_DOWN_DESC_TABLES, table_descs);
@@ -396,9 +411,16 @@ namespace llaminar2
 
             const int d_model_blocks = ceilDiv(d_model, 32);
             constexpr int kMaxRouterPartitions = 16;
+            constexpr std::size_t kFP16RouterSplitK = 8u;
+            const std::size_t partials_floats = std::max(
+                static_cast<std::size_t>(num_experts) * kMaxRouterPartitions,
+                static_cast<std::size_t>(max_seq_len) * static_cast<std::size_t>(num_experts) * kFP16RouterSplitK);
 
             add(reqs, ROCM_ROUTE_LOGITS_PARTIALS,
-                static_cast<std::size_t>(num_experts) * kMaxRouterPartitions * sizeof(float));
+                partials_floats * sizeof(float));
+            add(reqs, ROCM_ROUTER_FP16_HIDDEN,
+                static_cast<std::size_t>(max_seq_len) *
+                    static_cast<std::size_t>(d_model) * sizeof(uint16_t));
             add(reqs, ROCM_ROUTER_Q8_HIDDEN,
                 static_cast<std::size_t>(max_seq_len) *
                     static_cast<std::size_t>(d_model) * sizeof(int8_t));
@@ -413,10 +435,6 @@ namespace llaminar2
                 static_cast<std::size_t>(kRouterGateCacheSlots) *
                     static_cast<std::size_t>(num_experts) *
                     static_cast<std::size_t>(d_model_blocks) * sizeof(float));
-            add(reqs, ROCM_ROUTER_FP16_GATE_WEIGHTS,
-                static_cast<std::size_t>(kRouterGateCacheSlots) *
-                    static_cast<std::size_t>(num_experts) *
-                    static_cast<std::size_t>(d_model) * sizeof(uint16_t));
             return reqs;
         }
 
@@ -425,13 +443,31 @@ namespace llaminar2
             int d_model,
             int intermediate,
             int num_experts,
-            int top_k)
+            int top_k,
+            MoEGateUpPublicationPolicy gate_up_publication=MoEGateUpPublicationPolicy::Staged,
+            MoEDownPublicationPolicy down_publication=MoEDownPublicationPolicy::Staged)
         {
             WorkspaceRequirements reqs = rocmRouting(max_seq_len, d_model, num_experts);
             reqs.merge(expertExecution(max_seq_len, d_model, intermediate, num_experts, top_k));
             max_seq_len = std::max(1, max_seq_len);
             num_experts = std::max(1, num_experts);
             top_k = std::max(1, top_k);
+
+            // These device-owned counters initialize once before capture and
+            // reset only from the final producer. Their zero epoch survives
+            // prefill/verifier graph execution even when those graphs omit the
+            // candidate, so no serial participant may overlay their bytes.
+            if(gate_up_publication==MoEGateUpPublicationPolicy::LastProducer)
+                add(reqs,GATEUP_TILE_COMPLETION,NativeTileCompletionPlan::make(std::max(1,intermediate),top_k,1).bytes(),
+                    WorkspaceContentLifetime::SerialGraphFamily);
+            else if(gate_up_publication!=MoEGateUpPublicationPolicy::Staged)
+                throw std::invalid_argument("ROCm MoE workspace has an unknown gate/up publication policy");
+
+            if(down_publication==MoEDownPublicationPolicy::LastProducerRouteFold)
+                add(reqs,DOWN_TILE_COMPLETION,NativeDownCompletionPlan::make(std::max(1,d_model),top_k,1).bytes(),
+                    WorkspaceContentLifetime::SerialGraphFamily);
+            else if(down_publication!=MoEDownPublicationPolicy::Staged)
+                throw std::invalid_argument("ROCm MoE workspace has an unknown down publication policy");
 
             const std::size_t decode_slots = static_cast<std::size_t>(top_k);
             const std::size_t prefill_slots =
@@ -440,6 +476,7 @@ namespace llaminar2
 
             add(reqs, ROCM_SHARED_GATE, static_cast<std::size_t>(max_seq_len) * sizeof(float));
             add(reqs, ROCM_GROUP_MAX_TOKENS, sizeof(int));
+            add(reqs, ROCM_GROUPED_POPULATION_SELECTION, sizeof(uint32_t));
             add(reqs, ROCM_PREFILL_WORK_DIRECTORY,
                 rocmAdaptivePrefillDirectoryWords(
                     prefill_slots,
@@ -464,11 +501,11 @@ namespace llaminar2
                 static_cast<std::size_t>(kRuntimePointerWorkspaceEntries) *
                     kRuntimePointerArrayMaxTopK * sizeof(float *));
             add(reqs, ROCM_DECODE_DOWN_DESCS,
-                decode_slots * sizeof(DeviceNativeVNNIMatrixDesc));
+                decode_slots * sizeof(DeviceNativeQuantisedMatrixDesc));
             const std::size_t table_descs =
                 static_cast<std::size_t>(kGroupedDescriptorTableSlots) *
                 static_cast<std::size_t>(num_experts) *
-                sizeof(DeviceNativeVNNIMatrixDesc);
+                sizeof(DeviceNativeQuantisedMatrixDesc);
             add(reqs, ROCM_GROUPED_GATE_DESC_TABLES, table_descs);
             add(reqs, ROCM_GROUPED_UP_DESC_TABLES, table_descs);
             add(reqs, ROCM_GROUPED_DOWN_DESC_TABLES, table_descs);

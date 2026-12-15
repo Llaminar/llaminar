@@ -23,6 +23,7 @@
 #include "backends/GPUDeviceContextPool.h"
 #include "backends/IBackend.h"
 #include "backends/IWorkerGPUContext.h"
+#include "tensors/NativeQuantisedScalePlane.h"
 #include "utils/Logger.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -77,6 +78,7 @@ namespace llaminar2
                 .scales_bytes = descriptor.scales_bytes,
                 .mins_bytes = descriptor.mins_bytes,
                 .emins_bytes = descriptor.emins_bytes,
+                .metadata_layout = descriptor.metadata_layout,
             };
         }
 
@@ -96,6 +98,7 @@ namespace llaminar2
                 .scales_bytes = descriptor.scales_bytes,
                 .mins_bytes = descriptor.mins_bytes,
                 .emins_bytes = descriptor.emins_bytes,
+                .metadata_layout = descriptor.metadata_layout,
             };
         }
 
@@ -108,6 +111,32 @@ namespace llaminar2
                     descriptor.ptrs.d_mins != nullptr) &&
                    (descriptor.emins_bytes == 0 ||
                     descriptor.ptrs.d_emins != nullptr);
+        }
+
+        /**
+         * @brief Authenticate a complete original GPU root independently of its compact wire overlap.
+         * @param descriptor Actual source or destination separated arrays.
+         * @param owned That endpoint's original allocation rectangle.
+         * @param manifest Already authenticated immutable wire and native execution format.
+         * @return Whether every physical array and native trait belongs to the declared root.
+         */
+        bool descriptorMatchesNativeManifest(const GpuExpertPackedDescriptor& descriptor,
+            const MoEExpertProjectionOwnership::Projection& owned,
+            const MoEOverlayRemoteProjectionManifest& manifest) noexcept
+        {
+            if (!descriptorPointersComplete(descriptor) || descriptor.metadata_layout || descriptor.n != owned.rows || descriptor.k != owned.columns ||
+                descriptor.blocks_per_row != owned.columns / 32 ||
+                manifest.gpu_codebook_id != descriptor.codebook_id ||
+                manifest.gpu_payload_bytes_per_block != descriptor.payload_bytes_per_block ||
+                manifest.gpu_is_asymmetric != descriptor.is_asymmetric || manifest.gpu_has_emins != descriptor.has_emins)
+                return false;
+            const auto blocks = std::uint64_t(owned.rows) * (owned.columns / 32);
+            const auto planes = NativeQuantisedMetadataPlaneBytes::of(
+                blocks, descriptor.codebook_id, descriptor.is_asymmetric, descriptor.has_emins);
+            return descriptor.vnni_bytes == blocks * descriptor.payload_bytes_per_block &&
+                descriptor.scales_bytes == planes.scales &&
+                descriptor.mins_bytes == planes.secondary &&
+                descriptor.emins_bytes == planes.emins;
         }
 
         /** @brief Compare the complete semantic chunk header. */
@@ -145,6 +174,9 @@ namespace llaminar2
             config_.staging.device() != config_.device)
             throw std::invalid_argument(
                 "Remote ExpertOverlay GPU lane requires one matching persistent staging slice");
+        if (config_.staging.hostAccess() != HostTransferAccess::CrossProcessReadable)
+            throw std::invalid_argument(
+                "Remote ExpertOverlay GPU lane requires cross-process-readable registered host staging; local-only native backing cannot enter MPI");
         if (!config_.execution.valid() ||
             config_.execution.device() != config_.device)
             throw std::invalid_argument(
@@ -598,7 +630,7 @@ namespace llaminar2
         std::string *error) noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::size_t bytes = layout.chunkBytes(unit_count);
+        const std::size_t bytes = layout.chunkBytes(unit_count,first_unit);
         if (!canSubmitLocked(owner, true, error) || !layout.valid() ||
             layout.direction !=
                 ExpertTierWeightConversionDirection::GpuToCpu ||
@@ -713,7 +745,7 @@ namespace llaminar2
         std::string *error) noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const std::size_t bytes = layout.chunkBytes(unit_count);
+        const std::size_t bytes = layout.chunkBytes(unit_count,first_unit);
         if (!canSubmitLocked(owner, false, error) || !layout.valid() ||
             layout.direction !=
                 ExpertTierWeightConversionDirection::CpuToGpu ||
@@ -1179,34 +1211,25 @@ namespace llaminar2
                 "Remote ExpertOverlay GPU source bank epoch differs from its transaction");
         }
 
-        if (manifest_.carriesCpuBytes())
+        if (manifest_.carriesCpuBytes() || manifest_.carriesCodedGpuUnits())
         {
-            cpu_layout_ = remoteCpuProjectionDeviceLayout(manifest_);
+            cpu_layout_ = manifest_.carriesCodedGpuUnits()
+                ? remoteCodedGpuProjectionDeviceLayout(manifest_, ExpertTierWeightConversionDirection::GpuToCpu)
+                : remoteCpuProjectionDeviceLayout(manifest_);
             if (cpu_layout_->direction !=
                     ExpertTierWeightConversionDirection::GpuToCpu ||
+                source_.codebook_id != cpu_layout_->gpu_codebook_id ||
+                source_.n != cpu_layout_->gpu_N || source_.k != cpu_layout_->gpu_K ||
                 !gpuConstView(source_).validFor(*cpu_layout_))
             {
                 throw std::invalid_argument(
-                    "Remote GPU-to-CPU source descriptor differs from its repack manifest");
+                    "Remote GPU source descriptor differs from its repack manifest");
             }
         }
         else if (manifest_.carriesGpuBytes())
         {
             if (!manifest_.identity.destination_device.is_gpu() ||
-                manifest_.N != source_.n || manifest_.K != source_.k ||
-                manifest_.blocks_per_row !=
-                    static_cast<std::int32_t>(source_.blocks_per_row) ||
-                manifest_.gpu_codebook_id != source_.codebook_id ||
-                manifest_.gpu_payload_bytes_per_block !=
-                    source_.payload_bytes_per_block ||
-                manifest_.gpu_is_asymmetric != source_.is_asymmetric ||
-                manifest_.gpu_has_emins != source_.has_emins ||
-                manifest_.region_bytes !=
-                    std::array<std::uint64_t, 4>{
-                        source_.vnni_bytes,
-                        source_.scales_bytes,
-                        source_.mins_bytes,
-                        source_.emins_bytes})
+                !descriptorMatchesNativeManifest(source_, manifest_.source_projection, manifest_))
             {
                 throw std::invalid_argument(
                     "Remote GPU blob source descriptor differs from its manifest");
@@ -1241,10 +1264,7 @@ namespace llaminar2
             !manifest_.identity.source_device.is_gpu() ||
             !manifest_.carriesFloatingBytes() ||
             manifest_.format_kind != format.kind ||
-            manifest_.N != source.n || manifest_.K != source.k ||
-            manifest_.region_bytes !=
-                std::array<std::uint64_t, 4>{
-                    source.bytes, 0u, 0u, 0u})
+            manifest_.source_projection.rows!=source.n || manifest_.source_projection.columns!=source.k)
         {
             throw std::invalid_argument(
                 error.empty()
@@ -1292,10 +1312,14 @@ namespace llaminar2
         if (floating_source_.valid())
         {
             return region_ == 0u
-                ? static_cast<const std::uint8_t *>(
-                      floating_source_.data) +
-                      region_offset_
-                : nullptr;
+                ? static_cast<const std::uint8_t *>(floating_source_.data)+[&] {
+                    const auto& owned=manifest_.source_projection;const auto& destination=manifest_.destination_projection;
+                    const size_t element=ExpertWeightFormat::floating(floating_source_.type).floatingElementBytes();
+                    const size_t row_bytes=size_t(manifest_.K)*element;
+                    const size_t row=std::max(owned.first_row,destination.first_row)-owned.first_row+region_offset_/row_bytes;
+                    const size_t column=std::max(owned.first_column,destination.first_column)-owned.first_column;
+                    return (row*owned.columns+column)*element+region_offset_%row_bytes;
+                }() : nullptr;
         }
         const std::uint8_t *base = nullptr;
         switch (region_)
@@ -1316,7 +1340,8 @@ namespace llaminar2
         default:
             return nullptr;
         }
-        return base ? base + region_offset_ : nullptr;
+        const auto range = manifest_.gpuRegionRange(region_, region_offset_, 1);
+        return base && range ? base + range->source_offset : nullptr;
     }
 
     bool MoEOverlayGpuRemoteProjectionSource::submitNextChunk(
@@ -1338,12 +1363,11 @@ namespace llaminar2
         bool submitted = false;
         if (cpu_layout_)
         {
-            const auto first_unit = static_cast<std::uint32_t>(
-                emitted_bytes_ / cpu_layout_->cpu_block_stride);
+            const auto first_unit=expertTierWireUnitAt(*cpu_layout_,emitted_bytes_);
             const auto remaining = cpu_layout_->unit_count - first_unit;
             const auto units = std::min(
                 cpu_layout_->maximum_units_per_chunk, remaining);
-            const auto bytes = cpu_layout_->chunkBytes(units);
+            const auto bytes = cpu_layout_->chunkBytes(units,first_unit);
             active_header_.region = 0;
             active_header_.region_offset = emitted_bytes_;
             active_header_.payload_bytes =
@@ -1370,8 +1394,20 @@ namespace llaminar2
             }
             const std::uint64_t remaining =
                 manifest_.region_bytes[region_] - region_offset_;
-            const std::uint64_t bytes = std::min<std::uint64_t>(
-                remaining, manifest_.maximum_chunk_bytes);
+            std::uint64_t bytes = std::min<std::uint64_t>(remaining,manifest_.maximum_chunk_bytes);
+            if(manifest_.carriesFloatingBytes() &&
+               (manifest_.source_projection.columns!=manifest_.K || manifest_.destination_projection.columns!=manifest_.K)) {
+                const size_t row_bytes=size_t(manifest_.K)*ExpertWeightFormat::floating(floating_source_.type).floatingElementBytes();
+                bytes=std::min(bytes,row_bytes-region_offset_%row_bytes);
+            }
+            if (manifest_.carriesGpuBytes()) {
+                const auto range = manifest_.gpuRegionRange(region_, region_offset_, bytes);
+                if (!range) {
+                    setGpuRemoteError(error, "Remote GPU source lost its original native byte range");
+                    return false;
+                }
+                bytes = range->bytes;
+            }
             active_header_.region = static_cast<std::uint8_t>(region_);
             active_header_.region_offset = region_offset_;
             active_header_.payload_bytes =
@@ -1391,7 +1427,7 @@ namespace llaminar2
     MoEOverlayResidencyWaveProgress
     MoEOverlayGpuRemoteProjectionSource::pollNextChunk(
         MoEOverlayRemoteProjectionChunkView *chunk,
-        std::string *error) noexcept
+        std::string *error, std::span<std::uint8_t> staging) noexcept
     {
         if (!chunk || aborted_ || complete_ || payload_outstanding_)
         {
@@ -1625,18 +1661,21 @@ namespace llaminar2
         }
 
         std::optional<ExpertTierWeightDeviceLayout> candidate_cpu_layout;
-        if (manifest.carriesCpuBytes())
+        if (manifest.carriesCpuBytes() || manifest.carriesCodedGpuUnits())
         {
             try
             {
-                candidate_cpu_layout = remoteCpuProjectionDeviceLayout(manifest);
+                candidate_cpu_layout = manifest.carriesCodedGpuUnits()
+                    ? remoteCodedGpuProjectionDeviceLayout(manifest, ExpertTierWeightConversionDirection::CpuToGpu)
+                    : remoteCpuProjectionDeviceLayout(manifest);
             }
             catch (const std::exception &exception)
             {
                 setGpuRemoteError(error, exception.what());
                 return false;
             }
-            if (!candidate.descriptor.valid() ||
+            if (!candidate.descriptor.valid() || candidate.descriptor.codebook_id != candidate_cpu_layout->gpu_codebook_id ||
+                candidate.descriptor.n != candidate_cpu_layout->gpu_N || candidate.descriptor.k != candidate_cpu_layout->gpu_K ||
                 candidate_cpu_layout->direction !=
                     ExpertTierWeightConversionDirection::CpuToGpu ||
                 !gpuMutableView(candidate.descriptor)
@@ -1644,29 +1683,15 @@ namespace llaminar2
             {
                 setGpuRemoteError(
                     error,
-                    "Remote CPU-to-GPU destination descriptor differs from its repack manifest");
+                    "Remote GPU destination descriptor differs from its repack manifest");
                 return false;
             }
         }
         else if (manifest.carriesGpuBytes())
         {
             const auto &descriptor = candidate.descriptor;
-            if (!descriptor.valid() ||
-                !manifest.identity.source_device.is_gpu() ||
-                manifest.N != descriptor.n || manifest.K != descriptor.k ||
-                manifest.blocks_per_row !=
-                    static_cast<std::int32_t>(descriptor.blocks_per_row) ||
-                manifest.gpu_codebook_id != descriptor.codebook_id ||
-                manifest.gpu_payload_bytes_per_block !=
-                    descriptor.payload_bytes_per_block ||
-                manifest.gpu_is_asymmetric != descriptor.is_asymmetric ||
-                manifest.gpu_has_emins != descriptor.has_emins ||
-                manifest.region_bytes !=
-                    std::array<std::uint64_t, 4>{
-                        descriptor.vnni_bytes,
-                        descriptor.scales_bytes,
-                        descriptor.mins_bytes,
-                        descriptor.emins_bytes})
+            if (!manifest.identity.source_device.is_gpu() ||
+                !descriptorMatchesNativeManifest(descriptor, manifest.destination_projection, manifest))
             {
                 setGpuRemoteError(
                     error,
@@ -1681,11 +1706,7 @@ namespace llaminar2
                 descriptor.type);
             if (!descriptor.valid() || !format.valid() ||
                 manifest.format_kind != format.kind ||
-                manifest.N != descriptor.n ||
-                manifest.K != descriptor.k ||
-                manifest.region_bytes !=
-                    std::array<std::uint64_t, 4>{
-                        descriptor.bytes, 0u, 0u, 0u})
+                manifest.destination_projection.rows!=descriptor.n || manifest.destination_projection.columns!=descriptor.k)
             {
                 setGpuRemoteError(
                     error,
@@ -1745,11 +1766,12 @@ namespace llaminar2
         bool range_valid = false;
         if (cpu_layout_)
         {
-            range_valid = header.region == 0 &&
-                          (header.region_offset %
-                           cpu_layout_->cpu_block_stride) == 0 &&
-                          (payload.size() %
-                           cpu_layout_->cpu_block_stride) == 0;
+            const auto first=expertTierWireUnitAt(*cpu_layout_,header.region_offset);
+            const auto end=expertTierWireUnitAt(*cpu_layout_,header.region_offset+payload.size());
+            range_valid=header.region==0 && first<end && end<=cpu_layout_->unit_count &&
+                end-first<=cpu_layout_->maximum_units_per_chunk &&
+                expertTierWirePrefix(*cpu_layout_,first)==header.region_offset &&
+                expertTierWirePrefix(*cpu_layout_,end)==header.region_offset+payload.size();
         }
         else
         {
@@ -1759,6 +1781,15 @@ namespace llaminar2
                           payload.size() <=
                               manifest_->region_bytes[header.region] -
                                   header.region_offset;
+        }
+        if(range_valid && manifest_->carriesFloatingBytes()) {
+            const ExpertWeightFormat format{.kind=manifest_->format_kind};const size_t row_bytes=size_t(manifest_->K)*format.floatingElementBytes();
+            if(manifest_->source_projection.columns!=manifest_->K || manifest_->destination_projection.columns!=manifest_->K)
+                range_valid=payload.size()<=row_bytes-header.region_offset%row_bytes;
+        }
+        if (range_valid && manifest_->carriesGpuBytes()) {
+            const auto range = manifest_->gpuRegionRange(header.region, header.region_offset, payload.size());
+            range_valid = range && range->bytes == payload.size();
         }
         if (!range_valid)
         {
@@ -1801,12 +1832,9 @@ namespace llaminar2
         bool submitted = false;
         if (cpu_layout_)
         {
-            const auto first_unit = static_cast<std::uint32_t>(
-                active_header_.region_offset /
-                cpu_layout_->cpu_block_stride);
-            const auto units = static_cast<std::uint32_t>(
-                active_payload_.size() /
-                cpu_layout_->cpu_block_stride);
+            const auto first_unit=expertTierWireUnitAt(*cpu_layout_,active_header_.region_offset);
+            const auto final_unit=expertTierWireUnitAt(*cpu_layout_,active_header_.region_offset+active_payload_.size());
+            const auto units=final_unit-first_unit;
             submitted = lane_->submitCpuToGpuRepack(
                 this,
                 *cpu_layout_,
@@ -1821,7 +1849,20 @@ namespace llaminar2
             auto *base = gpuRegionPointer(active_header_.region);
             submitted = lane_->submitGpuBlobWrite(
                 this,
-                base + active_header_.region_offset,
+                base + [&] {
+                    if (manifest_->carriesGpuBytes()) {
+                        // beginChunk authenticated this exact contiguous run;
+                        // neither the private manifest nor header can change
+                        // while the physical lane retains the payload.
+                        return size_t(manifest_->gpuRegionRange(active_header_.region,
+                            active_header_.region_offset, active_payload_.size())->destination_offset);
+                    }
+                    const auto& owned=manifest_->destination_projection;const auto& source=manifest_->source_projection;
+                    const ExpertWeightFormat format{.kind=manifest_->format_kind};const size_t element=format.floatingElementBytes(),row_bytes=size_t(manifest_->K)*element;
+                    const size_t row=std::max(owned.first_row,source.first_row)-owned.first_row+active_header_.region_offset/row_bytes;
+                    const size_t column=std::max(owned.first_column,source.first_column)-owned.first_column;
+                    return (row*owned.columns+column)*element+active_header_.region_offset%row_bytes;
+                }(),
                 active_payload_,
                 error);
         }

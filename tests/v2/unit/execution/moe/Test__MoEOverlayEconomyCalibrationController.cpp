@@ -9,11 +9,13 @@
  * preparation must not borrow a price from another format or participant.
  */
 
+#include "execution/InferenceMeasurementReadiness.h"
 #include "execution/moe/MoEOverlayEconomyCalibrationController.h"
 #include "execution/moe/MoEOverlayEconomyCertificationController.h"
 #include "execution/moe/MoEOverlayEconomyEvidenceExchange.h"
 #include "execution/moe/MoEOverlayTierMigrationTransport.h"
 #include "utils/DebugEnv.h"
+#include "utils/RecordedMigrationEvidence.h"
 #include "utils/PerfStatsCollector.h"
 
 #include <gtest/gtest.h>
@@ -145,6 +147,9 @@ namespace llaminar2::test
                                 : MoEOverlayResidencyWaveProgress::Failed;
             }
 
+            /** @return Independently bound recorded payload extent before completion. */
+            std::optional<std::uint64_t> quotedPayloadBytes() const noexcept override {return measurement_.bytes;}
+
             /** @brief Expose timing only after the transfer terminal. */
             std::optional<ExpertTierProjectionTransferMeasurement>
             completedMeasurement() const noexcept override
@@ -243,6 +248,12 @@ namespace llaminar2::test
                 result.status = MoEOverlayResidencyStageStartStatus::Started;
                 result.inactive_bank =
                     std::make_unique<ProfileBank>(observations);
+                for(std::size_t m=0;m<transaction.migrations.size();++m) {
+                    const auto &edge=transaction.migrations[m];
+                    result.measurement_geometries.push_back(recordedWholeMigrationGeometry(
+                        edge.source.owner_participant,edge.destination.owner_participant,0,0));
+                    for(std::size_t role=0;role<3;++role)result.measurement_operations.push_back({m,role,true});
+                }
                 const std::size_t operation_count =
                     transaction.migrations.size() * 3u;
                 for (std::size_t index = 0; index < operation_count; ++index)
@@ -284,10 +295,12 @@ namespace llaminar2::test
 
         /** @brief Build two integer-priority tiers with one expert each. */
         std::shared_ptr<const MoEOverlayResidencySnapshot> snapshot(
-            int layer_count = 1)
+            int layer_count = 1,
+            int first_model_layer = 0)
         {
             auto plan = std::make_shared<MoERoutedExpertPlacementPlan>();
             plan->enabled = true;
+            plan->first_model_layer = first_model_layer;
             plan->topology = RoutedExpertPlacementTopology::TieredOverlay;
             plan->continuation_domain = "tier_a_domain";
             plan->shared_expert_domain = "tier_a_domain";
@@ -315,7 +328,7 @@ namespace llaminar2::test
                  .max_experts_per_layer = 1,
                  .fallback = true},
             };
-            for (int layer = 0; layer < layer_count; ++layer)
+            for (int layer = first_model_layer; layer < first_model_layer + layer_count; ++layer)
             {
                 plan->placements.push_back({
                     .layer = layer,
@@ -328,14 +341,14 @@ namespace llaminar2::test
             result->placement_plan = plan;
             result->owner_map = MoEExpertOwnerMap::build(*plan);
             result->layered_ownership =
-                result->owner_map.layeredOwnership(layer_count, 2);
+                result->owner_map.layeredOwnership(layer_count, 2, first_model_layer);
             if (!result->valid())
                 throw std::logic_error("test snapshot is invalid");
             return result;
         }
 
         /** @brief Build explicit two-rank ownership for service merge tests. */
-        MoEExpertOwnerMap distributedOwnerMap(int layer_count = 2)
+        MoEExpertOwnerMap distributedOwnerMap(int layer_count = 2, int first_model_layer = 0)
         {
             auto first = domain(
                 "first_domain",
@@ -352,6 +365,7 @@ namespace llaminar2::test
 
             MoERoutedExpertPlacementPlan plan;
             plan.enabled = true;
+            plan.first_model_layer = first_model_layer;
             plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
             plan.continuation_domain = first.name;
             plan.shared_expert_domain = first.name;
@@ -370,7 +384,7 @@ namespace llaminar2::test
                  .max_experts_per_layer = 1,
                  .fallback = true},
             };
-            for (int layer = 0; layer < layer_count; ++layer)
+            for (int layer = first_model_layer; layer < first_model_layer + layer_count; ++layer)
             {
                 plan.placements.push_back({
                     .layer = layer,
@@ -455,13 +469,13 @@ namespace llaminar2::test
             ExpertTierWeightProjection role,
             int N,
             int K,
-            const NativeVnniFormatInfo &format)
+            const NativeQuantisedFormatInfo &format)
         {
             return {
                 .projection = role,
                 .N = N,
                 .K = K,
-                .format = ExpertWeightFormat::nativeVnni({
+                .format = ExpertWeightFormat::nativeQuantised({
                     .codebook_id = format.codebook_id,
                     .is_superblock = format.is_superblock,
                     .present = true,
@@ -473,7 +487,7 @@ namespace llaminar2::test
         MoEOverlayLayerWeightManifest layerManifest(
             int layer,
             int width,
-            const NativeVnniFormatInfo &format)
+            const NativeQuantisedFormatInfo &format)
         {
             return {
                 .layer_idx = layer,
@@ -498,7 +512,7 @@ namespace llaminar2::test
         }
 
         /** @brief Complete robust physical row suitable for catalog expansion. */
-        MoEOverlayParticipantLayerMigrationMeasurement migrationRow(
+        MoEOverlayTargetLayerMigrationMeasurement migrationRow(
             int source,
             int destination,
             int layer)
@@ -520,7 +534,7 @@ namespace llaminar2::test
             }
             row.wave_wall_nanoseconds = 200;
             row.wave_sample_count = 3;
-            return row;
+            return MoEOverlayTargetLayerMigrationMeasurement::fromWhole(row);
         }
 
         /** @brief Complete production-owned profiler fixture. */
@@ -731,7 +745,7 @@ namespace llaminar2::test
         ASSERT_NE(sealed, nullptr);
         auto incompatible = *sealed;
         ASSERT_FALSE(incompatible.rows.empty());
-        ++incompatible.rows.front().layer;
+        ++incompatible.rows.front().coordinate.layer;
         ASSERT_TRUE(incompatible.valid());
 
         EXPECT_THROW(
@@ -747,12 +761,8 @@ namespace llaminar2::test
         MoEOverlayEconomyEvidenceMerger,
         MigrationProfileCompletesComplementaryRanksAndRejectsIdentityDrift)
     {
-        const MoEOverlayMigrationMeasurementCoordinate coordinate{
-            .source_participant = 0,
-            .destination_participant = 1,
-            .layer = 0,
-        };
-        const MoEOverlayMigrationProfileEvidence rank_zero{
+        const auto coordinate = recordedWholeMigrationCoordinate(0, 1, 0);
+        MoEOverlayMigrationProfileEvidence rank_zero{
             .profile_sequence = 19,
             .coordinate = coordinate,
             .local_measurements = {
@@ -760,7 +770,7 @@ namespace llaminar2::test
                 partialMigration(1, 0, 1, {0}, 0),
             },
         };
-        const MoEOverlayMigrationProfileEvidence rank_one{
+        MoEOverlayMigrationProfileEvidence rank_one{
             .profile_sequence = 19,
             .coordinate = coordinate,
             .local_measurements = {
@@ -768,6 +778,8 @@ namespace llaminar2::test
                 partialMigration(1, 0, 1, {1, 2}, 1),
             },
         };
+        rank_zero.context=attachRecordedMigrationContext(rank_zero.local_measurements);
+        rank_one.context=attachRecordedMigrationContext(rank_one.local_measurements);
         ASSERT_TRUE(rank_zero.valid());
         ASSERT_TRUE(rank_one.valid());
 
@@ -776,8 +788,9 @@ namespace llaminar2::test
                 {rank_zero, rank_one});
         ASSERT_TRUE(merged.valid());
         ASSERT_EQ(merged.measurements.size(), 2u);
-        for (const auto &migration : merged.measurements)
+        for (const auto &described : merged.measurements)
         {
+            const auto migration=scalarMoEOverlayMigrationMeasurement(described);
             EXPECT_TRUE(std::all_of(
                 migration.projections.begin(),
                 migration.projections.end(),
@@ -879,9 +892,9 @@ namespace llaminar2::test
         ExactLayerCatalogProfilesRepresentativesAndExpandsTheFullMatrix)
     {
         const std::vector<MoEOverlayLayerWeightManifest> manifest{
-            layerManifest(0, 96, native_vnni_formats::Q4_0),
-            layerManifest(1, 96, native_vnni_formats::Q4_0),
-            layerManifest(2, 128, native_vnni_formats::Q4_0),
+            layerManifest(0, 96, native_quantised_formats::Q4_0),
+            layerManifest(1, 96, native_quantised_formats::Q4_0),
+            layerManifest(2, 128, native_quantised_formats::Q4_0),
         };
         MoEOverlayEconomyCalibrationLayerCatalog catalog(manifest);
         ASSERT_EQ(catalog.groups().size(), 2u);
@@ -932,10 +945,10 @@ namespace llaminar2::test
         for (int layer = 0; layer < 16; ++layer)
         {
             manifest.push_back(
-                layerManifest(layer, 96, native_vnni_formats::Q4_0));
+                layerManifest(layer, 96, native_quantised_formats::Q4_0));
         }
         manifest.push_back(
-            layerManifest(16, 128, native_vnni_formats::Q4_0));
+            layerManifest(16, 128, native_quantised_formats::Q4_0));
 
         const MoEOverlayEconomyCalibrationLayerCatalog catalog(manifest);
         ASSERT_EQ(catalog.groups().size(), 2u);
@@ -971,17 +984,17 @@ namespace llaminar2::test
          ColdSingletonFormatEnumeratesEveryMissingPhaseWithoutBorrowing)
     {
         std::vector<MoEOverlayLayerWeightManifest> manifest{
-            layerManifest(0, 256, native_vnni_formats::Q4_K),
-            layerManifest(1, 256, native_vnni_formats::Q5_K),
-            layerManifest(2, 256, native_vnni_formats::Q4_K),
+            layerManifest(0, 256, native_quantised_formats::Q4_K),
+            layerManifest(1, 256, native_quantised_formats::Q5_K),
+            layerManifest(2, 256, native_quantised_formats::Q4_K),
         };
         // Match the failure's mixed triplets: Q4_K/Q4_K/Q5_K in common
         // layers, Q5_K/Q5_K/Q6_K in the otherwise identical singleton.
         for (auto &layer : manifest)
         {
             const auto &down = layer.layer_idx == 1
-                                   ? native_vnni_formats::Q6_K
-                                   : native_vnni_formats::Q5_K;
+                                   ? native_quantised_formats::Q6_K
+                                   : native_quantised_formats::Q5_K;
             layer.projections[2] = projectionManifest(
                 ExpertTierWeightProjection::Down, 64, 256, down);
         }
@@ -1021,9 +1034,9 @@ namespace llaminar2::test
          PreparedSamplesCompleteColdClassesWithoutBecomingRuntimeCounters)
     {
         const MoEOverlayEconomyCalibrationLayerCatalog catalog({
-            layerManifest(0, 256, native_vnni_formats::Q4_K),
-            layerManifest(1, 256, native_vnni_formats::Q5_K),
-            layerManifest(2, 256, native_vnni_formats::Q4_K),
+            layerManifest(0, 256, native_quantised_formats::Q4_K),
+            layerManifest(1, 256, native_quantised_formats::Q5_K),
+            layerManifest(2, 256, native_quantised_formats::Q4_K),
         });
         const auto topology = ExpertHistogramProductionTopology::uniform(
             3, kAllExpertHistogramProductionSources);
@@ -1066,8 +1079,8 @@ namespace llaminar2::test
          PreparedEvidenceCannotHideMissingOrMalformedCoordinates)
     {
         const MoEOverlayEconomyCalibrationLayerCatalog catalog({
-            layerManifest(0, 256, native_vnni_formats::Q4_K),
-            layerManifest(1, 256, native_vnni_formats::Q5_K),
+            layerManifest(0, 256, native_quantised_formats::Q4_K),
+            layerManifest(1, 256, native_quantised_formats::Q5_K),
         });
         const auto topology = ExpertHistogramProductionTopology::uniform(
             2, kAllExpertHistogramProductionSources);
@@ -1095,8 +1108,8 @@ namespace llaminar2::test
          MissingPlanSelectsPricedMembersNotTheTransferRepresentative)
     {
         const MoEOverlayEconomyCalibrationLayerCatalog catalog({
-            layerManifest(0, 256, native_vnni_formats::Q4_K),
-            layerManifest(1, 256, native_vnni_formats::Q4_K),
+            layerManifest(0, 256, native_quantised_formats::Q4_K),
+            layerManifest(1, 256, native_quantised_formats::Q4_K),
         });
         const ExpertHistogramProductionTopology topology(
             {{true, true, true}, {true, true, true}},
@@ -1121,7 +1134,7 @@ namespace llaminar2::test
          MissingPlanRejectsMalformedEvidenceBeforeReportingGaps)
     {
         const MoEOverlayEconomyCalibrationLayerCatalog catalog({
-            layerManifest(0, 256, native_vnni_formats::Q4_K),
+            layerManifest(0, 256, native_quantised_formats::Q4_K),
         });
         const auto topology = ExpertHistogramProductionTopology::uniform(
             1, kAllExpertHistogramProductionSources);
@@ -1154,7 +1167,7 @@ namespace llaminar2::test
          MissingPlanKeepsAllSourceCodebooksAndFloatingFormatsDistinct)
     {
         std::vector<MoEOverlayLayerWeightManifest> manifest;
-        for (const auto &source : native_vnni_formats::kAllSourceFormats)
+        for (const auto &source : native_quantised_formats::kAllSourceFormats)
         {
             manifest.push_back(layerManifest(
                 static_cast<int>(manifest.size()), 256, *source.metadata));
@@ -1162,7 +1175,7 @@ namespace llaminar2::test
         for (const auto type : {TensorType::FP16, TensorType::BF16, TensorType::FP32})
         {
             auto layer = layerManifest(
-                static_cast<int>(manifest.size()), 256, native_vnni_formats::Q4_K);
+                static_cast<int>(manifest.size()), 256, native_quantised_formats::Q4_K);
             for (auto &projection : layer.projections)
                 projection.format = ExpertWeightFormat::floating(type);
             manifest.push_back(std::move(layer));
@@ -1226,7 +1239,7 @@ namespace llaminar2::test
             });
 
         const std::vector<MoEOverlayLayerWeightManifest> manifest{
-            layerManifest(0, 96, native_vnni_formats::Q4_0),
+            layerManifest(0, 96, native_quantised_formats::Q4_0),
         };
         auto catalog = std::make_shared<
             MoEOverlayEconomyCalibrationLayerCatalog>(manifest);
@@ -1347,6 +1360,7 @@ namespace llaminar2::test
             MoEOverlayEconomyCertificationState::AwaitingServiceEvidence);
         const auto natural_traffic_readiness =
             certification.measurementReadiness();
+        EXPECT_FALSE(certification.hasPreparedTargetService());
         EXPECT_TRUE(natural_traffic_readiness.ready());
         EXPECT_FALSE(natural_traffic_readiness.inference_requested);
         EXPECT_FALSE(authority->hasEconomyCertification());
@@ -1374,6 +1388,7 @@ namespace llaminar2::test
             certification.state(),
             MoEOverlayEconomyCertificationState::
                 RebasingRoutingEvidence);
+        EXPECT_TRUE(certification.measurementReadiness().ready());
         EXPECT_FALSE(authority->hasEconomyCertification());
 
         certification.poll();
@@ -1421,4 +1436,323 @@ namespace llaminar2::test
     {
         verifyCertification(ServiceEvidenceOrigin::PreparedKernels);
     }
+
+    /** @test Startup prepared-target certification keeps readiness strictly monotonic (no Ready->Calibrating retraction). */
+    TEST(MoEOverlayEconomyCertificationController,
+         PreparedTargetServiceReadinessRemainsMonotonicUntilComplete)
+    {
+        const auto initial = snapshot();
+        DecodeExpertHistogramConfig histogram_config;
+        histogram_config.num_layers = 1;
+        histogram_config.num_experts = 2;
+        histogram_config.top_k = 1;
+        histogram_config.window_size = 1;
+        histogram_config.token_boundary_layer_idx = 0;
+        histogram_config.sockets = {DeviceId::cuda(0), DeviceId::cpu()};
+        histogram_config.ownership = initial->layered_ownership;
+        auto histogram = std::make_shared<DecodeExpertHistogram>(
+            std::move(histogram_config));
+        auto authority = std::make_shared<MoEOverlayResidencyAuthority>(
+            MoEOverlayResidencyAuthority::Config{
+                .initial_plan = *initial->placement_plan,
+                .model_metadata = {
+                    .num_layers = 1,
+                    .num_experts = 2,
+                    .d_model = 64,
+                    .routed_intermediate_size = 96,
+                    .routed_quant_type = "Q4_0",
+                },
+                .maintenance_mode = MoERebalanceRuntimeMode::Dynamic,
+                .histogram = histogram.get(),
+                .perf_device = "prepared-target-readiness-test",
+            });
+        const std::vector<MoEOverlayLayerWeightManifest> manifest{
+            layerManifest(0, 96, native_quantised_formats::Q4_0),
+        };
+        auto catalog = std::make_shared<
+            MoEOverlayEconomyCalibrationLayerCatalog>(manifest);
+        const auto topology =
+            ExpertHistogramProductionTopology::forRetainedExecution(
+                /*retained_layer_count=*/1,
+                /*main_inference_layer_count=*/1,
+                ExpertHistogramServingRegime::PositiveDepthMTP);
+        const auto prepared_plan = MoEOverlayPreparedTargetServicePlan::checked(
+            authority->snapshot(), catalog, topology);
+        std::vector<MoEOverlayPreparedTargetServiceTotals> prepared_rows;
+        for (const auto &entry : prepared_plan->entries())
+        {
+            MoEOverlayPreparedTargetServiceTotals row{.coordinate = entry.coordinate};
+            const std::uint64_t unit_ns = entry.tier == 0 ? 10u : 100u;
+            for (std::size_t phase = 0u;
+                 phase < kExpertHistogramProductionSourceCount;
+                 ++phase)
+            {
+                if (!topology.requiresServiceEvidence(
+                        entry.coordinate.layer, phase))
+                {
+                    continue;
+                }
+                row.total_nanoseconds[phase] =
+                    unit_ns * entry.sample_rows[phase] *
+                    entry.measured_invocations;
+                row.activation_count[phase] =
+                    entry.sample_rows[phase] * entry.measured_invocations;
+                row.sample_count[phase] = entry.measured_invocations;
+                row.expert_ids[phase] =
+                    prepared_plan->sampleExpert(entry, phase);
+            }
+            prepared_rows.push_back(row);
+        }
+
+        auto planner = std::make_shared<MoEOverlayEconomyCalibrationPlanner>(
+            MoEOverlayEconomyCalibrationPlanner::Config{
+                .live_snapshot = authority->snapshot(),
+                .complete_expert_bytes_per_layer =
+                    catalog->completeExpertBytesPerLayer(),
+                .calibration_layers = catalog->representativeLayers(),
+            });
+        auto ledger = std::make_shared<MoEOverlayMigrationMeasurementLedger>(
+            MoEOverlayMigrationMeasurementLedger::Config{
+                .required_coordinates = planner->requiredCoordinates(),
+                .warmup_samples_per_coordinate = 0,
+                .measured_samples_per_coordinate = 3,
+                .required_sources = {false, true, true},
+                .measurement_identity = catalog->identity(),
+            });
+        auto journal = std::make_shared<
+            MoEOverlayMigrationMeasurementJournal>(
+            MoEOverlayMigrationMeasurementJournal::Config{
+                .maximum_migrations_per_wave = 2,
+            });
+        ProfileWaveFactory factory;
+        auto transport = std::make_shared<MoEOverlayTierMigrationTransport>(
+            MoEOverlayTierMigrationTransport::Config{
+                .factory = &factory,
+                .projections_per_expert = 3,
+                .measurement_sink = journal,
+                .measurement_scope =
+                    MoEOverlayMigrationMeasurementScope::EconomyCalibrationOnly,
+                .require_complete_local_measurements = true,
+                .perf_device = "prepared-target-readiness-test",
+            });
+        auto profile = std::make_shared<
+            MoEOverlayEconomyCalibrationController>(
+            MoEOverlayEconomyCalibrationController::Config{
+                .planner = planner,
+                .ledger = ledger,
+                .journal = journal,
+                .transport = transport,
+                .perf_device = "prepared-target-readiness-test",
+            });
+        auto registry = std::make_shared<
+            MoEOverlayParticipantResidencyRegistry>(
+            MoEOverlayParticipantResidencyRegistry::Config{
+                .owner_map = authority->snapshot()->owner_map,
+                .local_participant_ids = {0, 1},
+                .num_layers = 1,
+                .num_experts = 2,
+                .initial_epoch = authority->snapshot()->epoch,
+                .collect_economy_service_measurements = true,
+            });
+
+        MoEOverlayEconomyCertificationController certification(
+            MoEOverlayEconomyCertificationController::Config{
+                .calibration = profile,
+                .registry = registry,
+                .layer_catalog = catalog,
+                .authority = authority,
+                .target = MoEOverlayEconomyCertificationTarget::
+                    DetachedDeviceAuthority,
+                .model_metadata = {
+                    .num_layers = 1,
+                    .num_experts = 2,
+                    .d_model = 64,
+                    .routed_intermediate_size = 96,
+                    .routed_quant_type = "Q4_0",
+                },
+                .economy_policy = {
+                    .historical_window_weight = 0,
+                    .current_window_weight = 1,
+                    .payoff_horizon_tokens = 8,
+                    .minimum_residency_generations = 0,
+                },
+                .production_topology = topology,
+                .prepared_target_service_plan = prepared_plan,
+                .prepared_target_service_measurements = std::move(prepared_rows),
+                .prepared_service_world_rank = 0,
+                .perf_device = "prepared-target-readiness-test",
+            });
+
+        EXPECT_TRUE(certification.hasPreparedTargetService());
+        EXPECT_FALSE(certification.measurementReadiness().ready());
+
+        for (int iteration = 0;
+             iteration < 1'000 &&
+             certification.state() ==
+                 MoEOverlayEconomyCertificationState::CalibratingMovement;
+             ++iteration)
+        {
+            certification.poll();
+        }
+        ASSERT_TRUE(certification.healthy()) << certification.failureMessage();
+        ASSERT_EQ(
+            certification.state(),
+            MoEOverlayEconomyCertificationState::AwaitingServiceEvidence);
+        // Prepared-target service completes autonomously without live traffic,
+        // so readiness MUST remain Calibrating (never Ready->Calibrating).
+        const auto awaiting_readiness = certification.measurementReadiness();
+        EXPECT_FALSE(awaiting_readiness.ready());
+        EXPECT_EQ(
+            awaiting_readiness.state,
+            InferenceMeasurementReadinessState::Calibrating);
+        EXPECT_GT(awaiting_readiness.required_work_units, 0u);
+
+        certification.poll();
+        ASSERT_TRUE(certification.healthy()) << certification.failureMessage();
+        ASSERT_EQ(
+            certification.state(),
+            MoEOverlayEconomyCertificationState::Complete);
+        EXPECT_TRUE(certification.measurementReadiness().ready());
+        const auto detached = certification.detachedProfiles();
+        ASSERT_TRUE(detached.has_value());
+        EXPECT_TRUE(detached->valid());
+    }
+    /** @brief Equivalence classes and expanded evidence retain owned global IDs. */
+    TEST(MoEOverlayEconomyCalibrationLayerCatalog, PipelineStageGroupsAndMigrationRowsStayCompact)
+    {
+        for (const int first : {0, 32, 40})
+        {
+            const MoEOverlayEconomyCalibrationLayerCatalog catalog({
+                layerManifest(first, 96, native_quantised_formats::Q4_0),
+                layerManifest(first + 1, 96, native_quantised_formats::Q4_0),
+                layerManifest(first + 2, 128, native_quantised_formats::Q4_0),
+            });
+            EXPECT_EQ(catalog.firstModelLayer(), first);
+            EXPECT_EQ(catalog.layerCount(), 3u);
+            EXPECT_EQ(catalog.completeExpertBytesPerLayer().size(), 3u);
+            EXPECT_EQ(catalog.representativeLayers(), (std::vector<int>{first, first + 2}));
+            EXPECT_EQ(catalog.groups().front().member_layers, (std::vector<int>{first, first + 1}));
+            MoEOverlaySealedMigrationMeasurements measurements{
+                .identity = "stage-representatives",
+                .rows = {migrationRow(0, 1, first), migrationRow(0, 1, first + 2),
+                         migrationRow(1, 0, first), migrationRow(1, 0, first + 2)},
+            };
+            const auto expanded = catalog.expand(measurements);
+            ASSERT_EQ(expanded.rows.size(), 6u);
+            for (const auto &row : expanded.rows)
+                EXPECT_TRUE(row.coordinate.layer >= first && row.coordinate.layer < first + 3);
+            measurements.rows.front().coordinate.layer = first + 3;
+            EXPECT_THROW((void)catalog.expand(measurements), std::invalid_argument);
+        }
+        const MoEOverlayEconomyCalibrationLayerCatalog left({layerManifest(32, 96, native_quantised_formats::Q4_0)});
+        const MoEOverlayEconomyCalibrationLayerCatalog right({layerManifest(40, 96, native_quantised_formats::Q4_0)});
+        EXPECT_NE(left.identity(), right.identity());
+    }
+
+    /** @brief Service matrices cannot borrow evidence from an equal-sized foreign stage. */
+    TEST(MoEOverlayEconomyCalibrationLayerCatalog, PipelineStagePreparedEvidenceUsesGlobalIdentity)
+    {
+        for (const int first : {0, 32, 40})
+        {
+            const MoEOverlayEconomyCalibrationLayerCatalog catalog({
+                layerManifest(first, 256, native_quantised_formats::Q4_K),
+                layerManifest(first + 1, 256, native_quantised_formats::Q5_K),
+                layerManifest(first + 2, 256, native_quantised_formats::Q4_K),
+            });
+            const auto topology = ExpertHistogramProductionTopology::uniform(3, kAllExpertHistogramProductionSources, first);
+            const std::vector<MoEOverlayParticipantLayerServiceTotals> live{
+                serviceRow(0, first, 10), serviceRow(0, first + 1, 20), serviceRow(0, first + 2, 30),
+                {.participant_id = 3, .layer = first}, {.participant_id = 3, .layer = first + 1},
+                serviceRow(3, first + 2, 40),
+            };
+            auto prepared = live;
+            prepared[3] = serviceRow(3, first, 4000);
+            prepared[4] = serviceRow(3, first + 1, 5000);
+            EXPECT_EQ(catalog.serviceEvidenceGaps(live, {0, 3}, topology).size(), 3u);
+            const auto combined = catalog.withPreparedServiceEvidence(live, prepared, {0, 3}, topology);
+            EXPECT_TRUE(catalog.serviceEvidenceGaps(combined, {0, 3}, topology).empty());
+            for (std::size_t row = 0; row < live.size(); ++row)
+                EXPECT_EQ(combined[row].total_nanoseconds, (row == 4 ? prepared[row] : live[row]).total_nanoseconds);
+            const auto foreign = ExpertHistogramProductionTopology::uniform(3, kAllExpertHistogramProductionSources, first + 1);
+            EXPECT_THROW((void)catalog.serviceEvidenceGaps(live, {0, 3}, foreign), std::invalid_argument);
+            prepared[4].layer = first + 4;
+            EXPECT_THROW((void)catalog.withPreparedServiceEvidence(live, prepared, {0, 3}, topology), std::invalid_argument);
+        }
+    }
+
+    /** @brief Calibration enumerates only owned rows and prices their compact byte entries. */
+    TEST(MoEOverlayEconomyCalibrationPlanner, PipelineStageSwapsUseOwnedGlobalLayers)
+    {
+        for (const int first : {0, 32, 40})
+        {
+            MoEOverlayEconomyCalibrationPlanner planner({
+                .live_snapshot = snapshot(2, first),
+                .complete_expert_bytes_per_layer = {1024, 4096},
+            });
+            ASSERT_EQ(planner.requiredCoordinates().size(), 4u);
+            for (const auto &coordinate : planner.requiredCoordinates())
+                EXPECT_TRUE(coordinate.layer >= first && coordinate.layer < first + 2);
+            const auto swap = planner.buildPairSwap(0, 1, first + 1, 1);
+            ASSERT_TRUE(swap.valid());
+            ASSERT_EQ(swap.migrations.size(), 2u);
+            for (const auto &edge : swap.migrations)
+            {
+                EXPECT_EQ(edge.layer_idx, first + 1);
+                EXPECT_EQ(edge.estimated_weight_bytes, 4096u);
+            }
+            EXPECT_THROW((void)planner.buildPairSwap(0, 1, first - 1, 2), std::invalid_argument);
+            EXPECT_THROW((void)planner.buildPairSwap(0, 1, first + 2, 2), std::invalid_argument);
+        }
+    }
+    /** @brief Rank-wise reduction preserves compact stage rows and exact owner provenance. */
+    TEST(MoEOverlayEconomyEvidenceMerger, PipelineStageMergesOnlyOwnedLayerEvidence)
+    {
+        const auto owners = distributedOwnerMap(2, 32);
+        const auto topology = ExpertHistogramProductionTopology::uniform(2, kAllExpertHistogramProductionSources, 32);
+        const std::vector<std::vector<MoEOverlayParticipantLayerServiceTotals>> rows{
+            {serviceRow(0, 32, 100), serviceRow(0, 33, 200)},
+            {serviceRow(1, 32, 300), serviceRow(1, 33, 400)},
+        };
+        const auto merged = MoEOverlayEconomyEvidenceMerger::mergeService(rows, owners, topology);
+        ASSERT_EQ(merged.size(), 4u);
+        for (std::size_t index = 0; index < merged.size(); ++index)
+        {
+            EXPECT_EQ(merged[index].layer, 32 + static_cast<int>(index % 2));
+            EXPECT_EQ(merged[index].participant_id, static_cast<int>(index / 2));
+            EXPECT_EQ(merged[index].total_nanoseconds, rows[index / 2][index % 2].total_nanoseconds);
+        }
+        auto foreign = rows;
+        foreign[0][0].layer = 0;
+        EXPECT_THROW((void)MoEOverlayEconomyEvidenceMerger::mergeService(foreign, owners, topology), std::invalid_argument);
+        auto wrong_rank = rows;
+        std::swap(wrong_rank[0], wrong_rank[1]);
+        EXPECT_THROW((void)MoEOverlayEconomyEvidenceMerger::mergeService(wrong_rank, owners, topology), std::invalid_argument);
+    }
 } // namespace llaminar2::test
+
+#include "CalibrationCoordinateIdentityContract.inc"
+
+/** @test Replay asynchronous progress, including repeated terminal counts before publication. */
+TEST(InferencePreparationProgress, SealingACalibrationReportsTheFinalSampleOnce)
+{
+    using namespace llaminar2;
+    InferenceMeasurementReadiness current{.state = InferenceMeasurementReadinessState::Calibrating,
+        .required_work_units = 103, .owner = "expert_overlay_economy", .phase = "calibrating_movement"};
+    auto reported = current;
+    current.completed_work_units = 9;
+    EXPECT_FALSE(current.crossedProgressMilestone(reported));
+    current.completed_work_units = 10;
+    EXPECT_TRUE(current.crossedProgressMilestone(reported));
+    reported.completed_work_units = 100;
+    current.completed_work_units = 103;
+    EXPECT_TRUE(current.crossedProgressMilestone(reported));
+    reported = current;
+    for (int poll = 0; poll < 32; ++poll)
+        EXPECT_FALSE(current.crossedProgressMilestone(reported));
+    EXPECT_FALSE(current.ready());
+    current.phase = "publishing";
+    EXPECT_TRUE(current.crossedProgressMilestone(reported));
+    reported = current;
+    current.required_work_units = 104;
+    EXPECT_TRUE(current.crossedProgressMilestone(reported));
+}

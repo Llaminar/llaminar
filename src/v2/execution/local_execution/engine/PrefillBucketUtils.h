@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,15 +52,71 @@ namespace llaminar2
      * The policy is phrased in real-token counts. Bucket padding is shape
      * material only and must not advance rebalance windows or histogram counts.
      */
+    enum class PrefillChunkWidthPolicy { RetainedPadding, ExactRetained };
+
+    /**
+     * @brief Derive a bounded exact family from the admitted positive maximum.
+     * @param maximum_rows Largest retained width, including non-power-of-two maxima.
+     * @return Increasing powers of two followed by the exact maximum; empty for invalid input.
+     */
+    std::vector<int> exactPrefillGraphWidths(int maximum_rows);
+
+    /**
+     * @brief Resolve the same exact-family cache count for admission and retention.
+     * @param maximum_rows Largest admitted exact width.
+     * @param explicit_limit Optional caller-specified cache ceiling in physical graph identities.
+     * @return Exact width count plus the existing reserved serving identities.
+     * @throws std::invalid_argument For an invalid family or insufficient explicit ceiling.
+     */
+    std::size_t exactPrefillGraphCacheEntries(int maximum_rows, std::optional<int> explicit_limit = {});
+
     struct PrefillChunkSchedulerPolicy
     {
+        /**
+         * @brief Select economical shapes from a fully retained bucket family.
+         * @param buckets Admitted graph inventory, not a new capture request.
+         * @param real_start Absolute beginning of the live token range.
+         * @param real_count Number of live tokens in that range.
+         * @param width_policy Whether to pad a tail or tile it in exact retained widths.
+         * @return Policy retaining the original physical width family.
+         *
+         * A long request needs multiple chunks, not one fixed physical shape.
+         * Explicit single-shape transaction callers may still construct a
+         * fixed interval separately; they must not discard this family's tails.
+         */
+        static PrefillChunkSchedulerPolicy forRetainedBucketFamily(
+            const std::vector<int> &buckets, int real_start, int real_count,
+            PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding);
+
+        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding; ///< Sealed physical-width law.
         std::vector<int> bucket_sizes;        ///< Candidate graph bucket lengths.
-        int fixed_chunk_real_tokens = 0;      ///< Real-token interval per chunk; 0 uses the largest bucket.
+        int fixed_chunk_real_tokens = 0;      ///< Real-token interval per chunk; 0 uses the largest bucket (locks physical width).
+        int adaptive_max_chunk_real_tokens = 0; ///< Optional balanced-PP real-token ceiling; 0 uses max bucket, tail keeps smallest retained bucket.
         int min_rebalance_interval_tokens = 0; ///< Real tokens before rebalance may run; 0 disables optional flag.
         int max_rebalance_interval_tokens = 0; ///< Real tokens before rebalance is required; 0 disables force flag.
         int real_token_start = 0;             ///< First real token offset covered by this schedule.
         int real_token_count = 0;             ///< Number of real tokens covered by this schedule.
     };
+
+    /**
+     * @brief Derive an economical balanced-PP real-token chunk ceiling for medium multi-chunk prompts.
+     *
+     * When a prompt spans multiple concurrent balanced pipeline stages (at least 2 stages with
+     * `min_layers / max_layers >= 0.75`, e.g. `C24/R24`, excluding asymmetric `C16/R32` and
+     * strongly skewed `C42/R6`), greedy `max_bucket` chunking puts a full `512`-token chunk in
+     * chunk 0 followed by a short remainder (e.g. `512 + 83`), creating a large first-chunk fill
+     * bubble. Keeping the exact same chunk count `K = ceil(real_token_count / max_bucket)` (zero
+     * extra weight-BW passes) and balancing chunks at an exact retained bucket ceiling (e.g.
+     * `384 + 223`) cuts pipeline bubble on balanced PP topologies with zero new captures and zero
+     * regression on `PP=1`, asymmetric/unbalanced PP, or long (`64K`) prompts.
+     *
+     * @return Positive real-token ceiling strictly below `max_bucket`, or `0` to keep greedy chunking.
+     */
+    int resolveBalancedPPPrefillChunkRealTokens(
+        const std::vector<int> &stage_layer_counts,
+        const std::vector<int> &bucket_sizes,
+        int real_token_count,
+        PrefillChunkWidthPolicy width_policy = PrefillChunkWidthPolicy::RetainedPadding);
 
     /**
      * @brief Result of applying PrefillChunkSchedulerPolicy.

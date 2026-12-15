@@ -13,10 +13,18 @@
 
 #pragma once
 
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include <cstdint>
 
 namespace llaminar2
 {
+    /** @brief The owner of the original router multiply for a published route. */
+    enum class MoEExpertRouteWeighting : std::uint8_t
+    {
+        LocalProjection, ///< Complete expert or original local fold applies its own factor.
+        CompletedCohort, ///< Publish raw shard rows. The joint owner applies the factor after summation.
+    };
+
     /**
      * @brief Select arithmetic for the reusable CPU projection implementation.
      *
@@ -25,6 +33,16 @@ namespace llaminar2
      * reduction schedule. Every CPU expert projection, whether static or
      * dynamically placed, must use @ref GPUAlignedExpert so that CPU, CUDA,
      * and ROCm execute one immutable numerical program.
+     *
+     * On one admitted CPU ISA, serial and grouped execution must be byte
+     * identical, including inputs with multiple quiet-NaN payloads within a
+     * block. Separate compiler copies are not exempt from this requirement.
+     * Specified accumulation operand order remains authoritative; signaling
+     * NaNs follow the admitted ISA's native semantics. This does not promise
+     * NaN payload identity across CPU ISAs or CPU/CUDA/ROCm vendors. CUDA and
+     * ROCm native NaN propagation is outside cross-vendor payload byte equality;
+     * a shared finite arithmetic tree alone does not prove payload precedence.
+     * Unwitnessed CPU cases remain qualification gaps, not contract exclusions.
      *
      * Production expert callers do not choose this policy: typed expert
      * preparation APIs bind @ref GPUAlignedExpert unconditionally.
@@ -45,8 +63,8 @@ namespace llaminar2
      */
     struct MoEProjectionNumericalContract final
     {
-        /** Number of source values represented by one NativeVNNI K block. */
-        static constexpr int native_vnni_values_per_block = 32;
+        /** Number of source values represented by one NativeQuantised K block. */
+        static constexpr int native_quantised_values_per_block = 32;
 
         static constexpr float q8_scale_multiplier = 0x1.020408p-7f;
 
@@ -59,9 +77,10 @@ namespace llaminar2
         /**
          * Number of ordered FP32 lanes in every GPU-aligned expert projection.
          *
-         * A CPU tier emulates these logical lanes; CUDA and ROCm map one lane
-         * to one thread. The value is arithmetic identity rather than launch
-         * tuning because changing it changes every dot-product parenthesis.
+         * Backends may map these logical lanes to threads or subgroup-owned
+         * registers, but must retain each lane's FMA sequence and the same
+         * descending binary tree. This is arithmetic identity rather than
+         * launch tuning: changing it changes the dot-product parentheses.
          */
         static constexpr int floating_ordered_k_partitions = 256;
 
@@ -84,13 +103,15 @@ namespace llaminar2
                    (arithmetic_policy_codebook >= 4u &&
                     arithmetic_policy_codebook <= 17u) ||
                    (arithmetic_policy_codebook >= 19u &&
-                    arithmetic_policy_codebook <= 21u);
+                    arithmetic_policy_codebook <= 21u) ||
+                   arithmetic_policy_codebook == kNativeQuantisedMXFP4Codebook ||
+                   arithmetic_policy_codebook == kNativeQuantisedQ2_0Codebook;
         }
 
         /**
          * @brief Resolve the physical Q8 partition count for a reduction width.
          *
-         * Small synthetic shapes can contain fewer than sixteen NativeVNNI
+         * Small synthetic shapes can contain fewer than sixteen NativeQuantised
          * blocks.  Bounding the certified tree by the number of real blocks
          * preserves its ordering without launching semantically empty planes.
          * Invalid widths return zero and are rejected by the caller.
@@ -102,12 +123,12 @@ namespace llaminar2
             int reduction_width) noexcept
         {
             if (reduction_width <= 0 ||
-                (reduction_width % native_vnni_values_per_block) != 0)
+                (reduction_width % native_quantised_values_per_block) != 0)
             {
                 return 0;
             }
             const int blocks =
-                reduction_width / native_vnni_values_per_block;
+                reduction_width / native_quantised_values_per_block;
             return blocks < ordered_k_partitions
                        ? blocks
                        : ordered_k_partitions;
@@ -124,16 +145,16 @@ namespace llaminar2
          *
          * @param reduction_width Number of source values reduced by the row.
          * @return True only for a valid width whose partition count equals its
-         *         NativeVNNI block count.
+         *         NativeQuantised block count.
          */
-        static constexpr bool oneNativeVNNIBlockPerOrderedPartition(
+        static constexpr bool oneNativeQuantisedBlockPerOrderedPartition(
             int reduction_width) noexcept
         {
             const int partitions =
                 orderedKPartitionsForWidth(reduction_width);
             return partitions > 0 &&
                    partitions ==
-                       reduction_width / native_vnni_values_per_block;
+                       reduction_width / native_quantised_values_per_block;
         }
     };
 }

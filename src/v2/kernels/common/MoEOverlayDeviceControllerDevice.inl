@@ -11,11 +11,14 @@
 #pragma once
 
 #include "execution/moe/DeviceMoERebalancePolicyShared.h"
+#include "execution/moe/MoEOverlayAsyncContentionPolicy.h"
 #include "execution/moe/DeviceMoERuntimeABI.h"
 #include "execution/moe/MoEOverlayDeviceControllerKernels.h"
 #include "execution/moe/MoEOverlayCycleSearch.h"
+#include "execution/moe/MoEOverlayLogicalTargetPolicy.h"
+#include "execution/moe/MoEOverlayRuntimeCandidateRow.h"
 #include "kernels/common/DeviceMoEFloatingMatrixDesc.h"
-#include "kernels/common/DeviceNativeVNNIMatrixDesc.h"
+#include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,80 +32,8 @@ namespace llaminar2::moe_overlay_controller_device
     /** Fixed block width used by the deterministic snapshot reduction. */
     inline constexpr std::uint32_t kControllerThreads = 256u;
 
-    /** Per-block scratch for one deterministic topology-wide policy author. */
-    struct DynamicPolicyScratch
-    {
-        /** One validated mapped snapshot plane per physical participant. */
-        const std::uint64_t *participant_state_base[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint64_t expert_counts[
-            kMoEOverlayDeviceControllerFabricMaxExperts];
-        /** Demand uses the exact decode/prefill/verifier service-profile order. */
-        std::uint64_t phase_expert_counts[
-            kMoEOverlayDeviceControllerDemandPhaseCount]
-            [kMoEOverlayDeviceControllerFabricMaxExperts];
-        /** Current full-layer routed load by phase and physical participant. */
-        std::uint64_t phase_participant_load[
-            kMoEOverlayDeviceControllerDemandPhaseCount]
-            [kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint64_t participant_load[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        /** Transaction-local device cache of immutable per-tier service cost. */
-        std::uint64_t service_cost[
-            kMoEOverlayDeviceControllerFabricMaxParticipants]
-            [kMoEOverlayDeviceControllerDemandPhaseCount];
-        /** Layer-local cache avoids repeated PCIe reads while scoring cycles. */
-        std::uint64_t migration_transfer_and_repack_ns
-            [kMoEOverlayDeviceControllerFabricMaxParticipants]
-            [kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint64_t migration_inference_interference_ns
-            [kMoEOverlayDeviceControllerFabricMaxParticipants]
-            [kMoEOverlayDeviceControllerFabricMaxParticipants];
-        /** Layer-local hysteresis generation for each expert. */
-        std::uint64_t last_moved[
-            kMoEOverlayDeviceControllerFabricMaxExperts];
-        std::uint64_t minimum_residency_generations;
-        std::uint64_t payoff_horizon_tokens;
-        std::uint64_t minimum_net_benefit_ns;
-        std::int32_t current_owner[
-            kMoEOverlayDeviceControllerFabricMaxExperts];
-        std::int32_t desired_owner[
-            kMoEOverlayDeviceControllerFabricMaxExperts];
-        std::int32_t candidate_owner[
-            kMoEOverlayDeviceControllerFabricMaxExperts];
-        std::int32_t participant_priority[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::int32_t participant_tier[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::int32_t priorities[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint32_t ordered_experts[
-            kMoEOverlayDeviceControllerFabricMaxExperts];
-        std::uint32_t quotas[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint32_t remaining[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint32_t priority_participants[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint32_t cycle[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint32_t best_cycle[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        /** Best ordinary-economy cycle when no preferred-axis cycle exists. */
-        std::uint32_t fallback_cycle[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint32_t dfs_source[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint32_t dfs_next_expert[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-        std::uint8_t excluded[
-            kMoEOverlayDeviceControllerFabricMaxExperts];
-        /** Transaction-local mask used to enumerate disjoint cycle candidates. */
-        std::uint8_t enumerated[
-            kMoEOverlayDeviceControllerFabricMaxExperts];
-        std::uint8_t visited[
-            kMoEOverlayDeviceControllerFabricMaxParticipants];
-    };
+    /** Views borrow the sole admitted device workspace; no per-block arrays exist. */
+    using DynamicPolicyScratch = MoEOverlayDynamicPolicyWorkspaceView;
 
     /** Lexicographic service objective shared with the CPU policy oracle. */
     struct DynamicPlacementScore
@@ -139,9 +70,9 @@ namespace llaminar2::moe_overlay_controller_device
     /** Device-safe view of the host runtime's fixed expert descriptor ABI. */
     struct RuntimeExpertDescriptorView
     {
-        DeviceNativeVNNIMatrixDesc gate;
-        DeviceNativeVNNIMatrixDesc up;
-        DeviceNativeVNNIMatrixDesc down;
+        DeviceNativeQuantisedMatrixDesc gate;
+        DeviceNativeQuantisedMatrixDesc up;
+        DeviceNativeQuantisedMatrixDesc down;
         DeviceMoEFloatingMatrixDesc floating_gate;
         DeviceMoEFloatingMatrixDesc floating_up;
         DeviceMoEFloatingMatrixDesc floating_down;
@@ -150,8 +81,13 @@ namespace llaminar2::moe_overlay_controller_device
         std::int32_t local_slot;
         std::uint32_t flags;
         DeviceMoEWeightFormat weight_format;
-        std::uint32_t reserved;
+        DeviceMoEWeightFormat floating_allocation_format;
+        DeviceMoEProjectionSet projection_set;
     };
+
+    static_assert(offsetof(RuntimeExpertDescriptorView, weight_format) == 232);
+    static_assert(offsetof(RuntimeExpertDescriptorView, floating_allocation_format) == 234);
+    static_assert(offsetof(RuntimeExpertDescriptorView, projection_set) == 236);
 
     /** Device-safe view of one complete double-buffered placement generation. */
     struct RuntimePlacementBankView
@@ -189,14 +125,6 @@ namespace llaminar2::moe_overlay_controller_device
     static_assert(
         offsetof(RuntimePlacementBankView, overlay_route_participant) ==
         moe_runtime_abi::kOverlayRouteParticipantOffset);
-
-    inline constexpr std::uint32_t kRuntimeExpertFlagValid = 1u << 0u;
-    inline constexpr std::uint32_t kRuntimeExpertFlagResident = 1u << 1u;
-    inline constexpr std::uint32_t kRuntimeExpertFlagPreferredOwner = 1u << 3u;
-    inline constexpr std::uint32_t kRuntimeExpertFlagLocalCompute = 1u << 4u;
-    inline constexpr std::uint32_t kRuntimeExpertFlagTransferSlot = 1u << 5u;
-    inline constexpr std::uint8_t kRuntimeReplicaRoleNone = 0u;
-    inline constexpr std::uint8_t kRuntimeReplicaRolePrimary = 1u;
 
     /** @return Raw fixed-width value for one protocol enum. */
     template <typename Enum>
@@ -236,6 +164,28 @@ namespace llaminar2::moe_overlay_controller_device
     {
 #if defined(__CUDA_ARCH__)
         return __ldcv(address);
+#elif defined(__HIP_DEVICE_COMPILE__)
+        return __builtin_nontemporal_load(address);
+#else
+        return *address;
+#endif
+    }
+
+    /**
+     * @return One bulk-payload load from mapped peer memory after a system-scope
+     *         acquire edge (`loadSystemAcquire`) has already ordered the producer.
+     *
+     * On CUDA (`sm_86`), `__ldcv` lowers to `LDG.E.STRONG.SYS` which serializes
+     * system-scope coherence per instruction across PCIe; `__ldcg` bypasses L1
+     * directly to L2/PCIe without `STRONG.SYS` serialization so bulk snapshot,
+     * history, and economy sweeps pipeline cleanly across PCIe.
+     */
+    template <typename Value>
+    __device__ __forceinline__ Value loadAcquiredPeerBulk(
+        const Value *address) noexcept
+    {
+#if defined(__CUDA_ARCH__)
+        return __ldcg(address);
 #elif defined(__HIP_DEVICE_COMPILE__)
         return __builtin_nontemporal_load(address);
 #else
@@ -352,6 +302,16 @@ namespace llaminar2::moe_overlay_controller_device
             base + moe_runtime_abi::kParticipantCountOffset);
     }
 
+    /** @return SAME immutable original fragment binding embedded in the runtime ABI. */
+    __device__ __forceinline__ const DeviceMoEIntermediateShardBinding &runtimeFragmentBinding(
+        const DeviceMoELayerRuntime *runtime_layers, std::uint32_t layer) noexcept
+    {
+        const auto *base = reinterpret_cast<const std::byte *>(runtime_layers) +
+            static_cast<std::uint64_t>(layer) * moe_runtime_abi::kLayerRuntimeBytes;
+        return *reinterpret_cast<const DeviceMoEIntermediateShardBinding *>(
+            base + moe_runtime_abi::kIntermediateShardBindingOffset);
+    }
+
     /**
      * @return Whether the layer owns its embedded durable banks.
      *
@@ -369,52 +329,6 @@ namespace llaminar2::moe_overlay_controller_device
         return *reinterpret_cast<const void *const *>(
                    base + moe_runtime_abi::kOverlayPlacementBanksOffset) ==
                nullptr;
-    }
-
-    /** @return Device-safe completeness check for one NativeVNNI matrix. */
-    __device__ __forceinline__ bool nativeMatrixReady(
-        const DeviceNativeVNNIMatrixDesc &matrix) noexcept
-    {
-        return matrix.payload != nullptr && matrix.scales != nullptr &&
-               matrix.n > 0 && matrix.k > 0 && matrix.blocks_per_row > 0u;
-    }
-
-    /** @return Device-safe completeness check for one floating matrix. */
-    __device__ __forceinline__ bool floatingMatrixReady(
-        const DeviceMoEFloatingMatrixDesc &matrix) noexcept
-    {
-        return matrix.data != nullptr && matrix.n > 0 && matrix.k > 0;
-    }
-
-    /** @return Whether one prepared arrival is a complete shape-consistent triple. */
-    __device__ __forceinline__ bool runtimeArrivalReady(
-        const RuntimeExpertDescriptorView &descriptor,
-        std::uint32_t expert) noexcept
-    {
-        if (descriptor.logical_expert_id !=
-                static_cast<std::int32_t>(expert) ||
-            descriptor.local_slot < 0)
-        {
-            return false;
-        }
-        if (descriptor.weight_format == DeviceMoEWeightFormat::NativeVNNI)
-        {
-            return nativeMatrixReady(descriptor.gate) &&
-                   nativeMatrixReady(descriptor.up) &&
-                   nativeMatrixReady(descriptor.down) &&
-                   descriptor.gate.n == descriptor.up.n &&
-                   descriptor.gate.k == descriptor.up.k &&
-                   descriptor.down.n == descriptor.gate.k &&
-                   descriptor.down.k == descriptor.gate.n;
-        }
-        return deviceMoEWeightFormatIsFloating(descriptor.weight_format) &&
-               floatingMatrixReady(descriptor.floating_gate) &&
-               floatingMatrixReady(descriptor.floating_up) &&
-               floatingMatrixReady(descriptor.floating_down) &&
-               descriptor.floating_gate.n == descriptor.floating_up.n &&
-               descriptor.floating_gate.k == descriptor.floating_up.k &&
-               descriptor.floating_down.n == descriptor.floating_gate.k &&
-               descriptor.floating_down.k == descriptor.floating_gate.n;
     }
 
     /**
@@ -445,7 +359,81 @@ namespace llaminar2::moe_overlay_controller_device
         {
             return nullptr;
         }
-        return binding.groups + group_id;
+        const auto *group = binding.groups + group_id;
+        return moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group)
+            ? group : nullptr;
+    }
+
+    /** @return Original group/member extent for a complete target; no scalar cohort representative. */
+    __device__ __forceinline__ const MoEOverlayDeviceControllerFabricGroupLayout *targetGroup(
+        const MoEOverlayDeviceControllerDeviceBinding &binding, MoEOverlayRouteTarget target) noexcept
+    {
+        if (target.isWhole())
+        {
+            if (static_cast<std::uint32_t>(target.word()) >= binding.layout->participant_count)
+                return nullptr;
+            const auto member = snapshotPeerRecord(binding.participants + target.word());
+            const auto *group = groupLayout(binding, member.group_id);
+            const auto *members = group ? moeOverlayGroupMemberIds(binding.mapped_base,
+                binding.mapped_bytes, *group) : nullptr;
+            std::uint32_t group_member = 0u;
+            return group && members && group->cohort_target.isAbsent() &&
+                member.participant_id == static_cast<std::uint32_t>(target.word()) &&
+                moeOverlayFindOriginalGroupMember(members, group->participant_count, member.participant_id, group_member)
+                    ? group : nullptr;
+        }
+        if (!target.isCohort())
+            return nullptr;
+        const MoEOverlayDeviceControllerFabricGroupLayout *found = nullptr;
+        for (std::uint32_t index = 0; index < binding.layout->group_count; ++index)
+        {
+            const auto *group = groupLayout(binding, index);
+            if (!group || group->cohort_target.word() != target.word())
+                continue;
+            if (found || group->participant_count < 2 || group->tier_index < 0 ||
+                std::int64_t(target.word()) != -std::int64_t(group->tier_index) - 2 ||
+                group->intra_group_transport != raw(MoEOverlayDeviceControllerIntraGroupTransport::NativeCollective))
+                return nullptr;
+            found = group;
+        }
+        return found;
+    }
+
+    /** @brief Validate/lower one destination against original source/member geometry before any bank mutation. */
+    __device__ __forceinline__ bool candidateRow(
+        const MoEOverlayDeviceControllerActionLaunch &launch,
+        const MoEOverlayDeviceMovementCommand &entry,
+        MoEOverlayRuntimeCandidateRow<RuntimeExpertDescriptorView> &row) noexcept
+    {
+        const auto &binding = launch.binding;
+        const auto &publication = launch.runtime_publication;
+        const auto *destination = targetGroup(binding, entry.destination_target);
+        if (!destination || entry.layer >= publication.layer_count)
+            return false;
+        const auto model_layer = std::int64_t(binding.layout->first_model_layer) + entry.layer;
+        if (model_layer < 0 || model_layer > INT32_MAX)
+            return false;
+        const auto &fragment = runtimeFragmentBinding(publication.runtime_layers, entry.layer);
+        const auto *original_group = groupLayout(binding, binding.group_id);
+        if (!original_group)
+            return false;
+        const bool local = entry.destination_target.isWhole()
+            ? entry.destination_target.word() == static_cast<std::int32_t>(binding.participant_id)
+            : destination->group_id == binding.group_id;
+        int whole_member = -1;
+        if (entry.destination_target.isWhole() && destination->group_id == binding.group_id)
+            whole_member = static_cast<int>(snapshotPeerRecord(
+                binding.participants + entry.destination_target.word()).domain_participant_index);
+        RuntimeExpertDescriptorView arrival{};
+        if (local)
+            arrival = preparedArrival(publication, entry.ordinal);
+        return buildMoEOverlayRuntimeCandidateRow(
+            {.model_layer = static_cast<int>(model_layer), .expert_count = publication.expert_count,
+             .global_participant = static_cast<int>(binding.participant_id),
+             .domain_participant = publication.domain_participant_id,
+             .domain_participants = publication.domain_participant_count,
+             .original_cohort_target = original_group->cohort_target, .fragment = fragment},
+            entry.expert, entry.destination_target, whole_member, local ? &arrival : nullptr, row);
     }
 
     /** @return Mapped group record resolved only from an immutable offset. */
@@ -532,7 +520,7 @@ namespace llaminar2::moe_overlay_controller_device
                         kMoEOverlayDeviceControllerFabricVersion ||
                     loadPeerPublished(&record->group_id) != group_id ||
                     loadPeerPublished(&record->participant_id) !=
-                        loadPeerPublished(&group->participant_ids[member]) ||
+                        loadPeerPublished(moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group) + member) ||
                     loadPeerPublished(&record->topology_fingerprint) !=
                         binding.topology_fingerprint ||
                     loadSystemAcquire(&record->retirement_ready_epoch) != epoch)
@@ -555,8 +543,14 @@ namespace llaminar2::moe_overlay_controller_device
                 kMoEOverlayDeviceControllerFabricVersion ||
             loadPeerPublished(&binding.layout->topology_fingerprint) !=
                 binding.topology_fingerprint ||
-            loadPeerPublished(&binding.layout->mapping_bytes) !=
-                binding.mapped_bytes ||
+            loadPeerPublished(&binding.layout->mapping_bytes) != binding.mapped_bytes ||
+            !binding.layout->logical_target_count || binding.layout->logical_target_count > binding.layout->participant_count ||
+            binding.layout->demand_publisher_participant_id >= binding.layout->participant_count ||
+            binding.layout->demand_publisher_group_id >= binding.layout->group_count ||
+            !moeOverlayExtentContains<MoEOverlayDeviceControllerLogicalTargetMetadata>(binding.mapped_bytes,
+                binding.layout->logical_target_metadata_offset, binding.layout->logical_target_count) ||
+            reinterpret_cast<const std::byte *>(binding.logical_targets) !=
+                binding.mapped_base + binding.layout->logical_target_metadata_offset ||
             loadPeerPublished(
                 &binding.layout->minimum_window_activations) == 0u ||
             loadPeerPublished(
@@ -890,7 +884,7 @@ namespace llaminar2::moe_overlay_controller_device
                 const auto *record =
                     binding.group_participant_records + member;
                 const std::uint32_t expected_participant =
-                    loadPeerPublished(&group->participant_ids[member]);
+                    loadPeerPublished(moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group) + member);
                 if (loadPeerPublished(&record->magic) !=
                         kMoEOverlayDeviceControllerFabricMagic ||
                     loadPeerPublished(&record->version) !=
@@ -957,11 +951,17 @@ namespace llaminar2::moe_overlay_controller_device
         std::uint64_t left,
         std::uint64_t right) noexcept
     {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        if (__umul64hi(left, right) != 0u)
+            return 0xffffffffffffffffULL;
+        return left * right;
+#else
         if (left == 0u || right == 0u)
             return 0u;
         return left > 0xffffffffffffffffULL / right
                    ? 0xffffffffffffffffULL
                    : left * right;
+#endif
     }
 
     /**
@@ -992,26 +992,19 @@ namespace llaminar2::moe_overlay_controller_device
              member < group->participant_count;
              ++member)
         {
-            if (loadPeerPublished(&group->participant_ids[member]) ==
+            if (loadPeerPublished(moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group) + member) ==
                 participant)
             {
                 member_index = member;
                 break;
             }
         }
-        const std::uint64_t words_per_participant =
-            static_cast<std::uint64_t>(kMoEOverlayDeviceControllerDemandPhaseCount) *
-            binding.layout->num_layers *
-            binding.layout->num_experts;
-        if (member_index == group->participant_count ||
-            group->collected_state_words !=
-                words_per_participant * group->participant_count)
-        {
-            return false;
-        }
+        std::uint64_t member_word_offset = 0u;
+        if (!moeOverlaySnapshotMemberOffset(*binding.layout, *group,
+                moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group),
+                member_index, member_word_offset)) return false;
         const std::uint64_t index =
-            static_cast<std::uint64_t>(member_index) *
-                words_per_participant +
+            member_word_offset +
             static_cast<std::uint64_t>(layer) *
                 binding.layout->num_experts +
             expert;
@@ -1058,27 +1051,20 @@ namespace llaminar2::moe_overlay_controller_device
              member < group->participant_count;
              ++member)
         {
-            if (loadPeerPublished(&group->participant_ids[member]) ==
+            if (loadPeerPublished(moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group) + member) ==
                 participant)
             {
                 member_index = member;
                 break;
             }
         }
-        const std::uint64_t words_per_participant =
-            static_cast<std::uint64_t>(kMoEOverlayDeviceControllerDemandPhaseCount) *
-            binding.layout->num_layers *
-            binding.layout->num_experts;
-        if (member_index == group->participant_count ||
-            group->collected_state_words !=
-                words_per_participant * group->participant_count)
-        {
-            return nullptr;
-        }
-        const std::uint64_t byte_offset =
-            group->collected_state_offset +
-            static_cast<std::uint64_t>(member_index) *
-                words_per_participant * sizeof(std::uint64_t);
+        std::uint64_t member_word_offset = 0u;
+        if (!moeOverlaySnapshotMemberOffset(*binding.layout, *group,
+                moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group),
+                member_index, member_word_offset)) return nullptr;
+        const auto words_per_participant = moeOverlaySnapshotMemberWords(binding.layout->num_layers,
+            binding.layout->num_experts, participant, binding.layout->demand_publisher_participant_id);
+        const std::uint64_t byte_offset = group->collected_state_offset + member_word_offset * sizeof(std::uint64_t);
         if (byte_offset > binding.mapped_bytes ||
             binding.mapped_bytes - byte_offset <
                 words_per_participant * sizeof(std::uint64_t))
@@ -1089,18 +1075,251 @@ namespace llaminar2::moe_overlay_controller_device
             binding.mapped_base + byte_offset);
     }
 
+    /**
+     * @brief Read only the original global selected-route bank, never local execution counts.
+     * @param snapshot Exact canonical runtime source retained before capture.
+     * @param layer Original compact layer. @param phase Recurring source plane.
+     * @param expert Global logical expert coordinate, including external experts.
+     * @param value Receives one indivisible cumulative selected count.
+     * @return False for a partial histogram binding or a malformed writer generation.
+     */
+    __device__ __forceinline__ bool selectedDemandCount(
+        const MoEOverlayDeviceSnapshotBinding &snapshot, std::uint32_t layer,
+        std::uint32_t phase, std::uint32_t expert, std::uint64_t &value) noexcept
+    {
+        const auto *base = reinterpret_cast<const std::byte *>(snapshot.runtime_layers) +
+            std::uint64_t(layer) * moe_runtime_abi::kLayerRuntimeBytes;
+        auto *banks = *reinterpret_cast<moe_runtime_abi::DeviceMoERuntimeHistogramBank *const *>(
+            base + moe_runtime_abi::kRuntimeHistogramBanksOffset);
+        auto *active = *reinterpret_cast<std::uint32_t *const *>(
+            base + moe_runtime_abi::kRuntimeHistogramActiveBankOffset);
+        std::uint64_t *counter = nullptr;
+        if (banks || active)
+        {
+            if (!banks || !active) return false;
+            const auto state = atomicAdd(reinterpret_cast<unsigned int *>(active), 0u);
+            if (!moe_runtime_abi::validHistogramWriterState(state)) return false;
+            counter = const_cast<std::uint64_t *>(moeOverlayGlobalSelectedCounter(
+                banks[state & moe_runtime_abi::kHistogramWriterBankMask], phase, expert));
+            if (!counter) return false;
+        }
+        else
+        {
+            const auto offset = phase == 0u ? moe_runtime_abi::kDecodeSelectedHistogramOffset :
+                phase == 1u ? moe_runtime_abi::kPrefillSelectedHistogramOffset :
+                    moe_runtime_abi::kGroupedVerifierSelectedHistogramOffset;
+            counter = reinterpret_cast<std::uint64_t *>(const_cast<std::byte *>(base + offset)) + expert;
+        }
+        value = atomicAdd(reinterpret_cast<unsigned long long *>(counter), 0ULL);
+        return true;
+    }
+
+    /**
+     * @brief Pack exact live snapshot words on the existing participant maintenance stream.
+     * Global selected demand is independent of this GPU's current residency.
+     * Original member flags remain separate until complete logical-target folding.
+     */
+    __device__ __forceinline__ void collectRuntimeSnapshot(
+        const MoEOverlayDeviceControllerActionLaunch &launch) noexcept
+    {
+        const auto &binding = launch.binding;
+        const auto &snapshot = launch.snapshot;
+        const auto *group = groupLayout(binding, binding.group_id);
+        const bool producer = binding.participant_id == binding.layout->demand_publisher_participant_id;
+        const auto metadata = snapshotPeerRecord(binding.participants + binding.participant_id);
+        if (!group || snapshot.layer_count != binding.layout->num_layers ||
+            snapshot.expert_count != binding.layout->num_experts ||
+            metadata.domain_participant_index != snapshot.domain_participant_id ||
+            (group->cohort_target.isCohort() && snapshot.domain_participant_count != group->participant_count))
+        {
+            if (threadIdx.x == 0u) failParticipant(binding, MoEOverlayDeviceControllerError::InvalidTopology);
+            return;
+        }
+        const auto local_target = group->cohort_target.isCohort() ? group->cohort_target :
+            MoEOverlayRouteTarget::fromWord(static_cast<std::int32_t>(binding.participant_id));
+        const std::uint64_t plane = std::uint64_t(snapshot.layer_count) * snapshot.expert_count;
+        for (std::uint64_t row = threadIdx.x; row < plane; row += blockDim.x)
+        {
+            const auto layer = static_cast<std::uint32_t>(row / snapshot.expert_count);
+            const auto expert = static_cast<std::uint32_t>(row % snapshot.expert_count);
+            const auto *runtime = runtimeLayer(snapshot.runtime_layers, layer);
+            if (!runtimeOwnsPlacementBanks(snapshot.runtime_layers, layer) || runtime->active_bank >= kDeviceMoEOverlayEpochBankCount ||
+                runtime->expert_count != snapshot.expert_count || runtime->top_k != snapshot.top_k ||
+                runtimeParticipantId(snapshot.runtime_layers, layer) != snapshot.domain_participant_id ||
+                runtimeParticipantCount(snapshot.runtime_layers, layer) != snapshot.domain_participant_count)
+            {
+                failParticipant(binding, MoEOverlayDeviceControllerError::InvalidSnapshot);
+                return;
+            }
+            const auto &bank = runtime->banks[runtime->active_bank];
+            const auto &descriptor = bank.experts[expert];
+            const auto route = MoEOverlayRouteTarget::fromWord(bank.overlay_route_participant[expert]);
+            const auto required = toMoEExpertFlags(DeviceMoEExpertFlags::Valid | DeviceMoEExpertFlags::Resident);
+            const bool physical = (descriptor.flags & required) == required;
+            const bool authority = route.word() == local_target.word();
+            const auto &fragment = runtimeFragmentBinding(snapshot.runtime_layers, layer);
+            if (local_target.isCohort())
+            {
+                const bool geometry = fragment.enabled() && fragment.target().cohortTarget() == local_target.word() &&
+                    fragment.target().validFor(snapshot.expert_count, static_cast<std::int32_t>(binding.participant_id),
+                        binding.layout->first_model_layer + static_cast<std::int32_t>(layer));
+                if (!geometry || authority != physical || (authority &&
+                    (descriptor.owner_participant != -1 || bank.resident_participant_mask[expert] || bank.replica_role[expert] ||
+                     !bank.local_compute_mask[expert] || descriptor.logical_expert_id != static_cast<std::int32_t>(expert) ||
+                     !deviceMoEExpertProjectionReady(descriptor, DeviceMoEProjectionSet::IntermediateShard))))
+                {
+                    failParticipant(binding, MoEOverlayDeviceControllerError::InvalidSnapshot);
+                    return;
+                }
+            }
+            else if (fragment.enabled() || (authority && (!physical ||
+                descriptor.owner_participant != static_cast<std::int32_t>(snapshot.domain_participant_id))))
+            {
+                failParticipant(binding, MoEOverlayDeviceControllerError::InvalidSnapshot);
+                return;
+            }
+            const bool transfer = physical && (descriptor.flags & toMoEExpertFlags(DeviceMoEExpertFlags::TransferSlot));
+            const std::uint32_t phases = producer ? kMoEOverlayDeviceControllerDemandPhaseCount : 1u;
+            for (std::uint32_t phase = 0u; phase < phases; ++phase)
+            {
+                std::uint64_t count = 0u;
+                if (producer)
+                {
+                    std::uint64_t selected = 0u;
+                    if (!selectedDemandCount(snapshot, layer, phase, expert, selected))
+                    {
+                        failParticipant(binding, MoEOverlayDeviceControllerError::InvalidSnapshot);
+                        return;
+                    }
+                    const auto offset = std::uint64_t(phase) * plane + row;
+                    count = selected;
+                    if (snapshot.previous_selected_counts)
+                    {
+                        const auto delta = moeOverlaySelectedDemandDelta(selected, snapshot.previous_selected_counts[offset]);
+                        snapshot.previous_selected_counts[offset] = delta.next_baseline;
+                        count = delta.delta;
+                    }
+                }
+                binding.participant_collected_state[std::uint64_t(phase) * plane + row] =
+                    moe_rebalance_policy::packCollectedState(count, 0u, physical, transfer, authority);
+            }
+        }
+    }
+
+    /** @return Original typed target at one private policy vertex index. */
+    __device__ __forceinline__ MoEOverlayRouteTarget logicalPolicyTarget(
+        const MoEOverlayDeviceControllerDeviceBinding &binding, std::uint32_t vertex) noexcept
+    { return snapshotPeerRecord(binding.logical_targets + vertex).target; }
+
+    /** @return Private roster index of an original typed target, or the target count. */
+    __device__ __forceinline__ std::uint32_t logicalPolicyTargetIndex(
+        const MoEOverlayDeviceControllerDeviceBinding &binding, MoEOverlayRouteTarget target) noexcept
+    {
+        for (std::uint32_t vertex = 0; vertex < binding.layout->logical_target_count; ++vertex)
+            if (logicalPolicyTarget(binding, vertex).word() == target.word()) return vertex;
+        return binding.layout->logical_target_count;
+    }
+
+    /**
+     * @brief Bind physical snapshot sources once and cache logical policy metadata.
+     * @param binding Immutable original member/target extents. @param scratch Admitted P/V scratch.
+     * @param priorities Receives the number of distinct opaque tier priorities.
+     * @return False for foreign tags, overlapping/missing member extents or source pointers.
+     */
+    __device__ __forceinline__ bool prepareLogicalPolicyScratch(
+        const MoEOverlayDeviceControllerDeviceBinding &binding, DynamicPolicyScratch &scratch,
+        std::uint32_t &priorities) noexcept
+    {
+        priorities = 0u;
+        const std::uint64_t **const psb = scratch.participant_state_base();
+        std::int32_t *const target_priority = scratch.target_priority();
+        std::int32_t *const target_tier = scratch.target_tier();
+        std::int32_t *const priorities_ptr = scratch.priorities();
+        const std::uint32_t participant_count = binding.layout->participant_count;
+        const std::uint32_t logical_target_count = binding.layout->logical_target_count;
+        for (std::uint32_t member = 0u; member < participant_count; ++member)
+        {
+            const auto metadata = snapshotPeerRecord(binding.participants + member);
+            psb[member] = participantStateBase(binding, member, metadata);
+            if (!psb[member]) return false;
+        }
+        std::uint64_t covered_members = 0u;
+        for (std::uint32_t vertex = 0u; vertex < logical_target_count; ++vertex)
+        {
+            const auto metadata = snapshotPeerRecord(binding.logical_targets + vertex);
+            const auto *group = groupLayout(binding, metadata.group_id);
+            if (!group || metadata.target.isAbsent() || metadata.tier_index != group->tier_index ||
+                metadata.tier_priority != group->tier_priority || metadata.tier_index < 0 ||
+                static_cast<std::uint32_t>(metadata.tier_index) >= binding.layout->tier_count ||
+                metadata.member_count == 0u || metadata.first_group_member >= group->participant_count ||
+                metadata.member_count > group->participant_count - metadata.first_group_member) return false;
+            const auto *ids = moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group);
+            if (!ids || (metadata.target.isCohort()
+                ? (metadata.target.word() != group->cohort_target.word() || metadata.first_group_member ||
+                   metadata.member_count != group->participant_count)
+                : (!group->cohort_target.isAbsent() || metadata.member_count != 1u ||
+                   metadata.target.word() != static_cast<std::int32_t>(ids[metadata.first_group_member])))) return false;
+            for (std::uint32_t previous = 0u; previous < vertex; ++previous)
+            {
+                const auto other = snapshotPeerRecord(binding.logical_targets + previous);
+                if (other.target.word() == metadata.target.word() || (other.group_id == metadata.group_id &&
+                    other.first_group_member < metadata.first_group_member + metadata.member_count &&
+                    metadata.first_group_member < other.first_group_member + other.member_count)) return false;
+            }
+            covered_members += metadata.member_count;
+            target_priority[vertex] = metadata.tier_priority;
+            target_tier[vertex] = metadata.tier_index;
+            std::uint32_t position = 0u;
+            while (position < priorities && priorities_ptr[position] < metadata.tier_priority) ++position;
+            if (position < priorities && priorities_ptr[position] == metadata.tier_priority) continue;
+            for (std::uint32_t index = priorities; index > position; --index)
+                priorities_ptr[index] = priorities_ptr[index - 1u];
+            priorities_ptr[position] = metadata.tier_priority;
+            ++priorities;
+        }
+        return covered_members == participant_count;
+    }
+
+    /** @return One complete original target's ownership at this published snapshot. */
+    __device__ __forceinline__ MoEOverlayLogicalTargetSnapshot logicalPolicySnapshot(
+        const MoEOverlayDeviceControllerDeviceBinding &binding, const DynamicPolicyScratch &scratch,
+        std::uint32_t vertex, std::uint32_t layer, std::uint32_t expert) noexcept
+    {
+        const auto metadata = snapshotPeerRecord(binding.logical_targets + vertex);
+        const auto *group = groupLayout(binding, metadata.group_id);
+        if (!group) return {};
+        const auto *ids = moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group);
+        if (!ids) return {};
+        return moeOverlayFoldLogicalTargetSnapshot(metadata.target.isCohort(), metadata.member_count,
+            [&](std::uint32_t member) {
+                const auto participant = ids[metadata.first_group_member + member];
+                return loadPeerPublished(scratch.participant_state_base()[participant] +
+                    std::uint64_t(layer) * binding.layout->num_experts + expert);
+            });
+    }
+
+    /** @return Dense rank of one opaque integer priority. */
+    __device__ __forceinline__ std::uint32_t dynamicPriorityRankFromArray(
+        const std::int32_t *priorities,
+        std::uint32_t priority_count,
+        std::int32_t priority) noexcept
+    {
+        for (std::uint32_t rank = 0u; rank < priority_count; ++rank)
+        {
+            if (priorities[rank] == priority)
+                return rank;
+        }
+        return priority_count;
+    }
+
     /** @return Dense rank of one opaque integer priority. */
     __device__ __forceinline__ std::uint32_t dynamicPriorityRank(
         const DynamicPolicyScratch &scratch,
         std::uint32_t priority_count,
         std::int32_t priority) noexcept
     {
-        for (std::uint32_t rank = 0u; rank < priority_count; ++rank)
-        {
-            if (scratch.priorities[rank] == priority)
-                return rank;
-        }
-        return priority_count;
+        return dynamicPriorityRankFromArray(
+            scratch.priorities(), priority_count, priority);
     }
 
     /** Score one complete layer assignment using fixed arithmetic order. */
@@ -1112,41 +1331,45 @@ namespace llaminar2::moe_overlay_controller_device
         std::uint32_t priority_count) noexcept
     {
         DynamicPlacementScore score{};
+        std::uint64_t *const target_load_ptr = scratch.target_load();
+        const std::uint64_t *const expert_counts_ptr = scratch.expert_counts();
+        const std::int32_t *const target_priority_ptr =
+            scratch.target_priority();
+        const std::int32_t *const priorities_ptr = scratch.priorities();
         for (std::uint32_t participant = 0u;
              participant < participant_count;
              ++participant)
         {
-            scratch.participant_load[participant] = 0u;
+            target_load_ptr[participant] = 0u;
         }
         for (std::uint32_t expert = 0u; expert < expert_count; ++expert)
         {
             const auto owner = static_cast<std::uint32_t>(owners[expert]);
-            const std::uint64_t count = scratch.expert_counts[expert];
-            scratch.participant_load[owner] = saturatingAdd(
-                scratch.participant_load[owner], count);
+            const std::uint64_t count = expert_counts_ptr[expert];
+            target_load_ptr[owner] = saturatingAdd(
+                target_load_ptr[owner], count);
             score.priority_cost = saturatingAdd(
                 score.priority_cost,
                 saturatingMultiply(
                     count,
-                    dynamicPriorityRank(
-                        scratch,
+                    dynamicPriorityRankFromArray(
+                        priorities_ptr,
                         priority_count,
-                        scratch.participant_priority[owner])));
+                        target_priority_ptr[owner])));
         }
         for (std::uint32_t priority = 0u;
              priority < priority_count;
              ++priority)
         {
+            const std::int32_t pval = priorities_ptr[priority];
             std::uint64_t maximum = 0u;
             for (std::uint32_t participant = 0u;
                  participant < participant_count;
                  ++participant)
             {
-                if (scratch.participant_priority[participant] ==
-                    scratch.priorities[priority])
+                if (target_priority_ptr[participant] == pval)
                 {
-                    const std::uint64_t load =
-                        scratch.participant_load[participant];
+                    const std::uint64_t load = target_load_ptr[participant];
                     maximum = load > maximum ? load : maximum;
                 }
             }
@@ -1162,24 +1385,30 @@ namespace llaminar2::moe_overlay_controller_device
         std::uint32_t cycle_length,
         std::uint32_t participant_count,
         std::uint32_t expert_count,
-        std::uint32_t imbalance_threshold_per_mille) noexcept
+        std::uint32_t imbalance_threshold_per_mille,
+        const std::uint64_t *cached_target_loads = nullptr) noexcept
     {
         if (cycle_length == 0u)
             return false;
+
+        const std::uint32_t *const cycle_ptr = scratch.cycle();
+        const std::int32_t *const current_owner_ptr = scratch.current_owner();
+        const std::int32_t *const desired_owner_ptr = scratch.desired_owner();
+        const std::int32_t *const target_priority_ptr =
+            scratch.target_priority();
 
         std::int32_t cycle_priority = 0;
         bool selected_priority = false;
         for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
         {
-            const std::uint32_t expert = scratch.cycle[edge];
+            const std::uint32_t expert = cycle_ptr[edge];
             const auto source = static_cast<std::uint32_t>(
-                scratch.current_owner[expert]);
+                current_owner_ptr[expert]);
             const auto destination = static_cast<std::uint32_t>(
-                scratch.desired_owner[expert]);
-            const std::int32_t source_priority =
-                scratch.participant_priority[source];
+                desired_owner_ptr[expert]);
+            const std::int32_t source_priority = target_priority_ptr[source];
             const std::int32_t destination_priority =
-                scratch.participant_priority[destination];
+                target_priority_ptr[destination];
             if (source_priority != destination_priority)
                 return false;
             if (!selected_priority)
@@ -1193,23 +1422,30 @@ namespace llaminar2::moe_overlay_controller_device
             }
         }
 
-        for (std::uint32_t participant = 0u;
-             participant < participant_count;
-             ++participant)
+        const std::uint64_t *loads = cached_target_loads;
+        if (!loads)
         {
-            scratch.participant_load[participant] = 0u;
-        }
-        for (std::uint32_t expert = 0u; expert < expert_count; ++expert)
-        {
-            const auto owner = static_cast<std::uint32_t>(
-                scratch.current_owner[expert]);
-            scratch.participant_load[owner] = saturatingAdd(
-                scratch.participant_load[owner],
-                scratch.expert_counts[expert]);
+            std::uint64_t *const target_load_ptr = scratch.target_load();
+            const std::uint64_t *const expert_counts_ptr =
+                scratch.expert_counts();
+            for (std::uint32_t participant = 0u;
+                 participant < participant_count;
+                 ++participant)
+            {
+                target_load_ptr[participant] = 0u;
+            }
+            for (std::uint32_t expert = 0u; expert < expert_count; ++expert)
+            {
+                const auto owner = static_cast<std::uint32_t>(
+                    current_owner_ptr[expert]);
+                target_load_ptr[owner] = saturatingAdd(
+                    target_load_ptr[owner], expert_counts_ptr[expert]);
+            }
+            loads = target_load_ptr;
         }
         return moe_rebalance_policy::samePriorityLoadIsImbalanced(
-            scratch.participant_load,
-            scratch.participant_priority,
+            loads,
+            target_priority_ptr,
             participant_count,
             cycle_priority,
             imbalance_threshold_per_mille);
@@ -1218,16 +1454,16 @@ namespace llaminar2::moe_overlay_controller_device
     /** @return Immutable tier/layer/phase service cost in profile order. */
     __device__ __forceinline__ std::uint64_t dynamicEconomyServiceCost(
         const MoEOverlayDeviceControllerDeviceBinding &binding,
-        std::uint32_t tier,
+        std::uint32_t target,
         std::uint32_t layer,
         std::uint32_t phase) noexcept
     {
         const std::uint64_t offset =
-            (static_cast<std::uint64_t>(tier) * binding.layout->num_layers +
+            (static_cast<std::uint64_t>(target) * binding.layout->num_layers +
              layer) *
                 kMoEOverlayDeviceControllerEconomyServicePhaseCount +
             phase;
-        return loadPeerPublished(binding.economy_service_costs + offset);
+        return loadAcquiredPeerBulk(binding.economy_service_costs + offset);
     }
 
     /** @return Directed measured movement price for one complete expert. */
@@ -1240,7 +1476,7 @@ namespace llaminar2::moe_overlay_controller_device
     {
         const std::uint64_t offset =
             (static_cast<std::uint64_t>(source) *
-                 binding.layout->participant_count +
+                 binding.layout->logical_target_count +
              destination) *
                 binding.layout->num_layers +
             layer;
@@ -1296,40 +1532,91 @@ namespace llaminar2::moe_overlay_controller_device
         std::uint32_t participant_count,
         std::uint32_t expert_count,
         std::uint64_t transaction,
-        std::uint32_t minimum_improvement_per_mille) noexcept
+        std::uint32_t minimum_improvement_per_mille,
+        const std::uint64_t *cached_observed_activations = nullptr,
+        std::uint32_t cached_routed_experts_per_token = 0u,
+        std::uint32_t priority_count = 0u,
+        std::uint32_t score_margin_permille = 0u) noexcept
     {
         DynamicCycleEconomyScore score{};
         if (cycle_length == 0u)
             return score;
 
+        const std::uint32_t *const cycle_ptr = scratch.cycle();
+        const std::int32_t *const current_owner_ptr = scratch.current_owner();
+        const std::int32_t *const desired_owner_ptr = scratch.desired_owner();
+        std::uint64_t *const target_load_ptr = scratch.target_load();
+        const auto phase_target_rows = scratch.phaseTargetRows();
+        const auto phase_expert_rows = scratch.phaseExpertRows();
+        const auto service_rows = scratch.serviceRows();
+        const auto transfer_rows = scratch.transferRows();
+        const auto interference_rows = scratch.interferenceRows();
+        const std::uint64_t *const last_moved_ptr = scratch.last_moved();
+        const std::uint64_t minimum_residency =
+            scratch.minimum_residency_generations()[0];
+        const std::uint64_t payoff_horizon_tokens =
+            scratch.payoff_horizon_tokens()[0];
+        const std::uint64_t minimum_net_benefit_ns =
+            scratch.minimum_net_benefit_ns()[0];
+        const std::uint64_t token_period_ns =
+            scratch.token_period_ns()[0];
+        const std::uint64_t extra_async_delay_ns =
+            scratch.extra_async_delay_ns()[0];
+        const std::uint64_t publish_fence_ns =
+            scratch.publish_fence_ns()[0];
+        const std::int32_t *const target_tier_ptr = scratch.target_tier();
+
+        bool same_tier_only = true;
+        std::int32_t common_tier = -1;
+        for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
+        {
+            const std::uint32_t expert = cycle_ptr[edge];
+            const std::int32_t st = target_tier_ptr[current_owner_ptr[expert]];
+            const std::int32_t dt = target_tier_ptr[desired_owner_ptr[expert]];
+            if (st != dt || (common_tier >= 0 && st != common_tier))
+            {
+                same_tier_only = false;
+                break;
+            }
+            common_tier = st;
+        }
+
         constexpr std::uint32_t kMeasuredDemandPhases =
             kMoEOverlayDeviceControllerDemandPhaseCount;
+#pragma unroll
         for (std::uint32_t phase = 0u;
              phase < kMeasuredDemandPhases;
              ++phase)
         {
+            const std::uint64_t *const phase_target_row =
+                phase_target_rows[phase];
+            const std::uint64_t *const phase_expert_row =
+                phase_expert_rows[phase];
             for (std::uint32_t participant = 0u;
                  participant < participant_count;
                  ++participant)
             {
-                scratch.participant_load[participant] =
-                    scratch.phase_participant_load[phase][participant];
+                target_load_ptr[participant] = phase_target_row[participant];
             }
             std::uint64_t before_critical_path = 0u;
+            std::uint64_t tier_before_cp = 0u;
             for (std::uint32_t participant = 0u;
                  participant < participant_count;
                  ++participant)
             {
-                const auto tier = static_cast<std::uint32_t>(
-                    scratch.participant_tier[participant]);
                 const std::uint64_t participant_service =
                     saturatingMultiply(
-                        scratch.participant_load[participant],
-                        scratch.service_cost[tier][phase]);
+                        target_load_ptr[participant],
+                        service_rows[participant][phase]);
                 before_critical_path =
                     participant_service > before_critical_path
                         ? participant_service
                         : before_critical_path;
+                if (same_tier_only && target_tier_ptr[participant] == common_tier &&
+                    participant_service > tier_before_cp)
+                {
+                    tier_before_cp = participant_service;
+                }
             }
             /* Candidate ownership differs from the current map only along the
              * closed cycle. Apply that bounded delta instead of rescanning all
@@ -1339,32 +1626,76 @@ namespace llaminar2::moe_overlay_controller_device
                  edge < cycle_length;
                  ++edge)
             {
-                const std::uint32_t expert = scratch.cycle[edge];
+                const std::uint32_t expert = cycle_ptr[edge];
                 const auto source = static_cast<std::uint32_t>(
-                    scratch.current_owner[expert]);
+                    current_owner_ptr[expert]);
                 const auto destination = static_cast<std::uint32_t>(
-                    scratch.desired_owner[expert]);
-                const std::uint64_t demand =
-                    scratch.phase_expert_counts[phase][expert];
-                scratch.participant_load[source] -= demand;
-                scratch.participant_load[destination] = saturatingAdd(
-                    scratch.participant_load[destination], demand);
+                    desired_owner_ptr[expert]);
+                const std::uint64_t demand = phase_expert_row[expert];
+                target_load_ptr[source] -= demand;
+                target_load_ptr[destination] = saturatingAdd(
+                    target_load_ptr[destination], demand);
             }
             std::uint64_t after_critical_path = 0u;
+            std::uint64_t tier_after_cp = 0u;
             for (std::uint32_t participant = 0u;
                  participant < participant_count;
                  ++participant)
             {
-                const auto tier = static_cast<std::uint32_t>(
-                    scratch.participant_tier[participant]);
                 const std::uint64_t participant_service =
                     saturatingMultiply(
-                        scratch.participant_load[participant],
-                        scratch.service_cost[tier][phase]);
+                        target_load_ptr[participant],
+                        service_rows[participant][phase]);
                 after_critical_path =
                     participant_service > after_critical_path
                         ? participant_service
                         : after_critical_path;
+                if (same_tier_only && target_tier_ptr[participant] == common_tier &&
+                    participant_service > tier_after_cp)
+                {
+                    tier_after_cp = participant_service;
+                }
+            }
+            if (same_tier_only && after_critical_path == before_critical_path && tier_before_cp > 0u)
+            {
+                if (tier_after_cp < tier_before_cp)
+                {
+                    before_critical_path = tier_before_cp;
+                    after_critical_path = tier_after_cp;
+                }
+                else if (tier_after_cp == tier_before_cp)
+                {
+                    std::uint32_t peak_before = 0u;
+                    std::uint32_t peak_after = 0u;
+                    std::uint64_t relief_sum = 0u;
+                    for (std::uint32_t participant = 0u;
+                         participant < participant_count;
+                         ++participant)
+                    {
+                        if (target_tier_ptr[participant] != common_tier)
+                            continue;
+                        const std::uint64_t svc = service_rows[participant][phase];
+                        const std::uint64_t b_svc = saturatingMultiply(phase_target_row[participant], svc);
+                        const std::uint64_t a_svc = saturatingMultiply(target_load_ptr[participant], svc);
+                        if (b_svc == tier_before_cp)
+                        {
+                            ++peak_before;
+                            if (a_svc < tier_before_cp)
+                                relief_sum = saturatingAdd(relief_sum, tier_before_cp - a_svc);
+                        }
+                        if (a_svc == tier_before_cp)
+                            ++peak_after;
+                    }
+                    if (peak_before >= 2u && peak_after < peak_before)
+                    {
+                        const std::uint64_t eff_drop = relief_sum / peak_before;
+                        if (eff_drop > 0u)
+                        {
+                            before_critical_path = tier_before_cp;
+                            after_critical_path = tier_before_cp - eff_drop;
+                        }
+                    }
+                }
             }
             score.service_before_by_phase_ns[phase] =
                 before_critical_path;
@@ -1373,23 +1704,21 @@ namespace llaminar2::moe_overlay_controller_device
         }
 
         const bool reciprocal_pair = cycle_length == 2u &&
-            scratch.current_owner[scratch.cycle[0]] ==
-                scratch.desired_owner[scratch.cycle[1]] &&
-            scratch.current_owner[scratch.cycle[1]] ==
-                scratch.desired_owner[scratch.cycle[0]];
+            current_owner_ptr[cycle_ptr[0]] ==
+                desired_owner_ptr[cycle_ptr[1]] &&
+            current_owner_ptr[cycle_ptr[1]] ==
+                desired_owner_ptr[cycle_ptr[0]];
         for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
         {
-            const std::uint32_t expert = scratch.cycle[edge];
+            const std::uint32_t expert = cycle_ptr[edge];
             const auto source = static_cast<std::uint32_t>(
-                scratch.current_owner[expert]);
+                current_owner_ptr[expert]);
             const auto destination = static_cast<std::uint32_t>(
-                scratch.desired_owner[expert]);
+                desired_owner_ptr[expert]);
             const std::uint64_t movement_transfer_and_repack_ns =
-                scratch.migration_transfer_and_repack_ns
-                    [source][destination];
+                transfer_rows[source][destination];
             const std::uint64_t movement_inference_interference_ns =
-                scratch.migration_inference_interference_ns
-                    [source][destination];
+                interference_rows[source][destination];
             if (reciprocal_pair)
             {
                 score.transfer_and_repack_ns =
@@ -1413,9 +1742,7 @@ namespace llaminar2::moe_overlay_controller_device
                     movement_inference_interference_ns);
             }
 
-            const std::uint64_t last_moved = scratch.last_moved[expert];
-            const std::uint64_t minimum_residency =
-                scratch.minimum_residency_generations;
+            const std::uint64_t last_moved = last_moved_ptr[expert];
             if (last_moved !=
                     kMoEOverlayDeviceControllerNeverMovedGeneration &&
                 (transaction < last_moved ||
@@ -1430,6 +1757,7 @@ namespace llaminar2::moe_overlay_controller_device
                 score.service_before_by_phase_ns,
                 score.service_after_by_phase_ns,
                 kMeasuredDemandPhases);
+#pragma unroll
         for (std::uint32_t phase = 0u;
              phase < kMeasuredDemandPhases;
              ++phase)
@@ -1448,30 +1776,87 @@ namespace llaminar2::moe_overlay_controller_device
         {
             return score;
         }
+        if (score_margin_permille > 1000u && priority_count > 1u)
+        {
+            std::uint64_t promoted_mass = 0u;
+            std::uint64_t demoted_mass = 0u;
+            const std::uint64_t *const expert_counts_ptr =
+                scratch.expert_counts();
+            const std::int32_t *const target_priority_ptr =
+                scratch.target_priority();
+            const std::int32_t *const priorities_ptr = scratch.priorities();
+            for (std::uint32_t edge = 0u; edge < cycle_length; ++edge)
+            {
+                const std::uint32_t expert = cycle_ptr[edge];
+                const auto src_rank = dynamicPriorityRankFromArray(
+                    priorities_ptr,
+                    priority_count,
+                    target_priority_ptr[current_owner_ptr[expert]]);
+                const auto dst_rank = dynamicPriorityRankFromArray(
+                    priorities_ptr,
+                    priority_count,
+                    target_priority_ptr[desired_owner_ptr[expert]]);
+                if (dst_rank < src_rank)
+                {
+                    promoted_mass = saturatingAdd(
+                        promoted_mass,
+                        saturatingMultiply(
+                            expert_counts_ptr[expert], src_rank - dst_rank));
+                }
+                else if (dst_rank > src_rank)
+                {
+                    demoted_mass = saturatingAdd(
+                        demoted_mass,
+                        saturatingMultiply(
+                            expert_counts_ptr[expert], dst_rank - src_rank));
+                }
+            }
+            if ((promoted_mass > 0u || demoted_mass > 0u) &&
+                !moe_rebalance_policy::crossTierScoreMarginMetPerMille(
+                    promoted_mass, demoted_mass, score_margin_permille))
+            {
+                return score;
+            }
+        }
         score.improvement_floor_met = true;
         const std::uint64_t gain =
             score.service_before_ns - score.service_after_ns;
         std::uint64_t observed_activations = 0u;
-        for (std::uint32_t expert = 0u; expert < expert_count; ++expert)
+        if (cached_observed_activations)
         {
-            observed_activations = saturatingAdd(
-                observed_activations, scratch.expert_counts[expert]);
+            observed_activations = *cached_observed_activations;
         }
-        score.projected_service_gain_ns = projectDynamicServiceGain(
+        else
+        {
+            const std::uint64_t *const expert_counts_ptr =
+                scratch.expert_counts();
+            for (std::uint32_t expert = 0u; expert < expert_count; ++expert)
+            {
+                observed_activations = saturatingAdd(
+                    observed_activations, expert_counts_ptr[expert]);
+            }
+        }
+        const std::uint32_t routed_experts_per_token =
+            cached_routed_experts_per_token != 0u
+                ? cached_routed_experts_per_token
+                : binding.layout->routed_experts_per_token;
+        const auto quote =
+            moe_rebalance_policy::evaluateAsyncPayoffWithContentionFloor(
             gain,
-            scratch.payoff_horizon_tokens,
-            binding.layout->routed_experts_per_token,
-            observed_activations);
-        const std::uint64_t measured_cost = saturatingAdd(
+            payoff_horizon_tokens,
+            routed_experts_per_token,
+            observed_activations,
             score.transfer_and_repack_ns,
-            score.inference_interference_ns);
-        if (score.projected_service_gain_ns > measured_cost)
-        {
-            score.projected_net_benefit_ns =
-                score.projected_service_gain_ns - measured_cost;
-        }
+            score.inference_interference_ns,
+            token_period_ns,
+            extra_async_delay_ns,
+            publish_fence_ns);
+        score.projected_service_gain_ns = quote.projected_service_gain_ns;
+        if (token_period_ns > 0u)
+            score.inference_interference_ns = quote.exposed_cost_ns;
+        score.projected_net_benefit_ns = quote.projected_net_benefit_ns;
         score.payoff_eligible = score.projected_net_benefit_ns >
-            scratch.minimum_net_benefit_ns;
+            minimum_net_benefit_ns;
         return score;
     }
 
@@ -1493,12 +1878,14 @@ namespace llaminar2::moe_overlay_controller_device
         DynamicPolicyScratch &scratch,
         const std::uint8_t *excluded,
         std::uint32_t participant_count,
-        std::uint32_t expert_count) noexcept
+        std::uint32_t expert_count,
+        std::uint32_t first_start = 0u) noexcept
     {
         return findMoEOverlayPlacementCycle(
-            scratch.current_owner, scratch.desired_owner, excluded,
-            participant_count, expert_count, scratch.visited,
-            scratch.dfs_source, scratch.dfs_next_expert, scratch.cycle).length;
+            scratch.current_owner(), scratch.desired_owner(), excluded,
+            participant_count, expert_count, scratch.visited(),
+            scratch.dfs_source(), scratch.dfs_next_expert(), scratch.cycle(),
+            first_start).length;
     }
 
     /**
@@ -1585,18 +1972,40 @@ namespace llaminar2::moe_overlay_controller_device
         if (ready == 0u)
             return;
 
-        const std::uint64_t words =
-            static_cast<std::uint64_t>(kMoEOverlayDeviceControllerDemandPhaseCount) *
-            binding.layout->num_layers *
-            binding.layout->num_experts;
+        const std::uint64_t words = moeOverlaySnapshotMemberWords(binding.layout->num_layers,
+            binding.layout->num_experts, binding.participant_id, binding.layout->demand_publisher_participant_id);
+        const std::uint64_t *const collected_base =
+            binding.participant_collected_state;
+        const std::uint64_t step = static_cast<std::uint64_t>(blockDim.x);
+        const std::uint64_t step4 = step * 4u;
         std::uint64_t digest = 0u;
         std::uint64_t count = 0u;
-        for (std::uint64_t index = threadIdx.x;
-             index < words;
-             index += blockDim.x)
+        std::uint64_t index = threadIdx.x;
+        for (; index + step * 3u < words; index += step4)
         {
-            const std::uint64_t word = loadPeerPublished(
-                binding.participant_collected_state + index);
+            const std::uint64_t w0 = loadAcquiredPeerBulk(collected_base + index);
+            const std::uint64_t w1 =
+                loadAcquiredPeerBulk(collected_base + index + step);
+            const std::uint64_t w2 =
+                loadAcquiredPeerBulk(collected_base + index + step * 2u);
+            const std::uint64_t w3 =
+                loadAcquiredPeerBulk(collected_base + index + step * 3u);
+            digest ^= digestWord(w0, index) ^ digestWord(w1, index + step) ^
+                      digestWord(w2, index + step * 2u) ^
+                      digestWord(w3, index + step * 3u);
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w0));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w1));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w2));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w3));
+        }
+        for (; index < words; index += step)
+        {
+            const std::uint64_t word =
+                loadAcquiredPeerBulk(collected_base + index);
             digest ^= digestWord(word, index);
             count = saturatingAdd(
                 count,
@@ -1684,14 +2093,37 @@ namespace llaminar2::moe_overlay_controller_device
         }
         const std::uint64_t words =
             loadPeerPublished(&group->collected_state_words);
+        const std::uint64_t *const group_base = binding.group_collected_state;
+        const std::uint64_t step = static_cast<std::uint64_t>(blockDim.x);
+        const std::uint64_t step4 = step * 4u;
         std::uint64_t digest = 0u;
         std::uint64_t count = 0u;
-        for (std::uint64_t index = threadIdx.x;
-             index < words;
-             index += blockDim.x)
+        std::uint64_t index = threadIdx.x;
+        for (; index + step * 3u < words; index += step4)
+        {
+            const std::uint64_t w0 = loadAcquiredPeerBulk(group_base + index);
+            const std::uint64_t w1 =
+                loadAcquiredPeerBulk(group_base + index + step);
+            const std::uint64_t w2 =
+                loadAcquiredPeerBulk(group_base + index + step * 2u);
+            const std::uint64_t w3 =
+                loadAcquiredPeerBulk(group_base + index + step * 3u);
+            digest ^= digestWord(w0, index) ^ digestWord(w1, index + step) ^
+                      digestWord(w2, index + step * 2u) ^
+                      digestWord(w3, index + step * 3u);
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w0));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w1));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w2));
+            count = saturatingAdd(
+                count, moe_rebalance_policy::collectedStateActivationCount(w3));
+        }
+        for (; index < words; index += step)
         {
             const std::uint64_t word =
-                loadPeerPublished(binding.group_collected_state + index);
+                loadAcquiredPeerBulk(group_base + index);
             digest ^= digestWord(word, index);
             count = saturatingAdd(
                 count,
@@ -1859,7 +2291,9 @@ namespace llaminar2::moe_overlay_controller_device
                     num_layers,
                     num_experts,
                     binding.controller->base_epoch,
-                    binding.controller->candidate_epoch))
+                    binding.controller->candidate_epoch) ||
+                !targetGroup(binding, entry.source_target) ||
+                !targetGroup(binding, entry.destination_target))
             {
                 ++invalid;
             }
@@ -1973,6 +2407,8 @@ namespace llaminar2::moe_overlay_controller_device
             policy.payoff_rejected_cycles;
         binding.command->residency_rejected_cycles =
             policy.residency_rejected_cycles;
+        binding.command->economy_flags = policy.economy_flags;
+        binding.command->economy_flags_pad = 0u;
         __threadfence_system();
         storeSystemRelease(
             &binding.controller->command_transaction, transaction);
@@ -2023,10 +2459,10 @@ namespace llaminar2::moe_overlay_controller_device
         const MoEOverlayDeviceMovementCommand &left,
         const MoEOverlayDeviceMovementCommand &right) noexcept
     {
-        if (left.destination_participant != right.destination_participant)
+        if (left.destination_target.word() != right.destination_target.word())
         {
-            return left.destination_participant <
-                   right.destination_participant;
+            return left.destination_target.word() <
+                   right.destination_target.word();
         }
         if (left.layer != right.layer)
             return left.layer < right.layer;
@@ -2104,858 +2540,7 @@ namespace llaminar2::moe_overlay_controller_device
         __threadfence_system();
     }
 
-    /**
-     * @brief Author one bounded two-axis Dynamic placement entirely on device.
-     *
-     * The leader consumes release-published participant snapshots, preserves
-     * every participant's per-layer cardinality, accumulates the latest
-     * phase-pure delta into leader-owned model-lifetime demand, assigns the
-     * hottest experts across the priced decode/prefill/verifier history to the lowest
-     * integer priorities, and greedily reduces makespan among equal-priority
-     * participants. Only complete strictly improving cycles are emitted, so
-     * every command can prepare concurrently and a partial wave cannot alter
-     * capacity. One deterministic control thread owns both history and policy;
-     * the host can neither mix phases nor mirror either value.
-     */
-    __device__ __forceinline__ void authorDynamicPolicy(
-        const MoEOverlayDeviceControllerActionLaunch &launch,
-        DynamicPolicyScratch &scratch) noexcept
-    {
-        const auto &binding = launch.binding;
-        const std::uint64_t transaction =
-            loadSystemAcquire(&binding.controller->transaction_id);
-        if (!binding.authorityLeader() || !launch.policy_result ||
-            transaction == 0u ||
-            !waitForState(
-                binding,
-                MoEOverlayDeviceControllerState::CollectingSnapshots) ||
-            !waitForAllGroups(
-                binding,
-                GroupWordField::SnapshotTransaction,
-                transaction) ||
-            loadSystemAcquire(&binding.controller->transaction_kind) !=
-                raw(MoEOverlayDeviceControllerTransactionKind::DynamicPlacement) ||
-            loadPeerPublished(&binding.controller->transaction_demand_phase) !=
-                raw(launch.demand_phase))
-        {
-            if (binding.authorityLeader())
-                failLeader(
-                    binding,
-                    MoEOverlayDeviceControllerError::InvalidState);
-            return;
-        }
-
-        const std::uint32_t participant_count =
-            loadPeerPublished(&binding.layout->participant_count);
-        const std::uint32_t layer_count =
-            loadPeerPublished(&binding.layout->num_layers);
-        const std::uint32_t expert_count =
-            loadPeerPublished(&binding.layout->num_experts);
-        const std::uint32_t command_capacity =
-            loadPeerPublished(&binding.layout->command_capacity);
-        const std::uint32_t maximum_cycles =
-            loadPeerPublished(&binding.layout->maximum_cycles_per_wave);
-        const std::uint32_t imbalance_threshold_per_mille =
-            loadPeerPublished(
-                &binding.layout->dynamic_imbalance_threshold_per_mille);
-        const std::uint32_t minimum_improvement_per_mille =
-            loadPeerPublished(
-                &binding.layout->dynamic_minimum_improvement_per_mille);
-        const std::uint32_t maximum_cycles_per_layer =
-            loadPeerPublished(
-                &binding.layout->dynamic_maximum_cycles_per_layer);
-        const std::uint32_t configured_maximum_commands =
-            loadPeerPublished(
-                &binding.layout->dynamic_maximum_commands_per_wave);
-        const std::uint64_t minimum_observations =
-            loadPeerPublished(&binding.layout->minimum_window_activations);
-        const std::uint32_t economy_state = loadSystemAcquire(
-            &binding.economy->state);
-        const bool economy_ready =
-            economy_state == raw(
-                MoEOverlayDeviceControllerEconomyState::Ready);
-        // The profile is immutable after acquire-observing Ready. Read its
-        // source mask once rather than once per expert through mapped PCIe.
-        const std::uint32_t active_sources = economy_ready
-            ? loadPeerPublished(&binding.economy->active_source_bits)
-            : (1u << kMoEOverlayDeviceControllerDemandPhaseCount) - 1u;
-        const std::uint64_t expected_history_words =
-            static_cast<std::uint64_t>(
-                kMoEOverlayDeviceControllerDemandPhaseCount) *
-            layer_count * expert_count;
-        if (participant_count == 0u ||
-            participant_count >
-                kMoEOverlayDeviceControllerFabricMaxParticipants ||
-            layer_count == 0u ||
-            layer_count > kMoEOverlayDeviceControllerFabricMaxLayers ||
-            expert_count == 0u ||
-            expert_count > kMoEOverlayDeviceControllerFabricMaxExperts ||
-            binding.layout->tier_count == 0u ||
-            binding.layout->tier_count >
-                kMoEOverlayDeviceControllerFabricMaxParticipants ||
-            command_capacity == 0u || maximum_cycles == 0u ||
-            minimum_observations == 0u || !binding.demand_history ||
-            (launch.demand_phase != MoEOverlayDeviceDemandPhase::Prefill &&
-             launch.demand_phase != MoEOverlayDeviceDemandPhase::Decode) ||
-            loadPeerPublished(&binding.layout->demand_history_words) !=
-                expected_history_words ||
-            (economy_state != raw(
-                 MoEOverlayDeviceControllerEconomyState::Empty) &&
-             !economy_ready) ||
-            (economy_ready &&
-             (loadPeerPublished(&binding.economy->magic) !=
-                  kMoEOverlayDeviceControllerFabricMagic ||
-              loadPeerPublished(&binding.economy->version) !=
-                  kMoEOverlayDeviceControllerFabricVersion ||
-              loadPeerPublished(&binding.economy->tier_count) !=
-                  binding.layout->tier_count ||
-              loadPeerPublished(&binding.economy->participant_count) !=
-                  participant_count ||
-              loadPeerPublished(&binding.economy->layer_count) !=
-                  layer_count ||
-              loadPeerPublished(&binding.economy->service_phase_count) !=
-                  kMoEOverlayDeviceControllerEconomyServicePhaseCount ||
-              loadPeerPublished(
-                  &binding.economy->topology_fingerprint) !=
-                  binding.topology_fingerprint ||
-              loadPeerPublished(
-                  &binding.economy->service_identity_fingerprint) == 0u ||
-              loadPeerPublished(
-                  &binding.economy->migration_identity_fingerprint) == 0u ||
-              loadPeerPublished(
-                  &binding.economy->publication_generation) == 0u ||
-              active_sources == 0u ||
-              (active_sources &
-               ~((1u << kMoEOverlayDeviceControllerDemandPhaseCount) - 1u)) != 0u ||
-              loadPeerPublished(
-                  &binding.economy->current_window_weight) == 0u ||
-              loadPeerPublished(
-                  &binding.economy->payoff_horizon_tokens) == 0u)))
-        {
-            failLeader(
-                binding,
-                MoEOverlayDeviceControllerError::InvalidTopology);
-            return;
-        }
-
-        std::uint32_t priority_count = 0u;
-        for (std::uint32_t participant = 0u;
-             participant < participant_count;
-             ++participant)
-        {
-            const auto metadata = snapshotPeerRecord(
-                binding.participants + participant);
-            if (metadata.participant_id != participant ||
-                metadata.group_id >= binding.layout->group_count ||
-                metadata.tier_index < 0 ||
-                static_cast<std::uint32_t>(metadata.tier_index) >=
-                    binding.layout->tier_count)
-            {
-                failLeader(
-                    binding,
-                    MoEOverlayDeviceControllerError::InvalidTopology);
-                return;
-            }
-            const std::int32_t value = metadata.tier_priority;
-            scratch.participant_priority[participant] = value;
-            scratch.participant_tier[participant] = metadata.tier_index;
-            scratch.participant_state_base[participant] =
-                participantStateBase(binding, participant, metadata);
-            if (!scratch.participant_state_base[participant])
-            {
-                failLeader(
-                    binding,
-                    MoEOverlayDeviceControllerError::InvalidTopology);
-                return;
-            }
-            std::uint32_t position = 0u;
-            while (position < priority_count &&
-                   scratch.priorities[position] < value)
-            {
-                ++position;
-            }
-            if (position < priority_count &&
-                scratch.priorities[position] == value)
-            {
-                continue;
-            }
-            for (std::uint32_t index = priority_count;
-                 index > position;
-                 --index)
-            {
-                scratch.priorities[index] =
-                    scratch.priorities[index - 1u];
-            }
-            scratch.priorities[position] = value;
-            ++priority_count;
-        }
-
-        MoEOverlayDeviceControllerPolicyResult result{};
-        result.kind = raw(
-            MoEOverlayDeviceControllerTransactionKind::DynamicPlacement);
-        const std::uint64_t base_epoch =
-            loadSystemAcquire(&binding.controller->base_epoch);
-        const std::uint64_t candidate_epoch =
-            loadSystemAcquire(&binding.controller->candidate_epoch);
-        const std::uint32_t maximum_commands =
-            configured_maximum_commands == 0u ||
-                    configured_maximum_commands > command_capacity
-                ? command_capacity
-                : configured_maximum_commands;
-        const std::uint32_t layer_scan_start = loadSystemAcquire(
-            &binding.controller->placement_layer_cursor);
-        if (layer_scan_start >= layer_count)
-        {
-            failLeader(
-                binding,
-                MoEOverlayDeviceControllerError::InvalidState);
-            return;
-        }
-        result.layer_scan_start = layer_scan_start;
-        result.layer_scan_next = (layer_scan_start + 1u) % layer_count;
-        moe_rebalance_policy::DynamicPlacementAxisProgress axis_progress;
-
-        for (std::uint32_t layer_offset = 0u;
-             layer_offset < layer_count;
-             ++layer_offset)
-        {
-            const std::uint32_t layer =
-                (layer_scan_start + layer_offset) % layer_count;
-            std::uint64_t observations = 0u;
-            for (std::uint32_t participant = 0u;
-                 participant < participant_count;
-                 ++participant)
-            {
-                scratch.quotas[participant] = 0u;
-                for (std::uint32_t phase = 0u;
-                     phase < kMoEOverlayDeviceControllerDemandPhaseCount;
-                     ++phase)
-                {
-                    scratch.phase_participant_load[phase][participant] = 0u;
-                }
-            }
-            for (std::uint32_t expert = 0u;
-                 expert < expert_count;
-                 ++expert)
-            {
-                std::uint64_t phase_delta[kMoEOverlayDeviceControllerDemandPhaseCount]{};
-                std::uint32_t owner_count = 0u;
-                std::int32_t owner = -1;
-                for (std::uint32_t participant = 0u;
-                     participant < participant_count;
-                     ++participant)
-                {
-                    const std::uint64_t word = loadPeerPublished(
-                        scratch.participant_state_base[participant] +
-                        static_cast<std::uint64_t>(layer) * expert_count +
-                        expert);
-                    // Every source has its own cumulative baseline. Snapshot
-                    // publication covers all planes at the same inference
-                    // boundary, regardless of which scheduler phase triggered it.
-                    for (std::uint32_t phase = 0u;
-                         phase < kMoEOverlayDeviceControllerDemandPhaseCount;
-                         ++phase)
-                    {
-                        const auto phase_word = phase == 0u ? word :
-                            loadPeerPublished(
-                                scratch.participant_state_base[participant] +
-                                moeOverlayDeviceDemandHistoryOffset(
-                                    phase, layer, expert, layer_count, expert_count));
-                        phase_delta[phase] = saturatingAdd(
-                            phase_delta[phase],
-                            moe_rebalance_policy::collectedStateActivationCount(phase_word));
-                    }
-                    if (moe_rebalance_policy::
-                            collectedStateAuthoritativeOwner(word))
-                    {
-                        if (!moe_rebalance_policy::
-                                collectedStatePhysicallyResident(word))
-                        {
-                            failLeader(
-                                binding,
-                                MoEOverlayDeviceControllerError::InvalidSnapshot);
-                            return;
-                        }
-                        owner = static_cast<std::int32_t>(participant);
-                        ++owner_count;
-                    }
-                }
-                if (owner_count != 1u)
-                {
-                    failLeader(
-                        binding,
-                        MoEOverlayDeviceControllerError::InvalidSnapshot);
-                    return;
-                }
-                scratch.expert_counts[expert] = 0u;
-                for (std::uint32_t phase = 0u;
-                     phase < kMoEOverlayDeviceControllerDemandPhaseCount;
-                     ++phase)
-                {
-                    const auto offset = moeOverlayDeviceDemandHistoryOffset(
-                        phase, layer, expert, layer_count, expert_count);
-                    const auto update = moeOverlayAccumulateDeviceDemandHistory(
-                        loadPeerPublished(binding.demand_history + offset),
-                        scratch.expert_counts[expert], phase_delta[phase]);
-                    storeSystemRelease(binding.demand_history + offset,
-                                       update.updated_phase_count);
-                    // Retain even catch-up history, but do not let unpriced
-                    // exceptional work skew a recurring-service placement.
-                    const bool priced = (active_sources & (1u << phase)) != 0u;
-                    const auto recurring_history = priced ? update.updated_phase_count : 0u;
-                    scratch.phase_expert_counts[phase][expert] = recurring_history;
-                    if (priced)
-                        scratch.expert_counts[expert] = update.combined_count;
-                    if (priced)
-                        observations = saturatingAdd(observations, phase_delta[phase]);
-                }
-                scratch.current_owner[expert] = owner;
-                scratch.desired_owner[expert] = -1;
-                scratch.excluded[expert] = 0u;
-                const auto owner_index = static_cast<std::uint32_t>(owner);
-                ++scratch.quotas[owner_index];
-                for (std::uint32_t phase = 0u;
-                     phase < kMoEOverlayDeviceControllerDemandPhaseCount;
-                     ++phase)
-                {
-                    scratch.phase_participant_load[phase][owner_index] =
-                        saturatingAdd(
-                            scratch.phase_participant_load
-                                [phase][owner_index],
-                            scratch.phase_expert_counts[phase][expert]);
-                }
-            }
-            result.snapshot_observations = saturatingAdd(
-                result.snapshot_observations, observations);
-            /* Before setup calibration is complete, this transaction remains
-             * an observe-only device epoch. Histories still accumulate, so
-             * the first certified decision sees every warmup/prefill sample;
-             * the host cannot substitute an unmeasured placement meanwhile. */
-            if (!economy_ready || observations < minimum_observations)
-                continue;
-
-            /* The economy profile is immutable for the transaction, but its
-             * publication storage is node-local mapped memory. Cache the
-             * current layer once before enumerating thousands of candidate
-             * cycles; all later deterministic arithmetic stays in LDS/shared
-             * memory and cannot amplify PCIe latency. */
-            for (std::uint32_t tier = 0u;
-                 tier < binding.layout->tier_count;
-                 ++tier)
-            {
-                for (std::uint32_t phase_index = 0u;
-                     phase_index <
-                         kMoEOverlayDeviceControllerDemandPhaseCount;
-                     ++phase_index)
-                {
-                    scratch.service_cost[tier][phase_index] =
-                        dynamicEconomyServiceCost(
-                            binding, tier, layer, phase_index);
-                }
-            }
-            for (std::uint32_t source = 0u;
-                 source < participant_count;
-                 ++source)
-            {
-                for (std::uint32_t destination = 0u;
-                     destination < participant_count;
-                     ++destination)
-                {
-                    const auto movement = dynamicEconomyMigrationCost(
-                        binding, source, destination, layer);
-                    scratch.migration_transfer_and_repack_ns
-                        [source][destination] =
-                            movement.transfer_and_repack_ns;
-                    scratch.migration_inference_interference_ns
-                        [source][destination] =
-                            movement.inference_interference_ns;
-                }
-            }
-            for (std::uint32_t expert = 0u;
-                 expert < expert_count;
-                 ++expert)
-            {
-                scratch.last_moved[expert] = loadPeerPublished(
-                    binding.economy_last_moved +
-                    static_cast<std::uint64_t>(layer) * expert_count +
-                    expert);
-            }
-            scratch.minimum_residency_generations = loadPeerPublished(
-                &binding.economy->minimum_residency_generations);
-            scratch.payoff_horizon_tokens = loadPeerPublished(
-                &binding.economy->payoff_horizon_tokens);
-            scratch.minimum_net_benefit_ns = loadPeerPublished(
-                &binding.economy->minimum_net_benefit_ns);
-
-            // Selection sort is intentionally explicit: CUDA, HIP, and the
-            // CPU oracle all use count-descending/expert-ascending order.
-            for (std::uint32_t expert = 0u;
-                 expert < expert_count;
-                 ++expert)
-            {
-                scratch.ordered_experts[expert] = expert;
-            }
-            for (std::uint32_t position = 0u;
-                 position < expert_count;
-                 ++position)
-            {
-                std::uint32_t selected = position;
-                for (std::uint32_t candidate = position + 1u;
-                     candidate < expert_count;
-                     ++candidate)
-                {
-                    const std::uint32_t left =
-                        scratch.ordered_experts[candidate];
-                    const std::uint32_t right =
-                        scratch.ordered_experts[selected];
-                    if (scratch.expert_counts[left] >
-                            scratch.expert_counts[right] ||
-                        (scratch.expert_counts[left] ==
-                             scratch.expert_counts[right] &&
-                         left < right))
-                    {
-                        selected = candidate;
-                    }
-                }
-                const std::uint32_t temporary =
-                    scratch.ordered_experts[position];
-                scratch.ordered_experts[position] =
-                    scratch.ordered_experts[selected];
-                scratch.ordered_experts[selected] = temporary;
-            }
-
-            std::uint32_t expert_cursor = 0u;
-            for (std::uint32_t priority_index = 0u;
-                 priority_index < priority_count;
-                 ++priority_index)
-            {
-                std::uint32_t member_count = 0u;
-                std::uint32_t group_quota = 0u;
-                for (std::uint32_t participant = 0u;
-                     participant < participant_count;
-                     ++participant)
-                {
-                    if (scratch.participant_priority[participant] ==
-                        scratch.priorities[priority_index])
-                    {
-                        scratch.priority_participants[member_count] =
-                            participant;
-                        scratch.remaining[member_count] =
-                            scratch.quotas[participant];
-                        scratch.participant_load[member_count] = 0u;
-                        group_quota += scratch.quotas[participant];
-                        ++member_count;
-                    }
-                }
-                for (std::uint32_t slot = 0u;
-                     slot < group_quota;
-                     ++slot)
-                {
-                    if (expert_cursor >= expert_count)
-                    {
-                        failLeader(
-                            binding,
-                            MoEOverlayDeviceControllerError::InvalidSnapshot);
-                        return;
-                    }
-                    const std::uint32_t expert =
-                        scratch.ordered_experts[expert_cursor++];
-                    std::uint32_t selected = member_count;
-                    for (std::uint32_t member = 0u;
-                         member < member_count;
-                         ++member)
-                    {
-                        if (scratch.remaining[member] == 0u)
-                            continue;
-                        if (selected == member_count ||
-                            scratch.participant_load[member] <
-                                scratch.participant_load[selected] ||
-                            (scratch.participant_load[member] ==
-                                 scratch.participant_load[selected] &&
-                             scratch.priority_participants[member] <
-                                 scratch.priority_participants[selected]))
-                        {
-                            selected = member;
-                        }
-                    }
-                    if (selected == member_count)
-                    {
-                        failLeader(
-                            binding,
-                            MoEOverlayDeviceControllerError::InvalidSnapshot);
-                        return;
-                    }
-                    scratch.desired_owner[expert] =
-                        static_cast<std::int32_t>(
-                            scratch.priority_participants[selected]);
-                    --scratch.remaining[selected];
-                    scratch.participant_load[selected] = saturatingAdd(
-                        scratch.participant_load[selected],
-                        scratch.expert_counts[expert]);
-                }
-            }
-            if (expert_cursor != expert_count)
-            {
-                failLeader(
-                    binding,
-                    MoEOverlayDeviceControllerError::InvalidSnapshot);
-                return;
-            }
-
-            DynamicPlacementScore working_score = scoreDynamicLayer(
-                scratch,
-                scratch.current_owner,
-                participant_count,
-                expert_count,
-                priority_count);
-            result.priority_cost_before = saturatingAdd(
-                result.priority_cost_before,
-                working_score.priority_cost);
-            result.same_priority_makespan_before = saturatingAdd(
-                result.same_priority_makespan_before,
-                working_score.same_priority_makespan);
-
-            bool changed_layer = false;
-            std::uint32_t layer_cycles = 0u;
-            while (result.accepted_cycles < maximum_cycles &&
-                   layer_cycles < maximum_cycles_per_layer)
-            {
-                const auto preferred_objective =
-                    axis_progress.nextObjective(
-                        maximum_cycles, result.accepted_cycles);
-                /* Decompose the remaining owner/target multigraph into its
-                 * canonical disjoint cycles, then admit the best measured
-                 * payoff. Expert-id order is only the final deterministic
-                 * tie break; it is no longer an accidental economy policy. */
-                for (std::uint32_t expert = 0u;
-                     expert < expert_count;
-                     ++expert)
-                {
-                    scratch.enumerated[expert] = scratch.excluded[expert];
-                }
-                std::uint32_t best_cycle_length = 0u;
-                DynamicCycleEconomyScore best_economy{};
-                std::uint32_t fallback_cycle_length = 0u;
-                DynamicCycleEconomyScore fallback_economy{};
-                while (true)
-                {
-                    const std::uint32_t cycle_length = findDynamicCycle(
-                        scratch,
-                        scratch.enumerated,
-                        participant_count,
-                        expert_count);
-                    if (cycle_length == 0u)
-                        break;
-                    for (std::uint32_t edge = 0u;
-                         edge < cycle_length;
-                         ++edge)
-                    {
-                        scratch.enumerated[scratch.cycle[edge]] = 1u;
-                    }
-                    if (result.command_count + cycle_length > maximum_commands)
-                        continue;
-
-                    for (std::uint32_t expert = 0u;
-                         expert < expert_count;
-                         ++expert)
-                    {
-                        scratch.candidate_owner[expert] =
-                            scratch.current_owner[expert];
-                    }
-                    for (std::uint32_t edge = 0u;
-                         edge < cycle_length;
-                         ++edge)
-                    {
-                        const std::uint32_t expert = scratch.cycle[edge];
-                        scratch.candidate_owner[expert] =
-                            scratch.desired_owner[expert];
-                    }
-                    const DynamicPlacementScore candidate_score =
-                        scoreDynamicLayer(
-                            scratch,
-                            scratch.candidate_owner,
-                            participant_count,
-                            expert_count,
-                            priority_count);
-                    const bool improves_priority =
-                        candidate_score.priority_cost <
-                        working_score.priority_cost;
-                    const bool targets_skew =
-                        !improves_priority &&
-                        samePriorityDynamicCycleIsEligible(
-                            scratch,
-                            cycle_length,
-                            participant_count,
-                            expert_count,
-                            imbalance_threshold_per_mille);
-                    if (!improves_priority && !targets_skew)
-                    {
-                        ++result.rejected_cycles;
-                        for (std::uint32_t edge = 0u;
-                             edge < cycle_length;
-                             ++edge)
-                        {
-                            scratch.excluded[scratch.cycle[edge]] = 1u;
-                        }
-                        continue;
-                    }
-
-                    const DynamicCycleEconomyScore economy =
-                        scoreDynamicCycleEconomy(
-                            binding,
-                            scratch,
-                            cycle_length,
-                            layer,
-                            participant_count,
-                            expert_count,
-                            transaction,
-                            minimum_improvement_per_mille);
-                    result.residency_rejected_cycles +=
-                        economy.residency_eligible ? 0u : 1u;
-                    result.phase_tradeoff_candidates +=
-                        economy.phase_non_regressing ? 0u : 1u;
-                    result.improvement_floor_rejected_cycles +=
-                        economy.improvement_floor_met ? 0u : 1u;
-                    result.payoff_rejected_cycles +=
-                        economy.improvement_floor_met &&
-                                !economy.payoff_eligible
-                            ? 1u
-                            : 0u;
-                    if (!economy.eligible())
-                    {
-                        ++result.rejected_cycles;
-                        /* Reconsider the cycle in a later transaction after
-                         * demand, prices, or hysteresis age changes. Within
-                         * this bounded wave it cannot become admissible until
-                         * another cycle changes placement, so exclude it. */
-                        for (std::uint32_t edge = 0u;
-                             edge < cycle_length;
-                             ++edge)
-                        {
-                            scratch.excluded[scratch.cycle[edge]] = 1u;
-                        }
-                        continue;
-                    }
-                    if (fallback_cycle_length == 0u ||
-                        dynamicEconomyScoreBetter(
-                            economy, fallback_economy))
-                    {
-                        fallback_cycle_length = cycle_length;
-                        fallback_economy = economy;
-                        for (std::uint32_t edge = 0u;
-                             edge < cycle_length;
-                             ++edge)
-                        {
-                            scratch.fallback_cycle[edge] =
-                                scratch.cycle[edge];
-                        }
-                    }
-                    const bool advances_participant =
-                        candidate_score.same_priority_makespan <
-                        working_score.same_priority_makespan;
-                    if (moe_rebalance_policy::
-                            DynamicPlacementAxisProgress::matches(
-                                preferred_objective,
-                                improves_priority,
-                                advances_participant) &&
-                        (best_cycle_length == 0u ||
-                         dynamicEconomyScoreBetter(
-                             economy, best_economy)))
-                    {
-                        best_cycle_length = cycle_length;
-                        best_economy = economy;
-                        for (std::uint32_t edge = 0u;
-                             edge < cycle_length;
-                             ++edge)
-                        {
-                            scratch.best_cycle[edge] = scratch.cycle[edge];
-                        }
-                    }
-                }
-
-                /* The reservation belongs to the complete wave. A later layer
-                 * gets an admission opportunity before this layer can spend
-                 * the slot on its ordinary economy fallback. */
-                if (moe_rebalance_policy::DynamicPlacementAxisProgress::
-                        searchesLaterLayerBeforeFallback(
-                            preferred_objective,
-                            best_cycle_length != 0u,
-                            layer_offset,
-                            layer_count))
-                {
-                    break;
-                }
-
-                /* The final layer preserves ordinary economy when no layer
-                 * exposed the preferred independent objective. */
-                if (best_cycle_length == 0u)
-                {
-                    best_cycle_length = fallback_cycle_length;
-                    best_economy = fallback_economy;
-                    for (std::uint32_t edge = 0u;
-                         edge < fallback_cycle_length;
-                         ++edge)
-                    {
-                        scratch.best_cycle[edge] =
-                            scratch.fallback_cycle[edge];
-                    }
-                }
-                if (best_cycle_length == 0u)
-                    break;
-                for (std::uint32_t edge = 0u;
-                     edge < best_cycle_length;
-                     ++edge)
-                {
-                    scratch.cycle[edge] = scratch.best_cycle[edge];
-                }
-                for (std::uint32_t expert = 0u;
-                     expert < expert_count;
-                     ++expert)
-                {
-                    scratch.candidate_owner[expert] =
-                        scratch.current_owner[expert];
-                }
-                for (std::uint32_t edge = 0u;
-                     edge < best_cycle_length;
-                     ++edge)
-                {
-                    const std::uint32_t expert = scratch.cycle[edge];
-                    scratch.candidate_owner[expert] =
-                        scratch.desired_owner[expert];
-                }
-                const DynamicPlacementScore candidate_score =
-                    scoreDynamicLayer(
-                        scratch,
-                        scratch.candidate_owner,
-                        participant_count,
-                        expert_count,
-                        priority_count);
-                const bool advances_priority =
-                    candidate_score.priority_cost <
-                    working_score.priority_cost;
-                const bool advances_participant =
-                    candidate_score.same_priority_makespan <
-                    working_score.same_priority_makespan;
-                axis_progress.observe(
-                    advances_priority, advances_participant);
-                const auto movement_axis =
-                    advances_priority && advances_participant
-                        ? MoEOverlayDeviceMovementAxis::Combined
-                        : (advances_priority
-                               ? MoEOverlayDeviceMovementAxis::TierResidency
-                               : MoEOverlayDeviceMovementAxis::ParticipantPlacement);
-                const std::uint64_t payload_bytes = loadPeerPublished(
-                    binding.payload_bytes_per_layer + layer);
-                if (payload_bytes == 0u)
-                {
-                    failLeader(
-                        binding,
-                        MoEOverlayDeviceControllerError::InvalidControl);
-                    return;
-                }
-                for (std::uint32_t edge = 0u;
-                     edge < best_cycle_length;
-                     ++edge)
-                {
-                    const std::uint32_t expert = scratch.cycle[edge];
-                    const auto source = static_cast<std::uint32_t>(
-                        scratch.current_owner[expert]);
-                    const auto destination = static_cast<std::uint32_t>(
-                        scratch.desired_owner[expert]);
-                    MoEOverlayDeviceMovementCommand command{};
-                    command.op = raw(
-                        MoEOverlayDeviceMovementOp::DurableMove);
-                    command.layer = layer;
-                    command.expert = expert;
-                    command.source_participant = source;
-                    command.destination_participant = destination;
-                    command.flags = raw(movement_axis);
-                    command.payload_bytes = payload_bytes;
-                    command.source_epoch = base_epoch;
-                    command.candidate_epoch = candidate_epoch;
-                    binding.command_entries[result.command_count++] = command;
-
-                    const std::int32_t source_priority =
-                        scratch.participant_priority[source];
-                    const std::int32_t destination_priority =
-                        scratch.participant_priority[destination];
-                    if (destination_priority < source_priority)
-                        ++result.promotions;
-                    else if (destination_priority > source_priority)
-                        ++result.demotions;
-                    else
-                        ++result.same_priority_moves;
-                }
-                for (std::uint32_t expert = 0u;
-                     expert < expert_count;
-                     ++expert)
-                {
-                    scratch.current_owner[expert] =
-                        scratch.candidate_owner[expert];
-                    /* Economy rejection belongs to the placement that was
-                     * just replaced. Removing one straggler can make a
-                     * previously neutral cycle the next critical-path win. */
-                    scratch.excluded[expert] = 0u;
-                }
-                /* Keep the layer-local critical-path cache coherent with the
-                 * newly accepted owner map. Later cycle candidates in this
-                 * same wave then price against exactly the placement they
-                 * would follow, without rebuilding all expert loads. */
-                for (std::uint32_t phase = 0u;
-                     phase < kMoEOverlayDeviceControllerDemandPhaseCount;
-                     ++phase)
-                {
-                    for (std::uint32_t participant = 0u;
-                         participant < participant_count;
-                         ++participant)
-                    {
-                        scratch.phase_participant_load[phase][participant] =
-                            0u;
-                    }
-                    for (std::uint32_t expert = 0u;
-                         expert < expert_count;
-                         ++expert)
-                    {
-                        const auto owner = static_cast<std::uint32_t>(
-                            scratch.current_owner[expert]);
-                        scratch.phase_participant_load[phase][owner] =
-                            saturatingAdd(
-                                scratch.phase_participant_load[phase][owner],
-                                scratch.phase_expert_counts[phase][expert]);
-                    }
-                }
-                working_score = candidate_score;
-                result.projected_service_gain_ns = saturatingAdd(
-                    result.projected_service_gain_ns,
-                    best_economy.projected_service_gain_ns);
-                result.projected_transfer_and_repack_ns = saturatingAdd(
-                    result.projected_transfer_and_repack_ns,
-                    best_economy.transfer_and_repack_ns);
-                result.projected_inference_interference_ns = saturatingAdd(
-                    result.projected_inference_interference_ns,
-                    best_economy.inference_interference_ns);
-                result.projected_net_benefit_ns = saturatingAdd(
-                    result.projected_net_benefit_ns,
-                    best_economy.projected_net_benefit_ns);
-                ++result.accepted_cycles;
-                ++layer_cycles;
-                changed_layer = true;
-            }
-            if (changed_layer)
-            {
-                ++result.changed_layers;
-                result.layer_scan_next = (layer + 1u) % layer_count;
-            }
-            result.priority_cost_after = saturatingAdd(
-                result.priority_cost_after,
-                working_score.priority_cost);
-            result.same_priority_makespan_after = saturatingAdd(
-                result.same_priority_makespan_after,
-                working_score.same_priority_makespan);
-        }
-
-        finalizeDurablePolicyResult(launch, result);
-    }
+#include "MoEOverlayDeviceControllerDynamicAuthor.inl"
 
     /**
      * @brief Author bounded cycles back to the immutable prepared owner table.
@@ -3005,8 +2590,8 @@ namespace llaminar2::moe_overlay_controller_device
             return;
         }
 
-        const std::uint32_t participant_count =
-            loadPeerPublished(&binding.layout->participant_count);
+        const std::uint32_t target_count =
+            loadPeerPublished(&binding.layout->logical_target_count);
         const std::uint32_t layer_count =
             loadPeerPublished(&binding.layout->num_layers);
         const std::uint32_t expert_count =
@@ -3024,17 +2609,18 @@ namespace llaminar2::moe_overlay_controller_device
             &binding.layout->dynamic_maximum_cycles_per_layer);
         const std::uint32_t maximum_cycles_per_layer =
             configured_layer_cycles == 0u ? 1u : configured_layer_cycles;
-        if (participant_count == 0u ||
-            participant_count >
-                kMoEOverlayDeviceControllerFabricMaxParticipants ||
+        // Every policy vertex is an original typed target. Physical member
+        // snapshots and logical quotas have independently admitted extents.
+        if (target_count == 0u ||
             layer_count == 0u ||
             layer_count > kMoEOverlayDeviceControllerFabricMaxLayers ||
             expert_count == 0u ||
             expert_count > kMoEOverlayDeviceControllerFabricMaxExperts ||
-            command_capacity < participant_count || maximum_cycles == 0u ||
-            !binding.initial_owner_participants ||
+            command_capacity < target_count || maximum_cycles == 0u ||
+            !scratch.validFor({binding.layout->participant_count, target_count, binding.layout->tier_count, expert_count, layer_count}) ||
+            !binding.initial_route_targets ||
             loadPeerPublished(
-                &binding.layout->initial_owner_participants_words) !=
+                &binding.layout->initial_route_targets_words) !=
                 expected_owner_words)
         {
             failLeader(
@@ -3043,32 +2629,11 @@ namespace llaminar2::moe_overlay_controller_device
             return;
         }
 
-        for (std::uint32_t participant = 0u;
-             participant < participant_count;
-             ++participant)
+        std::uint32_t priority_count = 0u;
+        if (!prepareLogicalPolicyScratch(binding, scratch, priority_count))
         {
-            const auto metadata = snapshotPeerRecord(
-                binding.participants + participant);
-            if (metadata.participant_id != participant ||
-                metadata.group_id >= binding.layout->group_count)
-            {
-                failLeader(
-                    binding,
-                    MoEOverlayDeviceControllerError::InvalidTopology);
-                return;
-            }
-            scratch.participant_priority[participant] =
-                metadata.tier_priority;
-            scratch.participant_tier[participant] = metadata.tier_index;
-            scratch.participant_state_base[participant] =
-                participantStateBase(binding, participant, metadata);
-            if (!scratch.participant_state_base[participant])
-            {
-                failLeader(
-                    binding,
-                    MoEOverlayDeviceControllerError::InvalidTopology);
-                return;
-            }
+            failLeader(binding, MoEOverlayDeviceControllerError::InvalidTopology);
+            return;
         }
 
         MoEOverlayDeviceControllerPolicyResult result{};
@@ -3102,11 +2667,11 @@ namespace llaminar2::moe_overlay_controller_device
             const std::uint32_t layer =
                 (layer_scan_start + layer_offset) % layer_count;
             for (std::uint32_t participant = 0u;
-                 participant < participant_count;
+                 participant < target_count;
                  ++participant)
             {
-                scratch.quotas[participant] = 0u;
-                scratch.remaining[participant] = 0u;
+                scratch.quotas()[participant] = 0u;
+                scratch.remaining()[participant] = 0u;
             }
             for (std::uint32_t expert = 0u;
                  expert < expert_count;
@@ -3114,54 +2679,40 @@ namespace llaminar2::moe_overlay_controller_device
             {
                 std::uint32_t owner_count = 0u;
                 std::int32_t owner = -1;
-                for (std::uint32_t participant = 0u;
-                     participant < participant_count;
-                     ++participant)
+                for (std::uint32_t vertex = 0u; vertex < target_count; ++vertex)
                 {
-                    const std::uint64_t word = loadPeerPublished(
-                        scratch.participant_state_base[participant] +
-                        static_cast<std::uint64_t>(layer) * expert_count +
-                        expert);
-                    if (moe_rebalance_policy::
-                            collectedStateAuthoritativeOwner(word))
+                    const auto snapshot = logicalPolicySnapshot(binding, scratch, vertex, layer, expert);
+                    if (!snapshot.valid)
                     {
-                        if (!moe_rebalance_policy::
-                                collectedStatePhysicallyResident(word))
-                        {
-                            failLeader(
-                                binding,
-                                MoEOverlayDeviceControllerError::
-                                    InvalidSnapshot);
-                            return;
-                        }
-                        owner = static_cast<std::int32_t>(participant);
-                        ++owner_count;
+                        failLeader(binding, MoEOverlayDeviceControllerError::InvalidSnapshot);
+                        return;
                     }
+                    if (snapshot.authoritative) { owner = static_cast<std::int32_t>(vertex); ++owner_count; }
                 }
-                const std::uint32_t target = loadPeerPublished(
-                    binding.initial_owner_participants +
-                    static_cast<std::uint64_t>(layer) * expert_count +
-                    expert);
-                if (owner_count != 1u || target >= participant_count)
+                const auto original_target = MoEOverlayRouteTarget::fromWord(loadPeerPublished(
+                    reinterpret_cast<const std::int32_t *>(binding.initial_route_targets) +
+                    std::uint64_t(layer) * expert_count + expert));
+                const auto target = logicalPolicyTargetIndex(binding, original_target);
+                if (owner_count != 1u || target >= target_count)
                 {
                     failLeader(
                         binding,
                         MoEOverlayDeviceControllerError::InvalidSnapshot);
                     return;
                 }
-                scratch.current_owner[expert] = owner;
-                scratch.desired_owner[expert] =
+                scratch.current_owner()[expert] = owner;
+                scratch.desired_owner()[expert] =
                     static_cast<std::int32_t>(target);
-                scratch.excluded[expert] = 0u;
-                ++scratch.quotas[static_cast<std::uint32_t>(owner)];
-                ++scratch.remaining[target];
+                scratch.excluded()[expert] = 0u;
+                ++scratch.quotas()[static_cast<std::uint32_t>(owner)];
+                ++scratch.remaining()[target];
             }
             for (std::uint32_t participant = 0u;
-                 participant < participant_count;
+                 participant < target_count;
                  ++participant)
             {
-                if (scratch.quotas[participant] !=
-                    scratch.remaining[participant])
+                if (scratch.quotas()[participant] !=
+                    scratch.remaining()[participant])
                 {
                     failLeader(
                         binding,
@@ -3177,8 +2728,8 @@ namespace llaminar2::moe_overlay_controller_device
             {
                 const std::uint32_t cycle_length = findDynamicCycle(
                     scratch,
-                    scratch.excluded,
-                    participant_count,
+                    scratch.excluded(),
+                    target_count,
                     expert_count);
                 if (cycle_length == 0u)
                     break;
@@ -3200,14 +2751,14 @@ namespace llaminar2::moe_overlay_controller_device
                      edge < cycle_length;
                      ++edge)
                 {
-                    const std::uint32_t expert = scratch.cycle[edge];
+                    const std::uint32_t expert = scratch.cycle()[edge];
                     const auto source = static_cast<std::uint32_t>(
-                        scratch.current_owner[expert]);
+                        scratch.current_owner()[expert]);
                     const auto destination = static_cast<std::uint32_t>(
-                        scratch.desired_owner[expert]);
+                        scratch.desired_owner()[expert]);
                     const bool same_tier =
-                        scratch.participant_tier[source] ==
-                        scratch.participant_tier[destination];
+                        scratch.target_tier()[source] ==
+                        scratch.target_tier()[destination];
                     stays_in_tier = stays_in_tier || same_tier;
                     crosses_tier = crosses_tier || !same_tier;
                 }
@@ -3222,36 +2773,37 @@ namespace llaminar2::moe_overlay_controller_device
                      edge < cycle_length;
                      ++edge)
                 {
-                    const std::uint32_t expert = scratch.cycle[edge];
+                    const std::uint32_t expert = scratch.cycle()[edge];
                     const auto source = static_cast<std::uint32_t>(
-                        scratch.current_owner[expert]);
+                        scratch.current_owner()[expert]);
                     const auto destination = static_cast<std::uint32_t>(
-                        scratch.desired_owner[expert]);
+                        scratch.desired_owner()[expert]);
                     MoEOverlayDeviceMovementCommand command{};
                     command.op = raw(
                         MoEOverlayDeviceMovementOp::DurableMove);
                     command.layer = layer;
                     command.expert = expert;
-                    command.source_participant = source;
-                    command.destination_participant = destination;
-                    command.flags = raw(movement_axis);
+                    command.source_target = logicalPolicyTarget(binding, source);
+                    command.destination_target = logicalPolicyTarget(binding, destination);
+                    command.flags = moeOverlayMovementFlags(
+                        movement_axis, result.accepted_cycles + 1u);
                     command.payload_bytes = payload_bytes;
                     command.source_epoch = base_epoch;
                     command.candidate_epoch = candidate_epoch;
                     binding.command_entries[result.command_count++] = command;
 
                     const std::int32_t source_priority =
-                        scratch.participant_priority[source];
+                        scratch.target_priority()[source];
                     const std::int32_t destination_priority =
-                        scratch.participant_priority[destination];
+                        scratch.target_priority()[destination];
                     if (destination_priority < source_priority)
                         ++result.promotions;
                     else if (destination_priority > source_priority)
                         ++result.demotions;
                     else
                         ++result.same_priority_moves;
-                    scratch.current_owner[expert] =
-                        scratch.desired_owner[expert];
+                    scratch.current_owner()[expert] =
+                        scratch.desired_owner()[expert];
                 }
                 ++result.accepted_cycles;
                 ++layer_cycles;
@@ -3807,8 +3359,8 @@ namespace llaminar2::moe_overlay_controller_device
         return metadata.participant_id == participant && group != nullptr &&
                metadata.domain_participant_index < group->participant_count &&
                loadPeerPublished(
-                   &group->participant_ids[
-                       metadata.domain_participant_index]) == participant;
+                   moeOverlayGroupMemberIds(binding.mapped_base, binding.mapped_bytes, *group) +
+                       metadata.domain_participant_index) == participant;
     }
 
     /**
@@ -4008,20 +3560,8 @@ namespace llaminar2::moe_overlay_controller_device
                 command.base_epoch,
                 command.candidate_epoch);
             if (entry_valid)
-            {
-                const auto source = snapshotPeerRecord(
-                    binding.participants + entry.source_participant);
-                const auto destination = snapshotPeerRecord(
-                    binding.participants + entry.destination_participant);
-                entry_valid = participantMetadataValid(
-                                  binding,
-                                  source,
-                                  entry.source_participant) &&
-                    participantMetadataValid(
-                        binding,
-                        destination,
-                        entry.destination_participant);
-            }
+                entry_valid = targetGroup(binding, entry.source_target) &&
+                    targetGroup(binding, entry.destination_target);
             if (ordinal != 0u)
             {
                 const auto previous = snapshotPeerRecord(
@@ -4036,14 +3576,13 @@ namespace llaminar2::moe_overlay_controller_device
                     publication.runtime_layers, entry.layer);
                 entry_valid = runtime->banks[published_bank]
                                   .overlay_route_participant[entry.expert] ==
-                    static_cast<std::int32_t>(entry.source_participant);
+                    entry.source_target.word();
             }
-            if (entry_valid &&
-                entry.destination_participant == binding.participant_id &&
-                !runtimeArrivalReady(
-                    preparedArrival(publication, ordinal), entry.expert))
+            if (entry_valid)
             {
-                ++missing;
+                MoEOverlayRuntimeCandidateRow<RuntimeExpertDescriptorView> prepared_row;
+                if (!candidateRow(launch, entry, prepared_row))
+                    ++missing;
             }
             if (!entry_valid)
                 ++invalid;
@@ -4205,6 +3744,7 @@ namespace llaminar2::moe_overlay_controller_device
             __syncthreads();
         }
 
+        std::uint32_t apply_invalid = 0;
         // Commands are conflict-free, so the complete movement wave can update
         // independent expert slots in parallel without atomics or serialization.
         for (std::uint32_t ordinal = threadIdx.x;
@@ -4213,59 +3753,34 @@ namespace llaminar2::moe_overlay_controller_device
         {
             const auto entry = snapshotPeerRecord(
                 binding.command_entries + ordinal);
-            const auto destination = snapshotPeerRecord(
-                binding.participants + entry.destination_participant);
-            auto *runtime = runtimeLayer(
-                publication.runtime_layers, entry.layer);
-            auto &candidate = runtime->banks[candidate_bank];
-            auto &descriptor = candidate.experts[entry.expert];
-
-            descriptor = RuntimeExpertDescriptorView{};
-            descriptor.logical_expert_id =
-                static_cast<std::int32_t>(entry.expert);
-            // Zero-initialization would make slot zero look meaningful on a
-            // non-owning participant. Keep every metadata-only or external
-            // descriptor explicitly non-executable until the exact transfer
-            // destination installs its prepared pointer-bearing triple.
-            descriptor.owner_participant = -1;
-            descriptor.local_slot = -1;
-            candidate.overlay_route_participant[entry.expert] =
-                static_cast<std::int32_t>(entry.destination_participant);
-            candidate.local_compute_mask[entry.expert] = 0u;
-            candidate.replica_role[entry.expert] = kRuntimeReplicaRoleNone;
-            candidate.resident_participant_mask[entry.expert] = 0u;
-
-            if (destination.group_id == binding.group_id)
-            {
-                const std::uint32_t local_destination =
-                    destination.domain_participant_index;
-                descriptor.owner_participant =
-                    static_cast<std::int32_t>(local_destination);
-                candidate.resident_participant_mask[entry.expert] =
-                    1u << local_destination;
-                if (entry.destination_participant == binding.participant_id)
-                {
-                    descriptor = preparedArrival(publication, ordinal);
-                    descriptor.logical_expert_id =
-                        static_cast<std::int32_t>(entry.expert);
-                    descriptor.owner_participant =
-                        static_cast<std::int32_t>(local_destination);
-                    descriptor.flags =
-                        (descriptor.flags & kRuntimeExpertFlagTransferSlot) |
-                        kRuntimeExpertFlagValid |
-                        kRuntimeExpertFlagResident |
-                        kRuntimeExpertFlagPreferredOwner |
-                        kRuntimeExpertFlagLocalCompute;
-                    candidate.local_compute_mask[entry.expert] = 1u;
-                    candidate.replica_role[entry.expert] =
-                        kRuntimeReplicaRolePrimary;
-                }
-            }
+            MoEOverlayRuntimeCandidateRow<RuntimeExpertDescriptorView> row;
+            const bool lowered = candidateRow(launch, entry, row);
+            if (!lowered)
+                ++apply_invalid;
             else
             {
-                descriptor.owner_participant = -1;
-                descriptor.local_slot = -1;
+                auto *runtime = runtimeLayer(publication.runtime_layers, entry.layer);
+                auto &candidate = runtime->banks[candidate_bank];
+                candidate.experts[entry.expert] = row.descriptor;
+                candidate.overlay_route_participant[entry.expert] = row.route;
+                candidate.local_compute_mask[entry.expert] = row.local_compute;
+                candidate.replica_role[entry.expert] = row.replica_role;
+                candidate.resident_participant_mask[entry.expert] = row.resident_mask;
             }
+        }
+        invalid_parts[threadIdx.x] = apply_invalid;
+        __syncthreads();
+        for (std::uint32_t stride = blockDim.x / 2u; stride; stride >>= 1u)
+        {
+            if (threadIdx.x < stride)
+                invalid_parts[threadIdx.x] += invalid_parts[threadIdx.x + stride];
+            __syncthreads();
+        }
+        if (invalid_parts[0])
+        {
+            if (threadIdx.x == 0)
+                failParticipant(binding, MoEOverlayDeviceControllerError::InvalidState);
+            return; // Uniform block exit: no candidate epoch can be published.
         }
         __threadfence();
         __syncthreads();
@@ -4812,6 +4327,43 @@ namespace llaminar2::moe_overlay_controller_device
                 command.base_epoch,
                 &retiring_bank))
         {
+            // Finite ownership may defer this exact reclamation, but only
+            // actual captured child terminals may extend its no-progress
+            // deadline. The host never reads a selector or edits this receipt.
+            const auto *control = readiness.epoch_control;
+            const auto *parent = control ? control->finite_parent : nullptr;
+            if (parent && parent->control == control &&
+                parent->version == kDeviceMoEOverlayEpochParentVersion)
+            {
+                const auto state = loadLocalEpochWord(&parent->state);
+                const bool armed = state == static_cast<std::uint32_t>(
+                    DeviceMoEOverlayEpochParentState::Armed);
+                const bool active = state == static_cast<std::uint32_t>(
+                    DeviceMoEOverlayEpochParentState::Active);
+                bool retains_base = active &&
+                    loadLocalEpochWord(&parent->ticket.epoch) == command.base_epoch;
+                // An unreached zero-work peer still owns its original Arm
+                // guard. Authenticate the actual Retiring bank, not a guessed
+                // selected epoch or a host copy of the admission selector.
+                if (armed)
+                    for (std::uint32_t bank = 0u;
+                         bank < kDeviceMoEOverlayEpochBankCount; ++bank)
+                        retains_base = retains_base ||
+                            (loadLocalEpochWord(&control->bank_epochs[bank]) == command.base_epoch &&
+                             loadLocalEpochWord(&control->bank_states[bank]) ==
+                                 static_cast<std::uint32_t>(DeviceMoEOverlayEpochBankState::Retiring));
+                const auto generation = loadLocalEpochWord(&parent->generation);
+                const auto progress = loadLocalEpochWord(&parent->progress);
+                if (retains_base && generation != 0u && progress != 0u)
+                {
+                    auto *record = binding.local_participant_record;
+                    storeSystemRelease(&record->finite_parent_generation, generation);
+                    storeSystemRelease(&record->finite_parent_progress, progress);
+                    __threadfence_system();
+                    storeSystemRelease(&record->finite_deferred_transaction,
+                                       command.transaction_id);
+                }
+            }
             return;
         }
         __threadfence_system();
@@ -5368,7 +4920,6 @@ namespace llaminar2::moe_overlay_controller_device
         launch.action = Action;
         __shared__ std::uint32_t launch_valid;
         __shared__ std::uint32_t runtime_noop;
-        __shared__ DynamicPolicyScratch dynamic_policy_scratch;
         if (threadIdx.x == 0u)
         {
             launch_valid =
@@ -5410,6 +4961,11 @@ namespace llaminar2::moe_overlay_controller_device
                 raw(launch.action));
         }
 
+        if (launch.action == MoEOverlayDeviceControllerAction::CollectRuntimeSnapshot)
+        {
+            collectRuntimeSnapshot(launch);
+            return;
+        }
         if (launch.action ==
             MoEOverlayDeviceControllerAction::PublishParticipantSnapshot)
         {
@@ -5435,11 +4991,11 @@ namespace llaminar2::moe_overlay_controller_device
                 authorStaticPolicy(launch);
             return;
         }
-        if (launch.action ==
+        if constexpr (Action ==
             MoEOverlayDeviceControllerAction::AuthorDynamicPolicy)
         {
-            if (threadIdx.x == 0u)
-                authorDynamicPolicy(launch, dynamic_policy_scratch);
+            DynamicPolicyScratch scratch(launch.policy_workspace);
+            authorDynamicPolicy(launch, scratch);
             return;
         }
         if (launch.action == MoEOverlayDeviceControllerAction::
@@ -5447,8 +5003,8 @@ namespace llaminar2::moe_overlay_controller_device
         {
             if (threadIdx.x == 0u)
             {
-                authorPreparedContextRestore(
-                    launch, dynamic_policy_scratch);
+                DynamicPolicyScratch scratch(launch.policy_workspace);
+                authorPreparedContextRestore(launch, scratch);
             }
             return;
         }
@@ -5581,6 +5137,7 @@ namespace llaminar2::moe_overlay_controller_device
             awaitRuntimeRetirement(launch);
             break;
         case MoEOverlayDeviceControllerAction::Invalid:
+        case MoEOverlayDeviceControllerAction::CollectRuntimeSnapshot:
         case MoEOverlayDeviceControllerAction::PublishParticipantSnapshot:
         case MoEOverlayDeviceControllerAction::PublishGroupSnapshot:
             failLeader(

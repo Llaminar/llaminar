@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 
 #include "../../common/MoEOverlayActivationPacketDevice.inl"
+#include "../../common/MoEOverlayNativeInvocationDevice.inl"
 #include "../../common/MoEOverlayNodeLocalRouteExchangeDevice.inl"
 
 #include <algorithm>
@@ -27,7 +28,8 @@ namespace
      * to hide that latency; ordinary packet kernels retain the smaller block
      * because their element grid already supplies the required concurrency.
      */
-    constexpr unsigned int kSingleRowThreads = 512u;
+    constexpr unsigned int kSingleRowThreads =
+        llaminar2::moe_activation_packet_device::kSingleRowDispatchThreads;
     /** Bounded route-slot blocks; each block walks additional slots grid-stride. */
     constexpr unsigned int kSparseRoutePayloadBlocks = 256u;
 
@@ -74,14 +76,14 @@ extern "C" bool hipMoEOverlayActivationPackDispatch(
     if (launch->hidden_payload_layout ==
         llaminar2::MoEOverlayActivationHiddenPayloadLayout::CompactRows)
     {
-        const std::size_t hidden_elements =
-            static_cast<std::size_t>(launch->physical_rows) *
-            static_cast<std::size_t>(launch->packet.d_model);
         hipLaunchKernelGGL(
             llaminar2::moe_activation_packet_device::packDispatchHiddenKernel,
-            dim3(blocksFor(hidden_elements)), dim3(kThreads), 0u, hip_stream,
-            *launch);
+            dim3(static_cast<unsigned int>(launch->physical_rows)),
+            dim3(kThreads), 0u, hip_stream, *launch);
     }
+    if (launch->shared_row_writer)
+        hipLaunchKernelGGL(llaminar2::moe_activation_packet_device::packSharedDispatchUnionKernel,
+            dim3(launch->physical_rows),dim3(kThreads),0u,hip_stream,*launch);
     return launchAccepted();
 }
 
@@ -99,16 +101,15 @@ extern "C" bool hipMoEOverlayActivationConsumeDispatch(
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::validateDispatchKernel,
         dim3(1u), dim3(kThreads), 0u, hip_stream, *launch);
-    const std::size_t hidden_elements =
-        static_cast<std::size_t>(launch->physical_rows) *
-        static_cast<std::size_t>(launch->packet.d_model);
     const std::size_t route_elements =
         static_cast<std::size_t>(launch->physical_rows) *
         static_cast<std::size_t>(launch->packet.top_k);
-    const std::size_t elements = std::max(hidden_elements, route_elements);
+    const unsigned int dispatch_blocks = std::max(
+        static_cast<unsigned int>(launch->physical_rows),
+        blocksFor(route_elements));
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::materializeMappedDispatchKernel,
-        dim3(blocksFor(elements)), dim3(kThreads), 0u, hip_stream, *launch);
+        dim3(dispatch_blocks), dim3(kThreads), 0u, hip_stream, *launch);
     return launchAccepted();
 }
 
@@ -126,13 +127,12 @@ extern "C" bool hipMoEOverlayActivationPackReturn(
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::packReturnMetadataKernel,
         dim3(1u), dim3(kThreads), 0u, hip_stream, *launch);
-    const std::size_t output_elements =
-        static_cast<std::size_t>(launch->physical_rows) *
-        static_cast<std::size_t>(launch->dispatch.top_k) *
-        static_cast<std::size_t>(launch->returned.d_model);
+    // Each block owns a route, amortizing mapped metadata across its width.
+    const auto payload_blocks = static_cast<unsigned int>(std::min<std::size_t>(
+        kSparseRoutePayloadBlocks, launch->returned.route_slot_capacity));
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::packMappedReturnPayloadKernel,
-        dim3(blocksFor(output_elements)), dim3(kThreads), 0u, hip_stream,
+        dim3(payload_blocks), dim3(kThreads), 0u, hip_stream,
         *launch);
     return launchAccepted();
 }
@@ -151,13 +151,12 @@ extern "C" bool hipMoEOverlayActivationConsumeReturn(
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::validateReturnKernel,
         dim3(1u), dim3(kThreads), 0u, hip_stream, *launch);
-    const std::size_t output_elements =
-        static_cast<std::size_t>(launch->physical_rows) *
-        static_cast<std::size_t>(launch->dispatch.top_k) *
-        static_cast<std::size_t>(launch->returned.d_model);
+    // One block owns a row; payload width no longer multiplies the grid.
+    const unsigned int payload_blocks = static_cast<unsigned int>(std::min<std::size_t>(
+        kSparseRoutePayloadBlocks, launch->returned.route_slot_capacity));
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::materializeMappedCanonicalReturnKernel,
-        dim3(blocksFor(output_elements)), dim3(kThreads), 0u, hip_stream,
+        dim3(payload_blocks), dim3(kThreads), 0u, hip_stream,
         *launch);
     return launchAccepted();
 }
@@ -179,16 +178,26 @@ extern "C" bool hipMoEOverlayConsumeCanonicalRouteTicket(
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::awaitCanonicalRouteTicketKernel,
         dim3(1u), dim3(1u), 0u, hip_stream, *launch);
-    hipLaunchKernelGGL(
-        llaminar2::moe_activation_packet_device::
-            materializeCanonicalRouteTicketKernel,
-        dim3(blocks), dim3(kThreads), 0u, hip_stream, *launch);
-    /* A separate one-thread node cannot race the materialization blocks. Its
-     * exact-stream release is the sole authority permitting host payload reuse. */
+    if (!launch->metadataOnly() && launch->route_capacity <= 32u)
+    {
+        hipLaunchKernelGGL(
+            llaminar2::moe_activation_packet_device::
+                materializeAndAcknowledgeSingleRowCanonicalRouteTicketKernel,
+            dim3(1u), dim3(512u), 0u, hip_stream, *launch);
+        return launchAccepted();
+    }
+    if (!launch->metadataOnly())
+    {
+        hipLaunchKernelGGL(
+            llaminar2::moe_activation_packet_device::
+                materializeCanonicalRouteTicketKernel,
+            dim3(blocks), dim3(kThreads), 0u, hip_stream, *launch);
+    }
+    /* A separate wavefront-coalesced node cannot race multi-row materialization blocks. */
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::
             acknowledgeCanonicalRouteTicketKernel,
-        dim3(1u), dim3(1u), 0u, hip_stream, *launch);
+        dim3(1u), dim3(64u), 0u, hip_stream, *launch);
     return launchAccepted();
 }
 
@@ -271,10 +280,15 @@ extern "C" bool hipMoEOverlayActivationPackSingleRowDispatchBatch(
         return false;
     }
     const auto hip_stream = reinterpret_cast<hipStream_t>(stream);
+    const unsigned int blocks =
+        (launch->shared_hidden_rows_fp32 != nullptr &&
+         launch->lane_count > 1u && launch->lane_count <= 32u)
+            ? 1u
+            : launch->lane_count;
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::
             packSingleRowDispatchBatchKernel,
-        dim3(launch->lane_count), dim3(kSingleRowThreads), 0u, hip_stream,
+        dim3(blocks), dim3(kSingleRowThreads), 0u, hip_stream,
         *launch);
     return launchAccepted();
 }
@@ -290,19 +304,13 @@ extern "C" bool hipMoEOverlayActivationConsumeSingleRowReturnBatch(
         return false;
     }
     const auto hip_stream = reinterpret_cast<hipStream_t>(stream);
+    // Single-row canonical materialization is fused into each lane's wait/validate
+    // block so fast followers copy over PCIe while slower followers still run.
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::
             validateSingleRowReturnBatchKernel,
         dim3(launch->lane_count), dim3(kSingleRowThreads), 0u, hip_stream,
         *launch);
-    const std::size_t route_elements =
-        static_cast<std::size_t>(launch->top_k) *
-        static_cast<std::size_t>(launch->d_model);
-    hipLaunchKernelGGL(
-        llaminar2::moe_activation_packet_device::
-            materializeSingleRowCanonicalReturnBatchKernel,
-        dim3(blocksFor(route_elements), launch->lane_count, 1u),
-        dim3(kThreads), 0u, hip_stream, *launch);
     return launchAccepted();
 }
 
@@ -321,15 +329,14 @@ extern "C" bool hipMoEOverlayActivationConsumeMultiRowReturnBatch(
         llaminar2::moe_activation_packet_device::
             validateMultiRowReturnBatchKernel,
         dim3(launch->lane_count), dim3(kThreads), 0u, hip_stream, *launch);
-    const std::size_t output_elements =
+    const std::size_t route_capacity =
         static_cast<std::size_t>(launch->physical_rows) *
-        static_cast<std::size_t>(launch->top_k) *
-        static_cast<std::size_t>(launch->d_model);
+        static_cast<std::size_t>(launch->top_k);
     // Each lane copies its compact live entries with unique writers. Bound
     // the grid independently of capacity so sparse lanes do not schedule
     // thousands of idle workgroups; the shared loop covers every grid stride.
-    const unsigned int payload_blocks = std::min(
-        kSparseRoutePayloadBlocks, blocksFor(output_elements));
+    const unsigned int payload_blocks = static_cast<unsigned int>(std::min<std::size_t>(
+        kSparseRoutePayloadBlocks, route_capacity));
     hipLaunchKernelGGL(
         llaminar2::moe_activation_packet_device::
             materializeMultiRowCanonicalReturnBatchKernel,
@@ -350,9 +357,16 @@ extern "C" bool hipMoEOverlayPublishNodeLocalCanonicalRoutes(
         return false;
     }
     const auto hip_stream = reinterpret_cast<hipStream_t>(stream);
+    if (launch->live_route_slots <= 32u)
+    {
+        hipLaunchKernelGGL(
+            llaminar2::moe_node_local_route_device::publishSingleRowSparseRouteKernel,
+            dim3(1u), dim3(512u), 0u, hip_stream, *launch);
+        return launchAccepted();
+    }
     hipLaunchKernelGGL(
         llaminar2::moe_node_local_route_device::beginRoutePublishKernel,
-        dim3(1u), dim3(1u), 0u, hip_stream, *launch);
+        dim3(1u), dim3(64u), 0u, hip_stream, *launch);
     const unsigned int payload_blocks = std::min(
         kSparseRoutePayloadBlocks,
         static_cast<unsigned int>(launch->live_route_slots));
@@ -361,7 +375,7 @@ extern "C" bool hipMoEOverlayPublishNodeLocalCanonicalRoutes(
         dim3(payload_blocks), dim3(kThreads), 0u, hip_stream, *launch);
     hipLaunchKernelGGL(
         llaminar2::moe_node_local_route_device::finishRoutePublishKernel,
-        dim3(1u), dim3(1u), 0u, hip_stream, *launch);
+        dim3(1u), dim3(64u), 0u, hip_stream, *launch);
     return launchAccepted();
 }
 
@@ -378,7 +392,7 @@ extern "C" bool hipMoEOverlayAcquireNodeLocalCanonicalRoutes(
     const auto hip_stream = reinterpret_cast<hipStream_t>(stream);
     hipLaunchKernelGGL(
         llaminar2::moe_node_local_route_device::beginRouteConsumeKernel,
-        dim3(1u), dim3(1u), 0u, hip_stream, *launch);
+        dim3(1u), dim3(64u), 0u, hip_stream, *launch);
     return launchAccepted();
 }
 
@@ -421,8 +435,13 @@ extern "C" bool hipMoEOverlayFoldNodeLocalCanonicalRoutes(
     hipLaunchKernelGGL(
         llaminar2::moe_node_local_route_device::validateSparseRouteSlotsKernel,
         dim3(blocksFor(route_slots)), dim3(kThreads), 0u, hip_stream, *launch);
+    const bool use_vec4_fixed =
+        launch->payload_precision ==
+            llaminar2::MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16 &&
+        launch->ownership != llaminar2::MoENodeLocalRouteOwnership::ContinuationCohort &&
+        launch->top_k <= 32u && ((launch->d_model & 3u) == 0u);
     const dim3 fold_grid(
-        blocksFor(static_cast<std::size_t>(launch->d_model)),
+        blocksFor(static_cast<std::size_t>(use_vec4_fixed ? (launch->d_model >> 2u) : launch->d_model)),
         launch->physical_rows);
     hipLaunchKernelGGL(
         llaminar2::moe_node_local_route_device::foldSparseCanonicalRoutesKernel,
@@ -430,6 +449,27 @@ extern "C" bool hipMoEOverlayFoldNodeLocalCanonicalRoutes(
     hipLaunchKernelGGL(
         llaminar2::moe_node_local_route_device::finishRouteConsumeKernel,
         dim3(launch->peer_count), dim3(1u), 0u, hip_stream, *launch);
+    return launchAccepted();
+}
+
+extern "C" bool hipMoEOverlayConsumeSingleRowNodeLocalCanonicalRoutes(
+    const llaminar2::MoENodeLocalRouteConsumeLaunch *launch,
+    int device_ordinal,
+    void *stream)
+{
+    if (!launch || !launch->valid() || launch->physical_rows != 1u ||
+        launch->top_k > 32u || launch->peer_count > 8u ||
+        !selectLaunchContext(device_ordinal, stream))
+    {
+        return false;
+    }
+    const auto hip_stream = reinterpret_cast<hipStream_t>(stream);
+    const unsigned vecs = (launch->d_model + 3u) / 4u;
+    const unsigned rounded = ((vecs + 63u) / 64u) * 64u;
+    const unsigned threads = rounded < 256u ? 256u : (rounded > 1024u ? 1024u : rounded);
+    hipLaunchKernelGGL(
+        llaminar2::moe_node_local_route_device::consumeSingleRowSparseRoutesKernel,
+        dim3(1u), dim3(threads), 0u, hip_stream, *launch);
     return launchAccepted();
 }
 
@@ -498,5 +538,82 @@ extern "C" bool hipMoEOverlayFinishNodeLocalDensePublicationConsume(
     hipLaunchKernelGGL(
         llaminar2::moe_node_local_route_device::finishDensePublicationConsumeKernel,
         dim3(1u), dim3(1u), 0u, hip_stream, *launch);
+    return launchAccepted();
+}
+
+
+/** @brief Submit the original-slot begin without a host state observation. */
+extern "C" bool hipMoEOverlayOriginalNativeBegin(
+    const llaminar2::MoEOverlayOriginalNativeBeginLaunch *launch,
+    int device_ordinal,
+    void *stream)
+{
+    if (!launch || !launch->valid() ||
+        reinterpret_cast<std::uintptr_t>(stream) <= 2u ||
+        !selectLaunchContext(device_ordinal, stream))
+    {
+        return false;
+    }
+    hipLaunchKernelGGL(
+        (llaminar2::moe_activation_packet_device::beginOriginalNativeInvocationKernel),
+        dim3(1u), dim3(64u), 0u,
+        reinterpret_cast<hipStream_t>(stream), *launch);
+    return launchAccepted();
+}
+
+/** @brief Submit the original-slot retire without a host state observation. */
+extern "C" bool hipMoEOverlayOriginalNativeRetire(
+    const llaminar2::MoEOverlayOriginalNativeRetireLaunch *launch,
+    int device_ordinal,
+    void *stream)
+{
+    if (!launch || !launch->valid() ||
+        reinterpret_cast<std::uintptr_t>(stream) <= 2u ||
+        !selectLaunchContext(device_ordinal, stream))
+    {
+        return false;
+    }
+    hipLaunchKernelGGL(
+        (llaminar2::moe_activation_packet_device::retireOriginalNativeInvocationKernel),
+        dim3(1u), dim3(1u), 0u,
+        reinterpret_cast<hipStream_t>(stream), *launch);
+    return launchAccepted();
+}
+
+/** @brief Submit the original-slot retiresinglerowbatch without a host state observation. */
+extern "C" bool hipMoEOverlayOriginalNativeRetireSingleRowBatch(
+    const llaminar2::MoEOverlayActivationSingleRowReturnBatchLaunch *launch,
+    int device_ordinal,
+    void *stream)
+{
+    if (!launch || !launch->valid() ||
+        reinterpret_cast<std::uintptr_t>(stream) <= 2u ||
+        !selectLaunchContext(device_ordinal, stream))
+    {
+        return false;
+    }
+    hipLaunchKernelGGL(
+        (llaminar2::moe_activation_packet_device::retireOriginalNativeInvocationBatchKernel<llaminar2::MoEOverlayActivationSingleRowReturnBatchLaunch>),
+        dim3(launch->lane_count), dim3(1u), 0u,
+        reinterpret_cast<hipStream_t>(stream), *launch);
+    return launchAccepted();
+}
+
+/** @brief Submit the original-slot retiremultirowbatch without a host state observation. */
+extern "C" bool hipMoEOverlayOriginalNativeRetireMultiRowBatch(
+    const llaminar2::MoEOverlayActivationMultiRowReturnBatchLaunch *launch,
+    int device_ordinal,
+    void *stream)
+{
+    if (!launch || !launch->valid() ||
+        reinterpret_cast<std::uintptr_t>(stream) <= 2u ||
+        !selectLaunchContext(device_ordinal, stream))
+    {
+        return false;
+    }
+    hipLaunchKernelGGL(
+        (llaminar2::moe_activation_packet_device::retireOriginalNativeInvocationBatchKernel<llaminar2::MoEOverlayActivationMultiRowReturnBatchLaunch>),
+        dim3(launch->lane_count), dim3(1u), 0u,
+        reinterpret_cast<hipStream_t>(stream), *launch);
     return launchAccepted();
 }

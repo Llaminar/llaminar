@@ -5,8 +5,13 @@
  *
  * This test sweeps thread counts across various workload sizes to determine
  * optimal parallelization thresholds for Q8_1 RMSNorm.
+ *
+ * The custom entry owns one lexical native GPU lifetime without probing a
+ * device. Native workers/caches retire before process exit and MPI finalization.
  */
 
+#include "backends/GPUDeviceProcessLifetime.h"
+#include "utils/MPISessionOwner.h"
 #include <gtest/gtest.h>
 #include <mpi.h>
 #include <omp.h>
@@ -59,6 +64,9 @@ protected:
         // Prepare data
         std::vector<float> fp32_input(size);
         std::vector<float> gamma(d_model, 1.0f);
+        // The primitive consumes the kernel's Q11 gamma; quantize once outside the timed loop.
+        std::vector<int16_t> gamma_q11(gamma.size());
+        primitives::quantize_rmsnorm_gamma_q11(gamma.data(), gamma_q11.data(), gamma.size());
         std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
         for (auto &v : fp32_input)
             v = dist(rng_);
@@ -80,7 +88,7 @@ protected:
             {
                 // Direct call to primitive with forced parallelization
                 primitives::rmsnorm_q8_1_pure_integer(
-                    input.data(), gamma.data(), output.data(),
+                    input.data(), gamma_q11.data(), output.data(),
                     seq_len, blocks_per_row, 1e-6f,
                     {.allow_parallel = (nthreads > 1)});
             }
@@ -95,7 +103,7 @@ protected:
                 auto start = std::chrono::high_resolution_clock::now();
 
                 primitives::rmsnorm_q8_1_pure_integer(
-                    input.data(), gamma.data(), output.data(),
+                    input.data(), gamma_q11.data(), output.data(),
                     seq_len, blocks_per_row, 1e-6f,
                     {.allow_parallel = (nthreads > 1)});
 
@@ -300,9 +308,14 @@ TEST_F(RMSNormThreadSweep, Qwen32B_Prefill_2048)
 
 int main(int argc, char **argv)
 {
+    if (auto terminal = llaminar2::MPISessionOwner::enterProcess(argc, argv))
+        return *terminal;
+    llaminar2::GPUDeviceProcessLifetime gpu_process_lifetime;
+
     ::testing::InitGoogleTest(&argc, argv);
     MPI_Init(&argc, &argv);
     int result = RUN_ALL_TESTS();
+    llaminar2::GPUDeviceProcessLifetime::retireActive();
     MPI_Finalize();
     return result;
 }

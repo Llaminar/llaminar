@@ -2,8 +2,8 @@
  * @file Test__CUDAIQ4PackedLookup.cu
  * @brief Captured IQ4 lookup and packed-operand bytes against a scalar oracle.
  *
- * IQ4_NL and IQ4_XS use the same physical codebook after preparation. This
- * focused test exercises their actual shared word and vector helpers, not a
+ * IQ4_NL physical4 and IQ4_XS physical24 share only the integer LUT decoder.
+ * This focused physical4 control exercises the shared word/vector helpers, not a
  * second GPU implementation that could drift alongside a projection kernel.
  * Every sixteen-bit selector occurs in both half-word positions, surrounded
  * by complementary or mixed codes. The host oracle indexes sixteen signed
@@ -11,7 +11,7 @@
  * No performance threshold belongs in this model-free integration gate.
  */
 #include <gtest/gtest.h>
-#include "kernels/cuda/gemm/CUDANativeVNNIDecodeCommon.cuh"
+#include "kernels/cuda/gemm/CUDANativeQuantisedDecodeCommon.cuh"
 
 #include <array>
 #include <cstring>
@@ -77,7 +77,7 @@ __global__ void decode(const uint4 *input, uint32_t *output, unsigned count)
     if (index >= count) return;
     int32_t groups[8];
     if constexpr (Surface == LookupSurface::Vector)
-        llaminar2::cuda_native_vnni::decode_groups_vec<4>(
+        llaminar2::cuda_native_quantised::decode_groups_vec<4>(
             reinterpret_cast<const uint8_t *>(input + index), groups);
     else
     {
@@ -87,7 +87,7 @@ __global__ void decode(const uint4 *input, uint32_t *output, unsigned count)
         for (int word = 0; word < 4; ++word)
         {
             uint32_t low, high;
-            llaminar2::cuda_native_vnni::iq4nl_decode_word(words[word], low, high);
+            llaminar2::cuda_native_quantised::iq4nl_decode_word(words[word], low, high);
             groups[word] = static_cast<int32_t>(low);
             groups[word + 4] = static_cast<int32_t>(high);
         }

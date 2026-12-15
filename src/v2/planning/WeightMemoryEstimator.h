@@ -7,17 +7,35 @@
  * only; PhysicalMemoryAuthority remains the sole admission and allocation ledger.
  */
 #pragma once
+#include "memory/CPUStorageRoot.h"
 #include "backends/DeviceId.h"
 #include "config/TensorParallelConfig.h"
+#include "config/GDNProjectionArithmeticPolicy.h"
+#include "config/MoERouterArithmeticPolicy.h"
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 namespace llaminar2
 {
 
     struct ModelMemoryProfile;
+    class PreparedWeightPhysicalUses;
+    enum class PreparedWeightUseIntent;
+    class MoEExpertProjectionOwnership;
+    class PlanningTensorIndex;
+    /** @brief Complete source/arithmetic inputs consumed by canonical weight quoting. */
+    struct PlanningWeightSourcePolicy {
+        std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
+        GDNProjectionArithmetic gdn_projection_arithmetic;
+        MoERouterArithmetic moe_router_arithmetic;
+        /** @return Current original arithmetic selectors, captured once per quote boundary. */
+        static PlanningWeightSourcePolicy current();
+        bool operator==(const PlanningWeightSourcePolicy &) const = default;
+    };
 
     /**
      * @brief Global weight uses retained beside a participant's layer interval.
@@ -39,6 +57,44 @@ namespace llaminar2
     };
 
     /**
+     * @brief Query the canonical global component scope shared by weight and workspace BOMs.
+     * @param scope Exact graph-owned global source uses, independent of retained verifier rows.
+     * @return Whether this component set owns an embedding lookup representation.
+     * @throws std::invalid_argument For an invalid scope.
+     */
+    [[nodiscard]] inline bool weightScopeOwnsEmbedding(WeightComponentScope scope)
+    {
+        switch (scope)
+        {
+        case WeightComponentScope::EmbeddingAndTerminal:
+        case WeightComponentScope::Embedding: return true;
+        case WeightComponentScope::Terminal:
+        case WeightComponentScope::Intermediate:
+        case WeightComponentScope::LayersOnly: return false;
+        }
+        throw std::invalid_argument("Weight component scope is invalid");
+    }
+
+    /**
+     * @brief Query whether the declared component set owns terminal model operands.
+     * @param scope Exact graph-owned global source uses, shared with weight materialization.
+     * @return Whether the terminal transformation and vocabulary projection execute locally.
+     * @throws std::invalid_argument For an invalid scope.
+     */
+    [[nodiscard]] inline bool weightScopeOwnsTerminal(WeightComponentScope scope)
+    {
+        switch (scope)
+        {
+        case WeightComponentScope::EmbeddingAndTerminal:
+        case WeightComponentScope::Terminal: return true;
+        case WeightComponentScope::Embedding:
+        case WeightComponentScope::Intermediate:
+        case WeightComponentScope::LayersOnly: return false;
+        }
+        throw std::invalid_argument("Weight component scope is invalid");
+    }
+
+    /**
      * @brief Typed device-residency contract used by preflight weight sizing.
      *
      * A conventional graph owns every tensor selected by its PP/TP interval.
@@ -47,6 +103,9 @@ namespace llaminar2
      * a precise routed-expert subset (an auxiliary participant).  Encoding that
      * distinction here keeps memory admission aligned with the immutable
      * expert owner map instead of applying an after-the-fact byte discount.
+     * An explicit projection contract further resolves those owner counts into
+     * movable gate/up residents and fixed down-output shards. It does not alter
+     * owner counts or establish a second live placement map.
      */
     class DeviceWeightResidency
     {
@@ -82,6 +141,22 @@ namespace llaminar2
             int model_expert_count,
             std::vector<int> selected_by_layer);
 
+        /**
+         * @brief Bind the same immutable projection contract used by weight preparation.
+         * @param ownership Exact source/domain geometry, not a byte discount.
+         * @return A selected-residency value whose counts name gate/up owners.
+         * @throws std::invalid_argument for full-model or mismatched expert inventory.
+         *
+         * This describes BOM inputs only; it neither grants capacity nor enables
+         * a serving mode. Fixed down slices remain resident even at zero owners.
+         */
+        [[nodiscard]] DeviceWeightResidency withProjectionOwnership(
+            const MoEExpertProjectionOwnership &ownership) const;
+
+        /** @return Explicit projection geometry, or null for ordinary whole experts. */
+        [[nodiscard]] const MoEExpertProjectionOwnership *projectionOwnership() const noexcept
+        { return projection_ownership_.get(); }
+
         /** @return Residency kind. */
         [[nodiscard]] Kind kind() const noexcept { return kind_; }
         /** @return Whether non-routed dense/shared/global weights are resident. */
@@ -91,7 +166,10 @@ namespace llaminar2
         /** @return Model-wide routed expert count used as the slice denominator. */
         [[nodiscard]] int modelExpertCount() const noexcept { return model_expert_count_; }
         /**
-         * @brief Return the selected routed-expert count for one model layer.
+         * @brief Return the selected owner count for one model layer.
+         *
+         * With projection ownership attached, this counts gate/up owners, not
+         * fixed down slices. Per-projection sizing must use WeightShardGeometry.
          * @throws std::out_of_range when the owner map omits the layer.
          */
         [[nodiscard]] int selectedRoutedExpertsForLayer(int layer) const;
@@ -108,6 +186,7 @@ namespace llaminar2
         Kind kind_ = Kind::FullModel;
         int model_expert_count_ = 0;
         std::vector<int> selected_by_layer_;
+        std::shared_ptr<const MoEExpertProjectionOwnership> projection_ownership_;
     };
 
     /** @brief Immutable-at-publication byte totals, never a live allocation ledger. */
@@ -148,6 +227,7 @@ namespace llaminar2
          *        the production topology has one.
          * @param components Global lookup/projection uses actually materialized
          *        by this participant; independent of source aliases and layers.
+         * @param native_source_placement Original CPU loader/participant allocation policy; metadata-only calls explicitly default local.
          * @return Native-source and prepared-device byte inventory.
          */
         static WeightEstimate estimate(
@@ -160,8 +240,34 @@ namespace llaminar2
             const DeviceWeightResidency &residency = {},
             const std::optional<DeviceShardingAssignment>
                 &tensor_parallel_assignment = std::nullopt,
-            WeightComponentScope components = WeightComponentScope::EmbeddingAndTerminal
+            WeightComponentScope components = WeightComponentScope::EmbeddingAndTerminal,
+            CPUStoragePlacement native_source_placement = CPUStoragePlacement::local(),
+            PlanningWeightSourcePolicy source_policy = PlanningWeightSourcePolicy::current()
         );
+
+        /**
+         * @brief Price creators while retaining exact typed aliases in one model/device scope.
+         * @param uses Original-profile/device-bound logical-to-physical compiler.
+         * @param intent Primary creator publication or subsequent alias-or-create use.
+         * @param profile Same immutable original model inventory bound to uses.
+         * @param device Same exact participant bound to uses.
+         * @param shard_index This use's local TP coordinate.
+         * @param total_shards This use's TP degree (one for a full replica).
+         * @param first_layer First included layer.
+         * @param last_layer Last included layer, or -1 for all.
+         * @param residency Actual full/continuation/expert-only residency.
+         * @param tensor_parallel_assignment Actual local TP assignment when present.
+         * @param components Exact global component uses.
+         * @param native_source_placement Same original CPU placement used by the actual final root allocator.
+         * @param source_policy Original immutable source index and both explicit arithmetic selectors.
+         * @return Canonical byte inventory of required creators; aliases add no physical bytes.
+         */
+        static WeightEstimate estimatePhysical(PreparedWeightPhysicalUses &uses, PreparedWeightUseIntent intent,
+            const ModelMemoryProfile &profile, DeviceId device, int shard_index, int total_shards,
+            int first_layer, int last_layer, const DeviceWeightResidency &residency,
+            const std::optional<DeviceShardingAssignment> &tensor_parallel_assignment,
+            WeightComponentScope components, CPUStoragePlacement native_source_placement = CPUStoragePlacement::local(),
+            PlanningWeightSourcePolicy source_policy = PlanningWeightSourcePolicy::current());
 
         /// Bytes per weight element for native (GGUF on-disk) format.
         static float getNativeBytesPerWeight(const std::string &quant_type);
@@ -174,6 +280,15 @@ namespace llaminar2
 
         /// Bytes per weight element after CPU VNNI packing.
         static float getCPUPackedBytesPerWeight(const std::string &quant_type);
+
+    private:
+        /** @brief One canonical pricing body shared by logical and physical-use entrypoints. */
+        static WeightEstimate estimateImpl(const ModelMemoryProfile &profile, DeviceId device,
+            int shard_index, int total_shards, int first_layer, int last_layer,
+            const DeviceWeightResidency &residency,
+            const std::optional<DeviceShardingAssignment> &tensor_parallel_assignment,
+            WeightComponentScope components, PreparedWeightPhysicalUses *uses, PreparedWeightUseIntent intent,
+            CPUStoragePlacement native_source_placement,const PlanningWeightSourcePolicy &source_policy);
 
     };
 

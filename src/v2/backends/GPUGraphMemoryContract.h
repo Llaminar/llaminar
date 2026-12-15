@@ -13,17 +13,57 @@
 #pragma once
 
 #include "DeviceId.h"
+#include "PhysicalMemoryBacking.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace llaminar2
 {
+    /**
+     * @brief What a setup-time free-memory delta around instantiation measures.
+     *
+     * On a discrete GPU the delta is this device's pool growth. On an
+     * integrated GPU (shared system memory, e.g. GB10) the device free-memory
+     * query is system-wide: any concurrent host or process allocation lands in
+     * the same delta, so it cannot be attributed to the graph. Callers derive
+     * the scope from the physical-memory authority's backing of the device.
+     */
+    enum class GPUGraphMemoryObservationScope : std::uint8_t
+    {
+        DevicePool,
+        SystemWide,
+    };
+
+    /** @brief Accumulated setup-only pool growth of one graph family, with its scope. */
+    struct GPUGraphMemoryGrowth
+    {
+        std::size_t bytes = 0;
+        GPUGraphMemoryObservationScope scope = GPUGraphMemoryObservationScope::DevicePool;
+
+        /**
+         * @brief Add one executable's observation; any system-wide member makes
+         *        the whole family system-wide.
+         * @throws std::overflow_error When the byte sum overflows.
+         */
+        void add(std::size_t observed, GPUGraphMemoryObservationScope observed_scope)
+        {
+            if (observed > std::numeric_limits<std::size_t>::max() - bytes)
+                throw std::overflow_error("Native graph family growth overflow");
+            bytes += observed;
+            if (observed_scope == GPUGraphMemoryObservationScope::SystemWide)
+                scope = observed_scope;
+        }
+    };
+
     /** @brief Certified physical shape, independent of a graph's semantic role. */
     enum class GPUGraphExecutableClass
     {
         General, ///< Complete forwards, nested parents, and unbounded auxiliaries.
         BoundedFlatHelper, ///< At most 64 flat kernel/copy/memset nodes; no control or child nodes.
+        BoundedMegakernel, ///< At most 512 native nodes (persistent megakernel forwards & 1L sidecars).
     };
 
     /**
@@ -52,6 +92,11 @@ namespace llaminar2
         /** Both backends certify 128 retained 64-node helpers within this unit. */
         static constexpr std::size_t kBoundedFlatHelperReservationBytes =
             2ULL * 1024ULL * 1024ULL;
+        /** Native-node ceiling certified by the persistent megakernel family. */
+        static constexpr std::size_t kBoundedMegakernelMaxNodes = 448u;
+        /** Cold sm_86 CUDA measured exactly 4.00 MiB/graph (2 slabs) across all 32 QFN megakernel graphs (328-411 nodes). */
+        static constexpr std::size_t kCUDABoundedMegakernelReservationBytes =
+            4ULL * 1024ULL * 1024ULL;
 
         /**
          * @brief Validate a typed class and return its bounded-shape obligation.
@@ -63,11 +108,45 @@ namespace llaminar2
             switch (executable_class)
             {
             case GPUGraphExecutableClass::General:
+            case GPUGraphExecutableClass::BoundedMegakernel:
                 return false;
             case GPUGraphExecutableClass::BoundedFlatHelper:
                 return true;
             }
             throw std::invalid_argument("Unknown GPU graph executable memory class");
+        }
+
+        /** @brief Return the capture-enforced native node ceiling, or 0 if unbounded. */
+        [[nodiscard]] static std::size_t maxNodeCountForClass(
+            GPUGraphExecutableClass executable_class)
+        {
+            switch (executable_class)
+            {
+            case GPUGraphExecutableClass::General:
+                return 0u;
+            case GPUGraphExecutableClass::BoundedFlatHelper:
+                return kBoundedFlatHelperMaxNodes;
+            case GPUGraphExecutableClass::BoundedMegakernel:
+                return kBoundedMegakernelMaxNodes;
+            }
+            throw std::invalid_argument("Unknown GPU graph executable memory class");
+        }
+
+        /**
+         * Inclusive conservative host backing per declared General slot.
+         * RetainedParticipantGraphExecutable::generalBOM and its original
+         * factory consume this through the same PMA as the existing device
+         * unit, with ProcessRuntime retention. It is substantial headroom,
+         * not exact SDK attribution or source-hash eligibility. Other graph
+         * owners are unchanged until they explicitly declare this host policy.
+         */
+        static constexpr std::size_t kGeneralHostReservationBytes = 1ULL * 1024ULL * 1024ULL * 1024ULL;
+
+        /** @brief Host allowance for a supported original General slot, independent of source hashes or observed allocator deltas. */
+        [[nodiscard]] static std::size_t generalHostReservationBytesPerExecutable(DeviceId device)
+        {
+            (void)reservationBytesPerExecutable(device, GPUGraphExecutableClass::General);
+            return kGeneralHostReservationBytes;
         }
 
         /** CUDA driver-pool reservation unit for one retained graph slot. */
@@ -96,6 +175,10 @@ namespace llaminar2
                     "Native graph memory contracts require a CUDA or ROCm device");
             if (bounded)
                 return kBoundedFlatHelperReservationBytes;
+            if (executable_class == GPUGraphExecutableClass::BoundedMegakernel)
+                return device.is_cuda()
+                    ? kCUDABoundedMegakernelReservationBytes
+                    : kROCmExecutableReservationBytes;
             if (device.is_cuda())
                 return kCUDAExecutableReservationBytes;
             if (device.is_rocm())
@@ -116,14 +199,34 @@ namespace llaminar2
          * A caller must not pass a single executable's slot reservation as
          * @p admitted_family_bytes. CUDA may charge a large shared-pool growth
          * event to the first executable and zero to several siblings.
+         *
+         * A system-wide observation (integrated GPU) is not evidence about the
+         * family: it neither certifies nor refutes the admission, which the
+         * physical-memory authority has already committed. Only device-pool
+         * observations are compared.
          */
+        /**
+         * @param backing The device's physical-memory authority backing.
+         * @return SystemWide when device memory is the rank's host pool
+         *         (integrated GPU), so free-memory deltas are not attributable.
+         */
+        [[nodiscard]] static constexpr GPUGraphMemoryObservationScope observationScope(
+            PhysicalMemoryBacking backing) noexcept
+        {
+            return backing == PhysicalMemoryBacking::RankHostPool
+                ? GPUGraphMemoryObservationScope::SystemWide
+                : GPUGraphMemoryObservationScope::DevicePool;
+        }
+
         [[nodiscard]] static bool acceptsFamilyObservation(
             DeviceId device,
-            std::size_t observed_pool_growth_bytes,
+            const GPUGraphMemoryGrowth &observed_pool_growth,
             std::size_t admitted_family_bytes)
         {
             (void)reservationBytesPerExecutable(device);
-            return observed_pool_growth_bytes <= admitted_family_bytes;
+            if (observed_pool_growth.scope == GPUGraphMemoryObservationScope::SystemWide)
+                return true;
+            return observed_pool_growth.bytes <= admitted_family_bytes;
         }
     };
 } // namespace llaminar2

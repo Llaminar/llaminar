@@ -19,9 +19,11 @@
 
 #pragma once
 
+#include "MoEOverlayJointRouteTarget.h"
 #include "MoEOverlayActivationEpochABI.h"
 #include "MoEOverlayActivationPayloadLayout.h"
 #include "DeviceMoEOverlayEpochABI.h"
+#include "MoEOverlayNativeInvocationABI.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -62,8 +64,10 @@ namespace llaminar2
         std::uint64_t published_live_rows = 0u; ///< Published compact rows.
         std::uint64_t published_live_entries = 0u; ///< Published route entries.
         std::uint64_t published_stage_count = 0u; ///< Published descriptors.
-        std::uint64_t live_rows = 0u; ///< Current validated stage row count.
-        std::uint64_t live_entries = 0u; ///< Current validated route count.
+        /** Actual bytes written by the group's sole shared-row publisher. */
+        std::uint64_t published_shared_hidden_bytes = 0u;
+        std::uint32_t live_rows = 0u; ///< Current validated stage row count.
+        std::uint32_t live_entries = 0u; ///< Current validated route count.
         std::uint32_t stage_count = 0u; ///< Immutable retained manifest length.
         std::int32_t physical_rows = 0; ///< Exact captured row geometry.
         std::int32_t last_published_stage = -1; ///< Local publication cursor.
@@ -79,6 +83,12 @@ namespace llaminar2
          */
         MoEOverlayInferenceGraphRole graph_role =
             MoEOverlayInferenceGraphRole::None;
+        /** Same original native slot copied with the generation-authenticated grant. */
+        std::uint32_t original_slot_index = kMoEOverlayActivationOriginalNoSlot;
+        /** Immutable channel cohort target cached at stage-0 admission. */
+        std::int32_t channel_cohort_target = -1;
+        /** Immutable channel return role cached at stage-0 admission. */
+        std::uint32_t channel_return_role = 0u;
     };
 
     /**
@@ -151,6 +161,21 @@ namespace llaminar2
     };
 
     /**
+     * @brief Sentinel value in `MoEOverlayMappedReturnDeviceView::row_wide_flags[row]`
+     *        indicating that a follower folded this compact row's fixed-point contribution
+     *        into another follower peer's return payload (P2P in-switch follower reduction).
+     *
+     * Value encoding for `row_wide_flags[row]`:
+     *   - `0`: adaptive `int16_t` fixed-point payload at `orig0`.
+     *   - `1`: wide `int32_t` fixed-point payload at `orig0`.
+     *   - `2` (`kMoEOverlayRowWideFlagFoldedIntoPeer`): contribution was folded into a peer
+     *     follower's return payload; zero payload bytes were written for this row.
+     *     Direct-remote-fold consumers skip tagging `orig0` (`0` payload bytes read);
+     *     non-direct materializers zero `canonical_route_contributions_fp32[orig0]`.
+     */
+    inline constexpr std::int32_t kMoEOverlayRowWideFlagFoldedIntoPeer = 2;
+
+    /**
      * @brief Device-visible canonical return matrix for one rank-pair channel.
      *
      * Every participant lane in the same channel aliases this matrix.  A route
@@ -166,6 +191,8 @@ namespace llaminar2
         /** Maximum original route slots admitted by model setup. */
         std::size_t route_slot_capacity = 0u;
         std::int32_t d_model = 0; ///< Hidden width of one contribution row.
+        /** Per-participant `[row_capacity]` adaptive 16b/32b/peer-folded flags (`0`/`1`/`2`). */
+        std::int32_t *row_wide_flags = nullptr;
         /** @return Whether all aliases and immutable geometry are complete. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()
             const noexcept
@@ -204,7 +231,26 @@ namespace llaminar2
         Empty = 0,
         Success = 1,
         Aborted = 2,
+        /** MainPrefill per-token pre-folded int32 fixed-point (adaptive int16/int32 wire). */
+        SuccessFixedPoint32Adaptive16 = 3,
     };
+
+    /** @return Whether a canonical ticket publication status carries a valid non-abort payload. */
+    [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool
+    moeOverlayCanonicalRouteTicketStatusSucceeded(
+        MoEOverlayCanonicalRouteTicketStatus status) noexcept
+    {
+        return status == MoEOverlayCanonicalRouteTicketStatus::Success ||
+               status == MoEOverlayCanonicalRouteTicketStatus::SuccessFixedPoint32Adaptive16;
+    }
+
+    /** Bit flag in `compact_route_slots[entry]` indicating a wide int32 row in fixed-point prefill mode. */
+    inline constexpr std::int32_t kMoEOverlayCanonicalTicketCompactWideFlag = (1 << 30);
+    /** Bit mask extracting the compact row index from `compact_route_slots[entry]` in fixed-point prefill mode. */
+    inline constexpr std::int32_t kMoEOverlayCanonicalTicketCompactSlotMask =
+        kMoEOverlayCanonicalTicketCompactWideFlag - 1;
+    /** Sentinel in `compact_route_slots[entry]` indicating a zero-filled duplicate token slot. */
+    inline constexpr std::int32_t kMoEOverlayCanonicalTicketZeroSlot = -1;
 
     struct alignas(64) MoEOverlayCanonicalRouteTicketControl
     {
@@ -280,6 +326,13 @@ namespace llaminar2
         float *canonical_route_contributions_fp32 = nullptr;
         std::size_t route_capacity = 0u;
         std::int32_t d_model = 0;
+        MoEOverlayCanonicalRouteTicketPayload payload = MoEOverlayCanonicalRouteTicketPayload::CanonicalRows;
+        /** Nonzero when downstream reducer expects bit-cast int32 fixed-point values (FixedPoint32Adaptive16). */
+        std::uint32_t output_fixed_point_int32_bits = 0u;
+
+        /** @return Whether this original contributor owns only the terminal acknowledgement. */
+        [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool metadataOnly() const noexcept
+        { return payload == MoEOverlayCanonicalRouteTicketPayload::ContributorCompletion; }
 
         /** @return Whether every capture-stable mapped/device address is complete. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid() const noexcept
@@ -287,10 +340,13 @@ namespace llaminar2
             /* `control` is a GPU alias of mapped host memory. Host launch
              * validation must not dereference that alias: the device kernel
              * acquires and authenticates the record after publication. */
-            return control && original_route_slots && compact_route_slots &&
-                   compact_preweighted_contributions_fp32 &&
-                   canonical_route_contributions_fp32 && route_capacity > 0u &&
-                   d_model > 0;
+            return control && route_capacity > 0u && d_model > 0 &&
+                (metadataOnly() ?
+                    !original_route_slots && !compact_route_slots &&
+                    !compact_preweighted_contributions_fp32 && !canonical_route_contributions_fp32 :
+                    payload == MoEOverlayCanonicalRouteTicketPayload::CanonicalRows &&
+                    original_route_slots && compact_route_slots &&
+                    compact_preweighted_contributions_fp32 && canonical_route_contributions_fp32);
         }
     };
 
@@ -304,7 +360,8 @@ namespace llaminar2
      */
     struct MoEOverlayRoutePlacementBankDeviceView
     {
-        const std::int32_t *route_participants = nullptr; ///< `[expert_count]` global targets.
+        const std::int32_t *route_participants =
+            nullptr;                          ///< `[expert_count]` typed whole/cohort route words.
         const std::uint32_t *epoch = nullptr; ///< Address of the bank's published epoch.
 
         /** @return Whether both immutable captured addresses are present. */
@@ -376,6 +433,8 @@ namespace llaminar2
         const float *route_weights = nullptr; ///< Router-selected weight per slot.
         /** Exact ticket-selected durable placement authority. */
         MoEOverlayRoutePlacementDeviceBinding placement{};
+        MoEOverlayJointRouteTarget joint_route_target{}; ///< Immutable original target cohort;
+                                                         ///< never a mutable placement shadow.
         const std::int32_t *active_row_count_device = nullptr; ///< Optional live-row scalar.
         MoEOverlayMappedDispatchDeviceView packet{}; ///< Shared output packet.
         MoEOverlayActivationHiddenPayloadLayout hidden_payload_layout =
@@ -383,26 +442,40 @@ namespace llaminar2
         MoEOverlayActivationEpochControl *control = nullptr; ///< Exact mapped lane control.
         MoEOverlayActivationDeviceEpochGrant *grant = nullptr; ///< Continuation-local epoch state.
         std::int32_t target_participant_id = -1; ///< Logical destination selected by planning.
+        MoEOverlayNativeInvocationDeviceBinding original_invocations{}; ///< Same original native roster.
+        std::uint32_t retained_stage_count=0u; ///< Frozen actual family manifest length.
         std::int32_t physical_rows = 0; ///< Captured row capacity of the source graph.
         std::uint32_t stage_ordinal = 0u; ///< Ordered stage in the retained transaction.
         std::int32_t model_layer_index = -1; ///< Layer embedded at this stage ordinal.
+
+        /** Original rank-pair union, present only on its one shared-matrix writer. */
+        const MoEOverlayActivationEpochControl* shared_row_controls = nullptr;
+        std::uint32_t shared_row_target_count = 0u;
+        bool shared_row_writer = false;
+        /** Immutable MainPrefill wire encoding resolved from the channel header. */
+        MoEOverlayActivationPrefillWirePolicy prefill_wire_policy =
+            MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
 
         /** @return Whether setup supplied a complete immutable launch contract. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()
             const noexcept
         {
-            return hidden_rows_fp32 && route_expert_ids_fp32 &&
-                   route_weights && placement.valid() &&
+            return original_invocations.valid() &&
+                   (!original_invocations.deviceOwned() || (retained_stage_count!=0u && stage_ordinal<retained_stage_count)) &&
+                   hidden_rows_fp32 && route_expert_ids_fp32 && route_weights &&
+                   placement.valid() &&
+                   ((shared_row_controls == nullptr) == (shared_row_target_count == 0u)) &&
+                   (!shared_row_writer ||
+                    hidden_payload_layout ==
+                        MoEOverlayActivationHiddenPayloadLayout::SharedPhysicalRows) &&
+                   joint_route_target.validFor(placement.expert_count, target_participant_id,
+                                               model_layer_index) &&
                    packet.valid() &&
-                   isValidMoEOverlayActivationHiddenPayloadLayout(
-                       hidden_payload_layout) &&
-                   control && grant && target_participant_id >= 0 &&
-                   physical_rows > 0 &&
-                   static_cast<std::size_t>(physical_rows) <=
-                       packet.row_capacity &&
-                   packet.entry_capacity >=
-                       static_cast<std::size_t>(physical_rows) *
-                           static_cast<std::size_t>(packet.top_k) &&
+                   isValidMoEOverlayActivationHiddenPayloadLayout(hidden_payload_layout) &&
+                   control && grant && target_participant_id >= 0 && physical_rows > 0 &&
+                   static_cast<std::size_t>(physical_rows) <= packet.row_capacity &&
+                   packet.entry_capacity >= static_cast<std::size_t>(physical_rows) *
+                                                static_cast<std::size_t>(packet.top_k) &&
                    model_layer_index >= 0;
         }
     };
@@ -431,6 +504,9 @@ namespace llaminar2
         std::int32_t physical_rows = 0; ///< Captured follower row capacity.
         std::uint32_t stage_ordinal = 0u; ///< Ordered stage in the transaction.
         std::int32_t model_layer_index = -1; ///< Expected layer identity.
+        /** Immutable MainPrefill wire encoding resolved from the channel header. */
+        MoEOverlayActivationPrefillWirePolicy prefill_wire_policy =
+            MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
 
         /** @return Whether every captured destination and geometry is valid. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()
@@ -459,15 +535,22 @@ namespace llaminar2
         MoEOverlayMappedReturnDeviceView returned{}; ///< Shared canonical destination.
         MoEOverlayActivationEpochControl *control = nullptr; ///< Exact mapped lane control.
         MoEOverlayActivationDeviceEpochGrant *grant = nullptr; ///< Follower-local epoch state.
+        MoEOverlayNativeInvocationDeviceBinding original_invocations{}; ///< Same original native roster.
+        std::uint32_t retained_stage_count=0u; ///< Frozen actual family manifest length.
         std::int32_t physical_rows = 0; ///< Captured follower row capacity.
         std::uint32_t stage_ordinal = 0u; ///< Ordered stage in the transaction.
         std::int32_t model_layer_index = -1; ///< Expected layer identity.
+        /** Immutable MainPrefill wire encoding resolved from the channel header. */
+        MoEOverlayActivationPrefillWirePolicy prefill_wire_policy =
+            MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
 
         /** @return Whether setup supplied matching dispatch/return geometry. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()
             const noexcept
         {
-            return local_canonical_route_contributions_fp32 &&
+            return original_invocations.valid() &&
+                   (!original_invocations.deviceOwned() || (retained_stage_count!=0u && stage_ordinal<retained_stage_count)) &&
+                   local_canonical_route_contributions_fp32 &&
                    dispatch.valid() &&
                    returned.valid() && control && grant && physical_rows > 0 &&
                    dispatch.d_model == returned.d_model &&
@@ -495,15 +578,22 @@ namespace llaminar2
         MoEOverlayActivationDeviceEpochGrant *grant = nullptr; ///< Continuation-local epoch state.
         /** Continuation `[physical_rows * top_k, d_model]` route bank. */
         float *canonical_route_contributions_fp32 = nullptr;
+        MoEOverlayNativeInvocationDeviceBinding original_invocations{}; ///< Same original native roster.
+        std::uint32_t retained_stage_count=0u; ///< Frozen actual family manifest length.
         std::int32_t physical_rows = 0; ///< Captured destination row capacity.
         std::uint32_t stage_ordinal = 0u; ///< Ordered stage in the transaction.
         std::int32_t model_layer_index = -1; ///< Expected layer identity.
+        /** Immutable MainPrefill wire encoding resolved from the channel header. */
+        MoEOverlayActivationPrefillWirePolicy prefill_wire_policy =
+            MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
 
         /** @return Whether setup supplied complete deterministic fold state. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()
             const noexcept
         {
-            return dispatch.valid() && returned.valid() &&
+            return original_invocations.valid() &&
+                   (!original_invocations.deviceOwned() || (retained_stage_count!=0u && stage_ordinal<retained_stage_count)) &&
+                   dispatch.valid() && returned.valid() &&
                    dispatch.d_model == returned.d_model && control && grant &&
                    canonical_route_contributions_fp32 && physical_rows > 0 &&
                    static_cast<std::size_t>(physical_rows) *
@@ -559,13 +649,18 @@ namespace llaminar2
     {
         MoEOverlayActivationDispatchPackLaunch packet{}; ///< Packet and route authority.
         MoEOverlayActivationTimelinePublishDeviceBinding publication{}; ///< Final release.
+        /** Optional leading admission acquire for stage_ordinal == 0 (avoids per-lane wait nodes). */
+        MoEOverlayActivationTimelineWaitDeviceBinding admission_wait{};
 
         /** @return Whether this is an exact one-row direct-mapped launch. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()
             const noexcept
         {
+            const bool admission_ok =
+                (!admission_wait.signal && admission_wait.value == 0u) ||
+                admission_wait.valid();
             return packet.valid() && packet.physical_rows == 1 &&
-                   publication.valid();
+                   publication.valid() && admission_ok;
         }
     };
 
@@ -574,6 +669,8 @@ namespace llaminar2
     {
         MoEOverlayActivationDispatchConsumeLaunch packet{}; ///< Packet and destinations.
         MoEOverlayActivationTimelineWaitDeviceBinding acquire{}; ///< Leading acquire.
+        /** Optional shared single-row hidden vector published once for all peers. */
+        const float *shared_hidden_rows_fp32 = nullptr;
 
         /** @return Whether this is an exact one-row direct-mapped launch. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()
@@ -628,6 +725,8 @@ namespace llaminar2
         /** Device array in planner-canonical participant order. */
         const MoEOverlayActivationSingleRowDispatchPackLaunch *lanes = nullptr;
         std::uint32_t lane_count = 0u; ///< Positive topology-derived lane count.
+        /** Optional shared single-row hidden vector written once for all lanes. */
+        float *shared_hidden_rows_fp32 = nullptr;
 
         /** @return Whether setup supplied a complete persistent batch view. */
         [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()
@@ -714,23 +813,25 @@ namespace llaminar2
      * indicates invalid geometry or integer overflow.
      */
     [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr std::uint64_t
-    moeOverlayDispatchPayloadBytes(
+    moeOverlayDispatchPayloadBytesWithPolicy(
         std::uint64_t live_rows,
         std::uint64_t live_entries,
-        std::uint32_t d_model) noexcept
+        std::uint32_t d_model,
+        bool fp16_hidden) noexcept
     {
         if (d_model == 0u || (live_rows == 0u && live_entries != 0u) ||
             (live_rows != 0u && live_entries < live_rows))
             return 0u;
         if (live_rows == 0u)
             return 0u;
+        const std::uint64_t elem_bytes =
+            fp16_hidden ? sizeof(std::uint16_t) : sizeof(float);
         constexpr std::uint64_t maximum = ~std::uint64_t{0};
         if (live_rows > (maximum / sizeof(std::int32_t)) - 1u ||
             live_entries > maximum /
                                (3u * sizeof(std::int32_t) + sizeof(float)) ||
             live_rows > maximum /
-                            (static_cast<std::uint64_t>(d_model) *
-                             sizeof(float)))
+                            (static_cast<std::uint64_t>(d_model) * elem_bytes))
         {
             return 0u;
         }
@@ -741,7 +842,7 @@ namespace llaminar2
             live_entries *
             (3u * sizeof(std::int32_t) + sizeof(float));
         const std::uint64_t activations =
-            live_rows * static_cast<std::uint64_t>(d_model) * sizeof(float);
+            live_rows * static_cast<std::uint64_t>(d_model) * elem_bytes;
         if (row_metadata > maximum - entries ||
             row_metadata + entries > maximum - activations)
         {
@@ -750,35 +851,92 @@ namespace llaminar2
         return row_metadata + entries + activations;
     }
 
+    [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr std::uint64_t
+    moeOverlayDispatchPayloadBytes(
+        std::uint64_t live_rows,
+        std::uint64_t live_entries,
+        std::uint32_t d_model) noexcept
+    {
+        return moeOverlayDispatchPayloadBytesWithPolicy(
+            live_rows, live_entries, d_model, /*fp16_hidden=*/false);
+    }
+
     /**
      * @brief Compute live canonical route-return bytes without padding.
      * An empty return intentionally has zero bytes and still advances its
      * timeline. For a non-empty return, zero means invalid geometry/overflow.
      */
     [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr std::uint64_t
+    moeOverlayReturnPayloadBytesWithPolicy(
+        std::uint64_t live_rows,
+        std::uint64_t live_entries,
+        std::uint32_t d_model,
+        bool fp16_row_folded) noexcept
+    {
+        if (d_model == 0u)
+            return 0u;
+        const std::uint64_t wire_rows = fp16_row_folded ? live_rows : live_entries;
+        if (wire_rows == 0u)
+            return 0u;
+        constexpr std::uint64_t maximum = ~std::uint64_t{0};
+        const std::uint64_t elem_bytes =
+            fp16_row_folded ? sizeof(std::uint16_t) : sizeof(float);
+        const std::uint64_t contribution_bytes =
+            static_cast<std::uint64_t>(d_model) * elem_bytes;
+        if (contribution_bytes == 0u ||
+            wire_rows > maximum / contribution_bytes)
+        {
+            return 0u;
+        }
+        return wire_rows * contribution_bytes;
+    }
+
+    [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr std::uint64_t
     moeOverlayReturnPayloadBytes(
         std::uint64_t live_entries,
         std::uint32_t d_model) noexcept
     {
-        if (d_model == 0u)
-            return 0u;
-        if (live_entries == 0u)
-            return 0u;
-        constexpr std::uint64_t maximum = ~std::uint64_t{0};
-        const std::uint64_t contribution_bytes =
-            static_cast<std::uint64_t>(d_model) * sizeof(float);
-        if (contribution_bytes == 0u ||
-            live_entries > maximum / contribution_bytes)
-        {
-            return 0u;
-        }
-        return live_entries * contribution_bytes;
+        return moeOverlayReturnPayloadBytesWithPolicy(
+            live_entries, live_entries, d_model, /*fp16_row_folded=*/false);
     }
 
     static_assert(std::is_trivially_copyable_v<
                   MoEOverlayMappedDispatchDeviceView>);
     static_assert(std::is_trivially_copyable_v<
                   MoEOverlayActivationDeviceEpochGrant>);
+    /** @brief Source-only native rearm at stage zero, before the original admission wait. */
+    struct MoEOverlayOriginalNativeBeginLaunch
+    {
+        MoEOverlayNativeInvocationDeviceBinding original_invocations;
+        MoEOverlayActivationEpochControl* control=nullptr;
+        MoEOverlayActivationDeviceEpochGrant* grant=nullptr;
+        std::int32_t physical_rows=0;
+        std::uint32_t retained_stage_count=0u;
+        /** @return Complete original native source metadata, independent of live payload counts. */
+        [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()const noexcept {
+            return original_invocations.valid() && original_invocations.deviceOwned() &&
+                control && grant && physical_rows>0 && retained_stage_count!=0u;
+        }
+    };
+
+    /** @brief Actual post-payload endpoint publication, called only at the final stage. */
+    struct MoEOverlayOriginalNativeRetireLaunch
+    {
+        MoEOverlayNativeInvocationDeviceBinding original_invocations;
+        MoEOverlayActivationEpochControl* control=nullptr;
+        MoEOverlayActivationDeviceEpochGrant* grant=nullptr;
+        MoEOverlayActivationEndpoint endpoint=MoEOverlayActivationEndpoint::Continuation;
+        std::int32_t physical_rows=0;
+        std::uint32_t stage_ordinal=0u;
+        std::uint32_t retained_stage_count=0u;
+        /** @return Complete exact terminal stage; semantic Complete alone is not a receipt. */
+        [[nodiscard]] LLAMINAR_MOE_PACKET_HD constexpr bool valid()const noexcept {
+            return original_invocations.valid() && original_invocations.deviceOwned() && control && grant &&
+                physical_rows>0 && retained_stage_count!=0u && stage_ordinal+1u==retained_stage_count &&
+                (endpoint==MoEOverlayActivationEndpoint::Continuation || endpoint==MoEOverlayActivationEndpoint::Follower);
+        }
+    };
+
     static_assert(sizeof(MoEOverlayActivationDeviceEpochGrant) == 128u);
     static_assert(std::is_trivially_copyable_v<
                   MoEOverlayMappedReturnDeviceView>);

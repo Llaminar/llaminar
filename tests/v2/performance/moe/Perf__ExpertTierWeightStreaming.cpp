@@ -4,7 +4,7 @@
  *
  * One source is compiled into separate CUDA and ROCm executables.  Each
  * executable prepares real quantized tensors through the production
- * NativeVNNI packer, proves both conversion directions byte-for-byte, and then
+ * NativeQuantised packer, proves both conversion directions byte-for-byte, and then
  * measures the exact explicit-stream kernels with and without pinned-host DMA.
  * CUDA additionally measures service-finite/service-captured public background
  * transactions. Those report complete wall time, not native kernel duration,
@@ -12,16 +12,23 @@
  * The default matrix covers every loader-supported quantized format and the
  * two projection geometries used by Qwen3.5/Qwen3.6 MoE experts.
  *
+ * The explicit `--shape rectangle` benchmark fixture reuses the native regression's
+ * original47-row overlap and independent endpoint strides; it is excluded from
+ * the default shape matrix and is not a production dispatch specialization.
+ *
  * Profilers should use `--single-launch` with one format, shape, and direction.
  * That mode performs all allocation and upload work first, launches exactly
  * one selected conversion kernel, and observes completion only on its owning
  * non-default stream.
  */
 
+#include "../../fixtures/transfer/ComponentTransferExecutionPoolFixtureAccess.h"
+#include "backends/GPUDeviceProcessLifetime.h"
 #include "execution/moe/ExpertTierWeightStream.h"
 #include "tensors/TensorClasses.h"
 #include "tensors/VnniPackContext.h"
 #include "utils/QuantizedVerifierFormats.h"
+#include "utils/ExpertTierWeightWireTestOracle.h"
 
 #if defined(LLAMINAR_EXPERT_TIER_PERF_CUDA)
 #include "kernels/cuda/repack/CUDAExpertTierWeightKernels.h"
@@ -69,7 +76,7 @@
 extern "C"
 {
     /** Publish production IQ decode tables before an IQ tier conversion. */
-    bool cudaNativeVNNIInitIQGridTables_tuned();
+    bool cudaNativeQuantisedInitIQGridTables_tuned();
 }
 #endif
 
@@ -113,10 +120,13 @@ namespace llaminar2
             std::string_view name;
             int N = 0;
             int K = 0;
+            bool rectangle = false; ///< Explicit benchmark fixture, not a production dispatch specialization.
         };
 
         constexpr ProjectionShape kGateUpShape{"gate_up", 512, 2048};
         constexpr ProjectionShape kDownShape{"down", 2048, 512};
+        // Same original-coordinate overlap as the native byte/capture regression.
+        constexpr ProjectionShape kRectangleShape{"rectangle",70,512,true};
 
         /** Parsed benchmark policy; all defaults form the exhaustive sweep. */
         struct Options
@@ -161,6 +171,8 @@ namespace llaminar2
             int samples = 0;
             double economy_floor_gbps = 0.0;
             bool economical = false;
+            ExpertTierWeightDeviceLayout layout; ///< Exact selected endpoint strides and live wire geometry.
+            std::vector<double> batch_mean_ms; ///< Unprofiled native-event batches, before median selection.
         };
 
         /** Convert a backend status to a stable diagnostic string. */
@@ -576,8 +588,9 @@ namespace llaminar2
         }
 
         /**
-         * Pack a real source tensor into the common CUDA/ROCm separated layout.
-         * This is the same `packVnniBlock` authority used by weight preparation.
+         * @brief Pack an independent GGUF source into the migration GPU layout.
+         * @param tensor Original source, not the CPU-prepared oracle.
+         * @return Exact block-major payload and the source format's persistent metadata planes.
          */
         [[nodiscard]] HostGpuExpertPackedProjection packGpuProjection(
             const TensorBase &tensor)
@@ -586,15 +599,19 @@ namespace llaminar2
                 dynamic_cast<const IINT8Unpackable *>(&tensor);
             if (unpackable == nullptr || unpackable->vnniFormatInfo() == nullptr)
                 throw std::invalid_argument(
-                    "benchmark format is not NativeVNNI-packable");
+                    "benchmark format is not NativeQuantised-packable");
 
-            const NativeVnniFormatInfo &format =
+            const NativeQuantisedFormatInfo &format =
                 *unpackable->vnniFormatInfo();
+            // Physical secondary planes also carry original source coefficients.
+            // IQ3_S/IQ4_XS are not mathematically asymmetric, but omitting this
+            // storage would discard their original quantization metadata.
+            const auto execution = canonicalDeviceVnniFormat(format);
             const int N = static_cast<int>(tensor.rows());
             const int K = static_cast<int>(tensor.cols());
             if (N <= 0 || K <= 0 || (K % 32) != 0)
                 throw std::invalid_argument(
-                    "benchmark projection is not a complete NativeVNNI geometry");
+                    "benchmark projection is not a complete NativeQuantised geometry");
 
             HostGpuExpertPackedProjection projection;
             projection.N = N;
@@ -602,38 +619,75 @@ namespace llaminar2
             projection.blocks_per_row = static_cast<std::uint32_t>(K / 32);
             projection.source_codebook_id = format.codebook_id;
             projection.codebook_id =
-                canonicalDeviceVnniCodebookId(format.codebook_id);
+                execution.codebook_id;
             projection.payload_bytes_per_block =
-                static_cast<std::uint8_t>(format.payload_bytes);
-            projection.is_asymmetric = format.is_asymmetric;
+                execution.payload_bytes_per_block;
+            projection.is_asymmetric = execution.is_asymmetric;
             projection.is_superblock = format.is_superblock;
-            projection.has_emins = format.has_emins;
+            projection.has_emins = execution.has_emins;
 
             const std::size_t blocks =
                 static_cast<std::size_t>(N) * projection.blocks_per_row;
-            projection.payload.resize(blocks * format.payload_bytes);
-            projection.scales.resize(blocks);
-            if (format.is_asymmetric)
-                projection.mins.resize(blocks);
-            if (format.has_emins)
-                projection.emins.resize(blocks);
+            projection.payload.resize(blocks * execution.payload_bytes_per_block);
+            namespace sb = native_quantised_superblock;
+            const bool coded = cpu::native_quantised::migrationUsesSuperblockCodes(format);
+            const auto code_bits = sb::superblockCodePlaneBits(projection.codebook_id);
+            const auto field_bytes = sb::superblockFieldBytes(projection.codebook_id);
+            std::vector<uint32_t> source_codes, source_headers;
+            if (coded)
+            {
+                projection.metadata_layout = nativeQuantisedMetadataLayout(
+                    NativeQuantisedMetadataRepresentation::SuperblockCoded, 0, 0);
+                const auto bytes = sb::planeBytes(projection.codebook_id, N, K / 32, 0);
+                projection.codes.resize(bytes.code);
+                projection.superblocks.resize(bytes.superblock);
+                source_codes.resize(blocks);
+                source_headers.resize(bytes.superblock / field_bytes);
+            }
+            else
+            {
+                projection.scales.resize(nativeQuantisedScalePlaneStorageWords(projection.codebook_id, blocks));
+                if (execution.is_asymmetric)
+                    projection.mins.resize(blocks);
+                if (execution.has_emins)
+                    projection.emins.resize(blocks);
+            }
 
             VnniPackContext context{};
             context.N = N;
             context.K = K;
             context.blocks_per_row = K / 32;
-            context.payload_bytes = format.payload_bytes;
+            context.payload_bytes = execution.payload_bytes_per_block;
             context.payload_array = projection.payload.data();
             context.scales_array = projection.scales.data();
+            context.primary_layout = gpuPrimaryScaleLayout(projection.codebook_id);
             context.mins_array =
-                format.is_asymmetric ? projection.mins.data() : nullptr;
-            context.emins_array =
-                format.has_emins ? projection.emins.data() : nullptr;
+                execution.is_asymmetric ? projection.mins.data() : nullptr;
+            context.emins_array = execution.has_emins ? projection.emins.data() : nullptr;
+            if (coded)
+            {
+                context.codes_array = source_codes.data();
+                context.superblocks_array = source_headers.data();
+            }
 
             for (int n = 0; n < N; ++n)
             {
                 for (int kb = 0; kb < context.blocks_per_row; ++kb)
                     unpackable->packVnniBlock(context, n, n, kb);
+            }
+
+            if (coded)
+            {
+                // Preserve exactly the source coefficient bits. Alignment
+                // guard bytes are never part of the live metadata extent.
+                for (size_t i = 0; code_bits && i < blocks; ++i)
+                    for (unsigned bit = 0; bit < code_bits; ++bit)
+                    {
+                        const auto at = i * code_bits + bit;
+                        projection.codes[at / 8] |= ((source_codes[i] >> bit) & 1u) << (at % 8);
+                    }
+                for (size_t i = 0; i < source_headers.size(); ++i)
+                    std::memcpy(projection.superblocks.data() + i * field_bytes, &source_headers[i], field_bytes);
             }
 
             std::string error;
@@ -692,6 +746,70 @@ namespace llaminar2
                 " expected=" +
                 std::to_string(static_cast<std::uint64_t>(*mismatch.second)));
         }
+
+        /** @brief Fixture-owned storage for one exact separated device projection. */
+        class BenchmarkGpuProjection final
+        {
+        public:
+            /** @brief Materialize the layout's full capacity before timing. */
+            explicit BenchmarkGpuProjection(const HostGpuExpertPackedProjection &host)
+                : coded_(host.metadata_layout != 0), layout_(host.metadata_layout),
+                  payload_(host.payload.size()),
+                  primary_(coded_ ? host.codes.size() : host.scales.size() * sizeof(uint16_t)),
+                  secondary_(coded_ ? host.superblocks.size() : host.mins.size() * sizeof(uint16_t)),
+                  emins_(host.emins.size()),
+                  primary_live_(coded_ ? (host.codes.empty() ? 0 : host.codes.size() -
+                      native_quantised_superblock::kSuperblockCodePlanePadBytes) : host.scaleLiveBytes()) {}
+
+            /** @brief Upload all source planes on the fixture's explicit stream. */
+            void upload(const HostGpuExpertPackedProjection &host, const BenchmarkStream &stream)
+            {
+                uploadVector(payload_, host.payload, stream);
+                copyHostToDeviceAsync(primary_.data(), coded_ ? static_cast<const void *>(host.codes.data()) : host.scales.data(),
+                    primary_.bytes(), stream);
+                copyHostToDeviceAsync(secondary_.data(), coded_ ? static_cast<const void *>(host.superblocks.data()) : host.mins.data(),
+                    secondary_.bytes(), stream);
+                uploadVector(emins_, host.emins, stream);
+            }
+
+            /** @brief Initialize all destination planes, including untouched rectangle regions. */
+            void zero(const BenchmarkStream &stream)
+            {
+                zeroDeviceAsync(payload_.data(), payload_.bytes(), stream);
+                zeroDeviceAsync(primary_.data(), primary_.bytes(), stream);
+                zeroDeviceAsync(secondary_.data(), secondary_.bytes(), stream);
+                zeroDeviceAsync(emins_.data(), emins_.bytes(), stream);
+            }
+
+            /** @return Exact live device descriptor, excluding allocation-only guard bytes. */
+            [[nodiscard]] ExpertTierGpuMutableProjectionView view()
+            {
+                return {.payload = payload_.data(),
+                    .scales = reinterpret_cast<uint16_t *>(primary_.bytes() ? primary_.data() : payload_.data()),
+                    .mins = reinterpret_cast<uint16_t *>(secondary_.data()), .emins = emins_.data(),
+                    .payload_bytes = payload_.bytes(), .scales_bytes = primary_live_,
+                    .mins_bytes = secondary_.bytes(), .emins_bytes = emins_.bytes(), .metadata_layout = layout_};
+            }
+
+            /** @brief Compare every destination plane, including unmodified rectangle regions. */
+            void check(const HostGpuExpertPackedProjection &host, const BenchmarkStream &stream) const
+            {
+                const auto byteView = [](const auto &v) {
+                    return std::span(reinterpret_cast<const uint8_t *>(v.data()), v.size() * sizeof(v[0]));
+                };
+                requireEqual<uint8_t>(downloadVector(payload_, stream), host.payload, "GPU payload");
+                requireEqual<uint8_t>(downloadVector(primary_, stream), coded_ ? byteView(host.codes) : byteView(host.scales), "GPU primary plane");
+                requireEqual<uint8_t>(downloadVector(secondary_, stream), coded_ ? byteView(host.superblocks) : byteView(host.mins), "GPU secondary plane");
+                requireEqual<uint32_t>(downloadVector(emins_, stream), host.emins, "GPU effective minima");
+            }
+
+        private:
+            bool coded_;
+            uint8_t layout_;
+            DeviceBuffer<uint8_t> payload_, primary_, secondary_;
+            DeviceBuffer<uint32_t> emins_;
+            size_t primary_live_;
+        };
 
         /** Runtime-neutral production demotion-kernel dispatch. */
         [[nodiscard]] bool launchGpuToCpu(
@@ -778,74 +896,36 @@ namespace llaminar2
                           static_cast<std::uint32_t>(shape.N))),
                   source_host_(requireAndPackTensor()),
                   source_format_(requireSourceFormat()),
-                  demotion_manifest_(
-                      makeGpuToCpuExpertTierWeightStreamManifest(
-                          source_format_,
-                          shape.N,
-                          shape.K,
-                          1,
-                          0,
-                          0,
-                          ExpertTierWeightProjection::Gate,
-                          checkedChunkUnits(units_per_chunk))),
+                  demotion_manifest_(makeDemotionManifest(units_per_chunk)),
                   demotion_layout_(demotion_manifest_.deviceLayout()),
                   cpu_host_(packCpuWeights()),
-                  promotion_manifest_(
-                      makeCpuToGpuExpertTierWeightStreamManifest(
-                          cpu_host_,
-                          2,
-                          0,
-                          0,
-                          ExpertTierWeightProjection::Gate,
-                          checkedChunkUnits(units_per_chunk))),
+                  wire_oracle_(makeWireOracle()),
+                  cpu_destination_(makeCPUDestination()),
+                  promotion_manifest_(makePromotionManifest(units_per_chunk)),
                   promotion_layout_(promotion_manifest_.deviceLayout()),
                   destination_host_(makeDestinationReference()),
-                  source_payload_(source_host_.payload.size()),
-                  source_scales_(source_host_.scales.size()),
-                  source_mins_(source_host_.mins.size()),
-                  source_emins_(source_host_.emins.size()),
-                  destination_payload_(destination_host_.payload.size()),
-                  destination_scales_(destination_host_.scales.size()),
-                  destination_mins_(destination_host_.mins.size()),
-                  destination_emins_(destination_host_.emins.size()),
+                  source_device_(source_host_),
+                  destination_device_(destination_host_),
                   device_chunk_(std::max(
                       demotion_layout_.chunkBytes(
                           demotion_layout_.maximum_units_per_chunk),
                       promotion_layout_.chunkBytes(
                           promotion_layout_.maximum_units_per_chunk))),
-                  pinned_cpu_(cpu_host_.native_interleaved.size())
+                  pinned_cpu_(wire_oracle_.size())
             {
                 if (!tensor_)
                     throw std::runtime_error("format factory returned null");
                 if (!demotion_layout_.valid() || !promotion_layout_.valid())
                     throw std::runtime_error("fixture produced an invalid device layout");
-                if (cpu_host_.native_interleaved.size() != pinned_cpu_.size())
+                if (wire_oracle_.size() != pinned_cpu_.size())
                     throw std::runtime_error("CPU packed byte capacity mismatch");
 
                 std::memcpy(
                     pinned_cpu_.data(),
-                    cpu_host_.native_interleaved.data(),
+                    wire_oracle_.data(),
                     pinned_cpu_.size());
-                uploadVector(source_payload_, source_host_.payload, stream_);
-                uploadVector(source_scales_, source_host_.scales, stream_);
-                uploadVector(source_mins_, source_host_.mins, stream_);
-                uploadVector(source_emins_, source_host_.emins, stream_);
-                zeroDeviceAsync(
-                    destination_payload_.data(),
-                    destination_payload_.bytes(),
-                    stream_);
-                zeroDeviceAsync(
-                    destination_scales_.data(),
-                    destination_scales_.bytes(),
-                    stream_);
-                zeroDeviceAsync(
-                    destination_mins_.data(),
-                    destination_mins_.bytes(),
-                    stream_);
-                zeroDeviceAsync(
-                    destination_emins_.data(),
-                    destination_emins_.bytes(),
-                    stream_);
+                source_device_.upload(source_host_, stream_);
+                destination_device_.zero(stream_);
                 stream_.synchronize();
 
                 if (!sourceView().validFor(demotion_layout_))
@@ -887,28 +967,12 @@ namespace llaminar2
                     std::span<const std::uint8_t>(
                         pinned_cpu_.data(), pinned_cpu_.size()),
                     std::span<const std::uint8_t>(
-                        cpu_host_.native_interleaved.data(),
-                        cpu_host_.native_interleaved.size()),
-                    "GPU-to-CPU stream");
+                        wire_oracle_.data(),wire_oracle_.size()),
+                    "GPU-to-CPU compact stream");
 
                 enqueuePromotionStream();
                 stream_.synchronize();
-                requireEqual<std::uint8_t>(
-                    downloadVector(destination_payload_, stream_),
-                    destination_host_.payload,
-                    "CPU-to-GPU payload");
-                requireEqual<std::uint16_t>(
-                    downloadVector(destination_scales_, stream_),
-                    destination_host_.scales,
-                    "CPU-to-GPU scales");
-                requireEqual<std::uint16_t>(
-                    downloadVector(destination_mins_, stream_),
-                    destination_host_.mins,
-                    "CPU-to-GPU mins");
-                requireEqual<std::uint32_t>(
-                    downloadVector(destination_emins_, stream_),
-                    destination_host_.emins,
-                    "CPU-to-GPU emins");
+                destination_device_.check(destination_host_, stream_);
             }
 
             /**
@@ -933,6 +997,8 @@ namespace llaminar2
                     economy_floor_gbps < 0.0)
                     throw std::invalid_argument("invalid timing iteration count");
 
+                if(shape_.rectangle && (mode==MeasurementMode::ServiceFinite || mode==MeasurementMode::ServiceCaptured))
+                    throw std::invalid_argument("Rectangle fixture supports kernel/streaming; public service timing has no rectangle contract yet");
                 const bool service = mode == MeasurementMode::ServiceFinite ||
                     mode == MeasurementMode::ServiceCaptured;
                 // The kernel-only promotion sample excludes staging DMA.  Put
@@ -986,6 +1052,7 @@ namespace llaminar2
                             static_cast<double>(iterations));
                     }
                 }
+                const auto raw_batch_means=sample_mean_ms;
                 std::sort(sample_mean_ms.begin(), sample_mean_ms.end());
                 const double mean_ms = sample_mean_ms[
                     sample_mean_ms.size() / 2u];
@@ -1032,12 +1099,15 @@ namespace llaminar2
                     .samples = samples,
                     .economy_floor_gbps = economy_floor_gbps,
                     .economical = gb_per_s >= economy_floor_gbps,
+                    .layout=layout,.batch_mean_ms=raw_batch_means,
                 };
             }
 
             /** Launch exactly one selected kernel for an isolated profiler run. */
             void singleLaunch(Direction direction, MeasurementMode mode = MeasurementMode::Kernel)
             {
+                if(shape_.rectangle && mode!=MeasurementMode::Kernel)
+                    throw std::invalid_argument("Rectangle single-launch profiles only its actual native kernel");
                 if (mode == MeasurementMode::ServiceFinite)
                 {
                     if (demotion_layout_.maximum_units_per_chunk != demotion_layout_.unit_count)
@@ -1051,6 +1121,10 @@ namespace llaminar2
                 enqueueOneKernel(direction);
                 stream_.synchronize();
             }
+
+            /** @param direction Selected native movement. @return Immutable exact profiler-dispatch layout. */
+            [[nodiscard]] const ExpertTierWeightDeviceLayout& profileLayout(Direction direction) const noexcept
+            { return direction==Direction::GpuToCpu?demotion_layout_:promotion_layout_; }
 
         private:
             /**
@@ -1083,7 +1157,7 @@ namespace llaminar2
                     device_chunk_.bytes(), 1u, device).front();
                 auto epoch = MappedTransferProgressEpoch::create({
                     .device = device, .slot_capacity = 1u, .execution_lane_capacity = 1u,
-                    .execution_streams = engine.allocatePersistentTransferExecutionLanes(
+                    .execution_streams = ::llaminar2::test::ComponentTransferExecutionPoolFixtureAccess::allocate(engine,
                         1u, device, "packed_service_economy"),
                     .maximum_bytes = device_chunk_.bytes(), .name = "packed_service_economy"});
                 auto command = epoch->reserveSlot(direction == Direction::GpuToCpu
@@ -1129,14 +1203,14 @@ namespace llaminar2
                     for (std::uint32_t first = 0u; first < layout.unit_count;)
                     {
                         const auto units = std::min(layout.maximum_units_per_chunk, layout.unit_count - first);
-                        const auto bytes = layout.chunkBytes(units);
+                        const auto bytes = layout.chunkBytes(units, first);
                         if (direction == Direction::GpuToCpu)
                             command.publishPackedDeviceToMappedHost(sourceView(), layout, first, units,
                                 device_chunk_.data(), device_chunk_.bytes());
                         else
                         {
                             std::memcpy(staging->mutableHostData(),
-                                cpu_host_.native_interleaved.data() + layout.chunkBytes(first), bytes);
+                                wire_oracle_.data() + expertTierWirePrefix(layout, first), bytes);
                             command.publishPackedMappedHostToDevice(destinationView(), layout, first, units,
                                 device_chunk_.data(), device_chunk_.bytes());
                         }
@@ -1157,7 +1231,7 @@ namespace llaminar2
                             std::this_thread::yield();
                         }
                         if (direction == Direction::GpuToCpu)
-                            std::memcpy(pinned_cpu_.data() + layout.chunkBytes(first),
+                            std::memcpy(pinned_cpu_.data() + expertTierWirePrefix(layout, first),
                                 staging->mutableHostData(), bytes);
                         first += units;
                     }
@@ -1175,23 +1249,71 @@ namespace llaminar2
                 // readback, never to unblock any measured transfer transaction.
                 retirement.reset();
                 if (direction == Direction::GpuToCpu)
-                    requireEqual<std::uint8_t>({pinned_cpu_.data(), pinned_cpu_.size()},
-                        cpu_host_.native_interleaved, "service CPU bytes");
+                    requireEqual<std::uint8_t>({pinned_cpu_.data(), pinned_cpu_.size()}, wire_oracle_, "service CPU wire bytes");
                 else
-                {
-                    requireEqual<std::uint8_t>(downloadVector(destination_payload_, stream_),
-                        destination_host_.payload, "service GPU payload");
-                    requireEqual<std::uint16_t>(downloadVector(destination_scales_, stream_),
-                        destination_host_.scales, "service GPU scales");
-                    requireEqual<std::uint16_t>(downloadVector(destination_mins_, stream_),
-                        destination_host_.mins, "service GPU minima");
-                    requireEqual<std::uint32_t>(downloadVector(destination_emins_, stream_),
-                        destination_host_.emins, "service GPU effective minima");
-                }
+                    destination_device_.check(destination_host_, stream_);
                 return result;
 #else
                 throw std::invalid_argument("The co-resident packed service benchmark is CUDA-specific");
 #endif
+            }
+
+            /**
+             * @param reverse Whether the original CPU endpoint is the source.
+             * @return Checked original-coordinate benchmark overlap; never a runtime dispatch policy.
+             */
+            [[nodiscard]] ExpertTierWeightProjectionIntersection rectangle(bool reverse=false) const
+            {
+                using P=MoEExpertProjectionOwnership::Projection;using R=MoEProjectionResidence;
+                // Benchmark host oracles prepare superblock-aligned roots.
+                // Keep the independent N strides and partial K overlap;
+                // phased coded roots are exercised by the native replay tests.
+                const bool coded = source_host_.metadata_layout != 0;
+                const P gpu{R::ParticipantOutputSlice,200,1024,11,70,coded ? 0 : 32,512};
+                const P cpu{R::ParticipantInputSlice,200,1024,34,95,coded ? 256 : 128,256};
+                return ExpertTierWeightProjectionIntersection::between(reverse?cpu:gpu,reverse?gpu:cpu);
+            }
+            /** @param units Existing bounded lane population. @return Original GPU→CPU manifest or explicit fixture overlap. */
+            [[nodiscard]] ExpertTierWeightStreamManifest makeDemotionManifest(uint32_t units) const
+            {
+                auto result=makeGpuToCpuExpertTierWeightStreamManifest(source_format_,shape_.N,shape_.K,
+                    1,0,0,ExpertTierWeightProjection::Gate,checkedChunkUnits(units));
+                return shape_.rectangle?result.forIntersection(rectangle()):result;
+            }
+            /** @return Exact native wire oracle from independently CPU-prepared original weights. */
+            [[nodiscard]] std::vector<uint8_t> makeWireOracle() const
+            {
+                auto original=demotion_layout_;
+                original.cpu_N=shape_.N;original.cpu_K=shape_.K;
+                original.cpu_first_row=shape_.rectangle?rectangle().sourceRowOrigin():0;
+                original.cpu_first_column=shape_.rectangle?rectangle().sourceColumnOrigin():0;
+                original.maximum_units_per_chunk=original.unit_count;
+                return test::expertTierWireOracle(original,cpu_host_.native_interleaved,0,original.unit_count);
+            }
+            /** @return Genuine final CPU rectangle root; identity controls retain their existing root. */
+            [[nodiscard]] std::optional<cpu::native_quantised::CPUNativeQuantisedPackedWeights> makeCPUDestination() const
+            {
+                if(!shape_.rectangle)return std::nullopt;
+                cpu::native_quantised::CPUNativeQuantisedPackedWeights result;
+                result.N=95;result.K=256;result.N_padded=128;result.blocks_per_row=8;
+                result.payload_bytes=cpu_host_.payload_bytes;result.codebook_id=cpu_host_.codebook_id;
+                result.is_asymmetric=cpu_host_.is_asymmetric;result.is_superblock=cpu_host_.is_superblock;
+                result.encoding=cpu_host_.encoding;result.data_stride=cpu_host_.data_stride;
+                result.interleaved_block_stride=cpu_host_.interleaved_block_stride;
+                result.native_interleaved.resize_uninitialized(demotion_layout_.cpuStorageBytes());
+                const auto written=result.native_interleaved.beginRewrite();
+                std::fill(written.begin(),written.end(),0xa5);
+                auto layout=demotion_layout_;layout.maximum_units_per_chunk=layout.unit_count;
+                if(!scatterExpertTierCPUWeightChunk(layout,wire_oracle_,0,layout.unit_count,written))
+                    throw std::runtime_error("Original CPU rectangle root cannot receive exact oracle planes");
+                return result;
+            }
+            /** @param units Existing bounded lane population. @return Original CPU→GPU manifest with the same overlap. */
+            [[nodiscard]] ExpertTierWeightStreamManifest makePromotionManifest(uint32_t units) const
+            {
+                auto result=makeCpuToGpuExpertTierWeightStreamManifest(cpu_destination_?*cpu_destination_:cpu_host_,
+                    2,0,0,ExpertTierWeightProjection::Gate,checkedChunkUnits(units));
+                return shape_.rectangle?result.forIntersection(rectangle(true)):result;
             }
 
             /** Validate the newly created tensor before member initialization proceeds. */
@@ -1203,10 +1325,10 @@ namespace llaminar2
             }
 
             /** Resolve exact source provenance; aliases require superblock identity. */
-            [[nodiscard]] const NativeVnniFormatInfo &requireSourceFormat() const
+            [[nodiscard]] const NativeQuantisedFormatInfo &requireSourceFormat() const
             {
-                const NativeVnniFormatInfo *format =
-                    native_vnni_formats::forSourceIdentity(
+                const NativeQuantisedFormatInfo *format =
+                    native_quantised_formats::forSourceIdentity(
                         source_host_.source_codebook_id,
                         source_host_.is_superblock);
                 if (format == nullptr)
@@ -1220,9 +1342,13 @@ namespace llaminar2
             {
                 if (requested == 0)
                     throw std::invalid_argument("units-per-chunk must be positive");
+                // Cap by the transferable intersection in both directions.
+                // The CPU root and GPU root have different capacities.
+                const auto live = shape_.rectangle ? std::optional(rectangle()) : std::nullopt;
+                const auto n = live ? live->rows() : shape_.N;
+                const auto k = live ? live->columns() : shape_.K;
                 const std::uint64_t units =
-                    static_cast<std::uint64_t>((shape_.N + 63) / 64) *
-                    static_cast<std::uint64_t>(shape_.K / 32);
+                    static_cast<std::uint64_t>((n + 63) / 64) * static_cast<std::uint64_t>(k / 32);
                 if (units == 0 ||
                     units > std::numeric_limits<std::uint32_t>::max())
                     throw std::invalid_argument("projection unit count is invalid");
@@ -1231,14 +1357,14 @@ namespace llaminar2
             }
 
             /** Build the byte-exact final CPU representation used on the wire. */
-            [[nodiscard]] cpu::native_vnni::CPUNativeVNNIPackedWeights
+            [[nodiscard]] cpu::native_quantised::CPUNativeQuantisedPackedWeights
             packCpuWeights() const
             {
-                cpu::native_vnni::CPUNativeVNNIPackedWeights packed;
-                if (!cpu::native_vnni::packWeightsCPUNativeVNNI(
+                cpu::native_quantised::CPUNativeQuantisedPackedWeights packed;
+                if (!cpu::native_quantised::packWeightsCPUNativeQuantised(
                         tensor_.get(), packed))
                     throw std::runtime_error("production CPU weight pack failed");
-                if (packed.native_interleaved.size() !=
+                if (!shape_.rectangle && packed.native_interleaved.size() !=
                     demotion_manifest_.total_stream_bytes)
                     throw std::runtime_error(
                         "CPU oracle disagrees with demotion manifest byte count");
@@ -1254,38 +1380,55 @@ namespace llaminar2
                 if (!cpuToGpuExpertPackedReference(cpu_host_, result, &error))
                     throw std::runtime_error(
                         "CPU-to-GPU reference conversion failed: " + error);
+                if (shape_.rectangle)
+                {
+                    namespace sb = native_quantised_superblock;
+                    const auto &layout = promotion_layout_;
+                    const auto inside = [&](int n, int kb) {
+                        return n >= layout.gpu_first_row && n < layout.gpu_first_row + layout.N &&
+                               kb >= layout.gpu_first_column / 32 && kb < (layout.gpu_first_column + layout.K) / 32;
+                    };
+                    const auto code_bits = sb::superblockCodePlaneBits(result.codebook_id);
+                    const auto field_bytes = sb::superblockFieldBytes(result.codebook_id);
+                    for (int kb = 0; kb < result.K / 32; ++kb)
+                        for (int n = 0; n < result.N; ++n)
+                        {
+                            const size_t index = size_t(kb) * result.N + n;
+                            if (!inside(n, kb))
+                            {
+                                std::fill_n(result.payload.data() + index * result.payload_bytes_per_block,
+                                    result.payload_bytes_per_block, 0);
+                                if (result.metadata_layout)
+                                    for (unsigned bit = 0; bit < code_bits; ++bit)
+                                    {
+                                        const auto at = index * code_bits + bit;
+                                        result.codes[at / 8] &= ~(1u << (at % 8));
+                                    }
+                                else
+                                {
+                                    if (!result.setScaleWord(index, 0))
+                                        throw std::logic_error("Cannot initialize untouched GPU primary plane");
+                                    if (!result.mins.empty()) result.mins[index] = 0;
+                                    if (!result.emins.empty()) result.emins[index] = 0;
+                                }
+                            }
+                            if (result.metadata_layout && kb % sb::kBlocksPerSuperblock == 0 &&
+                                (kb + sb::kBlocksPerSuperblock <= layout.gpu_first_column / 32 ||
+                                 !inside(n, std::max(kb, layout.gpu_first_column / 32))))
+                            {
+                                const auto address = sb::blockMajorAddress(kb, n, result.N, 0);
+                                std::fill_n(result.superblocks.data() + address.superblock * field_bytes, field_bytes, 0);
+                            }
+                        }
+                }
                 return result;
             }
 
-            /** @return Exact read-only view over persistent source allocations. */
-            [[nodiscard]] ExpertTierGpuConstProjectionView sourceView() const
-            {
-                return ExpertTierGpuConstProjectionView{
-                    .payload = source_payload_.data(),
-                    .scales = source_scales_.data(),
-                    .mins = source_mins_.data(),
-                    .emins = source_emins_.data(),
-                    .payload_bytes = source_payload_.bytes(),
-                    .scales_bytes = source_scales_.bytes(),
-                    .mins_bytes = source_mins_.bytes(),
-                    .emins_bytes = source_emins_.bytes(),
-                };
-            }
+            /** @return Exact read-only descriptor of the fixture source. */
+            [[nodiscard]] ExpertTierGpuConstProjectionView sourceView() { return source_device_.view().asConst(); }
 
-            /** @return Exact writable view over persistent destination allocations. */
-            [[nodiscard]] ExpertTierGpuMutableProjectionView destinationView()
-            {
-                return ExpertTierGpuMutableProjectionView{
-                    .payload = destination_payload_.data(),
-                    .scales = destination_scales_.data(),
-                    .mins = destination_mins_.data(),
-                    .emins = destination_emins_.data(),
-                    .payload_bytes = destination_payload_.bytes(),
-                    .scales_bytes = destination_scales_.bytes(),
-                    .mins_bytes = destination_mins_.bytes(),
-                    .emins_bytes = destination_emins_.bytes(),
-                };
-            }
+            /** @return Exact writable descriptor of the fixture destination. */
+            [[nodiscard]] ExpertTierGpuMutableProjectionView destinationView() { return destination_device_.view(); }
 
             /** Enqueue one chunk conversion without any DMA for kernel profiling. */
             void enqueueOneKernel(Direction direction)
@@ -1346,7 +1489,7 @@ namespace llaminar2
                 {
                     const std::uint32_t units = std::min<std::uint32_t>(
                         chunk_capacity, demotion_layout_.unit_count - first);
-                    const std::size_t bytes = demotion_layout_.chunkBytes(units);
+                    const std::size_t bytes = demotion_layout_.chunkBytes(units,first);
                     if (!launchGpuToCpu(
                             sourceView(),
                             demotion_layout_,
@@ -1358,7 +1501,7 @@ namespace llaminar2
                         throw std::runtime_error(
                             "GPU-to-CPU streaming kernel launch rejected");
                     copyDeviceToHostAsync(
-                        pinned_cpu_.data() + demotion_layout_.chunkBytes(first),
+                        pinned_cpu_.data() + expertTierWirePrefix(demotion_layout_,first),
                         device_chunk_.data(),
                         bytes,
                         stream_);
@@ -1376,10 +1519,10 @@ namespace llaminar2
                 {
                     const std::uint32_t units = std::min<std::uint32_t>(
                         chunk_capacity, promotion_layout_.unit_count - first);
-                    const std::size_t bytes = promotion_layout_.chunkBytes(units);
+                    const std::size_t bytes = promotion_layout_.chunkBytes(units,first);
                     copyHostToDeviceAsync(
                         device_chunk_.data(),
-                        pinned_cpu_.data() + promotion_layout_.chunkBytes(first),
+                        pinned_cpu_.data() + expertTierWirePrefix(promotion_layout_,first),
                         bytes,
                         stream_);
                     if (!launchCpuToGpu(
@@ -1400,22 +1543,17 @@ namespace llaminar2
             int numa_node_ = -1;
             std::unique_ptr<TensorBase> tensor_;
             HostGpuExpertPackedProjection source_host_;
-            const NativeVnniFormatInfo &source_format_;
+            const NativeQuantisedFormatInfo &source_format_;
             ExpertTierWeightStreamManifest demotion_manifest_;
             ExpertTierWeightDeviceLayout demotion_layout_;
-            cpu::native_vnni::CPUNativeVNNIPackedWeights cpu_host_;
+            cpu::native_quantised::CPUNativeQuantisedPackedWeights cpu_host_;
+            std::vector<uint8_t> wire_oracle_;
+            std::optional<cpu::native_quantised::CPUNativeQuantisedPackedWeights> cpu_destination_;
             ExpertTierWeightStreamManifest promotion_manifest_;
             ExpertTierWeightDeviceLayout promotion_layout_;
             HostGpuExpertPackedProjection destination_host_;
             BenchmarkStream stream_;
-            DeviceBuffer<std::uint8_t> source_payload_;
-            DeviceBuffer<std::uint16_t> source_scales_;
-            DeviceBuffer<std::uint16_t> source_mins_;
-            DeviceBuffer<std::uint32_t> source_emins_;
-            DeviceBuffer<std::uint8_t> destination_payload_;
-            DeviceBuffer<std::uint16_t> destination_scales_;
-            DeviceBuffer<std::uint16_t> destination_mins_;
-            DeviceBuffer<std::uint32_t> destination_emins_;
+            BenchmarkGpuProjection source_device_, destination_device_;
             DeviceBuffer<std::uint8_t> device_chunk_;
             PinnedBytes pinned_cpu_;
             bool promotion_input_prepared_ = false;
@@ -1462,7 +1600,8 @@ namespace llaminar2
             output
                 << "Usage: " << program << " [options]\n"
                 << "  --format NAME|all          Quantized source format (default all)\n"
-                << "  --shape gate_up|down|all   Real expert projection shape\n"
+                << "  --shape gate_up|down|all|rectangle   Whole expert shapes or explicit benchmark rectangle\n"
+                << "       rectangle: original GPU70x512@(11,32), CPU95x256@(34,128), live47x256; excluded from all\n"
                 << "  --direction gpu-to-cpu|cpu-to-gpu|both\n"
                 << "  --mode kernel|streaming|both\n"
                 << "         service-finite|service-captured  CUDA public transaction wall timing\n"
@@ -1488,6 +1627,9 @@ namespace llaminar2
                 if (argument == "--help" || argument == "-h")
                 {
                     printUsage(std::cout, argv[0]);
+                    // Help terminates before native setup. std::exit skips
+                    // main's stack, so close its process owner explicitly.
+                    llaminar2::GPUDeviceProcessLifetime::retireActive();
                     std::exit(0);
                 }
                 if (argument == "--single-launch")
@@ -1629,6 +1771,7 @@ namespace llaminar2
                 result.push_back(kGateUpShape);
             if (options.shape == "all" || options.shape == kDownShape.name)
                 result.push_back(kDownShape);
+            if(options.shape==kRectangleShape.name)result.push_back(kRectangleShape);
             if (result.empty())
                 throw std::invalid_argument(
                     "unknown projection shape: " + options.shape);
@@ -1699,7 +1842,8 @@ namespace llaminar2
                 << "backend,numa_node,mode,direction,format,source_codebook,physical_codebook,"
                    "shape,n,k,unit_count,units_per_chunk,chunk_count,semantic_bytes,"
                    "mean_ms,gb_per_s,iterations,samples,economy_floor_gbps,"
-                   "validated,economical\n";
+                   "validated,economical,live_n,live_k,cpu_n,cpu_k,cpu_first_n,cpu_first_k,"
+                   "gpu_n,gpu_k,gpu_first_n,gpu_first_k,batch_mean_ms,fixture_geometry\n";
         }
 
         /** Emit one fully reproducible measurement row. */
@@ -1725,14 +1869,23 @@ namespace llaminar2
                    << measurement.iterations << ','
                    << measurement.samples << ','
                    << measurement.economy_floor_gbps << ",true,"
-                   << (measurement.economical ? "true" : "false") << '\n';
+                   << (measurement.economical ? "true" : "false") << ','
+                   << measurement.layout.N << ',' << measurement.layout.K << ','
+                   << measurement.layout.cpu_N << ',' << measurement.layout.cpu_K << ','
+                   << measurement.layout.cpu_first_row << ',' << measurement.layout.cpu_first_column << ','
+                   << measurement.layout.gpu_N << ',' << measurement.layout.gpu_K << ','
+                   << measurement.layout.gpu_first_row << ',' << measurement.layout.gpu_first_column << ',';
+            for(size_t i=0;i<measurement.batch_mean_ms.size();++i) {
+                if(i)output << ';';output << measurement.batch_mean_ms[i];
+            }
+            output << ',' << (measurement.shape.rectangle?"regression_rectangle":"whole_identity") << '\n';
         }
 
         /** Initialize backend-local IQ tables before any conversion is launched. */
         void initializeDecodeTables(int device)
         {
 #if defined(LLAMINAR_EXPERT_TIER_PERF_CUDA)
-            if (!cudaNativeVNNIInitIQGridTables_tuned())
+            if (!cudaNativeQuantisedInitIQGridTables_tuned())
                 throw std::runtime_error(
                     "CUDA production IQ table initialization failed");
 #else
@@ -1750,6 +1903,9 @@ namespace llaminar2
             const auto shapes = selectedShapes(options);
             const auto directions = selectedDirections(options);
             const auto modes = selectedModes(options);
+            if(std::any_of(shapes.begin(),shapes.end(),[](const auto& shape){return shape.rectangle;}) &&
+               std::any_of(modes.begin(),modes.end(),[](auto mode){return mode==MeasurementMode::ServiceFinite || mode==MeasurementMode::ServiceCaptured;}))
+                throw std::invalid_argument("Rectangle benchmark supports kernel/streaming only; service rectangle timing is not implemented");
 
             if (options.device >= deviceCount())
                 throw std::invalid_argument(
@@ -1793,11 +1949,11 @@ namespace llaminar2
                           << " shape=" << shapes.front().name
                           << " direction=" << directionName(directions.front())
                           << " units="
-                          << std::min<std::uint32_t>(
-                                 options.units_per_chunk,
-                                 static_cast<std::uint32_t>(
-                                     ((shapes.front().N + 63) / 64) *
-                                     (shapes.front().K / 32)))
+                          << fixture.profileLayout(directions.front()).maximum_units_per_chunk
+                          << " live_n=" << fixture.profileLayout(directions.front()).N
+                          << " live_k=" << fixture.profileLayout(directions.front()).K
+                          << " wire_bytes=" << fixture.profileLayout(directions.front()).chunkBytes(
+                              fixture.profileLayout(directions.front()).maximum_units_per_chunk)
                           << '\n';
                 return 0;
             }
@@ -1839,6 +1995,7 @@ namespace llaminar2
                                 ++uneconomical_rows;
                         }
                     }
+                    if(shape.rectangle)fixture.validateRoundTrip(); // Terminal byte checks stay outside all event brackets.
                 }
             }
             std::cout.flush();
@@ -1856,6 +2013,8 @@ namespace llaminar2
 /** Standalone Release benchmark entry point. */
 int main(int argc, char **argv)
 {
+    llaminar2::GPUDeviceProcessLifetime gpu_process_lifetime;
+
     try
     {
         return llaminar2::run(argc, argv);

@@ -4,8 +4,11 @@
  *
  * This setup-only model combines repeated native-kernel observations with an
  * independently measured streaming-memory limit. Its output is a weight-work
- * estimate, not a model benchmark or an allocation decision. Attention, KV/GDN,
- * communication, dependency scheduling and MTP acceptance remain separate; a
+ * estimate, not a model benchmark or an allocation decision. An optional
+ * separately observed CPU-only host-source stream preserves GPU-only
+ * compute eligibility and the main arithmetic/streaming endpoint invariant.
+ * Attention, KV/GDN, communication, dependency scheduling and MTP acceptance
+ * remain separate; a
  * caller must not advertise this component as complete request latency.
  */
 #pragma once
@@ -32,7 +35,7 @@ namespace llaminar2
     {
     public:
         /**
-         * @brief Select the largest aggregate-arithmetic source shape per format/expert triplet.
+         * @brief Select the largest aggregate-arithmetic source shape per format/operand policy/expert triplet.
          * @param model Root-published immutable GGUF directory, including main-layer boundary.
          * @return Stable ordered requests independent of tensor directory iteration order.
          *
@@ -43,7 +46,9 @@ namespace llaminar2
          * experts remain complete native triplets. Learned MTP sidecars are not
          * main-forward work. This reads no payload and estimates no capacity.
          */
-        static std::vector<PlanningWeightServiceSample> samples(const PlanningModelMetadata &model);
+        static std::vector<PlanningWeightServiceSample> samples(
+            const PlanningModelMetadata &model,
+            bool include_mtp_predictor = false);
 
         /**
          * @brief Gather bounded source and streaming observations once on discovery membership.
@@ -60,10 +65,14 @@ namespace llaminar2
          * @brief Seal independently authenticated memory and source-family observations.
          * @param memory Source-free streaming catalog, not cached matrix service.
          * @param kernels Ordinary projection and complete-expert catalogs.
+         * @param host_source_memory Optional CPU-only streaming service for immutable
+         *        host-source roles when CPU is excluded from compute. It is not
+         *        arithmetic evidence and never extends the main compute roster.
          * @throws std::invalid_argument for wrong/duplicate families or missing endpoints.
          */
         PlanningWeightServiceModel(PlanningKernelServiceCatalog memory,
-            std::vector<PlanningKernelServiceCatalog> kernels);
+            std::vector<PlanningKernelServiceCatalog> kernels,
+            std::optional<PlanningKernelServiceCatalog> host_source_memory = std::nullopt);
 
         /**
          * @brief Estimate an ordinary projection using its actual prepared format and local N/K.
@@ -77,18 +86,59 @@ namespace llaminar2
         double projectionSeconds(int rank, DeviceId device, const PlanningWeightOperand &weight, size_t rows) const;
 
         /**
-         * @brief Estimate this endpoint's complete routed FFNs under explicit uniform top-k routing.
+         * @brief Estimate one combined same-format projection volume executed inside a fused layer launch.
+         *
+         * Persistent per-layer GPU megakernels execute multiple same-format
+         * projections within a single cooperative launch rather than paying a
+         * standalone graph launch floor per sub-matrix. Aggregating their
+         * elements and activation widths amortizes fixed launch overhead across
+         * the layer's actual volume while retaining exact streaming bandwidth.
+         *
+         * @param rank Discovery/execution rank owning the observed endpoint.
+         * @param device Exact inventory endpoint visible to that rank.
+         * @param format Executed projection format (e.g. Q5_K, Q8_0, F16, F32).
+         * @param operand_precision Activation operand precision contract.
+         * @param total_elements Sum of @f$N_i \cdot K_i@f$ across the fused projections.
+         * @param activation_width_sum Sum of @f$(N_i + K_i)@f$ for FP32 activation traffic.
+         * @param rows Actual projection rows.
+         * @return Estimated seconds including the weight streaming bound.
+         */
+        double projectionVolumeSeconds(int rank, DeviceId device, std::string_view format,
+            FloatingActivationOperandPrecision operand_precision,
+            double total_elements, double activation_width_sum, size_t rows) const;
+
+        /**
+         * @brief Estimate actual routed projections under explicit uniform top-k routing.
          * @param work Compiled exact quotas/replication policy; not aggregate physical capacity.
          * @param token_rows Routing rows, not rows per individual expert.
-         * @return Estimated seconds; zero only for explicitly zero routed ownership/work.
+         * @return Estimated seconds; zero only for zero issued work. Fixed down
+         *         slices are charged even when this endpoint owns no gate/up.
          *
          * Charge expected nonempty groups, not K*T separate weight reads. No
          * future promotion benefit, observed hotness or MTP acceptance is invented.
+         * Projection-distributed work borrows the measured complete-FFN family
+         * operation rate, with explicit local N/K and per-role routing; it does
+         * not claim independently measured projection throughput or overlap.
          */
         double expertSeconds(int rank, DeviceId device,
             const PlanningRoutedExpertWeightWork &work, size_t token_rows) const;
 
-        /** @return Streaming service time for explicitly supplied traffic, not allocation capacity. */
+        /**
+         * @brief Estimate routed projections for an explicitly supplied routing expectation.
+         *
+         * Used when a multi-participant disjoint whole-expert tier prices its
+         * expected maximum per-participant barrier load @f$E[\max_i X_i]@f$
+         * instead of the single-participant mean @f$E[X_i]@f$. Non-owner roles
+         * (e.g., fixed down columns in GateUpOwnedDownColumns) still retain
+         * their full replicated routing population.
+         */
+        double expertSecondsForExpectation(int rank, DeviceId device,
+            const PlanningRoutedExpertWeightWork &work, size_t token_rows,
+            PlanningExpertWorkExpectation expectation) const;
+
+        /** @return Streaming service time for explicitly supplied traffic, not allocation capacity.
+         * CPU host-source roles use their separate observed catalog when present;
+         * missing rank evidence is fatal and never borrows another CPU service. */
         double memorySeconds(int rank, DeviceId device, double traffic_bytes) const;
 
         /** @return Immutable streaming evidence for joining other compute families by physical observer. */
@@ -96,10 +146,11 @@ namespace llaminar2
 
     private:
         /** @return Required format-specific projection catalog; absence is fatal, never another codebook. */
-        const PlanningKernelServiceCatalog &projection(std::string_view format) const;
+        const PlanningKernelServiceCatalog &projection(std::string_view format, FloatingActivationOperandPrecision operand_precision) const;
         /** @return Required complete-FFN format triplet; ordinary GEMM cannot substitute for it. */
         const PlanningKernelServiceCatalog &expert(const std::array<std::string, 3> &formats) const;
         PlanningKernelServiceCatalog memory_;
         std::vector<PlanningKernelServiceCatalog> kernels_;
+        std::optional<PlanningKernelServiceCatalog> host_source_memory_; ///< Separate CPU source role; not compute/arithmetic eligibility.
     };
 }

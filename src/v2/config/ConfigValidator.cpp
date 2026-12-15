@@ -7,6 +7,8 @@
  * Plan/apply intent is resolved by the typed planning-policy boundary; this
  * validator reports its errors without maintaining a second interpretation of
  * hard restrictions, preferences or automatic-versus-explicit placement.
+ * Model execution capabilities belong to typed placement and graph admission;
+ * this common validator must not reject an implemented expert policy by name.
  *
  * @author David Sanftenberg
  * @date February 2026
@@ -226,6 +228,44 @@ namespace llaminar2
     {
         ConfigValidator v;
 
+        v.addRule({
+            .id = "mtp-learned-scope-authority",
+            .description = "Learned economics scope is derived from frozen loaded runtime metadata",
+            .fix_hint = "Remove authored mtp.depth_policy.scope; the admitted runner derives this identity",
+            .applies = [](const OrchestrationConfig &) { return true; },
+            .check = [](const OrchestrationConfig &c) -> std::optional<std::string>
+            {
+                if (c.mtp.depth_policy.scope != MTPDepthPolicyScope{})
+                    return "MTP learned-policy scope is runtime-derived and cannot be authored in startup configuration.";
+                return std::nullopt;
+            },
+        });
+
+        v.addRule({
+            .id = "shared-predictor-target-required",
+            .description = "A separate shared predictor requires an explicit target artifact",
+            .fix_hint = "Pair --mtp-model <GGUF> with --model <target GGUF>",
+            .applies = [](const OrchestrationConfig &c) { return c.shared_predictor.has_value(); },
+            .check = [](const OrchestrationConfig &c) -> std::optional<std::string>
+            {
+                if (c.model_path.empty()) return "--mtp-model requires --model, including with --no-mtp";
+                return std::nullopt;
+            },
+        });
+
+        v.addRule({
+            .id = "ngram-storage-policy",
+            .description = "Requested ngram storage/distribution and local/shared cache arms have checked independent bounded policies",
+            .fix_hint = "Use explicit adaptive DeclaredRankLocal owners for --ngram-local-cache-*; ConsumerLocal is independent and rejects that arm. Keep separate local/shared/source ceilings; Auto remains replicated VRAM/RAM/mmap",
+            .applies = [](const OrchestrationConfig &) { return true; },
+            .check = [](const OrchestrationConfig &c) -> std::optional<std::string>
+            {
+                try { c.ngram_table_policy.validate(); }
+                catch (const std::invalid_argument &error) { return error.what(); }
+                return std::nullopt;
+            },
+        });
+
         // YAML parsing already enforces this geometry. Typed callers and the
         // lossless plan codec must reach the same admission rule; zero is not
         // an automatic sentinel for the runtime's allocated context capacity.
@@ -274,18 +314,6 @@ namespace llaminar2
                        c.device_for_this_rank->toShortString() +
                        " and --tp-devices both specified. "
                        "The primary device is determined by --tp-devices (first entry).";
-            },
-        });
-
-        v.addRule({
-            .id = "moe-routed-tensor-sharding-not-implemented",
-            .description = "Routed-expert tensor sharding is not implemented by the standard Qwen3.5 MoE path",
-            .fix_hint = "Use --moe-routed-expert-compute apportioned for the standard Qwen3.5 MoE path",
-            .applies = [](const OrchestrationConfig &c)
-            { return c.routed_expert_compute_policy == RoutedExpertComputePolicy::TensorSharded; },
-            .check = [](const OrchestrationConfig &) -> std::optional<std::string>
-            {
-                return "Routed-expert compute policy 'tensor-sharded' is not implemented for the standard Qwen3.5 MoE execution path. Use --moe-routed-expert-compute apportioned.";
             },
         });
 
@@ -428,6 +456,22 @@ namespace llaminar2
         // rules in the declarative validator means every CLI entry point sees
         // the same contract before model loading or MPI work begins.
         // =====================================================================
+
+        v.addRule({
+            .id = "benchmark-campaign-scope",
+            .description = "Campaigns own all prompt sources and incremental JSON artifacts",
+            .fix_hint = "Use benchmark --benchmark-campaign PATH without --prompt, --prompt-file or --benchmark-json-output",
+            .applies = [](const OrchestrationConfig &c)
+            { return c.benchmark_campaign_was_provided || !c.benchmark_campaign_path.empty(); },
+            .check = [](const OrchestrationConfig &c) -> std::optional<std::string>
+            {
+                if (!c.benchmark_mode) return "--benchmark-campaign requires benchmark mode.";
+                if (c.benchmark_campaign_path.empty()) return "--benchmark-campaign requires a nonempty JSON path.";
+                if (hasExplicitPrompt(c) || hasBenchmarkPromptFile(c) || !c.benchmark_json_output_path.empty())
+                    return "Benchmark campaign conflicts with singular prompt/JSON-output options.";
+                return std::nullopt;
+            },
+        });
 
         v.addRule({
             .id = "benchmark-prompt-source-mutex",

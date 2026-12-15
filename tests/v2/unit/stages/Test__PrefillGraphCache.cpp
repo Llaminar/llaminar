@@ -5,6 +5,8 @@
  * Device-free fixtures verify cache ownership and the physical prefill ladder.
  * The compact serving default must chunk long prompts without reducing context;
  * explicit larger inventories retain their selection and cache-budget coverage.
+ * Both GPU backends must preserve the 448-row checkpoint frontier inside the
+ * shared 512-row capacity rather than padding that frontier to the arena size.
  */
 
 #include <gtest/gtest.h>
@@ -12,6 +14,7 @@
 #include "backends/IWorkerGPUContext.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "execution/local_execution/engine/ForwardGraphTypes.h"
+#include "execution/local_execution/engine/ForwardGraphEntryOrdering.h"
 #include "execution/local_execution/engine/PrefillGraphCache.h"
 #include "execution/compute_stages/stages/MoERoutingStage.h"
 #include "execution/local_execution/graph/ComputeGraph.h"
@@ -22,10 +25,57 @@
 #include "utils/TestTensorFactory.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <optional>
+#include <stdexcept>
+#include <string>
 
 using namespace llaminar2;
 using namespace llaminar2::test;
 using namespace llaminar2::testing;
+
+namespace
+{
+    /** @brief Isolate one environment override without changing global DebugEnv. */
+    class ScopedPrefillMinimumEnvironment final
+    {
+    public:
+        /** @brief Save the caller's setting and begin with production defaults. */
+        ScopedPrefillMinimumEnvironment()
+        {
+            if (const char *value = std::getenv(kName)) previous_ = value;
+            clear();
+        }
+
+        /** @brief Restore the caller's environment even after a fatal assertion. */
+        ~ScopedPrefillMinimumEnvironment()
+        {
+            if (previous_) (void)::setenv(kName, previous_->c_str(), 1);
+            else (void)::unsetenv(kName);
+        }
+
+        ScopedPrefillMinimumEnvironment(const ScopedPrefillMinimumEnvironment &) = delete;
+        ScopedPrefillMinimumEnvironment &operator=(const ScopedPrefillMinimumEnvironment &) = delete;
+
+        /** @brief Supply an explicit coalescing floor to a subsequent reload. */
+        void set(int value)
+        {
+            if (::setenv(kName, std::to_string(value).c_str(), 1) != 0)
+                throw std::runtime_error("cannot set test prefill floor");
+        }
+
+        /** @brief Remove the override so a subsequent reload must use defaults. */
+        void clear()
+        {
+            if (::unsetenv(kName) != 0)
+                throw std::runtime_error("cannot clear test prefill floor");
+        }
+
+    private:
+        static constexpr const char *kName = "LLAMINAR_PREFILL_GRAPH_MIN_SEQ";
+        std::optional<std::string> previous_;
+    };
+}
 
 // =============================================================================
 // Helper: Capturable mock stage for graph capture tests
@@ -213,7 +263,8 @@ public:
     }
     void resetAuxiliaryStreams() override {}
 
-    void *createEvent() override { return nullptr; }
+    /** @copydoc IWorkerGPUContext::createEvent */
+    void *createEvent(GPUEventPurpose = GPUEventPurpose::Ordering) override { return nullptr; }
     void destroyEvent(void *) override {}
     void recordEvent(void *, void *) override {}
     void waitEvent(void *, void *) override {}
@@ -338,10 +389,94 @@ TEST(Test__PrefillGraphCache, DefaultConfig_MatchesExpectedDefaults)
 {
     PrefillGraphConfig config;
     EXPECT_TRUE(config.enabled);
-    EXPECT_EQ(config.minimum_padded_bucket_seq_len, 256);
+    EXPECT_EQ(config.minimum_padded_bucket_seq_len, 64);
     EXPECT_FALSE(config.trace);
     EXPECT_TRUE(config.buckets_enabled);
     EXPECT_EQ(config.max_cached_entries, 10u);
+}
+
+/** @brief Default selection and admission agree on economical short GPU tails. */
+TEST(Test__PrefillGraphCache, DefaultServingFloorPreservesSmallestSupportedBucket)
+{
+    ScopedPrefillMinimumEnvironment environment;
+    ExecutionConfig execution;
+    const PrefillGraphConfig defaults;
+    ASSERT_EQ(execution.prefill_graph_min_seq, kSupportedPrefillGraphBucketSizes.front());
+    ASSERT_EQ(defaults.minimum_padded_bucket_seq_len, execution.prefill_graph_min_seq);
+
+    for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        for (const int capacity : {32, 64, 128, 256, 512})
+        {
+            PrefillGraphConfig config;
+            config.minimum_padded_bucket_seq_len =
+                effectivePrefillGraphMinimumPaddedBucketSeqLen(
+                    execution.prefill_graph_min_seq, capacity);
+            PrefillGraphCache cache(config);
+            const auto buckets = rawPrefillGraphBucketsForResidentCapacity(
+                defaultPrefillGraphBuckets(), capacity, execution.prefill_graph_min_seq);
+            for (int live_rows = 2; live_rows <= capacity; ++live_rows)
+            {
+                const auto selected = selectPrefillGraphBucket(live_rows, buckets);
+                ASSERT_TRUE(selected);
+                if (live_rows <= 64)
+                    EXPECT_EQ(selected.bucket_seq_len, std::min(64, capacity));
+                auto key = makeGPUKey(selected.bucket_seq_len);
+                key.device_id = device;
+                const auto graph = buildCapturableGraph(device);
+                EXPECT_NE(cache.preflight(graph, key, nullptr, false, false,
+                              live_rows, selected.bucket_seq_len),
+                          PrefillGraphRejectReason::PaddedBucketBelowMinimum);
+            }
+        }
+    }
+}
+
+/** @brief Debug overrides remain explicit and disappear when removed. */
+TEST(Test__PrefillGraphCache, PrefillFloorReloadRestoresCanonicalDefault)
+{
+    ScopedPrefillMinimumEnvironment environment;
+    ExecutionConfig execution;
+    environment.set(256);
+    execution.reload();
+    EXPECT_EQ(execution.prefill_graph_min_seq, 256);
+    environment.clear();
+    execution.reload();
+    EXPECT_EQ(execution.prefill_graph_min_seq, kDefaultPrefillGraphMinBucketSize);
+}
+
+/** @test Both backends admit the economical checkpoint bucket within the same arena. */
+TEST(Test__PrefillGraphCache, Default448BucketPreservesSharedCapacity)
+{
+    const auto buckets = rawPrefillGraphBucketsForResidentCapacity(
+        defaultPrefillGraphBuckets(), 512, kDefaultPrefillGraphMinBucketSize);
+    ASSERT_EQ(buckets.back(), 512);
+    ASSERT_EQ(buckets.size(), 6u);
+    for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        PrefillGraphCache cache{PrefillGraphConfig{}};
+        const auto graph = buildCapturableGraph(device);
+        for (int live_rows = 385; live_rows <= 512; ++live_rows)
+        {
+            const auto selection = selectPrefillGraphBucket(live_rows, buckets);
+            ASSERT_TRUE(selection);
+            EXPECT_EQ(selection.bucket_seq_len, live_rows <= 448 ? 448 : 512);
+            auto key = makeGPUKey(selection.bucket_seq_len);
+            key.device_id = device;
+            EXPECT_EQ(cache.preflight(graph, key, nullptr, false, false,
+                          live_rows, selection.bucket_seq_len),
+                      PrefillGraphRejectReason::None);
+        }
+    }
+    // A participant admitted for 384 rows cannot grow its arena or capture
+    // family merely because the common supported inventory gained a bucket.
+    EXPECT_EQ(rawPrefillGraphBucketsForResidentCapacity(
+                  defaultPrefillGraphBuckets(), 384, kDefaultPrefillGraphMinBucketSize),
+              (std::vector<int>{64, 128, 256, 384}));
+    EXPECT_EQ(retainedPrefillGraphBucketLadder(
+                  buckets, 512, kDefaultPrefillGraphMaxCachedEntries -
+                                    kExpertOverlayPrefillGraphIdentityReserve),
+              buckets);
 }
 
 // =============================================================================
@@ -449,7 +584,7 @@ TEST(Test__PrefillGraphCache,
         /*maximum_bucket_count=*/8);
     EXPECT_EQ(
         retained,
-        (std::vector<int>{64, 128, 256, 384, 512, 576, 672, 768}));
+        (std::vector<int>{64, 128, 256, 384, 448, 544, 640, 768}));
     EXPECT_EQ(
         retainedPrefillGraphBucketLadder(
             {64, 128, 256}, 256, /*maximum_bucket_count=*/1),
@@ -661,6 +796,69 @@ TEST(Test__PrefillGraphCache, ChunkSchedule_UsesFixedIntervalAndRealTokenRange)
     EXPECT_EQ(schedule.chunks[2].bucket_seq_len, 128)
         << "A fixed real-token interval must retain one physical graph bucket "
            "for its short final tail.";
+}
+
+/** @test Every externally submitted resident bucket joins its preceding graph frontier. */
+TEST(Test__PrefillGraphCache, DeviceResidentBucketEntryRequiresPreviousForwardCompletion)
+{
+    for (const auto device : {DeviceId::cpu(), DeviceId::cuda(0), DeviceId::rocm(0)})
+        for (const auto input_hint : {DeviceId::cpu(), DeviceId::cuda(1), DeviceId::rocm(1)})
+        for (const int rows : {1, 64, 384, 4096})
+            for (const auto role : {ForwardParticipantOutputRole::TerminalOwner,
+                                   ForwardParticipantOutputRole::PipelineFollower})
+                for (const bool resident_chunk : {false, true})
+                    for (const bool setup_only : {false, true})
+                    {
+                        ForwardInput input;
+                        // Exact execution ownership is independent of an
+                        // omitted or differently placed request declaration.
+                        input.device = input_hint;
+                        input.seq_len = rows;
+                        input.execution_phase = ForwardExecutionPhase::Prefill;
+                        if (resident_chunk)
+                            input.device_prefill_chunk.emplace();
+                        if (setup_only)
+                            input.graph_submission_intent =
+                                ForwardGraphSubmissionIntent::MaterializeExecutableWithoutLaunch;
+                        const auto expected = device.is_gpu() && !setup_only &&
+                            (resident_chunk || role == ForwardParticipantOutputRole::PipelineFollower)
+                            ? ForwardGraphEntryDependency::PreviousForwardCompletion
+                            : ForwardGraphEntryDependency::PublishedRequestState;
+                        EXPECT_EQ(forwardGraphEntryDependency(input, device, role), expected)
+                            << "device=" << device.toString() << " rows=" << rows
+                            << " input_hint=" << input_hint.toString()
+                            << " resident_chunk=" << resident_chunk << " setup=" << setup_only;
+                    }
+}
+
+/** @test Production family selection never expands an exact admitted tail. */
+TEST(Test__PrefillGraphCache, RetainedBucketFamilyPreservesEconomicalRemainders)
+{
+    for (const int start : {0, 64, 8192})
+    {
+        const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+            {384, 64, 256, 128, 64}, start, 448);
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 2u);
+        EXPECT_EQ(policy.min_rebalance_interval_tokens, 384);
+        EXPECT_EQ(schedule.chunks[0].token_offset, start);
+        EXPECT_EQ(schedule.chunks[0].real_count, 384);
+        EXPECT_EQ(schedule.chunks[0].bucket_seq_len, 384);
+        EXPECT_EQ(schedule.chunks[1].token_offset, start + 384);
+        EXPECT_EQ(schedule.chunks[1].real_count, 64);
+        EXPECT_EQ(schedule.chunks[1].bucket_seq_len, 64);
+    }
+    for (const int cap : {128, 256, 384, 512, 4096})
+    {
+        const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+            {64, cap}, 17, cap + 64);
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 2u);
+        EXPECT_EQ(schedule.chunks.back().bucket_seq_len, 64);
+        EXPECT_EQ(schedule.chunks.back().real_count, 64);
+    }
 }
 
 TEST(Test__PrefillGraphCache, ChunkSchedule_RebalanceIntervalsCountRealTokensOnly)
@@ -2286,3 +2484,219 @@ TEST_F(PrefillGraphCacheGPUTest, NodeCount_ZeroForEmptyCapture)
 }
 
 #endif // HAVE_ROCM || HAVE_CUDA
+
+/** @test Exact fixed-pipeline widths tile the immutable suffix and price every retained owner. */
+TEST(Test__PrefillGraphCache, ExactFixedPipelineWidthScheduleReplay)
+{
+    constexpr auto exact = PrefillChunkWidthPolicy::ExactRetained;
+    EXPECT_EQ(exactPrefillGraphWidths(1), (std::vector<int>{1}));
+    EXPECT_EQ(exactPrefillGraphWidths(384),
+        (std::vector<int>{1, 2, 4, 8, 16, 32, 64, 128, 256, 384}));
+    EXPECT_EQ(exactPrefillGraphWidths(513),
+        (std::vector<int>{1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 513}));
+    EXPECT_EQ(exactPrefillGraphCacheEntries(384), 12u);
+    EXPECT_EQ(exactPrefillGraphCacheEntries(513, 13), 13u);
+    EXPECT_EQ(exactPrefillGraphCacheEntries(513, 20), 13u);
+    EXPECT_THROW((void)exactPrefillGraphCacheEntries(513, 12), std::invalid_argument);
+    EXPECT_THROW((void)exactPrefillGraphCacheEntries(0), std::invalid_argument);
+
+    const auto replay = [&](int maximum, int first, const std::vector<int> &expected) {
+        int logical_rows = 0;
+        for (const int width : expected) logical_rows += width;
+        const auto widths = exactPrefillGraphWidths(maximum);
+        const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(widths, first, logical_rows, exact);
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), expected.size());
+        int frontier = first;
+        for (std::size_t index = 0; index < expected.size(); ++index)
+        {
+            const auto &chunk = schedule.chunks[index];
+            EXPECT_EQ(chunk.chunk_index, index);
+            EXPECT_EQ(chunk.token_offset, frontier);
+            EXPECT_EQ(chunk.real_count, expected[index]);
+            EXPECT_EQ(chunk.bucket_seq_len, expected[index]);
+            EXPECT_TRUE(std::binary_search(widths.begin(), widths.end(), chunk.bucket_seq_len));
+            frontier += chunk.real_count;
+        }
+        EXPECT_EQ(frontier, first + logical_rows);
+    };
+    for (int request = 0; request < 4; ++request)
+    {
+        SCOPED_TRACE(request);
+        replay(384, 0, {384, 384});
+        replay(384, 311, {384, 128, 1});
+        replay(513, 0, {513, 512});
+        replay(513, 73, {513, 256, 32, 1});
+        replay(513, 311, {});
+        replay(513, 0, {1});
+    }
+
+    const std::vector<std::vector<int>> malformed_widths{
+        {1, 4, 8}, {1, 2, 2, 4, 8}, {0, 1, 2, 4, 8}, {2, 1, 4, 8}};
+    for (const auto &widths : malformed_widths)
+    {
+        const auto malformed = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(widths, 9, 3, exact);
+        EXPECT_FALSE(planPrefillChunkSchedule(malformed));
+    }
+    auto malformed = PrefillChunkSchedulerPolicy::forRetainedBucketFamily({1, 2, 4, 8}, 9, 3, exact);
+    malformed.fixed_chunk_real_tokens = 8;
+    EXPECT_FALSE(planPrefillChunkSchedule(malformed));
+    const auto ordinary = planPrefillChunkSchedule(
+        PrefillChunkSchedulerPolicy::forRetainedBucketFamily({2, 0, 1, 4, 8, 2}, 9, 3));
+    ASSERT_TRUE(ordinary);
+    ASSERT_EQ(ordinary.chunks.size(), 1u);
+    EXPECT_EQ(ordinary.chunks.front().bucket_seq_len, 4);
+}
+
+/** @test Balanced-PP adaptive prefill chunking cuts pipeline bubble without extra weight passes or regressions. */
+TEST(Test__PrefillGraphCache, BalancedPPAdaptiveChunkingPreservesChunkCountAndExcludesSkewedAndLong)
+{
+    const std::vector<int> buckets = {64, 128, 256, 384, 448, 512};
+
+    // Truly balanced pipelines (C24/R24=1.00, 16/16/16=1.00, 22/26=0.85) at p595:
+    // K=2 preserved with exact retained bucket 384 on chunk 0 (0 padding, exact GPU materializer parity)
+    // and smallest retained bucket 256 on tail chunk 1 (384+211 -> buckets 384+256 = 640 physical rows).
+    for (const std::vector<int> &stages : std::vector<std::vector<int>>{{24, 24}, {16, 16, 16}, {22, 26}})
+    {
+        const int adaptive = resolveBalancedPPPrefillChunkRealTokens(stages, buckets, 595);
+        EXPECT_EQ(adaptive, 384);
+
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        policy.adaptive_max_chunk_real_tokens = adaptive;
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 2u);
+        EXPECT_EQ(schedule.chunks[0].token_offset, 0);
+        EXPECT_EQ(schedule.chunks[0].real_count, 384);
+        EXPECT_EQ(schedule.chunks[0].bucket_seq_len, 384);
+        EXPECT_EQ(schedule.chunks[1].token_offset, 384);
+        EXPECT_EQ(schedule.chunks[1].real_count, 211);
+        EXPECT_EQ(schedule.chunks[1].bucket_seq_len, 256);
+    }
+
+    // Longer 2-chunk prompt (N=800): picks exact retained bucket 448 + tail 352 in 384.
+    {
+        auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 64, 800);
+        policy.adaptive_max_chunk_real_tokens = resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 800);
+        EXPECT_EQ(policy.adaptive_max_chunk_real_tokens, 448);
+        const auto schedule = planPrefillChunkSchedule(policy);
+        ASSERT_TRUE(schedule) << schedule.error;
+        ASSERT_EQ(schedule.chunks.size(), 2u);
+        EXPECT_EQ(schedule.chunks[0].token_offset, 64);
+        EXPECT_EQ(schedule.chunks[0].real_count, 448);
+        EXPECT_EQ(schedule.chunks[0].bucket_seq_len, 448);
+        EXPECT_EQ(schedule.chunks[1].token_offset, 512);
+        EXPECT_EQ(schedule.chunks[1].real_count, 352);
+        EXPECT_EQ(schedule.chunks[1].bucket_seq_len, 384);
+    }
+
+    // Asymmetric C16/R32 (0.50 < 0.75, Q8_0), skewed C42/R6 (0.14 < 0.75), PP=1, single-chunk (<=512),
+    // near-full (950), exact multiples (1024), long 64K, and ExactRetained stay untouched (0).
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({16, 32}, buckets, 595), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({42, 6}, buckets, 595), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({48}, buckets, 595), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({}, buckets, 595), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 512), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 950), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 1024), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens({24, 24}, buckets, 65449), 0);
+    EXPECT_EQ(resolveBalancedPPPrefillChunkRealTokens(
+        {24, 24}, exactPrefillGraphWidths(512), 595, PrefillChunkWidthPolicy::ExactRetained), 0);
+
+    // Invalid policy combinations (including non-bucket adaptive ceilings) are rejected cleanly.
+    {
+        auto bad = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        bad.fixed_chunk_real_tokens = 256;
+        bad.adaptive_max_chunk_real_tokens = 384;
+        EXPECT_FALSE(planPrefillChunkSchedule(bad));
+    }
+    {
+        auto bad = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        bad.adaptive_max_chunk_real_tokens = 320;
+        EXPECT_FALSE(planPrefillChunkSchedule(bad));
+    }
+    {
+        auto bad = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        bad.adaptive_max_chunk_real_tokens = -1;
+        EXPECT_FALSE(planPrefillChunkSchedule(bad));
+    }
+    {
+        auto bad = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(buckets, 0, 595);
+        bad.adaptive_max_chunk_real_tokens = 640;
+        EXPECT_FALSE(planPrefillChunkSchedule(bad));
+    }
+}
+
+/** @test Incomplete dependency ledger on finish() or throwing capture body resets phase cleanly so teardown invalidateAll() never aborts. */
+TEST(Test__PrefillGraphCache, CaptureFinishIncompleteDependencyPlanResetsPhaseForTeardownInvalidation)
+{
+    PrefillGraphConfig config;
+    PrefillGraphCache cache(config);
+    PrefillMockGPUContext gpu_ctx;
+    void *explicit_stream = gpu_ctx.createStream();
+
+    const auto key = makeGPUKey(512);
+    cache.markWarmedUp(key);
+
+    int stage0_token = 0;
+    int stage1_token = 0;
+    GraphCaptureDependencyLedger ledger(
+        key.device_id,
+        explicit_stream,
+        {
+            GraphCaptureDependencyLedger::StagePlan{
+                .stage_identity = &stage0_token,
+                .stage_name = "stage_0",
+                .recording_stream = explicit_stream,
+            },
+            GraphCaptureDependencyLedger::StagePlan{
+                .stage_identity = &stage1_token,
+                .stage_name = "stage_1",
+                .recording_stream = explicit_stream,
+            },
+        },
+        "incomplete_sibling_abort_replay");
+
+    // Simulate a sibling rank aborting mid-capture: stage_0 records, stage_1 is
+    // skipped before body returns false, so ScopedBackendGraphCapture::finish()
+    // exits native capture and throws std::logic_error for the incomplete plan.
+    EXPECT_THROW(
+        (void)cache.captureAndInstantiate(
+            key,
+            &gpu_ctx,
+            explicit_stream,
+            [&]() {
+                ledger.beginStage(&stage0_token);
+                ledger.completeStage(&stage0_token);
+                return false;
+            },
+            &ledger),
+        std::logic_error);
+
+    EXPECT_EQ(gpu_ctx.capture_probe_.begin_calls, 1);
+    EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 1);
+    EXPECT_EQ(gpu_ctx.capture_probe_.instantiate_calls, 0);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_FALSE(cache.hasGraph(key));
+
+    // Teardown invalidation must succeed cleanly instead of calling std::terminate().
+    EXPECT_NO_THROW(cache.invalidateAll(PrefillGraphRejectReason::InvalidatedByPlacement));
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+
+    // A throwing capture body must also leave the entry Cold and safe for teardown invalidation.
+    cache.markWarmedUp(key);
+    EXPECT_THROW(
+        (void)cache.captureAndInstantiate(
+            key,
+            &gpu_ctx,
+            explicit_stream,
+            []() -> bool {
+                throw std::runtime_error("injected capture body exception");
+            }),
+        std::runtime_error);
+    EXPECT_EQ(gpu_ctx.capture_probe_.begin_calls, 2);
+    EXPECT_EQ(gpu_ctx.capture_probe_.end_calls, 2);
+    EXPECT_EQ(cache.phase(key), PrefillGraphPhase::Cold);
+    EXPECT_NO_THROW(cache.invalidateAll(PrefillGraphRejectReason::InvalidatedByPlacement));
+}

@@ -19,11 +19,27 @@ The golden rule of this codebase: **isolated kernel speedups do not always trans
 to full-model speedups.** Always confirm a win on the real `benchmark` subcommand, and
 always re-run parity before trusting it.
 
+For isolated kernel work, follow the shared
+[production kernel replay procedure](../llaminar-testing/references/kernel-replay.md).
+It is the canonical correctness/timing method: retain the production graph and
+inputs, prove dirty reuse, then collect events and separate profiler evidence.
+The CUDA attachment and observer rules below remain authoritative.
+
 ## Production hot-path invariants
 
 CUDA kernel tuning must preserve the production execution architecture, not
 trade architecture for an isolated microbenchmark win:
 
+- **Prefer register-resident work.** Keep per-thread reusable operands,
+  accumulators and intermediate results in registers through their consumers.
+  Evaluate layouts, tiling and producer/consumer fusion that remove unnecessary
+  shared/global-memory staging, reloads and barriers. Shared memory remains
+  appropriate for measured cooperative reuse and required synchronization.
+  Shorten live ranges while preserving independent arithmetic chains and the
+  numerical contract. Inspect final SASS for the actual fused entry and its
+  helpers; qualify spills, shuffle traffic and occupancy on each target.
+  Promote measured production wins under the existing zero-spill policy;
+  increased register residency alone is not a performance result.
 - **No dynamic allocation or deallocation.** Hot-path kernels and launch
   bridges consume persistent workspace bindings. `cudaMalloc`,
   `cudaMallocAsync`, `cudaFree`, container growth, or hidden scratch allocation
@@ -52,6 +68,16 @@ trade architecture for an isolated microbenchmark win:
   record/wait edges, and collectives must be capturable. Homogeneous GPU
   inference requires one complete captured graph; segmented execution is not a
   tuning fallback.
+- **Treat reusable scratch as dirty.** `WorkspaceOverwriteContract.h` binds
+  the checked consumed extent and exact stream; a complete producer must succeed
+  before its reducer or publication receives a read view. Prove every consumed
+  slot is written, including empty K partitions and absent-route zeros. Unused
+  capacity may remain garbage. Preserve initialization for read-modify-write
+  accumulators, recurrent state and protocol metadata. Dense/shared projections
+  and routed MoE need the same proof: poison all mutable scratch across retained
+  large/small/empty replays, compare output bytes, and inspect native graphs for
+  unnecessary clears. A timing-only clear deletion is diagnostic evidence;
+  installed changes require all-format gates and matched Release HTTP/model runs.
 
 ---
 
@@ -60,20 +86,22 @@ trade architecture for an isolated microbenchmark win:
 Before touching anything, capture a baseline so every change is measured against it.
 
 ```bash
-# Release build of the engine (always Ninja, never limit parallelism)
-ninja -C build_v2_release llaminar2
+# Use the Ninja executable recorded by the configured build tree.
+cmake --build build_v2_release --target llaminar2 --parallel
 
 # Baseline throughput (1st "Throughput" line = prefill, 2nd = decode)
 ./build_v2_release/llaminar2 benchmark -m <model>.gguf -d cuda:0 2>/dev/null | grep -iE "Throughput"
 ```
 
-Record the prefill/decode tok/s and the noise band (run 2-3×; typical noise is a few
-tok/s on prefill, <0.5 tok/s on decode). A change inside the noise band is **not** a win.
+Record the prefill/decode tok/s and the measured noise band. Use warmed,
+interleaved A/B and B/A runs with identical prompt tokens, seed, sampling and
+MTP work; do not assume a fixed tok/s noise allowance. A change inside the
+observed noise band is **not** a win. For an auto-planned topology, save the
+unprofiled plan first and apply that same document to both candidates.
 
-> **Parity gate (must stay PASS the whole time):**
-> ```bash
-> ctest --test-dir build_v2_integration -R "<Model>ParityTest_(Prefill|Decode)Parity.*CUDA" --output-on-failure
-> ```
+Use `.agents/llaminar-testing/SKILL.md` to select the exact generated HF parity
+cells for the affected model/topology and reuse the unchanged Unit/preflight
+receipt. Do not use a stale regex that can silently select no tests.
 
 ---
 
@@ -92,9 +120,13 @@ LLAMINAR_PERF_STATS_GPU_STAGE_TIMING=1 \
 
 Rank `stage_gpu.graph_replay.total` and graph/segment rows alongside
 `forward_graph`, `forward_pass`, `kernel`, `mtp`, and model-specific route
-counters. A monolithic captured graph intentionally does not pretend to have
-per-stage event attribution inside replay. Use `nsys` to identify kernels
-inside that graph, then target a single launch with `ncu`.
+counters. Whole-graph PerfStats timing alone does not supply per-stage replay
+attribution. The opt-in native observer described in
+`references/native-graph-events.md` joins canonical capture-stage names to GPU
+event intervals and produces an interactive stage report without CUPTI.
+Conditional bodies remain opaque and event overhead must be measured against
+an uninstrumented control. When attachment is safe, use `nsys` to identify
+kernels inside the graph, then target a single launch with `ncu`.
 
 `LLAMINAR_PROFILING=1` is deprecated. It aliases the PerfStats summary and GPU
 replay-event request for compatibility, emits a warning, and must never disable
@@ -109,6 +141,15 @@ explicit target).
 
 ## Profiler attachment and privilege rules
 
+- **Driver safety comes before attachment.** Open a driver-diagnostic window
+  around profiler experiments. If an attachment produces an NVIDIA Xid,
+  assertion, reset, or hang, stop further CUPTI/NCU/NSYS attempts on that
+  environment; a model-free probe failing this way is not permission to try a
+  larger model. Preserve the report and use non-attached structural/resource
+  evidence. Repeat attachment only after the driver/tooling cause is resolved
+  or an explicitly authorized isolated investigation. See
+  `.agents/cuda-tuning/references/native-graph-events.md` for diagnostic commands
+  that do not attach CUPTI and for their interpretation limits.
 - Resolve Nsight Systems with `command -v nsys`; the devcontainer package
   installs it as `/usr/local/bin/nsys`, independently of the CUDA toolkit.
   Nsight Compute remains `/usr/local/cuda/bin/ncu`.
@@ -125,6 +166,103 @@ explicit target).
   they do not auto-bootstrap MPI.
 - Write `.nsys-rep` and `.ncu-rep` artifacts under `/tmp` or another explicit
   result directory, not in the repository.
+
+### Graph audits without profiler attachment
+
+Read `.agents/cuda-tuning/references/native-graph-events.md` before using the
+standalone parent-graph event observer under this skill's `scripts/`. It records
+native DAG edges, geometry and selected event brackets without changing model
+arithmetic or entering conditional bodies. It is **diagnostic instrumentation**,
+not a production dependency or an alternative execution mode. Selected-node
+brackets include scheduler/event overhead; they are not kernel service times,
+hardware counters, or proof of canonical performance.
+
+For named compute-stage attribution, set
+`LLAMINAR_NATIVE_EVENT_TRACE_REQUIRE_STAGE_NAMES=1` on the observer run and omit
+its kernel filter. Render the exact trace directory with
+`tests/v2/performance/kernels/native_graph_stage_report.py --trace-dir TRACE_DIR
+--output REPORT_DIR`. The standalone HTML timeline/table and JSON/CSV preserve
+GPU spans, covered intervals, exclusive native-node ownership, nested scopes,
+unowned graph plumbing and partial measurements. They show the last completed
+replay of each executable. Conditional bodies remain opaque. Stage spans and
+node sums can overlap, so neither is a whole-graph elapsed sum. Require the
+paired control's token IDs, live rows, prefix behavior and MTP work to match,
+and report instrumentation overhead separately from canonical throughput.
+
+The same reference documents the host-boundary tracer for prefill time outside
+those parents. Separate pinned prefix allocation, queued GPU completion and
+host computation; their nested/overlapping intervals must not be added as
+independent costs. Authenticate its token stream and overhead against a matched
+unobserved run before assigning the remainder to a kernel.
+
+For a single-thread audit, join executed dispatches or the exact retained graph
+inventory to source. Distinguish literal one-thread launches, many-thread
+kernels doing bulk work on lane zero, cooperative reductions with a scalar
+final store, and fixed-size controller publication. Captured occurrences are
+not replay counts; source matches alone are not evidence that a path ran.
+For duplicate-compute and NCCL investigations, use the reference's launch-count
+and native-extent audit: bind executable generations, separate setup/warmup
+from measured submissions, and prove argument/producer lifetimes. Enumerating
+conditional children establishes potential inventory; it does not measure
+their execution frequency or change the timing observer's opaque-body boundary.
+For communication-free estimates, recompute a dependency critical path rather
+than subtracting summed inclusive communication time. Preserve queue-order
+assumptions, identify unresolved peer joins and opaque conditional bodies, and
+label event-bracket estimates as such.
+The reference also documents local expert-phase timing/resource records and
+how to avoid mistaking a long native-memset bracket for pure memory service.
+For kernel scaling, use its communication-free local-shape ranking procedure:
+complete 1/2/4 curves, separate main/suffix workloads and ownership modes, then
+corroborate absolute lost time against the executed dependency critical path.
+The backend-neutral CSV/JSON/SVG reporter lives under
+`tests/v2/performance/kernels/plot_kernel_shard_scaling.py`.
+
+### Profiling an automatically planned MPI topology
+
+Freeze an **unprofiled** `llaminar2 plan --output <plan.json>` with the same
+model, context, MTP and placement intent as the benchmark. Apply that document
+only for the diagnostic run. Profiling the automatic search itself perturbs its
+measured costs and can select a different continuation backend. Canonical
+performance measurements must still use their original production invocation.
+
+Resolve the target domain's owner through the saved execution membership:
+
+```bash
+# Domain names come from this plan, not a CUDA/ROCm naming convention.
+jq -r --arg domain '<selected-domain-name>' '
+  .configuration as $c |
+  ($c.domain_definitions[] | select(.name == $domain) | .owner_rank) as $owner |
+  if $c.execution_rank_selection == null then $owner
+  else $c.execution_rank_selection[$owner] end
+' <plan.json>
+```
+
+This result is the original/discovery MPI rank. Compare it with
+`OMPI_COMM_WORLD_RANK` in the per-rank profiler wrapper. `owner_rank` and the
+application's log rank belong to the selected **execution** communicator;
+they are not necessarily the launch rank. For example, membership `[1,0]`
+means execution owner 0 runs in discovery process 1. Profiling launch rank 0
+can collect CUDA startup probes yet miss all CUDA inference after selection.
+The same mistake affects ROCm followers. Never infer ownership from socket
+number, vendor name, or a previous run.
+
+Keep the benchmark's MPI count and physical-core binding. Start the profiler
+inside only the selected rank, then exec `llaminar2 benchmark --config
+<plan.json> --no-mpi-bootstrap` with the original prompt, seed and sampling
+settings; other ranks exec the same command without the profiler. Log both
+rank namespaces and the chosen backend. Use `LLAMINAR_PROFILER_NORMAL_EXIT=1`
+for the diagnostic: ordinary successful CLI exit intentionally uses `_exit`,
+which skips profiler trace-buffer finalizers. Preserve the variable through
+MPI/`sudo -E`, and leave it unset in canonical timing/service commands.
+
+Authenticate the result by finding real model kernels during the measured
+request interval, on the intended devices. Graph-construction events, startup
+projection probes, or a successful profiler exit alone are insufficient. The
+tested `nsys --cuda-graph-trace=node` path traces retained mixed-vendor CUDA
+inference when attached to the resolved owner. Separate startup, prefill and
+decode; summed busy time across devices and persistent wait/service kernels is
+not critical-path latency. Keep profiled throughput separate from the warmed,
+unprofiled benchmark.
 
 ### Prove profiler attachment before a model run
 
@@ -150,7 +288,8 @@ launch instances from the focused test. A report containing
 normally say `CUDA profiling might have not been started correctly` or report
 only graph-node creation. Check privilege first.
 
-CUDA 13 conditional/device-loop graphs expose a second tool boundary on Ampere:
+After confirming the correct process and normal-exit flushing, CUDA 13
+conditional/device-loop graphs can expose a second tool boundary on Ampere:
 the tested Nsight Systems 2025.3 and 2026.1 releases can collect ordinary eager
 and simple captured graphs yet omit all activities from Llaminar's complete
 production conditional graph. Confirm this by comparing the smoke test with the
@@ -199,7 +338,7 @@ profile. The critical details are: attach to `llaminar2` directly with
 so the launch budget reaches captured inference:
 
 ```bash
-RUNTIME_KERNELS='regex:(buildGrouped|build_active|count_per|cuda_attention|cuda_derive_attention|cuda_gated|cuda_gdn|cuda_q_gate|cuda_short_conv1d|exclusive_scan|float_to_int|fp32_|grouped_|groupedImma|quantize_activations|router_gate|scatter_tokens|shared_expert|softmax_topk|embedding_lookup|fused_|mtpConcat|requestTerminal|cuda_kv|residual_add|rmsnorm|rope_|flash_attention|nativeVnniTC|route_logits|shiftedMTP|ring_append|ring_gather)'
+RUNTIME_KERNELS='regex:(buildGrouped|build_active|count_per|cuda_attention|cuda_derive_attention|cuda_gated|cuda_gdn|cuda_q_gate|cuda_short_conv1d|exclusive_scan|float_to_int|fp32_|grouped_|groupedImma|quantize_activations|router_gate|scatter_tokens|shared_expert|softmax_topk|embedding_lookup|fused_|mtpConcat|requestTerminal|cuda_kv|residual_add|rmsnorm|rope_|flash_attention|nativeQuantisedTC|route_logits|shiftedMTP|ring_append|ring_gather)'
 
 sudo -E /usr/local/cuda/bin/ncu \
   --target-processes all \
@@ -244,7 +383,8 @@ only. It does not replace warmed unprofiled Release timing, and it does not
 certify occupancy or spills.
 
 If NCU prints `No kernels were profiled`, first run the profiler-attachment
-smoke above, then inspect the report's `Available Kernels`. Do not switch to
+smoke above, verify the selected execution/discovery-rank mapping for MPI,
+then inspect the report's `Available Kernels`. Do not switch to
 eager execution, segmented graphs, late `cudaProfilerStart()`, or a host-side
 surrogate to make the profiler easier to use; those are different execution
 paths.
@@ -321,11 +461,13 @@ For the Qwen 3.6 35B grouped-prefill path, a proven real-graph selector is
 `SpeedOfLight` supply registers, launch geometry, achieved occupancy, and the
 compute/memory throughput balance.
 
-> 🧹 **MANDATORY CLEANUP after every ncu run** (ncu leaves zombie processes that hold
-> the GPU and corrupt the next run):
-> ```bash
-> sudo pkill -9 -f "llaminar2 oneshot"; sudo pkill -9 -f "ncu --kernel"; sleep 1; nvidia-smi
-> ```
+After each profiler invocation, verify that its process tree exited and released
+the GPU before starting another measurement. A profiler interrupted during replay
+can leave a child holding a device; identify that exact PID and terminate only
+the process tree owned by the diagnostic, first gracefully. Never use broad
+`pkill` patterns that could kill a user's server or another agent's work. Check
+`nvidia-smi` afterward. A normal successful profiler exit does not require killing
+anything.
 
 ### What to read first
 
@@ -358,7 +500,7 @@ directly. Keep `--target-processes all` when the harness can fork, preserve its
 shape/format/M filters, and recalculate launch skip whenever the warmup or
 candidate order changes.
 
-### Prove NativeVNNI IMMA and vectorized memory execution
+### Prove NativeQuantised IMMA and vectorized memory execution
 
 Do not infer tensor-core use from a source-level `mma.sync` spelling or a
 candidate-family name. Profile the actual production-selected candidate and
@@ -366,15 +508,15 @@ record the GA102 IMMA and memory-width counters on one isolated extra launch:
 
 ```bash
 sudo -E /usr/local/cuda/bin/ncu \
-  --kernel-name "nativeVnniTC" --launch-skip 1 --launch-count 1 \
+  --kernel-name "nativeQuantisedTC" --launch-skip 1 --launch-count 1 \
   --metrics \
 sm__inst_executed_pipe_tensor_op_imma.sum,\
 smsp__average_inst_executed_pipe_tensor_op_imma_per_warp,\
 smsp__sass_inst_executed_op_memory_128b.sum,\
 smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.ratio \
-  --target-processes all -o /tmp/native_vnni_instruction_proof -f \
-  ./build_v2_release/tests/v2/v2_perf_cuda_native_vnni_gemm \
-  --gtest_filter="CUDANativeVNNIGemmPerf.Performance_AllFormats_AllShapes"
+  --target-processes all -o /tmp/native_quantised_instruction_proof -f \
+  ./build_v2_release/tests/v2/v2_perf_cuda_native_quantised_gemm \
+  --gtest_filter="CUDANativeQuantisedGemmPerf.Performance_AllFormats_AllShapes"
 ```
 
 The command MUST use the harness's normal shape/format/M filters so Nsight sees
@@ -393,12 +535,12 @@ so it is a valid proxy for those kernels.
 
 ```bash
 # Build the perf test (Release)
-ninja -C build_v2_release tests/v2/v2_perf_cuda_native_vnni_gemm
+cmake --build build_v2_release --target v2_perf_cuda_native_quantised_gemm --parallel
 
 # Correctness gate is cosine >= 0.9990 vs cuBLAS. The full-shape sweep is SLOW
 # (single-threaded CPU reference, several minutes) — ALWAYS scope to the shapes you care about.
 LLAMINAR_CUDA_NATIVE_GEMM_SHAPES="35BMoE_Expert_GateUp,35BMoE_Expert_Down" \
-  ./build_v2_release/tests/v2/v2_perf_cuda_native_vnni_gemm --gtest_filter="*"
+  ./build_v2_release/tests/v2/v2_perf_cuda_native_quantised_gemm --gtest_filter="*"
 ```
 
 Useful env filters (comma-separated, case-insensitive): `LLAMINAR_CUDA_NATIVE_GEMM_FORMATS`,
@@ -406,135 +548,33 @@ Useful env filters (comma-separated, case-insensitive): `LLAMINAR_CUDA_NATIVE_GE
 `LLAMINAR_CUDA_NATIVE_GEMM_BENCH`, `LLAMINAR_CUDA_NATIVE_GEMM_WORKERS`.
 
 Add new production shapes to `kQwenShapes` in
-`tests/v2/performance/kernels/cuda/gemm/CUDANativeVNNIGemmPerfCommon.h` so the harness
+`tests/v2/performance/kernels/cuda/gemm/CUDANativeQuantisedGemmPerfCommon.h` so the harness
 covers the exact GEMMs a model actually runs.
 
-### Generated GEMM/GEMV dispatch training pipeline
+### Generated GEMM/GEMV exact overlays
 
-Read `.agents/nativevnni-gemm-tuning/SKILL.md` for the shared corpus, learner,
-certification, Git LFS, and installation workflow. This section owns only
-CUDA-specific kernel/profiler constraints.
+Use [NativeQuantised exact-overlay tuning](../nativequantised-gemm-tuning/SKILL.md) for
+shared geometry, source aliases, exact selection, retention and installation.
+Generic fitting is retired. Add model and physical TP shapes to the shared
+manifest, not CUDA-private lists; preserve runtime generic decisions for unseen
+shapes. Every forced candidate must report its actual launch family.
 
-Do not land source-level "one shape gets this tile" overrides for CUDA NativeVNNI
-unless the user explicitly asks for a temporary experiment. The durable path is:
+M1 WIDE, DIRECT, global KPAR and CTA-local fused KPAR remain distinct physical
+families. Grouped verifier execution inherits the staged serial arithmetic;
+no independently selected reduction tree may enter an exact overlay. Keep
+source-to-execution codebook aliases explicit in runtime-key composition.
 
-1. Add or confirm the production shapes in
-   `tests/v2/performance/kernels/cuda/gemm/CUDANativeVNNIGemmPerfCommon.h`.
-2. For decode/GEMV dispatch tables, use the Git-LFS-aware turnkey transaction:
-   `scripts/train_native_vnni_dispatch.sh --backend cuda --install`.
-   The lower-level `refresh_native_vnni_dispatch_tables.sh` remains the phase
-   executor used by the driver and for focused diagnostic collection.
-   It first sweeps and freezes `Fast M=1`, then certifies grouped verifier
-   `M=2..16,31` against that exact staged serial policy. Fifteen drafts require
-   verifier M16 because the target pass includes one bonus row; M31 is a deeper
-   sentinel, not a runtime maximum. Installation requires this complete matrix.
-   The M1 broad sweep runs complete sample-interleaved candidate rounds. Failed
-   development-CV cells are converted by
-   `tests/v2/performance/kernels/native_vnni_dispatch/paired_requests.py` into
-   typed, concrete candidate-pair
-   manifests; the CUDA trainer batches those requests, the compiler absorbs the
-   dimensionless tournament ratios, and CV repeats before sealed evaluation.
-   The CUDA decode sweep trainer uses deterministic structurally-valid packed
-   payloads, not per-element random quantization, so giant LM-head refreshes do
-   not stall in host fixture generation. It still constructs the real tensor
-   classes and production VRAM-pool preparation path.
-   Policy fitting itself may use every CUDA and ROCm device through the exact
-   leaf-primary scorer DSOs. The wrapper auto-discovers them; use
-   `--policy-accelerators` and `--policy-lanes` to make ownership explicit.
-   These launches score authenticated regret matrices, not candidate kernels,
-   and cannot enter canonical timing or Nsight evidence. CUDA/HIP workers are
-   process-isolated, and an explicitly requested accelerator failure is fatal.
-   A production refresh also emits a provenance-bound profiler request for
-   every physical candidate observation. Nsight Compute starts with collection
-   disabled; packing, graph capture, route proof, correctness, and warmup remain
-   outside profiling, and `cuProfilerStart` brackets one extra production
-   launch per pass. Never run `ncu` around canonical timing or import
-   replay-inflated profiler duration as the dispatch latency. Multi-kernel
-   candidates retain one ordered evidence record per physical dispatch.
-   Missing `ncu`, a required metric, or one supported candidate record blocks
-   a production install. The final `cuda_profiler_features.csv` is generated
-   only by authenticating the original canonical observation corpus against
-   the request and evidence manifests; it contains untouched pipeline timing
-   plus separate per-dispatch Nsight metrics.
-   The CUDA M1 decode family set is `wide,kpar,direct,fused_kpar`. The latter
-   retains the exact KPAR tree but publishes through CTA-local storage; its
-   resource admission and grouped inheritance belong to the common tuning
-   contract. The perf harness
-   uses the production VRAM-pool preparation path, which does not own ROWPAR's
-   optional row-major auxiliary weight view; do not add `rowpar` back to the
-   standard refresh unless the trainer has an explicit row-major-owner mode and
-   model-level parity proves the generated table.
-   If the full qwen36 inventory is too large for one pass, use the same staged
-   profiles as ROCm: `--profile qwen36-core` for FFN/GDN projections and
-   `--profile qwen-mtp-head` for the complete MTP-specific matrix inventory.
-   The latter is not merely an LM-head alias: it resolves every release hidden
-   width into both the hidden/embedding projection `H x 2H` and terminal
-   `248320 x H` family, then covers M=1, grouped M=2..16, and the M31 sentinel
-   across every supported source format. Do not install either staged artifact
-   until the combined model-level parity and benchmark gates have passed.
-3. Use `--profile family-smoke` for a bounded representative training pass before
-   a full acceptance refresh. This profile is stratified by format: it runs one
-   small sweep per codebook/family, writes per-format partial CSVs, combines them,
-   then runs the normal train/generate/validate flow. This avoids a capped sweep
-   accidentally covering only the first format in the list.
+The native trainer must bind a non-null stream and record events on that exact
+stream. Prepare/upload/repack source weights once per compatible measurement
+batch and size workspace from its declared requirements. Giant LM-head shapes
+must not inherit a guessed fixed workspace budget.
 
-   ```bash
-   scripts/refresh_native_vnni_dispatch_tables.sh --backend cuda \
-     --profile family-smoke \
-     --cuda-formats Q4_0,IQ4_XS \
-     --m-values 1,2
-   ```
-
-   `family-smoke` is a workflow/proxy gate, not production acceptance. Do not
-   replace broad checked-in tables from this profile alone; run `qwen36` or
-   `all`, then model-level parity and benchmark gates, before `--install`.
-   The wrapper intentionally uses proxy hit-rate thresholds for `family-smoke`;
-   production fallback-family/exact thresholds apply only to `qwen36` and `all`.
-
-4. Collect and install dense prefill exact overlays through the resumable
-   `native_vnni_dispatch.production_dense_prefill_sweep` transaction. It owns
-   the all-format Qwen geometry/M inventory, one process per physical GPU,
-   per-candidate native-event timing sidecars, byte certificates, atomic cell
-   publication, resume validation, and deterministic combination. CUDA
-   candidates are only AUTO, direct BK64 output tiles, BK256, and the exact
-   public-M=1 K-partition tree; an independently chosen reduction tree is not a
-   launchable or benchmarkable candidate. Generate the include only after
-   `combine` authenticates every planned cell, using
-   `native_vnni_dispatch.dense_production_overlay`.
-5. When debugging the decode trainer itself, the lower-level flow is
-   `Perf__CUDANativeVNNIDecodeTrainer.cpp` ->
-   `analyze_cuda_native_vnni_decode_trainer.py` -> the common compiler under
-   `native_vnni_dispatch/`. The retired `infer_gemv_dispatch_heuristic.py` and
-   `analyze_cuda_tc_gemv_dispatch.py` pipeline is not an authority and must not
-   be resurrected. Public M1 may legitimately prefer WIDE, DIRECT, or an exact
-   ordered KPAR schedule for the same `(N,K)` in eager versus captured mode.
-   Grouped M2+ never chooses an independent schedule; it inherits the complete
-   frozen M1 arithmetic identity and proves byte equality at every required M.
-   The trained fallback is the real policy: it must generalize by aspect ratio
-   and work-size/log-shape features. Exact `(M,N,K)` rows are overlays only.
-   Do not replace the broad fallback with a table that only recognizes today’s
-   model dimensions.
-   The overlay must score the runtime dispatch surface, not raw source-format
-   rows. CUDA NativeVNNI GEMV dispatch is keyed by `(codebook,M,N,K)`, and
-   aliases such as `Q4_1/Q4_K`, `Q5_1/Q5_K`, and `IQ4_NL/IQ4_XS` cannot receive
-   separate runtime tunings for the same key. Collapse alias rows to one
-   aggregate codebook-level winner before enforcing exact-hit thresholds.
-   The trainer must bind an explicit non-blocking CUDA stream to the GEMM kernel
-   and record CUDA events on that stream. A `stream=0` trainer log or
-   `cudaEventRecord(start)` without a stream argument is a bug, not a benign perf
-   detail.
-   The trainer must prepare/upload/repack each weight once per format+shape
-   before candidate timing and size its `DeviceWorkspaceManager` from
-   `IWorkspaceConsumer::getWorkspaceRequirements()`; fixed 512 MiB budgets fail
-   on giant LM-head small-M partial buffers.
-6. Validate generated artifacts with the transaction unit suite,
-   `V2_Unit_CUDAGemvDispatchGeneratorAliases`, and
-   `V2_Unit_NativeVNNIGeneratedDispatchCodebooks`. For decode trainer changes,
-   include `V2_Unit_GpuWorkspaceAllocationPolicy` so the explicit-stream
-   trainer contract is checked. CUDA prefill installation additionally requires
-   `V2_Integration_CUDA_NativeVNNI_PrefillBucketMInvariantAllFormats` and the
-   backend GEMM source-policy gate; a timing winner without byte equality is an
-   invalid corpus row, not an installable exception.
+Run compiler-resource admission before timing. Profile one exact candidate
+launch after correctness and warmup, separately from canonical event samples.
+Retain register/local/shared-memory use, occupancy and memory/compute counters
+for each physical dispatch. A spilled or byte-inexact candidate is ineligible.
+Keep the generated-codebook, explicit-stream, all-format prefill and grouped
+byte-regression gates green, followed by a matched Release model benchmark.
 
 Example resumable CUDA prefill transaction:
 
@@ -542,27 +582,27 @@ Example resumable CUDA prefill transaction:
 # Preflight the complete compiler-resource surface before any long timing run.
 CUDA_VISIBLE_DEVICES=0 \
 LLAMINAR_TILE_RESOURCE_CSV=/tmp/cuda-dense-prefill-resources.csv \
-build_v2_release/tests/v2/v2_perf_cuda_native_vnni_gemm \
-  --gtest_filter='CUDANativeVNNIGemmPerf.CompilerResources_AllCodebooksAndCandidates'
+build_v2_release/tests/v2/v2_perf_cuda_native_quantised_gemm \
+  --gtest_filter='CUDANativeQuantisedGemmPerf.CompilerResources_AllCodebooksAndCandidates'
 
 PYTHONPATH=tests/v2/performance/kernels python3 -m \
-  native_vnni_dispatch.production_dense_prefill_sweep run \
+  native_quantised_dispatch.production_dense_prefill_sweep run \
   --backend cuda \
-  --output-dir benchmark_results/native_vnni_dispatch/work/cuda-dense-prefill \
-  --binary build_v2_release/tests/v2/v2_perf_cuda_native_vnni_gemm \
+  --output-dir benchmark_results/native_quantised_dispatch/work/cuda-dense-prefill \
+  --binary build_v2_release/tests/v2/v2_perf_cuda_native_quantised_gemm \
   --devices 0,1
 
 PYTHONPATH=tests/v2/performance/kernels python3 -m \
-  native_vnni_dispatch.production_dense_prefill_sweep combine \
+  native_quantised_dispatch.production_dense_prefill_sweep combine \
   --backend cuda \
-  --output-dir benchmark_results/native_vnni_dispatch/work/cuda-dense-prefill
+  --output-dir benchmark_results/native_quantised_dispatch/work/cuda-dense-prefill
 
 PYTHONPATH=tests/v2/performance/kernels python3 -m \
-  native_vnni_dispatch.dense_production_overlay \
+  native_quantised_dispatch.dense_production_overlay \
   --backend cuda \
-  --work-dir benchmark_results/native_vnni_dispatch/work/cuda-dense-prefill \
+  --work-dir benchmark_results/native_quantised_dispatch/work/cuda-dense-prefill \
   --output src/v2/kernels/cuda/gemm/CUDADenseProductionPrefillOverlayGenerated.inc \
-  --summary-csv benchmark_results/native_vnni_dispatch/work/cuda-dense-prefill/overlay.csv
+  --summary-csv benchmark_results/native_quantised_dispatch/work/cuda-dense-prefill/overlay.csv
 ```
 
 The resource preflight enumerates every runtime codebook, all six BK64 tiles,
@@ -584,15 +624,16 @@ Grouped MTP verifier rows are stricter than ordinary fast decode: rows may be
 published to live state, so every native FP32 output byte must equal rowwise
 serial M1 decode. L2/cos/KLD/max-abs are diagnostics only. CUDA exposes this through
 `ITensorGemm::beginVerifierDecodeEquivalentScope()`, which selects the canonical
-small-M NativeVNNI dispatch/reduction policy and disables prefill/concurrent
+small-M NativeQuantised dispatch/reduction policy and disables prefill/concurrent
 decode reordering without enabling global `LLAMINAR_DETERMINISTIC`. Stage code
 must use that shared RAII interface, never call CUDA `extern "C"` mode toggles
 or set environment variables directly.
 
-> **Build gotcha:** the MoE expert kernel `#include`s the decode header
-> `src/v2/kernels/cuda/gemm/CUDANativeVNNIDecodeCommon.cuh`. After editing that header you
-> MUST `touch src/v2/kernels/cuda/moe/CUDAMoEKernels.cu` before `ninja`, or the change
-> won't be picked up. CUDA compiles are slow (~min, cicc-bound); ccache hits are fast.
+After editing a shared CUDA header, verify that the configured Ninja dependency
+graph rebuilds every consuming translation unit, including MoE. If it does
+not, fix dependency tracking; do not make manual `touch` operations a permanent
+build procedure. Compile the complete shipped architecture set before promotion,
+not only the GPU currently used for timing.
 
 ---
 
@@ -602,19 +643,18 @@ A perf-test win is necessary but **not sufficient**. Confirm on the full model a
 
 ```bash
 # 1. Rebuild engine
-touch src/v2/kernels/cuda/moe/CUDAMoEKernels.cu   # if a .cuh include changed
-ninja -C build_v2_release llaminar2
+cmake --build build_v2_release --target llaminar2 --parallel
 
 # 2. Same-session A/B (build baseline binary, measure; build variant, measure)
 ./build_v2_release/llaminar2 benchmark -m <model>.gguf -d cuda:0 2>/dev/null | grep -iE "Throughput"
 
-# 3. Parity MUST stay PASS
-ninja -C build_v2_integration llaminar2_core llaminar2
-ctest --test-dir build_v2_integration -R "<Model>ParityTest_.*CUDA" --output-on-failure
+# 3. Build the affected integration targets and run exact canonical HF cells
+#    using the llaminar-testing workflow, not an obsolete test-name regex.
 ```
 
 Accept the change only if: full-model throughput improves **beyond the noise band** AND
-parity stays PASS. Reject (and `git stash`/revert) otherwise.
+parity stays PASS. Undo only the scoped experimental edits otherwise; never
+stash or revert unrelated working-tree changes.
 
 ### Hard-won lesson (why isolated wins can regress the model)
 
@@ -630,8 +670,12 @@ GEMM got faster. When the kernel is at the register ceiling, only **register-neu
 ## Step 6: Record the result
 
 - Production high-water marks live in `benchmarks/production/high_water.json`.
-  Only the official successful production pipeline commits those marks, after
-  both ISA images pass parity, the full E2E suites, and benchmarks. Use
+  The certified release workflow publishes upward-only marks directly to
+  `master` after a vetted release tag is published. Follow `llaminar-testing` for the
+  complete preflight, blessed frozen-history numerical panels, OpenCode stress
+  and benchmark gates. Standalone HTTP suites are optional diagnostics; the
+  release serving proof comes from OpenCode. Broader mathematical campaigns
+  remain explicit diagnostics. Use
   `scripts/ci/run_model_parity_benchmarks.py --diagnostic` for one-off experiments;
   these reports cannot certify images or advance marks. See `docs/production-ci.md`.
 - Note rejected experiments and *why* (regression cause) so they aren't retried blindly.
@@ -643,13 +687,13 @@ GEMM got faster. When the kernel is at the register ceiling, only **register-neu
 ## Quick reference — one-liners
 
 ```bash
-# Hotspot ranking (relative only; decode runs eager under profiling)
+# Hotspot ranking (captured production execution; diagnostic event overhead)
 LLAMINAR_PERF_STATS_JSON=/tmp/cuda-profile.json \
 LLAMINAR_PERF_STATS_GPU_STAGE_TIMING=1 \
 ./build_v2_release/llaminar2 benchmark -m M.gguf -d cuda:0
 
 # Timeline + launch order
-sudo /usr/local/cuda/bin/nsys profile -t cuda --stats=true -o /tmp/t -f true \
+sudo -E "$(command -v nsys)" profile -t cuda --stats=true -o /tmp/t -f true \
   ./build_v2_release/llaminar2 oneshot --no-mpi-bootstrap -d cuda:0 -m M.gguf -p "x" -n 10
 
 # Per-kernel counters (skip warmup, 1 launch)
@@ -658,12 +702,12 @@ sudo -E /usr/local/cuda/bin/ncu --kernel-name "K" --launch-skip 1 --launch-count
   --section MemoryWorkloadAnalysis --section WarpStateStats --target-processes all \
   -o /tmp/k -f ./build_v2_release/llaminar2 oneshot --no-mpi-bootstrap -d cuda:0 -m M.gguf -p "x" -n 1
 
-# Cleanup (ALWAYS after ncu)
-sudo pkill -9 -f "llaminar2 oneshot"; sudo pkill -9 -f "ncu --kernel"; sleep 1; nvidia-smi
+# Confirm the profiler-owned process exited and released its GPU.
+nvidia-smi
 
 # Scoped, correctness-gated GEMM A/B
 LLAMINAR_CUDA_NATIVE_GEMM_SHAPES="ShapeA,ShapeB" \
-  ./build_v2_release/tests/v2/v2_perf_cuda_native_vnni_gemm
+  ./build_v2_release/tests/v2/v2_perf_cuda_native_quantised_gemm
 
 # Clean-shell benchmark for the real number
 env | grep -i LLAMINAR_PROFIL   # expect empty

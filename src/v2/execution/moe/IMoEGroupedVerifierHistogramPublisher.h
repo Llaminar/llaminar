@@ -12,12 +12,36 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace llaminar2
 {
+    class IMoEKernel;
+    struct DeviceMoELayerRuntime;
+    class IMoERuntimeTable;
+    class DeviceWorkspaceManager;
     enum class RuntimeHistogramProducerCaptureTransition : std::uint8_t;
+
+    /**
+     * @brief Immutable device-ledger binding for batched multi-layer verifier commit.
+     *
+     * When consecutive deferred publishers share one MoE runtime table, kernel,
+     * workspace, and verifier shape with contiguous @ref DeviceMoELayerRuntime
+     * storage, accepted-state publication collapses per-layer launches into one
+     * 2D kernel launch without altering validation or arithmetic semantics.
+     */
+    struct MoEGroupedVerifierHistogramBatchBinding
+    {
+        IMoEKernel *kernel = nullptr;
+        IMoERuntimeTable *runtime_table = nullptr;
+        DeviceMoELayerRuntime *runtime_layer = nullptr;
+        DeviceWorkspaceManager *workspace = nullptr;
+        int seq_len = 0;
+        int num_experts = 0;
+        int top_k = 0;
+    };
 
     /**
      * @brief Explicit lifecycle role at a grouped-verifier history boundary.
@@ -25,8 +49,10 @@ namespace llaminar2
      * Every routed MoE layer in a main verifier graph selects exactly one
      * router or expert stage as its history boundary.  Static placement still
      * declares that boundary, but deliberately performs no history update.
-     * Dynamic/Observe placement retains physical verifier routes there and
-     * publishes only rows accepted by the later state transaction.  Keeping
+     * Native Dynamic/Observe placement retains physical verifier routes there
+     * and publishes only rows accepted by the later state transaction. A
+     * host-resident mapped continuation instead publishes executed row demand
+     * through the original dispatch ticket.  Keeping
      * `NotOwner` distinct from `StaticNoPublication` lets graph validation
      * reject a missing Dynamic publisher without pretending that Static needs
      * an unused stream or histogram bank.
@@ -39,6 +65,8 @@ namespace llaminar2
         StaticNoPublication,
         /** This boundary defers production history until acceptance is known. */
         DeferredAcceptedRows,
+        /** The original mapped dispatch ticket owns executed-row demand. */
+        MappedTicketNoAcceptedPublication,
     };
 
     /**
@@ -103,9 +131,12 @@ namespace llaminar2
          * @brief Admit the exact accepted-state producer before graph capture.
          *
          * The stream must equal @ref groupedVerifierHistogramPublicationStream.
-         * Model setup has already allocated its reusable events and installed
-         * the initialization edge, so this call is an allocation-free identity
-         * certification at the enclosing graph's `prepareGraphLaunch()` edge.
+         * Model setup has already allocated reusable events and installed the
+         * initialization edge. The enclosing graph's `prepareGraphLaunch()`
+         * resolves its graph-owned kernel object before capture; it must not
+         * execute the verifier or bind the verifier's separate compute stream.
+         * Enqueue consumes that prepared object through an explicit publication
+         * launch context and may neither allocate nor acquire a compute binding.
          *
          * @param producer_stream Exact non-null CUDA/HIP capture/replay stream.
          * @return true when the producer identity is permanently admitted.
@@ -154,6 +185,20 @@ namespace llaminar2
             int request_count,
             int rows_per_request,
             void *producer_stream) = 0;
+
+        /**
+         * @brief Expose immutable layer runtime binding for batched multi-layer commit.
+         *
+         * Read-only inspection performed before launch; implementations without
+         * a contiguous device runtime array return @c std::nullopt.
+         *
+         * @return Validated device-layer binding when eligible for batched commit.
+         */
+        [[nodiscard]] virtual std::optional<MoEGroupedVerifierHistogramBatchBinding>
+        groupedVerifierHistogramBatchBinding() const noexcept
+        {
+            return std::nullopt;
+        }
     };
 
 } // namespace llaminar2

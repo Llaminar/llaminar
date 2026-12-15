@@ -1,90 +1,414 @@
 # Production image certification
 
-`scripts/ci/run_production_pipeline.py` is the explicit local/full-certification
-entry point. By default it independently certifies full CPU/CUDA/ROCm
-**Release** images for both AVX512 and AVX2, not a devcontainer or
-independently rebuilt executables. It remains deliberately broader than the
-develop-branch GitHub Actions job described below.
+Llaminar uses **trunk-based development on `master`**. Feature PRs targeting
+`master` run Unit/host checks on AVX2, AVX512, and ARM64 plus hardware-qualified
+production preflight on AVX2; every push to `master` builds and publishes
+build-only AVX512, AVX2, and ARM64 runtime images (`master`, `master-avx2`,
+`master-arm64`, and source-SHA tags). Full release certification
+(`.github/workflows/release-certification.yml`) qualifies a pinned published
+`master` image pair through complete preflight, numerical panels, six five-phase
+OpenCode sessions and benchmarks on the Xeon runner. Only a vetted release tag
+(`v*` or `YYYY-MM-DD.N`) on a certified `master` commit publishes a GitHub
+release and its retained evidence.
 
 The shared [Llaminar testing workflow](../.agents/llaminar-testing/SKILL.md)
-routes local development checks, model diagnostics, and this full image gate.
+routes these gates and focused diagnostics. The standalone
+`scripts/ci/run_production_pipeline.py` retains its broader local image
+qualification sequence, including generation and HTTP/cross-host tests.
+Those optional tools do not add phases to release certification.
 
-## Feature PRs into develop
+## Feature PRs into master
 
-`.github/workflows/develop-pr.yml` tests same-repository feature PRs targeting
-`develop`. It builds only the AVX512 full-backend image pair and executes the
-complete Unit and `ProductionTestPreflight` transaction **inside its installed
-test-runner image**. This is the pre-commit test scope in a reproducible image,
-not release certification. The checkout is the PR merge ref, so the tests
-include the proposed integration with `develop`.
+Ordinary work starts from current `master` on a branch named
+`feat/short-feature-description`. Commit messages and PR titles use
+Conventional Commits. The AVX2, AVX512 and ARM64 checks must pass on the
+up-to-date feature PR before it can squash-merge into `master`. PRs by
+another contributor also require the owner’s review. Only explicit user
+direction starts full release certification (`.github/workflows/release-certification.yml`)
+or publishes a vetted release tag (`.github/workflows/release.yml`).
 
-The active `develop` ruleset requires this exact GitHub Actions check, an
-up-to-date PR, and squash merge; direct human pushes, force pushes and deletion
-are rejected. `.github/workflows/develop-auto-merge.yml` arms GitHub's native
-auto-merge for same-repository, non-draft PRs. It runs on the trusted base
-branch, does not check out PR code, and cannot merge before the required
-image-bound check succeeds. Fork PRs cannot run on the privileged host runner;
-import a reviewed branch into this repository before requesting this gate.
+Documentation and CI/CD workflow maintenance may be committed and pushed
+directly to `master` with `[skip ci]` and `git commit --no-verify`. Keep this
+exception limited to those changes; production code still uses the feature PR
+and its required gates. Restore any temporary maintenance exception in the
+`master` ruleset immediately after the push.
 
-The workflow calls the existing `run_develop_image_gate.py --cpu-isa AVX512`
-without `--publish`. It runs no AVX2 lane, model discovery/staging, generation,
-HF parity, HTTP/remote E2E, benchmarks, image publication or release creation.
-Every repository job that builds an image, runs tests, or prepares the
-self-hosted test toolchain shares `llaminar-develop-image-gate` with
-`queue: max` and `cancel-in-progress: false`. The ARC scale set also has
-`maxRunners: 1`. Thus separate PRs and certification runs wait their turn;
-GitHub must neither overlap their hardware work nor replace an older pending
-run with a newer one. Read-only policy, source-admission, and documentation
-publication jobs do not occupy that hardware queue.
-No registry-write permission or login is granted. Untrusted fork PRs do not
-acquire the privileged host runner; review/import them onto a repository branch
-before running this gate. Branch protection is configured independently.
+`.github/workflows/pr.yml` tests same-repository feature PRs targeting
+`master` only when they are not drafts. Both its caller and protected reusable
+gate skip drafts before allocating runners. Marking a draft ready for review
+triggers the required checks through `ready_for_review`. PR-triggered Copilot
+setup uses the same draft policy.
+GitHub can still show a skipped workflow entry for a draft event; no PR job runs.
 
-The PR uses the same host Docker daemon, retained `llaminar-ci` BuildKit worker,
-bounded local compiler cache and accelerator concurrency group as develop
-publication. Only build logs, image/test receipts and CTest/JUnit evidence are
-uploaded to GitHub, never cache contents. Run the equivalent locally with:
+The `ARM64 build and Unit + host` check builds the shared Dockerfile
+`test-runner` and `runtime` targets on GitHub's standard `ubuntu-24.04-arm`
+runner for ready PRs into `master`. Both images enable baseline NEON and
+CUDA for GB10 (`sm_121`). The `arm64-pr` test inventory builds Integration
+executables and seals them in the test-runner alongside the Release runtime
+closure. CMake derives the `ARM64PR` scope from the ARM and NEON
+registrations in Unit and production preflight. These cover NEON arithmetic
+and code generation, native grouped projections and GDN, quantized KV and
+sparse attention, and Linux OpenMP/MPI placement and loader behavior. The
+shared PR driver verifies the installed receipt, runs both subsets without
+GPU devices or models, and retains JUnit logs. The check also starts the
+sibling Release application with `--help`.
+The ARM PR exports compact diagnostics from the original Integration build
+attempt before enforcing its status at the shared builder boundary. Failed
+attempts cannot produce runtime or test-runner images. Other inventories retain
+ordinary build-failure cache semantics. BuildKit progress records distinguish
+cached attempts by their retained nonce. The workflow exposes GitHub's runtime
+cache credentials to subsequent build steps through
+`crazy-max/ghaction-github-runtime`; these credentials are not build arguments
+or evidence artifacts.
+Optional-ISA register proofs cover DotProd and I8MM in Release and Integration
+inside one cached BuildKit operation, exporting evidence directly without
+loading another test image. Failed proofs still export diagnostics, but their
+recorded exit status fails the job; cache hits are reused evidence, not fresh
+compiler execution. These probes do not replace the canonical NEON gates.
+See [GitHub's standard ARM64 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+
+The ARM host scope generates deterministic QFN fixture weights for bounded
+prefill and decode projection replay, sparse attention and per-layer embedding
+execution. These component tests check native arithmetic and retained state.
+End-to-end QFN inference still requires the full published checkpoint geometry
+and its real-model qualification.
+
+The `CI` workflow runs the same runtime build on pushes to `master` and
+publishes `master-arm64` and `sha-<commit>-arm64` after the startup smoke
+test. The ARM64 image contains CPU kernels and CUDA code for `sm_121`.
+It shares the canonical CUDA/NCCL installer and serves on DGX Spark with
+the NVIDIA Container Toolkit. GPU execution requires a separate hardware
+qualification. The pinned ROCm SDK remains on the x86-64 images.
+
+Separate self-hosted runners build AVX2 and AVX512 full-backend
+`model-free` test images in parallel. Each image executes complete device-free
+`Unit` plus the
+production-preflight `host` lane. The canonical production scheduler owns
+host selection. That container receives no GPU devices or model mounts.
+AVX2 then runs the complete hardware-qualified production preflight inventory
+in a separate container exposing both GPUs. This includes the CUDA, ROCm and
+exclusive lanes, mixed vendors and multi-rank fixtures. Maximum-context
+allocation is priced independently for dense and MoE models with MTP on and
+off. The shared runner uses observed free bytes on the original GPU. Dedicated
+production preflight uses its total capacity and requires capable cards to be
+available for the test. Each selected cell must physically materialize every
+applicable depth policy at the full model context. Canonical hardware
+qualification records unavailable declared geometries as unqualified; it never
+turns a selected-test failure or skip into a pass. This is PR validation, not
+release certification. The checkout is the PR merge ref, so the tests
+include the proposed integration with `master`.
+
+The `master` ruleset requires an up-to-date PR, squash merge, and these
+GitHub Actions checks.
+
+- `PR / Unit + hardware preflight (AVX2)`
+- `PR / Unit + host (AVX512)`
+- `ARM64 build and Unit + host`
+
+Repository administrators can preview the CI ruleset with
+`python3 scripts/ci/apply_master_ruleset.py --master-only` and install it
+with `--master-only --apply`. Verify that the ARM64 job appears on a ready PR
+before activating the required context. Open PRs whose branches lack the
+ARM64 workflow must bring in a `master` revision that contains it.
+The AVX2 check requires the hardware-qualified production preflight scope.
+Repository administrators have an explicit PR-only bypass for authorized
+manual merges. Direct human pushes, force pushes and deletion remain rejected.
+`.github/workflows/auto-merge.yml` arms GitHub's native
+auto-merge for same-repository, non-draft PRs targeting `master`. GitHub loads this
+`pull_request_target` policy from the trusted default branch, `master`. Install
+workflow updates on `master` before expecting them to arm new PRs. The workflow
+authenticates the event's head SHA and arms GitHub's native squash auto-merge.
+
+For original PR author `dbsanfte` (GitHub user ID `3513358`), the workflow
+uses a short-lived installation token for the private `Llaminar/llaminar-bot`
+app. GitHub enforces all three required checks and strict branch freshness for the
+app. Other authors use the existing `DEVELOP_AUTOMERGE_TOKEN` and require the
+owner's review. Re-running a job as the owner does not change the PR author.
+Editing an existing owner PR description migrates a request armed by the old
+maintainer token to the app at the same head. An edit leaves an explicitly
+disabled request alone and does not trigger either ISA test job.
+
+Create the token in GitHub's fine-grained token settings with resource owner
+`Llaminar` and only repository `llaminar`, then install or rotate it through
+`gh secret set DEVELOP_AUTOMERGE_TOKEN --repo Llaminar/llaminar`. This command
+prompts for the value; credential values do not belong in source or evidence
+files. Replace the secret before its configured expiration.
+
+The PR workflow calls `.github/workflows/pr-tests.yml@master`, a reusable
+workflow pinned to the protected branch. The runner group admits that stable
+workflow reference while the default checkout still tests the caller's PR
+merge ref. Both workflows grant only Contents read access and pass no secrets.
+The called job admits only same-repository pull requests targeting `master`.
+
+The AVX2 job targets `llaminar-develop-avx2` on the organization CI
+host; the AVX512 job targets the repository runner label `llaminar-avx512`.
+Custom-label routing accommodates both runner scopes. The AVX2 host retains
+its runner-group restrictions on the protected reusable workflow.
+The matrix allows two parallel jobs and disables fail-fast, so one ISA failure
+does not cancel the other. Each PR/ISA job has its own
+`llaminar-pr-<number>-<ISA>` concurrency group with
+`cancel-in-progress: true`, so a new commit cancels obsolete work for that
+same PR and ISA without serializing its two hosts.
+Each host serializes its own PR jobs.
+Each job calls `run_image_gate.py --cpu-isa <ISA>` without publication.
+An AVX2-only test job defaults to `--pr-gpus CUDA+ROCm`, including when the protected caller supplies only the ISA. AVX512 defaults to `none`.
+Before toolchain preparation, CPU admission checks every visible CPU against
+the requested shipped ISA contract, including AVX512-VNNI for AVX512. Missing
+flags fail explicitly instead of changing the ISA; a runner label alone is
+not hardware qualification.
+Build-only publication does not require native ISA support.
+
+PR registry cache access is `import-only`, with no registry credentials or
+cache export. The `cache-toolchain` action restores or builds complete,
+dependency-bound OCI images before source compilation. No registry-write
+permission is granted. The model-free image compiles Unit and preflight
+executables. For CUDA builds, CMake uses the smaller of physical memory and
+the visible cgroup v2 limit to budget native jobs. When Ninja's default
+concurrency exceeds that budget, compilers and linkers share a Ninja pool
+sized at 4 GiB per job after 4 GiB of host headroom. On hosts with less than
+2 GiB of usable memory per default Ninja job, each nvcc invocation compiles
+the requested SMs in sequence. The build
+still uses unrestricted `--parallel` and the complete GPU architecture list.
+
+`run_pr_tests.py --scope unit-and-host` executes complete
+Unit and host inventories. Unit retains unrestricted parallelism; host uses
+canonical serial scheduling. PR test containers set the core-file limit to zero
+so intentional death tests exercise their fatal signal within the replay deadline.
+The subsequent AVX2 `--scope hardware-preflight`
+transaction observes native hardware and qualifies the complete CMake inventory.
+All selected CUDA, ROCm and exclusive entries run sequentially on this host's
+one CPU package. MPI process count does not determine physical GPU count.
+`GPU_DEVICES` or the paired `CUDA_DEVICES`/`ROCM_DEVICES` declarations represent
+local physical cardinality (`LocalHostDevices`); original NUMA ownership,
+ISA cohorts and directed peer access retain their stricter requirements. PCI
+NUMA `-1` is valid unknown locality, never evidence for an original NUMA cohort.
+The HIP hostcall listener and pooled lookup graphs that issue a system-scope
+compare/exchange on mapped host memory require the original ROCm device to
+report native host atomics. Stream wait/write, finite-join and ordinary GPU
+compute tests retain their own hardware requirements.
+Both vendors are mandatory, and selected-test failures and skips fail the gate.
+Logs and JUnit evidence are retained in `pr-tests/` and `pr-tests/gpu/`;
+`pr-tests/pr-validation.json` binds both receipts as `unit-and-hardware-preflight`
+evidence and proves their union exactly matches the qualified inventory.
+The receipt retains all registered, selected and unqualified tests with reasons.
+`pr-tests/gpu/hardware-skips.xml` lists each hardware skip separately in JUnit.
+For a missing GPU it gives the required and observed counts by vendor. A test
+requiring one CUDA and one ROCm GPU still runs when both are present.
+Model staging, generation, HF parity, E2E and benchmarks remain separate gates.
+The workflow run's **Artifacts** section contains build logs, image/test receipts
+and CTest/JUnit evidence under each ISA's name. After a PR check or `master`
+image publication fails or times out, the run summary also links `failed-job-logs-<run>-<attempt>`.
+Each file contains GitHub's transcript for one failed or interrupted job, including setup,
+the runner's exit status and cleanup. A separate runner collects these logs
+so they survive a killed build process. Logs are retained for 30 days.
+
+Run the same AVX2 PR transaction locally with:
 
 ```bash
-python3 scripts/ci/run_develop_image_gate.py \
-  --cpu-isa AVX512 --output parity-results/develop-pr-gate
+python3 scripts/ci/run_image_gate.py --cpu-isa AVX2 --pr-gpus CUDA+ROCm \
+  --output parity-results/pr-gate
 ```
 
-After merge, the ordinary develop push workflow below builds/tests **both**
-shipping ISA images and publishes them. Master PR certification remains a
-separate, broader gate.
+After merge, the `master` push workflow below builds and publishes
+**both** shipping x86 ISA runtime images (plus ARM64) without running tests.
+Release certification remains a separate, broader gate.
 
-## Develop branch image gate
+Real-model source admission in the certification gate runs inside the six blessed cells'
+numerical fixtures on both ISAs. There is no separate broad QFN admission
+matrix or standalone HTTP gate. Every selected native cell must execute with
+its complete source, stage and lifecycle obligations; missing required hardware
+fails qualification. PR receipts do not satisfy full production
+preflight or numerical acceptance.
 
-`.github/workflows/ci.yml` is enabled only for pushes to `develop`. It runs
-`scripts/ci/run_develop_image_gate.py`, which builds AVX512 and AVX2
-full-backend test-runner/runtime pairs, runs the complete Unit and
-`ProductionTestPreflight` transaction inside each test runner, then publishes
-only the tested runtime images as `ghcr.io/llaminar/llaminar:develop` and
-`ghcr.io/llaminar/llaminar:develop-avx2`. It also publishes source-pinned
-`develop-<40-character SHA>` and `develop-<40-character SHA>-avx2` tags for
-the same tested bytes. A conflicting existing source-pinned tag is fatal; the
-branch tags are movable. It does not run model discovery,
-generation regression, mathematical parity, HTTP E2E, remote MPI, benchmarks,
-or image certification. Its test runner contains the complete model-free
-Unit/preflight inventory but not diagnostic model-parity matrices needed only
-by the full pipeline's typed E2E discovery. Its tags must never be described as certified
-release artifacts.
+## Master branch image publication
 
-Run that exact narrow gate locally when validating its plumbing:
+`.github/workflows/ci.yml` runs on pushes to `master` and explicit manual
+dispatches on `master`. Its AVX512 and AVX2 lanes run in parallel on standard
+GitHub-hosted `ubuntu-24.04` x64 runners via `.github/workflows/master-image-isa.yml`.
+Each ISA's reusable workflow gives
+toolchain preparation and Release compilation separate VMs and a four-hour
+limit each. The jobs reclaim disk used by the runner's preinstalled Android
+and language SDKs. Image publication has its own
+`llaminar-master-images` concurrency group with `cancel-in-progress: true`:
+at most one `master` publication runs, and a newer merge cancels its predecessor.
+The x86 PR checks use the separate self-hosted queues.
+
+The preparation job checks for the exact OCI cache entry and builds and saves
+it on a miss. The dependent build job restores that entry, verifies the OCI
+image against the committed dependencies and ISA, and fails early if the
+handoff is missing. The build job runs `scripts/ci/run_image_gate.py --build-only --stage`
+with its own `--cpu-isa`. It builds the full CPU/CUDA/ROCm Release runtime for
+that ISA, with Integration compilation disabled. The workflow runs no Unit, integration,
+production-preflight, model, E2E or benchmark tests and attaches no certificate.
+Compiler resource/spill checks remain part of building production code.
+
+Each job uploads the verified image to its rolling GHCR staging tag and records
+the immutable registry manifest digest. The `--publish-staged` job downloads
+both staging receipts from the same workflow run. It verifies their source,
+ISA and registry image labels before writing `ghcr.io/llaminar/llaminar:master`
+and `:master-avx2`. Matching
+`master-<40-character SHA>` and `master-<40-character SHA>-avx2` tags identify
+the same bytes. A conflicting source-pinned tag is fatal; branch tags are
+movable. The build receipt explicitly records `validation: build-only` and
+contains no invented test result. These are uncertified trunk images, not
+certified release artifacts.
+
+The ARM64 PR check and ARM64 publication job use the same OCI toolchain
+cache action and bind the verified NEON manifest to each source build. A
+cold ARM64 job checkpoints the CUDA SDK in the Actions cache under
+`llaminar-gpu-sdk-neon` and saves the complete OCI toolchain before compiling
+Llaminar. The ARM64 PR job also imports and exports its test-runner layers
+under `llaminar-build-neon-pr` on the PR merge ref. A separate Actions
+cache transfers the shared 5 GB ccache mount across revisions of the
+same PR with the same verified NEON toolchain. The cache key identifies
+the source tree and its restore prefix identifies the toolchain manifest.
+The runtime export reuses
+that job's local BuildKit layers. The ARM64 publication job imports and
+exports `ghcr.io/llaminar/llaminar:build-cache-master-neon`. ARM64 PRs read
+that registry cache without writing to it.
+
+The publication worker imports and exports registry-backed BuildKit caches selected by
+`LLAMINAR_DOCKER_BUILD_CACHE_IMAGE`, with separate `-avx512` and `-avx2` tags.
+The workflow stores these under `ghcr.io/llaminar/llaminar:build-cache-master`.
+Registry access defaults to `read-write` for publication; PRs explicitly select
+`import-only`, with no registry cache export. Local host-path and registry cache
+authorities are mutually exclusive.
+
+PR checks, cold x86 publication toolchain jobs, and the ARM64 publication job use
+`.github/actions/cache-toolchain`.
+Llaminar test builds require CMake and CTest 4.0 or later. The toolchain and
+installed runner share the Kitware package pinned in `requirements.txt` so
+CTest reports each MPI owner’s timeout signal and grace period in its inventory.
+`toolchain_cache.py` constructs a restricted committed dependency context and
+keys a complete OCI toolchain image by those Git objects, policy version and
+CPU ISA. Source-only commits retain the key. SDK/installer, dependency-pin,
+Dockerfile and packaging-policy changes invalidate it. An undeclared dependency
+is absent from that build context and fails explicitly.
+
+An exact Actions cache hit restores the complete image. OCI descriptor hashes,
+layer bytes, platform and input/ISA labels must authenticate before admission;
+an invalid artifact fails instead of silently rebuilding. The source-bound
+image driver independently admits its dependency identity and passes the
+digest-pinned `toolchain=oci-layout://...` named context to Buildx. This replaces
+the toolchain stage directly, without depending on intermediate solver-cache
+hits. The builder declares its build arguments explicitly because an external
+image does not inherit in-file ARG state. The development workflows pin Buildx and BuildKit to the same versions.
+
+On a complete OCI cache miss, the shared action checkpoints `gpu-sdk` through
+the GitHub Actions cache v2 backend in `mode=max` under `llaminar-gpu-sdk` when
+the AVX2 toolchain must be built or a both-ISA publication needs either
+toolchain. It also imports the ISA-specific registry layers. A cache upload
+failure leaves the successfully built SDK available to the job's BuildKit
+worker. The complete toolchain then builds, exports as OCI and authenticates.
+It is saved before Llaminar compilation, so a later build or test failure
+retains the dependency image.
+Old mutable ISA toolchain layer-cache indexes are no longer used. PR entries
+belong to their merge ref and cannot be
+restored by `master` publication or another PR. They remain reusable across
+updates to that PR. `master` populates the same dependency keys for inbound PRs to read.
+The repository's cache storage limit is configured in GitHub Actions settings;
+GitHub owns eviction. GitHub Actions caches contain dependency images, SDK
+layers and ARM64 PR image layers. GHCR carries reusable BuildKit layers between
+publication runs. The
+cloud jobs keep local layers and compiler-object mounts for their own build.
+The named `llaminar-develop` BuildKit worker on each self-hosted PR
+runner keeps its local layers and compiler-object caches across jobs. Per-ISA
+`*-toolchain.json` receipts record restore/build status,
+dependency fingerprint, image manifest, size and validation time. The canonical
+image driver still admits and builds the exact source snapshot. See
+[Docker's cache backend reference](https://docs.docker.com/build/cache/backends/gha/)
+and [GitHub's cache scope rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache).
+Artifacts retain build/publication logs, timelines and identity
+receipts, never source snapshots or compiler caches.
+
+Run the same publication locally with:
 
 ```bash
-python3 scripts/ci/run_develop_image_gate.py \
-  --output parity-results/develop-image-gate \
-  --image ghcr.io/llaminar/llaminar:develop \
+python3 scripts/ci/run_image_gate.py \
+  --build-only \
+  --output parity-results/master-image-gate \
+  --image ghcr.io/llaminar/llaminar:master \
   --publish
 ```
 
-`--publish` requires both ISA lanes and is performed only after both installed
-Unit/preflight transactions pass. Omitting it is a local build/test diagnostic;
-`--cpu-isa` may narrow such a diagnostic but can never publish a partial pair.
+`--publish` requires `--build-only`, an image tag and both ISA lanes. Without
+`--build-only`, the driver runs the complete device-free Unit suite and the
+host preflight lane in a `model-free` test companion and cannot publish. `--cpu-isa` can narrow a local
+build or PR diagnostic, never a published pair. Full production prerequisites
+remain owned by `run_production_prerequisites.py` and the production pipeline.
+
+### Dedicated development host
+
+`192.168.68.108` (`david-stealth`) runs Ubuntu 24.04 with an i7-11800H,
+8 physical cores / 16 threads, 64 GB RAM and a 1 TB system volume. Its
+`llaminar-ci` system account owns `/opt/llaminar-actions-runner` and
+`/home/runner/work`, with its home at `/var/lib/llaminar-ci`. The workspace
+preserves the prior runner's absolute cache paths: Actions cache versions hash
+the cached paths as well as compression, so moving them causes a miss even
+with the same dependency key. Docker access is granted only through the Docker
+group, with no passwordless sudo rule for workflow jobs. The systemd service
+`actions.runner.Llaminar.llaminar-develop-108.service` starts at boot.
+The release archive is verified against GitHub's declared SHA256 before
+registration. Registration credentials are temporary and never belong in Git.
+
+The AVX2 host supplies an MI50 and an NVIDIA RTX 3080 Laptop GPU. Docker's
+canonical `device_args` authority exposes the NVIDIA runtime, `/dev/kfd`, DRM
+nodes and their supplemental groups only to the GPU test container. The runner
+does not need passwordless sudo or broad host device permissions.
+An administrator-owned udev rule in
+`/etc/udev/rules.d/80-llaminar-mi50-runtime-power.rules` keeps the inspected MI50's
+PCI `power/control` set to `on` at add/bind. This avoids runtime-suspended UMC
+telemetry reads on this host; it does not force maximum clocks. Match the
+actual PCI address and vendor/device IDs when provisioning another machine.
+The host's `/etc/default/grub.d/80-llaminar-iommu.cfg` appends `iommu=pt` to
+`GRUB_CMDLINE_LINUX_DEFAULT`. Run `update-grub` after changing it and reboot
+before qualifying hardware. Verify the MI50's IOMMU group reports `identity`
+and interrupt remapping remains enabled. Passthrough removes DMA address
+isolation for devices using identity domains; keep this a host-administrator
+choice, never a mutation performed by PR jobs.
+
+The host's `/etc/sysctl.d/70-llaminar-ci.conf` sets
+`kernel.core_pattern=/proc/llaminar-core-disabled`. Procfs cannot create that
+file, so expected-fatal native proofs retain their signals and watchdogs
+without invoking the piped crash collector. `RLIMIT_CORE=0` alone does not
+suppress piped collectors. Never use `/dev/null` as a core-output filename:
+core dumping can replace that device in a container, contaminating tools that
+use it as an empty input. Workflow jobs do not change host kernel settings.
+
+### Protected-branch approval
+
+The owner review rule requires `@Llaminar/repository-approvers` (sole member
+`dbsanfte`) for all changed files on `master` and grants `llaminar-bot` a review
+exception so owner-authored PRs can auto-merge after required checks pass. The CI
+ruleset enforces the required checks independently.
+
+To provision the owner auto-merge app:
+
+1. Register the private `llaminar-bot` GitHub App under the Llaminar organization.
+   Disable its webhook, grant Contents and Pull requests write plus implicit
+   Metadata read, and install it on `Llaminar/llaminar` only. Upload the
+   [robot avatar](assets/llaminar-bot.png) in the app's display settings.
+2. Restrict the `llaminar-bot` Actions environment to a selected **branch**
+   named `master`. The trusted `pull_request_target` workflow runs from that
+   ref. Put the app client ID in the environment variable
+   `LLAMINAR_BOT_CLIENT_ID`. Generate a private key in GitHub and import it
+   into the environment secret through standard input:
+   `gh secret set LLAMINAR_BOT_PRIVATE_KEY --env llaminar-bot --repo Llaminar/llaminar < /path/to/app.pem`.
+3. Preview `python3 scripts/ci/apply_master_ruleset.py --owner-auto-merge-only`,
+   then apply the same command with `--apply`. It verifies and installs the
+   `master` owner-review rule with the `llaminar-bot` exception while leaving the
+   CI ruleset in place.
+4. On a same-repository owner PR, confirm that the native auto-merge enabler
+   is `llaminar-bot[bot]` and the merge waits for all required checks. On another
+   author's PR confirm that owner review remains required.
 
 ### ARC runner on the production host
+
+Production-host certification, manual published-image suites, and toolchain
+preparation share `llaminar-xeon-gpu-gate` with `queue: max` and
+`cancel-in-progress: false`. The ARC scale set has `maxRunners: 1`, so those jobs
+cannot overlap GPU work or replace an older pending run. This queue is separate
+from the PR hosts and the cloud image publication runner.
 
 The `llaminar-xeon` ARC scale set runs inside the host's Kubernetes cluster,
 but it deliberately uses the host's Docker Unix socket rather than a DIND
@@ -161,7 +485,7 @@ node-capacity problem.
 
 Each CI image target writes its complete Buildx output to
 `build-<target>.log` and appends start/terminal timing transitions to
-`build-timeline.jsonl` in the per-ISA gate evidence directory. The develop
+`build-timeline.jsonl` in the per-ISA gate evidence directory. The CI
 workflow uploads this evidence after every run, including a failure. The
 timeline measures the whole target transaction—compile, filesystem assembly
 and `--load` import—so local Docker import time is not misreported as compiler
@@ -236,85 +560,148 @@ untouched for manual retirement, but no live runner consumes it.
 
 ```mermaid
 flowchart TD
-    S[One immutable source snapshot] --> B[AVX512 and AVX2 test-runner/runtime image pairs]
-    B --> U[Complete Unit gate in each ISA image]
-    U --> P[Complete ProductionTestPreflight in each ISA image]
-    P --> G[HTTP token regression: MTP off and dynamic, reviewed 384-token controls]
-    G --> E[Both full canonical E2E HTTP needle suites]
-    E --> X[Canonical cross-host MPI E2E; Azure lease retired]
-    X --> T[Same tagged cells: independent Release benchmarks per ISA]
-    T --> R{All gates and ratchet pass?}
-    R -- no --> F[Keep diagnostic evidence; no certificate or publication]
-    R -- yes --> C[Separate image-bound certificate layers]
-    C --> L[Two local pushable certified images]
-    C --> O[Explicit full-certification publication: both images and one combined result commit]
+    D[Protected master commit and published AVX512/AVX2 pair] --> S[Pinned release source admission]
+    S --> P[Complete Unit and production preflight on both ISAs]
+    P --> A[Six blessed numerical panels on both ISAs]
+    A --> O[Six five-phase OpenCode sessions on AVX512]
+    O --> B[Benchmark gates on both ISAs]
+    B --> E[Independent release eligibility certificate]
+    E --> T[Vetted release tag on certified master commit]
+    T --> R[GitHub release: same image digests and retained evidence]
+    R --> H[Upward-only high-water evidence fast-forward on master]
 ```
 
-## Master PR certification and release
+## Release certification and tagged releases
 
-A same-repository PR from `develop` to `master` triggers
-`.github/workflows/master-pr-certification.yml`. Its first job waits for the
-successful develop push image gate at the PR's **exact head SHA**. It never
-substitutes the mutable `develop` tag. The required E2E check pulls that
-source-pinned AVX512/AVX2 pair, verifies image labels and source tree, and runs
-the full canonical HTTP suite. The required benchmark check then consumes the
-completed E2E pair receipt and runs every tagged benchmark cell on those same
-image digests. Both jobs retain compact per-ISA JSON evidence; benchmarks do
-not run after an E2E failure. A complete red benchmark report still lets the
-other ISA finish, so the PR receives a per-cell red/amber/green table of both
-prefill and decode numbers. A red phase fails the required benchmark check;
-amber is below the prior high-water mark but inside the configured tolerance.
-The branch-policy check admits only `develop`.
+Llaminar releases directly from **vetted commits on `master`**. There is no
+`develop` branch and no `rc/*` staging branch chain.
 
-`scripts/ci/apply_master_ruleset.py` installs the four required GitHub Actions
-checks on the existing master ruleset with strict up-to-date PR semantics and
-squash-only merge. It also installs the `develop` PR and AVX512 prerequisite
-check requirements, while retaining deletion and force-push protection.
-`develop` deliberately does not require linear history: after a certified
-master squash merge, the release publisher records that exact master commit as
-the second parent of its fast-forward evidence commit, making the next master
-PR up to date without rewriting either branch. The publisher's dedicated
-`llaminar-release-evidence` writable deploy key is the sole ruleset bypass;
-the installer refuses any other writable deploy key. The general GitHub
-Actions app must never bypass the `develop` ruleset, because the auto-merge
-workflow also runs under that app. Release automation supplies the private key
-through the `RELEASE_DEVELOP_DEPLOY_KEY` Actions secret only in the post-release
-evidence job; ordinary PRs cannot access it.
-Run the installer without `--apply` to inspect both proposals; only apply
-after the PR workflow has emitted its checks. A manual-dispatch workflow
-run cannot satisfy a required PR check, so the diagnostic workflows below are
-not substitutes for this gate.
+Upon explicit direction to release, wait for both source-pinned `master` images
+before starting certification. Documentation/CI maintenance may have used
+`[skip ci]`; in that case run
+`gh workflow run ci.yml --ref master --repo Llaminar/llaminar` and wait for
+publication first.
 
-After the certified PR is squash-merged, the trusted
-`pull_request_target: closed` event starts `.github/workflows/release.yml`
-only for a merged, same-repository `develop` PR into `master`. This event is
-not suppressed when a squash message happens to quote GitHub's CI-skip marker.
-The workflow also permits an explicit `workflow_dispatch` on `master` to
-recover a missed event; it is not a second certification route. Its publisher
-validates that the resulting **master tree** equals the tested develop image
-tree. GitHub's commit-to-PR association may lag a new squash commit, so the
-publisher also searches closed PR metadata for the exact
-`merge_commit_sha`; it never infers PR identity from a commit title. It
-revalidates both E2E reports, both complete benchmark reports, the exact
-image pair and the successful PR workflow before making any registry change.
-It creates a dated GitHub release such as `2026-09-23.1`,
-then `.2` if another merge releases that UTC day. The first release has concise
-bootstrap notes; later releases list commits since the previous release. The
-release attaches the E2E receipts/reports, benchmark JSON and SVG chart. It
-promotes the certified image digests to the dated tags,
-`master-<full master SHA>` / `master-avx2-<full master SHA>`, and finally the
-movable `master` / `master-avx2` tags. No image is rebuilt on master.
-After release publication, a separate dependent job advances the combined
-upward-only high-water marks and checked-in benchmark result/chart on `develop`
-with a two-parent `[skip ci]` evidence commit. Its first parent is the tested
-develop head; its second parent is the same-tree squash commit just certified
-on master. This must happen **after merge**: putting a
-skip-ci commit on the open PR head would leave required PR checks pending on an
-untested revision. The publication is fast-forward-only and refuses a
-concurrent develop change; a failed high-water job can be rerun independently
-of the successful release job. The evidence-only `[skip ci]` commit is not a
-new release candidate by itself: wait for the next ordinary develop source
-commit and its exact-ref image build before opening another master PR.
+`release_source.py` pins the target `master` commit (by default `HEAD` of
+`master`, or an explicitly supplied `revision` input), verifies its ancestry in
+protected `master`, and writes an immutable `release-source.json` receipt.
+`master` may advance while certification runs; `wait_for_master_image_gate.py --allow-ancestor`
+accepts only successful publication of the pinned source commit on the canonical
+`ci.yml` workflow. Mutable branch tags and manual diagnostic phase runs cannot
+satisfy release certification.
+
+Dispatching `.github/workflows/release-certification.yml` on `master` runs these
+dependent phases:
+
+1. **Source admission** pins the `master` commit and exact published image source.
+2. **Production preflight** runs complete Unit and `ProductionTestPreflight`
+   in full-matrix source/ISA-bound test companions on AVX512 and AVX2.
+3. **PyTorch numerical panels** run the six blessed configurations' canonical
+   MTP-off controls on both images. Real-source admission and every native
+   full-stage, capture, precision and prefix/reset obligation remain active.
+4. **OpenCode stress** runs exactly six sessions, one five-phase AVX512 session
+   per blessed configuration, then independently replays their aggregate proof.
+5. **Benchmarks** consume the completed preflight, numerical and OpenCode proof.
+   Both ISA lanes finish and report prefill/decode numbers and red/amber/green
+   comparisons. Any red phase fails the gate.
+6. **Release eligibility** (`certify_release.py`) independently revalidates every
+   phase artifact, source/image identity and complete coverage. Missing or
+   skipped prerequisites cannot become an eligible release.
+
+The entire blessed scope is **dense Qwen3.8 and QFN**, each on **4×ROCm TP,
+2×CUDA TP, and 2×CUDA+4×ROCm+CPU TP-over-PP**. There are no additional blessed
+cells. `ModelParityReleaseTopologies.h` owns those three topology requests;
+the model definitions select their exact native policies. QFN uses MTP off and
+RAM ngram storage; dense Qwen3.8 serves with dynamic MTP. Numerical panels use
+the matching serial controls. Broader model/storage/placement matrices retain
+numerical diagnostic registration without release eligibility.
+
+The certification workflow launches no standalone HTTP, needle, token-regression or
+cross-host suite and requires no HTTP pass receipt. The six OpenCode sessions
+exercise the actual HTTP/native serving lifecycle. Model-free production
+preflight remains complete; it is not narrowed to these six real-model cells.
+
+All certification workflow jobs run on `llaminar-xeon-host`, including metadata
+admission and final aggregation; they never select the AVX2/AVX512 PR runners.
+All certification jobs share the `llaminar-xeon-gpu-gate` queue so metadata
+checkouts cannot race running production work.
+The `master` ruleset requires the three PR checks (`AVX2`, `AVX512`, `ARM64`),
+strict up-to-date branch semantics, squash-only merges, and deletion/force-push
+guards. `apply_master_ruleset.py` projects those requirements and maintains the
+sole-owner approval ruleset without changing approver membership or exceptions.
+The general GitHub Actions app receives no bypass.
+
+`release_accuracy_panels.py` reuses the canonical parity inventory and its
+registered CPU/FP32 PyTorch reference implementations. It reads the original
+GGUF, including its quantization, and uses the existing cached incremental
+reference forward. `release_accuracy_prompts.json` owns the multi-prompt text,
+continuation counts and both sides of the 128/512-token boundaries. Each model's
+original tokenizer freezes the exact prompt IDs and D+1 teacher history before
+native execution. The candidate never supplies replacement greedy tokens.
+Reference packs persist locally in a sibling of the staged models under the
+existing cache-owner lease;
+reference code, Torch version and every GGUF split's stat identity key reuse.
+No model payload is hashed for cache identity, and no corpus submodule is
+initialized by this panel gate.
+
+The shared `AccuracyPanelHistory` adapter changes only request inputs and the
+matching full-stage reference location. Existing model, topology, precision,
+capture, stage, movement and prefix/reset gates remain active. The complete
+vocabulary's original FP32 observations are scored in FP64 by
+`full_vocabulary_metrics.py`. CSVs retain every row identity and phase. Summaries
+give every prompt equal weight and separate model, topology, context group,
+prefill/decode phase and decode offset; they report mean KL in nats, top-1
+agreement and top-5 overlap. Initial absolute acceptance retains each canonical
+model's native numerical limits and is explicitly uncalibrated. It does not
+claim an approved paired baseline or coverage of unselected topologies.
+Missing, duplicated, reordered, trimmed or nonfinite observations fail.
+Original full-stage CSVs and reference metadata accompany the compact panel
+proof; large reference tensors and raw candidate logits remain local.
+
+OpenCode retains its existing PMA-admitted maximum context, full reasoning and
+output budget, cache contracts and absence of generation/session deadlines.
+All five phases, native response/call coverage, engine/protocol checks, captured
+runtime policies, continuous driver/resource observations and process/cache
+retirement must pass. Model-authored app quality is reported independently;
+unique tool errors remain strictly below 5%. Cancellation is a failed cell.
+The final coding aggregate requires every selected AVX512 cell, with matrix
+fail-fast disabled and no missing, duplicate or stale per-cell proof.
+
+After a `master` commit passes `release-certification.yml`, pushing a release
+tag (`v*` or `YYYY-MM-DD.N`) on that certified commit starts
+`.github/workflows/release.yml` (explicit `workflow_dispatch` on `master` is
+also supported). The publisher verifies that the target commit is on `master`,
+locates its successful `release-certification.yml` run, replays its source
+admission and all phase evidence, and requires the tagged commit's tree to equal
+the tested image source tree.
+It also compares the certification run's saved eligibility certificate with its
+independently recomputed certificate before changing registry or release state.
+
+The publisher creates a GitHub release (`v*` or `YYYY-MM-DD.N`) and attaches:
+
+- Test-run identity/link, release source receipt (`release-source.json`), final
+  eligibility certificate (`release-certificate.json`), image pair, matrix and
+  complete prerequisite receipts.
+- `accuracy-rows-<isa>.csv` and `accuracy-summary-<isa>.csv`, numerical JSON,
+  and compact full-stage parity/reference evidence archives for both ISAs.
+- Complete benchmark JSON, result numbers and SVG chart,
+  and the full `opencode.json` stress proof.
+
+Those attachments persist on the GitHub release page; the certification workflow
+artifacts retain 90 days of diagnostic evidence before publication. The publisher
+promotes the same tested image digests to release tags (`<tag>`, `<tag>-avx2`),
+full master-SHA tags, and `master` / `master-avx2`. No image is rebuilt at
+release time. The first release has bootstrap notes; later notes list commits
+since the prior release and link directly to the test, accuracy, stress and
+benchmark evidence.
+
+Only after release publication does the dedicated release-evidence deploy key
+publish upward-only high-water marks, benchmark result/chart and the README
+block directly to `master` with `[skip ci]`. The commit fast-forwards from the
+current `master` head while preserving concurrent source and README changes, and
+higher marks never decrease. The ordinary push is fast-forward-only: a new
+concurrent push fails rather than rewriting history. A maintenance/evidence
+commit itself needs exact-source image publication before it can be certified.
 
 ## Public documentation and release archive
 
@@ -340,8 +727,11 @@ not rerun certification or compare historical results against today's
 high-water marks. A missing, incomplete, or mismatched report fails the site
 build, leaving the previous deployment available.
 
-Each `releases/YYYY-MM-DD.N/` page includes release notes, E2E certificates,
-benchmark certificates, and the unchanged SVG/JSON downloads. Every rebuild
+Each `releases/<tag>/` page includes release notes, test evidence,
+numerical accuracy CSVs, OpenCode proof and benchmark SVG/JSON downloads.
+Historical releases retain their original E2E or legacy RC certificates; new
+trunk releases use their `release-certificate.json` preflight/numerical/serving
+evidence. Every rebuild
 includes the complete archive, so publishing a new release retains older
 pages. `releases/latest/` is a copy of the release selected by GitHub's latest
 pointer. Drafts, prereleases, and standalone benchmark runs cannot advance it.
@@ -367,9 +757,10 @@ checks and a strict MkDocs build, not another multi-hour image certification.
 
 ## Manual published-image workflows
 
-Two separate **manual-dispatch-only** workflows consume the branch's existing
+Two separate **manual-dispatch-only** workflows consume `master`'s existing
 GHCR runtime images. They never replace a missing published image with a local
-build and do not extend the ordinary develop push gate:
+build. They are optional diagnostics, separate from `master` publication and
+the required release certification checks:
 
 - **Published images — HTTP E2E** (`production-e2e.yml`) runs every canonical
   E2E-tagged cell through the full HTTP/long-context needle harness, first on
@@ -392,25 +783,25 @@ checks. Auto still owns GPU ordinals, rank placement and PP layer boundaries.
 Mathematical/saved-token projections keep their declared placement; the HTTP
 constraint projection does not redefine their reviewed control streams.
 
-For `develop`, the images are `ghcr.io/llaminar/llaminar:develop` and
-`:develop-avx2`. Both must exist, be full-backend Release images, and name the
+For `master`, the images are `ghcr.io/llaminar/llaminar:master` and
+`:master-avx2`. Both must exist, be full-backend Release images, and name the
 same committed Git source tree. The workflow pins their registry digests and
 Docker IDs before inference. The chart identifies the **tested image's source
 SHA**, which may precede the workflow or result-publication commit.
 
 ```bash
-gh workflow run production-e2e.yml --ref develop
-gh run list --workflow production-e2e.yml --branch develop
+gh workflow run production-e2e.yml --ref master
+gh run list --workflow production-e2e.yml --branch master
 gh run watch E2E_RUN_ID --exit-status
 
-gh workflow run production-benchmarks.yml --ref develop -f e2e_run=E2E_RUN_ID
+gh workflow run production-benchmarks.yml --ref master -f e2e_run=E2E_RUN_ID
 ```
 
-New workflows must be registered on the repository's default branch before
-GitHub exposes their manual-run UI. Select `develop` when dispatching; the
-selected branch owns both the image tags and the published result commit.
-The workflows share the develop gate's accelerator concurrency group and use
-the same host Docker/BuildKit cache. No build cache is uploaded to GitHub.
+New workflows must be registered on the repository's default branch (`master`)
+before GitHub exposes their manual-run UI. Select `master` when dispatching;
+`master` owns both the image tags and the published result commit.
+The workflows share the `llaminar-xeon-gpu-gate` accelerator concurrency group
+and use the same host Docker/BuildKit cache. No build cache is uploaded to GitHub.
 
 The stock ARC runner is not a GitHub-hosted tools image. The benchmark workflow
 explicitly installs and verifies GitHub CLI before downloading the authenticated
@@ -460,10 +851,10 @@ The same orchestration is available locally:
 
 ```bash
 python3 scripts/ci/run_published_image_suite.py e2e \
-  --branch develop --output parity-results/published-e2e
+  --branch master --output parity-results/published-e2e
 
 python3 scripts/ci/run_published_image_suite.py benchmarks \
-  --branch develop --e2e-bundle parity-results/published-e2e \
+  --branch master --e2e-bundle parity-results/published-e2e \
   --output parity-results/published-benchmarks
 ```
 
@@ -475,15 +866,16 @@ deadlines come from the canonical typed profiles, including explicitly approved
 ISA-specific budgets. For a
 failing cell, use the existing E2E/benchmark runner's explicit diagnostic
 selection, then rerun the complete suite on the corrected published pair.
-Unit/preflight are not rerun per model cell: published develop images already
-passed those gates.
+Unit/preflight are not rerun per model cell. Master image publication itself
+is build-only; full prerequisite evidence comes from source/ISA-bound test
+companions, never from the existence of a branch tag.
 
 Local runs do not commit implicitly; `--publish` explicitly enables the same
 branch publication as Actions. Publication uses a private index and a normal
 fast-forward push, retaining concurrent source changes and leaving the user's
-checkout/index untouched. The bookkeeping commit also receives a develop
+checkout/index untouched. The bookkeeping commit also receives a `master`
 source-pinned image pair through the ordinary CI gate; skipping CI would leave
-the next master PR without an image for its exact head SHA. Full logs stay in Actions
+a subsequent certification run without images for its pinned source SHA. Full logs stay in Actions
 artifacts; `benchmarks/production/published/results.json` and `benchmarks.svg`
 are the compact checked-in evidence. These workflows do **not** run saved-token
 or remote-MPI regression, mint a full production-image certificate, modify
@@ -497,6 +889,11 @@ remain comparable across cells; normalized bar lengths are not. The renderer
 only changes presentation and never alters samples or high-water marks.
 
 ## Run locally
+
+The following commands describe the explicit local
+`run_production_pipeline.py` workflow. Its broader HTTP and cross-host evidence
+does not replace `release-certification.yml`'s numerical/OpenCode proof or
+authorize a tagged release. Use `release-certification.yml` for release certification.
 
 The node needs Docker/Buildx, Python 3, Git, `lscpu`, `lspci`, the complete
 canonical model inventory, and sufficient CPU/CUDA/ROCm hardware. Missing
@@ -539,9 +936,35 @@ successful completion, copy its result file, then remove the helper. Attached
 stdout is not a metadata authority: short-lived Docker attach can lose output
 even when the process succeeds. Probe failures are fatal, with no retries or
 permission changes; an empty NVIDIA inventory remains distinct from failure.
-The compiler builder and runtime install the same source-built RCCL at the same
-library path. Runtime loading uses CMake's exact `RCCL_LIBRARY` selection; it never
-guesses a checkout location or substitutes another packaged collective library.
+The ROCm compiler builder also installs the pinned parallel-LTO remark repair.
+Its linker stays outside the SDK and serving image. Actual two/eight-partition
+compiler controls prove complete final stack records and unchanged device code;
+the original compiler body is the negative control. RCCL selects that exact
+linker through its dependency-owned configuration, names separate per-ISA
+object-record files, and runs the canonical allocation parser before installation.
+RCCL is a pinned external dependency: this resource evidence reports every physical
+spill without claiming zero-spill, native-runtime or performance qualification.
+Project kernel targets retain their independent absolute zero-spill guard.
+Missing, malformed or incomplete records still reject; dependency protocol,
+correctness and performance remain separate qualification gates.
+The compact final allocation proof includes the compiler observations and binds
+the selected DSO and build receipt. Installed production preflight revalidates
+this proof without compiler tools or accelerator access. Missing partitions,
+foreign outputs and stale receipts fail the build. Physical spills in the
+external dependency remain reported; project-owned kernels retain their fatal
+zero-spill guard. Ordinary host dependency links do not participate in the
+collective's native proof.
+
+The builder, test runner and serving image use the same patched RCCL and NCCL
+artifacts. In a source checkout, configure against the canonical installations
+with their build evidence. For a benchmark or OpenCode run using files
+extracted from a published runtime, set
+`-DLLAMINAR_PUBLISHED_COLLECTIVE_IMAGE=ghcr.io/llaminar/llaminar@sha256:<manifest>`
+alongside the selected library and header locations. The image must be present
+in local Docker storage and its source commit accessible in Git. Configuration
+checks both the dependency inputs and the extracted bytes. The immutable-image
+OpenCode harness records the actual collective mappings for every rank that
+used a native communicator.
 
 ```bash
 bash scripts/ci/setup_production_parity_tmpfs.sh
@@ -573,6 +996,66 @@ cases remain exclusive. Each lane has its own `integration-<lane>.log` and
 JUnit XML evidence. ISA runs are sequential on the same node. Both E2E suites
 must finish successfully before either benchmark suite
 starts. A passing AVX512 report never certifies AVX2 (or vice versa).
+
+Multi-device preflight includes explicit four- and eight-device topology and
+aggregate memory-admission cases without opening GPU contexts. These exercise
+middle PP stages, uneven TP groups, retained MTP policies, independent RAM cache
+budgets and shared archive ownership.
+GGUF-to-admission coverage composes the real metadata loader with the topology,
+fixed-owner and expert-capacity planners. Four/eight-device cases cover every
+loadable source format, disabled/fixed/dynamic MTP and both vendor orders; phase
+costs consume each stage's own global-layer authority. Capacity exhaustion must
+reject the complete pipeline, while malformed inputs remain distinct errors.
+Runtime-owner setup uses those same admissions to construct compact histograms,
+residency authorities and prepared endpoints, then seals the pipeline handoff.
+The device-free four/eight-participant sweep covers every source format,
+Off/Observe/Dynamic maintenance and terminal-only MTP banks. A model-wide
+CPU/CUDA/ROCm control also checks that host demand allocations retire on both
+normal destruction and failed construction. Foreign stage intervals, capacity
+certificates and incomplete quotas must fail before publishing runtime owners.
+Prepared-context handoff uses the same model-aware placement resolver as startup
+and binds every stage to its original source directory and aggregate certificate.
+Four/eight-device regressions prove fresh runtime owners across reuse, retained
+capacity across active MTP depths, and rejection of changed source formats,
+participants, cache budgets or controller capacity before publication.
+Four/eight-device movement-publication regressions exercise actual rank composition
+with device-free receipt owners. Independent stages retain their global layer
+intervals, participant domains, transaction IDs, demand windows and progress
+generations. The parent sums completed work only. Missing stage receipts, one
+stage regressing while another advances, and duplicate TP publishers must fail.
+The native archive translates compact journal rows to global layers at export;
+bounded PerfStats keys include the frozen layer interval even when stages reuse
+one device. A separate preflight sends production C++ HTTP/terminal JSON and
+counter records through the Python movement observer. These checks certify
+publication contracts and do not claim GPU execution or captured maintenance.
+Pipeline prefix observations preserve each stage's actual admission interval and
+completion epoch. A large sibling epoch must neither invent movement on a stable
+request nor hide movement in another stage. Four/eight-participant tests exercise
+real nested rank lookups, repeated admissions and stale completion rejection.
+The prefix preflight validates the C++ wire metadata with the HTTP consumer,
+including missing/foreign scopes, integer precision and stage-local ordering.
+Pipeline summaries use schema 2 and publish scoped epochs; scalar epoch fields
+are null because independent stage epochs have no model-wide ordering.
+Prepared-context retirement uses the admitted migration storage contract.
+Mutable physical residency restores through its live fabric; native transfer
+directories retain immutable source weights and seal only after participant
+retirement. Four/eight-participant, CPU/CUDA/ROCm metadata tests reject missing,
+replaced or retired prepared source handles without reading weight bytes.
+A failed terminal request reset is fatal and cannot publish a reusable context.
+These ownership and reset cases have explicit production-preflight entries.
+The native hybrid generation cases require
+two CUDA and two ROCm devices for their four-GPU baseline. Their eight-GPU
+extensions use four devices of each vendor and report missing hardware as
+**skipped** in CTest/JUnit; that status is not evidence of eight-GPU execution.
+Both vendor orders cover ordinary, fixed-depth and dynamic-depth MTP at two
+admitted row capacities. Fixed execution uses a shallower depth than the retained
+family. The cases assert complete verifier setup, main-forward capture reuse and
+generation-helper reuse after request reset, alongside exact tokens and KV state.
+Each native case retains the 120-second preflight limit and loads no model.
+Unused RCCL communicator retirement also runs on two and four ROCm devices,
+with an optional eight-device extension. It covers twenty native setup/teardown
+cycles and process exit with a pooled owner that never submitted a collective;
+the process exit code is part of the regression result.
 
 For a model-free prerequisite transaction only:
 
@@ -613,6 +1096,20 @@ and economy checks; `--through parity` requires that flag. For token drift or
 suspected accuracy errors, run the matching individual HF cell first and use
 its checkpoint CSVs to identify the earliest divergence. Never regenerate a
 golden stream to hide drift.
+
+When JSON PerfStats includes the movement domains, a clean server shutdown also
+writes `<ranked-perf-path>.movement.json`. This metadata-only sidecar retains the
+drained owner's canonical movement history and actual per-wave payload counts.
+It uses the same MPI-rank path authority as the counter file. The ranked collector
+requires a complete matching set once any participant publishes a sidecar.
+Native and topology-wide controller movement certification join bounded counter
+witnesses to that complete history. Controller receipts also preserve the
+physical capacity proof and both policy and physical-cycle counts; follower
+receipts cannot replace the sole leader's admitting economics. Generation
+additionally proves that the last HTTP journal is its exact
+earlier prefix. Later legitimate maintenance cannot replace an earlier missing
+wave, and estimated expert sizes cannot stand in for copied bytes. These exports
+do not read or checksum model or prefix-cache payloads.
 
 ### Devcontainer model staging
 
@@ -659,6 +1156,16 @@ The public MPI bootstrap propagates explicitly requested diagnostic settings
 to remote ranks. Use rank-qualified PerfStats output paths (`{rank}`) available
 on each host; plain output paths remain authority-rank-only. This propagation
 does not export provider credentials or launcher-local device/CPU placement.
+Production entrypoints and canonical process-owned test children share the CPU-only
+`llaminar_mpi_session` process owner. It keeps each run's private temporary and
+shared-memory directories until its actual launcher, ranks and local daemon
+descendants retire. CTest sends TERM on timeout and grants the native owner's
+30-second retirement plus five-second forced-exit drain; the timeout remains a
+failed test. Campaign transitions passively require the declared owned roots to
+be absent, including after cancellation. They never clean another job's files
+or replace a missing retirement witness with a process-group check. The
+installed image contains the matching helper and native component beside each executable. External
+MPI launchers and remote infrastructure retain their own outer ownership.
 Model and image staging uses an atomic SSH/rsync upload to one owned
 CPU peer, then distributes it concurrently to other peers over the leased
 private network. A short-lived, SSH-owned source serves only that artifact to
@@ -844,7 +1351,7 @@ Use the existing Azure CLI login locally. CI should establish an
 before invoking the same driver. Do not put tokens, private SSH keys or the
 Azure CLI credential directory in Docker images or result artifacts. Keep
 cloud credentials unavailable to untrusted pull-request code; provision only
-from an explicitly trusted certification environment. The enabled develop
+from an explicitly trusted certification environment. The enabled PR/CI
 image gate has no Azure credentials and never invokes this remote phase.
 
 Every campaign owns a fresh, uniquely named resource group and a durable
@@ -1024,13 +1531,14 @@ production-default intent.
 An explicit image `--diagnostic` can retime an older immutable Release image
 against the current manifest; its report records the manifest's `source_revision`
 and the image's separate `runtime_source_revision`. That cross-revision run is
-non-certifying. Ordinary certification still requires matching source and full
-same-image E2E evidence.
+non-certifying. The standalone HTTP-based route requires matching source and
+full same-image E2E evidence. RC benchmark admission instead authenticates its
+preflight, numerical-panel and OpenCode predecessors for the exact image pair.
 
 ## Evidence, commits and image identity
 
-Each phase writes logs and JSON into the output directory. Numerical CSVs
-remain CI artifacts, not source blobs. The final image contains:
+Each standalone qualification phase writes logs and JSON into the output
+directory. Its optional certificate layer contains:
 
 ```text
 /usr/local/share/llaminar/certificates/
@@ -1047,18 +1555,13 @@ certificate. The certificate names the **tested candidate image ID**; the
 pipeline receipt additionally names the final certificate-bearing image ID.
 This avoids a circular claim that an image embeds its own digest.
 
-An explicit full-certification `--publish` invocation is permitted only in an
-authenticated protected-branch context, after both ISA variants certify. It
-uses a private Git index to commit both compact ISA result JSONs and one merged
-high-water file, without rerunning hooks or changing the runner checkout. ISA is part of
-the measurement identity, so neither ISA overwrites or ratchets against the
-other's scores. Both certified images are pushed first; a registry failure
-cannot advance Git or its high-water marks. A normal fast-forward Git
-push rejects branch races; a race may leave an unreferenced certified registry
-image, never a checked-in claim for an unpublished image.
-The result commit points back to the tested source SHA; it does not pretend
-that the bookkeeping commit produced another tested binary. A failure leaves
-reports available and never force-pushes or merges untested source.
+This local certificate format is separate from release evidence. The active
+release workflow promotes the already tested image digests without adding a
+layer or rebuilding; it retains test receipts, accuracy CSVs and benchmark/
+OpenCode proof as GitHub release assets. Its dependent high-water job owns the
+certified evidence fast-forward commit on `master`. The standalone driver's retained
+`--publish` capability is not the repository release procedure and is not
+authorized by an ordinary local qualification request.
 
-The source pre-commit hook remains Unit + ProductionTestPreflight only.
-Performance is never part of that model-free hook.
+The source pre-commit hook runs the complete Unit suite. The feature PR and
+release workflows run production preflight. See [the hook guide](../.githooks/README.md).

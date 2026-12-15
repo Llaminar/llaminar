@@ -11,15 +11,21 @@
  * Bounded expert service measurements retain immutable prepared bytes while
  * giving GPU probes independent execution bindings, never borrowing the live
  * inference engine's stream, library handle, or scratch lifetime.
+ * CPU prepared dispatch preserves ordinary slicing and arithmetic identity while
+ * binding the final packed allocation to its caller-provided admission authority.
  */
 
 #include "KernelFactory.h"
+#include "qwen4exp/Qwen4ExpKernels.h"
+#include "qwen4exp/QwenSparseAttention.h"
+#include "../transfer/TransferEngine.h"
+#include <cstring>
 #include "../backends/BackendManager.h"
 #include "../backends/GPUDeviceContextPool.h"
 #include "../planning/KVCacheMemoryEstimator.h"
 #include "../planning/PhysicalMemoryAuthority.h"
 #include "../execution/moe/MoEOverlayPreparedWeightSource.h"
-#include "cpu/gemm/CPUNativeVNNIGemmKernel.h"
+#include "cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "cpu/gemm/CPUPackedWeights.h"
 #include "PackedWeightsSerialization.h"
 #include "cpu/gemm/FloatingPointGemmKernel.h"
@@ -58,7 +64,7 @@
 #include "../utils/Logger.h"
 #include "../utils/DebugEnv.h"
 #include "../loaders/MmapRegion.h"
-#include "common/EmbedQ8Repack.h"
+#include "common/NativeEmbeddingLayout.h"
 // CUDA kernel classes
 #ifdef HAVE_CUDA
 #include "cuda/gemm/CUDAQuantisedGemmKernel.h"        // Quantized tensors via CUTLASS INT8
@@ -73,7 +79,7 @@
 #include "cuda/gdn/CUDAShortConvolution.h"            // GDN short conv1d
 #include "cuda/moe/CUDAMoEKernel.h"                   // MoE routing/gather/scatter/gate/swiglu
 
-extern "C" void cudaNativeVNNIGemvTuned_clearStaticState();
+extern "C" void cudaNativeQuantisedGemvTuned_clearStaticState();
 #endif
 
 // ROCm kernel classes
@@ -101,7 +107,7 @@ namespace llaminar
         namespace kernels
         {
 
-            static const llaminar2::NativeVnniFormatInfo *vnniFormatInfoIfPackable(
+            static const llaminar2::NativeQuantisedFormatInfo *vnniFormatInfoIfPackable(
                 const llaminar2::TensorBase *tensor)
             {
                 const auto *unpackable = llaminar2::IINT8Unpackable::fromTensor(tensor);
@@ -485,7 +491,7 @@ namespace llaminar
                 const llaminar2::TensorBase *tensor, DeviceType dev_type, int device_ordinal)
             {
                 // Two-way dispatch based on interface:
-                // 1. IINT8Unpackable → CPUNativeVNNIGemmKernel (quantized weights)
+                // 1. IINT8Unpackable → CPUNativeQuantisedGemmKernel (quantized weights)
                 // 2. Otherwise → FloatingPointGemmKernel (FP32/FP16/BF16)
 
                 const bool quantized = isVnniPackableTensor(tensor);
@@ -515,8 +521,8 @@ namespace llaminar
                     {
                     case DeviceType::CPU:
                     {
-                        // CPUNativeVNNIGemmKernel handles both M=1 and M>1 paths
-                        return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(kernel_tensor);
+                        // CPUNativeQuantisedGemmKernel handles both M=1 and M>1 paths
+                        return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(kernel_tensor);
                     }
 #ifdef HAVE_CUDA
                     case DeviceType::CUDA:
@@ -590,7 +596,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -622,7 +628,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return new llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel(tensor);
+                    return new llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -650,7 +656,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -691,7 +697,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -723,7 +729,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -755,7 +761,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -787,7 +793,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -819,7 +825,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -851,7 +857,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -883,7 +889,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -915,7 +921,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -947,7 +953,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -979,7 +985,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1011,7 +1017,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1043,7 +1049,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1065,6 +1071,26 @@ namespace llaminar
             }
 
             // ==========================================================================
+            // MXFP4 Tensor GEMM
+            // ==========================================================================
+
+            std::unique_ptr<llaminar2::ITensorGemm> KernelFactory::createGemm(
+                const llaminar2::MXFP4Tensor *tensor, DeviceType dev_type, int device_ordinal)
+            {
+                (void)device_ordinal;
+                if (dev_type == DeviceType::CPU)
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
+#ifdef HAVE_CUDA
+                if (dev_type == DeviceType::CUDA)
+                    throw std::runtime_error(
+                        "[KernelFactory] Legacy createGemm() GPU path removed. "
+                        "Use GPU pipeline for CUDA weight preparation.");
+#endif
+                throwUnsupportedBackend(dev_type, "MXFP4");
+                throw std::runtime_error("Unreachable");
+            }
+
+            // ==========================================================================
             // IQ1_S Tensor GEMM
             // ==========================================================================
 
@@ -1075,7 +1101,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1107,7 +1133,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1139,7 +1165,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1171,7 +1197,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1203,7 +1229,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1235,7 +1261,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1267,7 +1293,7 @@ namespace llaminar
                 {
                 case DeviceType::CPU:
                 {
-                    return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(tensor);
+                    return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(tensor);
                 }
 
 #ifdef HAVE_CUDA
@@ -1804,6 +1830,42 @@ namespace llaminar
                 }
             }
 
+            std::unique_ptr<llaminar2::qwen4exp::IQwen4ExpKernels>
+            KernelFactory::createQwen4Exp(::llaminar2::DeviceId device)
+            {
+                if (!device.is_valid())
+                    throw std::invalid_argument("Qwen4Exp kernels require a valid participant device");
+                if (device.is_cpu())
+                    return ::llaminar2::qwen4exp::createCPUQwen4ExpKernels();
+#ifdef HAVE_CUDA
+                if (device.is_cuda())
+                    return ::llaminar2::qwen4exp::createCUDAQwen4ExpKernels();
+#endif
+#ifdef HAVE_ROCM
+                if (device.is_rocm())
+                    return ::llaminar2::qwen4exp::createROCmQwen4ExpKernels();
+#endif
+                throw std::invalid_argument("Qwen4Exp kernels are not compiled for " + device.toString());
+            }
+
+            std::unique_ptr<llaminar2::qwen4exp::IQwenSparseAttentionKernels>
+            KernelFactory::createQwenSparseAttention(::llaminar2::DeviceId device)
+            {
+                if (!device.is_valid())
+                    throw std::invalid_argument("Qwen sparse attention requires a valid participant device");
+                if (device.is_cpu())
+                    return ::llaminar2::qwen4exp::createCPUQwenSparseAttentionKernels();
+#ifdef HAVE_CUDA
+                if (device.is_cuda())
+                    return ::llaminar2::qwen4exp::createCUDAQwenSparseAttentionKernels();
+#endif
+#ifdef HAVE_ROCM
+                if (device.is_rocm())
+                    return ::llaminar2::qwen4exp::createROCmQwenSparseAttentionKernels();
+#endif
+                throw std::invalid_argument("Qwen sparse attention is not compiled for " + device.toString());
+            }
+
             std::unique_ptr<llaminar2::ITensorGatedDeltaNet> KernelFactory::createGatedDeltaNet(
                 DeviceType dev_type, int device_ordinal)
             {
@@ -2006,58 +2068,6 @@ namespace llaminar
                         "KernelFactory::createRMSNorm: unsupported tensor type " +
                         std::string(tensor->dtype_name()));
                 }
-            }
-
-            llaminar2::ITensorRoPE *KernelFactory::getOrCreateRoPE(
-                const llaminar2::TensorBase *tensor,
-                llaminar2::DeviceId target_device)
-            {
-                if (!tensor)
-                {
-                    throw std::runtime_error("KernelFactory::getOrCreateRoPE: null tensor");
-                }
-
-                const DeviceKernelKey registry_key{
-                    target_device,
-                    KernelKind::ROPE,
-                    static_cast<int>(tensor->native_type())};
-
-                RoPECacheKey key{target_device, static_cast<int>(tensor->native_type())};
-
-                std::lock_guard<std::mutex> lock(cache_mutex_);
-
-                // Phase A registry front-door (behavior-preserving shim)
-                auto reg_it = device_kernel_registry_.find(registry_key);
-                if (reg_it != device_kernel_registry_.end())
-                {
-                    LOG_DEBUG("[KernelFactory][Registry] hit kind=ROPE dev=" << static_cast<int>(target_device.type)
-                                                                             << ":" << target_device.ordinal
-                                                                             << " variant=" << static_cast<int>(tensor->native_type())
-                                                                             << " ptr=" << reg_it->second.get());
-                    return static_cast<llaminar2::ITensorRoPE *>(reg_it->second.get());
-                }
-
-                auto it = rope_cache_.find(key);
-                if (it != rope_cache_.end())
-                {
-                    auto *raw_ptr = it->second.get();
-                    device_kernel_registry_[registry_key] = std::shared_ptr<void>(raw_ptr, [](void *) {});
-                    LOG_DEBUG("[KernelFactory][Registry] backfill kind=ROPE dev=" << static_cast<int>(target_device.type)
-                                                                                  << ":" << target_device.ordinal
-                                                                                  << " variant=" << static_cast<int>(tensor->native_type())
-                                                                                  << " ptr=" << raw_ptr);
-                    return raw_ptr;
-                }
-
-                auto kernel = createRoPE(tensor, getDeviceType(target_device), target_device.ordinal);
-                auto *raw_ptr = kernel.get();
-                rope_cache_[key] = std::move(kernel);
-                device_kernel_registry_[registry_key] = std::shared_ptr<void>(raw_ptr, [](void *) {});
-                LOG_DEBUG("[KernelFactory][Registry] create kind=ROPE dev=" << static_cast<int>(target_device.type)
-                                                                            << ":" << target_device.ordinal
-                                                                            << " variant=" << static_cast<int>(tensor->native_type())
-                                                                            << " ptr=" << raw_ptr);
-                return raw_ptr;
             }
 
             llaminar2::ITensorRMSNorm *KernelFactory::getOrCreateRMSNorm(
@@ -2784,7 +2794,6 @@ namespace llaminar
 
             std::mutex KernelFactory::cache_mutex_;
             std::unordered_map<KernelFactory::FusedGateUpCacheKey, std::unique_ptr<llaminar2::ITensorFusedGateUpGemm>, KernelFactory::FusedGateUpKeyHash> KernelFactory::fused_gate_up_cache_;
-            std::unordered_map<KernelFactory::RoPECacheKey, std::unique_ptr<llaminar2::ITensorRoPE>, KernelFactory::RoPECacheKeyHash> KernelFactory::rope_cache_;
             std::unordered_map<KernelFactory::RMSNormCacheKey, std::unique_ptr<llaminar2::ITensorRMSNorm>, KernelFactory::RMSNormCacheKeyHash> KernelFactory::rmsnorm_cache_;
             std::unordered_map<KernelFactory::SwiGLUCacheKey, std::unique_ptr<llaminar2::ITensorSwiGLU>, KernelFactory::SwiGLUCacheKeyHash> KernelFactory::swiglu_cache_;
             std::unordered_map<KernelFactory::SoftmaxCacheKey, std::unique_ptr<llaminar2::ITensorSoftmax>, KernelFactory::SoftmaxCacheKeyHash> KernelFactory::softmax_cache_;
@@ -2803,18 +2812,18 @@ namespace llaminar
             /**
              * @brief Ensure tensor has packed weights in its cache and return pointer
              *
-             * For CPU NativeVNNI: no-op since kernels pack weights internally on construction.
+             * For CPU NativeQuantised: no-op since kernels pack weights internally on construction.
              * For legacy JIT path: removed.
              *
              * Thread-safe: acquires cache_mutex_ internally.
              *
              * @param tensor Quantized tensor that implements IINT8Unpackable
-             * @return nullptr (CPU NativeVNNI kernels manage their own packing)
+             * @return nullptr (CPU NativeQuantised kernels manage their own packing)
              */
             const llaminar2::gemm::QuantisedPackedWeights *
             KernelFactory::ensurePackedWeightsInTensorCache(const llaminar2::TensorBase *tensor)
             {
-                // NativeVNNI kernels pack weights on construction — no external packing needed.
+                // NativeQuantised kernels pack weights on construction — no external packing needed.
                 return nullptr;
             }
 
@@ -2895,7 +2904,6 @@ namespace llaminar
                 }
 
                 fused_gate_up_cache_.clear();
-                rope_cache_.clear();
                 rmsnorm_cache_.clear();
                 swiglu_cache_.clear();
                 softmax_cache_.clear();
@@ -2907,18 +2915,10 @@ namespace llaminar
 #ifdef HAVE_CUDA
                 // Clear CUDA GEMV static caches (row-major weight transpose, sweep
                 // state) to prevent cross-test contamination.
-                cudaNativeVNNIGemvTuned_clearStaticState();
+                cudaNativeQuantisedGemvTuned_clearStaticState();
 
-                // Release per-device shared CUDAConcurrentPrefillPool singletons
-                // (CUDA streams, events, scratch GPU buffers).
-                llaminar2::cuda::CUDAQuantisedGemmKernel::clearSharedPrefillPools();
 #endif
 
-#ifdef HAVE_ROCM
-                // Release per-device shared ConcurrentPrefillPool singletons
-                // (HIP streams, events, scratch/scatter GPU buffers).
-                llaminar2::rocm::ROCmQuantisedGemmKernel::clearSharedPrefillPools();
-#endif
             }
 
             void KernelFactory::resetAllDynamicState()
@@ -2937,7 +2937,6 @@ namespace llaminar
                 };
 
                 reset_kernel_cache(fused_gate_up_cache_);
-                reset_kernel_cache(rope_cache_);
                 reset_kernel_cache(rmsnorm_cache_);
                 reset_kernel_cache(swiglu_cache_);
                 reset_kernel_cache(softmax_cache_);
@@ -2958,8 +2957,7 @@ namespace llaminar
 
                 LOG_DEBUG("[KernelFactory] Reset dynamic state on "
                           << embedding_cache_.size() << " embedding, "
-                          << attention_cache_.size() << " attention, "
-                          << rope_cache_.size() << " RoPE kernels");
+                          << attention_cache_.size() << " attention kernels");
             }
 
             std::pair<size_t, size_t> KernelFactory::cacheStats()
@@ -2968,7 +2966,7 @@ namespace llaminar
                 size_t total_bytes = 0;
                 // Note: packed_bytes not tracked per-kernel
                 // For now, just return count (includes all caches)
-                return {fused_gate_up_cache_.size() + rope_cache_.size() + rmsnorm_cache_.size() + swiglu_cache_.size() + softmax_cache_.size() + residual_add_cache_.size() + attention_cache_.size() + embedding_cache_.size() + device_kernel_registry_.size(), total_bytes};
+                return {fused_gate_up_cache_.size() + rmsnorm_cache_.size() + swiglu_cache_.size() + softmax_cache_.size() + residual_add_cache_.size() + attention_cache_.size() + embedding_cache_.size() + device_kernel_registry_.size(), total_bytes};
             }
 
             std::shared_ptr<void> KernelFactory::getDeviceKernelEntry(const DeviceKernelKey &key)
@@ -3002,11 +3000,39 @@ namespace llaminar
 
             namespace
             {
+                /**
+                 * @brief Prepare the engine for its immutable device and operand contract.
+                 * @param tensor Retained original or explicitly prepared model weights.
+                 * @param target_device Exact execution placement.
+                 * @param operand_precision Arithmetic sealed before kernel preparation.
+                 * @return Backend engine retaining the supplied arithmetic identity.
+                 * @throws std::invalid_argument If a GPU floating mode bypasses its owned pool.
+                 */
                 static std::unique_ptr<llaminar2::ITensorGemm> createPreparedKernelForDevice(
                     const llaminar2::TensorBase *tensor,
-                    llaminar2::DeviceId target_device)
+                    llaminar2::DeviceId target_device,
+                    llaminar2::FloatingActivationOperandPrecision operand_precision,
+                    llaminar2::CPUWeightStoragePlacement placement)
                 {
+                    if (target_device.is_cpu() && isVnniPackableTensor(tensor) &&
+                        operand_precision == llaminar2::FloatingActivationOperandPrecision::Native)
+                    {
+                        const llaminar2::TensorBase *source = tensor;
+                        if (auto *slice = dynamic_cast<const llaminar2::TensorSlice *>(tensor);
+                            slice && slice->metadata().inner_is_presliced)
+                            source = slice->inner();
+                        return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(
+                            source, 0, -1, llaminar2::CPUProjectionNumericalPolicy::BackendNative, placement);
+                    }
                     const auto dev_type = KernelFactory::getDeviceType(target_device);
+                    if (operand_precision != llaminar2::FloatingActivationOperandPrecision::Native)
+                    {
+                        if (!target_device.is_cpu())
+                            throw std::invalid_argument("Explicit GPU floating operands require the prepared weight pool");
+                        return std::make_unique<llaminar2::gemm::FloatingPointGemmKernel>(
+                            tensor, llaminar2::gemm::FloatingPointGemmKernel::NumericalPolicy::BackendNative,
+                            operand_precision);
+                    }
 
 #ifdef HAVE_ROCM
                     if (dev_type == DeviceType::ROCm)
@@ -3159,12 +3185,13 @@ namespace llaminar
             std::shared_ptr<KernelFactory::PreparedGemmHandle> KernelFactory::prepareGemmHandleLocal(
                 const llaminar2::TensorBase *tensor,
                 llaminar2::DeviceId target_device,
-                GemmPreparationKind prep_kind)
+                GemmPreparationKind prep_kind,
+                llaminar2::FloatingActivationOperandPrecision operand_precision,
+                llaminar2::CPUWeightStoragePlacement placement)
             {
                 if (!tensor)
                     throw std::runtime_error("KernelFactory::prepareGemmHandleLocal: null tensor");
 
-                const bool quantized = isVnniPackableTensor(tensor);
                 const GemmPreparationKind resolved_kind = resolveGemmPreparationKind(tensor, target_device, prep_kind);
 
                 if (!tensor->raw_data())
@@ -3180,10 +3207,7 @@ namespace llaminar
                         "KernelFactory::prepareGemmHandleLocal: GPU prepared GEMM handles must be registered by the PreparedWeightStore-backed load pipeline");
                 }
 
-                if (quantized && resolved_kind == GemmPreparationKind::CPU_PACKED)
-                    (void)ensurePackedWeightsInTensorCache(tensor);
-
-                auto bound_kernel = createPreparedKernelForDevice(tensor, target_device);
+                auto bound_kernel = createPreparedKernelForDevice(tensor, target_device, operand_precision, placement);
                 if (!bound_kernel)
                     throw std::runtime_error("KernelFactory::prepareGemmHandleLocal: failed to bind prepared kernel");
 
@@ -3202,7 +3226,8 @@ namespace llaminar
             std::unique_ptr<llaminar2::ITensorGemm> KernelFactory::createGemmSlicedLocal(
                 const llaminar2::TensorBase *tensor,
                 size_t row_start,
-                size_t row_end)
+                size_t row_end,
+                llaminar2::CPUWeightStoragePlacement placement)
             {
                 if (!tensor)
                 {
@@ -3224,8 +3249,9 @@ namespace llaminar
                 if (dev_type != DeviceType::CPU)
                     throw std::runtime_error("KernelFactory: sliced GEMM only supported on CPU");
 
-                return std::make_unique<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(
-                    tensor, static_cast<int>(row_start), static_cast<int>(row_end));
+                return std::make_unique<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(
+                    tensor, static_cast<int>(row_start), static_cast<int>(row_end),
+                    llaminar2::CPUProjectionNumericalPolicy::BackendNative, placement);
             }
 
             std::shared_ptr<llaminar2::ITensorGemm> KernelFactory::prepareExpertGemmLocal(
@@ -3288,15 +3314,12 @@ namespace llaminar
                 }
 
                 // Pack weights into tensor-local cache (same as global path)
-                if (quantized && resolved_kind == GemmPreparationKind::CPU_PACKED)
-                    (void)ensurePackedWeightsInTensorCache(tensor);
-
                 // ExpertOverlay may move this logical matrix between CPU and
                 // GPU after any residency epoch. Bind the cross-backend
                 // arithmetic policy at preparation rather than inferring it
                 // later from whichever device happens to own the bytes.
                 auto kernel = std::make_unique<
-                    llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(
+                    llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(
                     tensor,
                     0,
                     -1,
@@ -3399,7 +3422,7 @@ namespace llaminar
                     // Only the known immutable CPU expert implementations
                     // satisfy this sharing contract. An arbitrary ITensorGemm
                     // exporting a descriptor is not evidence of reentrancy.
-                    if (dynamic_cast<cpu::native_vnni::CPUNativeVNNIGemmKernel *>(source.get()))
+                    if (dynamic_cast<cpu::native_quantised::CPUNativeQuantisedGemmKernel *>(source.get()))
                         return source;
                     if (auto floating = std::dynamic_pointer_cast<const gemm::FloatingPointGemmKernel>(source))
                         return std::make_shared<gemm::FloatingPointGemmKernel>(std::move(floating));
@@ -3407,17 +3430,15 @@ namespace llaminar
                         "Expert service view requires a known prepared CPU kernel");
                 }
 
-                if (prepared.kind == MoEOverlayPreparedWeightSourceKind::GpuSeparatedNativeVnni)
+                if (prepared.kind == MoEOverlayPreparedWeightSourceKind::GpuSeparatedNativeQuantised)
                 {
                     const auto &d = prepared.gpu_packed;
-                    const NativeVnniReusableDeviceAllocationFormat allocation{
+                    const NativeQuantisedReusableDeviceAllocationFormat allocation{
                         .payload_bytes_per_block = d.allocation_payload_bytes_per_block,
                         .has_mins = d.allocation_has_mins,
                         .has_emins = d.allocation_has_emins,
                     };
-                    // Preserve both physical decoding and original arithmetic
-                    // provenance: a CPU-promoted expert can use normalized
-                    // codebook 19/23 without changing its source codebook.
+                    // A service view borrows the actual decoder and its original arithmetic policy.
 #ifdef HAVE_CUDA
                     if (device.is_cuda())
                     {
@@ -3430,7 +3451,7 @@ namespace llaminar
                             static_cast<uint16_t *>(d.ptrs.d_mins),
                             static_cast<uint32_t *>(d.ptrs.d_emins),
                             d.codebook_id, d.blocks_per_row, source,
-                            prepared.format.native_vnni, allocation);
+                            prepared.format.native_quantised, allocation, d.metadata_layout);
                     }
 #endif
 #ifdef HAVE_ROCM
@@ -3439,11 +3460,16 @@ namespace llaminar
                         const auto *original = dynamic_cast<rocm::ROCmQuantisedGemmKernel *>(source.get());
                         if (!original || original->rocm_device_id() != device.gpu_ordinal())
                             throw std::invalid_argument("Expert service view ROCm owner mismatch");
+                        // The view borrows the original planes, so it must also
+                        // borrow their metadata representation (per-block or coded).
+                        DeviceNativeQuantisedMatrixDesc original_desc{};
+                        if (!original->inspectPreparedNativeQuantisedMatrixDesc(original_desc))
+                            throw std::invalid_argument("Expert service view ROCm owner has no prepared native matrix");
                         return std::make_shared<rocm::ROCmQuantisedGemmKernel>(
                             d.n, d.k, device.gpu_ordinal(), d.ptrs.d_vnni,
                             d.ptrs.d_scales, d.ptrs.d_mins, d.ptrs.d_emins,
                             d.codebook_id, d.blocks_per_row, source,
-                            prepared.format.native_vnni, allocation);
+                            prepared.format.native_quantised, allocation, original_desc.metadata_layout);
                     }
 #endif
                 }
@@ -3490,26 +3516,42 @@ namespace llaminar
                 if (!packed_weights)
                     return nullptr;
 
-                auto *cpu_pw = dynamic_cast<llaminar2::cpu::native_vnni::CPUPackedWeights *>(
+                auto *cpu_pw = dynamic_cast<llaminar2::cpu::native_quantised::CPUPackedWeights *>(
                     packed_weights.get());
                 if (!cpu_pw)
                 {
                     LOG_ERROR("[KernelFactory::createExpertGemmFromPackedWeights] "
-                              "Weights are not CPU NativeVNNI packed weights");
+                              "Weights are not CPU NativeQuantised packed weights");
                     return nullptr;
                 }
 
                 /*
                  * A portable ExpertOverlay archive record deliberately carries
-                 * both eager CPU NativeVNNI data and the original quantized
+                 * both eager CPU NativeQuantised data and the original quantized
                  * blocks used by CUDA/ROCm repack.  The CPU destination consumes
                  * the eager representation below and discards the additional
                  * native-block section with the transfer wrapper.  Presence of
                  * native blocks is therefore not a deferred-packing request;
                  * hasInterleavedData() remains the authoritative CPU gate.
                  */
-                auto kernel = std::make_shared<llaminar2::cpu::native_vnni::CPUNativeVNNIGemmKernel>(
-                    cpu_pw->takePacked(),
+                auto packed = cpu_pw->takePacked();
+                // Transferred bytes become executable here: admit their
+                // metadata once, before any bank or worker can reach them.
+                if (!packed.native_interleaved.empty() && !packed.publicationSealed())
+                {
+                    try
+                    {
+                        packed.sealPublication();
+                    }
+                    catch (const std::exception &error)
+                    {
+                        LOG_ERROR("[KernelFactory::createExpertGemmFromPackedWeights] "
+                                  "Transferred CPU VNNI metadata rejected: " << error.what());
+                        return nullptr;
+                    }
+                }
+                auto kernel = std::make_shared<llaminar2::cpu::native_quantised::CPUNativeQuantisedGemmKernel>(
+                    std::move(packed),
                     llaminar2::CPUProjectionNumericalPolicy::GPUAlignedExpert);
                 if (!kernel->isValid())
                 {
@@ -3536,22 +3578,44 @@ namespace llaminar
             // Prepared Embedding Weights
             // ==========================================================================
 
+            std::shared_ptr<llaminar2::PreparedEmbeddingHandle> KernelFactory::prepareEmbeddingHandleFromFinalCPUStorage(
+                std::shared_ptr<const llaminar2::TensorBase> final_tensor,
+                int d_model, size_t vocab_offset, size_t total_vocab)
+            {
+                if (!final_tensor || !final_tensor->home_device().is_cpu() ||
+                    final_tensor->shape().size() != 2u ||
+                    !llaminar2::NativeEmbeddingLayout::supports(final_tensor->native_type()))
+                    throw std::invalid_argument("Final CPU embedding requires an owning native CPU matrix");
+                auto weights = std::make_shared<llaminar2::PreparedEmbeddingWeights>();
+                weights->layout = llaminar2::NativeEmbeddingLayout::forSource(
+                    final_tensor->native_type(), final_tensor->rows(), d_model);
+                weights->vocab_size = final_tensor->rows();
+                weights->vocab_offset = vocab_offset;
+                weights->total_vocab = total_vocab ? total_vocab : final_tensor->rows();
+                weights->d_model = d_model;
+                weights->device_id = final_tensor->home_device();
+                weights->bindFinalCPUStorage(std::move(final_tensor));
+                auto handle = std::make_shared<llaminar2::PreparedEmbeddingHandle>();
+                handle->tensor = weights->retainedFinalCPUTensor().get();
+                handle->device_id = weights->device_id;
+                handle->weights = std::move(weights);
+                return handle;
+            }
+
             std::shared_ptr<llaminar2::PreparedEmbeddingHandle> KernelFactory::prepareEmbeddingHandleLocal(
                 const llaminar2::TensorBase *tensor,
                 int d_model,
                 llaminar2::DeviceId target_device,
+                const llaminar2::PinnedHostTransferBuffer *upload_staging,
                 size_t vocab_offset,
                 size_t total_vocab)
             {
                 if (!tensor)
                     throw std::runtime_error("prepareEmbeddingHandleLocal: null tensor");
 
-                // Embedding preparation needs the format-neutral unpacking
-                // contract, not GEMM's NativeVNNI capability metadata. Q8_K is
-                // intentionally a legacy INT8-VNNI GEMM format and therefore
-                // has no NativeVnniFormatInfo, but it still provides complete
-                // IINT8Unpackable rows for the universal EmbedQ8 representation.
-                if (!llaminar2::IINT8Unpackable::fromTensor(tensor))
+                // Prepared lookup owns original native blocks. Floating tables
+                // retain their existing direct path; no codebook is requantized.
+                if (!llaminar2::NativeEmbeddingLayout::supports(tensor->native_type()))
                     return nullptr;
 
                 const size_t shard_rows = tensor->rows();
@@ -3559,16 +3623,27 @@ namespace llaminar
                 const bool is_sharded = (shard_rows < effective_total);
 
                 auto weights = std::make_shared<llaminar2::PreparedEmbeddingWeights>();
-                weights->blocks_per_row = (static_cast<size_t>(d_model) + 31) / 32;
+                weights->layout = llaminar2::NativeEmbeddingLayout::forSource(
+                    tensor->native_type(), shard_rows, d_model);
+                if (tensor->cols() != static_cast<size_t>(d_model) ||
+                    !tensor->raw_data() || tensor->size_bytes() < weights->layout.byte_size)
+                    throw std::invalid_argument("Native embedding source extent does not match its row layout");
+                if (vocab_offset > effective_total || shard_rows > effective_total - vocab_offset)
+                    throw std::invalid_argument("Native embedding vocabulary slice exceeds its source vocabulary");
                 weights->vocab_size = shard_rows;
-                weights->byte_size =
-                    llaminar2::PreparedEmbeddingWeights::allocationBytes(
-                        shard_rows,
-                        d_model);
                 weights->vocab_offset = vocab_offset;
                 weights->total_vocab = effective_total;
                 weights->d_model = d_model;
                 weights->device_id = target_device;
+
+                // Authenticate the setup source before backend lookup/allocation.
+                // Read-only GGUF pages cannot be borrowed as writable HIP pins.
+                if (target_device.is_gpu() &&
+                    (!upload_staging ||
+                     upload_staging->registrationDevice() != target_device ||
+                     !upload_staging->isBound() || upload_staging->sizeBytes() == 0))
+                    throw std::invalid_argument(
+                        "Native GPU embedding requires bound exact-device pinned upload staging");
 
                 llaminar2::IBackend *backend = llaminar2::getBackendFor(target_device);
                 if (!backend)
@@ -3577,31 +3652,19 @@ namespace llaminar
                     return nullptr;
                 }
 
-                weights->device_data = backend->allocate(weights->byte_size, target_device.ordinal);
+                weights->device_data = backend->allocate(weights->layout.byte_size, target_device.ordinal);
                 if (!weights->device_data)
                 {
                     LOG_ERROR("[PreparedEmbeddingWeights] GPU allocation failed for "
-                              << target_device.to_string() << " (" << (weights->byte_size / (1024 * 1024)) << " MB)");
+                              << target_device.to_string() << " (" << (weights->layout.byte_size / (1024 * 1024)) << " MB)");
                     return nullptr;
                 }
 
-                // Repack and upload embeddings by contiguous vocabulary rows.
-                // The old path materialized the entire EmbedQ8 table in a host
-                // vector before the first H2D copy, which could independently
-                // exceed the load-pipeline staging cap for large vocabularies.
-                const auto &load_cfg = llaminar2::debugEnv().rocm;
-                const size_t staging_budget_bytes = load_cfg.repack_budget_mb > 0
-                                                        ? static_cast<size_t>(load_cfg.repack_budget_mb) *
-                                                              1024ULL * 1024ULL
-                                                        : weights->byte_size;
-                const size_t bytes_per_row = weights->blocks_per_row * sizeof(llaminar2::EmbedQ8Block);
-                const size_t rows_per_chunk = std::max<size_t>(
-                    1, staging_budget_bytes > 0 ? staging_budget_bytes / bytes_per_row : shard_rows);
-                const bool can_discard_mmap_rows = tensor->is_mmap_data() && shard_rows > 0 &&
-                                                   tensor->size_bytes() % shard_rows == 0;
-                const size_t raw_bytes_per_row = can_discard_mmap_rows
-                                                     ? tensor->size_bytes() / shard_rows
-                                                     : 0;
+                // Copy unchanged native bytes through the admitted pinned source.
+                // Source metadata is part of each original block; no derived
+                // scale, integer grid or whole-table FP32 shadow is created.
+                const size_t chunk_capacity = target_device.is_gpu()
+                    ? upload_staging->sizeBytes() : weights->layout.byte_size;
                 const auto *raw_base = static_cast<const uint8_t *>(tensor->raw_data());
 
                 bool upload_ok = true;
@@ -3619,24 +3682,47 @@ namespace llaminar
                             "prepareEmbeddingHandleLocal: target GPU has no explicit setup stream");
                     }
                 }
-                for (size_t row = 0; row < shard_rows; row += rows_per_chunk)
+#ifdef HAVE_CUDA
+                if (target_device.is_cuda() &&
+                    !llaminar2::prepareNativeEmbeddingTablesCUDA(
+                        target_device.ordinal, tensor->native_type(), weights->iq_tables))
+                    throw std::runtime_error("Native CUDA embedding codebook publication failed");
+#endif
+#ifdef HAVE_ROCM
+                if (target_device.is_rocm() &&
+                    !llaminar2::prepareNativeEmbeddingTablesROCm(
+                        target_device.ordinal, tensor->native_type(), weights->iq_tables))
+                    throw std::runtime_error("Native ROCm embedding codebook publication failed");
+#endif
+                for (size_t offset = 0; offset < weights->layout.byte_size;)
                 {
-                    const size_t row_count = std::min(rows_per_chunk, shard_rows - row);
-                    auto repacked = llaminar2::repackEmbeddingToQ8(tensor, d_model, row, row_count);
-                    auto *dst = static_cast<uint8_t *>(weights->device_data) + row * bytes_per_row;
-                    if (!backend->hostToDevice(dst, repacked.data.data(), repacked.byte_size,
+                    const size_t bytes = std::min(chunk_capacity, weights->layout.byte_size - offset);
+                    const void *source = raw_base + offset;
+                    if (target_device.is_gpu())
+                    {
+                        std::memcpy(upload_staging->mutableData(), source, bytes);
+                        source = upload_staging->data();
+                    }
+                    auto *dst = static_cast<uint8_t *>(weights->device_data) + offset;
+                    // This setup boundary waits for its exact event before the
+                    // next chunk can overwrite the pinned payload or reclaim mmap pages.
+                    if (!backend->hostToDevice(dst, source, bytes,
                                                target_device.ordinal, setup_stream))
                     {
                         upload_ok = false;
                         break;
                     }
 
-                    if (can_discard_mmap_rows && raw_base)
+                    if (tensor->is_mmap_data())
                     {
                         llaminar2::MmapRegion::adviseDontneedRange(
-                            raw_base + row * raw_bytes_per_row,
-                            row_count * raw_bytes_per_row);
+                            raw_base + offset, bytes);
                     }
+                    if (target_device.is_gpu())
+                        llaminar2::PerfStatsCollector::addCounter(
+                            "weight_loading", "native_embedding_pinned_upload_bytes",
+                            static_cast<double>(bytes), "setup", target_device.toString());
+                    offset += bytes;
                 }
 
                 if (!upload_ok)
@@ -3654,9 +3740,9 @@ namespace llaminar
                           << (is_sharded ? (" (vocab_offset=" + std::to_string(vocab_offset) +
                                             " of " + std::to_string(effective_total) + ")")
                                          : "")
-                          << " → " << (weights->byte_size / (1024 * 1024)) << " MB"
-                          << " (" << weights->blocks_per_row << " blocks/row, staging <= "
-                          << (staging_budget_bytes / (1024 * 1024)) << " MB)");
+                          << " → " << (weights->layout.byte_size / (1024 * 1024)) << " MB"
+                          << " (" << weights->layout.blocks_per_row << " native blocks/row, staging <= "
+                          << chunk_capacity << " bytes)");
 
                 auto handle = std::make_shared<llaminar2::PreparedEmbeddingHandle>();
                 handle->tensor = tensor;
@@ -3995,9 +4081,16 @@ namespace llaminar
                         "KVCacheConfig::estimateBytes received a non-storage activation precision");
                 }
 
+                const auto kv_family =
+                    (is_hybrid() ||
+                     (prefer_native_q8_1_ring &&
+                      precision == ::llaminar2::ActivationPrecision::Q8_1 &&
+                      device.is_gpu() &&
+                      effective_layers > 0))
+                        ? ::llaminar2::KVCacheFamily::Hybrid
+                        : ::llaminar2::KVCacheFamily::AttentionOnly;
                 return ::llaminar2::KVCacheMemoryEstimator::estimate(
-                    is_hybrid() ? ::llaminar2::KVCacheFamily::Hybrid
-                                : ::llaminar2::KVCacheFamily::AttentionOnly,
+                    kv_family,
                     effective_layers, batch_size, max_seq_len,
                     effective_kv_heads, head_dim, prec_str, device);
             }
@@ -4069,8 +4162,10 @@ namespace llaminar
                     else if (config.device.is_cuda())
                     {
 #ifdef HAVE_CUDA
-                    // TQ precision uses a separate non-template class
-                    if (config.precision == llaminar2::ActivationPrecision::Q8_1 ||
+                    // TQ precision uses a separate non-template class; hybrid MTP sidecars
+                    // opt into native linear Hadamard Q8_1 ring storage via prefer_native_q8_1_ring.
+                    if ((config.precision == llaminar2::ActivationPrecision::Q8_1 &&
+                         !config.prefer_native_q8_1_ring) ||
                         config.precision == llaminar2::ActivationPrecision::TQ4 ||
                         config.precision == llaminar2::ActivationPrecision::TQ8)
                     {
@@ -4099,8 +4194,10 @@ namespace llaminar
                     else if (config.device.is_rocm())
                     {
 #ifdef HAVE_ROCM
-                    // TQ precision uses a separate non-template class
-                    if (config.precision == llaminar2::ActivationPrecision::Q8_1 ||
+                    // TQ precision uses a separate non-template class; hybrid MTP sidecars
+                    // opt into native linear Hadamard Q8_1 ring storage via prefer_native_q8_1_ring.
+                    if ((config.precision == llaminar2::ActivationPrecision::Q8_1 &&
+                         !config.prefer_native_q8_1_ring) ||
                         config.precision == llaminar2::ActivationPrecision::TQ4 ||
                         config.precision == llaminar2::ActivationPrecision::TQ8)
                     {
@@ -4741,6 +4838,7 @@ namespace llaminar
                 case llaminar2::TensorType::Q4_K:
                 case llaminar2::TensorType::IQ4_NL:
                 case llaminar2::TensorType::IQ4_XS:
+                case llaminar2::TensorType::MXFP4:
                 // 5-bit formats
                 case llaminar2::TensorType::Q5_0:
                 case llaminar2::TensorType::Q5_1:
@@ -4748,6 +4846,7 @@ namespace llaminar
                 // 6-bit format
                 case llaminar2::TensorType::Q6_K:
                 // K-quant formats
+                case llaminar2::TensorType::Q2_0:
                 case llaminar2::TensorType::Q2_K:
                 case llaminar2::TensorType::Q3_K:
                 // I-quant formats
@@ -4776,7 +4875,7 @@ namespace llaminar
                 }
 
                 // Q8_1 activations work with quantized weights
-                // (NativeVNNI/CUDA kernels use INT8×INT8 dot products)
+                // (NativeQuantised/CUDA kernels use INT8×INT8 dot products)
                 if (activation_type == llaminar2::TensorType::Q8_1)
                 {
                     // Q8_1 activations can work with any quantized weight type

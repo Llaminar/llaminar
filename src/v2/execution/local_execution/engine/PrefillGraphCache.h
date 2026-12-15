@@ -1,12 +1,13 @@
 /**
  * @file PrefillGraphCache.h
- * @brief Persistent graph capture/replay cache for monolithic single-device prefill
+ * @brief Participant-local ownership of retained prefill graph executables.
  *
- * Provides the state machine, preflight checks, and GPU graph lifecycle
- * (warmup → capture → replay) for prefill graph caching.
- *
- * Tier 1 Phase 4: Self-contained cache implementation.
- * Phase 5 will integrate this into ForwardExecutionEngine.
+ * ForwardExecutionEngine uses the typed entry lifecycle to prepare, capture
+ * and replay an exact graph identity. Request reset changes live inputs while
+ * preserving reusable topology; retirement must respect outstanding graph
+ * submissions. Bucket admission shares the canonical serving floor with
+ * runtime selection, so a short supported tail neither becomes eager work nor
+ * silently pads to a larger historical capture threshold.
  */
 
 #pragma once
@@ -16,6 +17,7 @@
 #include "../../../backends/DeviceId.h"
 #include "../graph/ComputeGraph.h"
 #include "../graph/GraphCaptureGuard.h"
+#include "../graph/StageTimeline.h"
 #include "../../compute_stages/IComputeStage.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 
@@ -124,7 +126,7 @@ namespace llaminar2
     struct PrefillGraphConfig
     {
         bool enabled = true;                 ///< LLAMINAR_GPU_GRAPHS master flag
-        int minimum_padded_bucket_seq_len = 256; ///< Minimum padded raw-prompt bucket; exact smaller graphs remain capturable
+        int minimum_padded_bucket_seq_len = kDefaultPrefillGraphMinBucketSize; ///< Canonical serving floor; exact smaller graphs remain capturable.
         bool trace = false;                  ///< LLAMINAR_PREFILL_GRAPH_TRACE
         bool buckets_enabled = true;         ///< Bucketed capture is on by default; LLAMINAR_PREFILL_GRAPH_BUCKETS=0 opts out.
         std::vector<int> bucket_sizes;       ///< LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES
@@ -137,6 +139,8 @@ namespace llaminar2
     {
         PrefillGraphCacheKey key;
         PrefillGraphPhase phase = PrefillGraphPhase::Cold;
+        /// Retained diagnostic per-stage timing events recorded into `capture` (declared first so `capture` retires first).
+        std::unique_ptr<StageTimeline> captured_stage_timeline;
         std::unique_ptr<IGPUGraphCapture> capture; ///< GPU graph object
         size_t node_count = 0;                     ///< Nodes in captured graph
         uint64_t capture_timestamp_ns = 0;         ///< When capture completed
@@ -236,6 +240,11 @@ namespace llaminar2
          * @param dependency_ledger Optional frozen arena dependency plan. The
          *        production prefill executor always supplies one; controller unit
          *        tests without tensors may omit it.
+         * @param expected_cuda_arrival_sites Original declared live-update sites; ordinary graphs declare zero.
+         * @param model_layer_count Optional distinct transformer/MTP layer count covered by the
+         *        captured graph (falls back to `key.layer_count` when zero).
+         * @param enforce_per_layer_compute_node_budget Enforce Layer-2 `min(1024, 32 + 8*L)`
+         *        per-layer budget in addition to the unconditional Layer-1 `<= 1024` ceiling.
          * @return true only when recording, capture closure, and graph
          *         instantiation all succeed. A false body result leaves the entry
          *         Cold and is never retried through eager execution.
@@ -245,7 +254,14 @@ namespace llaminar2
             IWorkerGPUContext *gpu_ctx,
             void *stream,
             const std::function<bool()> &record_graph_body,
-            GraphCaptureDependencyLedger *dependency_ledger = nullptr);
+            GraphCaptureDependencyLedger *dependency_ledger = nullptr,
+            std::unique_ptr<StageTimeline> captured_stage_timeline = nullptr,
+            std::size_t expected_cuda_arrival_sites = 0u,
+            std::size_t model_layer_count = 0u,
+            bool enforce_per_layer_compute_node_budget = true);
+
+        /// Return retained diagnostic captured-graph stage timeline for a ready entry, or nullptr.
+        StageTimeline *capturedStageTimeline(const PrefillGraphCacheKey &key);
 
         /// Launch (replay) the cached graph.
         /// Returns false if not Ready or launch fails.

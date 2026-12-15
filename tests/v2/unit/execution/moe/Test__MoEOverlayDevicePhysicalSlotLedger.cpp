@@ -1,6 +1,10 @@
 /**
  * @file Test__MoEOverlayDevicePhysicalSlotLedger.cpp
  * @brief Device-free adversarial tests for physical Dynamic slot lifetimes.
+ *
+ * Shared inert engine handles prove stage identity, publication overlap and
+ * retirement without initializing a GPU or reading weight payloads. Equal
+ * transaction numbers on another stage cannot release the retained engines.
  */
 
 #include <gtest/gtest.h>
@@ -8,6 +12,7 @@
 #include "execution/moe/MoEOverlayDevicePhysicalSlotLedger.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -25,12 +30,12 @@ namespace llaminar2::test
         }
 
         /** Create three independently retained prepared projection identities. */
-        MoEOverlayPreparedExpertTriplet triplet()
+        MoEOverlayPreparedExpertPayload payload()
         {
             return {
-                .gate = engineIdentity(),
-                .up = engineIdentity(),
-                .down = engineIdentity(),
+                engineIdentity(),
+                engineIdentity(),
+                engineIdentity(),
             };
         }
 
@@ -61,26 +66,27 @@ namespace llaminar2::test
             std::uint64_t transaction,
             std::uint64_t base_epoch,
             int first_expert,
-            int second_expert)
+            int second_expert,
+            int first_model_layer = 0)
         {
             std::vector<MoEOverlayTierMigration> migrations{
                 {
-                    .layer_idx = 0,
+                    .layer_idx = first_model_layer,
                     .expert_id = first_expert,
                     .estimated_weight_bytes = 128u,
                     .direction =
                         MoEOverlayTierMigrationDirection::SamePriority,
-                    .source = owner(0, 0, first_expert),
-                    .destination = owner(1, 0, first_expert),
+                    .source = owner(0, first_model_layer, first_expert),
+                    .destination = owner(1, first_model_layer, first_expert),
                 },
                 {
-                    .layer_idx = 0,
+                    .layer_idx = first_model_layer,
                     .expert_id = second_expert,
                     .estimated_weight_bytes = 128u,
                     .direction =
                         MoEOverlayTierMigrationDirection::SamePriority,
-                    .source = owner(1, 0, second_expert),
-                    .destination = owner(0, 0, second_expert),
+                    .source = owner(1, first_model_layer, second_expert),
+                    .destination = owner(0, first_model_layer, second_expert),
                 },
             };
             return {
@@ -103,49 +109,208 @@ namespace llaminar2::test
                 },
                 .migrations = std::move(migrations),
                 .migration_cycles = {{
-                    .layer_idx = 0,
+                    .layer_idx = first_model_layer,
                     .migration_indices = {0u, 1u},
                 }},
                 .shadow_requirements = {
                     {
-                        .layer_idx = 0,
+                        .layer_idx = first_model_layer,
                         .tier_idx = 0,
                         .destination_participant = 0,
                         .slot_count = 1u,
                     },
                     {
-                        .layer_idx = 0,
+                        .layer_idx = first_model_layer,
                         .tier_idx = 0,
                         .destination_participant = 1,
                         .slot_count = 1u,
                     },
                 },
+                .first_model_layer = first_model_layer,
             };
         }
 
         /** Construct the two bootstrap allocations named by the first wave. */
-        MoEOverlayDevicePhysicalSlotLedger ledger()
+        MoEOverlayDevicePhysicalSlotLedger ledger(int first_model_layer = 0)
         {
             std::vector<MoEOverlayDeviceInitialPhysicalSlot> initial;
             initial.push_back({
-                .key = {.participant_id = 0, .layer_idx = 0, .expert_id = 0},
+                .key = {.participant_id = 0, .layer_idx = first_model_layer, .expert_id = 0},
                 .entered_epoch = 1u,
                 .bootstrap_allocation = true,
-                .triplet = triplet(),
+                .payload = payload(),
             });
             initial.push_back({
-                .key = {.participant_id = 1, .layer_idx = 0, .expert_id = 1},
+                .key = {.participant_id = 1, .layer_idx = first_model_layer, .expert_id = 1},
                 .entered_epoch = 1u,
                 .bootstrap_allocation = true,
-                .triplet = triplet(),
+                .payload = payload(),
             });
             return MoEOverlayDevicePhysicalSlotLedger({
                 .initial_epoch = 1u,
                 .local_participant_ids = {0, 1},
                 .initial_slots = std::move(initial),
+                .first_model_layer = first_model_layer,
+                .num_layers = 1u,
+                .num_experts = 8u,
             });
         }
     } // namespace
+
+    /** @brief Gate/up movement uses the same publication/retirement state machine as full experts. */
+    TEST(Test__MoEOverlayDevicePhysicalSlotLedger, GateUpLifetimeAndCrossFamilyRejection)
+    {
+        const auto pair = [] { return MoEOverlayPreparedExpertPayload::gateUp(engineIdentity(), engineIdentity()); };
+        MoEOverlayDevicePhysicalSlotLedger slots({
+            .initial_epoch = 1u, .local_participant_ids = {0, 1},
+            .initial_slots = {
+                {.key = {0, 0, 0}, .entered_epoch = 1u, .payload = pair()},
+                {.key = {1, 0, 1}, .entered_epoch = 1u, .payload = pair()}},
+            .movable_projections = DeviceMoEProjectionSet::GateUp,
+            .num_layers = 1u, .num_experts = 8u});
+        auto movement = batch(51u, 1u, 0, 1);
+        std::string error;
+        ASSERT_TRUE(slots.begin(movement, &error)) << error;
+        auto source = slots.sourcePayload(movement, {0, 0, 0}, &error);
+        ASSERT_TRUE(source);
+        EXPECT_FALSE(source->complete());
+        EXPECT_EQ(source->down(), nullptr);
+        std::weak_ptr<ITensorGemm> old_gate = source->gate();
+        source.reset();
+        // Complete-but-wrong payloads must not slip through a readiness check.
+        EXPECT_FALSE(slots.stage(movement,
+            {{{1, 0, 0}, payload()}, {{0, 0, 1}, pair()}}, &error));
+        EXPECT_EQ(slots.activeSlotCount(), 2u);
+        ASSERT_TRUE(slots.stage(movement,
+            {{{1, 0, 0}, pair()}, {{0, 0, 1}, pair()}}, &error)) << error;
+        ASSERT_TRUE(slots.publish(movement, &error)) << error;
+        EXPECT_EQ(slots.activeSlotCount(), 4u);
+        EXPECT_FALSE(old_gate.expired());
+        std::vector<MoEOverlayDeviceRetiredPhysicalSlot> retired;
+        ASSERT_TRUE(slots.retire(movement, &retired, &error)) << error;
+        EXPECT_FALSE(old_gate.expired()); // Retirement receipt still owns its engines.
+        retired.clear();
+        EXPECT_TRUE(old_gate.expired());
+        const auto inventory = slots.snapshot(movement.candidate_epoch, &error);
+        ASSERT_TRUE(inventory) << error;
+        for (const auto &slot : inventory->slots)
+            EXPECT_TRUE(slot.payload.readyFor(DeviceMoEProjectionSet::GateUp));
+
+        EXPECT_THROW((MoEOverlayDevicePhysicalSlotLedger{
+            {.initial_epoch = 1u, .local_participant_ids = {0},
+             .initial_slots = {{.key = {0, 0, 0}, .entered_epoch = 1u, .payload = pair()}},
+             .num_layers = 1u, .num_experts = 8u}}),
+            std::invalid_argument);
+    }
+
+    /** Every physical lifetime edge binds the same immutable global stage. */
+    TEST(Test__MoEOverlayDevicePhysicalSlotLedger, PipelineStageLifetimeRejectsForeignWave)
+    {
+        for (const int origin : {0, 32, 40, std::numeric_limits<int>::max() - 1})
+        {
+            SCOPED_TRACE(origin);
+            auto slots = ledger(origin);
+            const auto movement = batch(61u, 1u, 0, 1, origin);
+            // Deliberately preserve every transaction word and execution
+            // fingerprint: stage identity must be authenticated independently.
+            const auto foreign = batch(61u, 1u, 0, 1, origin == 0 ? 32 : 0);
+            ASSERT_TRUE(movement.valid());
+            ASSERT_TRUE(foreign.valid());
+            std::string error;
+            EXPECT_FALSE(slots.begin(foreign, &error));
+            EXPECT_FALSE(slots.hasPendingWave());
+            ASSERT_TRUE(slots.begin(movement, &error)) << error;
+            const MoEOverlayDevicePhysicalSlotKey source{0, origin, 0};
+            auto retained = slots.sourcePayload(movement, source, &error);
+            ASSERT_TRUE(retained) << error;
+            std::weak_ptr<ITensorGemm> old_gate = retained->gate();
+            retained.reset();
+            EXPECT_FALSE(slots.sourcePayload(foreign, source, &error));
+            EXPECT_FALSE(slots.abort(foreign, &error));
+            const std::vector<MoEOverlayDeviceStagedPhysicalArrival> arrivals{
+                {{1, origin, 0}, payload()}, {{0, origin, 1}, payload()}};
+            EXPECT_FALSE(slots.stage(foreign, arrivals, &error));
+            ASSERT_TRUE(slots.stage(movement, arrivals, &error)) << error;
+            EXPECT_FALSE(slots.publish(foreign, &error));
+            EXPECT_EQ(slots.activeSlotCount(), 2u);
+            ASSERT_TRUE(slots.publish(movement, &error)) << error;
+            EXPECT_EQ(slots.activeSlotCount(), 4u);
+            EXPECT_FALSE(old_gate.expired());
+            std::vector<MoEOverlayDeviceRetiredPhysicalSlot> retired;
+            EXPECT_FALSE(slots.retire(foreign, &retired, &error));
+            EXPECT_TRUE(retired.empty());
+            EXPECT_EQ(slots.activeSlotCount(), 4u);
+            ASSERT_TRUE(slots.retire(movement, &retired, &error)) << error;
+            ASSERT_EQ(retired.size(), 2u);
+            EXPECT_FALSE(old_gate.expired());
+            retired.clear();
+            EXPECT_TRUE(old_gate.expired());
+            const auto inventory = slots.snapshot(2u, &error);
+            ASSERT_TRUE(inventory) << error;
+            ASSERT_EQ(inventory->slots.size(), 2u);
+            for (const auto &slot : inventory->slots)
+                EXPECT_EQ(slot.key.layer_idx, origin);
+        }
+    }
+
+    /** A rank with no local movement still rejects another stage before opening a wave. */
+    TEST(Test__MoEOverlayDevicePhysicalSlotLedger, PipelineStageEmptyRankAndGeometryAreExplicit)
+    {
+        MoEOverlayDevicePhysicalSlotLedger slots({
+            .initial_epoch = 1u, .local_participant_ids = {2},
+            .first_model_layer = 32, .num_layers = 1u, .num_experts = 8u});
+        auto movement = batch(71u, 1u, 0, 1, 32);
+        movement.participant_count = 3u;
+        for (int mutation = 0; mutation < 3; ++mutation)
+        {
+            auto foreign = mutation == 0 ? batch(71u, 1u, 0, 1, 40) : movement;
+            foreign.participant_count = 3u;
+            if (mutation == 1) ++foreign.num_layers;
+            if (mutation == 2) ++foreign.num_experts;
+            ASSERT_TRUE(foreign.valid());
+            std::string error;
+            EXPECT_FALSE(slots.begin(foreign, &error));
+            EXPECT_FALSE(error.empty());
+            EXPECT_FALSE(slots.hasPendingWave());
+            EXPECT_EQ(slots.currentEpoch(), 1u);
+        }
+        std::string error;
+        ASSERT_TRUE(slots.begin(movement, &error)) << error;
+        auto changed_geometry = movement;
+        ++changed_geometry.num_layers;
+        EXPECT_FALSE(slots.stage(changed_geometry, {}, &error));
+        ASSERT_TRUE(slots.stage(movement, {}, &error)) << error;
+        EXPECT_FALSE(slots.publish(changed_geometry, &error));
+        ASSERT_TRUE(slots.publish(movement, &error)) << error;
+        std::vector<MoEOverlayDeviceRetiredPhysicalSlot> retired;
+        EXPECT_FALSE(slots.retire(changed_geometry, &retired, &error));
+        ASSERT_TRUE(slots.retire(movement, &retired, &error)) << error;
+        EXPECT_TRUE(retired.empty());
+        EXPECT_EQ(slots.activeSlotCount(), 0u);
+        EXPECT_EQ(slots.currentEpoch(), 2u);
+    }
+
+    /** Initial enrollment rejects foreign keys and overflow before retaining any slot. */
+    TEST(Test__MoEOverlayDevicePhysicalSlotLedger, PipelineStageEnrollmentRejectsInvalidGeometry)
+    {
+        const MoEOverlayDevicePhysicalSlotLedger::Config good{
+            .initial_epoch = 1u, .local_participant_ids = {0},
+            .initial_slots = {{.key = {0, 32, 0}, .entered_epoch = 1u, .payload = payload()}},
+            .first_model_layer = 32, .num_layers = 1u, .num_experts = 8u};
+        EXPECT_NO_THROW(MoEOverlayDevicePhysicalSlotLedger{good});
+        for (int mutation = 0; mutation < 7; ++mutation)
+        {
+            auto invalid = good;
+            if (mutation == 0) invalid.first_model_layer = -1;
+            if (mutation == 1) invalid.num_layers = 0u;
+            if (mutation == 2) invalid.first_model_layer = std::numeric_limits<int>::max();
+            if (mutation == 3) invalid.num_experts = 0u;
+            if (mutation == 4) invalid.initial_slots[0].key.layer_idx = 31;
+            if (mutation == 5) invalid.initial_slots[0].key.layer_idx = 33;
+            if (mutation == 6) invalid.initial_slots[0].key.expert_id = 8;
+            EXPECT_THROW(MoEOverlayDevicePhysicalSlotLedger{invalid}, std::invalid_argument) << mutation;
+        }
+    }
 
     TEST(Test__MoEOverlayDevicePhysicalSlotLedger,
          PublicationRetainsOldAndNewSlotsUntilReaderRetirement)
@@ -159,11 +324,11 @@ namespace llaminar2::test
         EXPECT_EQ(slots.currentEpoch(), 1u);
         EXPECT_EQ(slots.activeSlotCount(), 2u);
 
-        EXPECT_TRUE(slots.sourceTriplet(
+        EXPECT_TRUE(slots.sourcePayload(
             first,
             {.participant_id = 0, .layer_idx = 0, .expert_id = 0},
             &error));
-        EXPECT_TRUE(slots.sourceTriplet(
+        EXPECT_TRUE(slots.sourcePayload(
             first,
             {.participant_id = 1, .layer_idx = 0, .expert_id = 1},
             &error));
@@ -177,7 +342,7 @@ namespace llaminar2::test
                         .layer_idx = 0,
                         .expert_id = 1,
                     },
-                    .triplet = triplet(),
+                    .payload = payload(),
                 },
                 {
                     .key = {
@@ -185,7 +350,7 @@ namespace llaminar2::test
                         .layer_idx = 0,
                         .expert_id = 0,
                     },
-                    .triplet = triplet(),
+                    .payload = payload(),
                 },
             },
             &error))
@@ -194,7 +359,7 @@ namespace llaminar2::test
         EXPECT_EQ(slots.currentEpoch(), 2u);
         EXPECT_EQ(slots.activeSlotCount(), 4u)
             << "old readers and the new device bank must overlap";
-        EXPECT_TRUE(slots.sourceTriplet(
+        EXPECT_TRUE(slots.sourcePayload(
             first,
             {.participant_id = 0, .layer_idx = 0, .expert_id = 0},
             &error));
@@ -212,11 +377,11 @@ namespace llaminar2::test
         auto second = batch(12u, 2u, 1, 0);
         ASSERT_TRUE(second.valid());
         ASSERT_TRUE(slots.begin(second, &error)) << error;
-        EXPECT_TRUE(slots.sourceTriplet(
+        EXPECT_TRUE(slots.sourcePayload(
             second,
             {.participant_id = 0, .layer_idx = 0, .expert_id = 1},
             &error));
-        EXPECT_TRUE(slots.sourceTriplet(
+        EXPECT_TRUE(slots.sourcePayload(
             second,
             {.participant_id = 1, .layer_idx = 0, .expert_id = 0},
             &error));
@@ -239,7 +404,7 @@ namespace llaminar2::test
                     .layer_idx = 0,
                     .expert_id = 0,
                 },
-                .triplet = triplet(),
+                .payload = payload(),
             }},
             &error));
         EXPECT_EQ(slots.currentEpoch(), 1u);
@@ -273,7 +438,7 @@ namespace llaminar2::test
                         .layer_idx = 0,
                         .expert_id = 1,
                     },
-                    .triplet = triplet(),
+                    .payload = payload(),
                 },
                 {
                     .key = {
@@ -281,7 +446,7 @@ namespace llaminar2::test
                         .layer_idx = 0,
                         .expert_id = 0,
                     },
-                    .triplet = triplet(),
+                    .payload = payload(),
                 },
             },
             &error))

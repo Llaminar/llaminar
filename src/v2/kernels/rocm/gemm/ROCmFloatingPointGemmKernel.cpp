@@ -1,6 +1,6 @@
 /**
  * @file ROCmFloatingPointGemmKernel.cpp
- * @brief ITensorGemm adapter implementation for hipBLAS FP32/FP16/BF16 GEMM
+ * @brief Captured floating projections with typed half operands and fixed verifier arithmetic
  *
  * This is the C++ adapter that wraps HipBLASGemmKernel. It implements the full
  * ITensorGemm interface and can be compiled with the regular C++ compiler
@@ -11,12 +11,23 @@
  * 2. Retains a submission view borrowing context-owned hipBLAS handles, so
  *    expert retirement never tears down a library or drains unrelated streams.
  * 3. Handles tensor type introspection in multiply_tensor()
+ * Custom FP32/native16 consumers embed exact immutable addresses directly in
+ * captured arguments; real BLAS/physical-half table consumers retain arena tables.
+ * Explicit-operand (FP16RNE, strict FP32) ordinary multi-row prefill never uses
+ * hipBLAS: it evaluates the fixed-K contract (ROCmFixedKProjectionLaunch.h) so
+ * prompt rows are independent of prefill chunking and bucket size (#74).
  *
  * @author David Sanftenberg
  * @date January 2026
+ *
+ * Projection work admission is copied independently of arithmetic dispatch.
+ * Borrowed original request intervals guard native operand/partial/output
+ * accesses; physical matrix strides and each row's reduction order stay fixed.
  */
 
+#include "kernels/common/ProjectionWorkLaunch.h"
 #include "ROCmFloatingPointGemmKernel.h"
+#include "kernels/rocm/gemm/ROCmFixedKProjectionLaunch.h"
 #include "kernels/common/FloatingPointVerifierLaunch.h"
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
 #include "HipBLASGemmKernel.h"
@@ -34,8 +45,14 @@
 #include <mutex>
 #include <algorithm>
 #include <atomic>
+#include <type_traits>
 #include <hip/hip_runtime.h>
 
+
+// Established cast bridge also used by LocalTPContext; its complete row
+// descriptor is copied into the captured HIP arguments, never read on the host.
+extern "C" hipError_t rocmCastLiveFP32ToFP16(const float *, void *,
+    llaminar2::DeviceRowRange, size_t, int, hipStream_t);
 
 extern "C" bool rocmFp32_stage_batched_projection_pointers(
     const float **d_A_array,
@@ -57,6 +74,32 @@ namespace llaminar2
         namespace
         {
             std::atomic<uint32_t> g_rocm_fp32_gemm_workspace_slice_counter{0};
+            /**
+             * @brief Seal already validated prepared bindings into typed native arguments.
+             * @tparam Weight Original physical FP32 or native16 source word.
+             * @param a Original persistent FP32 input addresses.
+             * @param b Original prepared addresses; legacy table staging stores them opaquely.
+             * @param c Original persistent FP32 output addresses.
+             * @return Independent immutable value snapshot; no vector lifetime is borrowed.
+             * @throws std::invalid_argument For incomplete cardinality/addresses.
+             * @throws std::length_error For more than the canonical eight live entries.
+             */
+            template<class Weight>
+            FixedFloatingProjectionGroup<Weight> capturedProjectionBindings(
+                const std::vector<const float *> &a,const std::vector<const float *> &b,
+                const std::vector<float *> &c)
+            {
+                if (a.empty() || a.size()!=b.size() || a.size()!=c.size())
+                    throw std::invalid_argument("Custom floating projection binding cardinality differs");
+                if (a.size()>floating_gemm_abi::kMaxBatchedProjections)
+                    throw std::length_error("Custom floating projection binding exceeds capture ABI");
+                auto group=FixedFloatingProjectionGroup<Weight>::single(
+                    a[0],reinterpret_cast<const Weight *>(b[0]),c[0]);
+                for (std::size_t i=1;i<a.size();++i)
+                    group.append(a[i],reinterpret_cast<const Weight *>(b[i]),c[i]);
+                return group;
+            }
+
         }
 
         // =====================================================================
@@ -125,11 +168,13 @@ namespace llaminar2
             int N, int K,
             int rocm_device_id,
             Precision precision,
-            std::shared_ptr<void> lifetime_owner)
+            std::shared_ptr<void> lifetime_owner,
+            FloatingActivationOperandPrecision operand_precision)
             : weights_(nullptr),
               d_weights_(d_weights),
               rocm_device_id_(rocm_device_id),
               precision_(precision),
+              operand_precision_(operand_precision),
               N_(static_cast<size_t>(N)),
               K_(static_cast<size_t>(K)),
               hipblas_kernel_(nullptr),
@@ -140,6 +185,17 @@ namespace llaminar2
             {
                 throw std::runtime_error("[ROCmFloatingPointGemmKernel] Null device weight pointer");
             }
+
+            if (operand_precision_ != FloatingActivationOperandPrecision::Native &&
+                operand_precision_ != FloatingActivationOperandPrecision::FP32 &&
+                operand_precision_ != FloatingActivationOperandPrecision::FP16RNE)
+                throw std::invalid_argument("Unknown floating activation operand policy");
+            if (operand_precision_ == FloatingActivationOperandPrecision::FP32 &&
+                (precision_ != Precision::FP32 || N <= 0 || K <= 0))
+                throw std::invalid_argument("Strict FP32 activation policy requires positive physical FP32 weight geometry");
+            if (operand_precision_ == FloatingActivationOperandPrecision::FP16RNE &&
+                (precision_ != Precision::FP16 || N <= 0 || K <= 0))
+                throw std::invalid_argument("Half activation operands require positive physical FP16 weight geometry");
 
             // Moving this view later must not move or destroy the library.
             DeviceId device = DeviceId::rocm(rocm_device_id_);
@@ -190,6 +246,7 @@ namespace llaminar2
               d_weights_(other.d_weights_),
               rocm_device_id_(other.rocm_device_id_),
               precision_(other.precision_),
+              operand_precision_(other.operand_precision_),
               N_(other.N_),
               K_(other.K_),
               hipblas_kernel_(std::move(other.hipblas_kernel_)),
@@ -216,6 +273,7 @@ namespace llaminar2
                 d_weights_ = other.d_weights_;
                 rocm_device_id_ = other.rocm_device_id_;
                 precision_ = other.precision_;
+                operand_precision_ = other.operand_precision_;
                 N_ = other.N_;
                 K_ = other.K_;
                 hipblas_kernel_ = std::move(other.hipblas_kernel_);
@@ -280,6 +338,13 @@ namespace llaminar2
             DeviceWorkspaceManager *workspace,
             int activation_row_offset)
         {
+            if (m > 0 && currentProjectionRowWork(m) && C && C->isMapped())
+                throw std::invalid_argument("Decode projection work requires native unmapped output storage");
+
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             if (!A || !C)
             {
                 LOG_ERROR("[ROCmFloatingPointGemmKernel::multiply_tensor] Null input or output tensor");
@@ -294,8 +359,8 @@ namespace llaminar2
                 ROCmKernelType::GEMM_ROCBLAS,
                 static_cast<hipStream_t>(gpu_stream_));
 
-            // For now, only support FP32 I/O
-            // TODO: Add BF16/FP16 activation support
+            // Public graph banks remain FP32. The explicit half operand mode
+            // publishes a separate arena-owned A bank immediately before GEMM.
             if (A->native_type() != TensorType::FP32)
             {
                 LOG_ERROR("[ROCmFloatingPointGemmKernel::multiply_tensor] Only FP32 activations supported, got: "
@@ -324,6 +389,45 @@ namespace llaminar2
             {
                 LOG_ERROR("[ROCmFloatingPointGemmKernel::multiply_tensor] A and C must be on GPU");
                 return false;
+            }
+
+            if (operand_precision_ == FloatingActivationOperandPrecision::FP16RNE)
+            {
+                if (!transpose_B || bias || C->isMapped() ||
+                    m <= 0 || n != static_cast<int>(N_) || k != static_cast<int>(K_) ||
+                    activation_row_offset < 0 ||
+                    A->numel() < (static_cast<size_t>(activation_row_offset) + static_cast<size_t>(m)) * static_cast<size_t>(k) ||
+                    C->numel() < static_cast<size_t>(m) * static_cast<size_t>(n))
+                    throw std::invalid_argument("Half operands require declared GDN projection geometry");
+                auto *bank = workspace ? workspace : workspace_;
+                const float *source = d_A + static_cast<size_t>(activation_row_offset) * k;
+                if (m == 1 || VerifierKernelModeScope::active() || currentProjectionRowWork(m) || fixed_columns || VerifierKernelModeScope::rowsFor(m))
+                {
+                    if (alpha != 1.0f || beta != 0.0f)
+                        throw std::invalid_argument("Fixed half projections require the declared unit epilogue");
+                    return runFixedHalfProjection(source, d_C, m, n, k, bank);
+                }
+                if (alpha != 1.0f || beta != 0.0f)
+                    throw std::invalid_argument("Fixed-K half projections require the declared unit epilogue");
+                const auto *half_input = static_cast<const std::uint16_t *>(prepareFP16Operand(source, m, k, bank));
+                return runFixedKGroup(FixedHalfProjectionGroup::single(half_input,
+                    static_cast<const std::uint16_t *>(d_weights_), d_C, n), m, k, bank);
+            }
+
+            // Strict FP32 operands: ordinary multi-row prefill uses the fixed-K
+            // contract; serial, verifier and fixed-column rows keep their trees.
+            if (operand_precision_ == FloatingActivationOperandPrecision::FP32 && m > 1 &&
+                !VerifierKernelModeScope::active() && !currentProjectionRowWork(m) && !fixed_columns &&
+                !VerifierKernelModeScope::rowsFor(m))
+            {
+                if (!transpose_B || bias || C->isMapped() || alpha != 1.0f || beta != 0.0f ||
+                    n != static_cast<int>(N_) || k != static_cast<int>(K_) || activation_row_offset < 0 ||
+                    A->numel() < (static_cast<size_t>(activation_row_offset) + static_cast<size_t>(m)) * static_cast<size_t>(k) ||
+                    C->numel() < static_cast<size_t>(m) * static_cast<size_t>(n))
+                    throw std::invalid_argument("Strict FP32 operands require declared GDN projection geometry");
+                return runFixedKGroup(FixedStrictFP32ProjectionGroup::single(
+                    d_A + static_cast<size_t>(activation_row_offset) * k, static_cast<const float *>(d_weights_), d_C, n),
+                    m, k, workspace ? workspace : workspace_);
             }
 
             // =================================================================
@@ -416,25 +520,21 @@ namespace llaminar2
                     return false;
                 }
 
-                std::vector<const float *> a_ptrs{d_A};
-                std::vector<const float *> b_ptrs{reinterpret_cast<const float *>(d_weights_)};
-                std::vector<float *> c_ptrs{d_C};
-                if (!stageBatchedPointers(a_ptrs, b_ptrs, c_ptrs, effective_workspace))
+                if (!validateROCmWorkspaceBinding(effective_workspace,rocm_device_id_,
+                        "ROCmFloatingPointGemmKernel::custom_fp32x16_bindings"))
                     return false;
-
                 const int weight_dtype = (precision_ == Precision::BF16) ? 1 : 0;
+                const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                    ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
                 bool success = rocmFp32x16_batched_projection(
-                    d_batch_A_ptrs_,
-                    d_batch_B_ptrs_,
-                    d_batch_C_ptrs_,
+                    FixedFP32x16ProjectionGroup::single(d_A,static_cast<const std::uint16_t *>(d_weights_),d_C),
                     m,
                     n,
                     k,
-                    1,
                     weight_dtype,
                     rocm_device_id_,
                     gpu_stream_,
-                    VerifierKernelModeScope::rowsFor(m));
+                    live_rows);
                 if (success && d_mapped_output)
                 {
                     const hipError_t copy_status = hipMemcpyAsync(
@@ -491,30 +591,23 @@ namespace llaminar2
                 requires_small_n_projection &&
                 d_weights_ &&
                 gpu_stream_ &&
-                effective_workspace &&
-                effective_workspace->hasBuffer(GemmWorkspaceBuffers::ROCM_FP32_BATCH_A_PTRS) &&
-                effective_workspace->hasBuffer(GemmWorkspaceBuffers::ROCM_FP32_BATCH_B_PTRS) &&
-                effective_workspace->hasBuffer(GemmWorkspaceBuffers::ROCM_FP32_BATCH_C_PTRS);
+                effective_workspace;
 
             if (can_use_small_n_projection)
             {
-                std::vector<const float *> a_ptrs{d_A};
-                std::vector<const float *> b_ptrs{static_cast<const float *>(d_weights_)};
-                std::vector<float *> c_ptrs{d_C};
-                if (!stageBatchedPointers(a_ptrs, b_ptrs, c_ptrs, effective_workspace))
+                if (!validateROCmWorkspaceBinding(effective_workspace,rocm_device_id_,
+                        "ROCmFloatingPointGemmKernel::custom_fp32_bindings"))
                     return false;
-
+                const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                    ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
                 bool success = rocmFp32_small_n_batched_projection(
-                    d_batch_A_ptrs_,
-                    d_batch_B_ptrs_,
-                    d_batch_C_ptrs_,
+                    FixedFP32ProjectionGroup::single(d_A,static_cast<const float *>(d_weights_),d_C),
                     m,
                     n,
                     k,
-                    1,
                     rocm_device_id_,
                     gpu_stream_,
-                    VerifierKernelModeScope::rowsFor(m));
+                    live_rows);
                 if (!success)
                 {
                     LOG_ERROR("[ROCmFloatingPointGemmKernel::multiply_tensor] Small-N FP32 single projection failed"
@@ -706,10 +799,124 @@ namespace llaminar2
             const IMPIContext *mpi_ctx,
             DeviceWorkspaceManager *workspace)
         {
+            for (const auto &projection : projections)
+                if (projection.original_output_slice)
+                    throw std::invalid_argument("Floating fused original-output-slice arithmetic is not implemented; ordinary BLAS must not be replaced by verifier arithmetic");
+
+            // Declarations are validated before work/arithmetic path selection.
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             if (!input || projections.empty())
             {
                 LOG_ERROR("[ROCmFloatingPointGemmKernel::multiply_fused_tensor] Null input or empty projections");
                 return false;
+            }
+            // The seed cannot reinterpret another engine's immutable operand
+            // policy in either direction, including Native-seed direct calls.
+            for (const auto &projection : projections)
+                if (projection.kernel &&
+                    projection.kernel->floatingActivationOperandPrecision() != operand_precision_)
+                    throw std::invalid_argument("Floating projection group mixes activation operand policies");
+            if (operand_precision_ == FloatingActivationOperandPrecision::FP16RNE)
+            {
+                const bool fixed = std::any_of(projections.begin(), projections.end(),
+                    [](const auto &p) { return p.kernel &&
+                        FloatingOutputPartitionScope::requiresFixedColumns(*p.kernel, p.n); });
+                if (m == 1 || VerifierKernelModeScope::active() || currentProjectionRowWork(m) || fixed || VerifierKernelModeScope::rowsFor(m))
+                    return multiply_fused_verifier_rows_decode_equivalent(input, projections, m, k, mpi_ctx, workspace);
+                if (input->native_type() != TensorType::FP32 || m <= 0 || k != static_cast<int>(K_) ||
+                    input->numel() < static_cast<size_t>(m) * static_cast<size_t>(k))
+                    throw std::invalid_argument("Half-operand GDN group requires complete FP32 source rows");
+                // Validate every consumer before submitting the shared producer.
+                // The one stream orders all fixed-K reads before the next cast
+                // reuses this stage-owned half-A publication.
+                for (const auto &projection : projections)
+                {
+                    const auto *engine = dynamic_cast<ROCmFloatingPointGemmKernel *>(projection.kernel);
+                    if (!engine || engine->operand_precision_ != operand_precision_ ||
+                        engine->precision_ != Precision::FP16 || engine->gpu_stream_ != gpu_stream_ ||
+                        engine->rocm_device_id_ != rocm_device_id_ ||
+                        static_cast<int>(engine->K_) != k || projection.n != static_cast<int>(engine->N_) ||
+                        !projection.output || projection.output->native_type() != TensorType::FP32 ||
+                        projection.output->isMapped() || !projection.output->gpu_data_ptr() || projection.bias ||
+                        input->current_device() != DeviceId::rocm(rocm_device_id_) ||
+                        projection.output->current_device() != DeviceId::rocm(rocm_device_id_) ||
+                        projection.output->numel() < static_cast<size_t>(m) * projection.n ||
+                        FloatingOutputPartitionScope::requiresFixedColumns(*engine, projection.n))
+                        throw std::invalid_argument("Half-operand GDN subgroup has incompatible policy, output or stream");
+                }
+                auto *bank = workspace ? workspace : workspace_;
+                if (!bank || !bank->hasBuffer(GemmWorkspaceBuffers::FULL_A_FP16))
+                    throw std::invalid_argument("Half-operand GDN group has no admitted half bank");
+                const auto *half_bank = static_cast<const std::uint16_t *>(bank->getBuffer(GemmWorkspaceBuffers::FULL_A_FP16));
+                // Bind every owner before the one shared producer; each group of
+                // at most eight projections is one fixed-K launch on this stream.
+                std::vector<FixedHalfProjectionGroup> groups;
+                for (size_t first = 0; first < projections.size(); first += floating_gemm_abi::kMaxBatchedProjections)
+                {
+                    const size_t end = std::min(projections.size(), first + floating_gemm_abi::kMaxBatchedProjections);
+                    const auto bind = [&](size_t index) {
+                        const auto &p = projections[index];
+                        const auto *engine = static_cast<const ROCmFloatingPointGemmKernel *>(p.kernel);
+                        return FixedHalfProjectionGroup::single(half_bank,
+                            static_cast<const std::uint16_t *>(engine->d_weights_),
+                            static_cast<float *>(p.output->gpu_data_ptr()), p.n);
+                    };
+                    auto group = bind(first);
+                    for (size_t index = first + 1; index < end; ++index)
+                    {
+                        const auto next = bind(index);
+                        group.append(next.weight(0), next.output(0), next.columns(0));
+                    }
+                    groups.push_back(group);
+                }
+                (void)prepareFP16Operand(static_cast<const float *>(input->gpu_data_ptr()), m, k, bank);
+                for (const auto &group : groups)
+                    if (!runFixedKGroup(group, m, k, bank))
+                        return false;
+                return true;
+            }
+            if (operand_precision_ == FloatingActivationOperandPrecision::FP32 && m > 1 &&
+                !VerifierKernelModeScope::active() && !currentProjectionRowWork(m) && !VerifierKernelModeScope::rowsFor(m) &&
+                std::none_of(projections.begin(), projections.end(), [](const auto &p) {
+                    return p.kernel && FloatingOutputPartitionScope::requiresFixedColumns(*p.kernel, p.n); }))
+            {
+                // Strict FP32 ordinary prefill: validate every consumer, then one
+                // fixed-K launch per group of at most eight projections.
+                if (input->native_type() != TensorType::FP32 || k != static_cast<int>(K_) ||
+                    input->numel() < static_cast<size_t>(m) * static_cast<size_t>(k))
+                    throw std::invalid_argument("Strict FP32 GDN group requires complete FP32 source rows");
+                const auto *source = static_cast<const float *>(input->gpu_data_ptr());
+                std::vector<FixedStrictFP32ProjectionGroup> groups;
+                for (size_t first = 0; first < projections.size(); first += floating_gemm_abi::kMaxBatchedProjections)
+                {
+                    const size_t end = std::min(projections.size(), first + floating_gemm_abi::kMaxBatchedProjections);
+                    const auto bind = [&](size_t index) {
+                        const auto &p = projections[index];
+                        const auto *engine = dynamic_cast<const ROCmFloatingPointGemmKernel *>(p.kernel);
+                        if (!engine || engine->operand_precision_ != operand_precision_ || engine->precision_ != Precision::FP32 ||
+                            engine->gpu_stream_ != gpu_stream_ || engine->rocm_device_id_ != rocm_device_id_ ||
+                            static_cast<int>(engine->K_) != k || p.n != static_cast<int>(engine->N_) || p.bias ||
+                            !p.output || p.output->native_type() != TensorType::FP32 || p.output->isMapped() ||
+                            !p.output->gpu_data_ptr() || p.output->numel() < static_cast<size_t>(m) * p.n)
+                            throw std::invalid_argument("Strict FP32 GDN subgroup has incompatible policy, output or stream");
+                        return FixedStrictFP32ProjectionGroup::single(source,
+                            static_cast<const float *>(engine->d_weights_), static_cast<float *>(p.output->gpu_data_ptr()), p.n);
+                    };
+                    auto group = bind(first);
+                    for (size_t index = first + 1; index < end; ++index)
+                    {
+                        const auto next = bind(index);
+                        group.append(next.weight(0), next.output(0), next.columns(0));
+                    }
+                    groups.push_back(group);
+                }
+                for (const auto &group : groups)
+                    if (!runFixedKGroup(group, m, k, workspace ? workspace : workspace_))
+                        return false;
+                return true;
             }
             /*
              * FP16/BF16 weights use the fixed-order grouped projection kernel
@@ -820,9 +1027,6 @@ namespace llaminar2
                     return false;
                 }
 
-                if (!stageBatchedPointers(a_ptrs, b_ptrs, c_ptrs, effective_workspace))
-                    return false;
-
                 const int batch_count = static_cast<int>(group_indices.size());
                 /*
                  * GDN alpha/beta projections use the same fixed reduction tree
@@ -841,17 +1045,19 @@ namespace llaminar2
 
                 if (use_small_n_fp32)
                 {
+                    if (!validateROCmWorkspaceBinding(effective_workspace,rocm_device_id_,
+                            "ROCmFloatingPointGemmKernel::custom_fused_fp32_bindings"))
+                        return false;
+                    const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                        ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
                     if (!rocmFp32_small_n_batched_projection(
-                            d_batch_A_ptrs_,
-                            d_batch_B_ptrs_,
-                            d_batch_C_ptrs_,
+                            capturedProjectionBindings<float>(a_ptrs,b_ptrs,c_ptrs),
                             m,
                             seed.n,
                             k,
-                            batch_count,
                             rocm_device_id_,
                             gpu_stream_,
-                    VerifierKernelModeScope::rowsFor(m)))
+                    live_rows))
                     {
                         LOG_ERROR("[ROCmFloatingPointGemmKernel::multiply_fused_tensor] Small-N FP32 batched projection failed"
                                   << " group_size=" << batch_count
@@ -876,6 +1082,9 @@ namespace llaminar2
                 }
                 else
                 {
+                    // Only the real BLAS consumer requires device pointer tables.
+                    if (!stageBatchedPointers(a_ptrs,b_ptrs,c_ptrs,effective_workspace))
+                        return false;
                     hipblas_kernel_->bindWorkspace(effective_workspace);
                     if (!hipblas_kernel_->executeBatchedOnStream(
                             ExplicitGPUStream{gpu_stream_},
@@ -956,6 +1165,13 @@ namespace llaminar2
             const IMPIContext *mpi_ctx,
             DeviceWorkspaceManager *workspace)
         {
+                for (const auto &projection : projections)
+                    if (projection.original_output_slice)
+                        throw std::invalid_argument("Floating fused original-output-slice arithmetic is not implemented; ordinary BLAS must not be replaced by verifier arithmetic");
+
+            for (const auto &projection : projections)
+                if (projection.kernel && projection.kernel->floatingActivationOperandPrecision() != operand_precision_)
+                    throw std::invalid_argument("Floating verifier group mixes activation operand policies");
             if (m < 1)
             {
                 LOG_ERROR("[ROCmFloatingPointGemmKernel] grouped verifier projection requires M>=1, got M="
@@ -992,6 +1208,78 @@ namespace llaminar2
             {
                 LOG_ERROR("[ROCmFloatingPointGemmKernel] floating grouped verifier projection input has no ROCm device data");
                 return false;
+            }
+
+            const bool half_operands = operand_precision_ == FloatingActivationOperandPrecision::FP16RNE;
+            if (half_operands)
+            {
+                if (input->numel() < static_cast<size_t>(m) * static_cast<size_t>(k))
+                    throw std::invalid_argument("Half verifier input exceeds declared source extent");
+                for (const auto &projection : projections)
+                {
+                    const auto *engine = dynamic_cast<const ROCmFloatingPointGemmKernel *>(projection.kernel);
+                    if (!engine || engine->precision_ != Precision::FP16 ||
+                        engine->operand_precision_ != operand_precision_ || engine->gpu_stream_ != gpu_stream_ ||
+                        engine->rocm_device_id_ != rocm_device_id_ || int(engine->K_) != k ||
+                        int(engine->N_) != projection.n || !engine->d_weights_ || projection.bias ||
+                        !projection.output || projection.output->native_type() != TensorType::FP32 ||
+                        projection.output->numel() < static_cast<size_t>(m) * static_cast<size_t>(projection.n) ||
+                        projection.output->isMapped() || !projection.output->gpu_data_ptr())
+                        throw std::invalid_argument("Half verifier group has incompatible policy, output or stream");
+                }
+
+                if (operand_precision_ == FloatingActivationOperandPrecision::FP16RNE && m <= kShortHalfProjectionMaxRows && projections.size() > 1)
+                {
+                    // Bind every immutable owner before submitting the one shared
+                    // half producer. Capture arguments replace device pointer tables.
+                    const auto *half_bank = static_cast<const std::uint16_t *>(
+                        effective_workspace->getBuffer(GemmWorkspaceBuffers::FULL_A_FP16));
+                    std::vector<FixedHalfProjectionGroup> groups;
+                    groups.reserve((projections.size() + floating_gemm_abi::kMaxBatchedProjections - 1) /
+                        floating_gemm_abi::kMaxBatchedProjections);
+                    for (size_t first = 0; first < projections.size(); first += floating_gemm_abi::kMaxBatchedProjections)
+                    {
+                        const size_t end = std::min(projections.size(), first + floating_gemm_abi::kMaxBatchedProjections);
+                        const auto bind = [&](size_t index) {
+                            const auto &p = projections[index];
+                            const auto *engine = static_cast<const ROCmFloatingPointGemmKernel *>(p.kernel);
+                            return FixedHalfProjectionGroup::single(half_bank,
+                                static_cast<const std::uint16_t *>(engine->d_weights_),
+                                static_cast<float *>(p.output->gpu_data_ptr()), p.n);
+                        };
+                        auto group = bind(first);
+                        for (size_t index = first + 1; index < end; ++index)
+                        {
+                            const auto next = bind(index);
+                            group.append(next.weight(0), next.output(0), next.columns(0));
+                        }
+                        groups.push_back(group);
+                    }
+                    (void)prepareFP16Operand(d_input, m, k, effective_workspace);
+                    for (const auto &group : groups)
+                    {
+                        if (!rocmFp16_short_projection_group(group, m, k, rocm_device_id_,
+                                gpu_stream_, VerifierKernelModeScope::rowsFor(m))) return false;
+                        if (PerfStatsCollector::isDomainEnabled("kernel"))
+                        {
+                            std::string widths;
+                            for (int index = 0; index < group.size(); ++index)
+                            {
+                                if (index) widths += "+";
+                                widths += std::to_string(group.columns(index));
+                            }
+                            PerfStatsCollector::addCounter("kernel", "rocm_fp16_short_projection_group_calls", 1.0,
+                                "gemm", "rocm:" + std::to_string(rocm_device_id_),
+                                {{"m", std::to_string(m)}, {"k", std::to_string(k)}, {"widths", widths},
+                                 {"projections", std::to_string(group.size())}, {"columns", std::to_string(group.totalColumns())},
+                                 {"physical_launches", "1"}, {"pointer_publications", "0"},
+                                 {"activation", "fp16_rne"}, {"weight", "fp16"}, {"accumulation", "fp32"},
+                                 {"output", "fp32"}, {"route", "fixed_order_fp16_short_group"}});
+                        }
+                    }
+                    return true;
+                }
+                d_input = reinterpret_cast<const float *>(prepareFP16Operand(d_input, m, k, effective_workspace));
             }
 
             const int weight_dtype = (precision_ == Precision::BF16) ? 1 : 0;
@@ -1070,28 +1358,29 @@ namespace llaminar2
                         c_ptrs.push_back(d_output);
                     }
 
-                    if (!stageBatchedPointers(a_ptrs, b_ptrs, c_ptrs, effective_workspace))
+                    if (half_operands && !stageBatchedPointers(a_ptrs,b_ptrs,c_ptrs,effective_workspace))
                         return false;
 
                     // Both storage families share serial decode's fixed tree.
                     // Wide FP32 verifier rows must not re-enter generic BLAS.
-                    const bool launched = precision_ == Precision::FP32
+                    const bool launched = half_operands
+                        ? rocmFp16_batched_projection(d_batch_A_ptrs_, d_batch_B_ptrs_, d_batch_C_ptrs_,
+                            m, seed.n, k, static_cast<int>(group_count), rocm_device_id_, gpu_stream_,
+                            VerifierKernelModeScope::rowsFor(m))
+                        : precision_ == Precision::FP32
                         ? rocmFp32_small_n_batched_projection(
-                            d_batch_A_ptrs_, d_batch_B_ptrs_, d_batch_C_ptrs_,
-                            m, seed.n, k, static_cast<int>(group_count),
-                            rocm_device_id_, gpu_stream_, VerifierKernelModeScope::rowsFor(m))
+                            capturedProjectionBindings<float>(a_ptrs,b_ptrs,c_ptrs),
+                            m, seed.n, k,
+                            rocm_device_id_, gpu_stream_, VerifierKernelModeScope::prefixForFloating(m), VerifierKernelModeScope::requestsFor(m))
                         : rocmFp32x16_batched_projection(
-                            d_batch_A_ptrs_,
-                            d_batch_B_ptrs_,
-                            d_batch_C_ptrs_,
+                            capturedProjectionBindings<std::uint16_t>(a_ptrs,b_ptrs,c_ptrs),
                             m,
                             seed.n,
                             k,
-                            static_cast<int>(group_count),
                             weight_dtype,
                             rocm_device_id_,
                             gpu_stream_,
-                            VerifierKernelModeScope::rowsFor(m));
+                            VerifierKernelModeScope::prefixForFloating(m), VerifierKernelModeScope::requestsFor(m));
                     if (!launched)
                     {
                         LOG_ERROR("[ROCmFloatingPointGemmKernel] floating grouped verifier projection kernel failed"
@@ -1110,6 +1399,7 @@ namespace llaminar2
                     {
                         PerfStatsCollector::addCounter(
                             "kernel",
+                            half_operands ? "rocm_fp16_fixed_grouped_projection_calls" :
                             precision_ == Precision::FP32 ? "rocm_fp32_small_n_batched_projection_calls"
                                                         : "rocm_fp32x16_grouped_verifier_projection_calls",
                             1.0,
@@ -1122,8 +1412,11 @@ namespace llaminar2
                                 {"k", std::to_string(k)},
                                 {"projections", std::to_string(group_count)},
                                 {"batch", std::to_string(group_count)},
-                                {"route", precision_ == Precision::FP32 ? "fixed_order_fp32_batched_projection"
-                                                                        : "fixed_order_fp32x16_batched_projection"}});
+                                {"activation", half_operands ? "fp16_rne" : "fp32"},
+                                {"accumulation", "fp32"}, {"output", "fp32"},
+                                {"route", half_operands ? "fixed_order_fp16_batched_projection" :
+                                    precision_ == Precision::FP32 ? "fixed_order_fp32_batched_projection"
+                                                                : "fixed_order_fp32x16_batched_projection"}});
                     }
 
                     group_offset += group_count;
@@ -1142,6 +1435,10 @@ namespace llaminar2
             float beta,
             DeviceWorkspaceManager *workspace)
         {
+            // Decode work admission never changes the selected arithmetic program.
+            if (m > 1 && currentProjectionRowWork(m) && !VerifierKernelModeScope::active())
+                throw std::invalid_argument("Projection row intervals require explicit grouped Decode arithmetic for M>1");
+
             return run_fixed_order_swiglu_down(
                 gate,
                 up,
@@ -1189,6 +1486,9 @@ namespace llaminar2
             DeviceWorkspaceManager *workspace,
             bool verifier_grouped_call)
         {
+            if (operand_precision_ == FloatingActivationOperandPrecision::FP16RNE)
+                throw std::invalid_argument("GDN-only half activation operands cannot execute an expert SwiGLU boundary");
+
             if (!gate || !up || !output || !d_weights_)
             {
                 LOG_ERROR("[ROCmFloatingPointGemmKernel::run_fixed_order_swiglu_down] Null tensor or weights"
@@ -1294,6 +1594,8 @@ namespace llaminar2
             }
 
             ROCM_KERNEL_PROFILE_SCOPE_STREAM(ROCmKernelType::GEMM_ROCBLAS, static_cast<hipStream_t>(gpu_stream_));
+            const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
             bool success = rocmFloating_swiglu_down_projection(
                 d_gate,
                 d_up,
@@ -1305,7 +1607,7 @@ namespace llaminar2
                 weight_dtype,
                 rocm_device_id_,
                 gpu_stream_,
-                    VerifierKernelModeScope::rowsFor(m));
+                    live_rows);
 
             if (success && d_mapped_output)
             {
@@ -1378,14 +1680,119 @@ namespace llaminar2
             gpu_stream_ = nullptr;
         }
 
+        std::unique_ptr<ITensorGemm::VerifierKernelModeScope>
+        ROCmFloatingPointGemmKernel::beginVerifierDecodeEquivalentScope(std::optional<DeviceRowRange> rows)
+        {
+            return ITensorGemm::beginVerifierDecodeEquivalentScope(rows);
+        }
+
+        bool ROCmFloatingPointGemmKernel::runFixedHalfProjection(
+            const float *source, float *output, int m, int n, int k, DeviceWorkspaceManager *workspace)
+        {
+            const auto *half = prepareFP16Operand(source, m, k, workspace);
+            std::vector<const float *> a{reinterpret_cast<const float *>(half)};
+            std::vector<const float *> b{reinterpret_cast<const float *>(d_weights_)};
+            std::vector<float *> c{output};
+            if (!stageBatchedPointers(a, b, c, workspace)) return false;
+            const auto *live_rows = VerifierKernelModeScope::rowsFor(m)
+                ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
+            const bool ok = rocmFp16_batched_projection(d_batch_A_ptrs_, d_batch_B_ptrs_, d_batch_C_ptrs_,
+                m, n, k, 1, rocm_device_id_, gpu_stream_, live_rows);
+            if (ok) PerfStatsCollector::addCounter("gemm", "rocm_fp16_fixed_projection_calls", 1.0,
+                "gemm", "rocm:" + std::to_string(rocm_device_id_),
+                PerfStatsCollector::Tags{{"m", std::to_string(m)}, {"n", std::to_string(n)},
+                    {"k", std::to_string(k)}, {"activation", "fp16_rne"}, {"weight", "fp16"},
+                    {"accumulation", "fp32"}, {"output", "fp32"}, {"route", "fixed_order_fp16_projection"}});
+            return ok;
+        }
+
+        const void *ROCmFloatingPointGemmKernel::prepareFP16Operand(
+            const float *source, int m, int k, DeviceWorkspaceManager *workspace)
+        {
+            if (operand_precision_ != FloatingActivationOperandPrecision::FP16RNE ||
+                precision_ != Precision::FP16 || !source || !gpu_stream_ ||
+                m <= 0 || k != static_cast<int>(K_))
+                throw std::invalid_argument("Half operands require declared rows on an explicit stream");
+            if (!validateROCmWorkspaceBinding(workspace, rocm_device_id_, "GDN half activation publication"))
+                throw std::invalid_argument("Half activation publication has no canonical workspace");
+            const size_t bytes = static_cast<size_t>(m) * static_cast<size_t>(k) * sizeof(std::uint16_t);
+            if (!workspace->hasBuffer(GemmWorkspaceBuffers::FULL_A_FP16) ||
+                workspace->getBufferSize(GemmWorkspaceBuffers::FULL_A_FP16) < bytes)
+                throw std::invalid_argument("Half activation publication exceeds admitted FULL_A_FP16 extent");
+            void *destination = workspace->getBuffer(GemmWorkspaceBuffers::FULL_A_FP16);
+            if (!destination)
+                throw std::invalid_argument("Half activation publication resolved an unbound bank");
+            const auto *live = VerifierKernelModeScope::rowsFor(m)
+                ? VerifierKernelModeScope::rowsFor(m) : PrefillLiveRowsScope::rowsFor(m);
+            const auto rows = live ? *live : DeviceRowRange::fullyActive(m);
+            if (rocmCastLiveFP32ToFP16(source, destination, rows,
+                static_cast<size_t>(k), rocm_device_id_, static_cast<hipStream_t>(gpu_stream_)) != hipSuccess)
+                throw std::runtime_error("Half activation publication failed on its exact consumer stream");
+            PerfStatsCollector::addCounter("gemm", "rocm_fp16_operand_cast_calls", 1.0,
+                "gemm", "rocm:" + std::to_string(rocm_device_id_),
+                PerfStatsCollector::Tags{{"m", std::to_string(m)}, {"k", std::to_string(k)},
+                    {"activation", "fp16_rne"}, {"route", live ? "device_live_rows" : "complete_rows"}});
+            return destination;
+        }
+
+        template<class Operand>
+        bool ROCmFloatingPointGemmKernel::runFixedKGroup(
+            const FixedRaggedProjectionGroup<Operand> &group, int m, int k, DeviceWorkspaceManager *workspace)
+        {
+            constexpr bool half = std::is_same_v<Operand, std::uint16_t>;
+            if (!gpu_stream_ || m <= 0 || k != static_cast<int>(K_) ||
+                !validateROCmWorkspaceBinding(workspace, rocm_device_id_, "fixed-K projection"))
+                throw std::invalid_argument("ROCm fixed-K projection requires its prepared geometry, stream and workspace");
+            const auto operand = half ? fixedKHalfOperandForDevice(rocm_device_id_) : FixedKOperand::StrictFP32;
+            const auto schedule = selectFixedKSchedule(operand, m, group.totalColumns());
+            float *partials = nullptr;
+            std::size_t partial_bytes = 0;
+            if (fixedKScheduleNeedsPartials(schedule))
+            {
+                // The admitted bank is the shared policy bound at this row envelope.
+                if (!workspace->hasBuffer(GemmWorkspaceBuffers::FIXED_K_PARTIALS))
+                    throw std::invalid_argument("ROCm fixed-K projection lacks its admitted partial bank");
+                partials = static_cast<float *>(workspace->getBuffer(GemmWorkspaceBuffers::FIXED_K_PARTIALS));
+                partial_bytes = workspace->getBufferSize(GemmWorkspaceBuffers::FIXED_K_PARTIALS);
+            }
+            bool success = false;
+            if constexpr (half)
+                success = launchFixedKHalfProjection(group, m, k, rocm_device_id_, gpu_stream_, schedule, partials, partial_bytes);
+            else
+                success = launchFixedKFP32Projection(group, m, k, rocm_device_id_, gpu_stream_, schedule, partials, partial_bytes);
+            if (success)
+            {
+                std::string widths;
+                for (int index = 0; index < group.size(); ++index)
+                {
+                    if (index) widths += "+";
+                    widths += std::to_string(group.columns(index));
+                }
+                PerfStatsCollector::addCounter("gemm", "rocm_fixed_k_projection_calls", 1.0,
+                    "gemm", "rocm:" + std::to_string(rocm_device_id_),
+                    PerfStatsCollector::Tags{{"m", std::to_string(m)}, {"k", std::to_string(k)}, {"widths", widths},
+                        {"projections", std::to_string(group.size())},
+                        {"schedule", std::string(fixedKScheduleName(schedule))},
+                        {"activation", half ? "fp16_rne" : "fp32"}, {"weight", half ? "fp16" : "fp32"},
+                        {"accumulation", "fp32"}, {"output", "fp32"},
+                        {"route", operand == FixedKOperand::HalfWmma ? "fixed_k_wmma" : "fixed_k_scalar_fma"}});
+            }
+            return success;
+        }
+
+        template bool ROCmFloatingPointGemmKernel::runFixedKGroup<std::uint16_t>(
+            const FixedHalfProjectionGroup &, int, int, DeviceWorkspaceManager *);
+        template bool ROCmFloatingPointGemmKernel::runFixedKGroup<float>(
+            const FixedStrictFP32ProjectionGroup &, int, int, DeviceWorkspaceManager *);
+
         // =====================================================================
         // IWorkspaceConsumer interface
         // =====================================================================
 
         WorkspaceRequirements ROCmFloatingPointGemmKernel::getWorkspaceRequirements(
-            int, int, int) const
+            int m, int, int k) const
         {
-            return floating_gemm_workspace::projectionRequirements();
+            return floating_gemm_workspace::projectionRequirements(m, k, operand_precision_);
         }
 
         void ROCmFloatingPointGemmKernel::bindWorkspace(DeviceWorkspaceManager *workspace)

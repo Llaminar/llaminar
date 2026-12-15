@@ -27,6 +27,7 @@
 
 #pragma once
 #include "backends/CPUExecutionGeometry.h"
+#include "backends/PhysicalMemoryBacking.h"
 
 #include "../../backends/DeviceType.h"
 #include "../../backends/CPUSocketInfo.h"
@@ -111,6 +112,8 @@ namespace llaminar2
         int local_device_id = 0;      ///< Device index within this rank (0, 1, 2, ...)
         size_t memory_bytes = 0;      ///< Total device memory (VRAM for GPU, RAM for CPU)
         size_t free_memory_bytes = 0; ///< Available memory at discovery time
+        /// RankHostPool: an integrated GPU whose free_memory_bytes samples the rank host pool.
+        PhysicalMemoryBacking memory_backing = PhysicalMemoryBacking::Dedicated;
 
         // Compute capability
         int compute_units = 0;            ///< SM count (GPU) or core count (CPU)
@@ -128,7 +131,7 @@ namespace llaminar2
 
         // Connectivity (for peer-to-peer)
         bool supports_p2p = false; ///< Can do GPU-direct P2P
-        int pcie_bus_id = 0;       ///< PCIe bus ID (for locality)
+        std::string pci_bus_address; ///< Complete native endpoint BDF for OS memory attribution.
         int numa_node = -1;        ///< Associated NUMA node (-1 if unknown)
 
         // PCIe link info (effective = bottleneck-aware after upstream walk)
@@ -141,6 +144,8 @@ namespace llaminar2
         std::string pcie_bottleneck_bdf; ///< BDF of upstream bridge causing bottleneck (empty if none)
         /** Observed device-wide last-level cache; required to authenticate streaming memory samples. */
         size_t last_level_cache_bytes = 0;
+        std::string native_isa; ///< Original native ISA target; empty means unobserved.
+        std::vector<std::string> pcie_upstream_bdfs; ///< Original PCI ancestry, nearest bridge first; absent is unknown.
 
         /// Check if this is a GPU (any type)
         bool isGPU() const

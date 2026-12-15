@@ -13,7 +13,9 @@
 #include "execution/moe/MoEOverlayMPIRemoteProjectionTransport.h"
 #include "execution/moe/MoEOverlayRemoteProjectionProtocol.h"
 #include "execution/moe/MoEOverlayWireIO.h"
+#include "execution/moe/MoEOverlayCapacityAdmission.h"
 #include "planning/PhysicalMemoryAuthority.h"
+#include "../../../utils/CodedGpuRelayWireFixture.h"
 
 #include <gtest/gtest.h>
 
@@ -148,11 +150,15 @@ namespace llaminar2::test
             return metadata;
         }
 
-        /** @brief Create one frozen histogram whose hottest experts start cold. */
-        std::unique_ptr<DecodeExpertHistogram> makeHistogram()
+        /**
+         * @param first_model_layer Global row owned by this one-layer stage.
+         * @return Histogram whose hottest experts start in the cold tier.
+         */
+        std::unique_ptr<DecodeExpertHistogram> makeHistogram(int first_model_layer = 0)
         {
             DecodeExpertHistogramConfig config;
             config.num_layers = 1;
+            config.token_boundary_layer_idx = first_model_layer;
             config.num_experts = 6;
             config.top_k = 2;
             config.window_size = 4;
@@ -163,10 +169,10 @@ namespace llaminar2::test
             };
             /* Random owner ordering is resolved by the authority's owner map. */
             config.ownership = MoELayeredExpertOwnership::uniform(
-                1, 3, {0, 0, 1, 1, 2, 2});
+                1, 3, {0, 0, 1, 1, 2, 2}, first_model_layer);
             auto histogram = std::make_unique<DecodeExpertHistogram>(config);
             const std::vector<std::uint64_t> counts{1, 2, 3, 4, 100, 90};
-            histogram->mergeLayerCounts(0, counts.data(), 6, false);
+            histogram->mergeLayerCounts(first_model_layer, counts.data(), 6, false);
             return histogram;
         }
 
@@ -178,16 +184,23 @@ namespace llaminar2::test
             MoEOverlayResidencyTransaction transaction;
         };
 
-        /** @brief Produce the same deterministic rank-local transaction. */
-        TransactionFixture makeTransaction()
+        /**
+         * @param first_model_layer Global row owned by this one-layer stage.
+         * @return Deterministic transaction with its authority dependencies retained.
+         */
+        TransactionFixture makeTransaction(int first_model_layer = 0)
         {
             TransactionFixture fixture;
-            fixture.histogram = makeHistogram();
+            fixture.histogram = makeHistogram(first_model_layer);
+            auto plan = threeRankPlan();
+            plan.first_model_layer = first_model_layer;
+            auto metadata = modelMetadata();
+            metadata.first_model_layer = first_model_layer;
             fixture.authority =
                 std::make_unique<MoEOverlayResidencyAuthority>(
                     MoEOverlayResidencyAuthority::Config{
-                        .initial_plan = threeRankPlan(),
-                        .model_metadata = modelMetadata(),
+                        .initial_plan = std::move(plan),
+                        .model_metadata = metadata,
                         .maintenance_mode =
                             MoERebalanceRuntimeMode::Dynamic,
                         .histogram = fixture.histogram.get(),
@@ -290,70 +303,27 @@ namespace llaminar2::test
             };
         }
 
-        /** @brief Materialize deterministic final Q4_0 CPU execution bytes. */
-        cpu::native_vnni::CPUNativeVNNIPackedWeights cpuProjectionBytes()
+        /** @brief Materialize deterministic bytes in a density-exact Q8_K direct CPU wire layout. */
+        cpu::native_quantised::CPUNativeQuantisedPackedWeights cpuProjectionBytes()
         {
-            using namespace cpu::native_vnni;
-            CPUNativeVNNIPackedWeights packed;
+            using namespace cpu::native_quantised;
+            const auto &source = native_quantised_formats::Q8_K;
+            CPUNativeQuantisedPackedWeights packed;
             packed.N = 32;
             packed.K = 64;
             packed.N_padded = 64;
-            packed.blocks_per_row = 2;
-            packed.codebook_id = native_vnni_formats::Q4_0.codebook_id;
-            packed.payload_bytes = 16;
-            packed.encoding = CPUNativeVNNIEncoding::NibbleLUT;
-            packed.is_asymmetric = false;
-            packed.is_superblock = false;
-            packed.data_stride = static_cast<int>(
-                preparedDataStride(packed.encoding));
-            packed.interleaved_block_stride =
-                preparedInterleavedBlockStride(
-                    packed.encoding, packed.is_asymmetric);
-            const std::size_t bytes =
-                static_cast<std::size_t>(packed.N_padded / 64) *
-                static_cast<std::size_t>(packed.blocks_per_row) *
-                static_cast<std::size_t>(
-                    packed.interleaved_block_stride);
-            packed.native_interleaved.resize_uninitialized(bytes);
-            for (std::size_t index = 0; index < bytes; ++index)
-            {
-                packed.native_interleaved[index] =
-                    static_cast<std::uint8_t>((index * 37u + 11u) & 0xffu);
-            }
-            return packed;
-        }
-
-        /** @brief Materialize deterministic expanded asymmetric Q5_1 bytes. */
-        cpu::native_vnni::CPUNativeVNNIPackedWeights
-        cpuAsymmetricProjectionBytes()
-        {
-            using namespace cpu::native_vnni;
-            CPUNativeVNNIPackedWeights packed;
-            packed.N = 32;
-            packed.K = 64;
-            packed.N_padded = 64;
-            packed.blocks_per_row = 2;
-            packed.codebook_id = native_vnni_formats::Q5_1.codebook_id;
-            packed.payload_bytes = 32;
-            packed.encoding = preparedEncodingForCodebook(
-                packed.codebook_id);
-            packed.is_asymmetric = true;
-            packed.is_superblock = false;
-            packed.data_stride = static_cast<int>(
-                preparedDataStride(packed.encoding));
-            packed.interleaved_block_stride =
-                preparedInterleavedBlockStride(
-                    packed.encoding, packed.is_asymmetric);
-            const std::size_t bytes =
-                static_cast<std::size_t>(packed.N_padded / 64) *
-                static_cast<std::size_t>(packed.blocks_per_row) *
-                packed.interleaved_block_stride;
-            packed.native_interleaved.resize_uninitialized(bytes);
-            for (std::size_t index = 0; index < bytes; ++index)
-            {
-                packed.native_interleaved[index] =
-                    static_cast<std::uint8_t>((index * 53u + 17u) & 0xffu);
-            }
+            packed.blocks_per_row = packed.K / 32;
+            packed.codebook_id = source.codebook_id;
+            packed.payload_bytes = source.payload_bytes;
+            packed.is_superblock = source.is_superblock;
+            packed.is_asymmetric = source.is_asymmetric;
+            packed.encoding = preparedEncodingForSource(source);
+            packed.data_stride = preparedDataStride(packed.encoding, packed.codebook_id);
+            packed.interleaved_block_stride = preparedInterleavedBlockStride(packed.encoding, packed.is_asymmetric, packed.codebook_id);
+            packed.native_interleaved.resize_uninitialized(packed.preparedBytes());
+            const auto written = packed.native_interleaved.beginRewrite();
+            for (std::size_t index = 0; index < written.size(); ++index)
+                written[index] = static_cast<std::uint8_t>((index * 37u + 11u) & 0xffu);
             return packed;
         }
     } // namespace
@@ -362,35 +332,35 @@ namespace llaminar2::test
         Test__MoEOverlayDistributedResidencyProtocol,
         RemoteProjectionLaneBudgetScalesWithConfiguredCyclesAndRejectsOverflow)
     {
-        const MoEOverlayRemoteProjectionLaneBudget one_cycle{
-            .maximum_participants_per_cycle = 3,
-            .maximum_concurrent_cycles = 1,
-            .projections_per_expert = 3,
-        };
-        const MoEOverlayRemoteProjectionLaneBudget two_cycles{
-            .maximum_participants_per_cycle = 3,
-            .maximum_concurrent_cycles = 2,
-            .projections_per_expert = 3,
-        };
+        const MoEOverlayRemoteProjectionLaneBudget one_cycle = MoEOverlayRemoteProjectionLaneBudget::fromUniformCycles(3, 1, 3);
+        const MoEOverlayRemoteProjectionLaneBudget two_cycles = MoEOverlayRemoteProjectionLaneBudget::fromUniformCycles(3, 2, 3);
         ASSERT_TRUE(one_cycle.projectionOperationCount().has_value());
         ASSERT_TRUE(two_cycles.projectionOperationCount().has_value());
         EXPECT_EQ(*one_cycle.projectionOperationCount(), 9u);
         EXPECT_EQ(*two_cycles.projectionOperationCount(), 18u);
 
-        const MoEOverlayRemoteProjectionLaneBudget zero_participants{
-            .maximum_participants_per_cycle = 0,
-            .maximum_concurrent_cycles = 2,
-            .projections_per_expert = 3,
-        };
-        const MoEOverlayRemoteProjectionLaneBudget overflowing{
-            .maximum_participants_per_cycle =
-                std::numeric_limits<std::size_t>::max(),
-            .maximum_concurrent_cycles = 2,
-            .projections_per_expert = 3,
-        };
+        const MoEOverlayRemoteProjectionLaneBudget zero_participants = MoEOverlayRemoteProjectionLaneBudget::fromUniformCycles(0, 2, 3);
+        const MoEOverlayRemoteProjectionLaneBudget overflowing = MoEOverlayRemoteProjectionLaneBudget::fromUniformCycles(std::numeric_limits<std::size_t>::max(), 2, 3);
         EXPECT_FALSE(
             zero_participants.projectionOperationCount().has_value());
         EXPECT_FALSE(overflowing.projectionOperationCount().has_value());
+    }
+
+    /** @test Reserved encoding 5 in a remote projection manifest gets the typed rejection of packed v9. */
+    TEST(Test__MoEOverlayDistributedResidencyProtocol, RemoteProjectionManifestRejectsRetiredEncodingFive)
+    {
+        using namespace cpu::native_quantised;
+        auto fixture = makeTransaction();
+        const auto identity = remoteProjectionIdentity(fixture.transaction, DeviceId::cpu(), DeviceId::cpu());
+        auto manifest = makeMoEOverlayRemoteCpuProjectionManifest(identity, cpuProjectionBytes(), 73);
+        std::string error;
+        ASSERT_TRUE(manifest.valid(&error)) << error;
+        manifest.cpu_encoding = static_cast<CPUNativeQuantisedEncoding>(kRetiredIQ3SExpandedSourceScaleEncoding);
+        EXPECT_FALSE(manifest.valid(&error));
+        EXPECT_EQ(error, kRetiredIQ3SExpandedSourceScaleDiagnostic);
+        std::array<std::uint8_t, MoEOverlayRemoteProjectionManifest::kWireBytes> packet{};
+        EXPECT_FALSE(encodeMoEOverlayRemoteProjectionManifest(manifest, packet, &error));
+        EXPECT_EQ(error, kRetiredIQ3SExpandedSourceScaleDiagnostic);
     }
 
     TEST(
@@ -404,7 +374,7 @@ namespace llaminar2::test
         const auto manifest = makeMoEOverlayRemoteCpuProjectionManifest(
             identity, cpu_bytes, /*maximum_chunk_bytes=*/73);
         ASSERT_TRUE(manifest.valid());
-        EXPECT_EQ(manifest.region_bytes[0], cpu_bytes.native_interleaved.size());
+        EXPECT_EQ(manifest.region_bytes[0], cpu_bytes.preparedBytes() / 2); // 32 of 64 resident columns.
         EXPECT_EQ(manifest.region_bytes[1], 0u);
 
         std::array<
@@ -443,7 +413,8 @@ namespace llaminar2::test
         MoEOverlayRemoteProjectionChunkCursor cursor(manifest, regions);
         MoEOverlayRemoteProjectionChunkValidator validator(manifest);
         std::uint64_t chunks = 0;
-        while (auto chunk = cursor.takeNext())
+        std::vector<uint8_t> staging(manifest.maximum_chunk_bytes);
+        while (auto chunk = cursor.takeNext(staging))
         {
             EXPECT_EQ(chunk->header.sequence, chunks);
             EXPECT_LE(chunk->payload.size(), 73u);
@@ -489,9 +460,9 @@ namespace llaminar2::test
         auto fixture = makeTransaction();
         const auto identity = remoteProjectionIdentity(
             fixture.transaction, DeviceId::cuda(1), DeviceId::rocm(0));
-        const NativeVnniSourceIdentity source_identity{
-            .codebook_id = native_vnni_formats::Q8_0.codebook_id,
-            .is_superblock = native_vnni_formats::Q8_0.is_superblock,
+        const NativeQuantisedSourceIdentity source_identity{
+            .codebook_id = native_quantised_formats::Q8_0.codebook_id,
+            .is_superblock = native_quantised_formats::Q8_0.is_superblock,
             .present = true,
         };
         std::array<std::uint8_t, 1> byte{};
@@ -515,7 +486,7 @@ namespace llaminar2::test
             identity, normalized, source_identity, 256);
         ASSERT_TRUE(manifest.valid());
         EXPECT_EQ(manifest.source_codebook_id,
-                  native_vnni_formats::Q8_0.codebook_id);
+                  native_quantised_formats::Q8_0.codebook_id);
         EXPECT_EQ(manifest.gpu_codebook_id, 19u)
             << "A normalized promoted GPU expert must not be relabeled as its GGUF codebook";
         EXPECT_EQ(manifest.region_bytes[0], normalized.vnni_bytes);
@@ -527,6 +498,266 @@ namespace llaminar2::test
         std::string error;
         EXPECT_FALSE(invalid.valid(&error));
         EXPECT_NE(error.find("GPU"), std::string::npos);
+    }
+
+    /** @test Staging quotes include coded closing headers and compact full-to-tail ranges. */
+    TEST(Test__MoEOverlayDistributedResidencyProtocol, NativeChunkCapacityIncludesEveryClosingHeader)
+    {
+        for (const auto *source : {&native_quantised_formats::Q4_0, &native_quantised_formats::Q4_K})
+        {
+            for (const int blocks : {6, 8, 9})
+            {
+                for (const uint32_t admitted : {1u, 3u, 7u})
+                {
+                    SCOPED_TRACE(source->codebook_id);
+                    SCOPED_TRACE(blocks);
+                    SCOPED_TRACE(admitted);
+                    const auto layout = makeGpuToCpuExpertTierWeightStreamManifest(
+                        *source, 65, blocks * 32, 2, 0, 0,
+                        ExpertTierWeightProjection::Gate, admitted).deviceLayout();
+                    ASSERT_TRUE(layout.valid());
+                    const auto cpu = layout.cpuStorage();
+                    std::vector<uint8_t> original(cpu.cpuStorageBytes());
+                    for (size_t byte = 0; byte < original.size(); ++byte)
+                        original[byte] = static_cast<uint8_t>(byte * 37u + 11u);
+                    std::vector<uint8_t> restored(original.size(), 0xa5);
+                    size_t maximum = 0, total = 0;
+                    for (uint32_t first = 0; first < layout.unit_count;)
+                    {
+                        const auto count = std::min(admitted, layout.unit_count - first);
+                        size_t bytes = 0;
+                        for (uint32_t unit = first; unit < first + count; ++unit)
+                        {
+                            const auto columns = unit < uint32_t(blocks) ? 64u : 1u;
+                            const auto geometry = cpu.wireGeometry(columns);
+                            bytes += geometry.block_stride;
+                            if (geometry.closesSuperblock(unit % blocks))
+                                bytes += geometry.header_bytes;
+                        }
+                        EXPECT_EQ(layout.chunkBytes(count, first), bytes);
+                        EXPECT_EQ(expertTierWireUnitAt(layout, total), first);
+                        std::vector<uint8_t> wire(bytes), observed(bytes);
+                        ASSERT_TRUE(gatherExpertTierCPUWeightChunk(cpu, original, first, count, wire));
+                        ASSERT_TRUE(scatterExpertTierCPUWeightChunk(cpu, wire, first, count, restored));
+                        ASSERT_TRUE(gatherExpertTierCPUWeightChunk(cpu, restored, first, count, observed));
+                        EXPECT_EQ(observed, wire);
+                        maximum = std::max(maximum, bytes);
+                        total += bytes;
+                        first += count;
+                    }
+                    EXPECT_EQ(cpu.maximumChunkBytes(), maximum);
+                    EXPECT_EQ(total, layout.chunkBytes(layout.unit_count));
+                    EXPECT_EQ(expertTierWireUnitAt(layout, total), layout.unit_count);
+                    EXPECT_EQ(layout.chunkBytes(0, layout.unit_count), 0u);
+                    if (cpu.coded())
+                    {
+                        EXPECT_GT(layout.chunkBytes(1, blocks - 1), layout.chunkBytes(1));
+                        if (admitted == 1)
+                            EXPECT_GT(maximum, layout.chunkBytes(1));
+                    }
+                    // Reusing the quote for a smaller schedule must not retain the large range.
+                    auto small = cpu;
+                    small.N = small.cpu_N = 1;
+                    small.unit_count = blocks;
+                    small.maximum_units_per_chunk = 1;
+                    EXPECT_EQ(small.maximumChunkBytes(), small.maximumWireUnitBytes());
+                    EXPECT_LT(small.maximumChunkBytes(), maximum);
+                    auto empty = small;
+                    empty.unit_count = empty.maximum_units_per_chunk = 0;
+                    EXPECT_EQ(empty.maximumChunkBytes(), 0u);
+                }
+            }
+        }
+    }
+
+    /** @test GPU relay authenticates live source-code fields across independent, phased GPU roots. */
+    TEST(Test__MoEOverlayDistributedResidencyProtocol, CodedGpuRelayAuthenticatesExactPhasedWire)
+    {
+        using Direction = ExpertTierWeightConversionDirection;
+        using Projection = MoEExpertProjectionOwnership::Projection;
+        using Residence = MoEProjectionResidence;
+        auto fixture = makeTransaction();
+        const std::array endpoints{std::pair{DeviceId::cuda(0), DeviceId::cuda(1)},
+                                   std::pair{DeviceId::rocm(0), DeviceId::rocm(1)}};
+        for (const auto &[origin, target] : endpoints)
+        {
+            SCOPED_TRACE(origin.toString());
+            const auto identity = remoteProjectionIdentity(fixture.transaction, origin, target);
+            const Projection source{Residence::ParticipantInputSlice, 8, 512, 0, 5, 32, 288};
+            const Projection destination{Residence::ParticipantInputSlice, 8, 512, 1, 3, 96, 224};
+            const auto overlap = ExpertTierWeightProjectionIntersection::between(source, destination);
+            std::array<uint8_t, 1> payload{};
+            const GpuExpertPackedDescriptor descriptor{
+                .ptrs = {.d_vnni = payload.data(), .d_scales = payload.data(), .d_mins = payload.data()},
+                .n = 5, .k = 288, .blocks_per_row = 9, .codebook_id = 9, .payload_bytes_per_block = 12,
+                .is_asymmetric = true,
+                .metadata_layout = nativeQuantisedMetadataLayout(NativeQuantisedMetadataRepresentation::SuperblockCoded, 1, 4),
+                .vnni_bytes = 5 * 9 * 12, .scales_bytes = (5 * 9 * 12 + 4 + 7) / 8, .mins_bytes = 5 * 2 * 2};
+            const NativeQuantisedSourceIdentity provenance{.codebook_id = 9, .is_superblock = true, .present = true};
+            constexpr auto capacity = 2 * (3 * 12 + 3 + 2 + 3 * 2);
+            const auto manifest = makeMoEOverlayRemoteGpuProjectionManifest(identity, descriptor, provenance, capacity, overlap);
+            ASSERT_TRUE(manifest.carriesCodedGpuUnits());
+            ASSERT_TRUE(manifest.valid());
+            EXPECT_EQ(manifest.total_bytes, 7 * (3 * 12 + 3 + 2) + 2 * 3 * 2);
+            const auto pack = remoteCodedGpuProjectionDeviceLayout(manifest, Direction::GpuToCpu);
+            const auto unpack = remoteCodedGpuProjectionDeviceLayout(manifest, Direction::CpuToGpu);
+            EXPECT_EQ(pack.gpu_superblock_phase, 1);
+            EXPECT_EQ(unpack.gpu_superblock_phase, 3);
+            EXPECT_EQ(pack.gpu_first_column, 64);
+            EXPECT_EQ(unpack.gpu_first_column, 0);
+            EXPECT_EQ(pack.gpu_first_row, 1);
+            EXPECT_EQ(unpack.gpu_first_row, 0);
+            EXPECT_EQ(pack.maximum_units_per_chunk, 2u);
+            for (uint32_t first = 0; first < pack.unit_count; ++first)
+                EXPECT_EQ(pack.chunkBytes(1, first), unpack.chunkBytes(1, first));
+            EXPECT_FALSE(manifest.gpuRegionRange(0, 0, capacity));
+            std::array<uint8_t, MoEOverlayRemoteProjectionManifest::kWireBytes> packet{};
+            ASSERT_TRUE(encodeMoEOverlayRemoteProjectionManifest(manifest, packet));
+            MoEOverlayRemoteProjectionManifest decoded;
+            ASSERT_TRUE(decodeMoEOverlayRemoteProjectionManifest(packet, &decoded));
+            EXPECT_EQ(decoded, manifest);
+            auto malformed = manifest;
+            ++malformed.region_bytes[0];
+            ++malformed.total_bytes;
+            malformed.manifest_hash = malformed.computedHash();
+            EXPECT_FALSE(malformed.valid());
+            EXPECT_THROW((void)makeMoEOverlayRemoteGpuProjectionManifest(identity, descriptor, provenance, 46, overlap), std::invalid_argument);
+        }
+    }
+
+    /** @test Mixed CUDA/ROCm endpoint identities must not change the coded payload wire. */
+    TEST(Test__MoEOverlayDistributedResidencyProtocol, CodedCrossBackendRelayUsesTheSameWireForAllFormats)
+    {
+        using Fixture = CodedGpuRelayWireFixture;
+        using Direction = ExpertTierWeightConversionDirection;
+        auto transaction = makeTransaction();
+        const auto overlap = ExpertTierWeightProjectionIntersection::between(Fixture::source_root, Fixture::destination_root);
+        unsigned covered = 0u;
+        for (const auto &entry : native_quantised_formats::kAllSourceFormats)
+        {
+            const auto &format = *entry.metadata;
+            if (!cpu::native_quantised::migrationUsesSuperblockCodes(format))
+                continue;
+            ++covered;
+            SCOPED_TRACE(entry.quant_type);
+            if (format.codebook_id == 5)
+            {
+                // The three-tier gate/up and down geometries must admit a
+                // complete coded unit, not only its raw payload plane.
+                for (const auto [n, k] : {std::pair{192, 256}, std::pair{256, 192}})
+                {
+                    const Fixture::Projection root{Fixture::Residence::ParticipantOutputSlice,
+                        n, k, 0, n, 0, k};
+                    Fixture full_source(format, root, 0u, 11u);
+                    Fixture full_destination(format, root, 0u, 27u);
+                    const auto full_overlap = ExpertTierWeightProjectionIntersection::between(root, root);
+                    EXPECT_THROW(makeCodedGpuProjectionRelayLayouts(full_source.descriptor(),
+                        full_destination.descriptor(), full_overlap, 1024u), std::invalid_argument);
+                    const auto layouts = makeCodedGpuProjectionRelayLayouts(full_source.descriptor(),
+                        full_destination.descriptor(), full_overlap,
+                        MoEOverlayCapacityAdmissionPolicy::kProductionStagingBytes);
+                    EXPECT_TRUE(layouts.pack.valid());
+                    EXPECT_TRUE(layouts.unpack.valid());
+                    EXPECT_EQ(layouts.pack.chunkBytes(1), layouts.unpack.chunkBytes(1));
+                    EXPECT_GT(layouts.pack.cpuStorage().maximumWireUnitBytes(), 1024u);
+                }
+            }
+            Fixture source(format, Fixture::source_root, 3u, 11u);
+            Fixture destination(format, Fixture::destination_root, 5u, 27u);
+            const auto src = source.descriptor();
+            const auto dst = destination.descriptor();
+            const NativeQuantisedSourceIdentity provenance{.codebook_id = format.codebook_id,
+                .is_superblock = format.is_superblock, .present = true};
+            ExpertTierGpuBlobChunkProtocol local(Fixture::chunk_capacity);
+            ASSERT_TRUE(local.begin(src, dst, overlap));
+            for (const auto &[origin, target] : {std::pair{DeviceId::cuda(0), DeviceId::rocm(1)},
+                                                  std::pair{DeviceId::rocm(0), DeviceId::cuda(1)}})
+            {
+                const auto identity = remoteProjectionIdentity(transaction.transaction, origin, target);
+                const auto remote = makeMoEOverlayRemoteGpuProjectionManifest(identity, src, provenance,
+                    Fixture::chunk_capacity, overlap);
+                ASSERT_TRUE(remote.valid());
+                const auto cross_pack = remoteCodedGpuProjectionDeviceLayout(remote, Direction::GpuToCpu);
+                const auto cross_unpack = remoteCodedGpuProjectionDeviceLayout(remote, Direction::CpuToGpu);
+                ASSERT_NE(cross_pack.gpu_superblock_phase, cross_unpack.gpu_superblock_phase);
+                ASSERT_TRUE(local.begin(src, dst, overlap));
+                size_t total = 0u;
+                while (const auto chunk = local.takeNext())
+                {
+                    const auto bytes = source.wire(cross_pack, chunk->first_unit, chunk->unit_count);
+                    EXPECT_EQ(bytes, source.wire(local.codedLayouts()->pack, chunk->first_unit, chunk->unit_count));
+                    EXPECT_EQ(bytes.size(), chunk->bytes);
+                    EXPECT_EQ(bytes.size(), cross_unpack.chunkBytes(chunk->unit_count, chunk->first_unit));
+                    total += bytes.size();
+                }
+                EXPECT_EQ(total, remote.total_bytes);
+            }
+        }
+        EXPECT_EQ(covered, 13u);
+    }
+
+    /**
+     * @test An MXFP4 GPU blob carries one native E8M0 byte per block.
+     *
+     * The manifest, its GPU intersections and per-region wire ranges must use
+     * the canonical one-byte primary plane; a halfword plane is rejected.
+     */
+    TEST(
+        Test__MoEOverlayDistributedResidencyProtocol,
+        RemoteGpuBlobManifestCarriesTheOneBytePrimaryPlaneOfMXFP4)
+    {
+        auto fixture = makeTransaction();
+        const auto identity = remoteProjectionIdentity(
+            fixture.transaction, DeviceId::cuda(1), DeviceId::rocm(0));
+        const NativeQuantisedSourceIdentity source_identity{
+            .codebook_id = native_quantised_formats::MXFP4.codebook_id,
+            .is_superblock = native_quantised_formats::MXFP4.is_superblock,
+            .present = true,
+        };
+        std::array<std::uint8_t, 1> byte{};
+        constexpr std::size_t blocks = 32u * 3u;
+        const GpuExpertPackedDescriptor normalized{
+            .ptrs = {
+                .d_vnni = byte.data(),
+                .d_scales = byte.data(),
+            },
+            .n = 32,
+            .k = 96,
+            .blocks_per_row = 3,
+            .codebook_id = kNativeQuantisedMXFP4Codebook,
+            .payload_bytes_per_block = 16,
+            .is_asymmetric = false,
+            .has_emins = false,
+            .vnni_bytes = blocks * 16u,
+            .scales_bytes = blocks,
+        };
+        const auto manifest = makeMoEOverlayRemoteGpuProjectionManifest(
+            identity, normalized, source_identity, 256);
+        std::string error;
+        ASSERT_TRUE(manifest.valid(&error)) << error;
+        EXPECT_EQ(manifest.gpu_codebook_id, kNativeQuantisedMXFP4Codebook);
+        EXPECT_EQ(manifest.region_bytes,
+                  (std::array<std::uint64_t, 4>{blocks * 16u, blocks, 0u, 0u}));
+
+        const auto whole = manifest.source_projection;
+        auto part = whole;
+        part.first_column += 32;
+        part.columns = 64;
+        const auto selected = ExpertTierWeightProjectionIntersection::between(whole, part);
+        const auto narrowed = manifest.forGPUIntersection(selected);
+        ASSERT_TRUE(narrowed.valid(&error)) << error;
+        EXPECT_EQ(narrowed.region_bytes,
+                  (std::array<std::uint64_t, 4>{32u * 2u * 16u, 32u * 2u, 0u, 0u}));
+        for (std::size_t region : {std::size_t{0}, std::size_t{1}})
+        {
+            const auto range = narrowed.gpuRegionRange(region, 0, narrowed.region_bytes[region]);
+            ASSERT_TRUE(range.has_value()) << region;
+        }
+
+        auto halfword = manifest;
+        halfword.region_bytes[1] = blocks * sizeof(std::uint16_t);
+        halfword.manifest_hash = halfword.computedHash();
+        EXPECT_FALSE(halfword.valid(&error));
     }
 
     TEST(
@@ -606,7 +837,7 @@ namespace llaminar2::test
 
         auto quantized_masquerade = manifest;
         quantized_masquerade.packing =
-            MoEOverlayRemoteProjectionPacking::GpuSeparatedNativeVnni;
+            MoEOverlayRemoteProjectionPacking::GpuSeparatedNativeQuantised;
         quantized_masquerade.manifest_hash =
             quantized_masquerade.computedHash();
         EXPECT_FALSE(quantized_masquerade.valid(&error));
@@ -614,45 +845,26 @@ namespace llaminar2::test
 
     TEST(
         Test__MoEOverlayDistributedResidencyProtocol,
-        CpuGpuManifestUsesWholeRepackUnitsAndRejectsPartialWireCapacity)
+        CpuManifestAdmitsWholeColumnsAndRejectsInconsistentWireCapacity)
     {
         auto fixture = makeTransaction();
-        const auto cpu_bytes = cpuAsymmetricProjectionBytes();
+        const auto cpu_bytes = cpuProjectionBytes();
         const auto identity = remoteProjectionIdentity(
-            fixture.transaction, DeviceId::cpu(), DeviceId::cuda(0));
-        const auto stream = makeCpuToGpuExpertTierWeightStreamManifest(
-            cpu_bytes,
-            identity.candidate_epoch,
-            identity.layer_idx,
-            identity.expert_id,
-            identity.projection,
-            /*maximum_units_per_chunk=*/1);
-        const auto manifest = makeMoEOverlayRemoteCpuProjectionManifest(
-            identity,
-            stream,
-            /*maximum_chunk_bytes=*/4096);
-
+            fixture.transaction, DeviceId::cpu(), DeviceId(DeviceType::CPU, 1));
+        const auto manifest = makeMoEOverlayRemoteCpuProjectionManifest(identity, cpu_bytes, 73);
         ASSERT_TRUE(manifest.valid());
-        EXPECT_EQ(manifest.maximum_chunk_bytes, manifest.cpu_block_stride);
-        const auto layout = remoteCpuProjectionDeviceLayout(manifest);
-        EXPECT_EQ(
-            layout.direction,
-            ExpertTierWeightConversionDirection::CpuToGpu);
-        EXPECT_EQ(layout.maximum_units_per_chunk, 1u);
-        EXPECT_EQ(layout.unit_count, stream.unit_count);
-        EXPECT_EQ(layout.gpu_codebook_id, stream.gpu_codebook_id);
+        const auto layout = remoteCpuProjectionStorageLayout(manifest, MoEOverlayRemoteCPUStorageEndpoint::Source);
+        EXPECT_EQ(layout.wire_columns_per_unit, 2u);
+        EXPECT_EQ(layout.chunkBytes(1, 0), 68u);
+        EXPECT_EQ(layout.cpuStorageBytes(), cpu_bytes.preparedBytes());
 
         auto partial = manifest;
-        ++partial.maximum_chunk_bytes;
+        partial.maximum_chunk_bytes = 67;
         partial.manifest_hash = partial.computedHash();
         std::string error;
         EXPECT_FALSE(partial.valid(&error));
-        EXPECT_NE(error.find("complete NativeVNNI units"), std::string::npos);
-        EXPECT_THROW(
-            {
-                [[maybe_unused]] const auto rejected =
-                    remoteCpuProjectionDeviceLayout(partial);
-            },
+        EXPECT_NE(error.find("bounded column groups"), std::string::npos);
+        EXPECT_THROW((void)remoteCpuProjectionStorageLayout(partial, MoEOverlayRemoteCPUStorageEndpoint::Source),
             std::invalid_argument);
     }
 
@@ -677,16 +889,20 @@ namespace llaminar2::test
         MoEOverlayHostRemoteProjectionSource source(
             manifest, regions, std::make_shared<int>(1));
 
+        EXPECT_EQ(cpu_bytes.native_interleaved.size(), cpu_bytes.preparedBytes());
+        EXPECT_EQ(manifest.total_bytes, cpu_bytes.preparedBytes() / 2);
+        EXPECT_EQ(manifest.cpu_wire_columns_per_unit, 73u / (cpu_bytes.interleaved_block_stride / 64u));
+        std::vector<uint8_t> staging(manifest.maximum_chunk_bytes,0xa5);
         MoEOverlayRemoteProjectionChunkView first;
         std::string error;
         ASSERT_EQ(
-            source.pollNextChunk(&first, &error),
+            source.pollNextChunk(&first, &error,staging),
             MoEOverlayResidencyWaveProgress::Ready)
             << error;
         ASSERT_FALSE(first.payload.empty());
         MoEOverlayRemoteProjectionChunkView forbidden_reuse;
         EXPECT_EQ(
-            source.pollNextChunk(&forbidden_reuse, &error),
+            source.pollNextChunk(&forbidden_reuse, &error,staging),
             MoEOverlayResidencyWaveProgress::Failed);
         EXPECT_NE(error.find("still owned by MPI"), std::string::npos);
 
@@ -697,55 +913,34 @@ namespace llaminar2::test
             MoEOverlayRemoteProjectionChunkHeader{}, &error));
         ASSERT_TRUE(source.acknowledgeChunkSent(first.header, &error)) << error;
 
-        std::uint64_t acknowledged_chunks = 1;
-        while (acknowledged_chunks * manifest.maximum_chunk_bytes <
-               manifest.total_bytes)
+        std::uint64_t acknowledged_chunks = 1,acknowledged_bytes=first.payload.size();
+        while (acknowledged_bytes < manifest.total_bytes)
         {
             MoEOverlayRemoteProjectionChunkView chunk;
             ASSERT_EQ(
-                source.pollNextChunk(&chunk, &error),
+                source.pollNextChunk(&chunk, &error,staging),
                 MoEOverlayResidencyWaveProgress::Ready)
                 << error;
             ASSERT_EQ(chunk.header.sequence, acknowledged_chunks);
             ASSERT_TRUE(source.acknowledgeChunkSent(chunk.header, &error))
                 << error;
+            acknowledged_bytes+=chunk.payload.size();
             ++acknowledged_chunks;
         }
         EXPECT_GT(acknowledged_chunks, 1u);
+        EXPECT_EQ(acknowledged_bytes, cpu_bytes.preparedBytes() / 2);
     }
 
     TEST(
         Test__MoEOverlayDistributedResidencyProtocol,
-        CpuDestinationAcceptsOnlyEquivalentAuthenticatedLiveGpuFormat)
+        CpuDestinationAcceptsOnlyExactAuthenticatedManifest)
     {
         auto fixture = makeTransaction();
-        const auto cpu_bytes = cpuAsymmetricProjectionBytes();
+        const auto cpu_bytes = cpuProjectionBytes();
         const auto identity = remoteProjectionIdentity(
-            fixture.transaction, DeviceId::cuda(0), DeviceId::cpu());
-        const NativeVnniFormatInfo *source_format =
-            native_vnni_formats::forSourceIdentity(
-                cpu_bytes.codebook_id, cpu_bytes.is_superblock);
-        ASSERT_NE(source_format, nullptr);
-        const auto canonical_stream =
-            makeGpuToCpuExpertTierWeightStreamManifest(
-                *source_format,
-                cpu_bytes.N,
-                cpu_bytes.K,
-                identity.expected_epoch,
-                identity.layer_idx,
-                identity.expert_id,
-                identity.projection,
-                /*maximum_units_per_chunk=*/1);
-        const auto expected = makeMoEOverlayRemoteCpuProjectionManifest(
-            identity, canonical_stream, /*maximum_chunk_bytes=*/4096);
-        auto live = expected;
-        /* Q5_1 demoted through CPU promotes as normalized INT8+minimum. */
-        live.gpu_codebook_id = kNativeVnniExpandedInt8MinCodebook;
-        live.gpu_payload_bytes_per_block = 32;
-        live.gpu_is_asymmetric = 1;
-        live.gpu_has_emins = 0;
-        live.manifest_hash = live.computedHash();
-        ASSERT_TRUE(live.valid());
+            fixture.transaction, DeviceId(DeviceType::CPU, 1), DeviceId::cpu());
+        const auto expected = makeMoEOverlayRemoteCpuProjectionManifest(identity, cpu_bytes, 73);
+        const auto live = expected;
 
         std::vector<std::uint8_t> destination_bytes(
             cpu_bytes.native_interleaved.size(), 0u);
@@ -759,9 +954,7 @@ namespace llaminar2::test
             identity,
             regions,
             std::make_shared<int>(2),
-            expected,
-            MoEOverlayRemoteProjectionManifestMatchPolicy::
-                EquivalentGpuSourceForFinalCpuStorage);
+            expected);
         std::string error;
         EXPECT_TRUE(destination.beginManifest(live, &error)) << error;
 
@@ -773,9 +966,7 @@ namespace llaminar2::test
             identity,
             regions,
             std::make_shared<int>(3),
-            expected,
-            MoEOverlayRemoteProjectionManifestMatchPolicy::
-                EquivalentGpuSourceForFinalCpuStorage);
+            expected);
         EXPECT_FALSE(rejecting_destination.beginManifest(
             altered_geometry, &error));
         EXPECT_NE(error.find("physical format"), std::string::npos);
@@ -945,7 +1136,7 @@ namespace llaminar2::test
             .plan = {.expected_epoch = 1, .num_layers = 1, .num_experts = 4,
                 .histogram_window = window,
                 .entries = std::vector<MoEOverlayAuthoritativeResidencyEntry>(4,
-                    {.candidate_tier_idx = 0, .candidate_owner_participant = 0})},
+                    {.candidate_tier_idx = 0, .candidate_target = MoEOverlayRouteTarget::whole(0)})},
             .execution_fingerprint = {.low = 1, .high = 2},
             .policy_fingerprint = {.low = 3, .high = 4},
         };
@@ -958,7 +1149,7 @@ namespace llaminar2::test
         ASSERT_NE(decoded.plan.histogram_window->transaction_demand, nullptr);
         EXPECT_EQ(fingerprintDecodeExpertHistogramWindow(*decoded.plan.histogram_window),
                   fingerprintDecodeExpertHistogramWindow(*window));
-        EXPECT_EQ(decoded.plan.entries.back().candidate_owner_participant, 0);
+        EXPECT_EQ(decoded.plan.entries.back().candidate_target.word(), 0);
         auto alternative = proposal;
         alternative.plan.histogram_window = std::make_shared<const DecodeExpertHistogramWindow>(
             demandWindow(admission, {0, 3, 1, 2}));
@@ -985,11 +1176,11 @@ namespace llaminar2::test
         source.transaction_demand->encodeWire(packet);
         auto envelope = source;
         envelope.transaction_demand.reset();
-        // Descriptor zero starts after the 8-byte model and 16-byte layer headers.
+        // Descriptor zero starts after the 16-byte model and 16-byte layer headers.
         for (uint32_t malformed : {0u, 5u, std::numeric_limits<uint32_t>::max()})
         {
             auto corrupted = packet;
-            size_t offset = 24;
+            size_t offset = 32;
             moe_overlay_wire::writeLittleEndian(corrupted, offset, malformed);
             EXPECT_THROW((void)DecodeExpertTransactionWindow::decodeWire(receiver, envelope, corrupted),
                          std::invalid_argument);
@@ -1248,6 +1439,39 @@ namespace llaminar2::test
             &decoded_proposal,
             &error));
         EXPECT_NE(error.find("size"), std::string::npos);
+    }
+
+    /** @brief Equal-shaped proposals remain bound to the receiver's admitted global stage. */
+    TEST(Test__MoEOverlayDistributedResidencyProtocol, PipelineStageProposalRoundTripAuthenticatesOrigin)
+    {
+        for (int first : {0, 32, 40, std::numeric_limits<int>::max() - 1})
+        {
+            SCOPED_TRACE(first);
+            auto fixture = makeTransaction(first);
+            const auto proposal = makeMoEOverlayDistributedResidencyProposal(
+                fixture.authority->exportAuthoritativeResidencyPlan(fixture.transaction), fixture.transaction);
+            ASSERT_TRUE(proposal.valid());
+            // The nested histogram already owns origin metadata. A later stage
+            // requires neither leading empty rows nor extra payload fields.
+            std::vector<std::uint8_t> packet(moeOverlayDistributedResidencyProposalWireBytes(1, 6));
+            std::string error;
+            ASSERT_TRUE(encodeMoEOverlayDistributedResidencyProposal(proposal, packet, &error)) << error;
+            MoEOverlayDistributedResidencyProposal decoded;
+            ASSERT_TRUE(decodeMoEOverlayDistributedResidencyProposal(
+                packet, 1, 6, &decoded, &error, nullptr, first)) << error;
+            EXPECT_EQ(decoded.plan.firstModelLayer(), first);
+            EXPECT_EQ(decoded.plan.entries, proposal.plan.entries);
+            EXPECT_EQ(decoded.execution_fingerprint, proposal.execution_fingerprint);
+            auto follower = makeTransaction(first);
+            const auto adopted = follower.authority->adoptAuthoritativeResidencyPlan(decoded.plan);
+            EXPECT_EQ(fingerprintMoEOverlayResidencyExecutionPlan(adopted), proposal.execution_fingerprint);
+            for (int invalid : {-1, first == 0 ? 32 : 0, std::numeric_limits<int>::max()})
+            {
+                EXPECT_FALSE(decodeMoEOverlayDistributedResidencyProposal(
+                    packet, 1, 6, &decoded, &error, nullptr, invalid));
+                EXPECT_FALSE(error.empty());
+            }
+        }
     }
 
     TEST(
@@ -1668,3 +1892,5 @@ namespace llaminar2::test
             std::invalid_argument);
     }
 } // namespace llaminar2::test
+
+#include "ExpertTierRectangularRemoteContract.inc"

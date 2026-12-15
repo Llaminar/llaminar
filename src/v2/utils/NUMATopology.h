@@ -8,26 +8,42 @@
  *
  * @author David Sanftenberg
  * @date 2025-10-31
+ *
+ * Cached CPU placement keeps OS NUMA/PU identities separate from MPI logical
+ * core indices. Discovery publishes exact per-node facts once; launch and
+ * admission reject missing or contradictory observations without rediscovery.
  */
 
 #pragma once
+#include <cctype>
 
 #include <string>
 #include <vector>
 #include <optional>
+#include <filesystem>
+#include <span>
+#include <map>
 
 namespace llaminar2
 {
+
+    /** @brief One actual hwloc core with independent OS and MPI logical identities. */
+    struct MPICorePlacement
+    {
+        int os_numa_node = -1; ///< Actual physical NUMA identity, never a logical rank.
+        int logical_core_index = -1; ///< hwloc CORE logical_index consumed by OpenMPI --cpu-set.
+        std::vector<int> os_cpu_ids; ///< Original kernel PU IDs; never emitted as MPI logical indices.
+    };
 
     /**
      * @brief NUMA topology information for current process
      */
     struct NUMAInfo
     {
-        int local_numa_node = 0;          ///< NUMA node this process is running on
+        int local_numa_node = -1;         ///< Exact caller NUMA node, or -1 when unproven
         int total_numa_nodes = 1;         ///< Total NUMA nodes in system
         bool detection_succeeded = false; ///< Whether detection was successful
-        std::string detection_method;     ///< How node was detected ("hwloc", "procfs", "fallback")
+        std::string detection_method = "unknown"; ///< How node was detected ("hwloc", "procfs", "unknown")
     };
 
     /**
@@ -46,7 +62,7 @@ namespace llaminar2
      * @brief NUMA topology detection utilities
      *
      * Provides methods to detect:
-     * 1. Which NUMA node the current process is bound to
+     * 1. Which exact NUMA node contains the caller thread binding
      * 2. Which NUMA node each GPU is affine to
      * 3. Total number of NUMA nodes in the system
      *
@@ -54,22 +70,55 @@ namespace llaminar2
      * 1. hwloc library (most reliable, optional dependency)
      * 2. /proc/self/status (Linux-specific)
      * 3. /sys/bus/pci/devices/PCIBUSID/numa_node (Linux sysfs)
-     * 4. Fallback to node 0 (single-socket assumption)
+     * CPU ownership remains unknown when no one-node binding is proven.
      */
     class NUMATopology
     {
     public:
         /**
-         * @brief Detect NUMA node for current process
+         * @brief Detect exact NUMA ownership of the calling thread
          *
          * Tries multiple methods in order:
          * 1. hwloc_get_cpubind() if available
-         * 2. Parse /proc/self/status Cpus_allowed_list
-         * 3. Fallback to node 0
+         * 2. Resolve /proc/thread-self/status Cpus_allowed_list
+         * 3. Explicit unknown (-1) if ownership cannot be proven
          *
          * @return NUMA info with detection status
          */
         static NUMAInfo detectLocalNUMANode();
+
+        /**
+         * @brief Observe CPU-only hwloc placement once at canonical hardware discovery.
+         * @return Actual NUMA/core/PU joins, preserving hwloc logical indices.
+         * @throws std::runtime_error For failed/foreign/ambiguous physical topology.
+         * No affinity or environment changes, GPU plugins, or runtime probes are permitted.
+         */
+        static std::vector<MPICorePlacement> observeMPICorePlacement();
+        /**
+         * @brief Select logical MPI cores from already observed physical NUMA membership.
+         * @param observed Canonical cached core facts, or authored device-free observations.
+         * @param selected_nodes Exact OS NUMA labels participating in this launch.
+         * @return Original logical core indices grouped by selected OS node identity.
+         * @throws std::invalid_argument For contradictory/unknown/empty geometry.
+         */
+        static std::map<int,std::vector<int>> logicalMPICoresForNUMANodes(
+            std::span<const MPICorePlacement> observed, std::span<const int> selected_nodes);
+
+
+        /**
+         * @brief Resolve a procfs caller binding through exact sysfs CPU owners.
+         *
+         * Every CPU in Cpus_allowed_list must have one identical physical NUMA
+         * owner. This is a setup observation, not inferred rank or memory-page
+         * placement. Explicit paths let the same production resolver consume
+         * authored filesystem fixtures without querying hardware in Unit tests.
+         * @param status_path Process/thread status containing the allowed CPUs.
+         * @param cpu_sysfs_root Sysfs CPU directory containing cpuN/nodeM links.
+         * @return Exact OS NUMA ID, or -1 for absent/ambiguous/multi-node facts.
+         */
+        static int detectLocalNUMANodeFromStatus(
+            const std::filesystem::path &status_path,
+            const std::filesystem::path &cpu_sysfs_root);
 
         /**
          * @brief Get total number of NUMA nodes in system
@@ -77,6 +126,29 @@ namespace llaminar2
          * @return Number of NUMA nodes (sockets), minimum 1
          */
         static int getNumNUMANodes();
+
+        /**
+         * @brief Parse a Linux CPU list ("0-7,16-23,32") exactly.
+         * @param list Kernel cpulist text; surrounding whitespace is ignored.
+         * @return Ascending CPU ids.
+         * @throws std::invalid_argument For any malformed token or reversed range.
+         */
+        static std::vector<int> parseCPUListExact(const std::string &list);
+
+        /**
+         * @brief Resolve the NUMA node whose cpulist contains @p cpu.
+         * @param cpu CPU id to locate.
+         * @param node_cpulists Every node's (id, cpulist) pair; nodes need not
+         *        be dense or bounded (64-node and sparse topologies are valid).
+         * @return The owning node, or -1 when no node lists the CPU.
+         * @throws std::invalid_argument When a cpulist is malformed or two
+         *         nodes claim the same CPU.
+         *
+         * Membership uses parsed ranges, never substring matches: "10-19"
+         * does not contain CPU 1, and "8-9" does contain CPU 9.
+         */
+        static int nodeOwningCPU(int cpu,
+            const std::vector<std::pair<int, std::string>> &node_cpulists);
 
         /**
          * @brief Detect NUMA node for CUDA GPU
@@ -128,22 +200,34 @@ namespace llaminar2
          */
         static std::vector<int> getCPUsOnNode(int numa_node);
 
+        /**
+         * @brief Public observed NUMA node count (sysfs), 1 when detection fails.
+         *
+         * Integrated GPUs (e.g. GB10/APU) have no PCIe NUMA locality; callers
+         * use this to adopt the sole node on single-node hosts.
+         */
+        static inline int observedNodeCount()
+        {
+            const int count = getNumNodesViaSysfs();
+            return count > 0 ? count : 1;
+        }
+
     private:
         // Private implementation methods
 
         /**
          * @brief Detect NUMA node via hwloc library
          *
-         * Most reliable method when hwloc is available.
+         * Observes the caller thread, excluding unrelated helper-thread masks.
          *
          * @return NUMA node or -1 if detection failed
          */
         static int detectViaHwloc();
 
         /**
-         * @brief Detect NUMA node via /proc/self/status
+         * @brief Detect caller NUMA ownership via /proc/thread-self/status
          *
-         * Parses Cpus_allowed_list to infer NUMA node.
+         * Resolves the complete allowed CPU mask to one exact sysfs NUMA node.
          * Works on Linux systems.
          *
          * @return NUMA node or -1 if detection failed
@@ -157,7 +241,28 @@ namespace llaminar2
          *
          * @return Number of NUMA nodes or 1 if detection failed
          */
-        static int getNumNodesViaSysfs();
+        static inline int getNumNodesViaSysfs()
+        {
+            const std::string node_path = "/sys/devices/system/node";
+            if (!std::filesystem::exists(node_path))
+                return -1;
+            int count = 0;
+            try
+            {
+                for (const auto &entry : std::filesystem::directory_iterator(node_path))
+                {
+                    const std::string name = entry.path().filename().string();
+                    if (name.find("node") == 0 && name.size() > 4 && std::isdigit(name[4]))
+                        ++count;
+                }
+            }
+            catch (...)
+            {
+                return -1;
+            }
+            return count;
+        }
+
 
         /**
          * @brief Deprecated NVML detection shim; returns -1.

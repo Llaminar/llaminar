@@ -27,6 +27,7 @@
 
 #include "backends/DeviceId.h"
 #include "tensors/Tensors.h"
+#include "tensors/MXFP4Format.h"
 #include "kernels/KernelFactory.h"
 #include <memory>
 #include <vector>
@@ -298,7 +299,7 @@ namespace llaminar2::test
         /**
          * @brief Create a native Q8_K tensor with deterministic random blocks.
          *
-         * Q8_K stores 256 signed bytes plus sixteen 16-element partial sums per
+         * Q8_K stores one FP32 scale, 256 signed bytes and sixteen partial sums per
          * super-block. Populating the sums as well as the payload keeps this
          * fixture valid for embedding, GEMM, and future all-format consumers.
          *
@@ -323,6 +324,10 @@ namespace llaminar2::test
             for (size_t block_index = 0; block_index < total_blocks; ++block_index)
             {
                 auto &block = blocks[block_index];
+                // Deterministic nonunit signed scales remain exactly representable
+                // in the existing FP16 prepared ABI, while exercising source d.
+                block.d = (block_index % 2 ? -1.0f : 1.0f) *
+                          static_cast<float>(1 + block_index % 4) * 0.03125f;
                 for (size_t partial = 0; partial < 16; ++partial)
                 {
                     int32_t sum = 0;
@@ -384,6 +389,59 @@ namespace llaminar2::test
             }
 
             return std::make_unique<Q4_0Tensor>(shape, raw_data);
+        }
+
+        /**
+         * @brief Create a deterministic MXFP4 tensor (GGUF type 39).
+         *
+         * Each block quantizes N(0, 0.1) values to the doubled-E2M1 lookup with
+         * a power-of-two E8M0 exponent chosen so the block maximum maps to 12.
+         * Exponents stay inside the exact-FP16 scale window, matching real
+         * checkpoints, so every NativeQuantised preparation path accepts the tensor.
+         * Every 13th block is an all-zero block with e = 0, exactly as ggml's
+         * quantizer writes it, so all-format sweeps also cover the scale-+0
+         * preparation of blocks whose exponent has no FP16 form.
+         *
+         * @param shape Tensor dimensions [rows, cols]; a partial final block per row is
+         *        stored row-padded, like every other block format.
+         * @param seed Random seed.
+         */
+        static std::unique_ptr<MXFP4Tensor> createMXFP4Random(
+            const std::vector<size_t> &shape,
+            uint32_t seed = 42)
+        {
+            const size_t rows = shape[0];
+            const size_t cols = shape[1];
+            const size_t total_blocks =
+                rows * ((cols + MXFP4Block::BLOCK_SIZE - 1) / MXFP4Block::BLOCK_SIZE);
+            std::vector<uint8_t> raw_data(total_blocks * sizeof(MXFP4Block));
+            auto *blocks = reinterpret_cast<MXFP4Block *>(raw_data.data());
+            const auto splitmix64 = [](uint64_t x) noexcept -> uint64_t {
+                x += 0x9e3779b97f4a7c15ULL;
+                x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+                return x ^ (x >> 31);
+            };
+            const uint64_t base_seed = static_cast<uint64_t>(seed) * 0x9e3779b97f4a7c15ULL;
+            for (size_t i = 0; i < total_blocks; ++i)
+            {
+                if (i % 13 == 5)
+                {
+                    blocks[i].e = 0;
+                    std::memset(blocks[i].qs, 0, sizeof(blocks[i].qs));
+                    continue;
+                }
+                const uint64_t s0 = splitmix64(base_seed + static_cast<uint64_t>(i) * 3u);
+                const uint64_t s1 = splitmix64(base_seed + static_cast<uint64_t>(i) * 3u + 1u);
+                const uint64_t s2 = splitmix64(base_seed + static_cast<uint64_t>(i) * 3u + 2u);
+                // Keep exponents inside [118, 122] (scales 2^-10..2^-6 -> values
+                // within [-0.1875, +0.1875], matching ~N(0, 0.1) inside the exact
+                // FP16 scale window [kMinExactFP16Exponent, kMaxExactFP16Exponent]).
+                blocks[i].e = static_cast<uint8_t>(118u + (s0 % 5u));
+                std::memcpy(blocks[i].qs, &s1, 8);
+                std::memcpy(blocks[i].qs + 8, &s2, 8);
+            }
+            return std::make_unique<MXFP4Tensor>(shape, raw_data);
         }
 
         /**
@@ -761,6 +819,56 @@ namespace llaminar2::test
             }
 
             return std::make_unique<Q2_KTensor>(shape, raw_data);
+        }
+
+        /**
+         * @brief Create Q2_0 tensor with random quantized data (upstream GGML_TYPE_Q2_0: 64 vals, 18B/block)
+         */
+        static std::unique_ptr<Q2_0Tensor> createQ2_0Random(
+            const std::vector<size_t> &shape,
+            uint32_t seed = 42)
+        {
+            constexpr size_t BLOCK_SIZE = 64;
+
+            size_t rows = shape[0];
+            size_t cols = shape[1];
+            size_t blocks_per_row = (cols + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            size_t total_blocks = rows * blocks_per_row;
+
+            std::mt19937 rng(seed);
+            std::normal_distribution<float> dist(0.0f, 0.1f);
+
+            std::vector<uint8_t> raw_data(total_blocks * sizeof(Q2_0Block));
+            auto *blocks = reinterpret_cast<Q2_0Block *>(raw_data.data());
+
+            for (size_t i = 0; i < total_blocks; ++i)
+            {
+                float max_abs = 0.0f;
+                float values[BLOCK_SIZE];
+                for (size_t j = 0; j < BLOCK_SIZE; ++j)
+                {
+                    values[j] = dist(rng);
+                    max_abs = std::max(max_abs, std::abs(values[j]));
+                }
+
+                float scale = max_abs / 2.0f;
+                blocks[i].d = fp32_to_fp16(scale);
+
+                float inv_scale = (scale > 0.0f) ? 1.0f / scale : 0.0f;
+                for (size_t j = 0; j < 16; ++j)
+                {
+                    uint8_t packed = 0;
+                    for (size_t k = 0; k < 4; ++k)
+                    {
+                        int32_t q = static_cast<int32_t>(std::round(values[j * 4 + k] * inv_scale)) + 1;
+                        q = std::clamp(q, 0, 3);
+                        packed |= static_cast<uint8_t>(q << (k * 2));
+                    }
+                    blocks[i].qs[j] = packed;
+                }
+            }
+
+            return std::make_unique<Q2_0Tensor>(shape, raw_data);
         }
 
         /**
