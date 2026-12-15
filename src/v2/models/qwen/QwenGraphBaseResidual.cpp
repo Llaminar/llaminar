@@ -743,8 +743,12 @@ std::string QwenGraphBase::addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase
     // already uses the same fixed-order body). An ownership mismatch between
     // the frozen family device and the actual stage device is rejected
     // loudly rather than trusting two matching predicates.
-    const auto stage_arithmetic = deepseek4::headMixStageArithmetic(
-        config_.deepseek4_head_mix_arithmetic, rows, device);
+    // An exact CUDA verifier row must equal serial decode, so its head mix uses
+    // the decode-equivalent selector (force_decode_equivalent_verifier_prefill),
+    // never the ordinary prefill M-invariant family.
+    const bool verifier = device.is_cuda() && config_.deepseek_v4_verifier && rows > 1;
+    const auto stage_arithmetic = verifier ? PrefillProjectionArithmetic::Ordinary
+        : deepseek4::headMixStageArithmetic(config_.deepseek4_head_mix_arithmetic, rows, device);
     const std::string mixes = addDeepSeekV4MixGEMM(graph, "hc_head_mixes", head.fn, hidden, input_buffer_id,
         rows, device, live, stage_arithmetic);
     if (!dependency.empty()) graph.addDependency(mixes, dependency);

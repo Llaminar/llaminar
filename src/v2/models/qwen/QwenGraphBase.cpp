@@ -1756,9 +1756,13 @@ namespace llaminar2
             // Every attention reader has retired at the final trunk producer.
             // Reinterpret only the leading contiguous words of the retired Q
             // scratch, not the live residual trunk or normalized output.
-            const auto last_attention = "layer" +
-                std::to_string(config_.pp_layer_offset + config_.n_layers - 1) + "_attention";
-            if (!graph.hasPath(last_attention, upstream))
+            // When native lowering contracts attention with its raw publication,
+            // the region keeps the raw-store terminal's name; that node then owns
+            // the final attention read.
+            const auto last_prefix = "layer" + std::to_string(config_.pp_layer_offset + config_.n_layers - 1) + "_";
+            const auto last_attention = graph.getNode(last_prefix + "attention") ? last_prefix + "attention"
+                                                                                 : last_prefix + "raw_store";
+            if (!graph.getNode(last_attention) || !graph.hasPath(last_attention, upstream))
                 throw std::invalid_argument("DeepSeek-V4 terminal trunk borrow requires the final attention reader to retire before the trunk producer");
             using Borrow = DeepSeekV4TerminalTrunkBorrow;
             auto *const trunk_row = buffers_.layer_buffers.get(Borrow::owner);
