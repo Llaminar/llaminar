@@ -204,3 +204,90 @@ strand the protocol. Use a non-replaying timeline observation or a properly owne
 whole-application replay. Keep driver diagnostics around attachment and stop on
 new driver failures. Report static registers/spills and unavailable hardware
 counters honestly. Do not mix profiler timings with the campaign's raw samples.
+
+## Measured results: two GB10 Sparks, 2026-11-22/23
+
+**Decision.** Use the existing OpenMPI/UCX stack with GPU-mapped host payload
+storage for the S0 cross-rank direction. CUDA-aware MPI gave no measured benefit
+for those allocations. Explicit `cudaMalloc` payloads are unqualified on the
+observed GB10 driver: both devices report `gpuDirectRDMASupported=0`, UCX reports
+device-allocation DMA-BUF unavailable, and the earlier CUDA-aware device attempt
+actually staged through `cuda_copy`. This selects an endpoint family only; it
+does not qualify a production cross-rank collective, model inference, general
+topology, dynamic live counts, graph reset/replay or achieved GPU economy.
+
+**Setup.** `.80`/`zgx-5457` (original rank 0) and `.79`/`zgx-5cac` (rank 1), both
+initiating directions; GB10, 48 SMs, driver 580.159.03, CUDA 13.0.48, GCC 14,
+ARM64; image `sha256:9e17dbf8a7a9c6bc4f01f6ba5ba3737b5decbd6be39ca7a341ea96bb16bed9f6`;
+OpenMPI 4.1.6 / UCX 1.16.0 (stock, plus the isolated CUDA-aware build); RoCE
+`rocep1s0f1:1` and `roceP2p1s0f1:1`, MTU 4096, 200 Gb/s per rail; one core-bound
+MPI process per host under the canonical session owners (remote daemons launched
+through `llaminar_mpi_session --mpi-daemon ... -- orted`). Binaries:
+stock benchmark `9f1938cb…115700`, CUDA-aware `1caa5dba…b45b`, session helper
+`545f295c…a3c4`, verbs payload benchmark `ac6b5bd5…d05f4`, DMA-BUF probe
+`b2d5ca16…8fcd`. Kernel: 32/32/32/24/28 registers on `sm_80;86;89;90;121`, zero
+stack/local/shared memory, six resident 256-thread blocks per SM, live-sized grids.
+
+**MPI round trip** (median of trial means, µs, rank 0 / rank 1; three
+rotated/reversed trials × 500 measured epochs per cell; `UCX_RNDV_THRESH=0`
+except the last row):
+
+| Stack, rails, worker cap | Payload | Cached mapped | Write-combined | Registered pages |
+|---|---:|---:|---:|---:|
+| Stock, 1, 48 | 16 KiB | 29.730 / 30.026 | 29.894 / 29.974 | 30.281 / 30.352 |
+| Stock, 1, 48 | 256 KiB | 90.703 / 91.285 | 89.480 / 89.926 | 90.656 / 91.249 |
+| Stock, 1, 48 | 4 MiB | 902.825 / 902.634 | 896.275 / 895.914 | 903.723 / 904.752 |
+| CUDA-aware, 1, 48 | 16 KiB | 29.578 / 29.904 | 29.893 / 29.960 | 30.304 / 30.104 |
+| CUDA-aware, 1, 48 | 256 KiB | 90.846 / 90.776 | 89.884 / 89.850 | 90.911 / 90.344 |
+| CUDA-aware, 1, 48 | 4 MiB | 902.305 / 902.498 | 896.723 / 895.659 | 903.011 / 903.773 |
+| Stock, 2, 48 | 16 KiB | 28.774 / 28.740 | 28.579 / 28.562 | 29.063 / 29.187 |
+| Stock, 2, 48 | 256 KiB | 65.481 / 64.858 | 63.780 / 64.011 | 65.387 / 65.188 |
+| Stock, 2, 48 | 4 MiB | 560.026 / 559.148 | 550.773 / 549.484 | 561.093 / 557.831 |
+| Stock, 2, 192 | 16 KiB | 28.654 / 28.666 | 28.654 / 28.719 | 29.250 / 29.056 |
+| Stock, 2, 192 | 256 KiB | 60.001 / 60.289 | 59.675 / 59.143 | 60.313 / 59.572 |
+| Stock, 2, 192 | 4 MiB | 473.340 / 473.157 | 464.129 / 464.522 | 470.491 / 470.502 |
+| Stock, 2 available, native `auto` protocol | 16 KiB | 26.331 / 26.551 | 26.495 / 26.528 | 27.544 / 27.536 |
+
+Write-combined allocation has the clearest repeatable advantage at 4 MiB; cached
+and write-combined are nearly tied at 16 KiB. Two rails help larger transfers.
+At 4 MiB the best complete-path rate is about 18.1 GB/s (`2 × payload / round
+trip`), not NIC line rate. The fastest 16 KiB protocol is native eager zero-copy
+copy-out on one rail (not fully copy-free); 4 MiB write-combined uses a fenced
+zero-copy remote write split 50/50 over both rails. All 270 runs (135,000
+measured round trips) passed an independent audit.
+
+**Host DMA-BUF.** CUDA reports device GDR 0, device DMA-BUF 0, host-allocation
+DMA-BUF 1, VMM GDR 0, VMM 1. Over 11 allocations × 2 export flags × 2 HCAs, three
+times per host: cached and write-combined mapped `cudaHostAlloc` with flags 0
+export and import into `ibv_reg_dmabuf_mr` on both HCAs; the PCIe export flag
+returns 801; registered host pages, device, managed, device VMM and host VMM
+allocations reject export (1 or 801); device VMM with the GDR flag fails in
+`cuMemCreate` (101). rdma-core v50 sets a DMA-BUF MR's `addr` to its FD offset,
+not the IOVA; `validateNativeMr` checks the allocation-specific contract.
+
+Verbs payload campaign (492 runs, 246,000 measured round trips, all passed;
+write-combined buffers, two rails, strict rendezvous for MPI):
+
+| Worker cap | Payload | MPI | Ordinary-MR verbs | DMA-BUF-MR verbs |
+|---|---:|---:|---:|---:|
+| 48 | 16 KiB | 28.678 / 28.697 | 21.863 / 22.024 | 22.094 / 22.194 |
+| 48 | 256 KiB | 63.979 / 64.732 | 55.722 / 55.733 | 55.805 / 55.683 |
+| 48 | 4 MiB | 551.025 / 548.986 | 543.014 / 542.284 | 543.319 / 541.954 |
+| 192 | 16 KiB | 28.625 / 28.783 | 22.045 / 22.085 | 22.126 / 22.201 |
+| 192 | 256 KiB | 58.791 / 58.493 | 50.580 / 50.478 | 50.389 / 50.632 |
+| 192 | 4 MiB | 465.703 / 464.645 | 456.827 / 458.141 | 458.213 / 462.869 |
+
+DMA-BUF registration is not a demonstrated speedup over ordinary registration.
+The roughly 22 versus 28.7 µs small-message gap is a protocol difference
+(preposted RC writes versus MPI rendezvous), not evidence for device-memory
+payloads or a production-ready verbs transport.
+
+**Open.** Nsight Systems exits before kernel launch (`Native CPU placement cannot
+enter a process with existing workers`) because profiler injection creates
+threads before the guarded entrypoint, so achieved occupancy and memory
+efficiency are unmeasured. Production work remains: typed TransferEngine/PMA
+ownership of transport storage, retained transport lifecycle, live-extent
+protocol, graph/order/reset/failure regressions and actual-model certification.
+
+Raw evidence stays outside Git: `~/llaminar-rdma-roundtrip/results/` (including
+`dmabuf/`) on both hosts; keep both hosts' halves together.

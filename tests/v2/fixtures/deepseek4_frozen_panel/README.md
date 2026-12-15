@@ -12,4 +12,4 @@ gate verdicts byte for byte.
 The files hold row coordinates, complete-vocabulary metrics and prompt-balanced
 means only. They contain no logits, prompt token IDs, weights or host paths.
 They are measured evidence: do not edit or regenerate them by hand. Provenance:
-`docs/v2/projects/2026-12/DEEPSEEK_V4_FROZEN_PANEL_PROVENANCE.md`.
+`docs/v2/projects/2026-12/DEEPSEEK_V4_ACCURACY.md`.
