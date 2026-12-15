@@ -1790,7 +1790,12 @@ __global__ __launch_bounds__(256, 4) void screenPoolsFP32Tiled8x32(
  * - Falls back to exact compile-time `__dp4a` on pre-SM80 architectures with identical outputs.
  */
 template <int KChunk>
-__global__ __launch_bounds__(256, 3) void screenPools2QImma16x64BF16(
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ >= 1200)
+__global__ __launch_bounds__(256, 2)
+#else
+__global__ __launch_bounds__(256, 3)
+#endif
+void screenPools2QImma16x64BF16(
     const __grid_constant__ QwenSparseIndexer p)
 {
     const auto r = indexerReplay(p);
@@ -3064,7 +3069,12 @@ __device__ __forceinline__ std::uint32_t q8FindHistBF16_2048(
  * - Consumes `20,720 B` SMEM (`4 CTAs/SM` on SM86, `0 B` stack/spills) with `__ldcs` streaming
  *   reads on `p.scores` to avoid evicting shared FP32 `pooled_keys` from L2.
  */
-__global__ __launch_bounds__(256, 4) void refineAndSelectSingleCTAKernel(
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ >= 1200)
+__global__ __launch_bounds__(256, 3)
+#else
+__global__ __launch_bounds__(256, 4)
+#endif
+void refineAndSelectSingleCTAKernel(
     const __grid_constant__ QwenSparseIndexer p)
 {
     static_assert(sizeof(Q8RefineBankStorage::bank[0]) >= 2048u * sizeof(std::uint32_t),

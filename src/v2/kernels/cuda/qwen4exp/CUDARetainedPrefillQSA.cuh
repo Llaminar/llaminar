@@ -85,7 +85,11 @@ namespace llaminar2::cuda::retained_prefill_qsa
      * @brief Resident cooperative sm_86 QSA Pre-Attention Prefill megakernel (1 launch per QSA layer).
      */
     template <PrefillQSAPreCodebookMode Mode, bool kSkipHC = false>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ >= 1200)
+    __global__ __launch_bounds__(256, 1)
+#else
     __global__ __launch_bounds__(256, Mode == PrefillQSAPreCodebookMode::GeneralCompat ? 1 : 2)
+#endif
     void cudaRetainedPrefillQSAPreKernel(const __grid_constant__ PrefillQSAPreInvocation inv)
     {
         constexpr bool kCompat = (Mode == PrefillQSAPreCodebookMode::GeneralCompat);
@@ -660,7 +664,11 @@ namespace llaminar2::cuda::retained_prefill_qsa
      * Tensor-Core Wo projection (`V2Imma128x128BK32` / `V2Imma64x64BK64`) -> `wo_out`.
      */
     template <PrefillQSAPostCodebookMode Mode>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __global__ __launch_bounds__(256, 1)
+#else
     __global__ __launch_bounds__(256, 2)
+#endif
     void cudaRetainedPrefillQSAPostKernel(const __grid_constant__ PrefillQSAPostInvocation inv)
     {
         constexpr bool kCompat = (Mode == PrefillQSAPostCodebookMode::GeneralCompat);

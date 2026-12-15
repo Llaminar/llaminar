@@ -516,7 +516,11 @@ namespace
 
     /** @brief Resident cooperative CUDA QSA Pre-Attention megakernel (4-CTA/SM for Q8/Q6_K/Q5_K, 2-CTA/SM General). */
     template <uint8_t ProjCodebook>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
+    __global__ __launch_bounds__(kThreads, ProjCodebook == kQSADynamicCodebook ? 2 : 3)
+#else
     __global__ __launch_bounds__(kThreads, ProjCodebook == kQSADynamicCodebook ? 2 : 4)
+#endif
     void cudaRetainedQSAPreAttentionKernel(const __grid_constant__ CUDARetainedQSAPreInvocation inv)
     {
         constexpr bool kGeneral = (ProjCodebook == kQSADynamicCodebook);
@@ -986,7 +990,11 @@ namespace
 
     /** @brief Resident cooperative CUDA QSA Post-Attention megakernel (fold + commit + gate + Wo). */
     template <int Parts, uint8_t WoCodebook>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
+    __global__ __launch_bounds__(kThreads, WoCodebook == kQSADynamicCodebook ? 2 : 3)
+#else
     __global__ __launch_bounds__(kThreads, WoCodebook == kQSADynamicCodebook ? 2 : 4)
+#endif
     void cudaRetainedQSAPostAttentionKernel(const __grid_constant__ CUDARetainedQSAPostInvocation inv)
     {
         static_assert(Parts == 8 || Parts == 33, "Closed CUDA FP16 QSA partition program");

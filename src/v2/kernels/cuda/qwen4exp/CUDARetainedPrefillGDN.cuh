@@ -2260,7 +2260,11 @@ namespace llaminar2::cuda::retained_prefill_gdn
                     sq += retained_prefill::ptxShflBflyF32(sq, m);
                 const float inv_rms = rsqrtf(sq / 128.0f + inv.ssm_norm_eps);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int i = 0; i < 4; ++i)
                 {
                     const int d = i * 32 + lane;
@@ -2304,7 +2308,11 @@ namespace llaminar2::cuda::retained_prefill_gdn
      * 2 CTAs/SM for `GeneralCompat`, strictly `0B` register spills.
      */
     template <PrefillGDNCodebookMode Mode, bool kSkipHC = false>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ >= 1200)
+    __global__ __launch_bounds__(256, 1)
+#else
     __global__ __launch_bounds__(256, Mode == PrefillGDNCodebookMode::GeneralCompat ? 1 : 2)
+#endif
     void cudaRetainedPrefillGDNKernel(const __grid_constant__ PrefillGDNInvocation inv)
     {
         constexpr bool kCompat = (Mode == PrefillGDNCodebookMode::GeneralCompat);

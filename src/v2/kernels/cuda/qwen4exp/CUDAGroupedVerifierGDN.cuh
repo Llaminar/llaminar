@@ -2256,7 +2256,11 @@ namespace llaminar2::cuda::grouped_verifier_gdn
      * Strictly 0-ULP bit-equivalent to serial M=1 `CUDARetainedGDN` across every row m in [0, live_rows).
      */
     template <VerifierGDNCodebookMode Mode>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    __global__ __launch_bounds__(256, 1)
+#else
     __global__ __launch_bounds__(256, Mode == VerifierGDNCodebookMode::GeneralCompat ? 1 : 2)
+#endif
     void cudaGroupedVerifierGDNKernel(const __grid_constant__ GroupedVerifierGDNInvocation inv)
     {
         constexpr bool kCompat = (Mode == VerifierGDNCodebookMode::GeneralCompat);

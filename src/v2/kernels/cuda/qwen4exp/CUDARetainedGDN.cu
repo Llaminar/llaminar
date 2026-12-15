@@ -664,7 +664,11 @@ namespace
      * 4-CTA/SM L2-prefetched Q8_0 path. `General` provides complete all-19-codebook coverage.
      */
     template <GDNRecurrenceStateLayout StateLayout, GDNCodebookMode Mode>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+    __global__ __launch_bounds__(kThreads, Mode == GDNCodebookMode::General ? 2 : 3)
+#else
     __global__ __launch_bounds__(kThreads, Mode == GDNCodebookMode::General ? 2 : 4)
+#endif
     void cudaRetainedGDNKernel(const __grid_constant__ CUDARetainedGDNInvocation args)
     {
         constexpr bool kGeneral = (Mode == GDNCodebookMode::General);

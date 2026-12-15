@@ -550,7 +550,11 @@ __device__ __forceinline__ void accumulateSparseHalfValuePanel16(
  */
 template<bool Transform, int Parts = QwenSparsePartitions, bool TreeMask = false,
          int GroupHeads = (Parts == 33 ? 6 : 4)>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+__global__ __launch_bounds__(32 * GroupHeads, 2)
+#else
 __global__ __launch_bounds__(32 * GroupHeads, (GroupHeads == 12 || (Parts == 33 && !Transform && GroupHeads == 6)) ? 2 : 4)
+#endif
 void selectedAttentionFP16Tiles(
     const __grid_constant__ QwenSparseAttention p,
     const std::uint16_t* spec_ancestor_mask = nullptr,
