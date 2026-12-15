@@ -340,26 +340,23 @@ class CodingEvidenceTests(unittest.TestCase):
     def test_workflow_runs_only_on_master_certification_after_accuracy_and_keeps_all_failures(self):
         workflow = yaml.load((ROOT / '.github/workflows/release-certification.yml').read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
+        self.assertEqual(set(workflow['on']), {'push', 'workflow_dispatch'})
         jobs = workflow['jobs']
-        self.assertEqual(jobs['source']['if'], "github.ref == 'refs/heads/master'")
-        self.assertEqual(jobs['coding_matrix']['needs'], ['source', 'accuracy'])
-        self.assertEqual(jobs['coding_cells']['needs'], ['source', 'coding_matrix'])
-        self.assertEqual(jobs['coding_cells']['strategy']['fail-fast'], 'false')
-        self.assertIn('needs.coding_matrix.outputs.matrix', jobs['coding_cells']['strategy']['matrix'])
-        self.assertEqual(jobs['coding_cells']['concurrency'], jobs['benchmarks']['concurrency'])
-        self.assertEqual(set(jobs['coding']['needs']), {'source', 'coding_matrix', 'coding_cells'})
-        self.assertEqual(jobs['coding']['if'], "always() && needs.source.result == 'success'")
+        self.assertEqual(jobs['certify']['needs'], ['source'])
+        self.assertEqual(jobs['certify']['runs-on'], ['llaminar-xeon-host'])
+        self.assertEqual(jobs['certify']['concurrency']['group'], 'llaminar-xeon-gpu-gate')
+        self.assertEqual(jobs['promote']['needs'], ['source', 'certify'])
         from apply_master_ruleset import RELEASE_CERTIFICATION_PHASES
-        self.assertIn(jobs['coding']['name'], RELEASE_CERTIFICATION_PHASES)
-        command = '\n'.join(step.get('run', '') for step in jobs['coding_cells']['steps'])
-        self.assertIn('--accuracy-bundle', command)
-        self.assertIn('--expected-source-revision', command)
+        self.assertIn(jobs['certify']['name'], RELEASE_CERTIFICATION_PHASES)
+        command = '\n'.join(step.get('run', '') for step in jobs['certify']['steps'])
+        self.assertIn('scripts/ci/run_rc_qfn_certification.py certify', command)
         self.assertNotIn('--turn-wall-time-limit', command)
         self.assertNotIn('--request-inactivity-timeout', command)
-        aggregate = next(step for step in jobs['coding']['steps'] if 'MATRIX_RESULT' in step.get('env', {}))
-        self.assertEqual(aggregate['env']['MATRIX_RESULT'], '${{ needs.coding_cells.result }}')
-        self.assertIn('--jobs-result "$MATRIX_RESULT"', aggregate['run'])
+        upload = next(step for step in jobs['certify']['steps']
+                      if step.get('uses', '').startswith('actions/upload-artifact'))
+        self.assertEqual(upload['if'], 'always()')
+        self.assertIn('opencode-*.json', upload['with']['path'])
+        self.assertIn('rc-failures.json', upload['with']['path'])
 
 
 if __name__ == '__main__':

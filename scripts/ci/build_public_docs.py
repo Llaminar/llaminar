@@ -25,6 +25,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 import publish_master_release as release
+import rc_release_contract as rc_contract
 from production_artifacts import digest, positive, write_json
 from published_benchmark_chart import topology_label
 import run_published_image_suite as suite
@@ -47,6 +48,7 @@ class PublishedEvidence:
     preflight: dict | None = None
     accuracy: dict | None = None
     coding: dict | None = None
+    rc_qfn: dict | None = None
 
     @property
     def tag(self) -> str:
@@ -88,7 +90,9 @@ def published_releases(repository: str) -> tuple[list[dict], str | None]:
 def download_assets(repository: str, metadata: dict, destination: Path) -> None:
     """Download the publisher's exact named public assets, without wildcards."""
     attached = [asset["name"] for asset in metadata["assets"]]
-    if "release-certificate.json" in attached:
+    if "rc-certificate.json" in attached:
+        names = rc_contract.rc_release_asset_names()
+    elif "release-certificate.json" in attached:
         names = release.release_asset_names(legacy_rc=False)
     elif "release-candidate.json" in attached:
         names = release.release_asset_names(legacy_rc=True)
@@ -127,6 +131,8 @@ def load_evidence(repository: str, metadata: dict, assets: Path) -> PublishedEvi
             or metadata.get("prerelease") is not False or not metadata.get("published_at")):
         raise ValueError("documentation requires a published vetted release")
     datetime.fromisoformat(metadata["published_at"].replace("Z", "+00:00"))
+    if any(asset["name"] == "rc-certificate.json" for asset in metadata["assets"]):
+        return load_rc_qfn_evidence(repository, metadata, assets)
     pair = read_json(assets / "image-pair.json")
     suite.validate_pair(pair)
     trunk_cert = any(asset['name'] == 'release-certificate.json' for asset in metadata['assets'])
@@ -278,8 +284,127 @@ def release_navigation(prefix: str) -> list[dict[str, str]]:
         ("Test evidence", "e2e"), ("Benchmark certificate", "benchmarks"))]
 
 
+def load_rc_qfn_evidence(repository: str, metadata: dict, assets: Path) -> PublishedEvidence:
+    """Authenticate an archived parallel-Xeon QFN RC-promoted release."""
+    certificate = read_json(assets / "rc-certificate.json")
+    source = read_json(assets / "release-source.json")
+    triad = read_json(assets / "images.json")
+    lanes = {}
+    for lane_id in rc_contract.RC_LANE_IDS:
+        lanes[lane_id] = {
+            "kld": read_json(assets / f"kld-{lane_id}.json"),
+            "benchmark": read_json(assets / f"benchmark-{lane_id}.json"),
+            "opencode": read_json(assets / f"opencode-{lane_id}.json"),
+        }
+    revision = certificate["source_revision"]
+    tree = certificate["source_tree"]
+    if (source.get("source_revision") != revision or source.get("source_tree") != tree
+            or certificate.get("release_source_digest") != digest(source)):
+        raise ValueError("archived RC QFN release source differs from certificate")
+    rc_contract.validate_rc_certificate(
+        certificate,
+        repository=repository,
+        revision=revision,
+        tree=tree,
+        triad=triad,
+        lanes=lanes,
+        expected_release_tag=metadata["tag_name"],
+    )
+    chart = ET.parse(assets / "benchmarks.svg").getroot()
+    if chart.tag != "{http://www.w3.org/2000/svg}svg":
+        raise ValueError("release chart is not SVG")
+    manifest = {"cells": [{"case": f"rc_qfn_{lane_id}"} for lane_id in rc_contract.RC_LANE_IDS]}
+    return PublishedEvidence(
+        metadata=metadata,
+        assets=assets,
+        pair=triad,
+        manifest=manifest,
+        e2e={},
+        benchmarks={lane_id: lanes[lane_id]["benchmark"] for lane_id in rc_contract.RC_LANE_IDS},
+        result=certificate,
+        rc_qfn={"certificate": certificate, "source": source, "triad": triad, "lanes": lanes},
+    )
+
+
+def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> None:
+    """Render archived parallel-Xeon QFN KLD, benchmark, and OpenCode certification."""
+    destination.mkdir(parents=True)
+    shutil.copytree(evidence.assets, destination / "assets")
+    tag = evidence.tag
+    data = evidence.rc_qfn
+    assert data is not None
+    cert, triad, lanes = data["certificate"], data["triad"], data["lanes"]
+    repository = cert["repository"]
+    source = cert["source_revision"]
+    base = f"https://github.com/{repository}"
+    promoted = rc_contract.promoted_release_image_tags(repository, tag)
+    summary = [
+        f"# Llaminar {tag}", "",
+        f"Published {evidence.metadata['published_at'][:10]}. [GitHub release]({base}/releases/tag/{tag}).", "",
+        "## Certified parallel QFN results", "",
+        f"Promoted from RC `{cert['rc_tag']}` after both parallel Xeon hardware lanes "
+        "(`4xMI50` ROCm TP=4 and `2xRTX 3090` CUDA TP=2) passed full-vocabulary PyTorch/HF KLD panels, "
+        "production benchmarks, and 5-phase OpenCode stress.", "",
+        "- [Release notes](release-notes.md)",
+        "- [KLD & OpenCode test evidence](e2e.md)",
+        "- [Benchmark certificate and chart](benchmarks.md)", "",
+        "## Promoted Docker images", "",
+        f"Tested source: [{source[:12]}]({base}/commit/{source}).", "",
+        "| Variant | Release tag | Immutable digest |", "|---|---|---|",
+    ]
+    for variant in rc_contract.SHIPPING_IMAGE_VARIANTS:
+        summary.append(f"| {variant} | `{promoted[variant]}` | `{triad['images'][variant]['registry_ref']}` |")
+    summary += ["", "[RC certificate](assets/rc-certificate.json) · [Image triad](assets/images.json) · [Test run](assets/test-run.json)", ""]
+    (destination / "index.md").write_text("\n".join(summary))
+    (destination / "release-notes.md").write_text(
+        escape(evidence.metadata.get("body") or "No release notes were supplied.", quote=False) + "\n"
+    )
+    tests = [
+        f"# KLD & OpenCode evidence · {tag}", "",
+        "| Lane | Quant | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 5-Phase |",
+        "|---|---|---|---|---|---|",
+    ]
+    for lane in rc_contract.RC_QFN_LANES:
+        kld = lanes[lane.lane_id]["kld"]
+        pf, dec = kld["summary"]["prefill"], kld["summary"]["decode"]
+        tests.append(
+            f"| {table_text(lane.display_name)} | `{lane.quant_name}` "
+            f"| `{pf['mean_kl_nats']:.6f}` / `{pf['max_kl_nats']:.6f}` "
+            f"| `{dec['mean_kl_nats']:.6f}` / `{dec['max_kl_nats']:.6f}` "
+            "| Byte-identical | Passed |"
+        )
+    tests.append("")
+    for lane in rc_contract.RC_QFN_LANES:
+        lid = lane.lane_id
+        tests.append(
+            f"- **{table_text(lane.display_name)}**: "
+            f"[KLD JSON](assets/kld-{lid}.json), [KLD rows CSV](assets/kld-{lid}-rows.csv), "
+            f"[KLD summary CSV](assets/kld-{lid}-summary.csv), [OpenCode proof](assets/opencode-{lid}.json)"
+        )
+    tests.append("")
+    (destination / "e2e.md").write_text("\n".join(tests))
+    bench_lines = [
+        f"# Benchmark evidence · {tag}", "",
+        "![Certified QFN prefill and decode throughput](assets/benchmarks.svg)", "",
+        "| Lane | Quant | Prefill tok/s | Decode tok/s | Report |",
+        "|---|---|---:|---:|---|",
+    ]
+    for lane in rc_contract.RC_QFN_LANES:
+        lid = lane.lane_id
+        rates = lanes[lid]["benchmark"]["tokens_per_second"]
+        bench_lines.append(
+            f"| {table_text(lane.display_name)} | `{lane.quant_name}` "
+            f"| {rates['prefill']:,.1f} | {rates['decode']:,.1f} "
+            f"| [benchmark-{lid}.json](assets/benchmark-{lid}.json) |"
+        )
+    bench_lines.append("")
+    (destination / "benchmarks.md").write_text("\n".join(bench_lines))
+
+
 def render_release(evidence: PublishedEvidence, destination: Path) -> None:
     """Project all cells and both ISAs; preserve original report downloads."""
+    if evidence.rc_qfn is not None:
+        return render_rc_qfn_release(evidence, destination)
     if evidence.preflight is not None:
         return render_rc_release(evidence,destination)
     destination.mkdir(parents=True)
