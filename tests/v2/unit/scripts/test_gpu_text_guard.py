@@ -407,5 +407,105 @@ class BudgetPolicyAndEnforcementTest(unittest.TestCase):
             self.assertEqual(src2, Path("/repo/ROCmArgmaxKernels.hip"))
 
 
+class ReceiptCacheAndSharedHipAuditTest(unittest.TestCase):
+    """Content-addressed text receipts and single-pass HIP handoff skip duplicate inspection fail-closed."""
+
+    def test_cuda_receipt_cache_replays_advisories_and_invalidates_on_budget_or_byte_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ccache_dir = root / "ccache"
+            ccache_dir.mkdir()
+            output = root / "megakernel_shard.cu.o"
+            output.write_bytes(b"cuda-fatbin-v1")
+            args = [
+                "--language", "cuda", "--tool-bin", "/cuda/bin", "--config", "Release",
+                "--policy-id", "text-p1", "--budgets", str(BUDGETS_PATH), "--",
+                "ccache", "nvcc", "-o", str(output), "-c", "CUDARetainedPrefillHCFFNShard0.cu",
+            ]
+            advisory_metric = [guard.KernelTextMetrics("sm_86", "hot_k", 200000, 0, True)]
+            with patch.dict(guard.os.environ, {"CCACHE_DIR": str(ccache_dir)}, clear=False):
+                # First run: miss -> runs audit_cuda_object and stores receipt.
+                stderr1 = io.StringIO()
+                with patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                        patch.object(guard, "audit_cuda_object", return_value=advisory_metric) as audit, \
+                        patch.object(sys, "stderr", stderr1):
+                    self.assertEqual(guard.main(args), 0)
+                    audit.assert_called_once()
+                self.assertIn("exceeds 128 KB L1I advisory", stderr1.getvalue())
+
+                # Second run: identical bytes + policy + budget -> receipt hit, cuobjdump skipped.
+                stderr2 = io.StringIO()
+                with patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                        patch.object(guard, "audit_cuda_object", side_effect=AssertionError("must not re-audit")) as audit, \
+                        patch.object(sys, "stderr", stderr2):
+                    self.assertEqual(guard.main(args), 0)
+                    audit.assert_not_called()
+                self.assertIn("exceeds 128 KB L1I advisory", stderr2.getvalue())
+
+                # Stricter budget override -> receipt miss -> rejects bloated object and unlinks it.
+                strict_args = [
+                    "--language", "cuda", "--tool-bin", "/cuda/bin", "--config", "Release",
+                    "--policy-id", "text-p1", "--budgets", str(BUDGETS_PATH),
+                    "--max-kernel-text-bytes", "65536", "--",
+                    "ccache", "nvcc", "-o", str(output), "-c", "CUDARetainedPrefillHCFFNShard0.cu",
+                ]
+                with patch.object(guard.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                        patch.object(guard, "audit_cuda_object", return_value=advisory_metric) as audit, \
+                        patch.object(sys, "stderr", io.StringIO()):
+                    self.assertEqual(guard.main(strict_args), 1)
+                    audit.assert_called_once()
+                self.assertFalse(output.exists())
+
+    def test_hip_consumes_authentic_single_pass_handoff_and_rejects_mismatched_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "shard.hip.o"
+            output.write_bytes(b"hip-shard-bytes")
+            expected_sha = guard._file_sha256(output)
+            inner_cmd = [
+                sys.executable, str(ROOT / "scripts/build/gpu_spill_guard.py"),
+                "--llvm-bin", "/llvm", "--config", "Release", "--policy-id", "spill", "--",
+                "ccache", "clang++", "-o", str(output), "-x", "hip", "-c", "ROCmRetainedPrefillQSAShardQ8.hip",
+            ]
+            args = [
+                "--language", "hip", "--tool-bin", "/llvm", "--config", "Release",
+                "--policy-id", "text", "--budgets", str(BUDGETS_PATH), "--", *inner_cmd,
+            ]
+
+            def fake_inner_with_handoff(cmd, check=False, env=None):
+                handoff = Path(env[guard.HIP_TEXT_AUDIT_OUT_ENV])
+                handoff.write_text(json.dumps({
+                    "schema": 1,
+                    "output_sha256": expected_sha,
+                    "tool_bin": "/llvm",
+                    "metrics": [{"architecture": "gfx906", "name": "k", "text_bytes": 16384, "private_bytes": 0, "is_kernel": True}],
+                }), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.dict(guard.os.environ, {"LLAMINAR_DISABLE_GUARD_RECEIPT_CACHE": "1"}, clear=False):
+                with patch.object(guard.subprocess, "run", side_effect=fake_inner_with_handoff), \
+                        patch.object(guard, "audit_rocm_object", side_effect=AssertionError("must use handoff")) as audit:
+                    self.assertEqual(guard.main(args), 0)
+                    audit.assert_not_called()
+
+                # Mismatched sha256 in handoff must fall back to full audit_rocm_object.
+                def fake_inner_bad_sha(cmd, check=False, env=None):
+                    handoff = Path(env[guard.HIP_TEXT_AUDIT_OUT_ENV])
+                    handoff.write_text(json.dumps({
+                        "schema": 1,
+                        "output_sha256": "0" * 64,
+                        "tool_bin": "/llvm",
+                        "metrics": [{"architecture": "gfx906", "name": "k", "text_bytes": 1024, "private_bytes": 0, "is_kernel": True}],
+                    }), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with patch.object(guard.subprocess, "run", side_effect=fake_inner_bad_sha), \
+                        patch.object(guard, "audit_rocm_object", return_value=[
+                            guard.KernelTextMetrics("gfx906", "k", 16384, 0, True)
+                        ]) as audit:
+                    self.assertEqual(guard.main(args), 0)
+                    audit.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

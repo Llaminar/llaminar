@@ -33,5 +33,6 @@ endfunction()
 # These profiles cover the observed host-wide GCC and multi-SM CUDA peaks.
 check_build_policy(31277 32 6 1)
 check_build_policy(2048 32 1 1)
+check_build_policy(15983 4 2 2)
 check_build_policy(64000 16 14 0)
 check_build_policy(98304 16 0 0)

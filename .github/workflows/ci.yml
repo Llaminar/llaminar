@@ -9,6 +9,8 @@ name: CI
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - README.md
   workflow_dispatch:
 
 permissions:
@@ -84,6 +86,17 @@ jobs:
           submodules: false
           lfs: false
           persist-credentials: false
+      - name: Prepare the disposable build VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup; do
+            if [[ -d "$sdk" && ! -L "$sdk" ]]; then
+              sudo find "$sdk" -xdev -depth -delete
+            fi
+          done
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          sudo sysctl -w kernel.core_pattern=/proc/llaminar-core-disabled
       - uses: docker/setup-buildx-action@v4
         with:
           version: v0.38.1
@@ -100,7 +113,36 @@ jobs:
         id: toolchain
         with:
           cpu-isa: NEON
+      - name: Prepare ARM64 compiler cache identity
+        id: ccache-key
+        shell: bash
+        env:
+          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          : "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}"
+          toolchain_digest=${TOOLCHAIN_CONTEXT##*@sha256:}
+          [[ "$toolchain_digest" =~ ^[0-9a-f]{64}$ ]]
+          source_tree=$(git rev-parse HEAD^{tree})
+          {
+            echo "ccache-prefix=llaminar-ccache-v1-neon-$toolchain_digest-"
+            echo "source-tree=$source_tree"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore ARM64 compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/llaminar-neon-ccache
+          key: ${{ steps.ccache-key.outputs.ccache-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: ${{ steps.ccache-key.outputs.ccache-prefix }}
+      - name: Seed the BuildKit compiler cache mount
+        if: steps.ccache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/transfer_arm64_ccache.sh restore
       - name: Build and smoke-test the DGX Spark runtime image
+        id: build-arm64
         shell: bash
         env:
           TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
@@ -112,7 +154,8 @@ jobs:
             --build-context "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}" \
             --cache-from "type=registry,ref=${REGISTRY_CACHE:?missing master NEON cache reference}" \
             --cache-to "type=registry,ref=$REGISTRY_CACHE,mode=max,image-manifest=true,oci-mediatypes=true" \
-            --build-arg "LLAMINAR_SOURCE_TREE=$(git rev-parse HEAD^{tree})"
+            --build-arg "LLAMINAR_SOURCE_TREE=$(git rev-parse HEAD^{tree})" \
+            --build-arg "LLAMINAR_BUILD_JOBS=2"
       - name: Publish the tested ARM64 runtime
         shell: bash
         run: |
@@ -121,6 +164,19 @@ jobs:
             docker tag llaminar-arm64-runtime:master "$repository:$tag"
             docker push "$repository:$tag"
           done
+      - name: Export the BuildKit compiler cache mount
+        id: export-ccache
+        if: ${{ !cancelled() && steps.build-arm64.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/transfer_arm64_ccache.sh save
+      - name: Save ARM64 compiler objects
+        if: ${{ !cancelled() && steps.export-ccache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/llaminar-neon-ccache
+          key: ${{ steps.ccache-key.outputs.ccache-prefix }}${{ steps.ccache-key.outputs.source-tree }}
       - name: Retain ARM64 toolchain evidence
         if: always()
         uses: actions/upload-artifact@v4

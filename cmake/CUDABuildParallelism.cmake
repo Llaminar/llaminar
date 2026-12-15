@@ -25,6 +25,18 @@ function(llaminar_configure_cuda_ninja_pools memory_mib processors)
         math(EXPR cuda_parallel_mib "2048 * ${ninja_slots}")
         if(usable_mib LESS cuda_parallel_mib)
             set(nvcc_threads 1)
+            # When Ninja is already capped to fewer compile slots than available
+            # CPUs (e.g. 2 slots on a 4-vCPU / 16 GiB hosted runner) and ample
+            # spare RAM remains above the 4 GiB/slot reservation, allow 2
+            # per-TU nvcc architecture threads so all CPUs stay busy without
+            # oversubscribing host RAM.
+            math(EXPR two_slot_cpus "2 * ${memory_slots}")
+            math(EXPR spare_mib "${usable_mib} - (4096 * ${memory_slots})")
+            math(EXPR needed_spare_mib "1536 * ${memory_slots}")
+            if(processors GREATER_EQUAL two_slot_cpus AND
+               spare_mib GREATER_EQUAL needed_spare_mib)
+                set(nvcc_threads 2)
+            endif()
         else()
             set(nvcc_threads 0)
         endif()
