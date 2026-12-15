@@ -79,7 +79,11 @@ namespace detail
 
     /** @brief Mode 0 = Fast Q8_0 (2 CTA/SM), Mode 1 = Fast IQ4_NL (2 CTA/SM), Mode 2 = Universal Compat (1 CTA/SM). */
     template <int kMode>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    __global__ __launch_bounds__(256, 1)
+#else
     __global__ __launch_bounds__(256, kMode == 2 ? 1 : 2)
+#endif
     void cudaRetainedPrefillSPHCKernel(PrefillSPHCInvocation inv)
     {
         constexpr bool kCompat = (kMode == 2);

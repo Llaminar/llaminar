@@ -2054,7 +2054,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
             unsigned dst_row_base,
             const uint32_t *__restrict__ smem_iq2_lut)
         {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             static_assert(CodebookId == 13u || CodebookId == 14u || CodebookId == 15u);
             using namespace ::llaminar2::cuda_native_quantised;
             using namespace ::llaminar2::native_quantised_scale;
@@ -3824,7 +3824,11 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
      *        (strict 0-ULP bit-identical to cudaGroupedVerifierHCFFNKernel!).
      */
     template <PrefillHCFFNCodebookShard Shard>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     __global__ __launch_bounds__(256, 3)
+#else
+    __global__ __launch_bounds__(256, 2)
+#endif
     void cudaGroupedVerifierHCFFNM1Kernel(const __grid_constant__ GroupedVerifierHCFFNInvocation inv)
     {
         const int live_rows = inv.live_rows ? *inv.live_rows : 1;

@@ -584,7 +584,12 @@ __global__ __launch_bounds__(128, 4) void preparePoolsAndNoRankingSelect(
  * optional sigmoid gating, and exact observations.
  */
 template <bool IsQ81 = false>
-__global__ __launch_bounds__(256, 4) void reduceAttentionPartitionsSparseTail(
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ >= 1200)
+__global__ __launch_bounds__(256, 2)
+#else
+__global__ __launch_bounds__(256, 4)
+#endif
+void reduceAttentionPartitionsSparseTail(
     const __grid_constant__ QwenSparseAttention p, int fullRows, int splitK)
 {
     const auto r = cuda_sparse_detail::replay(p.replay, p.row_capacity, p.token_capacity);

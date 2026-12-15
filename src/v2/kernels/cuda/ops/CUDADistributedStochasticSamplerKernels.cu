@@ -520,7 +520,11 @@ namespace llaminar2
         // Kernel 2: Zero-AllGather Full-Support (`top_k <= 0`) Distributed Sampling
         // =====================================================================
         template <bool WithHistory>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        __global__ __launch_bounds__(kBlockThreads, 2)
+#else
         __global__ __launch_bounds__(kBlockThreads, 4)
+#endif
         void cudaDistributedFullSupportSampleF32Kernel(
             PeerPushBinding binding,
             const float *__restrict__ local_logits,

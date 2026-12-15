@@ -607,7 +607,7 @@ namespace
             scales_A_blockwise + static_cast<size_t>(source_row) * blocks_per_row;
         float gate_partial = 0.0f;
         float up_partial = 0.0f;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (Pitch > 0 && llaminar2::cuda_native_quantised::CodebookTraits<CodebookId>::is_iq4_lut)
         {
             moe_iq4_interleaved_gate_up<Pitch, Packets>(
@@ -966,7 +966,7 @@ namespace
         float *__restrict__ route_rows,
         int first_slot, int N, int K, int num_experts)
     {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (WideGrid)
         {
             N = kWideVerifierDownN;
@@ -994,7 +994,7 @@ namespace
         {
             const auto *codes = activation_codes + static_cast<size_t>(grouped_slot) * K;
             const auto *scales = activation_scales + static_cast<size_t>(grouped_slot) * blocks;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (WideGrid)
                 sum = native_quantised_moe_fixed_down<CodebookId, FixedReduction, kTileN>(
                     descriptors[expert], column, codes, scales);

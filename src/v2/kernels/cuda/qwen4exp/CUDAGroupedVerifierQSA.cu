@@ -453,7 +453,11 @@ namespace
      *              `wq(SplitQGate)` + `wk` + `wv` (zero global Q8 round-trip for `mixed_out`!).
      *   - Phase 5: Per-head Q/K RMSNorm + split-half RoPE + FP16 KV ring append + metadata advance.
      */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    __global__ __launch_bounds__(kThreads, 3)
+#else
     __global__ __launch_bounds__(kThreads, 4)
+#endif
     void cudaGroupedVerifierDenseFAPreM1Q8Kernel(
         const __grid_constant__ GroupedVerifierQSAPreInvocation inv)
     {

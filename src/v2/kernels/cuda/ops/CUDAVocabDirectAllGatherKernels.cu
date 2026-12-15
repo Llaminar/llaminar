@@ -151,7 +151,11 @@ namespace llaminar2
          * between flag release and peer arrival polling so local HBM writes hide
          * behind P2P wire latency.
          */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        __global__ __launch_bounds__(PeerPushLayout::threads, 3)
+#else
         __global__ __launch_bounds__(PeerPushLayout::threads, 5)
+#endif
         void cudaVocabDirectAllGatherFP32Kernel(
             PeerPushBinding binding,
             const std::uint32_t *__restrict__ in_u32,

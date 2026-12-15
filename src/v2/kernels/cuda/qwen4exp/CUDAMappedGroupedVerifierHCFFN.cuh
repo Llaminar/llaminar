@@ -689,7 +689,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         };
         static_assert(sizeof(MappedWarpDownCtx) <= 128u);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         /**
          * @brief Zero-Barrier Independent-Warp `32`-col Mapped Routed Down loop (`CB in {0, 4, 6, 7, 19}`).
          *
@@ -1314,7 +1314,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 (Shard != PrefillHCFFNCodebookShard::ShardIQb) &&
                 (Shard != PrefillHCFFNCodebookShard::ShardIQc);
             constexpr bool kAlwaysPreQ8 = !kAllowNonQ8SharedDown;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             constexpr bool kShardHasWarpDown =
                 (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
                  Shard == PrefillHCFFNCodebookShard::ShardQ45b ||
@@ -1704,7 +1704,11 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
      *        Grouped Verifier HC+MoE FFN megakernel.
      */
     template <PrefillHCFFNCodebookShard Shard>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    __global__ __launch_bounds__(256, 1)
+#else
     __global__ __launch_bounds__(256, Shard == PrefillHCFFNCodebookShard::GeneralCompat ? 1 : 2)
+#endif
     void cudaMappedGroupedVerifierHCFFNKernel(
         const __grid_constant__ MappedGroupedVerifierHCFFNInvocation inv)
     {
@@ -1761,7 +1765,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
 
         constexpr bool kCompat = (Shard == PrefillHCFFNCodebookShard::GeneralCompat);
         auto shPreQ8Ok = [&](int lr_v) __attribute__((always_inline)) -> bool {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             return (!kCompat) && (Shard != PrefillHCFFNCodebookShard::ShardIQd) &&
                    (Shard != PrefillHCFFNCodebookShard::ShardIQ1) &&
                    (lr_v >= 2) &&
@@ -1788,7 +1792,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
             const bool sh_preq8_done = (mapped_bank_sh.phase_flags & 1u) != 0u;
             const int sh_dn_tasks = static_cast<int>((static_cast<unsigned>(inv.hidden) + 63u) >> 6);
             auto *sbp = static_cast<unsigned char *>(inv.scratch);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if constexpr (Shard != PrefillHCFFNCodebookShard::ShardIQd &&
                           Shard != PrefillHCFFNCodebookShard::ShardIQ1)
             {
@@ -2142,7 +2146,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                             static_cast<unsigned char *>(inv.scratch) + inv.scratch_off[18]);
                         protocol::phaseMappedNodeLocalBegin(&inv.node_local_publish, nl_state);
                     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     if constexpr (Shard != PrefillHCFFNCodebookShard::ShardIQd &&
                                   Shard != PrefillHCFFNCodebookShard::ShardIQ1)
                     {
@@ -2269,7 +2273,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                         if (sh_base >= 0 && c_fresh < eff_gd)
                         {
                             bool ran_sh_q8_iq1 = false;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                             if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ1)
                             {
                                 const int lr_s1 = detail::gv::readLmFresh(sh.loop_meta, 7);
@@ -2393,26 +2397,42 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                             float v0 = (e0 < E) ? logits[e0] : -INFINITY;
                             float v1 = (e1 < E) ? logits[e1] : -INFINITY;
                             float rmax = fmaxf(v0, v1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                             for (int m = 16; m > 0; m >>= 1)
                                 rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, m));
                             if (l_loc == 0u) sh.router.warp_max[w_loc] = rmax;
                             __syncthreads();
                             float max_val = sh.router.warp_max[0];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                             for (int w = 1; w < 8; ++w) max_val = fmaxf(max_val, sh.router.warp_max[w]);
                             __syncthreads();
 
                             v0 = (e0 < E) ? expf(v0 - max_val) : 0.0f;
                             v1 = (e1 < E) ? expf(v1 - max_val) : 0.0f;
                             float rsum = v0 + v1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                             for (int m = 16; m > 0; m >>= 1)
                                 rsum += __shfl_xor_sync(0xffffffffu, rsum, m);
                             if (l_loc == 0u) sh.router.warp_max[w_loc] = rsum;
                             __syncthreads();
                             float gs = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                             for (int w = 0; w < 8; ++w) gs += sh.router.warp_max[w];
                             const float inv_sum = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
                             float p0 = (e0 < E) ? (v0 * inv_sum) : -2.0f;
@@ -2423,7 +2443,11 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                                 const bool take1 = (p1 > p0);
                                 float bv = take1 ? p1 : p0;
                                 std::int32_t bi = take1 ? static_cast<std::int32_t>(e1) : static_cast<std::int32_t>(e0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                                 for (int m = 16; m > 0; m >>= 1)
                                 {
                                     const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
@@ -2435,7 +2459,11 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                                 __syncthreads();
                                 float gv = sh.router.warp_max_db[db][0];
                                 std::int32_t gi = sh.router.warp_idx_db[db][0];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                                 for (int w = 1; w < 8; ++w)
                                 {
                                     const float ov = sh.router.warp_max_db[db][w];
@@ -2874,7 +2902,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
                 const bool has_sh_q8_dn = (inv.shared_intermediate > 0 && inv.shared_output != nullptr &&
                     inv.shared_down.weights.codebook_id == 19u);
                 bool did_act_sums = false;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 // Precompute L1-hot int16_t 32-element activation byte sums into dead scratch_off[1]
                 // on tail CTA (hidden completely behind Top-K -> 0.0 us on critical path!).
                 if constexpr (Shard == PrefillHCFFNCodebookShard::ShardQ45a ||
@@ -3184,7 +3212,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         // ---------------------------------------------------------------------
         if constexpr (!kCompat)
         {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             constexpr bool kShardHasFusedIq2 =
                 (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
                  Shard == PrefillHCFFNCodebookShard::ShardIQc);
@@ -3773,7 +3801,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
             if constexpr (true)
 #endif
             {
-#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860)
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
                 if constexpr (Shard == PrefillHCFFNCodebookShard::ShardIQ2)
                 {
                     if ((inv.routed_gate_up_codebook_mask & (1ULL << 15)) != 0u)
@@ -3936,7 +3964,7 @@ namespace llaminar2::cuda::mapped_grouped_verifier_hc_ffn
         // ---------------------------------------------------------------------
         if constexpr (!kCompat)
         {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             constexpr bool kSkippedPreQ8 =
                 (Shard == PrefillHCFFNCodebookShard::ShardIQ2 ||
                  Shard == PrefillHCFFNCodebookShard::ShardIQc ||

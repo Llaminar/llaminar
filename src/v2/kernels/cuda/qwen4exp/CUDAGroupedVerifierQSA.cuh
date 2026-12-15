@@ -457,7 +457,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 }
                 __syncthreads();
                 // Exact ascending stride-256 fmaf order from conflict-free SMEM post[].
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int k = 0; k < 10; ++k)
                 {
                     const float v = sh.proj.hc_norm.post[static_cast<int>(tid) + k * 256];
@@ -472,7 +476,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 const std::size_t q_blk_base = (static_cast<std::size_t>(row) * 4u + br) * kBlocksPerBranch;
                 const std::size_t br_blk_base = static_cast<std::size_t>(br) * kBlocksPerBranch;
                 const std::size_t rc_s = static_cast<std::size_t>(row_capacity);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int q = static_cast<int>(tid); q < kQuads; q += 256)
                 {
                     const float4 pv = post4[q];
@@ -778,6 +786,25 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 for (unsigned kb_base = 0u; kb_base < kb; kb_base += 64u)
                 {
                     const unsigned chunk = min(64u, kb - kb_base);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+                    for (unsigned i = 0u; i < 8u; ++i)
+                    {
+                        const unsigned ls = warp + i * 8u;
+                        if (ls < chunk)
+                        {
+                            const unsigned s = kb_base + ls;
+                            float v = 0.0f;
+                            if (s < slots0)
+                                v = __ldg(tmp0 + (static_cast<std::size_t>(row) * slots0 + s) * lr + col);
+                            else if (s < s01)
+                                v = __ldg(tmp1 + (static_cast<std::size_t>(row) * slots1 + (s - slots0)) * lr + col);
+                            else if (tmp2 != nullptr)
+                                v = __ldg(tmp2 + (static_cast<std::size_t>(row) * slots2 + (s - s01)) * lr + col);
+                            sh.hd_red.vals[ls][lane] = v;
+                        }
+                    }
+#else
                     float rv[8];
 #pragma unroll
                     for (unsigned i = 0u; i < 8u; ++i)
@@ -803,6 +830,7 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                         if (ls < chunk)
                             sh.hd_red.vals[ls][lane] = rv[i];
                     }
+#endif
                     __syncthreads();
                     if (warp == 0u)
                     {
@@ -1018,7 +1046,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
             {
                 const std::size_t r4 = static_cast<std::size_t>(r) * 10240u + ch0 + lane;
                 float sum = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int b = 0; b < 4; ++b)
                     sum = qwen4exp::branch_norm_native::appendReadBranch(
                         sum, sh.hcup.rl[b][r][lane], __ldg(normalized_branches + r4 + static_cast<std::size_t>(b) * 2560u));
@@ -1068,7 +1100,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 const std::size_t r4 = static_cast<std::size_t>(row) * (hidden * 4);
                 const std::size_t r1 = static_cast<std::size_t>(row) * hidden;
                 float sum = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                 for (int br = 0; br < 4; ++br)
                 {
                     const std::size_t idx = r4 + static_cast<std::size_t>(br) * hidden + ch;
@@ -1216,14 +1252,22 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                     if (static_cast<int>(or0) < live_rows)
                     {
                         float ps = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                         for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) ps = __fadd_rn(ps, sh.s32.part[po][or0][oc]);
                         o0 = __fadd_rn(o0, ps);
                     }
                     if (static_cast<int>(or0 + 8u) < live_rows)
                     {
                         float ps = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                         for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) ps = __fadd_rn(ps, sh.s32.part[po][or0 + 8u][oc]);
                         o1 = __fadd_rn(o1, ps);
                     }
@@ -1233,12 +1277,20 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 {
                     if (static_cast<int>(or0) < live_rows)
                     {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                         for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) o0 = __fadd_rn(o0, sh.s32.part[po][or0][oc]);
                     }
                     if (static_cast<int>(or0 + 8u) < live_rows)
                     {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                         for (unsigned po = 0u; po < 8u; ++po) if (po < chunk) o1 = __fadd_rn(o1, sh.s32.part[po][or0 + 8u][oc]);
                     }
                     pb += 8u;
@@ -1366,7 +1418,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 __syncthreads();
                 if (static_cast<int>(or0) < live_rows)
                 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (unsigned po = 0u; po < 8u; ++po)
                         if (po < chunk) out_acc = __fadd_rn(out_acc, sh.s16.part[po][or0][oc]);
                 }
@@ -1672,13 +1728,21 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 const unsigned or0 = tid >> 5;
                 if (static_cast<int>(or0) < live_rows)
                 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (unsigned po = 0u; po < 8u; ++po)
                         if (po < chunk) o0 = __fadd_rn(o0, sh.s32.part[po][or0][oc]);
                 }
                 if (static_cast<int>(or0 + 8u) < live_rows)
                 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (unsigned po = 0u; po < 8u; ++po)
                         if (po < chunk) o1 = __fadd_rn(o1, sh.s32.part[po][or0 + 8u][oc]);
                 }
@@ -1974,7 +2038,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
                 const unsigned oc = tid & 15u;
                 if (static_cast<int>(or0) < live_rows)
                 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
                     for (unsigned po = 0u; po < 16u; ++po)
                         if (po < chunk) out_acc = __fadd_rn(out_acc, sh.s16k.part[po][or0][oc]);
                 }
@@ -2008,7 +2076,11 @@ namespace llaminar2::cuda::grouped_verifier_qsa
 
     /** @brief Persistent cooperative M = 1..16 QSA Pre-Attention Verifier megakernel (1 launch/layer). */
     template <VerifierQSACodebookMode Mode>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    __global__ __launch_bounds__(256, 1)
+#else
     __global__ __launch_bounds__(256, Mode == VerifierQSACodebookMode::GeneralCompat ? 1 : 2)
+#endif
     void cudaGroupedVerifierQSAPreKernel(const __grid_constant__ GroupedVerifierQSAPreInvocation inv)
     {
         constexpr bool kCompat = (Mode == VerifierQSACodebookMode::GeneralCompat);
@@ -2822,9 +2894,15 @@ namespace llaminar2::cuda::grouped_verifier_qsa
 
     /** @brief Persistent cooperative M = 1..16 QSA Post-Attention Verifier megakernel (1 launch/layer). */
     template <VerifierQSACodebookMode Mode>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    __global__ __launch_bounds__(
+        256,
+        (Mode == VerifierQSACodebookMode::GeneralCompat || Mode == VerifierQSACodebookMode::Q8Only) ? 1 : 2)
+#else
     __global__ __launch_bounds__(
         256,
         Mode == VerifierQSACodebookMode::GeneralCompat ? 1 : (Mode == VerifierQSACodebookMode::Q8Only ? 2 : 3))
+#endif
     void cudaGroupedVerifierQSAPostKernel(const __grid_constant__ GroupedVerifierQSAPostInvocation inv)
     {
         constexpr bool kCompat = (Mode == VerifierQSACodebookMode::GeneralCompat);

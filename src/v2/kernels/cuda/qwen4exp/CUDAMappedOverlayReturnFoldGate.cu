@@ -3995,7 +3995,11 @@ namespace llaminar2::cuda::mapped_overlay_return_fold_gate
             peerReceiveCombinedBody<false>(inv);
         }
 
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
         __global__ __launch_bounds__(kRegion2Threads, 4) void cudaMappedOverlayPeerReceiveCombinedKernel(
+#else
+        __global__ __launch_bounds__(kRegion2Threads, 2) void cudaMappedOverlayPeerReceiveCombinedKernel(
+#endif
             MappedOverlayPeerReceiveCombinedInvocation inv)
         {
             peerReceiveCombinedBody<true>(inv);

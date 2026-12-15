@@ -83,7 +83,11 @@ __device__ __forceinline__ void applyQ81Rotary64ExactCUDA(
  * and uses 16-byte aligned `sLogits[260]` (`LDS.128`) + 4-token coalesced PV streaming.
  */
 template <bool TransformKeys, bool CanonicalTheta>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+__global__ __launch_bounds__(256, 3)
+#else
 __global__ __launch_bounds__(256, 4)
+#endif
 void selectedAttentionQ81RegQ1(const __grid_constant__ QwenSparseAttention p)
 {
     const auto r = replay(p.replay, p.row_capacity, p.token_capacity);
@@ -259,7 +263,11 @@ void selectedAttentionQ81RegQ1(const __grid_constant__ QwenSparseAttention p)
  * TP=4 prefill (`query_heads == 6`). Grid is `dim3(row_capacity, headGroups, 8)` × `256` threads.
  */
 template <bool TransformKeys, bool CanonicalTheta, int GroupHeads>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __launch_bounds__(256, GroupHeads == 6 ? 3 : 2)
+#endif
 void selectedAttentionQ81SQ4_256T(const __grid_constant__ QwenSparseAttention p)
 {
     static_assert(GroupHeads == 6 || GroupHeads == 12, "GroupHeads must divide 12");
@@ -880,7 +888,11 @@ __device__ __forceinline__ void dequantQ81Magic8(
  * support, overflow-safe no-cutoff online softmax, optional sigmoid gate, and exact `FixedFP32` observations.
  */
 template <bool SplitTail = true>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+__global__ __launch_bounds__(256, 1)
+#else
 __global__ __launch_bounds__(256, 2)
+#endif
 void selectedAttentionQ81PrefillFA2Sparse1RowTC(
     const __grid_constant__ QwenSparseAttention p, int fullRows = 0, int splitK = 1)
 {

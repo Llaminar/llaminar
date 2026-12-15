@@ -2201,7 +2201,13 @@ namespace
      * on SM80. Splits, KV traversal and the ordered warp fold are unchanged.
      */
     template <int HeadDim>
-    __global__ __launch_bounds__(256, HeadDim == 256 ? 3 : 4) void flash_decoding_q8kv_kernel(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    // sm_80 ptxas allocates ~2-4 more registers than sm_86..121 for flash_decoding_q8kv_kernel.
+    __global__ __launch_bounds__(256, HeadDim >= 192 ? 2 : 3)
+#else
+    __global__ __launch_bounds__(256, HeadDim == 256 ? 3 : 4)
+#endif
+    void flash_decoding_q8kv_kernel(
         const float *__restrict__ Q,
         const void *__restrict__ K_cache,
         const void *__restrict__ V_cache,

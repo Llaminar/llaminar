@@ -18,8 +18,6 @@ from unittest.mock import patch, Mock
 from types import SimpleNamespace, ModuleType
 from contextlib import contextmanager
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / 'scripts/ci'))
 sys.path.insert(0, str(Path(__file__).parent))
@@ -245,6 +243,7 @@ class ReleaseAccuracyTests(unittest.TestCase):
         self.assertAlmostEqual(means[('decode','0')], .35)
 
     def test_real_fp64_scorer_rejects_trimmed_nonfinite_and_nonidentical_reset_rows(self):
+        import numpy as np
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary); reference=root/'reference'; reference.mkdir()
             directory=root/'native'; directory.mkdir()
