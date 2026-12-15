@@ -859,15 +859,16 @@ esac
         caller = job
         job = reusable["jobs"]["unit"]
         self.assertEqual(job["concurrency"], {
-            "group": "llaminar-xeon-gpu-gate",
-            "cancel-in-progress": "false"})
+            "group": "llaminar-pr-${{ github.event.pull_request.number }}-${{ matrix.cpu_isa }}",
+            "cancel-in-progress": "true"})
         self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
-        self.assertEqual(job["strategy"], {"fail-fast": "false", "max-parallel": "1",
+        self.assertEqual(job["strategy"], {"fail-fast": "false", "max-parallel": "2",
             "matrix": {"cpu_isa": ["AVX2", "AVX512"], "include": [
-                {"cpu_isa": "AVX2", "runner": "llaminar-xeon-host", "pr_gpus": "CUDA+ROCm",
+                {"cpu_isa": "AVX2", "runner": "llaminar-develop-avx2", "pr_gpus": "CUDA+ROCm",
                  "check_name": "Unit + hardware preflight (AVX2)"},
-                {"cpu_isa": "AVX512", "runner": "llaminar-xeon-host", "pr_gpus": "none",
+                {"cpu_isa": "AVX512", "runner": "llaminar-avx512", "pr_gpus": "none",
                  "check_name": "Unit + host (AVX512)"}]}})
+        self.assertEqual(len({row["runner"] for row in job["strategy"]["matrix"]["include"]}), 2)
         self.assertEqual(f"{caller['name']} / {job['name']}",
                          "PR / ${{ matrix.check_name }}")
         self.assertIn("github.event_name == 'pull_request'", job["if"])
@@ -888,14 +889,13 @@ esac
         commands = [step["run"] for step in steps if "run" in step]
         self.assertEqual(len(commands), 2)
         self.assertEqual(buildx["with"]["keep-state"], "true")
-        self.assertEqual(buildx["with"]["name"], "llaminar-ci")
+        self.assertEqual(buildx["with"]["name"], "llaminar-master")
         self.assertNotIn("cleanup", buildx["with"])
         self.assertNotIn("sudo", "\n".join(commands))
         build_step = next(step for step in steps if "exec python3" in step.get("run", ""))
         self.assertEqual(build_step["env"], {"CPU_ISA": "${{ matrix.cpu_isa }}",
                                             "PR_GPUS": "${{ matrix.pr_gpus }}",
                                             "LLAMINAR_DOCKER_BUILD_CACHE_ACCESS": "import-only"})
-        self.assertIn("unset LLAMINAR_DOCKER_BUILD_CACHE_ROOT", commands[-1])
         self.assertIn("LLAMINAR_DOCKER_BUILD_CACHE_IMAGE", commands[-1])
         artifact = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
         self.assertIn("${{ matrix.cpu_isa }}", artifact["with"]["name"])
