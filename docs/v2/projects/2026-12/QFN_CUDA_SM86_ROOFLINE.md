@@ -73,29 +73,25 @@ All 6 Wave 1 commits verified under `cuda_backend` flags (`-O3 --use_fast_math -
 
 Wave 2 installed full-model persistent prefill & `M=1..16` grouped verifier megakernels, BF16 PLE TF32 prefill, `128`-col SMEM-broadcast `Q6_K` LMHead (`725 GB/s`), and `UD-IQ1_S` L18 heterogeneous gate/up support (`PF595: 771.93 -> 191.1 ms` on `UD-IQ1_S`, `238.2 ms` on `UD-IQ1_M`; `M1: 8.36 / 8.73 ms`; `dyn15: 189.1 / 190.0 t/s`).
 
-## 5. Wave 3 Delivered `sm_86` Closer, QSA Symmetry & Track 37 Fixes (`a1d475795..HEAD`)
+## 5. Wave 3 & Wave 4 Summary (`a1d475795..Wave 4`)
 
-All Wave 3 commits verified with `0B` register spills across `145/145` production `.cu.o` objects (`9,127` CUDA kernels, Release & Integration `gpu_text_guard.py` PASS), `compat == 0`, strict `0` differing output bits (`384/384` `no-mtp == ord == f7 == f15 == dyn`), and `V2_Unit_Static_*` / `V2_Unit_TULineLimitPolicy` PASS:
+Wave 3 delivered bit-exact CUDA codebook decode (`Tracks 34–37`), canonical `Q8_0 IMMA128` `PF_GDN`/`PF_QSA`, Track 31B Layer-47 lightcone, `-706 MB/GPU` GDN full-bank trim (`512+83`), `PeerPush` Attention AllReduce + `ShardLocalArgmax`, `4×8` BF16 PLE, and 64K CUDA QSA (`__dp4a` Phase 2A + Track 56 + `Sparse1RowTC`, `1.96×` at 64K M=512).
 
-- **C1 (`a1d475795`)**: Fast `IQ2_XS`/`IQ2_S`/L18 MoE prefill + retired `Q20FastBM32`.
-- **C2 (`a0d44fd40`)**: Track 31B full Layer-47 continuation lightcone on CUDA (`594/595` rows skipped on `--no-mtp`, `-7.3 ms` `UD-IQ1_S` / `-6.4 ms` `UD-IQ1_M` exact `PF595` win).
-- **C3 (`a10e82b7e`)**: Batch 14 bit-exact CUDA codebook decode (Tracks 34/35/36).
-- **C4a (`eb07dcd0e`)**: Aligned `PF_GDN` & `PF_QSA` onto canonical `Q8_0 IMMA128` (`DeviceQ8ActivationNumericalContract.h`), retired `CUDARetainedPrefillHmma.cuh`, `-23.9 MB` scratch overlays, coalesced `AlphaBeta`.
-- **C4b (`250dbad95`)**: Coalesced MoE prefill weight loads (`NoBpIQ15`, `NoBpIQ9B`, `RoutedDownQ20Grouped`).
-- **C4c (`fd1772c34`)**: Omitted dead zero-filled GDN full-bank on standard `TP>1` (`-706 MB/GPU` VRAM, unlocking `512+83` prefill on `UD-IQ1_M` for **`-43.9 ms`** `PF595` win and `3×` less MTP GDN checkpoint traffic).
-- **C5 (`62a1ae5ce`)**: CUDA `PeerPush` rank-ordered Attention AllReduce + Track 14 `ShardLocalArgmax` + `PeerPushAllGatherFP32`.
-- **C6 (`4a76941ed`)**: `4×8` BF16 PLE multi-row tiling + `M1` ordinary compact shard-argmax (`0` diff bits).
-- **C7A (`f791eb0ba`)**: CUDA QSA long-context symmetry — tiled FP32 indexer, fused `ProvenNoRanking`, `G12` virtual-33 grouped verifier (`tile_rows >= 2`), and `sm_86` Tensor Core `Sparse1RowTC` FA2 (`prefix >= 2051`).
-- **C7B (`450764a79`)**: CUDA QSA Phase 2A exact `int8x4` (`__dp4a`) screening (`> 16K`) + Batch 18 Track 56 active-row sparse refinement (`b=32`, bit-31 exact tagging) + end-to-end CUDA Q8 sidecar wiring (`20/20` Release & `31/31` Integration PASS, `memcmp == 0`).
-- **C8 (`6693dc9fb`)**: Batch 14 Track 37 live CUDA bug fixes — skip incompatible `Q4_0`-only `BK256` (`386` cells) & `16B/20B` async-staging (`30` cells) overlays for `Q2_0` (`CB=26`) + enforce `M15 -> M16` `TensorCoreMma16` monotonicity (`9/9` `CUDANativeQuantisedPrefillStaging` PASS).
-- **C9 (`HEAD`)**: Fixed `WorkspaceAllocator` `SerialDeviceFamilyLargestParticipant` single-row inflation for Track 31B trimmed prefill stages (unblocking `--no-mtp`), ratcheted `14` CUDA `.text` rules in `cmake/gpu_kernel_text_budgets.json` with `forbid_private_memory: true` (`PrefillHCFFN` `640 -> 624 KB`, `VerifierCompat` `1664 -> 1600 KB`, `CUDAQwenSparseAttention <= 128 KB`, `PeerPush <= 32 KB`).
+Wave 4 (5-arch `sm_80;86;89;90;121` `0B` spills, unmodified `gpu_kernel_text_budgets.json`, strict `0` differing output bits `off == f7 == f15 == dyn15`, `compat == 0`):
+- **Regime B `dyn15` fix (`SamplingMath.h`)**: Eliminated prompt-suffix bypass window leak (`error=10` `InvalidDepthPolicy`) with replay coverage in `V2_Integration_MTPDynamicPolicy2`.
+- **Prefill (`CUDARetainedPrefill{HCFFN,MoeKernels,Router}.cuh`)**: FP32 router `overlap_sg` (`SharedGateDotOnly`), `64`-row Phase 8b `Q2_0` strip balance, interleaved FP32 router TC, SMEM `s_sgn8` + double-buffered `s_w9` `NoBpIQ9B<13>` (`-80` barriers/tile, `lop3.b32`), warp-private SMEM broadcast in `RoutedDownQ20Grouped` (`118 -> 105` regs).
+- **Grouped Verifier (`CUDASamplingKernels.cu`, `CUDAGroupedVerifierHCFFN{,Roofline}.cuh`)**: Parallelized `cuda_pack_shard_top2_confidence_from_partials_kernel` (`47.0 -> 2.95 µs`, `-0.66 ms/tx` `UD-IQ1_M f15`), 1024-thread `float4` top-2 pack, `lr_up <= 16` overlaid SMEM `gvFastHCUpReadQ8Fused80`, and `2× gvMmaM16N8K16Zero` + hoisted superblock cache + 1-ahead streaming in `gvIq2NineByte18Ldg128LdmTmma32Dyn`.
 
-### Final Certified `2× RTX 3090 (sm_86, TP=2)` Release Results (`-n 384`, `compat=0`)
+### Certified Wave 4 `2× RTX 3090 (sm_86, TP=2)` Release Results (`compat=0`, `0` diff bits)
 
-| Model (`384/384` `no-mtp==ord==f7==f15==dyn`) | `PF595` (`--no-mtp` / MTP) | `M1` (`85%` gate) | `f7` E2E (`ms/tx`, tok/s) | `f15` E2E (`ms/tx`, tok/s) | `dyn15` tok/s (acc) |
+| Quant (`--only-backends cuda`) | `PF595` (`512+83`, `--no-prefix-cache`) | `M=1` (`85%` gate) | `f7 (M=8)` | `f15 (M=16)` | `dyn15` (Dynamic MTP 2.0) |
 |---|---:|---:|---:|---:|---:|
-| **`UD-IQ1_S`** (`-n 384`; `-n 64` `M1=7.95 ms`) | **`184.12`** / `191.38 ms` | **`8.08 ms`** (`123.8 t/s`, gate `7.25`) | **`20.42 ms`** (`177.4 t/s`) | **`33.23 ms`** (`120.4 t/s`) | **`207.03 t/s`** (`71.8%`) |
-| **`UD-IQ1_M`** (`-n 384`; `PF` `-43.9/-50.3 ms` vs W2) | **`187.90`** / `194.34 ms` | **`8.42 ms`** (`118.8 t/s`, gate `7.45`) | **`20.81 ms`** (`200.6 t/s`) | **`33.76 ms`** (`147.7 t/s`) | **`215.52 t/s`** (`75.9%`) |
+| **`UD-IQ1_S`** | **`159.35 ms`** (`99.94%` GPU busy) | **`6.68 ms` / `149.6 t/s`** (`7.25`, **GREEN `92.2%`**) | `14.53 ms/tx` (`284.2 t/s`) | **`22.07 ms/tx`** (`223.1 t/s`) | **`13.04 ms/tx` (`288.8 t/s`)** |
+| **`UD-IQ1_M`** | **`160.57 ms`** (`-1.43 ms` vs base) | **`6.84 ms` / `146.1 t/s`** (`7.45`, **GREEN `92.5%`**) | **`14.78 ms/tx`** (`279.4 t/s`) | **`22.47 ms/tx`** (`211.0 t/s`) | **`14.27 ms/tx` (`309.2 t/s`)** |
+
+> **Silicon-proven `0-ULP` physical-ceiling audit (`nsys --cuda-graph-trace=node`)**:
+> - **`PF595` (`159.35 ms`, `0.09 ms` idle)**: `PeerPush (194×)` = `24.91 ms` (`92.4%` PXB wire), `PLE+FA2+Embed/LMHead` = `8.42 ms`, `HCFFN (48L)` = `68.4 ms` (`P9_Fold` `97%` GDDR6X, `P8 Q2_0` `87%` mixed R+W, `P6 IQ2` `97%` 1-issue/clk saturated at `2,280/2,352` cyc under non-FMA `device_fp32_contract::add`), `GDN+QSA (48L)` = `57.2 ms` (`96L` HC prefix `26.8 ms` @ `95%` GDDR6X, Block-WY `10.6 ms`, and per-`BK=32` exact `I2FP+FMUL+FADD` physically capping `sm_86` at `54–96 TOPS` vs idealized `328 TOPS`). Reaching `~140 ms` requires explicit user authorization for KLD-certified `<= 1e-4` prefill (`fmaf` + FP16 `HMMA`).
+> - **`f15` (`22.07 / 22.47 ms/tx`)**: Section 2's analytic `fixed=7.20 ms` omitted the 15× draft chain (`15× LMHead` `3.55–4.67 ms` @ `88–96%` GDDR6X + `15× blk.48` `2.94 ms`) + `173× PeerPush` (`1.65 ms` @ `92%` PXB) + `QSA/FA/GDNRestore/LMHead` (`2.43 ms`) = `10.6–11.6 ms` fixed floor, plus `36L GDN` (`3.32 ms`) and `48L HCFFN` (`7.72 ms`, `ShardIQ2 = 477.88/480 KB`). Live `dyn15` already delivers **`288.8 / 309.2 t/s`** (`2.0–2.1×` `M=1`).
 
 ### Certified `sm_86` Long-Context CUDA QSA (`TP2 12Q/1KV`, `64K`, Captured, `memcmp == 0`)
 

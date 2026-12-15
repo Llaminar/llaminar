@@ -2192,7 +2192,7 @@ __global__ void cuda_pack_shard_top2_from_ub_kernel(
     int local_vocab,
     int vocab_offset)
 {
-    __shared__ float s_warp[16];
+    __shared__ float s_warp[32];
     const int tid = static_cast<int>(threadIdx.x);
     const float top1_val = pairs_output[0];
     const int top1_global_idx = __float_as_int(pairs_output[1]);
@@ -2206,23 +2206,65 @@ __global__ void cuda_pack_shard_top2_from_ub_kernel(
         return;
     }
     const int top1_local = top1_global_idx - vocab_offset;
+    const int top1_vec = (top1_local >= 0 && top1_local < local_vocab) ? (top1_local >> 2) : -1;
     float local_second = -FLT_MAX;
     const int vec_n = local_vocab >> 2;
     const float4 *ub4 = reinterpret_cast<const float4 *>(d_ub);
-    for (int i = tid; i < vec_n; i += static_cast<int>(blockDim.x))
+    const int stride = static_cast<int>(blockDim.x);
+    int i = tid;
+    // 4x unrolled __ldg float4 sweep: 32 warps x 64B in flight; skip per-lane index compare on non-top1 vecs (0-ULP exact).
+    for (; i + stride * 3 < vec_n; i += stride * 4)
     {
-        const float4 v = ub4[i];
-        const int base = i << 2;
-        if (base + 0 != top1_local && v.x > local_second) local_second = v.x;
-        if (base + 1 != top1_local && v.y > local_second) local_second = v.y;
-        if (base + 2 != top1_local && v.z > local_second) local_second = v.z;
-        if (base + 3 != top1_local && v.w > local_second) local_second = v.w;
+        const float4 v0 = __ldg(ub4 + i);
+        const float4 v1 = __ldg(ub4 + i + stride);
+        const float4 v2 = __ldg(ub4 + i + stride * 2);
+        const float4 v3 = __ldg(ub4 + i + stride * 3);
+        auto accum4 = [&](int idx, float4 v) __attribute__((always_inline)) {
+            if (idx != top1_vec)
+            {
+                if (v.x > local_second) local_second = v.x;
+                if (v.y > local_second) local_second = v.y;
+                if (v.z > local_second) local_second = v.z;
+                if (v.w > local_second) local_second = v.w;
+            }
+            else
+            {
+                const int base = idx << 2;
+                if (base + 0 != top1_local && v.x > local_second) local_second = v.x;
+                if (base + 1 != top1_local && v.y > local_second) local_second = v.y;
+                if (base + 2 != top1_local && v.z > local_second) local_second = v.z;
+                if (base + 3 != top1_local && v.w > local_second) local_second = v.w;
+            }
+        };
+        accum4(i, v0);
+        accum4(i + stride, v1);
+        accum4(i + stride * 2, v2);
+        accum4(i + stride * 3, v3);
     }
-    for (int c = (vec_n << 2) + tid; c < local_vocab; c += static_cast<int>(blockDim.x))
+    for (; i < vec_n; i += stride)
+    {
+        const float4 v = __ldg(ub4 + i);
+        if (i != top1_vec)
+        {
+            if (v.x > local_second) local_second = v.x;
+            if (v.y > local_second) local_second = v.y;
+            if (v.z > local_second) local_second = v.z;
+            if (v.w > local_second) local_second = v.w;
+        }
+        else
+        {
+            const int base = i << 2;
+            if (base + 0 != top1_local && v.x > local_second) local_second = v.x;
+            if (base + 1 != top1_local && v.y > local_second) local_second = v.y;
+            if (base + 2 != top1_local && v.z > local_second) local_second = v.z;
+            if (base + 3 != top1_local && v.w > local_second) local_second = v.w;
+        }
+    }
+    for (int c = (vec_n << 2) + tid; c < local_vocab; c += stride)
     {
         if (c != top1_local)
         {
-            const float v = d_ub[c];
+            const float v = __ldg(d_ub + c);
             if (v > local_second) local_second = v;
         }
     }
@@ -2236,17 +2278,23 @@ __global__ void cuda_pack_shard_top2_from_ub_kernel(
     if (lane_id == 0)
         s_warp[warp_id] = local_second;
     __syncthreads();
-    if (tid == 0)
+    if (warp_id == 0)
     {
         const int nwarps = static_cast<int>(blockDim.x) / warpSize;
-        float ub_second = -FLT_MAX;
-        for (int w = 0; w < nwarps; ++w)
-            if (s_warp[w] > ub_second) ub_second = s_warp[w];
-        const float ub_top1 =
-            (top1_local >= 0 && top1_local < local_vocab) ? d_ub[top1_local] : ub_second;
-        const float ub_margin = (ub_top1 > ub_second) ? (ub_top1 - ub_second) : 0.0f;
-        pairs_output[2] = (ub_second > -1e30f) ? (top1_val - ub_margin) : -FLT_MAX;
-        pairs_output[3] = 0.0f;
+        float ub_second = (lane_id < nwarps) ? s_warp[lane_id] : -FLT_MAX;
+        for (int offset = warpSize >> 1; offset > 0; offset >>= 1)
+        {
+            const float other = __shfl_down_sync(0xFFFFFFFFu, ub_second, offset);
+            if (other > ub_second) ub_second = other;
+        }
+        if (lane_id == 0)
+        {
+            const float ub_top1 =
+                (top1_local >= 0 && top1_local < local_vocab) ? d_ub[top1_local] : ub_second;
+            const float ub_margin = (ub_top1 > ub_second) ? (ub_top1 - ub_second) : 0.0f;
+            pairs_output[2] = (ub_second > -1e30f) ? (top1_val - ub_margin) : -FLT_MAX;
+            pairs_output[3] = 0.0f;
+        }
     }
 }
 
@@ -2262,14 +2310,14 @@ __global__ void cuda_pack_shard_top2_confidence_from_partials_kernel(
     int vocab_offset,
     int indices_are_local)
 {
-    if (threadIdx.x != 0 || blockIdx.x != 0)
-        return;
+    __shared__ float s_warp[8];
+    const int tid = static_cast<int>(threadIdx.x);
     const float top1_val = pairs_output[0];
     const int top1_global_idx = __float_as_int(pairs_output[1]);
-    float second_val = -FLT_MAX;
+    float local_second = -FLT_MAX;
     if (top1_val > -1e30f && scan_count > 0 && partial_vals != nullptr && partial_idxs != nullptr)
     {
-        for (int i = 0; i < scan_count; ++i)
+        for (int i = tid; i < scan_count; i += static_cast<int>(blockDim.x))
         {
             const int idx = partial_idxs[i];
             if (idx == INT_MAX || idx < 0)
@@ -2278,12 +2326,31 @@ __global__ void cuda_pack_shard_top2_confidence_from_partials_kernel(
             if (global_i == top1_global_idx)
                 continue;
             const float v = partial_vals[i];
-            if (v > second_val && v <= top1_val)
-                second_val = v;
+            if (v > local_second && v <= top1_val)
+                local_second = v;
         }
     }
-    pairs_output[2] = second_val;
-    pairs_output[3] = 0.0f;
+    for (int offset = warpSize >> 1; offset > 0; offset >>= 1)
+    {
+        const float other = __shfl_down_sync(0xFFFFFFFFu, local_second, offset);
+        if (other > local_second)
+            local_second = other;
+    }
+    const int warp_id = tid / warpSize;
+    const int lane_id = tid & (warpSize - 1);
+    if (lane_id == 0)
+        s_warp[warp_id] = local_second;
+    __syncthreads();
+    if (tid == 0)
+    {
+        const int nwarps = static_cast<int>(blockDim.x) / warpSize;
+        float second_val = -FLT_MAX;
+        for (int w = 0; w < nwarps; ++w)
+            if (s_warp[w] > second_val)
+                second_val = s_warp[w];
+        pairs_output[2] = second_val;
+        pairs_output[3] = 0.0f;
+    }
 }
 
 /**
@@ -2645,13 +2712,13 @@ extern "C"
             scan_count > 0 && indices_are_local != 0)
         {
             cuda_pack_shard_top2_from_ub_kernel<<<
-                dim3(1), dim3(512), 0, static_cast<cudaStream_t>(stream)>>>(
+                dim3(1), dim3(1024), 0, static_cast<cudaStream_t>(stream)>>>(
                 pairs_output, partial_vals, scan_count, vocab_offset);
         }
         else
         {
             cuda_pack_shard_top2_confidence_from_partials_kernel<<<
-                dim3(1), dim3(1), 0, static_cast<cudaStream_t>(stream)>>>(
+                dim3(1), dim3(256), 0, static_cast<cudaStream_t>(stream)>>>(
                 pairs_output, partial_vals, partial_idxs,
                 scan_count, vocab_offset, indices_are_local);
         }

@@ -1611,7 +1611,7 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 if (!apply_ffn_norm_loc &&
                     (inv.hc_up_weights.codebook_id == 19u) &&
-                    (lr_up >= 1) && (lr_up <= 8) &&
+                    (lr_up >= 1) && (lr_up <= 16) &&
                     (inv.low_rank == 320) && (inv.hidden == 2560) &&
                     (inv.hc_up_weights.n == 10240) && (inv.hc_up_weights.blocks_per_row == 10) &&
                     (num_ctas >= 80) &&
@@ -1623,7 +1623,8 @@ namespace llaminar2::cuda::grouped_verifier_hc_ffn
                         inv.hc_normalized_out, inv.hc_read_logits_out, inv.hc_mixed_out,
                         reinterpret_cast<int8_t *>(sb + inv.scratch_off[6]),
                         reinterpret_cast<float *>(sb + inv.scratch_off[7]),
-                        static_cast<unsigned>(cta_id));
+                        static_cast<unsigned>(cta_id),
+                        static_cast<unsigned>(num_ctas));
                     grid.sync();
                 }
                 else

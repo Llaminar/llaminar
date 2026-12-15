@@ -40,11 +40,44 @@
 #include "CPUNativeQuantisedPreparedFootprint.h"
 #include "backends/CPUExecutionGeometry.h"
 #include "kernels/common/MoEProjectionNumericalContract.h"
+#include "tensors/NativeQuantisedFormatInfo.h"
 #include "utils/CPUFeatures.h"
 #include "utils/DebugEnv.h"
 
 namespace llaminar2::cpu::native_quantised
 {
+    /**
+     * @brief Nibble decode family for packed NativeQuantised nibble codebooks.
+     */
+    enum class NibbleDecodeKind : uint8_t
+    {
+        LUT,
+        Q4_0_LINEAR,
+        Q4_1_IDENTITY,
+        Q2_0,
+    };
+
+    /**
+     * @brief Classify nibble decode math across CPU NativeQuantised kernels.
+     *
+     * Q4_0 and Q4_1-family payloads are linear nibble mappings, so SIMD paths
+     * can decode them with byte arithmetic instead of a lookup shuffle. IQ4
+     * formats keep the lookup-table path because their codebook is non-linear.
+     */
+    inline NibbleDecodeKind nibbleDecodeKind(uint8_t codebook_id) noexcept
+    {
+        switch (codebook_id)
+        {
+        case 0:
+            return NibbleDecodeKind::Q4_0_LINEAR;
+        case 5:
+            return NibbleDecodeKind::Q4_1_IDENTITY;
+        case kNativeQuantisedQ2_0Codebook:
+            return NibbleDecodeKind::Q2_0;
+        default:
+            return NibbleDecodeKind::LUT;
+        }
+    }
 
     /**
      * @brief Shape category for tile selection.
@@ -544,6 +577,18 @@ namespace llaminar2::cpu::native_quantised
      * @return Unchanged serial tile configuration including its ordered K tree.
      * @throws std::invalid_argument For incomplete geometry or unsupported arithmetic identity.
      */
+    /**
+     * @brief Decide whether a tile configuration splits K across partial buffers.
+     *
+     * `computeTileConfig()` uses both zero and one to describe a full-K
+     * launch, depending on which geometry probe produced the configuration.
+     * Keep this predicate as the sole interpretation across x86 and ARM64.
+     */
+    inline bool nativeQuantisedUsesKPartitions(int k_tiles) noexcept
+    {
+        return k_tiles > 1;
+    }
+
     inline NativeQuantisedTileConfig serialTileConfigForPreparedProjection(
         const NativeQuantisedPreparedFootprint &footprint, std::uint8_t codebook,
         CPUProjectionNumericalPolicy numerical_policy, int policy_n, int k,

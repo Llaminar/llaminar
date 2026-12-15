@@ -157,6 +157,7 @@ namespace
             info.k_blocks_per_tile = info.k_blocks;
         }
         const bool needs_lut = info.is_nibble && nibbleDecodeKind(packed.codebook_id) == NibbleDecodeKind::LUT;
+        (void)needs_lut;
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
         if (needs_lut)
             info.lut512 = build_decode_lut(packed.codebook_id);
