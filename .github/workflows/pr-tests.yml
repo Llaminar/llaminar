@@ -20,23 +20,27 @@ jobs:
       !github.event.pull_request.draft
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 2
       matrix:
         cpu_isa: [AVX2, AVX512]
         include:
           - cpu_isa: AVX2
-            runner: llaminar-xeon-host
+            runner: llaminar-develop-avx2
             pr_gpus: CUDA+ROCm
             check_name: Unit + hardware preflight (AVX2)
           - cpu_isa: AVX512
-            runner: llaminar-xeon-host
+            runner: llaminar-avx512
             pr_gpus: none
             check_name: Unit + host (AVX512)
     name: ${{ matrix.check_name }}
-    # Serialize PR GPU/CPU gates with release certification on the single Xeon host.
+    # Each ISA replaces its own obsolete work independently, while different
+    # PRs retain separate queues on their respective dedicated hosts.
     concurrency:
-      group: llaminar-xeon-gpu-gate
-      cancel-in-progress: false
+      group: llaminar-pr-${{ github.event.pull_request.number }}-${{ matrix.cpu_isa }}
+      cancel-in-progress: true
+    # Custom labels reach both the organization-scoped AVX2 runner (whose
+    # group restricts this workflow to master) and the repository's
+    # AVX512 runner, which has no default self-hosted/Linux/X64 labels.
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     steps:
@@ -60,7 +64,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
         with:
           version: v0.38.1
-          name: llaminar-ci
+          name: llaminar-master
           driver: docker-container
           # Reuse the named worker's layers and ccache mounts across jobs,
           # including source builds that fail before exporting an image.
@@ -80,7 +84,6 @@ jobs:
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
         run: |
           set -euo pipefail
-          unset LLAMINAR_DOCKER_BUILD_CACHE_ROOT
           export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"
           exec python3 scripts/ci/run_image_gate.py \
             --cpu-isa "$CPU_ISA" \
