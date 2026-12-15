@@ -77,13 +77,19 @@ class CodingCell:
     output: Path
     port: int = 19080
     opencode: str = '/usr/local/bin/opencode'
+    mtp_model: Path | None = None
+    env: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         """Reject stale discovery and invalid geometry before touching Docker."""
         if (not re.fullmatch(r'sha256:[0-9a-f]{64}', self.image)
                 or type(self.port) is not int or not 1 <= self.port <= 65535
-                or not self.model.is_absolute() or not self.output.is_absolute()):
+                or not self.model.is_absolute() or not self.output.is_absolute()
+                or (self.mtp_model is not None and not self.mtp_model.is_absolute())):
             raise ValueError('Coding cell requires an immutable image and absolute owned paths')
+        for key, value in self.env:
+            if not isinstance(key, str) or not key or '=' in key or not isinstance(value, str):
+                raise ValueError('Coding cell environment entries must be valid key/value strings')
         benchmark_profile(self.configuration)
         selection = automatic_selection_policy(self.configuration['e2e'])
         kinds = self.backends.split('+')
@@ -94,12 +100,27 @@ class CodingCell:
         readiness_timeout_seconds(self.configuration['e2e'])
         generation_policy(self.configuration)
 
+    def env_arguments(self) -> list[str]:
+        """Return explicit Docker --env flags declared by this cell."""
+        arguments: list[str] = []
+        for key, value in self.env:
+            arguments.extend(['--env', f'{key}={value}'])
+        return arguments
+
+    def model_mounts(self) -> list[tuple[Path, str, bool]]:
+        """Mount main weights and optional shared MTP predictor read-only."""
+        pairs = [(self.model.parent, '/model', True)]
+        if self.mtp_model is not None:
+            pairs.append((self.mtp_model.parent, '/mtp', True))
+        return pairs
+
     def server_arguments(self, context: int, *, dry_run: bool = False) -> list[str]:
         """Retain production intent verbatim and vary only PMA context demand."""
         if type(context) is not int or context <= OUTPUT_TOKENS:
             raise ValueError('Coding context must retain its full reasoning budget and prompt space')
+        mtp_args = ['--mtp-model', '/mtp/' + self.mtp_model.name] if self.mtp_model is not None else []
         return ['serve', *benchmark_profile(self.configuration)['args'],
-                '-m', '/model/' + self.model.name, '--context-length', str(context),
+                '-m', '/model/' + self.model.name, *mtp_args, '--context-length', str(context),
                 '--host', '127.0.0.1', '--port', str(self.port),
                 '--prefix-cache-ram-budget-mb', str(RAM_MIB),
                 '--prefix-cache-disk-budget-mb', str(DISK_MIB),
@@ -333,8 +354,8 @@ def admit_context(cell: CodingCell, name: str, devices: list[str], owners: Conta
     def probe(context: int) -> AdmissionOutcome:
         """Retain each independent native result and prove its exact container exited."""
         probe_name = name + '-admit-' + str(context)
-        launch = [*devices,
-                  *docker_paths.mounts([(cell.model.parent, '/model', True)]),
+        launch = [*devices, *cell.env_arguments(),
+                  *docker_paths.mounts(cell.model_mounts()),
                   cell.image, *cell.server_arguments(context, dry_run=True)]
         # Model/plan construction is not governed by a coding-turn deadline.
         result, state = run_retired(owners, probe_name, launch, log=cell.output / f'admit-{context}.log')
@@ -478,8 +499,8 @@ def run_app(cell: CodingCell) -> dict:
         devices = docker_paths.device_args(cell.image, cell.backends)
         admission = admit_context(cell, name, devices, owners)
         state['context_admission'] = admission
-        launch = [*devices,
-            *docker_paths.mounts([(cell.model.parent, '/model', True), (archive, '/prefix-cache', False),
+        launch = [*devices, *cell.env_arguments(),
+            *docker_paths.mounts([*cell.model_mounts(), (archive, '/prefix-cache', False),
                                  (perf_dir, '/perf', False)]),
             '--env', 'LLAMINAR_LOG_LEVEL=INFO', '--env', 'LLAMINAR_TRACE_GENERATED_TOKENS=1',
             '--env', 'LLAMINAR_PERF_STATS_JSON=/perf/perf.rank-{rank}.json',

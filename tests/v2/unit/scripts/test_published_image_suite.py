@@ -1245,25 +1245,22 @@ class PublishedImageSuiteTests(unittest.TestCase):
         import yaml
         workflow = yaml.load((ROOT / ".github/workflows/release-certification.yml").read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
+        self.assertIn("v*-rc.*", workflow["on"]["push"]["tags"])
         jobs = workflow["jobs"]
-        self.assertEqual(jobs["source"]["if"], "github.ref == 'refs/heads/master'")
-        self.assertEqual(jobs["preflight"]["needs"], ["source"])
-        self.assertEqual(jobs["benchmarks"]["needs"], ["source", "coding"])
-        for job, subcommand in (("preflight", "preflight"), ("benchmarks", "benchmarks")):
-            commands = [step["run"] for step in jobs[job]["steps"]
-                        if f"run_published_image_suite.py {subcommand} " in step.get("run", "")]
-            self.assertEqual(len(commands), 1)
-            tokens = shlex.split(commands[0].split("exec ", 1)[1].replace("\\\n", ""))
-            self.assertEqual(tokens.count("--qfn-source-admission"), 0)
-
-        self.assertEqual(jobs["preflight"]["concurrency"]["group"], "llaminar-xeon-gpu-gate")
-        self.assertEqual(jobs["benchmarks"]["concurrency"]["group"], "llaminar-xeon-gpu-gate")
+        self.assertEqual(jobs["certify"]["needs"], ["source"])
+        self.assertEqual(jobs["promote"]["needs"], ["source", "certify"])
+        self.assertEqual(jobs["documentation"]["needs"], ["promote"])
+        self.assertEqual(jobs["readme"]["needs"], ["source", "promote"])
+        self.assertEqual(jobs["certify"]["runs-on"], ["llaminar-xeon"])
+        self.assertEqual(jobs["certify"]["concurrency"]["group"], "llaminar-xeon-gpu-gate")
         text = (ROOT / ".github/workflows/release-certification.yml").read_text()
-        self.assertIn("--expected-source-revision \"$HEAD_SHA\"", text)
-        self.assertIn(":master-$HEAD_SHA", text)
+        self.assertIn("scripts/ci/release_source.py", text)
+        self.assertIn("scripts/ci/wait_for_master_image_gate.py", text)
+        self.assertIn("scripts/ci/run_rc_qfn_certification.py certify", text)
+        self.assertIn("scripts/ci/promote_rc_release.py", text)
+        self.assertIn("scripts/ci/publish_release_readme.py", text)
         self.assertNotIn(":develop", text)
-        self.assertIn("--preflight-bundle", text)
         self.assertNotIn("--publish", text)
 
     def test_wait_accepts_only_exact_successful_master_push(self):
@@ -1592,8 +1589,9 @@ class PublishedImageSuiteTests(unittest.TestCase):
         import yaml
         workflow = yaml.load((ROOT / ".github/workflows/release-certification.yml").read_text(),
                              Loader=yaml.BaseLoader)
-        self.assertEqual(workflow["run-name"],
-                         "release certification — ${{ inputs.revision || github.sha }}")
+        self.assertIn("rc release certification", workflow["run-name"])
+        self.assertIn("github.ref_name", workflow["run-name"])
+        self.assertIn("inputs.rc_tag", workflow["run-name"])
 
     def test_post_release_high_water_combines_both_isas_and_uses_skip_ci(self):
         pair = image_pair()
@@ -1712,7 +1710,9 @@ class PublishedImageSuiteTests(unittest.TestCase):
                                 text.index("actions/checkout@v6"))
                 self.assertIn("exec python3 scripts/ci/run_published_image_suite.py", text)
         cert = (ROOT / ".github/workflows/release-certification.yml").read_text()
-        self.assertEqual(cert.count("exec python3 scripts/ci/run_published_image_suite.py"), 4)
+        self.assertIn("exec python3 scripts/ci/run_rc_qfn_certification.py certify", cert)
+        self.assertIn('$RUNNER_TEMP/llaminar-rc-cert-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT', cert)
+        self.assertNotIn("--output parity-results/", cert)
 
     def test_metadata_companion_does_not_build_a_replacement_runtime(self):
         from types import SimpleNamespace

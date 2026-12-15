@@ -10,6 +10,7 @@ on:
     tags:
       - 'v*'
       - '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].*'
+      - '!*-rc.*'
   workflow_dispatch:
     inputs:
       master_sha:
@@ -36,9 +37,9 @@ jobs:
     if: >-
       ${{
         (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') ||
-        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-rc.'))
       }}
-    runs-on: [llaminar-xeon-host]
+    runs-on: [llaminar-xeon]
     timeout-minutes: 90
     concurrency:
       group: llaminar-xeon-gpu-gate

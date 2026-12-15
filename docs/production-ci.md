@@ -5,11 +5,14 @@ Llaminar uses **trunk-based development on `master`**. Feature PRs targeting
 production preflight on AVX2; every push to `master` builds and publishes
 build-only AVX512, AVX2, and ARM64 runtime images (`master`, `master-avx2`,
 `master-arm64`, and source-SHA tags). Full release certification
-(`.github/workflows/release-certification.yml`) qualifies a pinned published
-`master` image pair through complete preflight, numerical panels, six five-phase
-OpenCode sessions and benchmarks on the Xeon runner. Only a vetted release tag
-(`v*` or `YYYY-MM-DD.N`) on a certified `master` commit publishes a GitHub
-release and its retained evidence.
+(`.github/workflows/release-certification.yml`) is triggered automatically by
+pushing an RC tag (`YYYY-MM-DD.N-rc.M` or `vX.Y.Z-rc.M`) on a protected `master`
+commit. It qualifies the already-published immutable GHCR `AVX512` runtime image
+in parallel across `4xMI50` (`UD-Q4_K_XL`, ROCm TP=4) and `2xRTX 3090`
+(`UD-IQ1_M`, CUDA TP=2) on `llaminar-xeon` for full-vocabulary PyTorch/HF
+KLD panels, production benchmarks, and 5-phase OpenCode stress, then tags all
+three vetted GHCR images (`<tag>`, `<tag>-avx2`, `<tag>-arm64`), publishes the
+full GitHub release (`<tag>`), deploys public docs, and untags the RC.
 
 The shared [Llaminar testing workflow](../.agents/llaminar-testing/SKILL.md)
 routes these gates and focused diagnostics. The standalone
@@ -80,14 +83,20 @@ It shares the canonical CUDA/NCCL installer and serves on DGX Spark with
 the NVIDIA Container Toolkit. GPU execution requires a separate hardware
 qualification. The pinned ROCm SDK remains on the x86-64 images.
 
-Separate self-hosted runners build AVX2 and AVX512 full-backend
-`model-free` test images in parallel. Each image executes complete device-free
-`Unit` plus the
-production-preflight `host` lane. The canonical production scheduler owns
-host selection. That container receives no GPU devices or model mounts.
-AVX2 then runs the complete hardware-qualified production preflight inventory
-in a separate container exposing both GPUs. This includes the CUDA, ROCm and
-exclusive lanes, mixed vendors and multi-rank fixtures. Maximum-context
+GitHub-hosted `ubuntu-24.04` runners fan out `Integration+Release` object
+compilation across parallel shards (`cuda:4, rocm:3, cpp:4`) for both `AVX2`
+and `AVX512` and assemble/stage digest-pinned `model-free` `test-runner` images
+to GHCR (with zero local compilation on any test runner). From those staged
+images, four parallel `ubuntu-24.04` runners execute disjoint shards of the
+device-free `AVX2` `Unit` plus production-preflight `host` lane (with no GPU
+devices or model mounts), while `llaminar-develop-avx2` pulls the staged `AVX2`
+image for parallel single-vendor `CUDA || ROCm` hardware preflight followed by
+the `exclusive`/mixed-vendor lane, and pulls the staged `AVX512` image for
+complete native `AVX512` `Unit + host` verification (using its Tiger Lake
+AVX512-VNNI host CPU). A cloud aggregator then verifies exact disjoint
+completeness across all four `AVX2` host shards and the GPU preflight lanes
+against the identical immutable `test-runner` image digest and emits the
+required `PR / Unit + hardware preflight (AVX2)` check. Maximum-context
 allocation is priced independently for dense and MoE models with MTP on and
 off. The shared runner uses observed free bytes on the original GPU. Dedicated
 production preflight uses its total capacity and requires capable cards to be
@@ -560,15 +569,12 @@ untouched for manual retirement, but no live runner consumes it.
 
 ```mermaid
 flowchart TD
-    D[Protected master commit and published AVX512/AVX2 pair] --> S[Pinned release source admission]
-    S --> P[Complete Unit and production preflight on both ISAs]
-    P --> A[Six blessed numerical panels on both ISAs]
-    A --> O[Six five-phase OpenCode sessions on AVX512]
-    O --> B[Benchmark gates on both ISAs]
-    B --> E[Independent release eligibility certificate]
-    E --> T[Vetted release tag on certified master commit]
-    T --> R[GitHub release: same image digests and retained evidence]
-    R --> H[Upward-only high-water evidence fast-forward on master]
+    D[Protected master commit + published AVX512/AVX2/ARM64 triad] --> RC[Push RC tag: YYYY-MM-DD.N-rc.M or vX.Y.Z-rc.M]
+    RC --> S[Admit protected master commit & wait for CI image publication]
+    S --> C[Parallel Xeon certification: 4xMI50 UD-Q4_K_XL || 2xRTX 3090 UD-IQ1_M]
+    C --> G1[Per-lane: PyTorch/HF KLD + Benchmark + 5-phase OpenCode]
+    G1 --> P[Promote vetted AVX512/AVX2/ARM64 GHCR tags, publish full release, untag RC]
+    P --> DOC[Publish public release documentation and certificates]
 ```
 
 ## Release certification and tagged releases
@@ -576,124 +582,56 @@ flowchart TD
 Llaminar releases directly from **vetted commits on `master`**. There is no
 `develop` branch and no `rc/*` staging branch chain.
 
-Upon explicit direction to release, wait for both source-pinned `master` images
-before starting certification. Documentation/CI maintenance may have used
-`[skip ci]`; in that case run
-`gh workflow run ci.yml --ref master --repo Llaminar/llaminar` and wait for
-publication first.
+Upon explicit direction to release, tag a protected `master` commit as an RC
+(`YYYY-MM-DD.N-rc.M` or `vX.Y.Z-rc.M`) and push the tag. If documentation/CI
+maintenance skipped `ci.yml` on that commit, run
+`gh workflow run ci.yml --ref master --repo Llaminar/llaminar` first.
 
-`release_source.py` pins the target `master` commit (by default `HEAD` of
-`master`, or an explicitly supplied `revision` input), verifies its ancestry in
-protected `master`, and writes an immutable `release-source.json` receipt.
-`master` may advance while certification runs; `wait_for_master_image_gate.py --allow-ancestor`
-accepts only successful publication of the pinned source commit on the canonical
-`ci.yml` workflow. Mutable branch tags and manual diagnostic phase runs cannot
-satisfy release certification.
+Pushing an RC tag triggers `.github/workflows/release-certification.yml`
+(`release.yml` explicitly ignores `*-rc.*` tags):
 
-Dispatching `.github/workflows/release-certification.yml` on `master` runs these
-dependent phases:
+1. **Source admission & image gate (`source`)** runs `release_source.py` to
+   verify protected `master` ancestry and `wait_for_master_image_gate.py --allow-ancestor`
+   to wait for exact `ci.yml` publication of the commit's `AVX512`, `AVX2`, and
+   `ARM64` GHCR images.
+2. **Parallel QFN Xeon certification (`certify`)** runs `run_rc_qfn_certification.py certify`
+   on `llaminar-xeon` (serialized via `llaminar-xeon-gpu-gate`) against the
+   exact immutable `AVX512` GHCR digest while authenticating all three published
+   image manifests (`images.json`). Two parallel worker threads exercise disjoint
+   hardware simultaneously:
+   - **`4xmi50` (NUMA 1, ROCm TP=4, `ROCR_VISIBLE_DEVICES=1,2,3,4`, port 19080)**:
+     `Qwen3.8-Flash-Next-UD-Q4_K_XL` (+ shared Q8_0 MTP predictor)
+   - **`2x3090` (NUMA 0, CUDA TP=2, port 19081)**:
+     `Qwen3.8-Flash-Next-UD-IQ1_M` (+ shared Q8_0 MTP predictor, `--kv-cache-precision q8_1`)
+   Each lane runs three gates sequentially on its dedicated GPUs:
+   - Full-vocabulary FP64 **KLD report** against independent CPU/FP32 PyTorch/HF
+     frozen-history references (`qfn_accuracy_prompts.json`, persisted in
+     `/var/cache/llaminar/ccache/release-kld-references/`) via the sealed
+     `/usr/local/bin/llaminar_model_kld_canary` binary inside the published runtime
+     image, including byte-identical request-reset proof.
+   - Production **Benchmark** (`llaminar2 benchmark`).
+   - **5-phase OpenCode stress** (`opencode_cell_runtime.run_app()`) inside an
+     isolated `suite-driver` container.
+   Only when both lanes pass all three gates is `rc-certificate.json` sealed.
+3. **Auto-promotion & RC untagging (`promote`)** runs `promote_rc_release.py`
+   on `ubuntu-24.04`: it cryptographically revalidates `rc-certificate.json`,
+   `release-source.json`, `images.json`, all six lane reports, and KLD CSV SHA-256s;
+   aliases all three vetted GHCR images (`<tag>`, `<tag>-avx2`, `<tag>-arm64`)
+   without rebuilding (`docker buildx imagetools create --prefer-index=false`);
+   creates and publishes the full GitHub release + final git tag (`<tag>`) with
+   all 15 proof assets attached; and deletes `refs/tags/<rc_tag>` only after the
+   full release and image tags are live.
+4. **Documentation (`documentation`)** runs `docs.yml` (`build_public_docs.py`)
+   to publish the release archive and certificates to GitHub Pages.
+5. **README update (`readme`)** runs `publish_release_readme.py` using the
+   dedicated `llaminar-release-evidence` deploy key to fast-forward `master`
+   with a `[skip ci]` commit updating the `<!-- latest-release:begin -->` ...
+   `<!-- latest-release:end -->` section of `README.md` with the new release
+   tag, all three Docker image tags (`<tag>`, `<tag>-avx2`, `<tag>-arm64`), and
+   certified parallel QFN metrics.
 
-1. **Source admission** pins the `master` commit and exact published image source.
-2. **Production preflight** runs complete Unit and `ProductionTestPreflight`
-   in full-matrix source/ISA-bound test companions on AVX512 and AVX2.
-3. **PyTorch numerical panels** run the six blessed configurations' canonical
-   MTP-off controls on both images. Real-source admission and every native
-   full-stage, capture, precision and prefix/reset obligation remain active.
-4. **OpenCode stress** runs exactly six sessions, one five-phase AVX512 session
-   per blessed configuration, then independently replays their aggregate proof.
-5. **Benchmarks** consume the completed preflight, numerical and OpenCode proof.
-   Both ISA lanes finish and report prefill/decode numbers and red/amber/green
-   comparisons. Any red phase fails the gate.
-6. **Release eligibility** (`certify_release.py`) independently revalidates every
-   phase artifact, source/image identity and complete coverage. Missing or
-   skipped prerequisites cannot become an eligible release.
-
-The entire blessed scope is **dense Qwen3.8 and QFN**, each on **4×ROCm TP,
-2×CUDA TP, and 2×CUDA+4×ROCm+CPU TP-over-PP**. There are no additional blessed
-cells. `ModelParityReleaseTopologies.h` owns those three topology requests;
-the model definitions select their exact native policies. QFN uses MTP off and
-RAM ngram storage; dense Qwen3.8 serves with dynamic MTP. Numerical panels use
-the matching serial controls. Broader model/storage/placement matrices retain
-numerical diagnostic registration without release eligibility.
-
-The certification workflow launches no standalone HTTP, needle, token-regression or
-cross-host suite and requires no HTTP pass receipt. The six OpenCode sessions
-exercise the actual HTTP/native serving lifecycle. Model-free production
-preflight remains complete; it is not narrowed to these six real-model cells.
-
-All certification workflow jobs run on `llaminar-xeon-host`, including metadata
-admission and final aggregation; they never select the AVX2/AVX512 PR runners.
-All certification jobs share the `llaminar-xeon-gpu-gate` queue so metadata
-checkouts cannot race running production work.
-The `master` ruleset requires the three PR checks (`AVX2`, `AVX512`, `ARM64`),
-strict up-to-date branch semantics, squash-only merges, and deletion/force-push
-guards. `apply_master_ruleset.py` projects those requirements and maintains the
-sole-owner approval ruleset without changing approver membership or exceptions.
-The general GitHub Actions app receives no bypass.
-
-`release_accuracy_panels.py` reuses the canonical parity inventory and its
-registered CPU/FP32 PyTorch reference implementations. It reads the original
-GGUF, including its quantization, and uses the existing cached incremental
-reference forward. `release_accuracy_prompts.json` owns the multi-prompt text,
-continuation counts and both sides of the 128/512-token boundaries. Each model's
-original tokenizer freezes the exact prompt IDs and D+1 teacher history before
-native execution. The candidate never supplies replacement greedy tokens.
-Reference packs persist locally in a sibling of the staged models under the
-existing cache-owner lease;
-reference code, Torch version and every GGUF split's stat identity key reuse.
-No model payload is hashed for cache identity, and no corpus submodule is
-initialized by this panel gate.
-
-The shared `AccuracyPanelHistory` adapter changes only request inputs and the
-matching full-stage reference location. Existing model, topology, precision,
-capture, stage, movement and prefix/reset gates remain active. The complete
-vocabulary's original FP32 observations are scored in FP64 by
-`full_vocabulary_metrics.py`. CSVs retain every row identity and phase. Summaries
-give every prompt equal weight and separate model, topology, context group,
-prefill/decode phase and decode offset; they report mean KL in nats, top-1
-agreement and top-5 overlap. Initial absolute acceptance retains each canonical
-model's native numerical limits and is explicitly uncalibrated. It does not
-claim an approved paired baseline or coverage of unselected topologies.
-Missing, duplicated, reordered, trimmed or nonfinite observations fail.
-Original full-stage CSVs and reference metadata accompany the compact panel
-proof; large reference tensors and raw candidate logits remain local.
-
-OpenCode retains its existing PMA-admitted maximum context, full reasoning and
-output budget, cache contracts and absence of generation/session deadlines.
-All five phases, native response/call coverage, engine/protocol checks, captured
-runtime policies, continuous driver/resource observations and process/cache
-retirement must pass. Model-authored app quality is reported independently;
-unique tool errors remain strictly below 5%. Cancellation is a failed cell.
-The final coding aggregate requires every selected AVX512 cell, with matrix
-fail-fast disabled and no missing, duplicate or stale per-cell proof.
-
-After a `master` commit passes `release-certification.yml`, pushing a release
-tag (`v*` or `YYYY-MM-DD.N`) on that certified commit starts
-`.github/workflows/release.yml` (explicit `workflow_dispatch` on `master` is
-also supported). The publisher verifies that the target commit is on `master`,
-locates its successful `release-certification.yml` run, replays its source
-admission and all phase evidence, and requires the tagged commit's tree to equal
-the tested image source tree.
-It also compares the certification run's saved eligibility certificate with its
-independently recomputed certificate before changing registry or release state.
-
-The publisher creates a GitHub release (`v*` or `YYYY-MM-DD.N`) and attaches:
-
-- Test-run identity/link, release source receipt (`release-source.json`), final
-  eligibility certificate (`release-certificate.json`), image pair, matrix and
-  complete prerequisite receipts.
-- `accuracy-rows-<isa>.csv` and `accuracy-summary-<isa>.csv`, numerical JSON,
-  and compact full-stage parity/reference evidence archives for both ISAs.
-- Complete benchmark JSON, result numbers and SVG chart,
-  and the full `opencode.json` stress proof.
-
-Those attachments persist on the GitHub release page; the certification workflow
-artifacts retain 90 days of diagnostic evidence before publication. The publisher
-promotes the same tested image digests to release tags (`<tag>`, `<tag>-avx2`),
-full master-SHA tags, and `master` / `master-avx2`. No image is rebuilt at
-release time. The first release has bootstrap notes; later notes list commits
-since the prior release and link directly to the test, accuracy, stress and
-benchmark evidence.
+For manual legacy release promotion on a non-RC tag, `.github/workflows/release.yml`
+remains available for explicit vetted tags (`v*` or `YYYY-MM-DD.N`, excluding `*-rc.*`).
 
 Only after release publication does the dedicated release-evidence deploy key
 publish upward-only high-water marks, benchmark result/chart and the README

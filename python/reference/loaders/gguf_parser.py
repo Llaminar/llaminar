@@ -76,6 +76,7 @@ class GGUFTensorType(IntEnum):
     IQ1_M = 29
     BF16 = 30
     MXFP4 = 39
+    Q2_0 = 42
 
 
 class GGUFTensorInfo:
@@ -526,7 +527,7 @@ class GGUFParser:
             n_blocks = (n_elements + block_size - 1) // block_size
             return n_blocks * 17
         elif tensor_type in (GGUFTensorType.Q4_0, GGUFTensorType.IQ4_NL):
-            # Both native formats store 32 elements in 18 bytes; arithmetic differs.
+            # Both native formats store32 elements in18 bytes; arithmetic differs.
             block_size = 32
             n_blocks = (n_elements + block_size - 1) // block_size
             return n_blocks * 18
@@ -602,6 +603,27 @@ class GGUFParser:
             rows = n_elements // cols if cols else 0
             n_blocks = rows * ((cols + block_size - 1) // block_size)
             return n_blocks * 136
+        elif tensor_type == GGUFTensorType.IQ2_XXS:
+            # IQ2_XXS: 256 elements per row super-block, 66 bytes per block.
+            block_size = 256
+            cols = tensor_info.shape[-1] if tensor_info.shape else n_elements
+            rows = n_elements // cols if cols else 0
+            n_blocks = rows * ((cols + block_size - 1) // block_size)
+            return n_blocks * 66
+        elif tensor_type == GGUFTensorType.IQ2_XS:
+            # IQ2_XS: 256 elements per row super-block, 74 bytes per block.
+            block_size = 256
+            cols = tensor_info.shape[-1] if tensor_info.shape else n_elements
+            rows = n_elements // cols if cols else 0
+            n_blocks = rows * ((cols + block_size - 1) // block_size)
+            return n_blocks * 74
+        elif tensor_type == GGUFTensorType.Q2_0:
+            # Q2_0: 64 elements per row block, 18 bytes per block (2B FP16 scale + 16B 2-bit codes).
+            block_size = 64
+            cols = tensor_info.shape[-1] if tensor_info.shape else n_elements
+            rows = n_elements // cols if cols else 0
+            n_blocks = rows * ((cols + block_size - 1) // block_size)
+            return n_blocks * 18
         else:
             raise ValueError(f"Unsupported exact GGUF tensor payload extent: {tensor_type!r}")
     

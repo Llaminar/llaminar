@@ -884,9 +884,8 @@ public:
                    qfnCanonicalConfigurationIntent(config).at("prefill_max_bucket_size") == 512 && config.max_seq_len > 0,
                    "QFN observer requires MTP/prefix off, FP32 activation, FP16 KV and M512");
         requireQFN(source.at("shards").is_array() &&
-                   (auto_gpu_pp ? (!source.at("shards").empty() && source.at("shards").size() <= 16)
-                                : source.at("shards").size() == 4),
-                   "QFN observer needs all four original source descriptors");
+                   !source.at("shards").empty() && source.at("shards").size() <= 16,
+                   "QFN observer requires between 1 and 16 original source descriptors");
         std::set<std::string> source_names;
         const auto validate_descriptor = [&](const nlohmann::json &descriptor) {
             requireQFN(descriptor.at("name").is_string() && !descriptor.at("name").get<std::string>().empty() &&

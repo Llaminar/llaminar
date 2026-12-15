@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1.6
+# CPU-only PyTorch + HuggingFace reference container for independent frozen-history
+# KLD reference pack generation on a reference cache miss.
+#
+# Never substitutes for or modifies a shipping runtime image. Repository sources
+# (python/reference, scripts/ci, src/v2/tensors/IQQuantTables.h) and models are
+# bind-mounted read-only at runtime so this dependency image stays cached across
+# source commits on the Xeon runner.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      git \
+      numactl \
+      python3 \
+      python3-pip \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3 -m pip install --no-cache-dir --break-system-packages \
+      --extra-index-url https://download.pytorch.org/whl/cpu \
+      "torch>=2.6.0" \
+      "numpy>=1.24.0" \
+      "safetensors>=0.4.0" \
+      "accelerate>=0.34.0" \
+      "sentencepiece>=0.2.0" \
+      "tokenizers>=0.19.0" \
+      "huggingface-hub>=0.24.0" \
+      "transformers @ git+https://github.com/dbsanfte/transformers.git@qwen35-gguf-fixes"
+
+LABEL org.llaminar.image_role="pytorch-reference"
+ENTRYPOINT []

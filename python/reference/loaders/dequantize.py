@@ -785,6 +785,56 @@ def _load_ksigns_iq2xs() -> np.ndarray:
 
 
 @lru_cache(maxsize=1)
+def _load_iq2xxs_grid() -> np.ndarray:
+    """Load the IQ2_XXS grid table from the C++ source of truth."""
+    header_path = Path(__file__).resolve().parents[3] / "src" / "v2" / "tensors" / "IQQuantTables.h"
+    try:
+        table_source = header_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"Unable to load IQ2_XXS grid table from {header_path}") from exc
+
+    match = re.search(
+        r"static\s+constexpr\s+uint64_t\s+iq2xxs_grid\s*\[\s*256\s*\]\s*=\s*\{(?P<body>.*?)\};",
+        table_source,
+        flags=re.DOTALL,
+    )
+    if match is None:
+        raise RuntimeError(f"Unable to find iq2xxs_grid[256] in {header_path}")
+
+    body = re.sub(r"/\*.*?\*/|//[^\n]*", "", match.group("body"), flags=re.DOTALL)
+    values = [int(value, 16) for value in re.findall(r"0x[0-9a-fA-F]+", body)]
+    if len(values) != 256:
+        raise RuntimeError(f"Expected 256 IQ2_XXS grid entries, found {len(values)} in {header_path}")
+
+    return np.array(values, dtype="<u8").view(np.uint8).reshape(256, 8).astype(np.float32)
+
+
+@lru_cache(maxsize=1)
+def _load_iq2xs_grid() -> np.ndarray:
+    """Load the IQ2_XS grid table from the C++ source of truth."""
+    header_path = Path(__file__).resolve().parents[3] / "src" / "v2" / "tensors" / "IQQuantTables.h"
+    try:
+        table_source = header_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"Unable to load IQ2_XS grid table from {header_path}") from exc
+
+    match = re.search(
+        r"static\s+constexpr\s+uint64_t\s+iq2xs_grid\s*\[\s*512\s*\]\s*=\s*\{(?P<body>.*?)\};",
+        table_source,
+        flags=re.DOTALL,
+    )
+    if match is None:
+        raise RuntimeError(f"Unable to find iq2xs_grid[512] in {header_path}")
+
+    body = re.sub(r"/\*.*?\*/|//[^\n]*", "", match.group("body"), flags=re.DOTALL)
+    values = [int(value, 16) for value in re.findall(r"0x[0-9a-fA-F]+", body)]
+    if len(values) != 512:
+        raise RuntimeError(f"Expected 512 IQ2_XS grid entries, found {len(values)} in {header_path}")
+
+    return np.array(values, dtype="<u8").view(np.uint8).reshape(512, 8).astype(np.float32)
+
+
+@lru_cache(maxsize=1)
 def _load_iq2s_grid() -> np.ndarray:
     """Load the IQ2_S grid table from the C++ source of truth."""
     header_path = Path(__file__).resolve().parents[3] / "src" / "v2" / "tensors" / "IQQuantTables.h"
@@ -928,6 +978,98 @@ def dequantize_q2_k(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
     return _copy_rowwise_superblocks(
         decoded_blocks, shape, cols, rows, blocks_per_row,
         expected_blocks, full_blocks, QK_K, n_elements)
+
+
+def dequantize_iq2_xxs(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
+    """Dequantize IQ2_XXS row-wise super-blocks to FP32 matching IQ2_XXSTensor::decodeBlockScalar."""
+    QK_K = 256
+    BLOCK_BYTES = 66
+    n_elements, cols, rows, blocks_per_row, expected_blocks, full_blocks, blocks = _rowwise_block_view(
+        data, shape, QK_K, BLOCK_BYTES)
+    if full_blocks == 0:
+        return np.zeros(n_elements, dtype=np.float32)
+
+    d = np.ascontiguousarray(blocks[:, 0:2]).view(np.float16).reshape(full_blocks).astype(np.float32)
+    qs = blocks[:, 2:66]
+    grid = _load_iq2xxs_grid()
+    ksigns = _load_ksigns_iq2xs()
+    decoded_blocks = np.empty((full_blocks, QK_K), dtype=np.float32)
+
+    for sub_block in range(8):
+        chunk = qs[:, sub_block * 8:sub_block * 8 + 8]
+        aux0 = chunk[:, 0:4]
+        aux1 = np.ascontiguousarray(chunk[:, 4:8]).view("<u4").reshape(full_blocks)
+        db = d * (0.5 + (aux1 >> 28).astype(np.float32)) * 0.25
+        out = sub_block * 32
+        for group in range(4):
+            grid_idx = aux0[:, group]
+            sign_byte = ksigns[(aux1 >> (7 * group)) & 127]
+            sign = np.where((sign_byte[:, np.newaxis] & _IQ_SIGN_MASKS) != 0, -1.0, 1.0).astype(np.float32)
+            decoded_blocks[:, out + group * 8:out + group * 8 + 8] = (
+                db[:, np.newaxis] * grid[grid_idx] * sign)
+
+    return _copy_rowwise_superblocks(
+        decoded_blocks, shape, cols, rows, blocks_per_row,
+        expected_blocks, full_blocks, QK_K, n_elements)
+
+
+def dequantize_iq2_xs(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
+    """Dequantize IQ2_XS row-wise super-blocks to FP32 matching IQ2_XSTensor::decodeBlockScalar."""
+    QK_K = 256
+    BLOCK_BYTES = 74
+    n_elements, cols, rows, blocks_per_row, expected_blocks, full_blocks, blocks = _rowwise_block_view(
+        data, shape, QK_K, BLOCK_BYTES)
+    if full_blocks == 0:
+        return np.zeros(n_elements, dtype=np.float32)
+
+    d = np.ascontiguousarray(blocks[:, 0:2]).view(np.float16).reshape(full_blocks).astype(np.float32)
+    qs = np.ascontiguousarray(blocks[:, 2:66]).view("<u2").reshape(full_blocks, 32)
+    scales = blocks[:, 66:74]
+    grid = _load_iq2xs_grid()
+    ksigns = _load_ksigns_iq2xs()
+    decoded_blocks = np.empty((full_blocks, QK_K), dtype=np.float32)
+
+    for sub_block in range(8):
+        scale_byte = scales[:, sub_block]
+        db = [
+            d * (0.5 + (scale_byte & 0x0F).astype(np.float32)) * 0.25,
+            d * (0.5 + (scale_byte >> 4).astype(np.float32)) * 0.25,
+        ]
+        out = sub_block * 32
+        for group in range(4):
+            q16 = qs[:, sub_block * 4 + group]
+            grid_idx = q16 & 511
+            sign_byte = ksigns[q16 >> 9]
+            sign = np.where((sign_byte[:, np.newaxis] & _IQ_SIGN_MASKS) != 0, -1.0, 1.0).astype(np.float32)
+            decoded_blocks[:, out + group * 8:out + group * 8 + 8] = (
+                db[group // 2][:, np.newaxis] * grid[grid_idx] * sign)
+
+    return _copy_rowwise_superblocks(
+        decoded_blocks, shape, cols, rows, blocks_per_row,
+        expected_blocks, full_blocks, QK_K, n_elements)
+
+
+def dequantize_q2_0(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
+    """Dequantize Q2_0 row-wise blocks to FP32 matching Q2_0Tensor::decodeBlockScalar."""
+    BLOCK_SIZE = 64
+    BLOCK_BYTES = 18
+    n_elements, cols, rows, blocks_per_row, expected_blocks, full_blocks, blocks = _rowwise_block_view(
+        data, shape, BLOCK_SIZE, BLOCK_BYTES)
+    if full_blocks == 0:
+        return np.zeros(n_elements, dtype=np.float32)
+
+    scales = np.ascontiguousarray(blocks[:, 0:2]).view(np.float16).reshape(full_blocks).astype(np.float32)
+    qs = blocks[:, 2:18]
+    unpacked = np.empty((full_blocks, 64), dtype=np.int16)
+    unpacked[:, 0::4] = (qs & 0x03).astype(np.int16) - 1
+    unpacked[:, 1::4] = ((qs >> 2) & 0x03).astype(np.int16) - 1
+    unpacked[:, 2::4] = ((qs >> 4) & 0x03).astype(np.int16) - 1
+    unpacked[:, 3::4] = ((qs >> 6) & 0x03).astype(np.int16) - 1
+    decoded_blocks = unpacked.astype(np.float32) * scales[:, np.newaxis]
+
+    return _copy_rowwise_superblocks(
+        decoded_blocks, shape, cols, rows, blocks_per_row,
+        expected_blocks, full_blocks, BLOCK_SIZE, n_elements)
 
 
 def dequantize_iq2_s(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
@@ -1313,8 +1455,14 @@ def dequantize(data: bytes, tensor_type: GGUFTensorType, shape: Tuple[int, ...])
         result = dequantize_q5_k(data, n_elements)
     elif tensor_type == GGUFTensorType.Q4_K:
         result = dequantize_q4_k(data, n_elements)
+    elif tensor_type == GGUFTensorType.IQ2_XXS:
+        result = dequantize_iq2_xxs(data, shape)
+    elif tensor_type == GGUFTensorType.IQ2_XS:
+        result = dequantize_iq2_xs(data, shape)
     elif tensor_type == GGUFTensorType.IQ2_S:
         result = dequantize_iq2_s(data, shape)
+    elif tensor_type == GGUFTensorType.Q2_0:
+        result = dequantize_q2_0(data, shape)
     elif tensor_type == GGUFTensorType.IQ3_S:
         result = dequantize_iq3_s(data, shape)
     elif tensor_type == GGUFTensorType.IQ3_XXS:
@@ -1406,11 +1554,29 @@ def get_quantization_info(tensor_type: GGUFTensorType) -> dict:
             'bits_per_weight': 2.625,  # (84*8)/256
             'name': 'Q2_K (2-bit K-quantization)',
         },
+        GGUFTensorType.IQ2_XXS: {
+            'block_size': 256,
+            'block_bytes': 66,
+            'bits_per_weight': 2.0625,  # (66*8)/256
+            'name': 'IQ2_XXS (2-bit extra-extra-small importance quantization)',
+        },
+        GGUFTensorType.IQ2_XS: {
+            'block_size': 256,
+            'block_bytes': 74,
+            'bits_per_weight': 2.3125,  # (74*8)/256
+            'name': 'IQ2_XS (2-bit extra-small importance quantization)',
+        },
         GGUFTensorType.IQ2_S: {
             'block_size': 256,
             'block_bytes': 82,
             'bits_per_weight': 2.5625,  # (82*8)/256
             'name': 'IQ2_S (2-bit small importance quantization)',
+        },
+        GGUFTensorType.Q2_0: {
+            'block_size': 64,
+            'block_bytes': 18,
+            'bits_per_weight': 2.25,  # (18*8)/64
+            'name': 'Q2_0 (2-bit ternary-offset symmetric)',
         },
         GGUFTensorType.IQ3_S: {
             'block_size': 256,

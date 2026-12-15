@@ -7,8 +7,11 @@
 ARG RUNTIME_IMAGE
 FROM ${RUNTIME_IMAGE} AS opencode-builder
 USER root
+# Install Ubuntu's pinned nodejs + node-gyp alongside build-essential so Bun
+# never fetches an unpinned `bunx node-gyp@latest` (node-gyp >=13 pulls tar@7
+# whose Web Streams path fails under pinned Bun 1.3.14).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates build-essential python3 git patch pkg-config \
+ && apt-get install -y --no-install-recommends ca-certificates build-essential python3 git patch pkg-config nodejs node-gyp \
  && rm -rf /var/lib/apt/lists/*
 COPY scripts/ci/install_opencode_client.py /tmp/install_opencode_client.py
 COPY scripts/ci/opencode-client/ /tmp/opencode-client/

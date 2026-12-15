@@ -1210,4 +1210,72 @@ TEST(ModelKLDQFNContract, AutoGPUPipelineIntentAndSurfaceContract)
     add("segmented_plan_segments", "CUDA:0", "decode");
     EXPECT_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::AutoGPUPipeline, {"CUDA:0", "CUDA:1"}), std::invalid_argument);
 }
+
+/** @test Multi-shard QFN quants (e.g. 3-shard UD-IQ1_M) are admitted while 0 or >16 shards reject. */
+TEST(ModelKLDQFNContract, MultiShardSourceInventoryAcceptsOneThroughSixteenShards)
+{
+    auto config = OrchestrationConfig::defaults();
+    config.model_path = "/synthetic/qfn-iq1m-00001-of-00003.gguf";
+    config.device_for_this_rank = GlobalDeviceAddress::cpu(0);
+    config.mtp_activation_policy = MTPActivationPolicy::Disabled;
+    config.mtp.enabled = false;
+    config.prefix_cache.enabled = false;
+    config.activation_precision = "fp32";
+    config.kv_cache_precision = "fp16";
+    config.prefill_max_bucket_size = 512;
+    config.max_seq_len = 4096;
+    const auto document = nlohmann::json::parse(serializeOrchestrationConfig(config));
+    auto makeWorkload = [&](int shardCount) {
+        nlohmann::json shards = nlohmann::json::array();
+        for (int i = 0; i < shardCount; ++i)
+        {
+            shards.push_back({{"name", "part" + std::to_string(i)},
+                              {"path", "/synthetic/part" + std::to_string(i)},
+                              {"bytes", 1},
+                              {"object_identity", "synthetic-not-original-source"}});
+        }
+        return nlohmann::json{
+            {"schema", "llaminar.model-kld-workload.v2"},
+            {"topology_id", "cpu"},
+            {"corpus", {
+                {"schema", "llaminar.model-kld-corpus.v2"},
+                {"metric", "full_vocabulary_fp32_kl_reference_candidate_temperature1_v1"},
+                {"temperature", 1.0},
+                {"vocabulary", 248320},
+                {"source", {
+                    {"architecture", "qwen4exp"},
+                    {"main_layers", 48},
+                    {"expert_count", 512},
+                    {"vocabulary", 248320},
+                    {"reference_arithmetic", "cpu_fp32"},
+                    {"reference_execution", "incremental_cached"},
+                    {"tokenizer_revision", "synthetic-tokenizer-metadata"},
+                    {"shards", shards},
+                }},
+                {"histories", nlohmann::json::array({{
+                    {"id", "first"}, {"context_group", "short"}, {"prompt", "synthetic"},
+                    {"prompt_ids", {1, 2}}, {"continuation_ids", {3, 4, 5}}, {"decode_rows", 2},
+                    {"reference_directory", "/synthetic/reference"}, {"reference_scope", "full_stages"},
+                }})},
+                {"topologies", nlohmann::json::array({{
+                    {"id", "cpu"}, {"backend", "CPU"}, {"canonical_cell", "synthetic"},
+                    {"expected_config", document}, {"runtime_config_digest", qfnMetadataDigest(document)},
+                    {"arithmetic", {
+                        {"gdn_projection", "fp16_moe_alpha_beta"}, {"moe_router", "fp16"},
+                        {"hc_up", "single_q8"}, {"gdn_output", "single_q8"},
+                        {"fa_output", "single_q8"}, {"gdn_qkv", "single_q8"},
+                    }},
+                }})},
+                {"reference", {{"report", "reference.json"}, {"report_digest", std::string(64, 'a')}, {"format", "float32_le_row_major"}}},
+                {"reset_control", {{"history_id", "first"}, {"replay_id", "reset"}}},
+            }},
+        };
+    };
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(makeWorkload(1), config));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(makeWorkload(3), config));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(makeWorkload(4), config));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(makeWorkload(16), config));
+    EXPECT_THROW((void)QFNObserverRequest::parse(makeWorkload(0), config), std::invalid_argument);
+    EXPECT_THROW((void)QFNObserverRequest::parse(makeWorkload(17), config), std::invalid_argument);
+}
 } // namespace llaminar2::accuracy

@@ -93,14 +93,14 @@ def validate_manifest(manifest):
             source.get('reference_arithmetic') == 'cpu_fp32' and
             source.get('reference_execution') == 'incremental_cached' and
             source.get('main_layers') == 48 and source.get('expert_count') == 512 and
-            type(source.get('shards')) is list and len(source['shards']) == 4,
+            type(source.get('shards')) is list and 1 <= len(source['shards']) <= 16,
             'Invalid original QFN source/reference authority')
     for shard in source['shards']:
         require(type(shard) is dict and type(shard.get('name')) is str and shard['name'] and
                 type(shard.get('path')) is str and shard['path'] and Path(shard['path']).name == shard['name'] and
                 type(shard.get('bytes')) is int and shard['bytes'] > 0 and
                 type(shard.get('object_identity')) is str and shard['object_identity'], 'Missing original shard identity')
-    require(len({s['name'] for s in source['shards']}) == 4, 'Duplicate original shard')
+    require(len({s['name'] for s in source['shards']}) == len(source['shards']), 'Duplicate original shard')
     require(type(source.get('tokenizer_revision')) is str and source['tokenizer_revision'], 'Missing tokenizer identity')
     histories = manifest.get('histories')
     require(type(histories) is list and 0 < len(histories) <= 128, 'Invalid bounded fixed histories')
