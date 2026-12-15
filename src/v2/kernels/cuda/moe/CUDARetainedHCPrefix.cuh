@@ -19,6 +19,10 @@
 
 namespace llaminar2::cuda::moe
 {
+    // The block reader moved to the shared K-partition projection header;
+    // existing moe:: callers keep the identical arithmetic through this alias.
+    using retained_projection::retainedNativeQuantisedBlockDynamic;
+
     /**
      * @brief CTA-local norm, HC Down and HC Up tiles reused across sequential prefix phases.
      * @tparam Hidden Physical branch width authenticated by the resident program.
