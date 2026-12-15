@@ -223,7 +223,7 @@ namespace llaminar2
          * (DeepSeek-V4) admits multi-participant dense owners only as its
          * complete native CUDA text continuation, one request and FP32
          * collectives; ordinary single-continuation ExpertOverlay remains
-         * independent. DSpark pairing is admitted in planning.
+         * independent. DSpark pairing is decided (currently rejected) in planning.
          *
          * The scalar degrees alone are not sufficient: a MoE request's simple
          * TP selectors are retired when its single-domain ExpertOverlay is

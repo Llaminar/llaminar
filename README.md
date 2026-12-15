@@ -42,7 +42,7 @@ Llaminar is focused on and certified for the following flagship GGUF model famil
 
 * **Qwen 3.8 Flash Next (QFN, MoE)** — persistent cooperative prefill and decode megakernels, NativeQuantised support across the full quant spectrum (`UD-IQ1_M` through `Q8_0`), Q8_1 Hadamard KV cache, shared MTP speculative decoding (`--mtp-model`), and multi-GPU TP / ExpertOverlay placement.
 * **Qwen 3.8 27B (Dense)** — persistent megakernels, dynamic MTP speculative decoding, vocabulary-sharded LM head, and single-GPU, TP, PP, and mixed-vendor CUDA + ROCm serving.
-* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, single request, image prompts, DSpark sidecar (`--mtp-model`) and authored dense TP; see `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
+* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, single request, image prompts and authored dense TP; see `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
 
 Earlier GGUF families (Qwen 3.5 / 3.6 dense and MoE, Qwen 3 dense, and Qwen 2.5 dense) remain supported for backward compatibility.
 

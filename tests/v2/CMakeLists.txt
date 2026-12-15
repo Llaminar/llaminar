@@ -11105,34 +11105,13 @@ if(LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY)
         LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Lifecycle;Regression"
         ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
         MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
-    add_v2_test(V2_Integration_DeepSeekV4CPUPairedRankAdmission
-        COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_exact_target_forward>
-            --gtest_filter=DeepSeekV4CPUPairedRankAdmission.PublicApplySealsOriginalPairOnlyWhenActive
-        LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Admission;Regression"
-        ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
-    add_v2_test(V2_Integration_DeepSeekV4CPUPublicGeneration
-        COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_exact_target_forward>
-            --gtest_filter=DeepSeekV4CPUPublicGeneration.OriginalPairPublishesAndRetiresPublicRequests
-        LABELS "V2;Integration;CPU;DeepSeekV4;MTP;Lifecycle;Regression"
-        ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
-    add_v2_test(V2_Integration_DeepSeekV4CPUPairedPrefixLifecycle
-        COMMAND $<TARGET_FILE:v2_test_deepseek4_cpu_exact_target_forward>
-            --gtest_filter=DeepSeekV4CPUPairedPrefixLifecycle.WarmTerminalAndExactSuffixMatchColdGeneration
-        LABELS "V2;Integration;CPU;DeepSeekV4;MTP;PrefixCache;Lifecycle;Regression"
-        ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
-    add_v2_test(V2_Integration_DeepSeekV4CPUPairedSSDLifecycle
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/models/deepseek4/run_dspark_public_ssd_lifecycle.py
-            $<TARGET_FILE:v2_test_deepseek4_cpu_exact_target_forward>
-        LABELS "V2;Integration;CPU;DeepSeekV4;MTP;PrefixCache;Lifecycle;Regression"
-        ENVIRONMENT "LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY=${LLAMINAR_DSPARK_CONTEXT_REPLAY_DIRECTORY};LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120)
+    # The public paired-runner suites in this executable (PairedRankAdmission,
+    # PublicGeneration, PairedPrefixLifecycle, run_dspark_public_ssd_lifecycle.py)
+    # admit `--mtp-model` through OrchestrationRunner. DSpark is admitted on no
+    # backend until it loads from the main GGUF (ModelCapabilities::dspark), so
+    # they are not registered; DeepSeekV4DSparkPlanning pins the rejection.
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4CPUExactTargetForwardReplay
-        V2_Integration_DeepSeekV4CPUPairedFactoryLifecycle V2_Integration_DeepSeekV4CPUPairedRankAdmission
-        V2_Integration_DeepSeekV4CPUPublicGeneration V2_Integration_DeepSeekV4CPUPairedPrefixLifecycle
-        V2_Integration_DeepSeekV4CPUPairedSSDLifecycle)
+        V2_Integration_DeepSeekV4CPUPairedFactoryLifecycle)
     if(HAVE_CUDA)
         add_executable(v2_test_cuda_deepseek4_dspark_prepared_sidecar
             integration/models/deepseek4/Test__CUDADeepSeekV4DSparkPreparedSidecar.cpp
@@ -11257,7 +11236,12 @@ endif()
 
 set(LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY "" CACHE PATH
     "Read-only authenticated real CPU DSpark sources and text/Vision prompt observations")
+# Public real-weight CPU DSpark lifecycle: not admitted (ModelCapabilities::dspark)
+# until DSpark loads from the main GGUF; the directory option is rejected rather
+# than silently registering suites that cannot pass.
 if(LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY)
+    message(FATAL_ERROR "LLAMINAR_DSPARK_REAL_CPU_REPLAY_DIRECTORY: public DeepSeek-V4 DSpark (--mtp-model) is not "
+        "admitted; these suites return with the main-GGUF DSpark redesign")
     add_executable(v2_test_deepseek4_dspark_real_cpu_public
         integration/models/deepseek4/Test__DeepSeekV4DSparkRealCPUPublic.cpp)
     target_link_libraries(v2_test_deepseek4_dspark_real_cpu_public PRIVATE llaminar2_core GTest::gtest)

@@ -564,7 +564,7 @@ namespace llaminar2
                                                               : false;
             if (!admitted)
                 throw std::invalid_argument(std::string(
-                    modelCapabilitiesOf(model.memoryProfile().architecture).learned_mtp_message));
+                    modelCapabilitiesOf(model.memoryProfile().architecture).dspark_message));
             dspark_backend = backend;
             dspark = backend == DeviceType::CUDA ? resolveCUDADSparkBlock(config, *pair, inventory.world_size)
                                                  : resolveCPUDSparkBlock(config, *pair, inventory.world_size);

@@ -132,6 +132,8 @@ struct ModelCapabilities
     ModelPredictorPairing predictor_pairing = ModelPredictorPairing::LearnedSidecar;
     /** @brief Continuation backends on which a DSpark block drafter is admitted (greedy). */
     ModelBackendSupport dspark{false, false, false};
+    /** @brief Admission diagnostic for a predictor GGUF (`--mtp-model`) on a backend without DSpark admission. */
+    std::string_view dspark_message{};
     /** @brief Continuation backends on which a vision projector (`--mmproj`) and image rows are supported. */
     ModelBackendSupport prompt_images{false, false, false};
     /** @brief Admission diagnostic for `--mmproj` on a continuation backend without image support. */
@@ -181,13 +183,16 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.pipeline_parallel_message = deepseek4::kPipelineParallelUnimplemented;
         caps.dense_tensor_parallel = ModelDenseTensorParallel::OriginalDomainFP32;
         caps.learned_mtp = false;
-        caps.learned_mtp_message =
-            "DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one "
-            "CPU continuation or one explicit CUDA continuation (CUDA: greedy, fixed depth)";
+        caps.learned_mtp_message = "DeepSeek V4: learned MTP (--mtp) is not supported";
         caps.predictor_pairing = ModelPredictorPairing::DSparkBlock;
-        // CUDA runs the device-controlled greedy parent; the stochastic law and
-        // dynamic depth are rejected at its request and resolver admission.
-        caps.dspark = {.cpu = true, .cuda = true, .rocm = false};
+        // The CPU and CUDA DSpark implementations (and their component and
+        // tiny-pair replays) are retained but admitted nowhere: the official
+        // checkpoint stores the drafter under its own mtp.* namespace, so
+        // DSpark must load from the main GGUF rather than a separate
+        // `--mtp-model` file. Flip a backend once that redesign is qualified.
+        caps.dspark = {.cpu = false, .cuda = false, .rocm = false};
+        caps.dspark_message = "DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will "
+                              "load from the main GGUF in a follow-up";
         // The vision tower has CPU and CUDA implementations only; image
         // support is flipped separately from `compute.rocm`.
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};

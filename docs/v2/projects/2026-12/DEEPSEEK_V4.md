@@ -44,19 +44,19 @@ builds tiny random checkpoints that carry every structural feature, and
 | Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts are tensor-sharded across the same members. A CPU expert tier beside the TP continuation is rejected (one domain only). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
 | ROCm | Rejected at plan admission, before weights load, for every compute role including a ROCm expert tier beside a CUDA or CPU continuation: `DeepSeek V4: ROCm unimplemented`. Automatic planning never proposes a ROCm endpoint. The graph, kernel factory, primitive stage, vision tower and ROCm router keep their own guards. ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
-| `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported; a DSpark sidecar (--mtp-model) is admitted on one CPU continuation or one explicit CUDA continuation (CUDA: greedy, fixed depth)`. |
-| DSpark sidecar (`--mtp-model`) | CPU: sidecar loading and validation, paired-weight planning and fixed-depth generation on one fresh CPU continuation only (no TP, PP or overlay). CUDA: greedy fixed-depth generation on one explicit `--device cuda:N` continuation (no TP, PP, overlay or automatic planning) through one device-controlled captured parent. CUDA stochastic sampling is rejected at request admission; dynamic depth, TP and an explicit tensor-parallel sidecar policy are rejected at planning (the default `--mtp-sidecar-dense-policy auto` is accepted). `V2_Integration_CUDA_DeepSeekV4DSparkGenerationReplay` proves byte equivalence with serial greedy decode, including accepted multi-row windows and a request reset, on the tiny pair (see "DSpark tiny pair"). It is a RealModel test, not preflight: CTest marks it Not Run when the pair is absent. `DeepSeekV4DSparkPlanning.ExplicitCPUAndCUDAContinuationsSealTheirBlock` (preflight, device-free) covers public CPU and CUDA planning. |
+| `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported`. |
+| DSpark (`--mtp-model`) | Implemented but **not admitted** on any backend, pending a redesign: rejected at rank planning, before weights load, with `DeepSeek V4: DSpark speculative decoding (--mtp-model) is not admitted yet; it will load from the main GGUF in a follow-up` (also with `--no-mtp`). The official checkpoint stores the DSpark drafter under its own `mtp.*` namespace (vLLM and SGLang load target and draft from one checkpoint); the separate draft GGUF used so far is a converter artefact. The CPU and CUDA DSpark code, its model-free replays and the CUDA tiny-pair tests (which construct the runner directly) are retained; `DeepSeekV4DSparkPlanning.PublicPairIsRejectedOnEveryBackend` (preflight, device-free) pins the rejection. |
 | More than one request per graph | Rejected (`exactly one request per graph`). The bank layout has a sequence axis; per-sequence state follows continuous batching (PR #67). |
 | Image rows on multi-rank placements | Rejected (`Multimodal prompt rows are not implemented for multi-rank placements`). |
 
 Generic code reads these rules from one typed record, `src/v2/models/ModelCapabilities.h`
 (`modelCapabilitiesOf()`), never from the architecture name: attention-state owner, chat-template source,
 planning geometry, compute backends (the ROCm flag), pipeline support, the dense TP contract with FP32
-collectives, learned-MTP admission, DSpark pairing and the backends it is admitted on, the continuation backends with
+collectives, learned-MTP admission, DSpark pairing and the backends it is admitted on (none yet), the continuation backends with
 image prompts and the diagnostic arithmetic switches. The dense TP contract is backend-neutral: its FP32
 sums run on the participants' own collective (NCCL on CUDA, RCCL on ROCm). Enabling a backend for
 DeepSeek-V4 is a one-line flag change there once that backend is qualified (`compute.rocm` for the native
-ROCm lane, `prompt_images.rocm` for a ROCm vision tower; `dspark.cuda` is already on). Automatic
+ROCm lane, `prompt_images.rocm` for a ROCm vision tower, `dspark.*` after the main-GGUF DSpark redesign). Automatic
 planning never substitutes another backend for an unimplemented one: naming it in `--only-backends`,
 `--prefer-backend` or `--auto-device-counts` fails with the model's message, excluded endpoints are logged, and
 planning fails when nothing else remains.
@@ -291,6 +291,9 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
 
 ## Open items
 
+- DSpark admission: load the drafter from the main GGUF's `mtp.*` layers (as vLLM/SGLang do), then
+  re-admit DSpark per backend in `ModelCapabilities` and re-register the public CPU DSpark suites
+  (`Test__DeepSeekV4CPUExactTargetForward` paired runners, `Test__DeepSeekV4DSparkRealCPUPublic`).
 - CUDA DSpark controller replay: a model-free preflight replay of the recorded transactions (proposal ids,
   verifier rows, accept counts, committed tokens and bank state, then reset) through the CUDA
   accept/commit/bank-publication path. The window API used by the real-model test runs the captured
