@@ -155,16 +155,31 @@ def resolve_object_source_path(obj_target: str, source_root: Path, build_dir: Pa
     marker = ".dir/"
     if marker in stem:
         rel = stem.split(marker, 1)[1]
-        candidate = source_root / rel
-        if candidate.is_file():
-            return candidate
+        # CMake encodes parent directory segments in Ninja object paths as `__`.
+        rel_norm = Path(*(".." if part == "__" else part for part in Path(rel).parts))
+        subdir = obj_target.split("CMakeFiles/", 1)[0] if "CMakeFiles/" in obj_target else ""
+        resolved_src = source_root.resolve()
+        repo_root = resolved_src.parents[1] if len(resolved_src.parents) >= 2 else resolved_src.parent
+        candidates: list[Path] = [source_root / rel_norm]
+        if subdir:
+            candidates.append(source_root / subdir / rel_norm)
+            candidates.append(repo_root / subdir / rel_norm)
+        candidates.append(repo_root / rel_norm)
+        if not rel.startswith("__"):
+            candidates.append(Path("/") / rel)
+        for candidate in candidates:
+            try:
+                if candidate.is_file():
+                    return candidate.resolve()
+            except OSError:
+                continue
         # FetchContent targets under _deps/<name>-build/.../CMakeFiles/<t>.dir/<rel>
         if obj_target.startswith("_deps/"):
             dep_build = obj_target.split("/", 2)[1]
             dep_src = dep_build.removesuffix("-build") + "-src"
             for probe in (
-                build_dir / "_deps" / dep_src / rel,
-                build_dir / "_deps" / dep_src / "src" / rel,
+                build_dir / "_deps" / dep_src / rel_norm,
+                build_dir / "_deps" / dep_src / "src" / rel_norm,
             ):
                 if probe.is_file():
                     return probe
@@ -250,9 +265,11 @@ def estimate_target_weights(
                         text = cur.read_text(encoding="utf-8", errors="ignore")
                     except OSError:
                         text = ""
+                    resolved_src = source_root.resolve()
+                    repo_root = resolved_src.parents[1] if len(resolved_src.parents) >= 2 else resolved_src.parent
                     for match in INCLUDE_RE.finditer(text):
                         inc = match.group(1)
-                        for base in (cur.parent, source_root):
+                        for base in (cur.parent, resolved_src, repo_root, repo_root / "tests" / "v2"):
                             candidate = (base / inc).resolve()
                             if candidate.is_file():
                                 includes.append(candidate)

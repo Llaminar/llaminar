@@ -884,7 +884,7 @@ esac
         self.assertEqual([s["id"] for s in jobs["compile-shards"]["strategy"]["matrix"]["shard"]], [
             "cuda-0", "cuda-1", "cuda-2", "cuda-3",
             "rocm-0", "rocm-1", "rocm-2",
-            "cpp-0", "cpp-1", "cpp-2", "cpp-3",
+            "cpp-0", "cpp-1", "cpp-2", "cpp-3", "cpp-4", "cpp-5", "cpp-6", "cpp-7",
         ])
         shard_run = next(s["run"] for s in jobs["compile-shards"]["steps"]
                          if "run_compile_shard.py" in s.get("run", ""))
@@ -898,7 +898,7 @@ esac
         self.assertIn("--stage-test-runner", stage_run)
         merge_run = next(s["run"] for s in jobs["build-test-runner"]["steps"]
                          if "merge_ccache_shards.py" in s.get("run", ""))
-        self.assertIn('--expected "cuda:4,rocm:3,cpp:4"', merge_run)
+        self.assertIn('--expected "cuda:4,rocm:3,cpp:8"', merge_run)
 
         # AVX2 host shards run in parallel on GitHub cloud; GPU preflight + AVX512 host pull staged images on develop runner.
         self.assertEqual(jobs["avx2-host-shards"]["runs-on"], "ubuntu-24.04")

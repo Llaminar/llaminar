@@ -316,6 +316,29 @@ class CompileShardTests(unittest.TestCase):
         self.assertEqual(kept_cpp, ["CMakeFiles/llaminar2_core.dir/a.cpp.o"])
         self.assertEqual(skip_cpp, ["CMakeFiles/llaminar2.dir/main.cpp.o"])
 
+    def test_resolve_object_source_path_resolves_tests_subdir_and_parent_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            src_v2 = repo / "src/v2"
+            (src_v2 / "core").mkdir(parents=True)
+            (repo / "tests/v2/integration").mkdir(parents=True)
+            hdr = src_v2 / "core/big_header.h"
+            hdr.write_text("// " + ("x" * 4096) + "\n", encoding="utf-8")
+            test_cpp = repo / "tests/v2/integration/Test__Heavy.cpp"
+            test_cpp.write_text('#include "core/big_header.h"\nint main() { return 0; }\n', encoding="utf-8")
+
+            target = "tests/v2/CMakeFiles/v2_test_heavy.dir/integration/Test__Heavy.cpp.o"
+            resolved = shard_mod.resolve_object_source_path(target, src_v2, repo / "build_v2_integration")
+            self.assertEqual(resolved, test_cpp.resolve())
+            weights = shard_mod.estimate_target_weights([target], src_v2, repo / "build_v2_integration")
+            self.assertGreater(weights[target], 4096)
+
+            parent_target = "CMakeFiles/v2_test_heavy.dir/__/__/tests/v2/integration/Test__Heavy.cpp.o"
+            self.assertEqual(
+                shard_mod.resolve_object_source_path(parent_target, src_v2, repo / "build_v2_integration"),
+                test_cpp.resolve(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
