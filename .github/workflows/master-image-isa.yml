@@ -1,5 +1,5 @@
 # @file master-image-isa.yml
-# @brief Prepare the cached toolchain and build one source-bound master runtime.
+# @brief Prepare the cached toolchain, fan out compilation across parallel shards, and build one source-bound master runtime.
 name: Master image by ISA
 
 on:
@@ -91,11 +91,24 @@ jobs:
           lookup-only: true
           fail-on-cache-miss: true
 
-  runtime:
-    name: Build master runtime
+  compile-shards:
+    name: Compile shard (${{ matrix.shard.id }})
     needs: toolchain
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        shard:
+          - { id: cuda-0, kind: cuda, index: 0, count: 4 }
+          - { id: cuda-1, kind: cuda, index: 1, count: 4 }
+          - { id: cuda-2, kind: cuda, index: 2, count: 4 }
+          - { id: cuda-3, kind: cuda, index: 3, count: 4 }
+          - { id: rocm-0, kind: rocm, index: 0, count: 4 }
+          - { id: rocm-1, kind: rocm, index: 1, count: 4 }
+          - { id: rocm-2, kind: rocm, index: 2, count: 4 }
+          - { id: rocm-3, kind: rocm, index: 3, count: 4 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 1 }
     steps:
       - *checkout
       - *prepare-vm
@@ -118,7 +131,8 @@ jobs:
           python3 scripts/ci/toolchain_cache.py verify \
             --root "$root" --cpu-isa "$CPU_ISA" --cache-hit true
           printf 'LLAMINAR_DOCKER_TOOLCHAIN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
-      - name: Prepare compiler cache identity
+      - &ccache-identity
+        name: Prepare compiler cache identity
         id: ccache-key
         shell: bash
         env:
@@ -145,13 +159,103 @@ jobs:
         env:
           CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
         run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
+      - name: Compile object shard and export ccache delta
+        shell: bash
+        env:
+          CPU_ISA: ${{ inputs.cpu-isa }}
+          SHARD_KIND: ${{ matrix.shard.kind }}
+          SHARD_INDEX: ${{ matrix.shard.index }}
+          SHARD_COUNT: ${{ matrix.shard.count }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_compile_shard.py \
+            --cpu-isa "$CPU_ISA" \
+            --kind "$SHARD_KIND" \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count "$SHARD_COUNT" \
+            --source-tree "$SOURCE_TREE" \
+            --network host \
+            --output "$RUNNER_TEMP/shard-export"
+      - name: Upload compiled shard delta
+        uses: actions/upload-artifact@v4
+        with:
+          name: master-shard-${{ inputs.cpu-isa }}-${{ matrix.shard.id }}
+          path: |
+            ${{ runner.temp }}/shard-export/ccache-delta.tar
+            ${{ runner.temp }}/shard-export/shard-receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  runtime:
+    name: Build master runtime
+    needs: [toolchain, compile-shards]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - *checkout
+      - *prepare-vm
+      - *buildx
+      - *registry-login
+      - *cache-identity
+      - name: Restore the prepared toolchain
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          fail-on-cache-miss: true
+      - name: Authenticate the restored OCI image before compiling
+        shell: bash
+        env:
+          CPU_ISA: ${{ inputs.cpu-isa }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/llaminar-toolchains"
+          python3 scripts/ci/toolchain_cache.py verify \
+            --root "$root" --cpu-isa "$CPU_ISA" --cache-hit true
+          printf 'LLAMINAR_DOCKER_TOOLCHAIN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - *ccache-identity
+      - name: Restore compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: ${{ steps.ccache-key.outputs.prefix }}
+      - name: Download compiled shard deltas
+        uses: actions/download-artifact@v4
+        with:
+          pattern: master-shard-${{ inputs.cpu-isa }}-*
+          path: ${{ runner.temp }}/shard-deltas
+      - name: Merge shard compiler objects and guard receipts
+        shell: bash
+        env:
+          CPU_ISA: ${{ inputs.cpu-isa }}
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/merge_ccache_shards.py \
+            --shards-dir "$RUNNER_TEMP/shard-deltas" \
+            --ccache-dir "$CCACHE_PATH" \
+            --cpu-isa "$CPU_ISA" \
+            --source-tree "$SOURCE_TREE" \
+            --expected "cuda:4,rocm:4,cpp:1" \
+            --cleanup
+      - name: Seed the BuildKit compiler cache mount
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
       - name: Build and stage the Release runtime
         id: build-runtime
         shell: bash
         env:
           CPU_ISA: ${{ inputs.cpu-isa }}
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: read-write
-          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 4G
+          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 5G
         run: |
           set -euo pipefail
           export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"

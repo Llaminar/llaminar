@@ -75,18 +75,20 @@ jobs:
           overwrite: true
           retention-days: 30
 
-  master-arm64:
+  master-arm64-toolchain:
     if: github.ref == 'refs/heads/master'
-    name: Build and publish master ARM64 CUDA runtime
+    name: Prepare master ARM64 toolchain
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 360
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v6
+      - &arm64-checkout
+        uses: actions/checkout@v6
         with:
           submodules: false
           lfs: false
           persist-credentials: false
-      - name: Prepare the disposable build VM
+      - &arm64-prepare-vm
+        name: Prepare the disposable build VM
         shell: bash
         run: |
           set -euo pipefail
@@ -97,14 +99,16 @@ jobs:
           done
           df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
           sudo sysctl -w kernel.core_pattern=/proc/llaminar-core-disabled
-      - uses: docker/setup-buildx-action@v4
+      - &arm64-buildx
+        uses: docker/setup-buildx-action@v4
         with:
           version: v0.38.1
           driver: docker-container
           driver-opts: |
             image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
           cache-binary: false
-      - uses: docker/login-action@v4
+      - &arm64-registry-login
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -113,7 +117,31 @@ jobs:
         id: toolchain
         with:
           cpu-isa: NEON
-      - name: Prepare ARM64 compiler cache identity
+
+  master-arm64-shards:
+    if: github.ref == 'refs/heads/master'
+    name: Compile master ARM64 shard (${{ matrix.shard.id }})
+    needs: master-arm64-toolchain
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        shard:
+          - { id: cuda-0, kind: cuda, index: 0, count: 2 }
+          - { id: cuda-1, kind: cuda, index: 1, count: 2 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 1 }
+    steps:
+      - *arm64-checkout
+      - *arm64-prepare-vm
+      - *arm64-buildx
+      - *arm64-registry-login
+      - uses: ./.github/actions/cache-toolchain
+        id: toolchain
+        with:
+          cpu-isa: NEON
+      - &arm64-ccache-key
+        name: Prepare ARM64 compiler cache identity
         id: ccache-key
         shell: bash
         env:
@@ -138,6 +166,86 @@ jobs:
           restore-keys: ${{ steps.ccache-key.outputs.ccache-prefix }}
       - name: Seed the BuildKit compiler cache mount
         if: steps.ccache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/transfer_arm64_ccache.sh restore
+      - name: Compile ARM64 object shard and export ccache delta
+        shell: bash
+        env:
+          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
+          SHARD_KIND: ${{ matrix.shard.kind }}
+          SHARD_INDEX: ${{ matrix.shard.index }}
+          SHARD_COUNT: ${{ matrix.shard.count }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          exec python3 scripts/ci/run_compile_shard.py \
+            --cpu-isa NEON \
+            --platform linux/arm64 \
+            --cuda-archs 121 \
+            --enable-cuda ON \
+            --enable-rocm OFF \
+            --build-jobs 2 \
+            --toolchain-context "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}" \
+            --kind "$SHARD_KIND" \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count "$SHARD_COUNT" \
+            --source-tree "$SOURCE_TREE" \
+            --output "$RUNNER_TEMP/shard-export"
+      - name: Upload compiled ARM64 shard delta
+        uses: actions/upload-artifact@v4
+        with:
+          name: master-shard-NEON-${{ matrix.shard.id }}
+          path: |
+            ${{ runner.temp }}/shard-export/ccache-delta.tar
+            ${{ runner.temp }}/shard-export/shard-receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  master-arm64:
+    if: github.ref == 'refs/heads/master'
+    name: Build and publish master ARM64 CUDA runtime
+    needs: [master-arm64-toolchain, master-arm64-shards]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - *arm64-checkout
+      - *arm64-prepare-vm
+      - *arm64-buildx
+      - *arm64-registry-login
+      - uses: ./.github/actions/cache-toolchain
+        id: toolchain
+        with:
+          cpu-isa: NEON
+      - *arm64-ccache-key
+      - name: Restore ARM64 compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/llaminar-neon-ccache
+          key: ${{ steps.ccache-key.outputs.ccache-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: ${{ steps.ccache-key.outputs.ccache-prefix }}
+      - name: Download compiled ARM64 shard deltas
+        uses: actions/download-artifact@v4
+        with:
+          pattern: master-shard-NEON-*
+          path: ${{ runner.temp }}/shard-deltas
+      - name: Merge ARM64 shard compiler objects and guard receipts
+        shell: bash
+        env:
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/merge_ccache_shards.py \
+            --shards-dir "$RUNNER_TEMP/shard-deltas" \
+            --ccache-dir "$RUNNER_TEMP/llaminar-neon-ccache" \
+            --cpu-isa NEON \
+            --source-tree "$SOURCE_TREE" \
+            --expected "cuda:2,cpp:1" \
+            --cleanup
+      - name: Seed the BuildKit compiler cache mount
         continue-on-error: true
         shell: bash
         run: bash scripts/ci/transfer_arm64_ccache.sh restore
