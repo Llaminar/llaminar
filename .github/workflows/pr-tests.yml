@@ -320,6 +320,7 @@ jobs:
         id: export-ccache
         if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
         continue-on-error: true
+        timeout-minutes: 15
         shell: bash
         env:
           CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
