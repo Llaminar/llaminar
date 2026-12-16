@@ -2016,6 +2016,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/device/WorkspaceAllocator.cpp
     # Unified transfer engine (explicit coherence state machine + centralized data movement)
     transfer/TransferEngine.cpp
+    transfer/TransferEnginePrefixArchiveCUDA.cpp
     transfer/PreparedDevicePeerCopy.cpp
     transfer/ImmutableNativeDeviceStorage.cpp
     transfer/CapturedTransferChannel.cpp
