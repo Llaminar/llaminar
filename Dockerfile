@@ -906,7 +906,10 @@ RUN set -e; \
         useradd --uid "${LLAMINAR_TEST_UID}" --gid "${LLAMINAR_TEST_GID}" \
             --create-home --shell /bin/bash llaminar-ci; \
     fi; \
-    find /src -type d -exec chown "${LLAMINAR_TEST_UID}:${LLAMINAR_TEST_GID}" {} +
+    find /src -type d -exec chown "${LLAMINAR_TEST_UID}:${LLAMINAR_TEST_GID}" {} +; \
+    if [ -d /src/build_v2_integration/tests/v2/mpi-sessions ]; then \
+        find /src/build_v2_integration/tests/v2/mpi-sessions -type d -exec chmod 1777 {} +; \
+    fi
 
 ENV OMPI_ALLOW_RUN_AS_ROOT=1 \
     OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1

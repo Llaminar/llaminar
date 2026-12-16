@@ -505,6 +505,12 @@ function(add_v2_test TEST_NAME)
     set(TEST_MPI_PLACEMENT --bind-to socket --map-by socket)
     if("${ARG_LABELS}" MATCHES "Unit" AND ARG_MPI_PROCS EQUAL 1)
         set(TEST_MPI_PLACEMENT --bind-to none --map-by slot)
+    elseif(V2_TEST_SOCKETS LESS ARG_MPI_PROCS)
+        # Cloud test VMs can have fewer logical CPUs per socket (e.g. 2 CPUs)
+        # than multi-rank protocol tests (e.g. -np 3/4/8). OpenMPI's
+        # --oversubscribe permits extra slots, but --bind-to socket still fails
+        # unless overload-allowed is declared on the binding directive.
+        set(TEST_MPI_PLACEMENT --bind-to socket:overload-allowed --map-by socket)
     endif()
 
     # MPI selects its native shared-memory copy mechanism; explicit operator
@@ -6062,7 +6068,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ImageGateCancellat
 add_test(NAME V2_Integration_PRGateContract
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
-            ImageGateTests.test_pr_runs_both_isas_on_separate_dedicated_runners
+            ImageGateTests.test_pr_fans_out_cloud_compilation_host_shards_and_parallel_gpu_preflight
             ImageGateTests.test_pr_executes_in_exact_test_image_without_devices_or_models
             ImageGateTests.test_arm64_pr_driver_runs_only_scoped_unit_and_host_tests
             ImageGateTests.test_auto_merge_waits_for_protected_pr_gate
