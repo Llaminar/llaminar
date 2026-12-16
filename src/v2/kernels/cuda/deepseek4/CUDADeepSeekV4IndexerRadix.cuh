@@ -43,8 +43,8 @@ __device__ __forceinline__ unsigned radixStageWords()
  * position of a selected ID b is (#above-cutoff IDs before b) + min(#cutoff ties before b, remaining).
  *
  * Every step below is an exact integer count or rank, so its work partition cannot change a byte:
- *  - the radix histograms count matching digits with one shared atomic per distinct digit per warp
- *    (lanes with equal digits are merged by __match_any_sync), the integer counts are unchanged;
+ *  - the radix histograms keep one shared atomic per matching key (a device A/B of per-warp digit
+ *    aggregation in an earlier owner regressed 4.4%, so it is deliberately not used);
  *  - when the row's ordered keys fit after the radix bank (radixStageWords), the first pass stores
  *    them once and every later pass and both final sweeps read shared memory instead of global scores;
  *  - the two final sweeps give each warp a contiguous ID range walked in coalesced 32-ID groups and
@@ -92,14 +92,7 @@ __device__ __forceinline__ void publishShortlistRow(const IndexerTopKArgs &a, in
                 key = fromGlobal ? cuda_detail::orderedKey(scores[b]) : staged[b];
                 if (stage && shift == 24) staged[b] = key;
             }
-            const bool match = live && (key & mask) == want;
-            const unsigned active = __ballot_sync(0xffffffffu, match);
-            if (match)
-            {
-                const unsigned digit = (key >> shift) & 0xFFu;
-                const unsigned peers = __match_any_sync(active, digit);
-                if (lane == static_cast<unsigned>(__ffs(peers) - 1)) atomicAdd(&histogram[digit], __popc(peers));
-            }
+            if (live && (key & mask) == want) atomicAdd(&histogram[(key >> shift) & 0xFFu], 1u);
         }
         __syncthreads();
         if (threadIdx.x < 32u)
