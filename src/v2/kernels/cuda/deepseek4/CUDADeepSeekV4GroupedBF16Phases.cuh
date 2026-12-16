@@ -6,6 +6,8 @@
 #include "CUDADeepSeekV4GroupedBF16PhaseAdapters.cuh"
 #include "CUDADeepSeekV4PrefillHCMixerBF16.cuh"
 
+#include <type_traits>
+
 namespace llaminar2::deepseek4::cuda::post_attention::grouped_bf16_phases
 {
 using Logical = ::llaminar2::cuda::PrefixWarpPhase<256,4>;
@@ -148,12 +150,16 @@ __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,u
         const auto &p=w.projections[0];
         const auto cols=tiles::residentBK64Tiles(p.columns,wave::kResidentFloatingColumns);
         const auto work=tiles::residentBK64Tiles(rows,kPrefixRows)*cols;
+        // Same ordered FP32 cells in position-major delivery (no K-loop joins). The 256
+        // logical lanes join on named barrier 4/256; the third warpgroup never enters.
+        // One step of lookahead keeps the 168-register 384-lane owner spill-free (two spilled an earlier port).
+        static_assert(std::is_same_v<Logical,::llaminar2::cuda::PrefixWarpPhase<wave::position_major::kChains,4>>);
         for (auto t=blockIdx.x;t<work;t+=gridDim.x)
         {
             const auto first=t/cols*kPrefixRows;
-            masked_projection::publishResidentFloatingTile<wave::fp::NativeWeight::FP32,Logical>(p,[&](unsigned r,unsigned k) {
-                return w.input[std::size_t(r)*w.reduction+k];
-            },w.reduction,first,min(rows-first,kPrefixRows),t%cols*wave::kResidentFloatingColumns,scratch.floating);
+            wave::position_major::publishTile<Logical,wave::position_major::Delivery{.passRows=8u,.lookahead=1u}>(static_cast<const float *>(p.floating),p.output,p.columns,
+                w.input,w.reduction,first,min(rows-first,kPrefixRows),t%cols*wave::kResidentFloatingColumns,
+                scratch.shared.positionMajor);
         }
     }
     grid.sync();

@@ -55,6 +55,11 @@ namespace llaminar2::deepseek4::cuda::post_attention
     struct ExactSharedPrefillPublication
     {
         using Scratch = wave::ResidentProjectionScratch;
+        /**
+         * @brief FFN HC mixer delivery of the 255-register exact owners: four-row passes keep
+         * them spill-free (eight-row passes spill at one step of lookahead).
+         */
+        static constexpr wave::position_major::Delivery kHCMixerDelivery{.passRows = 4u, .lookahead = 2u};
 
         template<tiles::ResidentBK64TileDomain Domain, bool Paired>
         __device__ __forceinline__ void publish(const NativeDenseSharedPrefill &binding, unsigned rows,
@@ -113,8 +118,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
             // no tap into a team bank while either routed phase is live.
             else return reinterpret_cast<inline_dense::Scratch *>(expert::routed_imma_team::teamBank(0u));
         };
-        publishPrefillBF16PostAttentionPrefix<Domain, Producer, SingleTerm, PairedShared>(a.prefix, rows, scratch.prefix, grid,
-            denseScratch(), roundedPlane);
+        publishPrefillBF16PostAttentionPrefix<Domain, Producer, SingleTerm, PairedShared, ExpertCapacity, TopKCapacity,
+            SharedPublication::kHCMixerDelivery>(a.prefix, rows, scratch.prefix, grid, denseScratch(), roundedPlane);
         if constexpr (Hosted)
             publishHostedTicket(endpoints.outbound, scratch.exchange, grid);
         // The enclosing cooperative program owns all three phase joins.

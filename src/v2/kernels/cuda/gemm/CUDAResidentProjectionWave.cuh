@@ -13,6 +13,7 @@
 #include "CUDAOriginalDecodeProjection.h"
 #include "CUDAOriginalFloatingProjectionTile.cuh"
 #include "CUDAResidentFixedKPairedTile.cuh"
+#include "CUDAResidentPositionMajorFloatingTile.cuh"
 
 #include <cooperative_groups.h>
 #include <limits>
@@ -87,9 +88,25 @@ namespace llaminar2::cuda::resident_projection
         ResidentRowVectorStage rowVectors;
         fixed_double::wide::Scratch doubleWide;
         fixed_double::wide::PairedScratch doublePaired;
+        position_major::Stage positionMajor;
     };
-    // The FP64 cp.async ring is the largest member; the packed and floating tiles reuse its prefix.
+    // The FP64 cp.async ring is the largest member; the packed and floating tiles reuse its prefix
+    // and the position-major tree stage occupies exactly the same bytes.
     static_assert(sizeof(ResidentProjectionScratch) == sizeof(fixed_double::wide::Scratch));
+    static_assert(sizeof(position_major::Stage) == sizeof(fixed_double::wide::Scratch));
+    static_assert(position_major::kRows == kResidentFloatingRows && position_major::kColumns == kResidentFloatingColumns &&
+        position_major::kChains == kResidentProjectionThreads);
+
+    /**
+     * @brief Delivery form of an FP32-weight floating tile; both forms have the identical cell arithmetic.
+     * @details WarpColumn is the shared-staged tile below. PositionMajor is
+     * CUDAResidentPositionMajorFloatingTile.cuh (register chains, no K-loop joins),
+     * selected by owners whose register budget admits its register chains. FP16 and BF16
+     * weights always use their WarpColumn or row-vector members. The owner also
+     * fixes the position-major operand delivery (pass rows and register lookahead),
+     * which changes no chain or tree.
+     */
+    enum class ResidentFloatingTileForm : std::uint8_t { WarpColumn, PositionMajor };
     static_assert(alignof(ResidentProjectionScratch) == alignof(fixed_double::wide::Scratch));
 
     /** @brief Four legal representations of an original prepared output. */
@@ -386,7 +403,9 @@ namespace llaminar2::cuda::resident_projection
     };
 
     /** @brief Publish original dense projections with an already joined K32 bank when packed. */
-    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, bool GroupRowLoads = false, unsigned Slots, class Input>
+    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, bool GroupRowLoads = false,
+        ResidentFloatingTileForm Form = ResidentFloatingTileForm::WarpColumn, position_major::Delivery DeliveryPolicy = position_major::Delivery{},
+        unsigned Slots, class Input>
     __device__ __forceinline__ void publishResidentProjectionWaveTiles(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
         Input input, const float *matrixInput = nullptr, ResidentRowVectorSlots vectors = {})
@@ -439,7 +458,17 @@ namespace llaminar2::cuda::resident_projection
                     const unsigned liveRows = remaining < kResidentFloatingRows ? remaining : kResidentFloatingRows;
                     switch (p.kind)
                     {
-                    case ResidentProjectionEncoding::F32: publishResidentFloatingTile<fp::NativeWeight::FP32, GroupRowLoads>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
+                    case ResidentProjectionEncoding::F32:
+                        if constexpr (Form == ResidentFloatingTileForm::PositionMajor)
+                        {
+                            // Reads the row-major original input directly; an expression input has no rows to clamp.
+                            if (!matrixInput) __trap();
+                            position_major::publishTile<FullBlockPhase, DeliveryPolicy>(static_cast<const float *>(p.floating), p.output, p.columns,
+                                matrixInput, wave.reduction, firstRow, liveRows, firstColumn, scratch.positionMajor);
+                        }
+                        else
+                            publishResidentFloatingTile<fp::NativeWeight::FP32, GroupRowLoads>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating);
+                        break;
                     case ResidentProjectionEncoding::F16: publishResidentFloatingTile<fp::NativeWeight::FP16>(p, input, wave.reduction, firstRow, liveRows, firstColumn, scratch.floating); break;
                     case ResidentProjectionEncoding::BF16:
                         if (vectorStage)
@@ -484,13 +513,15 @@ namespace llaminar2::cuda::resident_projection
     }
 
     /** @brief Publish the original common K32 bank and disjoint output tiles of one regular dense wave. */
-    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, bool GroupRowLoads = false, unsigned Slots>
+    template<bk::ResidentBK64TileDomain Domain = bk::ResidentBK64TileDomain::AllCodebooks, bool GroupRowLoads = false,
+        ResidentFloatingTileForm Form = ResidentFloatingTileForm::WarpColumn, position_major::Delivery DeliveryPolicy = position_major::Delivery{},
+        unsigned Slots>
     __device__ __forceinline__ void publishResidentProjectionWave(const ResidentProjectionWave<Slots> &wave,
         ResidentDenseK32Bank bank, unsigned rows, ResidentProjectionScratch &scratch, cooperative_groups::grid_group grid,
         ResidentRowVectorSlots vectors = {})
     {
         if (wave.packs) publishResidentDenseK32(wave.input, wave.reduction, rows, bank, grid);
-        publishResidentProjectionWaveTiles<Domain, GroupRowLoads>(wave, bank, rows, scratch, grid,
+        publishResidentProjectionWaveTiles<Domain, GroupRowLoads, Form, DeliveryPolicy>(wave, bank, rows, scratch, grid,
             [&](unsigned r, unsigned k) { return wave.input[static_cast<std::size_t>(r) * wave.reduction + k]; },
             wave.input, vectors);
     }

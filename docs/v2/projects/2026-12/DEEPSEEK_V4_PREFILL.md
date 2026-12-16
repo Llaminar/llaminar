@@ -132,6 +132,27 @@ exponent-add scaling in the routed fold, removing or batching the sparse kernel'
 gather, `ldmatrix` for QK and P operands, a compact key index, a dynamic shared-memory overlay for the Q
 terms, and an issue-ahead L1 hint of the next compressed key tile.
 
+## Ordered FFN HC mixer delivery
+
+The FFN HC mixer (`hc_ffn_fn`, K = hc · hidden = 16,384, N = 24 on the released model) keeps the ordered
+FP32 cell arithmetic of `originalBlockDot` in every prefill post-attention owner: 256 K chains per cell in ascending
+K, one FFMA.FTZ per present term from +0, then the original 128/64/32 pairing and the shuffle-down tree.
+`kernels/cuda/gemm/CUDAResidentPositionMajorFloatingTile.cuh` delivers it position-major: thread t holds
+chain t of every cell of a row pass in registers, so the K loop has no shared staging or CTA join, and the
+tree folds 24 cells per round through the 24 KiB `ResidentProjectionScratch` member (at most eight joins
+per 8 × 8 tile instead of sixteen). Delivery is fixed per owner by its register budget:
+
+| Owner | Pass rows | Lookahead |
+|---|---:|---:|
+| 256-thread exact, inline and paired-shared posts (255 registers) | 4 | 2 |
+| Shared-FP8 post | 8 | 1 |
+| Grouped BF16 post (384 threads, 256 logical lanes on named barrier 4) | 8 | 1 |
+
+Eight-row passes spill in the 255-register owners; four-row passes read the weights twice. Statically the
+exact owners' mixer loop drops from 376 instructions (64 FFMA, 64 LDS, 2 BAR) per 256-wide step to 160
+(64 FFMA, no LDS or BAR), zero spills, unchanged FMUL counts. Device byte replay
+(`ResidentPrefillFloatingTileReplay`, all three deliveries) and timing have not run yet.
+
 ## Private candidates (host-local, not published)
 
 Measured single-layer fixtures on one H100 (layer 20, TP0, 4,096 rows, whole post-attention megakernel);
@@ -139,8 +160,8 @@ exact against their controls, not TP2 or end-to-end results, and not additive:
 
 - Packed MXFP4 GU and Down K1024 slabs, grouped FP8, HC mixer off: 6.442 → 5.793 ms (−10.1%).
 - Ordered FP32 HC mixer in position-major form, same arithmetic: native M64 owner 8.414 → 7.946 ms;
-  inside the packed slab owner 5.789 → 5.389 ms (−6.8%). A production-shaped port to both published
-  grouped owners is built but not GPU-qualified.
+  inside the packed slab owner 5.789 → 5.389 ms (−6.8%). The production form is described under
+  "Ordered FFN HC mixer delivery" below.
 - Grouped FP8 routed prefill on TP2 failed the paired gate (mixer off 1/47, mixer on 6/47); the `grouped-fp8`
   member was removed.
 - A flattened original K16 sparse attention owner was exact but 3–6% slower on R128 layers; rejected.
