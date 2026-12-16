@@ -7254,7 +7254,7 @@
   }
  },
  "master-q2-0-neon-registers": {
-  "file_sha256": "02a68ab6f4d6136f855994a2ea51b2c72470c3380cbc812a9888e776ecc0290f",
+  "file_sha256": "3f17cf6d7ec319a9759eabbb5e5727e1fda93c98e6b926628e9e50dc198ba9ad",
   "kernel_functions": [
    {
     "signature": "inline void executeBlockProgram() const noexcept"
@@ -7500,61 +7500,67 @@
     "trip": "C / (4 * S)",
     "source": "executeBlockProgram: panel walk"
    },
-   "1870": {
+   "1873": {
     "role": "column",
     "variable": "column",
     "trip": "C / 4",
     "source": "executeBlockProgram: strip walk"
    },
-   "1890": {
+   "1893": {
     "role": "partition",
     "variable": "partition",
     "trip": "P if (G or E != 3) else 1",
     "source": "executeBlockProgram: partitions_ when ordered or Coded == 0 (E != 3), else 1"
    },
-   "1950": {
+   "1964": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run Q6_K: low groups 0..3"
    },
-   "1953": {
+   "1967": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run Q6_K: high groups 4..7"
    },
-   "1963": {
+   "1977": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run Q5: Q5NativePayload::groups == 4"
    },
-   "2015": {
+   "2029": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run IQ4_XS grouped: group < 4 (two nibble groups each)"
    },
-   "2033": {
+   "2055": {
     "role": "group",
     "variable": "group",
     "trip": "8",
     "source": "run Q2_0: group < 8"
    },
-   "2059": {
+   "2074": {
+    "role": "group",
+    "variable": "group",
+    "trip": "8",
+    "source": "run Q2_0: group < 8"
+   },
+   "2101": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run nibble: group < 4 (two nibble groups each)"
    },
-   "2270": {
+   "2315": {
     "role": "partition",
     "variable": "partition",
     "trip": "P",
     "source": "panel: partitions_"
    },
-   "2283": {
+   "2328": {
     "role": "group",
     "variable": "group",
     "trip": "8",

@@ -1863,9 +1863,12 @@ namespace llaminar2::cpu::native_quantised
                 // Q5_K SMMLA retires each row's scalar half conversion at its
                 // contribution. Widening four scales together keeps the portable
                 // conversion's masks live across the decode and spills two vectors.
+                // ASIMD Q2_0 4-row widens its four row scales as one vector too: the widened
+                // products leave no general register for four separate row-scale loads.
                 constexpr bool widen_activation_rows =
-                    Coded != 0 && Rows == 4 && ordered && Ops::instruction != Dot::ASIMD &&
-                    !(Coded == 7 && multi_scale::usesRowPairs<Ops>);
+                    (Coded != 0 && Rows == 4 && ordered && Ops::instruction != Dot::ASIMD &&
+                     !(Coded == 7 && multi_scale::usesRowPairs<Ops>)) ||
+                    (Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0 && Rows == 4 && Ops::instruction == Dot::ASIMD);
                 constexpr bool nibble = Physical == Encoding::NibbleLUT || Physical == Encoding::NibbleLUTSourceScale;
                 for (int column = 0; column < columns_; column += 4)
                 {
@@ -1913,6 +1916,17 @@ namespace llaminar2::cpu::native_quantised
                                 else
                                     asm("" : "+r"(strip));
                             }
+                            // ASIMD Q2_0 4-row (GCC strip walk): the group walk reads each row's words
+                            // through one block pointer per row and gathers the row scales through the
+                            // same pointers, so no row pointer is reloaded for the scale program. Clang
+                            // takes its own wide-ASIMD walk below, which never sets early_halves.
+#if defined(__clang__)
+                            constexpr bool early_scales = false;
+#else
+                            constexpr bool early_scales = Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0 &&
+                                Rows == 4 && Ops::instruction == Dot::ASIMD;
+#endif
+                            [[maybe_unused]] uint16x4_t early_halves{};
                             I low[Rows]{}, high[Rows]{};
                             if constexpr (Coded == 7)
                             {
@@ -2029,10 +2043,38 @@ namespace llaminar2::cpu::native_quantised
                                     // jump table) at an `and`-derived half offset (no multiplier
                                     // register). Unrolled walks spill the accumulators; the switch and
                                     // the 256 multiplier each cost the last free general register.
+                                    if constexpr (early_scales)
+                                    {
+                                        // One block pointer per row serves the group words and, after
+                                        // the walk, the row scales: no row pointer reload for the scales.
+                                        decltype(&activation_[0][block]) rows[Rows];
+#pragma GCC unroll 4
+                                        for (std::size_t row = 0; row < Rows; ++row)
+                                            rows[row] = &activation_[row][block];
 #pragma GCC unroll 1
-                                    for (int group = 0; group < 8; ++group)
-                                        consume<Ops>(q2_0DecodeAt(vld1q_u8(unit + ((group & 4) << 6) + strip * 4), group & 3),
-                                            block, group, low);
+                                        for (int group = 0; group < 8; ++group)
+                                        {
+                                            const auto weights = std::bit_cast<I>(
+                                                q2_0DecodeAt(vld1q_u8(unit + ((group & 4) << 6) + strip * 4), group & 3));
+#pragma GCC unroll 4
+                                            for (std::size_t row = 0; row < Rows; ++row)
+                                            {
+                                                int word = 0;
+                                                std::memcpy(&word, rows[row]->qs + group * 4, sizeof(word));
+                                                low[row] = Ops::dot(low[row], weights, I{} + word);
+                                            }
+                                        }
+                                        forEachGroup<Rows>([&]<int Row>() __attribute__((always_inline)) {
+                                            early_halves = vset_lane_u16(rows[Row]->d, early_halves, Row);
+                                        });
+                                    }
+                                    else
+                                    {
+#pragma GCC unroll 1
+                                        for (int group = 0; group < 8; ++group)
+                                            consume<Ops>(q2_0DecodeAt(vld1q_u8(unit + ((group & 4) << 6) + strip * 4), group & 3),
+                                                block, group, low);
+                                    }
                                 }
                                 else
                                 {
@@ -2122,9 +2164,12 @@ namespace llaminar2::cpu::native_quantised
                                 // Widen the row scales as one vector with the same half-word
                                 // payload bits, rather than branching after each row's dot.
                                 uint16x4_t halves{};
-                                forEachGroup<Rows>([&]<int Row>() __attribute__((always_inline)) {
-                                    halves = vset_lane_u16(activation_[Row][block].d, halves, Row);
-                                });
+                                if constexpr (early_scales)
+                                    halves = early_halves;
+                                else
+                                    forEachGroup<Rows>([&]<int Row>() __attribute__((always_inline)) {
+                                        halves = vset_lane_u16(activation_[Row][block].d, halves, Row);
+                                    });
                                 activation_scales = neon_fp16::widen(halves);
                             }
 #pragma GCC unroll 4
