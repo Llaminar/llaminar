@@ -68,6 +68,13 @@ inside one cached BuildKit operation, exporting evidence directly without
 loading another test image. Failed proofs still export diagnostics, but their
 recorded exit status fails the job; cache hits are reused evidence, not fresh
 compiler execution. These probes do not replace the canonical NEON gates.
+When the ARM job fails, `scripts/ci/ci_failure_summary.py arm64` renders that
+evidence into the run summary and error annotations: per attempt, the tile
+proof stage verdicts, the first error and each stack-gate program with its
+first regressions. Compile shards stream their build output and, on failure,
+name an infrastructure cause (registry authentication or rate limits, network,
+downloads, disk) so it is not mistaken for a code failure. Both are report-only
+and never change a job's verdict.
 See [GitHub's standard ARM64 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 
 The ARM host scope generates deterministic QFN fixture weights for bounded

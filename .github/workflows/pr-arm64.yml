@@ -211,6 +211,13 @@ jobs:
           printf '%s\n' "$TOOLCHAIN_CONTEXT" > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/toolchain.txt"
           read -r proof_status < "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/exit-code"
           [[ "$proof_status" == 0 ]]
+      - name: Summarize ARM64 failures
+        # Report-only: renders the evidence tree into the run summary and error
+        # annotations. It never changes the job verdict.
+        if: failure()
+        continue-on-error: true
+        shell: bash
+        run: python3 scripts/ci/ci_failure_summary.py arm64 "$RUNNER_TEMP/llaminar-arm64-evidence"
       - name: Retain ARM64 build and test evidence
         if: always()
         uses: actions/upload-artifact@v4

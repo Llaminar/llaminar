@@ -6042,6 +6042,11 @@ add_test(NAME V2_Unit_CompileShards
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_compile_shards.py)
 set_tests_properties(V2_Unit_CompileShards PROPERTIES
     LABELS "V2;Unit;BuildSystem;Container;Cache;Regression" TIMEOUT 30)
+add_test(NAME V2_Unit_CIFailureSummary
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_ci_failure_summary.py)
+set_tests_properties(V2_Unit_CIFailureSummary PROPERTIES
+    LABELS "V2;Unit;BuildSystem;Container;Regression" TIMEOUT 30)
 add_test(NAME V2_Integration_ToolchainCacheIdentity
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_toolchain_cache.py)

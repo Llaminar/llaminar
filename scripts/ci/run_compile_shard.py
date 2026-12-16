@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import uuid
 
+import ci_failure_summary
 import toolchain_cache
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -114,6 +116,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+## Output lines kept for failure classification; registry and auth errors print near the end.
+FAILURE_TAIL_LINES = 4000
+
+
+def run_streamed(command: list[str], label: str) -> None:
+    """Run the build, passing its output through unchanged; on failure, name an infrastructure cause.
+
+    A registry rate limit or authentication failure looks like any other failed compile in the
+    job log. The classification is report-only (summary + annotation); the failure still raises.
+    """
+    tail: deque[str] = deque(maxlen=FAILURE_TAIL_LINES)
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          errors="replace", bufsize=1) as process:
+        assert process.stdout is not None
+        for line in process.stdout:
+            sys.stdout.write(line)
+            tail.append(line)
+        returncode = process.wait()
+    if returncode != 0:
+        sys.stdout.flush()
+        ci_failure_summary.emit(*ci_failure_summary.classify_markdown(label, "".join(tail)))
+        raise subprocess.CalledProcessError(returncode, command)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     source_tree = args.source_tree or current_source_tree()
@@ -126,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         f"tree={source_tree[:12]}",
         flush=True,
     )
-    subprocess.run(command, check=True)
+    run_streamed(command, f"Compile shard {args.cpu_isa} {args.kind}-{args.shard_index}")
     receipt = verify_export(output_dir, args, source_tree)
     print(
         f"[compile-shard] verified targets={receipt['target_count']}/{receipt['total_kind_targets']} "
