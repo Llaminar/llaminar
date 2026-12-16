@@ -870,7 +870,7 @@ def table(records: list[dict], role_map: dict, source: str, side: str = "baselin
     }
 
 
-KEY = re.compile(r"^(NEON|NEON_DOTPROD|NEON_I8MM)/(?:[1-4]:[0-2]:[01]:[0-9]:(?:[0-3]|7|11):[01]|"
+KEY = re.compile(r"^(NEON|NEON_DOTPROD|NEON_I8MM)/(?:[1-4]:[0-2]:[01]:[0-9]:(?:[0-4]|7|11):[01]|"
                  r"compact:\d+:(?:4|8|16):[1-4]:[01]:[01-]:[0-2])(?:@[A-Za-z0-9_.+-]+)?$")
 HASHES = ("generator_sha256", "admission_sha256", "probe_sha256", "closure_sha256", "object_sha256",
           "assembly_sha256", "target_command_sha256")

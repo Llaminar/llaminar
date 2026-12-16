@@ -113,7 +113,7 @@ def derive_keys(keymap: dict) -> tuple[dict, dict]:
     return formats, keys
 
 
-TAIL = re.compile(r"^[0-9]:(?:[0-3]|7|11):[01]$")
+TAIL = re.compile(r"^[0-9]:(?:[0-4]|7|11):[01]$")
 COMPACT_TAIL = "compact"
 
 
