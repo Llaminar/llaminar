@@ -4022,7 +4022,9 @@ int rocmLMHeadShadow_screenAndSeedFusedAllGather(
     }
 
     const auto &hw = llaminar2::rocmHardwareMetadata().at(device_id);
-    const int cu_count = std::max(1, hw.compute_units);
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+    // cap 1-WG/CU persistent shadow-screen Pass 1 to 56 CTAs (4 x 14, leaving 1 free CU/SE).
+    const int cu_count = std::max(1, llaminar2::rocmSafe1WGPerCUPersistentCUs(hw));
     const bool draft_shortlist = ws->draft_shortlist.enabled;
     const bool draft_unrefined = !draft_shortlist && ws->draft_shortlist.skip_upper_bound_write;
     if (draft_shortlist && !ws->draft_shortlist.validForShortlist())
@@ -4272,7 +4274,9 @@ int rocmLMHeadShadow_compactAndRefineFusedAllGather(
     }
 
     const auto &hw = llaminar2::rocmHardwareMetadata().at(device_id);
-    const int cu_count = std::max(1, hw.compute_units);
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+    // cap 1-WG/CU persistent shadow-screen Pass 2 to 56 CTAs (4 x 14, leaving 1 free CU/SE).
+    const int cu_count = std::max(1, llaminar2::rocmSafe1WGPerCUPersistentCUs(hw));
     const int pass2_threads = (hw.maximum_threads_per_block >= 512) ? 512 : 256;
     const int pass2_sgs_per_cta = pass2_threads >> 4;
     const int pass2_live_ctas = std::max(1, (shadow->N + pass2_sgs_per_cta - 1) / pass2_sgs_per_cta);

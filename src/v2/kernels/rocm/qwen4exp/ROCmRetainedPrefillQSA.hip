@@ -209,13 +209,19 @@ hipError_t prepareROCmRetainedPrefillQSAPre(
     hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, kThreads, 0);
     if (st == hipSuccess)
     {
-        const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device);
+        const int cus = hw.compute_units;
         if (active > 0 && cus > 0)
         {
+            // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+            // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with `prefillGridSync`.
+            const int safe_cus = (active == 1)
+                ? llaminar2::rocmSafe1WGPerCUPersistentCUs(hw)
+                : cus;
             const int reserved_cus = (reserve_coresidency && cus > 8)
                 ? 6
                 : ((reserve_coresidency && cus > 4) ? 4 : 0);
-            const int usable_cus = (cus > reserved_cus) ? (cus - reserved_cus) : 1;
+            const int usable_cus = std::min(safe_cus, (cus > reserved_cus) ? (cus - reserved_cus) : 1);
             admission.invocation = bound;
             admission.function = fn;
             admission.device = device;
@@ -315,13 +321,19 @@ hipError_t prepareROCmRetainedPrefillQSAPost(
     hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, kThreads, 0);
     if (st == hipSuccess)
     {
-        const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device);
+        const int cus = hw.compute_units;
         if (active > 0 && cus > 0)
         {
+            // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+            // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with `prefillGridSync`.
+            const int safe_cus = (active == 1)
+                ? llaminar2::rocmSafe1WGPerCUPersistentCUs(hw)
+                : cus;
             const int reserved_cus = (reserve_coresidency && cus > 8)
                 ? 6
                 : ((reserve_coresidency && cus > 4) ? 4 : 0);
-            const int usable_cus = (cus > reserved_cus) ? (cus - reserved_cus) : 1;
+            const int usable_cus = std::min(safe_cus, (cus > reserved_cus) ? (cus - reserved_cus) : 1);
             admission.invocation = bound;
             admission.function = fn;
             admission.device = device;
@@ -425,13 +437,19 @@ hipError_t prepareROCmRetainedPrefillPLE(
     hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, kThreads, 0);
     if (st == hipSuccess)
     {
-        const int cus = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device);
+        const int cus = hw.compute_units;
         if (active > 0 && cus > 0)
         {
+            // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+            // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with `prefillGridSync`.
+            const int safe_cus = (active == 1)
+                ? llaminar2::rocmSafe1WGPerCUPersistentCUs(hw)
+                : cus;
             const int reserved_cus = (reserve_coresidency && cus > 8)
                 ? 6
                 : ((reserve_coresidency && cus > 4) ? 4 : 0);
-            const int usable_cus = (cus > reserved_cus) ? (cus - reserved_cus) : 1;
+            const int usable_cus = std::min(safe_cus, (cus > reserved_cus) ? (cus - reserved_cus) : 1);
             admission.invocation = bound;
             admission.function = fn;
             admission.device = device;

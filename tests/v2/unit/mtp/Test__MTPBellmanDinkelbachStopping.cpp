@@ -22,6 +22,7 @@
  *      2x3090 (DynamicDeviceEnvelope), 2x3090+4xMI50 TieredOverlay
  *      (ExactLogicalRows), and heterogeneous PP (CUDA MoE d >= 4).
  */
+#include "execution/mtp/DeviceGenerationContract.h"
 #include "execution/mtp/MTPDepthController.h"
 #include "execution/mtp/MTPDepthPolicyBellmanDinkelbach.h"
 #include "execution/mtp/MTPDeviceGenerationPolicy.h"
@@ -588,5 +589,282 @@ TEST(MTPBellmanDinkelbachStopping, HostAndDeviceReplayExactSymmetryAndReset)
         }
         EXPECT_LE(host.currentDepth(), 3);
         EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], host.currentDepth());
+    }
+}
+
+TEST(MTPBellmanDinkelbachStopping,
+     ContextHeadroomBoundsDynamicRegimeARegimeBAndFixedDepthWithoutTrap)
+{
+    using namespace llaminar2::sampling_math;
+
+    auto make_cfg = [](MTPDepthPolicyBackend backend, MTPDepthPolicyMode mode,
+                       int min_d, int max_d, int init_d) {
+        MTPRuntimeConfig cfg;
+        cfg.enabled = true;
+        cfg.draft_tokens = max_d;
+        cfg.graph_capacity_draft_tokens = max_d;
+        cfg.verify_mode = MTPVerifyMode::SpeculativeSampling;
+        cfg.depth_policy.mode = mode;
+        cfg.depth_policy.backend = backend;
+        cfg.depth_policy.model_class = MTPDepthPolicyModelClass::MoE;
+        cfg.depth_policy.min_depth = min_d;
+        cfg.depth_policy.max_depth = max_d;
+        cfg.depth_policy.initial_depth = init_d;
+        return cfg;
+    };
+
+    // 1) Dynamic MTP Regime B (CUDA native conditional loop, context=32768, prompt=32748):
+    //    headroom=20 -> max safe speculative budget = headroom - min_depth(1) = 19.
+    //    Replays through the final 19 tokens down to prefix<=32767 and proves:
+    //      - over-admitting budget=20 is rejected at initialization (invalid state unrepresentable)
+    //      - prefix + live_rows NEVER exceeds kv_token_capacity=32768
+    //      - validateDeviceGenerationTerminal() returns None (strict accounting intact!)
+    {
+        constexpr int kCap = 32768;
+        constexpr int kPrompt = 32748;
+        constexpr int kHeadroom = kCap - kPrompt; // 20
+        constexpr int kSafeBudget = kHeadroom - 1; // 19 (headroom - leading(0) - min_depth(1))
+        auto cfg = make_cfg(MTPDepthPolicyBackend::CUDA, MTPDepthPolicyMode::Dynamic, 1, 15, 15);
+        auto dev_policy = resolveMTPDeviceGenerationDepthPolicy(cfg);
+        dev_policy.enable_per_hop_stopping = true;
+        ASSERT_TRUE(dev_policy.valid());
+
+        // Over-admitting budget==headroom (leaving headroom=1 on the final step) must fail cleanly.
+        {
+            std::array<int, kDeviceGenerationControlCount> bad_ctrl{};
+            DeviceGenerationInitialization init{};
+            init.initial_kv_headroom = kHeadroom;
+            EXPECT_FALSE(initialize_device_generation_control(
+                kHeadroom, kCap, dev_policy, bad_ctrl.data(),
+                DeviceGenerationLeadingRowDisposition::PendingResponse, init));
+        }
+
+        std::array<int, kDeviceGenerationControlCount> control{};
+        DeviceGenerationInitialization init{};
+        init.initial_kv_headroom = kHeadroom; // 20
+        ASSERT_TRUE(initialize_device_generation_control(
+            kSafeBudget, kCap, dev_policy, control.data(),
+            DeviceGenerationLeadingRowDisposition::PendingResponse, init));
+
+        int prefix = kPrompt;
+        std::array<int32_t, kCap> responses{};
+        int txs = 0;
+        while (control[kDeviceGenerationControlRequestComplete] == 0)
+        {
+            ASSERT_LT(++txs, 64);
+            const int start_depth = control[kDeviceGenerationControlCurrentDraftDepth];
+            const int start_headroom = control[kDeviceGenerationControlRemainingKVHeadroom];
+            ASSERT_EQ(start_headroom, kCap - prefix);
+            ASSERT_LE(prefix + start_depth + 1, kCap)
+                << "tx=" << txs << " start_depth=" << start_depth << " prefix=" << prefix;
+
+            // Simulate per-hop drafting with maximal confidence (100%) to verify
+            // per-hop stopping itself never advances CurrentDraftDepth past headroom - 1.
+            int issued = 0;
+            for (int slot = 0; slot < 15; ++slot)
+            {
+                if (slot > 0 && control[kDeviceGenerationControlCurrentDraftDepth] < slot + 1)
+                    break;
+                issued = slot + 1;
+                const bool cont = mtp2_after_draft_hop_device(
+                    slot, 1.0f, control.data());
+                ASSERT_EQ(control[kDeviceGenerationControlOk], 1);
+                ASSERT_EQ(cont, control[kDeviceGenerationControlMtp2PerHopContinueFlag] != 0);
+                ASSERT_LE(control[kDeviceGenerationControlCurrentDraftDepth], start_headroom - 1);
+                ASSERT_LE(prefix + control[kDeviceGenerationControlActiveVerifierRowCount], kCap);
+                if (!cont)
+                    break;
+            }
+            const int active_rows = control[kDeviceGenerationControlActiveVerifierRowCount];
+            ASSERT_EQ(active_rows, issued + 1);
+            ASSERT_LE(prefix + active_rows, kCap);
+
+            const int budget = prepare_device_generation_transaction_budget(
+                16, 1024, control.data());
+            ASSERT_GT(budget, 0);
+
+            // Simulate accepting min(3, issued) drafts on each transaction.
+            const int accepted = std::min(3, issued);
+            const int leading = control[kDeviceGenerationControlNextLeadingCommittedOutputCount];
+            const int newly_emitted = std::min(budget, accepted + 2 - leading);
+            const int output_count = newly_emitted + leading;
+            const int commit_count = std::min(accepted + 1, budget);
+            std::array<int, kSpeculativeBatchMetaCount> compact_meta{};
+            compact_meta[kSpecBatchMetaOk] = 1;
+            compact_meta[kSpecBatchMetaOutputCount] = output_count;
+            compact_meta[kSpecBatchMetaAcceptedSpeculativePrefix] = accepted;
+            compact_meta[kSpecBatchMetaTargetVerifierStateCommitCount] = commit_count;
+            compact_meta[kSpecBatchMetaReadyToken] = 999;
+            compact_meta[kSpecBatchMetaRejectedVerifiedToken] = (accepted < issued) ? 999 : -1;
+            compact_meta[kSpecBatchMetaStoppedOnOutput] = 0;
+            compact_meta[kSpecBatchMetaAllSpeculativeAccepted] = (accepted == issued) ? 1 : 0;
+            compact_meta[kSpecBatchMetaConsumedVerifierRows] = accepted + 1;
+            compact_meta[kSpecBatchMetaSampledTerminal] = 0;
+            compact_meta[kSpecBatchMetaCommitBoundaryClipped] = (budget < active_rows) ? 1 : 0;
+            compact_meta[kSpecBatchMetaLeadingCommittedOutputCount] = leading;
+            std::array<int32_t, 16> compact_tokens{};
+            for (int i = 0; i < 16; ++i) compact_tokens[static_cast<size_t>(i)] = 100 + txs * 16 + i;
+
+            ASSERT_TRUE(append_speculative_outcome_to_device_generation(
+                compact_tokens.data(), static_cast<int>(compact_tokens.size()),
+                compact_meta.data(), static_cast<int>(compact_meta.size()),
+                responses.data(), kCap, control.data()));
+            prefix += commit_count;
+            ASSERT_LE(prefix, kCap);
+        }
+        EXPECT_EQ(control[kDeviceGenerationControlOk], 1);
+        EXPECT_EQ(control[kDeviceGenerationControlResponseTokenCount], kSafeBudget);
+        EXPECT_EQ(control[kDeviceGenerationControlRemainingTokenCount], 0);
+        EXPECT_EQ(control[kDeviceGenerationControlErrorCode],
+                  static_cast<int>(DeviceGenerationError::None));
+        const DeviceGenerationAdmissionRequest admission{
+            .request_count = 1,
+            .max_new_tokens = kSafeBudget,
+            .kind = DeviceGenerationAdmissionKind::NewRequest,
+            .depth_policy = dev_policy,
+            .initial_leading_row_disposition = DeviceGenerationLeadingRowDisposition::PendingResponse,
+            .initial_target_counts = DeviceGenerationInitialTargetCounts(std::vector<int>{kPrompt}),
+        };
+        EXPECT_EQ(validateDeviceGenerationTerminal(
+                      std::span<const int, kDeviceGenerationControlCount>(control),
+                      admission, kCap, 0, 0),
+                  DeviceGenerationTerminalError::None);
+    }
+
+    // 2) Dynamic MTP Regime A (ROCm ticket loop, initial headroom=10 < initial_depth=15):
+    //    Clamps at admission (15 -> 9), admits safe budget=9 (headroom - min_depth(1)),
+    //    updates cleanly across steps, and validates cleanly with DeviceGenerationTerminalError::None.
+    {
+        constexpr int kCap = 32768;
+        constexpr int kPrompt = 32758;
+        constexpr int kHeadroom = kCap - kPrompt; // 10 -> max depth 9
+        constexpr int kSafeBudget = kHeadroom - 1; // 9
+        auto cfg = make_cfg(MTPDepthPolicyBackend::ROCm, MTPDepthPolicyMode::Dynamic, 1, 15, 15);
+        auto dev_policy = resolveMTPDeviceGenerationDepthPolicy(cfg);
+        dev_policy.enable_per_hop_stopping = false;
+        ASSERT_TRUE(dev_policy.valid());
+
+        std::array<int, kDeviceGenerationControlCount> control{};
+        DeviceGenerationInitialization init{};
+        init.initial_kv_headroom = kHeadroom;
+        ASSERT_TRUE(initialize_device_generation_control(
+            kSafeBudget, kCap, dev_policy, control.data(),
+            DeviceGenerationLeadingRowDisposition::PendingResponse, init));
+        EXPECT_EQ(control[kDeviceGenerationControlCurrentDraftDepth], 9);
+        EXPECT_EQ(control[kDeviceGenerationControlActiveVerifierRowCount], 10);
+
+        int prefix = kPrompt;
+        std::array<int32_t, kCap> responses{};
+        int txs = 0;
+        while (control[kDeviceGenerationControlRequestComplete] == 0)
+        {
+            ASSERT_LT(++txs, 32);
+            const int d = control[kDeviceGenerationControlCurrentDraftDepth];
+            ASSERT_LE(prefix + d + 1, kCap);
+            const int budget = prepare_device_generation_transaction_budget(16, 1024, control.data());
+            ASSERT_GT(budget, 0);
+            const int accepted = std::min(2, d);
+            const int leading_skip = control[kDeviceGenerationControlNextLeadingCommittedOutputCount];
+            const int newly_emitted = std::min(budget, accepted + 2 - leading_skip);
+            const int commit_count = std::min(accepted + 1, budget);
+            std::array<int, kSpeculativeBatchMetaCount> compact_meta{};
+            compact_meta[kSpecBatchMetaOk] = 1;
+            compact_meta[kSpecBatchMetaOutputCount] = newly_emitted + leading_skip;
+            compact_meta[kSpecBatchMetaAcceptedSpeculativePrefix] = accepted;
+            compact_meta[kSpecBatchMetaTargetVerifierStateCommitCount] = commit_count;
+            compact_meta[kSpecBatchMetaReadyToken] = 42;
+            compact_meta[kSpecBatchMetaRejectedVerifiedToken] = (accepted < d) ? 42 : -1;
+            compact_meta[kSpecBatchMetaStoppedOnOutput] = 0;
+            compact_meta[kSpecBatchMetaAllSpeculativeAccepted] = (accepted == d) ? 1 : 0;
+            compact_meta[kSpecBatchMetaConsumedVerifierRows] = accepted + 1;
+            compact_meta[kSpecBatchMetaSampledTerminal] = 0;
+            compact_meta[kSpecBatchMetaCommitBoundaryClipped] = (budget < d + 1) ? 1 : 0;
+            compact_meta[kSpecBatchMetaLeadingCommittedOutputCount] = leading_skip;
+            std::array<int32_t, 16> compact_tokens{};
+            compact_tokens.fill(42);
+            ASSERT_TRUE(append_speculative_outcome_to_device_generation(
+                compact_tokens.data(), static_cast<int>(compact_tokens.size()),
+                compact_meta.data(), static_cast<int>(compact_meta.size()),
+                responses.data(), kCap, control.data()));
+            prefix += commit_count;
+        }
+        EXPECT_EQ(control[kDeviceGenerationControlOk], 1);
+        EXPECT_EQ(control[kDeviceGenerationControlResponseTokenCount], kSafeBudget);
+        EXPECT_EQ(control[kDeviceGenerationControlRemainingTokenCount], 0);
+        const DeviceGenerationAdmissionRequest admission{
+            .request_count = 1,
+            .max_new_tokens = kSafeBudget,
+            .kind = DeviceGenerationAdmissionKind::NewRequest,
+            .depth_policy = dev_policy,
+            .initial_leading_row_disposition = DeviceGenerationLeadingRowDisposition::PendingResponse,
+            .initial_target_counts = DeviceGenerationInitialTargetCounts(std::vector<int>{kPrompt}),
+        };
+        EXPECT_EQ(validateDeviceGenerationTerminal(
+                      std::span<const int, kDeviceGenerationControlCount>(control),
+                      admission, kCap, 0, 0),
+                  DeviceGenerationTerminalError::None);
+    }
+
+    // 3) Fixed depth D=5 rejects admission when budget > headroom - 5 and succeeds
+    //    with validateDeviceGenerationTerminal() == None for safe budget=2 (headroom=7 -> 5).
+    {
+        auto fixed_policy = DeviceGenerationPolicy::fixed(5);
+        ASSERT_TRUE(fixed_policy.valid());
+        std::array<int, kDeviceGenerationControlCount> control{};
+        DeviceGenerationInitialization tight_init{};
+        tight_init.initial_kv_headroom = 5; // Needs 6 slots for depth 5
+        EXPECT_FALSE(initialize_device_generation_control(
+            1, 64, fixed_policy, control.data(),
+            DeviceGenerationLeadingRowDisposition::PendingResponse, tight_init));
+
+        DeviceGenerationInitialization over_budget_init{};
+        over_budget_init.initial_kv_headroom = 7; // Safe budget = 7 - 5 = 2; budget=3 must fail!
+        EXPECT_FALSE(initialize_device_generation_control(
+            3, 64, fixed_policy, control.data(),
+            DeviceGenerationLeadingRowDisposition::PendingResponse, over_budget_init));
+
+        DeviceGenerationInitialization ok_init{};
+        ok_init.initial_kv_headroom = 7; // Safe budget = 7 - 5 = 2
+        ASSERT_TRUE(initialize_device_generation_control(
+            2, 64, fixed_policy, control.data(),
+            DeviceGenerationLeadingRowDisposition::PendingResponse, ok_init));
+        const int budget = prepare_device_generation_transaction_budget(16, 1024, control.data());
+        ASSERT_EQ(budget, 2);
+        std::array<int, kSpeculativeBatchMetaCount> compact_meta{};
+        compact_meta[kSpecBatchMetaOk] = 1;
+        compact_meta[kSpecBatchMetaOutputCount] = 2;
+        compact_meta[kSpecBatchMetaAcceptedSpeculativePrefix] = 1;
+        compact_meta[kSpecBatchMetaTargetVerifierStateCommitCount] = 2; // headroom 7 -> 5
+        compact_meta[kSpecBatchMetaReadyToken] = 7;
+        compact_meta[kSpecBatchMetaRejectedVerifiedToken] = -1;
+        compact_meta[kSpecBatchMetaStoppedOnOutput] = 0;
+        compact_meta[kSpecBatchMetaAllSpeculativeAccepted] = 0;
+        compact_meta[kSpecBatchMetaConsumedVerifierRows] = 2;
+        compact_meta[kSpecBatchMetaSampledTerminal] = 0;
+        compact_meta[kSpecBatchMetaCommitBoundaryClipped] = 1;
+        compact_meta[kSpecBatchMetaLeadingCommittedOutputCount] = 0;
+        std::array<int32_t, 16> compact_tokens{};
+        compact_tokens.fill(7);
+        std::array<int32_t, 64> responses{};
+        ASSERT_TRUE(append_speculative_outcome_to_device_generation(
+            compact_tokens.data(), static_cast<int>(compact_tokens.size()),
+            compact_meta.data(), static_cast<int>(compact_meta.size()),
+            responses.data(), 64, control.data()));
+        EXPECT_EQ(control[kDeviceGenerationControlOk], 1);
+        EXPECT_EQ(control[kDeviceGenerationControlRequestComplete], 1);
+        EXPECT_EQ(control[kDeviceGenerationControlRemainingTokenCount], 0);
+        EXPECT_EQ(control[kDeviceGenerationControlRemainingKVHeadroom], 5);
+        const DeviceGenerationAdmissionRequest admission{
+            .request_count = 1,
+            .max_new_tokens = 2,
+            .kind = DeviceGenerationAdmissionKind::NewRequest,
+            .depth_policy = fixed_policy,
+            .initial_leading_row_disposition = DeviceGenerationLeadingRowDisposition::PendingResponse,
+            .initial_target_counts = DeviceGenerationInitialTargetCounts(std::vector<int>{57}),
+        };
+        EXPECT_EQ(validateDeviceGenerationTerminal(
+                      std::span<const int, kDeviceGenerationControlCount>(control),
+                      admission, 64, 0, 0),
+                  DeviceGenerationTerminalError::None);
     }
 }

@@ -198,10 +198,15 @@ TEST(ROCmFastHCFFNCodebookDispatch, CoversAllUnslothQFNQuantMixesWithoutCompatFa
         EXPECT_FALSE(isFastMappedFFNSuffixCompatFunction(mapped)) << c.label;
 
         const auto args = makeCompactEligibleArgs(exec);
-        const void *selected_compact = selectFullNativeHCFFNCompactKernelFunction(
-            args, /*grid=*/60u, /*dynamic_bytes=*/56320u, /*allow_compat=*/false);
-        EXPECT_EQ(selected_compact, compact) << c.label;
-        EXPECT_FALSE(isFastFullNativeHCFFNCompatFunction(selected_compact)) << c.label;
+        const std::size_t dyn_bytes = fastFullNativeHCFFNDynamicBytes(args, 0u, 65536u - 3456u);
+        ASSERT_EQ(dyn_bytes, 61568u);
+        for (const std::uint32_t grid : {56u, 60u})
+        {
+            const void *selected_compact = selectFullNativeHCFFNCompactKernelFunction(
+                args, grid, /*dynamic_bytes=*/dyn_bytes, /*allow_compat=*/false);
+            EXPECT_EQ(selected_compact, compact) << c.label << " grid=" << grid;
+            EXPECT_FALSE(isFastFullNativeHCFFNCompatFunction(selected_compact)) << c.label << " grid=" << grid;
+        }
 
         // Also prove IQ4_NL (4u) HC_Down & HC_Up dispatch safely:
         // - IQ4_NL experts select their specialized CompactFastPath kernel (zero compat fallback);
@@ -212,22 +217,28 @@ TEST(ROCmFastHCFFNCodebookDispatch, CoversAllUnslothQFNQuantMixesWithoutCompatFa
             auto iq4nl_hc_args = args;
             iq4nl_hc_args.prefix.hc.down_weights.codebook_id = kIQ4NL;
             iq4nl_hc_args.prefix.hc.up.weights.codebook_id = kIQ4NL;
-            const void *iq4nl_compact = selectFullNativeHCFFNCompactKernelFunction(
-                iq4nl_hc_args, /*grid=*/60u, /*dynamic_bytes=*/56320u, /*allow_compat=*/false);
-            EXPECT_EQ(iq4nl_compact, compact) << "IQ4_NL HC prefix compact selection";
+            for (const std::uint32_t grid : {56u, 60u})
+            {
+                const void *iq4nl_compact = selectFullNativeHCFFNCompactKernelFunction(
+                    iq4nl_hc_args, grid, /*dynamic_bytes=*/dyn_bytes, /*allow_compat=*/false);
+                EXPECT_EQ(iq4nl_compact, compact) << "IQ4_NL HC prefix compact selection grid=" << grid;
+            }
         }
         else if (std::string(c.label) == "UD-Q4_K_XL_main")
         {
             auto mixed_iq4nl_hc_args = args;
             mixed_iq4nl_hc_args.prefix.hc.down_weights.codebook_id = kIQ4NL;
             mixed_iq4nl_hc_args.prefix.hc.up.weights.codebook_id = kIQ4NL;
-            EXPECT_EQ(selectFullNativeHCFFNCompactKernelFunction(
-                          mixed_iq4nl_hc_args, /*grid=*/60u, /*dynamic_bytes=*/56320u, /*allow_compat=*/false),
-                      nullptr);
-            const void *mixed_compat = selectFullNativeHCFFNCompactKernelFunction(
-                mixed_iq4nl_hc_args, /*grid=*/60u, /*dynamic_bytes=*/56320u, /*allow_compat=*/true);
-            EXPECT_NE(mixed_compat, nullptr);
-            EXPECT_TRUE(isFastFullNativeHCFFNCompatFunction(mixed_compat));
+            for (const std::uint32_t grid : {56u, 60u})
+            {
+                EXPECT_EQ(selectFullNativeHCFFNCompactKernelFunction(
+                              mixed_iq4nl_hc_args, grid, /*dynamic_bytes=*/dyn_bytes, /*allow_compat=*/false),
+                          nullptr);
+                const void *mixed_compat = selectFullNativeHCFFNCompactKernelFunction(
+                    mixed_iq4nl_hc_args, grid, /*dynamic_bytes=*/dyn_bytes, /*allow_compat=*/true);
+                EXPECT_NE(mixed_compat, nullptr);
+                EXPECT_TRUE(isFastFullNativeHCFFNCompatFunction(mixed_compat));
+            }
         }
 
         const void *follower_spec = fastMappedFollowerMoESpecializedFunction(c.routed_gate, c.routed_down);
@@ -314,10 +325,14 @@ TEST(ROCmFastHCFFNCodebookDispatch, IsolatesUnseenCustomMixInExplicitCompatLayer
 
     // When allow_compat=false, compact selection must refuse to silently return CompatCompact.
     const auto args = makeCompactEligibleArgs(custom);
-    EXPECT_EQ(selectFullNativeHCFFNCompactKernelFunction(args, 60u, 56320u, /*allow_compat=*/false), nullptr);
-    const void *compat_compact = selectFullNativeHCFFNCompactKernelFunction(args, 60u, 56320u, /*allow_compat=*/true);
-    EXPECT_NE(compat_compact, nullptr);
-    EXPECT_TRUE(isFastFullNativeHCFFNCompatFunction(compat_compact));
+    const std::size_t dyn_bytes = fastFullNativeHCFFNDynamicBytes(args, 0u, 65536u - 3456u);
+    for (const std::uint32_t grid : {56u, 60u})
+    {
+        EXPECT_EQ(selectFullNativeHCFFNCompactKernelFunction(args, grid, dyn_bytes, /*allow_compat=*/false), nullptr);
+        const void *compat_compact = selectFullNativeHCFFNCompactKernelFunction(args, grid, dyn_bytes, /*allow_compat=*/true);
+        EXPECT_NE(compat_compact, nullptr);
+        EXPECT_TRUE(isFastFullNativeHCFFNCompatFunction(compat_compact));
+    }
 }
 
 } // namespace

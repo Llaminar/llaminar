@@ -282,7 +282,7 @@ class PublicDocumentationTests(unittest.TestCase):
             self.assertEqual(observed.e2e,{})
             self.assertEqual(observed.accuracy,reports)
             public_docs.render_release(observed,root/'page')
-            self.assertIn('five-phase OpenCode',(root/'page/index.md').read_text())
+            self.assertIn('ten-phase OpenCode',(root/'page/index.md').read_text())
             (assets/'accuracy-rows-avx2.csv').write_text('changed numerical evidence')
             with self.assertRaisesRegex(ValueError,'CSV changed'):
                 public_docs.load_evidence(pair['repository'],metadata,assets)
@@ -298,7 +298,7 @@ class PublicDocumentationTests(unittest.TestCase):
                 accuracy={isa:{} for isa in suite.ISAS},coding={'expected_jobs':0})
             public_docs.render_release(evidence,root/'page')
             text='\n'.join(path.read_text() for path in (root/'page').glob('*.md'))
-            self.assertIn('five-phase OpenCode',text)
+            self.assertIn('ten-phase OpenCode',text)
             self.assertIn('accuracy-rows-avx512.csv',text)
             self.assertNotIn('HTTP end-to-end suite',text)
             self.assertNotIn('e2e-avx512.json',text)

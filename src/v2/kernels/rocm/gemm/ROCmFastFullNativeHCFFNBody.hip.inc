@@ -2618,7 +2618,7 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
     const bool router_1b_ok = waveUniform(
         (nl > 0u) && (nl <= 12u) && (part_q4 > 0u) && ((part_pairs & 3u) == 0u) && (part_pairs * 8u == u_pairs) &&
         ((reinterpret_cast<std::uintptr_t>(w32_all) & 15u) == 0u) &&
-        (total_q4 <= 3072u) && (router_lds_avail_pad >= nl * 8u * part_stride * 16u));
+        (total_q4 <= 4096u) && (router_lds_avail_pad >= nl * 8u * part_stride * 16u));
     if constexpr (CompactFastPath) {
         if (__builtin_expect(!router_1b_ok || (part_pairs >> 2) != 40u || !defer_shared_to_p2 || (H >> 2) > 640u, 0))
             __builtin_trap();
@@ -2646,6 +2646,7 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
     const bool wave_rw0 = waveUniform(wave_base_tid < total_q4);
     const bool wave_rw1 = waveUniform(wave_base_tid + 1024u < total_q4);
     const bool wave_rw2 = waveUniform(wave_base_tid + 2048u < total_q4);
+    const bool wave_rw3 = waveUniform(wave_base_tid + 3072u < total_q4);
     float4 h_val0{};
     if constexpr (CompactFastPath) {
         if (wave_h) {
@@ -2656,7 +2657,7 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
         h_val0 = globalWeight<float4>(hidden4 + tid);
     }
 
-    int4 rw0{}, rw1{}, rw2{};
+    int4 rw0{}, rw1{}, rw2{}, rw3{};
     if (use_1b_4simd_router) {
         const auto* w_base4 = reinterpret_cast<const int4*>(w32_all + std::size_t(router_rows.begin) * u_pairs);
         if constexpr (CompactFastPath) {
@@ -2665,10 +2666,12 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
             rw0 = full_hc_native::ntWeightRead<int4>(w_base4 + idx0);
             rw1 = full_hc_native::ntWeightRead<int4>(w_base4 + idx1);
             if (wave_rw2) rw2 = full_hc_native::ntWeightRead<int4>(w_base4 + tid + 2048u);
+            if (wave_rw3) rw3 = full_hc_native::ntWeightRead<int4>(w_base4 + tid + 3072u);
         } else {
             if (tid < total_q4) rw0 = full_hc_native::ntWeightRead<int4>(w_base4 + tid);
             if (tid + 1024u < total_q4) rw1 = full_hc_native::ntWeightRead<int4>(w_base4 + tid + 1024u);
             if (tid + 2048u < total_q4) rw2 = full_hc_native::ntWeightRead<int4>(w_base4 + tid + 2048u);
+            if (tid + 3072u < total_q4) rw3 = full_hc_native::ntWeightRead<int4>(w_base4 + tid + 3072u);
         }
     }
 
@@ -2739,10 +2742,12 @@ __device__ __forceinline__ void fastRouterAndSharedPhase(
             if (wave_rw0) st_rw_uncond(tid, rw0);
             if (wave_rw1) st_rw_uncond(tid + 1024u, rw1);
             if (wave_rw2) st_rw_uncond(tid + 2048u, rw2);
+            if (wave_rw3) st_rw_uncond(tid + 3072u, rw3);
         } else {
             if (tid < total_q4) st_rw_uncond(tid, rw0);
             if (tid + 1024u < total_q4) st_rw_uncond(tid + 1024u, rw1);
             if (tid + 2048u < total_q4) st_rw_uncond(tid + 2048u, rw2);
+            if (tid + 3072u < total_q4) st_rw_uncond(tid + 3072u, rw3);
         }
     }
     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
