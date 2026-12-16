@@ -1222,12 +1222,20 @@ namespace llaminar2::cpu::native_quantised
             }
             else if constexpr (Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0)
             {
-                // Rolled: two decoded groups live at a time. Unrolling all four pairs
-                // hoists eight decodes ahead of the SMMLAs and spills the pair dots.
-#pragma GCC unroll 1
-                for (int group = 0; group < 8; group += 2)
-                    consumePair<Ops>(q2_0Group(unit, column, group), q2_0Group(unit, column, group + 1),
-                        block, group, low01, low23, low);
+                // Two decoded groups live at a time. A plain unroll hoists all eight
+                // decodes ahead of the SMMLAs and spills the pair dots; retiring each
+                // pair's dots through the unit pointer keeps the next loads behind them.
+                // Fully unrolled, so the walk forms no machine loop.
+                const std::uint8_t *pair_unit = unit;
+                forEachGroup<4>([&]<int Pair>() __attribute__((always_inline)) {
+                    consumePair<Ops>(q2_0Group(pair_unit, column, 2 * Pair), q2_0Group(pair_unit, column, 2 * Pair + 1),
+                        block, 2 * Pair, low01, low23, low);
+#pragma GCC unroll 2
+                    for (std::size_t pair = 0; pair < Pairs; ++pair)
+                        asm("" : "+w"(low01[pair]), "+w"(low23[pair]), "+r"(pair_unit));
+                    if constexpr (Rows % 2 != 0)
+                        asm("" : "+w"(low[Rows - 1]));
+                });
             }
             else if constexpr (Physical == Encoding::NibbleLUT || Physical == Encoding::NibbleLUTSourceScale ||
                                Physical == Encoding::Q4KSuperblockCoded)
