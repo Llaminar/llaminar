@@ -300,14 +300,14 @@ CUDA path requires. On RTX 3090 (sm_86) and H100 NVL (sm_90): 12 tokens equal to
   parent including its forward graphs, so no seam drives the controller alone yet. The observable record
   (5 transactions, 7 accepted rows, tokens, logs) was taken on H100 on 2026-12-15 and is retained on the
   measuring host.
-- Separate graph (the DSpark parts move with #94): `DeepSeekV4Graph` still derives from `Qwen35MoEGraph`. About 40 `deepseek_v4` branches
+- Separate graph ([#99](https://github.com/Llaminar/llaminar/issues/99); the DSpark parts move with #94): `DeepSeekV4Graph` still derives from `Qwen35MoEGraph`. About 40 `deepseek_v4` branches
   in `QwenGraphBase*.cpp` and `Qwen35MoEGraph*.cpp`, the DSpark committed-Q8 projection in
   `CUDANativeQuantisedPrefillShard7.cu` and the builder dispatch in `QwenStandardGraphConfigBuilder.cpp` move
   with a standalone DeepSeek-V4 graph, which consumes `ModelCapabilities` unchanged.
-- Automatic planning does not propose DeepSeek-V4 dense TP; on 2×H100 it selects a single-GPU continuation
+- Automatic planning ([#100](https://github.com/Llaminar/llaminar/issues/100)) does not propose DeepSeek-V4 dense TP; on 2×H100 it selects a single-GPU continuation
   with routed experts spread across the GPUs. Dense TP is authored (command above). The follow-up must
   generate only `DenseCUDADomain`-valid proposals, because one non-capacity rejection aborts the whole
-  planning run; it belongs with the standalone graph work.
+  planning run; it is split from the standalone graph work.
 - ROCm graph, PP, CPU dense TP, per-sequence state and batching, learned `--mtp`, CUDA DSpark stochastic
   sampling and dynamic depth, a CUDA DSpark serve and SM90 run, multi-rank image requests and an
   eight-image GPU-tower workspace.
