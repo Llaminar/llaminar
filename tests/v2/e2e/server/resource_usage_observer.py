@@ -194,6 +194,8 @@ def process_inventory(container_ids: frozenset[str], *, proc: Path = Path('/proc
             comm = (directory / 'comm').read_text().strip()
             fields = (directory / 'stat').read_text().rsplit(')', 1)[1].split()
             row = {'pid': int(directory.name), 'comm': comm, 'start_ticks': int(fields[19])}
+            if comm == 'llaminar_mpi_se':
+                row['ppid'] = int(fields[1])
             if comm == 'llaminar2':
                 row.update(read_process_status(directory / 'status', row['pid']))
                 row['drm_clients'] = drm_clients(directory / 'fdinfo')

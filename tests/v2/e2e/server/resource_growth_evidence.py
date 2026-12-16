@@ -155,7 +155,20 @@ def replay_discovery_membership(receipt: dict) -> DiscoveryMembership:
 
 def process_namespace(observation: dict, cell: str) -> dict:
     """Index every serving child by its authenticated observed innermost namespace PID."""
-    processes = [p for p in observation['cells'][cell]['processes'] if p['comm'] == 'llaminar2']
+    cell_processes = observation['cells'][cell]['processes']
+    # MPISessionOwner retains the outer frontend `llaminar2` process as the guardian
+    # parent of `llaminar_mpi_session` (comm truncated to 15 chars: `llaminar_mpi_se`).
+    # Exclude only an authenticated direct parent of `llaminar_mpi_session` that owns
+    # no GPU clients or KFD allocations.
+    session_parents = {
+        p['ppid'] for p in cell_processes
+        if p.get('comm') == 'llaminar_mpi_se' and isinstance(p.get('ppid'), int)
+    }
+    processes = [
+        p for p in cell_processes
+        if p['comm'] == 'llaminar2'
+        and not (p['pid'] in session_parents and not p.get('drm_clients') and not p.get('kfd'))
+    ]
     namespace = {}
     for process in processes:
         pids = process['namespace_pids']

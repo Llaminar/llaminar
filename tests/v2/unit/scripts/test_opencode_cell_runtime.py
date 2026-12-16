@@ -248,8 +248,20 @@ class EvidenceCollectionTests(unittest.TestCase):
         self.assertNotIn('cpu_moe_grouped_rows', runtime.PERF_STATS_FAMILIES)
         self.assertNotIn('moe_overlay_participant_graph', runtime.PERF_STATS_FAMILIES)
         self.assertIn('kernel.cpu_fa2_parallel_plan_executions', runtime.PERF_STATS_FAMILIES)
+        self.assertIn('collective.native_vocabulary_allgather_graph_nodes', runtime.PERF_STATS_FAMILIES)
+        self.assertIn('collective.native_shard_argmax_allgather_graph_nodes', runtime.PERF_STATS_FAMILIES)
         self.assertIn('physical_memory', runtime.PERF_STATS_FAMILIES)
         self.assertIn('forward_graph', runtime.PERF_STATS_FAMILIES)
+
+    def test_coding_cell_emits_cpuset_cpus_when_declared(self):
+        cell = runtime.CodingCell('sha256:' + 'a' * 64, configuration(), 'ROCm',
+                                  Path('/models/model.gguf'), Path('/tmp/out'),
+                                  env=(('ROCR_VISIBLE_DEVICES', '1,2,3,4'),),
+                                  cpuset_cpus='28-55')
+        self.assertEqual(cell.env_arguments(), ['--cpuset-cpus', '28-55', '--env', 'ROCR_VISIBLE_DEVICES=1,2,3,4'])
+        with self.assertRaisesRegex(ValueError, 'immutable image'):
+            runtime.CodingCell('sha256:' + 'a' * 64, configuration(), 'ROCm',
+                               Path('/models/model.gguf'), Path('/tmp/out'), cpuset_cpus='bad;cpu')
 
 
 class CellLifetimeTests(unittest.TestCase):

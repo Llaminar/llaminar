@@ -271,6 +271,35 @@ class ResourceEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'native execution PIDs'):
             bind_native_ranks(perf, samples[0], 'coding', wrong)
 
+    def test_mpi_session_guardian_launcher_parent_is_excluded_from_discovery_roster(self):
+        observation = sample(9)
+        observation['cells']['coding']['processes'] = [
+            {
+                'pid': 90,
+                'comm': 'llaminar2',
+                'start_ticks': 40,
+                'status': {'VmRSS': 1024, 'VmHWM': 1024, 'RssAnon': 512, 'RssFile': 512, 'RssShmem': 0, 'VmSwap': 0},
+                'namespace_pids': [90, 7],
+                'drm_clients': [],
+            },
+            {'pid': 95, 'ppid': 90, 'comm': 'llaminar_mpi_se', 'start_ticks': 45},
+            {'pid': 96, 'comm': 'mpirun', 'start_ticks': 46},
+            dict(observation['cells']['coding']['processes'][0], pid=100, namespace_pids=[100, 15]),
+        ]
+        lines = ['[ServerDiscoveryMembership] schema=1 pid=15 discovery_rank=0 discovery_size=1 selected=0']
+        membership = bind_discovery_membership(lines, observation, 'coding')
+        self.assertEqual([(r.discovery_rank, r.namespace_pid, r.pid) for r in membership.processes], [(0, 15, 100)])
+        # An unexplained extra llaminar2 that is NOT the direct parent of llaminar_mpi_se still fails closed.
+        observation_extra = deepcopy(observation)
+        observation_extra['cells']['coding']['processes'][1]['ppid'] = 999
+        with self.assertRaisesRegex(ValueError, 'sealed process roster'):
+            bind_discovery_membership(lines, observation_extra, 'coding')
+        # A guardian launcher holding GPU DRM clients also fails closed.
+        observation_gpu = deepcopy(observation)
+        observation_gpu['cells']['coding']['processes'][0]['drm_clients'] = [{'drm-pdev': '0000:01:00.0'}]
+        with self.assertRaisesRegex(ValueError, 'sealed process roster'):
+            bind_discovery_membership(lines, observation_gpu, 'coding')
+
     def test_native_pid_namespace_missing_alias_or_wrong_host_is_fatal(self):
         for namespace in ([], [101, 7], [100, 8], [100, True], [100, 0]):
             observation = sample(9)
