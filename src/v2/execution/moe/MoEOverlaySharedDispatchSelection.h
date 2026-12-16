@@ -162,7 +162,11 @@ namespace llaminar2 {
      * @param row Original physical row owned by one copy CTA.
      * Keep the GPU route loop on the launch operands directly: a callback over a
      * materialized row view increases live registers in inlined verifier callers.
-     * Apply the same geometry and slot validation as selectMoEOverlayOriginalDispatchRow.
+     * Slot validation matches selectMoEOverlayOriginalDispatchRow. The launch
+     * geometry (physical_rows, top_k, expert_count, model layer) is not
+     * rechecked per row: MoEOverlayActivationDispatchPackLaunch::valid()
+     * admits it, and every reread stays live in the inlined gfx906 verifier,
+     * which then spills at its two-wave register cap.
      * @return Needed exactly once if any consumer selects an original route slot.
      */
     LLAMINAR_SHARED_ROW_HD inline MoEOverlaySharedRowDecision
@@ -172,8 +176,7 @@ namespace llaminar2 {
     {
         if (!routes || !launch.route_expert_ids_fp32 || !launch.route_weights || row < 0 ||
             ((launch.shared_row_controls == nullptr) != (launch.shared_row_target_count == 0u)) ||
-            epoch == 0 || launch.physical_rows <= 0 || launch.packet.top_k <= 0 ||
-            !launch.placement.expert_count || launch.model_layer_index < 0)
+            epoch == 0)
             return MoEOverlaySharedRowDecision::Invalid;
         const auto active =
             launch.active_row_count_device ? *launch.active_row_count_device : launch.physical_rows;
