@@ -7254,7 +7254,7 @@
   }
  },
  "master-q2-0-neon-registers": {
-  "file_sha256": "7eb8411eeb0dab1493c405d77de048a62b02d40e3b0aa1eec4b9bd354d4ad856",
+  "file_sha256": "02a68ab6f4d6136f855994a2ea51b2c72470c3380cbc812a9888e776ecc0290f",
   "kernel_functions": [
    {
     "signature": "inline void executeBlockProgram() const noexcept"
@@ -7392,169 +7392,169 @@
    }
   ],
   "loops": {
-   "701": {
+   "721": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "q5KBlock pairs: group += 2 over 8"
    },
-   "736": {
+   "756": {
     "role": "group",
     "variable": "group",
     "trip": "8",
     "source": "q5KBlock: group < 8"
    },
-   "746": {
+   "766": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "q5KBlock: group < 4 (two groups each)"
    },
-   "848": {
+   "868": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "iq3sBlock pairs: group += 2 over 8"
    },
-   "887": {
+   "907": {
     "role": "group",
     "variable": "group",
     "trip": "8",
     "source": "iq3sBlock: group < 8"
    },
-   "1054": {
+   "1074": {
     "role": "superblock",
     "variable": "block",
     "trip": "ceil((K / P - 1) / 8) + 1",
     "source": "forPartitionBlocks IQ4_XS: superblocks met by one partition (upper bound, 8 blocks each)"
    },
-   "1059": {
+   "1079": {
     "role": "block",
     "variable": "block",
     "trip": "(K / P) / (ceil((K / P - 1) / 8) + 1)",
     "source": "forPartitionBlocks IQ4_XS: blocks of one superblock (partition blocks / superblock bound)"
    },
-   "1065": {
+   "1085": {
     "role": "block",
     "variable": "block",
     "trip": "K / P",
     "source": "forPartitionBlocks Coded == 0: [first, last)"
    },
-   "1090": {
+   "1110": {
     "role": "block",
     "variable": "block",
     "trip": "K / P if G else K",
     "source": "forPartitionBlocks Q5_K: flat [first, last) walk; last = K when not ordered"
    },
-   "1098": {
+   "1118": {
     "role": "superblock",
     "variable": "block",
     "trip": "ceil(((K / P if G else K) - 1) / 8) + 1",
     "source": "forPartitionBlocks coded: superblocks met by [first, last) (upper bound); last = K when not ordered"
    },
-   "1103": {
+   "1123": {
     "role": "block",
     "variable": "block",
     "trip": "(K / P if G else K) / (ceil(((K / P if G else K) - 1) / 8) + 1)",
     "source": "forPartitionBlocks coded: blocks of one superblock"
    },
-   "1345": {
+   "1367": {
     "role": "column",
     "variable": "column0",
     "trip": "C / (4 * S)",
     "source": "runQ4K: column0 += 4 * S"
    },
-   "1360": {
+   "1382": {
     "role": "partition",
     "variable": "partition",
     "trip": "P if G else 1",
     "source": "runQ4K: partitions_ when ordered (GPU-aligned), else 1"
    },
-   "1366": {
+   "1388": {
     "role": "superblock",
     "variable": "block",
     "trip": "ceil(((K / P if G else K) - 1) / 8) + 1",
     "source": "runQ4K: superblocks met by [first, last) (upper bound, 8 blocks each); last = K when not ordered"
    },
-   "1375": {
+   "1397": {
     "role": "block",
     "variable": "block",
     "trip": "(K / P if G else K) / (ceil(((K / P if G else K) - 1) / 8) + 1)",
     "source": "runQ4K: blocks of one superblock"
    },
-   "1416": {
+   "1438": {
     "role": "group",
     "variable": "group",
     "trip": "8",
     "source": "runQ4K (ASIMD/DotProd strips): group < 8"
    },
-   "1426": {
+   "1448": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "runQ4K: group < 4 (two nibble groups each)"
    },
-   "1829": {
+   "1851": {
     "role": "column",
     "variable": "column",
     "trip": "C / (4 * S)",
     "source": "executeBlockProgram: panel walk"
    },
-   "1848": {
+   "1870": {
     "role": "column",
     "variable": "column",
     "trip": "C / 4",
     "source": "executeBlockProgram: strip walk"
    },
-   "1868": {
+   "1890": {
     "role": "partition",
     "variable": "partition",
     "trip": "P if (G or E != 3) else 1",
     "source": "executeBlockProgram: partitions_ when ordered or Coded == 0 (E != 3), else 1"
    },
-   "1928": {
+   "1950": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run Q6_K: low groups 0..3"
    },
-   "1931": {
+   "1953": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run Q6_K: high groups 4..7"
    },
-   "1941": {
+   "1963": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run Q5: Q5NativePayload::groups == 4"
    },
-   "1992": {
+   "2015": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run IQ4_XS grouped: group < 4 (two nibble groups each)"
    },
-   "2004": {
+   "2033": {
     "role": "group",
     "variable": "group",
     "trip": "8",
     "source": "run Q2_0: group < 8"
    },
-   "2010": {
+   "2059": {
     "role": "group",
     "variable": "group",
     "trip": "4",
     "source": "run nibble: group < 4 (two nibble groups each)"
    },
-   "2221": {
+   "2270": {
     "role": "partition",
     "variable": "partition",
     "trip": "P",
     "source": "panel: partitions_"
    },
-   "2234": {
+   "2283": {
     "role": "group",
     "variable": "group",
     "trip": "8",
