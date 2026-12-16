@@ -2909,8 +2909,9 @@ endif()
 # 64-bit pointers (fatbin registration control structs), never through
 # PC32-relative relocations, so the host linker may hoist them outside the
 # host code<->data window. See cmake/CoreDeviceImageSections.ld; the
-# post-link reporter prints the measured layout and the host span and fails
-# at 1.9 GiB (cmake/CoreLinkLayout.py).
+# post-link verifier prints the measured layout, the image segment flags
+# and the host span, and fails on an executable image segment or a
+# 1.9 GiB host span (cmake/CoreLinkLayout.py).
 if(LLAMINAR_SHARED_CORE AND (HAVE_CUDA OR HAVE_ROCM))
     target_link_options(llaminar2_core PRIVATE
         "LINKER:-T,${REPO_ROOT}/cmake/CoreDeviceImageSections.ld")
