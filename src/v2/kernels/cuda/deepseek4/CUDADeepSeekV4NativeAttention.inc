@@ -133,6 +133,8 @@ namespace
             // all-fit pass needs neither score writes nor this dependency.
             if (span.rows) grid.sync();
             auto &radix = counted_indexer::radixBank(scoreShared);
+            // scoreShared is this launch's dynamic base: keys that fit after the bank are staged once.
+            const auto stageWords = counted_indexer::radixStageWords();
             const auto select = [&]<unsigned FixedWidth>() {
                 for (auto k = blockIdx.x; k < count; k += gridDim.x)
                 {
@@ -140,7 +142,7 @@ namespace
                     const auto visible = min((start + address.query + 1u) / s.work.interval,
                         static_cast<unsigned>(s.indexer.poolRows));
                     counted_indexer::publishShortlistRow<FixedWidth>(s.indexer, static_cast<int>(address.query),
-                        static_cast<int>(address.score), static_cast<int>(visible), true, pass.pitch, radix);
+                        static_cast<int>(address.score), static_cast<int>(visible), true, pass.pitch, radix, stageWords);
                     __syncthreads();
                 }
             };

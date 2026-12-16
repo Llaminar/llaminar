@@ -48,10 +48,12 @@ __global__ __launch_bounds__(kThreads, 1) void shortlist(
         }
         if (span.rows) grid.sync();
         auto &radix = counted_indexer::radixBank(scratch);
+        // scratch is this launch's dynamic base: keys that fit after the bank are staged once.
+        const auto stageWords = counted_indexer::radixStageWords();
         for (auto r = blockIdx.x; r < count; r += gridDim.x) {
             const auto visible = counted_indexer::visibleKeys(args, start + base + r);
             counted_indexer::publishShortlistRow<kThreads>(args, base + r, r, visible,
-                                                            true, pass.pitch, radix);
+                                                            true, pass.pitch, radix, stageWords);
             __syncthreads();
         }
         base += count;
