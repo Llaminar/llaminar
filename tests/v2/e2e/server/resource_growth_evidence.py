@@ -153,22 +153,36 @@ def replay_discovery_membership(receipt: dict) -> DiscoveryMembership:
                                tuple(DiscoveryBinding(**row) for row in receipt['processes']))
 
 
-def process_namespace(observation: dict, cell: str) -> dict:
-    """Index every serving child by its authenticated observed innermost namespace PID."""
+def serving_processes(observation: dict, cell: str) -> list[dict]:
+    """Return serving `llaminar2` processes, excluding an authenticated idle MPI guardian parent."""
     cell_processes = observation['cells'][cell]['processes']
     # MPISessionOwner retains the outer frontend `llaminar2` process as the guardian
     # parent of `llaminar_mpi_session` (comm truncated to 15 chars: `llaminar_mpi_se`).
     # Exclude only an authenticated direct parent of `llaminar_mpi_session` that owns
-    # no GPU clients or KFD allocations.
+    # no CUDA, DRM, or KFD GPU handles.
     session_parents = {
         p['ppid'] for p in cell_processes
         if p.get('comm') == 'llaminar_mpi_se' and isinstance(p.get('ppid'), int)
     }
-    processes = [
+    cuda_pids = {
+        row['pid'] for row in observation.get('cuda', {}).get('processes', [])
+        if isinstance(row.get('pid'), int)
+    }
+    return [
         p for p in cell_processes
         if p['comm'] == 'llaminar2'
-        and not (p['pid'] in session_parents and not p.get('drm_clients') and not p.get('kfd'))
+        and not (
+            p['pid'] in session_parents
+            and p['pid'] not in cuda_pids
+            and not p.get('drm_clients')
+            and not p.get('kfd')
+        )
     ]
+
+
+def process_namespace(observation: dict, cell: str) -> dict:
+    """Index every serving child by its authenticated observed innermost namespace PID."""
+    processes = serving_processes(observation, cell)
     namespace = {}
     for process in processes:
         pids = process['namespace_pids']
@@ -393,7 +407,7 @@ def observation_metrics(observation: dict, cell: str, ranks: tuple[RankBinding, 
     row = observation['cells'][cell]
     if observation.get('schema_version') != 2 or observation.get('errors') or row.get('errors'):
         raise ValueError('OS resource observation failed or has an unknown schema')
-    processes = [p for p in row['processes'] if p['comm'] == 'llaminar2']
+    processes = serving_processes(observation, cell)
     expected = ([(row.pid, row.start_ticks) for row in discovery.processes] if discovery else
                 [(rank.pid, rank.start_ticks) for rank in ranks])
     if {row['pid'] for row in processes} != {pid for pid, _ in expected} or len(processes) != len(expected):

@@ -32,7 +32,7 @@ measurement contract, migration requirements and implementation boundaries.
 ## PR checks, releases and diagnostics
 
 The release certification gate is **complete Unit/production preflight → frozen-history
-numerical panels → six five-phase OpenCode sessions → benchmark gates →
+numerical panels → six ten-phase OpenCode sessions → benchmark gates →
 independent release eligibility**. Preflight, panels and benchmarks cover
 AVX512 and AVX2; OpenCode runs once per blessed cell on AVX512. The sole blessed
 scope is dense Qwen3.8 and QFN, each on 4×ROCm TP, 2×CUDA TP and
@@ -176,7 +176,7 @@ Every release certification job in `.github/workflows/release-certification.yml`
 uses `llaminar-xeon-host`; the PR runners do not participate. The certification
 workflow runs complete Unit/production preflight in source/ISA-bound full-matrix
 companions, then frozen-history PyTorch KLD panels for dense Qwen3.8 and QFN on
-the six blessed controls, then five-phase OpenCode stress, and finally
+the six blessed controls, then ten-phase OpenCode stress, and finally
 benchmarks. Native numerical fixtures retain actual source admission; no
 separate real-model matrix or standalone HTTP gate is added.
 `release_accuracy_panels.py` projects the existing inventory's serial controls;
@@ -199,7 +199,7 @@ and model payloads remain local; compact panel CSVs and fixture receipts become
 PR artifacts and release attachments.
 
 Only after both numerical lanes pass does the OpenCode matrix run one complete
-five-phase AVX512 app session per blessed cell. Require the existing full
+ten-phase AVX512 app session per blessed cell. Require the existing full
 phase, protocol, native response/call, runtime, driver/resource and retirement
 proofs, PMA-admitted context and reasoning/output budgets, no generation deadline
 and tool errors strictly below 5%. Its independent aggregate must pass before

@@ -56,6 +56,7 @@ namespace llaminar2
         MTPPrefillTerminalArchiveReady,
         LivePrefixCheckpointReady,
         LivePrefixMutationReady,
+        PrefixHarvestArchiveReady,
         PrefixPayloadReady,
         MoEOverlayInitialRuntimeReady,
         MoERebalanceMaintenanceReady,

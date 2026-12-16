@@ -7,7 +7,7 @@ Tagging a protected ``master`` commit with an RC tag (``YYYY-MM-DD.N-rc.M`` or
 ``vX.Y.Z-rc.M``) triggers parallel QFN certification on the self-hosted Xeon
 runner (``4xmi50`` on NUMA 1 in parallel with ``2x3090`` on NUMA 0) against the
 exact already-published immutable GHCR runtime image. Once both lanes pass all
-three gates (KLD report, benchmark, and 5-phase OpenCode stress), the promoter
+three gates (KLD report, benchmark, and 10-phase OpenCode stress), the promoter
 tags the already-published AVX512, AVX2, and ARM64 Docker images, tags and
 publishes the full GitHub release, and untags the RC.
 """
@@ -373,7 +373,7 @@ def validate_benchmark_report(report: Mapping[str, Any], lane_id: str, revision:
 
 
 def validate_opencode_report(report: Mapping[str, Any], lane_id: str, revision: str, image_id: str) -> None:
-    """Validate one lane's five-phase OpenCode stress proof."""
+    """Validate one lane's ten-phase OpenCode stress proof."""
     if (report.get("schema") != RC_OPENCODE_REPORT_SCHEMA
             or report.get("lane_id") != lane_id
             or report.get("source_revision") != revision
@@ -519,10 +519,10 @@ def render_rc_release_notes(
         "## Parallel Xeon QFN Certification",
         "",
         f"Promoted automatically from RC tag `{rc_tag}` after [certification run]({run_url}) "
-        "passed **KLD accuracy**, **production benchmarks**, and **5-phase OpenCode stress** "
+        "passed **KLD accuracy**, **production benchmarks**, and **10-phase OpenCode stress** "
         "in parallel across `4xMI50` (NUMA 1, ROCm TP=4) and `2xRTX 3090` (NUMA 0, CUDA TP=2).",
         "",
-        "| Lane | Quant | Prefill tok/s | Decode tok/s | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 5-Phase |",
+        "| Lane | Quant | Prefill tok/s | Decode tok/s | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 10-Phase |",
         "|---|---|---:|---:|---|---|---:|---:|",
     ])
     for lane in RC_QFN_LANES:
@@ -609,9 +609,9 @@ def render_readme_latest_release(
             "",
             f"Certified in parallel on `llaminar-xeon`{cert_link} across `4xMI50` (ROCm TP=4) "
             "and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD accuracy, production "
-            "benchmarks, and 5-phase OpenCode stress:",
+            "benchmarks, and 10-phase OpenCode stress:",
             "",
-            "| Lane | Quant | Prefill tok/s | Decode tok/s | KLD Prefill (mean) | KLD Decode (mean) | OpenCode 5-Phase |",
+            "| Lane | Quant | Prefill tok/s | Decode tok/s | KLD Prefill (mean) | KLD Decode (mean) | OpenCode 10-Phase |",
             "|---|---|---:|---:|---:|---:|---:|",
         ])
         for lane in RC_QFN_LANES:

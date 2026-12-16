@@ -339,7 +339,7 @@ counts and full native-audit coverage. It requires the pinned client, admitted
 context, reasoning output budget and absence of generation deadlines. Failed
 app acceptance remains visible independently of engine qualification.
 
-The master PR workflow runs six five-phase AVX512 sessions on the images that
+The master PR workflow runs six ten-phase AVX512 sessions on the images that
 passed preflight and numerical validation. The AVX512 and AVX2 benchmark
 jobs consume the completed coding evidence.
 `scripts/ci/run_opencode_matrix.py` derives the blessed cells from the model definitions and `run_model_parity_opencode.py` consumes one
