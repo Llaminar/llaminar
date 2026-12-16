@@ -19,7 +19,7 @@ GPU passthrough, ports, driver containers, and output directories. Each lane run
    frozen-history references via ``/usr/local/bin/llaminar_model_kld_canary``
    inside the immutable published runtime image (with byte-identical reset proof).
 2. Production benchmark via ``/usr/local/bin/llaminar2 benchmark``.
-3. Five-phase OpenCode stress session via ``opencode_cell_runtime.run_app()``
+3. Ten-phase OpenCode stress session via ``opencode_cell_runtime.run_app()``
    inside an isolated ``suite-driver`` container.
 """
 from __future__ import annotations
@@ -644,7 +644,7 @@ def run_lane_opencode(
     mtp_path: Path,
     lane_dir: Path,
 ) -> dict:
-    """Run five-phase OpenCode stress test inside an isolated lane suite-driver container."""
+    """Run ten-phase OpenCode stress test inside an isolated lane suite-driver container."""
     oc_dir = lane_dir / "opencode"
     oc_dir.mkdir(parents=True, exist_ok=True)
     endpoint = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")

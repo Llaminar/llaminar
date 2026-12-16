@@ -2317,11 +2317,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
      */
     template <int CB, typename ActEidT = std::int32_t, typename ActCntT = std::int32_t, typename ActSlotT = std::int16_t>
     __device__ __forceinline__ bool runP5RoutedGU64Col4wCompact8(
-        const DeviceMoELayerRuntimeView *rt,
-        const std::uint8_t *local_mask_ptr,
+        const std::uintptr_t *ptr_lds,
         const std::uint32_t *lds_saved_mask_all,
         int E_total,
-        const DeviceMoEPlacementBankView &bank,
         const ActEidT *lds_act_eid,
         const ActCntT *lds_act_cnt,
         const ActSlotT *lds_act_slots,
@@ -2346,10 +2344,12 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         const float *meta_x_eff = nullptr;
         const std::uint64_t *iq2_eff = iq2_lds_grid;
         float *fold_eff = p5_fold;
-        const std::uint32_t fr_u = static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(fr_runtime));
+        (void)fr_runtime;
+        constexpr std::uint32_t fr_u = 160u;
         auto *chunk_eid = reinterpret_cast<std::uint16_t *>(chunk_lds);      // 160 B [80]
         auto *chunk_sl0 = reinterpret_cast<std::uint8_t *>(chunk_lds + 160u); // 80 B [80]
         auto *chunk_sl1 = reinterpret_cast<std::int8_t *>(chunk_lds + 240u);  // 80 B [80]
+        auto &c_base_lds = *reinterpret_cast<std::uint32_t *>(chunk_lds + 324u);
 
         if (wave == 0)
         {
@@ -2396,127 +2396,188 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 chunk_sl1[c] = static_cast<std::int8_t>(-1);
             }
             if (wlane == 0)
+            {
                 n_chunks_lds = static_cast<std::uint32_t>(
                     tot_pairs + tot_rem64 + ((n_active > 64) ? (n_active - 64) : 0));
+                c_base_lds = 0u;
+                auto *out_ptrs = reinterpret_cast<std::uintptr_t *>(chunk_lds + 336u);
+                out_ptrs[0] = reinterpret_cast<std::uintptr_t>(routed_q8);
+                out_ptrs[1] = reinterpret_cast<std::uintptr_t>(routed_meta);
+            }
         }
         workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-        const int n_chunks = __builtin_amdgcn_readfirstlane(static_cast<int>(n_chunks_lds));
-        const int grp = __builtin_amdgcn_readfirstlane(wave >> 2);
-        const int gw = __builtin_amdgcn_readfirstlane(wave & 3);
-        const int b3 = bid / 3;
-        const int r3 = bid - b3 * 3;
-        const int rb3 = (grp & 1) ? (19 - b3) : b3;
-        const int tb = (r3 + grp) % 3;
-        const int u = grp * 20 + rb3;
-        const bool active = (u < n_chunks);
-        // Under Rot3 (`(r3 + g) % 3`), at least 1 of the 4 groups has `tb == 2` (32 cols = 1 unit
-        // of 1152 floats); at most 3 have `tb < 2` (64 cols = 2 units) => total <= 7 * 1152 * 4 = 32,256 B!
-        int unit_off = 0;
-#pragma unroll
-        for (int g = 0; g < 3; ++g)
+        if (bid < 54)
         {
-            if (g < grp)
-                unit_off += (((r3 + g) % 3) < 2) ? 2 : 1;
-        }
-        float *my_grp_lds = fold_eff + unit_off * 1152;
-        const int nc = (tb < 2) ? 64 : 32;
-        const int col_base = tb * 64;
-        const int mat_stride = (tb < 2) ? 576 : 288;
-        const int row_stride = mat_stride << 1;
-        const auto *q8_i4 = reinterpret_cast<const int4 *>(p5_mixed_q8);
-
-        int sl0 = 0, sl1 = -1;
-        if (active)
-        {
-            const int eid_pk = __builtin_amdgcn_readfirstlane(static_cast<int>(chunk_eid[u]));
-            const int eid = eid_pk & 0x7FFF;
-            const bool is_split_exp = (eid_pk & 0x8000) != 0;
-            sl0 = __builtin_amdgcn_readfirstlane(static_cast<int>(chunk_sl0[u]));
-            sl1 = __builtin_amdgcn_readfirstlane(static_cast<int>(chunk_sl1[u]));
-            const auto &ed = *fast_cb::uniformPtr(&bank.experts[eid]);
-            const int sr0 = (sl0 * 6554) >> 16;
-            const int sr1 = (sl1 >= 0) ? ((sl1 * 6554) >> 16) : 0;
-            const bool is_up = (gw >= 2);
-            const bool is_hi = (gw & 1) != 0;
-            if (wlane < nc)
+            // 18 full 3-CTA triples x 4 groups = 72 chunks/pass (1 pass for <=72, 2nd pass for 73..80).
+            // Re-read LDS descriptors (`n_chunks_lds`, `c_base_lds`, `chunk_sl0/1`, `ptr_lds`, `out_ptrs`) on
+            // each side of `workgroupJoin` so ZERO extra SGPRs/VGPRs stay live across `runRoutedGU64ColHalfKCompact8`.
+#pragma unroll 1
+            for (;;)
             {
-                const auto up = fast_cb::hoistUniformPlanes(is_up ? ed.up : ed.gate, fr_u);
-                float *mat_base = my_grp_lds + (is_up ? mat_stride : 0);
-                if (sl1 < 0)
                 {
-                    constexpr int kPipeC1 = (CB == 8 || CB == 13 || CB == 14 || CB == 19) ? 2 : 3;
-                    runRoutedGU64ColHalfKCompact8<CB, 1, kPipeC1>(
-                        up, col_base + wlane, is_hi ? 8 : 0, is_hi ? 16 : 8, is_hi,
-                        sr0, 0, q8_i4, p5_mixed_meta, iq3_lds_grid, iq2_eff,
-                        mat_base, row_stride, nc, wlane, meta_x_eff, is_split_exp);
+                    const int c_base = __builtin_amdgcn_readfirstlane(static_cast<int>(c_base_lds));
+                    const int n_chunks = __builtin_amdgcn_readfirstlane(static_cast<int>(n_chunks_lds));
+                    const int grp = __builtin_amdgcn_readfirstlane(wave >> 2);
+                    const int gw = __builtin_amdgcn_readfirstlane(wave & 3);
+                    const int b3 = bid / 3;
+                    const int r3 = bid - b3 * 3;
+                    const int rb3 = (grp & 1) ? (17 - b3) : b3;
+                    const int u = c_base + grp * 18 + rb3;
+                    if (u < n_chunks)
+                    {
+                        const int tb = (r3 + grp) % 3;
+                        const int nc = (tb < 2) ? 64 : 32;
+                        if (wlane < nc)
+                        {
+                            // Under Rot3 (`(r3 + g) % 3`), at least 1 of the 4 groups has `tb == 2` (32 cols = 1 unit
+                            // of 1152 floats); at most 3 have `tb < 2` (64 cols = 2 units) => total <= 7 * 1152 * 4 = 32,256 B!
+                            int unit_off = 0;
+#pragma unroll
+                            for (int g = 0; g < 3; ++g)
+                            {
+                                if (g < grp)
+                                    unit_off += (((r3 + g) % 3) < 2) ? 2 : 1;
+                            }
+                            float *my_grp_lds = fold_eff + unit_off * 1152;
+                            const int col_base = tb * 64;
+                            const int mat_stride = (tb < 2) ? 576 : 288;
+                            const int row_stride = mat_stride << 1;
+                            const int eid_pk = __builtin_amdgcn_readfirstlane(static_cast<int>(chunk_eid[u]));
+                            const int eid = eid_pk & 0x7FFF;
+                            const bool is_split_exp = (eid_pk & 0x8000) != 0;
+                            const int sl0 = __builtin_amdgcn_readfirstlane(static_cast<int>(chunk_sl0[u]));
+                            const int sl1 = __builtin_amdgcn_readfirstlane(static_cast<int>(chunk_sl1[u]));
+                            const auto &bank_cur = *fast_cb::uniformPtr(
+                                reinterpret_cast<const DeviceMoEPlacementBankView *>(ptr_lds[1]));
+                            const auto &ed = *fast_cb::uniformPtr(&bank_cur.experts[eid]);
+                            const int sr0 = (sl0 * 6554) >> 16;
+                            const int sr1 = (sl1 >= 0) ? ((sl1 * 6554) >> 16) : 0;
+                            const bool is_up = (gw >= 2);
+                            const bool is_hi = (gw & 1) != 0;
+                            const auto up = fast_cb::hoistUniformPlanes(is_up ? ed.up : ed.gate, fr_u);
+                            float *mat_base = my_grp_lds + (is_up ? mat_stride : 0);
+                            const auto *q8_i4 = reinterpret_cast<const int4 *>(p5_mixed_q8);
+                            if (sl1 < 0)
+                            {
+                                constexpr int kPipeC1 = (CB == 8 || CB == 13 || CB == 14 || CB == 19) ? 2 : 3;
+                                runRoutedGU64ColHalfKCompact8<CB, 1, kPipeC1>(
+                                    up, col_base + wlane, is_hi ? 8 : 0, is_hi ? 16 : 8, is_hi,
+                                    sr0, 0, q8_i4, p5_mixed_meta, iq3_lds_grid, iq2_eff,
+                                    mat_base, row_stride, nc, wlane, meta_x_eff, is_split_exp);
+                            }
+                            else
+                            {
+                                constexpr int kPipeC2 = (CB == 4 || CB == 7 || CB == 8 || CB == 12 || CB == 13 || CB == 14 || CB == 19) ? 2 : 3;
+                                runRoutedGU64ColHalfKCompact8<CB, 2, kPipeC2>(
+                                    up, col_base + wlane, is_hi ? 8 : 0, is_hi ? 16 : 8, is_hi,
+                                    sr0, sr1, q8_i4, p5_mixed_meta, iq3_lds_grid, iq2_eff,
+                                    mat_base, row_stride, nc, wlane, meta_x_eff, is_split_exp);
+                            }
+                        }
+                    }
                 }
-                else
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                // 1-barrier 2-wave parallel row fold (`gw == 0` -> row 0, `gw == 1` -> row 1)!
+                const int c_base_post = __builtin_amdgcn_readfirstlane(static_cast<int>(c_base_lds));
+                const int n_chunks_post = __builtin_amdgcn_readfirstlane(static_cast<int>(n_chunks_lds));
                 {
-                    constexpr int kPipeC2 = (CB == 7 || CB == 8 || CB == 12 || CB == 13 || CB == 14 || CB == 19) ? 2 : 3;
-                    runRoutedGU64ColHalfKCompact8<CB, 2, kPipeC2>(
-                        up, col_base + wlane, is_hi ? 8 : 0, is_hi ? 16 : 8, is_hi,
-                        sr0, sr1, q8_i4, p5_mixed_meta, iq3_lds_grid, iq2_eff,
-                        mat_base, row_stride, nc, wlane, meta_x_eff, is_split_exp);
+                    const int grp = __builtin_amdgcn_readfirstlane(wave >> 2);
+                    const int gw = __builtin_amdgcn_readfirstlane(wave & 3);
+                    const int b3 = bid / 3;
+                    const int r3 = bid - b3 * 3;
+                    const int rb3 = (grp & 1) ? (17 - b3) : b3;
+                    const int u = c_base_post + grp * 18 + rb3;
+                    if (u < n_chunks_post && gw < 2)
+                    {
+                        const int sl0 = __builtin_amdgcn_readfirstlane(static_cast<int>(chunk_sl0[u]));
+                        const int sl1 = __builtin_amdgcn_readfirstlane(static_cast<int>(chunk_sl1[u]));
+                        const int my_cnt = (sl1 < 0) ? 1 : 2;
+                        const int tb = (r3 + grp) % 3;
+                        const int nc = (tb < 2) ? 64 : 32;
+                        if (gw < my_cnt && wlane < nc)
+                        {
+                            int unit_off = 0;
+#pragma unroll
+                            for (int g = 0; g < 3; ++g)
+                            {
+                                if (g < grp)
+                                    unit_off += (((r3 + g) % 3) < 2) ? 2 : 1;
+                            }
+                            const int col_base = tb * 64;
+                            const int mat_stride = (tb < 2) ? 576 : 288;
+                            const int row_stride = mat_stride << 1;
+                            const float *gp = (fold_eff + unit_off * 1152) + gw * row_stride + wlane;
+                            const float *up_p = gp + mat_stride;
+                            float gv = gp[0];
+                            float uv = up_p[0];
+#pragma unroll
+                            for (int pi = 1; pi <= 8; pi += 4)
+                            {
+                                float g0 = gp[(pi + 0) * nc], g1 = gp[(pi + 1) * nc], g2 = gp[(pi + 2) * nc], g3 = gp[(pi + 3) * nc];
+                                float u0 = up_p[(pi + 0) * nc], u1 = up_p[(pi + 1) * nc], u2 = up_p[(pi + 2) * nc], u3 = up_p[(pi + 3) * nc];
+                                asm volatile("" : "+v"(g0), "+v"(g1), "+v"(g2), "+v"(g3),
+                                                  "+v"(u0), "+v"(u1), "+v"(u2), "+v"(u3));
+                                gv = rocm_native_quantised_accumulate_rn(gv, g0);
+                                gv = rocm_native_quantised_accumulate_rn(gv, g1);
+                                gv = rocm_native_quantised_accumulate_rn(gv, g2);
+                                gv = rocm_native_quantised_accumulate_rn(gv, g3);
+                                uv = rocm_native_quantised_accumulate_rn(uv, u0);
+                                uv = rocm_native_quantised_accumulate_rn(uv, u1);
+                                uv = rocm_native_quantised_accumulate_rn(uv, u2);
+                                uv = rocm_native_quantised_accumulate_rn(uv, u3);
+                            }
+                            const float sw = rocm::decode_equivalent::swigluValue(gv, uv);
+                            const int sl = (gw == 0) ? sl0 : sl1;
+                            const int blk = tb * 2 + (wlane >> 5);
+                            const int col = col_base + wlane;
+                            const auto *out_ptrs = reinterpret_cast<const std::uintptr_t *>(chunk_lds + 336u);
+                            auto *rq8 = const_cast<std::int8_t *>(
+                                fast_cb::uniformPtr(reinterpret_cast<const std::int8_t *>(out_ptrs[0])));
+                            auto *rmeta = const_cast<float2 *>(
+                                fast_cb::uniformPtr(reinterpret_cast<const float2 *>(out_ptrs[1])));
+                            quantizeBlock32MoE1024(
+                                sw, rq8, rmeta,
+                                static_cast<std::size_t>(sl) * static_cast<std::size_t>(fr_u) + static_cast<std::size_t>(col),
+                                static_cast<std::size_t>(sl) * 5u + static_cast<std::size_t>(blk));
+                        }
+                    }
                 }
+                if (c_base_post + 72 >= n_chunks_post)
+                    break;
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                if (wave == 0 && wlane == 0)
+                    c_base_lds = static_cast<std::uint32_t>(c_base_post + 72);
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
             }
         }
-        else if (n_chunks <= 79 && E_total <= 576 && u == 79 && gw < 3)
+        else if (bid == 54 && E_total <= 1024)
         {
-            // Idle group `u == 79` (`grp == 3, rb3 == 19 => b3 == 0 => bid 0..2`, `waves 12..14` = 576 threads)
-            // hides `selectMoEIntermediateShardRow` inside Phase 5 while keeping all 60 CTAs active.
-            const int eid_v = r3 * 192 + (gw << 6) + wlane;
+            // Spare CTA `bid == 54` validates all `E_total <= 1024` experts concurrently with Phase 5!
+            const int eid_v = (wave << 6) | wlane;
             if (eid_v < E_total && (((lds_saved_mask_all[eid_v >> 5] >> (eid_v & 31)) & 1u) != 0u))
             {
+                const auto *rt = fast_cb::uniformPtr(
+                    reinterpret_cast<const DeviceMoELayerRuntimeView *>(ptr_lds[0]));
+                const auto &bank_cur = *fast_cb::uniformPtr(
+                    reinterpret_cast<const DeviceMoEPlacementBankView *>(ptr_lds[1]));
+                const auto *local_mask_ptr = fast_cb::uniformPtr(
+                    reinterpret_cast<const std::uint8_t *>(ptr_lds[2]));
                 const auto &binding = *fast_cb::uniformPtr(&rt->intermediate_shard);
                 const int participant_id = __builtin_amdgcn_readfirstlane(
                     static_cast<int>(*fast_cb::uniformPtr(&rt->participant_id)));
                 MoEIntermediateShardRowSelection sel{};
-                [[clang::always_inline]] sel = selectMoEIntermediateShardRow(binding, bank, eid_v, participant_id);
+                [[clang::always_inline]] sel = selectMoEIntermediateShardRow(binding, bank_cur, eid_v, participant_id);
                 const bool expect_loc = (local_mask_ptr[eid_v] != 0u);
                 if (sel.disposition == MoEIntermediateShardRowDisposition::Invalid ||
                     (sel.disposition == MoEIntermediateShardRowDisposition::Local) != expect_loc)
                     __builtin_trap();
             }
         }
-        workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
-        // 1-barrier 2-wave parallel row fold (`gw == 0` -> row 0, `gw == 1` -> row 1)!
-        const int my_cnt = (sl1 < 0) ? 1 : 2;
-        if (active && gw < my_cnt && wlane < nc)
-        {
-            const float *gp = my_grp_lds + gw * row_stride + wlane;
-            const float *up_p = gp + mat_stride;
-            float gv = gp[0];
-            float uv = up_p[0];
-#pragma unroll
-            for (int pi = 1; pi <= 8; pi += 4)
-            {
-                float g0 = gp[(pi + 0) * nc], g1 = gp[(pi + 1) * nc], g2 = gp[(pi + 2) * nc], g3 = gp[(pi + 3) * nc];
-                float u0 = up_p[(pi + 0) * nc], u1 = up_p[(pi + 1) * nc], u2 = up_p[(pi + 2) * nc], u3 = up_p[(pi + 3) * nc];
-                asm volatile("" : "+v"(g0), "+v"(g1), "+v"(g2), "+v"(g3),
-                                  "+v"(u0), "+v"(u1), "+v"(u2), "+v"(u3));
-                gv = rocm_native_quantised_accumulate_rn(gv, g0);
-                gv = rocm_native_quantised_accumulate_rn(gv, g1);
-                gv = rocm_native_quantised_accumulate_rn(gv, g2);
-                gv = rocm_native_quantised_accumulate_rn(gv, g3);
-                uv = rocm_native_quantised_accumulate_rn(uv, u0);
-                uv = rocm_native_quantised_accumulate_rn(uv, u1);
-                uv = rocm_native_quantised_accumulate_rn(uv, u2);
-                uv = rocm_native_quantised_accumulate_rn(uv, u3);
-            }
-            const float sw = rocm::decode_equivalent::swigluValue(gv, uv);
-            const int sl = (gw == 0) ? sl0 : sl1;
-            const int blk = tb * 2 + (wlane >> 5);
-            const int col = col_base + wlane;
-            quantizeBlock32MoE1024(
-                sw, routed_q8, routed_meta,
-                static_cast<std::size_t>(sl) * static_cast<std::size_t>(fr_u) + static_cast<std::size_t>(col),
-                static_cast<std::size_t>(sl) * 5u + static_cast<std::size_t>(blk));
-        }
-        return (n_chunks <= 79) && (E_total <= 576);
+        return (E_total <= 1024);
 #else
-        (void)rt; (void)local_mask_ptr; (void)lds_saved_mask_all; (void)E_total;
-        (void)bank; (void)lds_act_eid; (void)lds_act_cnt; (void)lds_act_slots; (void)n_active;
+        (void)ptr_lds; (void)lds_saved_mask_all; (void)E_total;
+        (void)lds_act_eid; (void)lds_act_cnt; (void)lds_act_slots; (void)n_active;
         (void)fr_runtime; (void)p5_mixed_q8; (void)p5_mixed_meta; (void)iq3_lds_grid; (void)iq2_lds_grid; (void)p5_fold;
         (void)chunk_lds; (void)n_chunks_lds; (void)routed_q8; (void)routed_meta;
         (void)bid; (void)wave; (void)wlane;
@@ -3053,7 +3114,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         constexpr int R = 320;
         constexpr int E = 512;
         constexpr int kTopK = 10;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         constexpr bool kUse65kLds = (RoutedGuCB == 13 || RoutedGuCB == 14);
         using Compact8SharedT = std::conditional_t<kUse65kLds, VerifierCompact8Shared65K, VerifierHCFFN1024Shared>;
         constexpr std::size_t kArenaBytes = kUse65kLds ? 65024u : kHCFFN1024ArenaBytes;
@@ -3101,10 +3162,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         unsigned barrier_phase = 0u;
 
         // Tail LDS slots preserved across Bar4a (ptr prefetch) and ActDir->P5 (selected-expert bitmask).
-        constexpr std::size_t kP4aInjLdsOff = 50240u;
+        constexpr std::size_t kP4aInjLdsOff = 51264u;
         constexpr std::size_t kPtrPrefetchLdsOff = kUse65kLds ? 64896u : 63872u;   // 3 x uintptr_t = 24 B ({rt, bank, local_mask})
         constexpr std::size_t kSavedMaskAllLdsOff = kUse65kLds ? 64960u : 63936u;  // 16 x uint32_t = 64 B (dir0.mask_all[0..15])
-        static_assert(50176u + 5u * sizeof(float) <= kP4aInjLdsOff,
+        static_assert(51200u + 5u * sizeof(float) <= kP4aInjLdsOff,
                       "Compact8 Phase 4a aux scratch must not overlap deferred FP32 injection LDS");
         static_assert((kP4aInjLdsOff & 15u) == 0u && kP4aInjLdsOff + 10240u <= kPtrPrefetchLdsOff,
                       "Compact8 Phase 4a deferred FP32 injection LDS must fit before pointer prefetch tail");
@@ -3133,14 +3194,14 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         {
             const int e_begin = __builtin_amdgcn_readfirstlane((bid * E) / kGrid);
             const int e_end = __builtin_amdgcn_readfirstlane(((bid + 1) * E) / kGrid);
-            const int nl = __builtin_amdgcn_readfirstlane(e_end - e_begin); // 8 or 9 <= 9
+            const int nl = __builtin_amdgcn_readfirstlane(e_end - e_begin); // 9 or 10 <= 10
             const float *mixed_base = fast_cb::uniformPtr(inv.hc.mixed_out);
             const auto *mixed_h2_u4 = reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(sc.hc.mixedHalf2()));
             const auto *gate_base = fast_cb::uniformPtr(
                 static_cast<const std::uint32_t *>(inv.router_weights.floating_weights));
             auto *lds_h2 = reinterpret_cast<uint4 *>(shared.u.raw);
             auto *lds_w = reinterpret_cast<uint4 *>(shared.u.raw + 40960u);
-            float *lds_aux = reinterpret_cast<float *>(shared.u.raw + 50176u);
+            float *lds_aux = reinterpret_cast<float *>(shared.u.raw + 51200u);
             float *lds_inj = reinterpret_cast<float *>(shared.u.raw + kP4aInjLdsOff);
             {
                 const int r = __builtin_amdgcn_readfirstlane(wave >> 1);
@@ -3236,34 +3297,34 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
             else
             {
-                // Pack remaining free waves across all 60 CTAs (`>= 3` waves on every CTA for live in 1..8)
+                // Pack remaining free waves across all 56 CTAs (`>= 2` waves on every CTA for live in 1..8)
                 // into a contiguous subwarp space for exact FP32 `mixed_out -> mixed_q8/meta` quantization.
                 const int sg_end = 32 + live;
                 int my_w = -1;
                 int base_w = 0;
                 if (bid < n_inj)
                 {
-                    if (wave >= 13) my_w = wave - 13;
-                    base_w = bid * 3;
+                    if (wave >= 14) my_w = wave - 14;
+                    base_w = bid * 2;
                 }
                 else if (bid < 32)
                 {
-                    if (wave >= 9) my_w = wave - 9;
-                    base_w = n_inj * 3 + (bid - n_inj) * 7;
+                    if (wave >= 10) my_w = wave - 10;
+                    base_w = n_inj * 2 + (bid - n_inj) * 6;
                 }
                 else if (bid < sg_end)
                 {
-                    if (wave >= 9 && wave < 12) my_w = wave - 9;
-                    base_w = n_inj * 3 + (32 - n_inj) * 7 + (bid - 32) * 3;
+                    if (wave >= 10 && wave < 12) my_w = wave - 10;
+                    base_w = n_inj * 2 + (32 - n_inj) * 6 + (bid - 32) * 2;
                 }
                 else
                 {
-                    if (wave >= 9) my_w = wave - 9;
-                    base_w = n_inj * 3 + (32 - n_inj) * 7 + live * 3 + (bid - sg_end) * 7;
+                    if (wave >= 10) my_w = wave - 10;
+                    base_w = n_inj * 2 + (32 - n_inj) * 6 + live * 2 + (bid - sg_end) * 6;
                 }
                 if (my_w >= 0)
                 {
-                    const int tot_sw = (n_inj * 3 + (32 - n_inj) * 7 + live * 3 + (kGrid - sg_end) * 7) * 2;
+                    const int tot_sw = (n_inj * 2 + (32 - n_inj) * 6 + live * 2 + (kGrid - sg_end) * 6) * 2;
                     const int sw_id = (base_w + my_w) * 2 + (wlane >> 5);
                     const int wl32 = wlane & 31;
                     const int total_h_blks = live * 80;
@@ -3326,8 +3387,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                       "Compact8 Phase 5 64-col Rot3 1-barrier fold buffer must fit before LDS ActiveDir");
         static_assert(!(RoutedGuCB == 13) || (kFoldOff + 7u * 1152u * sizeof(float) <= kActDirOff),
                       "Compact8 IQ2_S Perm32 64-col Rot3 fold buffer must fit before LDS ActiveDir");
-        static_assert(kP5ChunkLdsOff + 324u <= kPtrPrefetchLdsOff,
-                      "Compact8 Phase 5 chunk descriptor tail must fit before pointer prefetch / mask_all tail");
+        static_assert(kP5ChunkLdsOff + 352u <= kPtrPrefetchLdsOff,
+                      "Compact8 Phase 5 chunk descriptor + output-ptr tail must fit before pointer prefetch / mask_all tail");
         static_assert(16u * 2688u <= kActDirOff,
                       "Compact8 Phase 6 wave staging LDS must not overlap LDS ActiveDir");
         auto *p5_mixed_q8 = reinterpret_cast<std::int8_t *>(shared.u.raw);
@@ -3466,11 +3527,12 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             (::llaminar2::nativeQuantisedLayoutRepresentation(inv.shared_up.quantised.metadata_layout) ==
              ::llaminar2::NativeQuantisedMetadataRepresentation::SuperblockCoded);
 
+        constexpr int kTopKBase = kGrid - 8;
         bool p4bc_wrote = false;
-        if (bid >= 52 && (bid - 52) < live)
+        if (bid >= kTopKBase && (bid - kTopKBase) < live)
         {
             p4bc_wrote = true;
-            const int my_row = bid - 52;
+            const int my_row = bid - kTopKBase;
             const bool norm_tk = phaseKernargField<Inv, bool, offsetof(Inv, norm_topk_prob)>();
             auto *r_idx_out = phaseKernargField<Inv, float *, offsetof(Inv, routing_indices_out)>();
             auto *r_w_out = phaseKernargField<Inv, float *, offsetof(Inv, routing_weights_out)>();
@@ -3562,7 +3624,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 }
             }
         }
-        else if (bid < 52)
+        else if (bid < kTopKBase)
         {
             auto *sh_g_scr = phaseKernargField<Inv, float *, offsetof(Inv, shared_gate_scratch)>();
             auto *sh_u_scr = phaseKernargField<Inv, float *, offsetof(Inv, shared_up_scratch)>();
@@ -3584,7 +3646,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 {
                     stageMixedAndIQToLds();
 #pragma unroll 1
-                    for (int tile = bid; tile < fs_quarters; tile += 52)
+                    for (int tile = bid; tile < fs_quarters; tile += kTopKBase)
                     {
                         p4bc_wrote = true;
                         fusedSharedGateUp4ColCompact8<ShGuCB>(
@@ -3617,7 +3679,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 {
                     stageMixedAndIQToLds();
 #pragma unroll 1
-                    for (int tile = bid; tile < fs_quarters; tile += 52)
+                    for (int tile = bid; tile < fs_quarters; tile += kTopKBase)
                     {
                         p4bc_wrote = true;
                         fusedSharedGateUp4ColCompact8<ShGuCB>(
@@ -3632,7 +3694,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             {
                 stageMixedAndIQToLds();
 #pragma unroll 1
-                for (int tile = bid; tile < fs_quarters; tile += 52)
+                for (int tile = bid; tile < fs_quarters; tile += kTopKBase)
                 {
                     p4bc_wrote = true;
                     fusedSharedGateUp4ColCompact8<ShGuCB>(
@@ -3852,9 +3914,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         n_active <= 80 && live <= 8 && all_active_sb, 1))
                 {
                     selrow_done = runP5RoutedGU64Col4wCompact8<RoutedGuCB>(
-                        rt, local_mask_ptr,
+                        ptr_lds_p4,
                         reinterpret_cast<const std::uint32_t *>(shared.u.raw + kSavedMaskAllLdsOff), E,
-                        bank, lds_act_eid, lds_act_cnt, lds_act_slots, n_active, Fr,
+                        lds_act_eid, lds_act_cnt, lds_act_slots, n_active, Fr,
                         p5_mixed_q8, p5_mixed_meta, iq3_lds, iq2_lds, p5_fold,
                         shared.u.raw + kP5ChunkLdsOff,
                         *reinterpret_cast<std::uint32_t *>(shared.u.raw + kP5ChunkLdsOff + 320u),
@@ -4071,7 +4133,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             const int total_p6_tiles = sh_dn_tiles + routed_tiles;
             // 4-wave Sub-CTA grouping: 4 adjacent waves per CU share routed_q8 in L1D + DRAM
             // row-buffer locality without CTA-Major hot-spot skew (`-5.44 us/L` on Q5_K!).
-            const int wave_gid = (wave >> 2) * 240 + bid * 4 + (wave & 3);
+            const int wave_gid = (wave >> 2) * (kGrid * 4) + bid * 4 + (wave & 3);
             const bool use_static_pair = (total_p6_tiles <= 2 * kTotalWaves);
 
             auto *p6_route_partials =
@@ -4214,10 +4276,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
         }
         {
-            const int my_max_w = (bid < 20) ? 6 : 5;
+            const int my_max_w = (bid < 40) ? 6 : 5;
             if (wave < my_max_w)
             {
-                const int w_gid = (bid < 20) ? (bid * 6 + wave) : (120 + (bid - 20) * 5 + wave);
+                const int w_gid = (bid < 40) ? (bid * 6 + wave) : (240 + (bid - 40) * 5 + wave);
                 if (w_gid < cap * 40)
                 {
                     auto *p7_routed_out = phaseKernargField<Inv, float *, offsetof(Inv, routed_out)>();

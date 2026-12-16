@@ -2007,6 +2007,7 @@ namespace llaminar2
             prefix_layout_.block_size;
 
         uint64_t parent_hash = 0;
+        bool enqueued_gpu_archive = false;
         for (int block = 0; block < complete_blocks; ++block)
         {
             PrefixCacheKey key = makePrefixKeyForBlock(
@@ -2624,6 +2625,8 @@ namespace llaminar2
 
             ram_completion.commit();
             hot_completion.commit();
+            if (state_.device_id.is_gpu())
+                enqueued_gpu_archive = true;
 
             if (!ok ||
                 !prefix_cache_->insert(
@@ -2664,6 +2667,8 @@ namespace llaminar2
                     prefix_device_hot_backend_->release(device_hot_handle);
                 }
                 prefix_ram_backend_->release(handle);
+                if (state_.device_id.is_gpu() && enqueued_gpu_archive)
+                    (void)recordPrefixHarvestArchiveReady(stream, "harvest_prefix_error");
                 return false;
             }
 
@@ -2714,6 +2719,13 @@ namespace llaminar2
                                                                          : 0u)
                                                                  << " total_bytes=" << handle.total_bytes);
             }
+        }
+
+        if (state_.device_id.is_gpu() && enqueued_gpu_archive &&
+            !recordPrefixHarvestArchiveReady(stream, "harvest_prefix"))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Prefix harvest could not publish GPU archive readiness event");
+            return false;
         }
 
         return true;

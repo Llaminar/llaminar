@@ -145,7 +145,7 @@ _TEN_PHASE_APP = (
 )
 
 
-def session_prompts(case: str, content: str, webapp_phases: int = 5) -> list[str]:
+def session_prompts(case: str, content: str, webapp_phases: int = 10) -> list[str]:
     """Return the authored five- or ten-turn workload for a continuous agent conversation."""
     if case != "webapp":
         return [coding_prompt(case, content)]
@@ -237,7 +237,7 @@ def app_process(workspace: Path, database: Path, output: Path):
                     process.wait()
 
 
-def check_webapp(directory: Path, webapp_phases: int = 5) -> dict:
+def check_webapp(directory: Path, webapp_phases: int = 10) -> dict:
     """Assert behavior independently of the tests authored by the coding model."""
     workspace = directory / "workspace"
     checks, failures = [], []
@@ -1394,7 +1394,7 @@ def run_session(args, ordinal: int, case: str, content: str) -> dict:
             "from answer import answer\nclass AnswerTest(unittest.TestCase):\n"
             "    def test_answer(self):\n        self.assertEqual(answer(), 123)\n")
     (directory / "expected.bin").write_bytes(content.encode())
-    webapp_phases = getattr(args, 'webapp_phases', 5)
+    webapp_phases = getattr(args, 'webapp_phases', 10)
     prompts = session_prompts(case, content, webapp_phases)
     prompt = "\n\n".join(prompts)
     (directory / "prompt.txt").write_text(prompt)
@@ -1513,8 +1513,8 @@ def main() -> int:
                         help="Explicit client reply-space reserve; leaves output limit unchanged, default uses native client policy")
     parser.add_argument("--session-timeout", type=float, default=None,
                         help="Optional elapsed seconds per turn; unset permits active turns of any duration")
-    parser.add_argument("--webapp-phases", type=int, choices=(5, 10), default=5,
-                        help="Five-turn release workload or extended ten-turn coding session with pagination")
+    parser.add_argument("--webapp-phases", type=int, choices=(5, 10), default=10,
+                        help="Full ten-turn coding session with pagination (default) or reduced five-turn workload")
     parser.add_argument("--case", action="append", choices=("webapp",))
     args = parser.parse_args()
     if args.measure_prefix_reuse and args.concurrency != 1:

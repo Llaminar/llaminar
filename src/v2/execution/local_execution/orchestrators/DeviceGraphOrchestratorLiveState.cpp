@@ -3250,6 +3250,78 @@ namespace llaminar2
         return true;
     }
 
+    bool DeviceGraphOrchestrator::recordPrefixHarvestArchiveReady(
+        void *producer_stream,
+        const char *producer_name) const
+    {
+        if (!state_.device_id.is_gpu())
+            return true;
+        if (!producer_stream)
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Prefix harvest archive readiness requires an explicit producer stream");
+            return false;
+        }
+
+        IBackend *backend = getBackendFor(state_.device_id);
+        if (!backend)
+            return false;
+
+        auto &ready = prefix_harvest_archive_ready_;
+        if (!ready.event)
+        {
+            void *raw_event =
+                backend->createEvent(state_.device_id.gpu_ordinal());
+            if (!raw_event)
+            {
+                LOG_ERROR("[DeviceGraphOrchestrator] Failed to allocate prefix harvest archive readiness event");
+                return false;
+            }
+            const int device_ordinal = state_.device_id.gpu_ordinal();
+            ready.event = std::shared_ptr<void>(
+                raw_event,
+                [backend, device_ordinal](void *event)
+                {
+                    if (event)
+                        backend->destroyEvent(event, device_ordinal);
+                });
+        }
+
+        if (!DeviceEventEdge::at(
+                 DeviceTimelinePoint::PrefixHarvestArchiveReady)
+                 .from(DeviceTimelineRole::PrefixCheckpointArchive)
+                 .publish(
+                     *backend,
+                     state_.device_id,
+                     ready.event.get(),
+                     producer_stream))
+        {
+            LOG_ERROR("[DeviceGraphOrchestrator] Failed to record prefix harvest archive readiness event");
+            return false;
+        }
+
+        ready.valid = true;
+        ready.producer_stream = producer_stream;
+        ready.live_state_epoch = live_replay_state_epoch_;
+        PerfStatsCollector::addCounterWithSequence(
+            "prefix_cache",
+            "prefix_harvest_archive_ready_events",
+            1.0,
+            {static_cast<uint64_t>(ready.live_state_epoch)},
+            perfPhaseName(),
+            state_.device_id.toString(),
+            {{"producer", producer_name && producer_name[0] != '\0'
+                              ? producer_name
+                              : "unknown"}});
+        return true;
+    }
+
+    void DeviceGraphOrchestrator::clearPendingPrefixHarvestArchiveReady() const
+    {
+        prefix_harvest_archive_ready_.valid = false;
+        prefix_harvest_archive_ready_.producer_stream = nullptr;
+        prefix_harvest_archive_ready_.live_state_epoch = 0;
+    }
+
     bool DeviceGraphOrchestrator::joinPublishedLiveStateHandoffs(
         void *consumer_stream,
         DeviceTimelineRole consumer_role,
@@ -3311,10 +3383,14 @@ namespace llaminar2
             accepted_spec_publication_ready_.valid;
         const bool live_mutation_pending =
             live_prefix_mutation_ready_.valid;
+        const bool prefix_harvest_pending =
+            prefix_harvest_archive_ready_.valid;
         const uint64_t accepted_epoch =
             accepted_spec_publication_ready_.live_state_epoch;
         const uint64_t mutation_epoch =
             live_prefix_mutation_ready_.live_state_epoch;
+        const uint64_t harvest_epoch =
+            prefix_harvest_archive_ready_.live_state_epoch;
 
         if (accepted_publication_pending)
         {
@@ -3370,6 +3446,33 @@ namespace llaminar2
             }
         }
 
+        if (prefix_harvest_pending)
+        {
+            if (!prefix_harvest_archive_ready_.event)
+            {
+                LOG_ERROR(
+                    "[DeviceGraphOrchestrator] Prefix harvest archive is valid "
+                    "without a durable event");
+                return false;
+            }
+            if (!DeviceEventEdge::at(
+                     DeviceTimelinePoint::PrefixHarvestArchiveReady)
+                     .from(DeviceTimelineRole::PrefixCheckpointArchive)
+                     .to(consumer_role)
+                     .enqueuePublishedWait(
+                         *backend,
+                         state_.device_id,
+                         prefix_harvest_archive_ready_.event.get(),
+                         consumer_stream))
+            {
+                LOG_ERROR(
+                    "[DeviceGraphOrchestrator] Failed to join prefix harvest "
+                    "archive for consumer="
+                    << consumer);
+                return false;
+            }
+        }
+
         if (accepted_publication_pending)
         {
             PerfStatsCollector::addCounterWithSequence(
@@ -3403,12 +3506,31 @@ namespace llaminar2
                  {"wait_policy", "durable_event"}});
         }
 
+        if (prefix_harvest_pending)
+        {
+            PerfStatsCollector::addCounterWithSequence(
+                "prefix_cache",
+                consumes_publications
+                    ? "prefix_harvest_archive_ready_waits"
+                    : "prefix_harvest_archive_observation_waits",
+                1.0,
+                {static_cast<uint64_t>(harvest_epoch)},
+                perfPhaseName(),
+                state_.device_id.toString(),
+                {{"consumer", consumer},
+                 {"consumer_role",
+                  std::string(deviceTimelineRoleName(consumer_role))},
+                 {"wait_policy", "durable_event"}});
+        }
+
         if (consumes_publications)
         {
             if (accepted_publication_pending)
                 clearPendingAcceptedSpecPublicationReady();
             if (live_mutation_pending)
                 clearPendingLivePrefixMutationReady();
+            if (prefix_harvest_pending)
+                clearPendingPrefixHarvestArchiveReady();
         }
         return true;
     }

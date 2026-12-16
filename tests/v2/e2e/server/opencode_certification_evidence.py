@@ -28,7 +28,7 @@ def positive_seconds(value: object) -> bool:
 
 
 def validate_app_report(report: dict, *, model: str, context_tokens: int,
-                        output_tokens: int = 32768, webapp_phases: int = 5,
+                        output_tokens: int = 32768, webapp_phases: int = 10,
                         reply_reserve_tokens: int | None = None) -> dict:
     """Recompute qualification against the caller's authored session and context.
 
@@ -44,7 +44,7 @@ def validate_app_report(report: dict, *, model: str, context_tokens: int,
             or report.get('opencode_version') != VERSION or report.get('gate') != 'stress'
             or report.get('model') != model or report.get('context_length') != context_tokens
             or report.get('max_tokens') != output_tokens
-            or report.get('webapp_phases', 5) != webapp_phases
+            or report.get('webapp_phases', 10) != webapp_phases
             or type(observed_reserve) is not type(reply_reserve_tokens)
             or observed_reserve != reply_reserve_tokens
             or report.get('iterations') != 1 or report.get('concurrency') != 1

@@ -254,7 +254,7 @@ def validate_rc_archive(assets: Path, pair: dict, manifest: dict, receipt: dict,
             or coding.get('expected_jobs')!=len(manifest['cells'])
             or {(job['case'],job['cpu_isa']) for job in coding['jobs']} !=
                {(row['case'],'AVX512') for row in manifest['cells']}):
-        raise ValueError('published numerical or five-phase coding coverage is incomplete')
+        raise ValueError('published numerical or ten-phase coding coverage is incomplete')
     panels={}
     for isa in suite.ISAS:
         panel=read_json(assets/f'accuracy-{isa.lower()}.json');panels[isa]=panel
@@ -344,7 +344,7 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
         "## Certified parallel QFN results", "",
         f"Promoted from RC `{cert['rc_tag']}` after both parallel Xeon hardware lanes "
         "(`4xMI50` ROCm TP=4 and `2xRTX 3090` CUDA TP=2) passed full-vocabulary PyTorch/HF KLD panels, "
-        "production benchmarks, and 5-phase OpenCode stress.", "",
+        "production benchmarks, and 10-phase OpenCode stress.", "",
         "- [Release notes](release-notes.md)",
         "- [KLD & OpenCode test evidence](e2e.md)",
         "- [Benchmark certificate and chart](benchmarks.md)", "",
@@ -361,7 +361,7 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
     )
     tests = [
         f"# KLD & OpenCode evidence · {tag}", "",
-        "| Lane | Quant | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 5-Phase |",
+        "| Lane | Quant | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 10-Phase |",
         "|---|---|---|---|---|---|",
     ]
     for lane in rc_contract.RC_QFN_LANES:
@@ -477,14 +477,14 @@ def render_rc_release(evidence: PublishedEvidence, destination: Path) -> None:
     tag=evidence.tag
     summary=[f'# Llaminar {tag}','',
         f"All **{len(evidence.manifest['cells'])} blessed configurations** passed numerical panels and benchmarks on AVX512 and AVX2.",
-        'Complete Unit/production preflight passed on both images. Each configuration completed one five-phase OpenCode session on AVX512.','',
+        'Complete Unit/production preflight passed on both images. Each configuration completed one ten-phase OpenCode session on AVX512.','',
         '- [Release notes](release-notes.md)','- [Test and accuracy evidence](e2e.md)',
         '- [Benchmark evidence](benchmarks.md)','',
         '[Frozen RC proof](assets/release-candidate.json) · [Test run](assets/test-run.json)',
         '[Exact images](assets/image-pair.json) · [Blessed matrix](assets/matrix.json)','']
     (destination/'index.md').write_text('\n'.join(summary))
     (destination/'release-notes.md').write_text(escape(evidence.metadata.get('body') or '',quote=False)+'\n')
-    tests=[f'# Release test evidence · {tag}','','Full Unit and production preflight, frozen-history numerical panels, and six five-phase OpenCode sessions.','']
+    tests=[f'# Release test evidence · {tag}','','Full Unit and production preflight, frozen-history numerical panels, and six ten-phase OpenCode sessions.','']
     for isa in suite.ISAS:
         suffix=isa.lower()
         tests.append(f'- {isa}: [preflight](assets/production-preflight-{suffix}.json), '

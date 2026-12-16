@@ -80,11 +80,22 @@ public:
         checked(NCK_RT(OccupancyMaxActiveBlocksPerMultiprocessor)(&blocks,function,int(threads),dynamic_shared),
             "cooperative program native occupancy");
         if(blocks<=0||attributes.maxThreadsPerBlock<int(threads)||attributes.localSizeBytes!=0||
-            attributes.sharedSizeBytes>physical_shared-dynamic_shared||
-            std::uint64_t(available_processors)*unsigned(blocks)>std::numeric_limits<unsigned>::max())
+            attributes.sharedSizeBytes>physical_shared-dynamic_shared)
             throw std::invalid_argument("Cooperative program has invalid residency or private memory");
-        return {device,function,generation,threads,dynamic_shared,available_processors,
-            available_processors*unsigned(blocks),
+        unsigned effective_available=available_processors;
+#if defined(__HIPCC__)
+        // Vega20 (gfx906 MI50, 4 SE x 15 CUs = 60 CUs) MEC/SPI CWSR wave-restore bug:
+        // Under Linux KFD `UNMAP_QUEUES` preemption (`amdgpu.cwsr_enable=1`), restoring 59
+        // saved 1-WG/CU workgroups rotates placement +1 SE and saturates SE2 to 15/15 while
+        // pending bid=59 remains pinned to SE2, permanently deadlocking grid barriers.
+        // Reserve 1 CU/SE (4 CUs -> 56 = 4 x 14 CTAs) on MI50 whenever occupancy is 1 WG/CU.
+        if(blocks==1&&isROCmGFX906MI50(hardware)&&co_residency.reserved_processors<kROCmMI50Safe1WGPerCUReservedCUs)
+            effective_available=unsigned(processors)-kROCmMI50Safe1WGPerCUReservedCUs;
+#endif
+        if(std::uint64_t(effective_available)*unsigned(blocks)>std::numeric_limits<unsigned>::max())
+            throw std::invalid_argument("Cooperative program has invalid residency or private memory");
+        return {device,function,generation,threads,dynamic_shared,effective_available,
+            effective_available*unsigned(blocks),
             {unsigned(attributes.numRegs),unsigned(attributes.maxThreadsPerBlock),unsigned(blocks),
              attributes.localSizeBytes,attributes.sharedSizeBytes},policy,co_residency};
     }

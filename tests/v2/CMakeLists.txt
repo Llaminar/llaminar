@@ -6565,6 +6565,22 @@ set_tests_properties(V2_Integration_GeneralCompatDispatchWarningsPolicy PROPERTI
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GPU;CUDA;ROCm;Logging;SourcePolicy;Regression"
     TIMEOUT 30
 )
+add_test(NAME V2_Unit_Static_ROCmMI50SafePersistentGrid
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_rocm_mi50_safe_persistent_grid.py
+)
+set_tests_properties(V2_Unit_Static_ROCmMI50SafePersistentGrid PROPERTIES
+    LABELS "V2;Unit;StaticAnalysis;GPU;ROCm;SourcePolicy;DeviceFree;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Integration_ROCmMI50SafePersistentGridPolicy
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_rocm_mi50_safe_persistent_grid.py
+)
+set_tests_properties(V2_Integration_ROCmMI50SafePersistentGridPolicy PROPERTIES
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GPU;ROCm;SourcePolicy;Regression"
+    TIMEOUT 30
+)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GeneralCompatDispatchWarningsPolicy)
 add_test(NAME V2_Integration_GPUSpillEvidence
     COMMAND ${Python3_EXECUTABLE}
@@ -17393,6 +17409,13 @@ add_v2_test(V2_Integration_MTPBellmanDinkelbachStopping
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPBellmanDinkelbachStopping)
+add_v2_test(V2_Integration_MTPContextHeadroomBoundsVerifierAndSidecar
+    COMMAND $<TARGET_FILE:v2_test_mtp_bellman_dinkelbach_stopping>
+        --gtest_filter=MTPBellmanDinkelbachStopping.ContextHeadroomBoundsDynamicRegimeARegimeBAndFixedDepthWithoutTrap
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;KVCache;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPContextHeadroomBoundsVerifierAndSidecar)
 
 # Batch 31 Tracks 104-107 Unified Dynamic MTP 2.0 proofs and host/device replay (device-free).
 add_executable(v2_test_mtp_dynamic_policy2
@@ -32522,6 +32545,14 @@ add_v2_test(V2_Integration_OriginalPipelineProducerReceiptOwnership
     MPI_PROCS 1 NO_MPI NO_MODELS
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_OriginalPipelineProducerReceiptOwnership)
+
+add_v2_test(V2_Integration_PrefixHarvestArchiveOrdersDeviceTimeline
+    COMMAND $<TARGET_FILE:v2_test_device_execution_timeline>
+        --gtest_filter=Test__DeviceExecutionTimeline.PrefixHarvestArchiveOrdersSidecarAndMainForwardWithoutHostSync
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;GraphCapture;Synchronization;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixHarvestArchiveOrdersDeviceTimeline)
 
 add_executable(v2_test_prefill_graph_capture_dynamic_params unit/stages/Test__PrefillGraphCaptureDynamicParams.cpp)
 target_include_directories(v2_test_prefill_graph_capture_dynamic_params PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

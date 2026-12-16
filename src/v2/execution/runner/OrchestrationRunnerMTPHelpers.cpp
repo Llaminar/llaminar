@@ -99,6 +99,81 @@ namespace llaminar2
         {
             return "MTP decode is not enabled for MPI world_size > 1";
         }
+        const int configured_context =
+            plan_.runtime.max_seq_len > 0
+                ? plan_.runtime.max_seq_len
+                : config_.max_seq_len;
+        if (configured_context > 0 &&
+            decode_transaction_planning_position_.has_value())
+        {
+            const auto depth_policy =
+                resolveMTPDeviceGenerationDepthPolicy(mtp);
+            if (!depth_policy.isOrdinary() && !depth_policy.isForwardOnly())
+            {
+                int required_first_tx_depth =
+                    depth_policy.mode ==
+                            sampling_math::DeviceGenerationPolicyMode::Dynamic
+                        ? depth_policy.minimum_depth
+                        : depth_policy.initial_depth;
+                if (depth_policy.mode ==
+                        sampling_math::DeviceGenerationPolicyMode::Dynamic &&
+                    runner_->primaryDeviceId().is_gpu() &&
+                    !isHostedDynamicMTPContinuation(mtp))
+                {
+                    /*
+                     * Transaction #1 of a fresh dynamic MTP request runs
+                     * outside the conditional loop at its sealed initial
+                     * capture width (maximum_depth on NativeConditionalGraph,
+                     * or requestedDepthForStep() on HostScheduledCapturedTransactions),
+                     * writing (required_first_tx_depth + 1) verifier rows into
+                     * KV before device-side RemainingKVHeadroom takes over on
+                     * subsequent transactions. When a fresh prompt leaves
+                     * fewer than (required_first_tx_depth + 1) slots in the
+                     * context window, route cleanly to the captured ordinary
+                     * GPU decode path so those final tokens fill up to the
+                     * exact context limit without overflowing KV or failing
+                     * rollback-checkpoint headroom checks.
+                     */
+                    const auto exec_policy =
+                        runner_->deviceGenerationExecutionPolicy(
+                            DeviceGenerationLoopTopology::DynamicDepth);
+                    if (exec_policy ==
+                        DeviceGenerationExecutionPolicy::NativeConditionalGraph)
+                    {
+                        required_first_tx_depth = std::max(
+                            required_first_tx_depth,
+                            depth_policy.maximum_depth);
+                    }
+                    else
+                    {
+                        const int initial_requested =
+                            mtp_depth_controller_
+                                ? mtp_depth_controller_->requestedDepthForStep()
+                                : depth_policy.initial_depth;
+                        required_first_tx_depth = std::max(
+                            required_first_tx_depth,
+                            initial_requested);
+                    }
+                }
+                if (decode_step_token_budget_ > 0)
+                {
+                    required_first_tx_depth = std::min(
+                        required_first_tx_depth,
+                        std::max(0, decode_step_token_budget_ - 1));
+                }
+                const int leading =
+                    ready_mtp_condition_ &&
+                            ready_mtp_condition_->wasAlreadyEmitted()
+                        ? 1
+                        : 0;
+                const int context_remaining =
+                    configured_context - *decode_transaction_planning_position_;
+                if (context_remaining - leading - required_first_tx_depth <= 0)
+                {
+                    return "context_boundary_tail";
+                }
+            }
+        }
         return {};
     }
 
@@ -274,15 +349,34 @@ namespace llaminar2
             return setError(
                 "GPU grouped MTP generation admission has no initialized prefill boundary");
         }
+        const auto depth_policy =
+            resolveMTPDeviceGenerationDepthPolicy(activeMTPRequestConfig());
+        const int configured_context =
+            plan_.runtime.max_seq_len > 0
+                ? plan_.runtime.max_seq_len
+                : config_.max_seq_len;
+        const int context_remaining =
+            configured_context - *decode_transaction_planning_position_;
+        const int leading_count =
+            sampling_math::device_generation_leading_committed_output_count(
+                initial_leading_row_disposition);
+        const int effective_min_depth =
+            (depth_policy.isOrdinary() || depth_policy.isForwardOnly())
+                ? 0
+                : (depth_policy.mode ==
+                           sampling_math::DeviceGenerationPolicyMode::Dynamic
+                       ? depth_policy.minimum_depth
+                       : depth_policy.initial_depth);
+        const int safe_context_budget =
+            context_remaining - leading_count - effective_min_depth;
         int response_budget = decode_step_token_budget_;
         if (response_budget <= 0)
         {
-            const int configured_context =
-                plan_.runtime.max_seq_len > 0
-                    ? plan_.runtime.max_seq_len
-                    : config_.max_seq_len;
-            response_budget =
-                configured_context - *decode_transaction_planning_position_;
+            response_budget = safe_context_budget;
+        }
+        else if (configured_context > 0 && response_budget > safe_context_budget)
+        {
+            response_budget = safe_context_budget;
         }
         if (response_budget <= 0)
         {
@@ -294,8 +388,7 @@ namespace llaminar2
             .request_count = 1,
             .max_new_tokens = response_budget,
             .kind = device_generation_admission_.admissionKind(),
-            .depth_policy = resolveMTPDeviceGenerationDepthPolicy(
-                activeMTPRequestConfig()),
+            .depth_policy = depth_policy,
             .initial_leading_row_disposition =
                 initial_leading_row_disposition,
             .sampling_seeds = generation_request_seeds_,
@@ -369,14 +462,31 @@ namespace llaminar2
                 position_seeds.push_back(state.stochastic_position_seed);
         }
 
+        const auto depth_policy =
+            resolveMTPDeviceGenerationDepthPolicy(activeMTPRequestConfig());
+        const int configured_context =
+            plan_.runtime.max_seq_len > 0
+                ? plan_.runtime.max_seq_len
+                : config_.max_seq_len;
+        const int context_remaining =
+            configured_context - maximum_committed_tokens;
+        const int effective_min_depth =
+            (depth_policy.isOrdinary() || depth_policy.isForwardOnly())
+                ? 0
+                : (depth_policy.mode ==
+                           sampling_math::DeviceGenerationPolicyMode::Dynamic
+                       ? depth_policy.minimum_depth
+                       : depth_policy.initial_depth);
+        const int safe_context_budget =
+            context_remaining - effective_min_depth;
         int response_budget = decode_step_token_budget_;
         if (response_budget <= 0)
         {
-            const int configured_context =
-                plan_.runtime.max_seq_len > 0
-                    ? plan_.runtime.max_seq_len
-                    : config_.max_seq_len;
-            response_budget = configured_context - maximum_committed_tokens;
+            response_budget = safe_context_budget;
+        }
+        else if (configured_context > 0 && response_budget > safe_context_budget)
+        {
+            response_budget = safe_context_budget;
         }
         if (response_budget <= 0)
         {
@@ -395,8 +505,7 @@ namespace llaminar2
                     .request_count = request_count,
                     .max_new_tokens = response_budget,
                     .kind = device_generation_admission_.admissionKind(),
-                    .depth_policy = resolveMTPDeviceGenerationDepthPolicy(
-                        activeMTPRequestConfig()),
+                    .depth_policy = depth_policy,
                     .initial_leading_row_disposition =
                         sampling_math::
                             DeviceGenerationLeadingRowDisposition::
@@ -1148,8 +1257,31 @@ namespace llaminar2
                     : last_error_);
         }
 
+        const int configured_context =
+            plan_.runtime.max_seq_len > 0
+                ? plan_.runtime.max_seq_len
+                : config_.max_seq_len;
+        const auto mtp_depth_policy =
+            resolveMTPDeviceGenerationDepthPolicy(activeMTPRequestConfig());
+        const int effective_min_depth =
+            (mtp_depth_policy.isOrdinary() || mtp_depth_policy.isForwardOnly())
+                ? 0
+                : (mtp_depth_policy.mode ==
+                           sampling_math::DeviceGenerationPolicyMode::Dynamic
+                       ? mtp_depth_policy.minimum_depth
+                       : mtp_depth_policy.initial_depth);
+        const int next_leading =
+            sampling_math::device_generation_leading_committed_output_count(
+                request_result.next_leading_row_disposition);
+        const bool context_tail_reached =
+            !request_result.model_stopped &&
+            configured_context > 0 &&
+            decode_transaction_planning_position_.has_value() &&
+            (configured_context - *decode_transaction_planning_position_ -
+             next_leading - effective_min_depth) <= 0;
+
         std::optional<ReadyMTPCondition> terminal_ready_condition;
-        if (!request_result.model_stopped)
+        if (!request_result.model_stopped && !context_tail_reached)
         {
             /*
              * Exhausting the caller's response budget is not a model-state
@@ -1198,6 +1330,7 @@ namespace llaminar2
         }
         last_token_ = request_result.tokens.back();
         result.is_complete = request_result.model_stopped;
+        result.reached_context_limit = context_tail_reached;
 
         const uint64_t transactions =
             static_cast<uint64_t>(request_result.transaction_count);
@@ -2506,8 +2639,11 @@ namespace llaminar2
         const int base = *decode_transaction_planning_position_;
         const int capacity = plan_.runtime.max_seq_len > 0
             ? plan_.runtime.max_seq_len : config_.max_seq_len;
+        const int context_remaining = capacity > 0 ? std::max(0, capacity - base) : 0;
         const int budget = decode_step_token_budget_ > 0
-            ? decode_step_token_budget_ : capacity - base;
+            ? (capacity > 0 ? std::min(decode_step_token_budget_, context_remaining)
+                            : decode_step_token_budget_)
+            : context_remaining;
         if (base < 0 || budget <= 0 || base > capacity || budget > capacity - base)
             return fail("response budget exceeds the admitted context capacity");
 
@@ -2557,8 +2693,10 @@ namespace llaminar2
             row.accepted_speculative_token_count != 0 || row.rejected_transaction_count != 0)
             return fail("terminal response or model-row accounting differs from the immutable admission");
 
+        const bool context_limit_reached =
+            !row.model_stopped && capacity > 0 && base + count >= capacity;
         std::optional<ReadyMTPCondition> continuation;
-        if (!row.model_stopped)
+        if (!row.model_stopped && !context_limit_reached)
         {
             auto state = runner_->deviceResidentLogicalSequenceState();
             if (!state.coversRequest(0) || state.device != terminal.device)
@@ -2570,13 +2708,15 @@ namespace llaminar2
         }
         if (!publishDecodeTransactionPlanningPositionAfterMTPCommit(
                 base, row.published_state_commit_count, "ordinary_device_generation_terminal") ||
-            !device_generation_admission_.retireController(row.model_stopped))
+            !device_generation_admission_.retireController(
+                row.model_stopped || context_limit_reached))
             return fail("could not retire the terminal scheduler boundary");
 
         ready_mtp_condition_ = std::move(continuation);
         prefill_logits_ready_ = ready_mtp_condition_.has_value();
         result.tokens.assign(row.tokens.begin(), row.tokens.end());
         result.is_complete = row.model_stopped;
+        result.reached_context_limit = context_limit_reached;
         last_token_ = result.tokens.back();
         // Host history is terminal response bookkeeping only. The captured
         // sampler updated its own persistent history for every sampled token.
@@ -2840,8 +2980,20 @@ namespace llaminar2
         // retain their original captured generation service on every rank.
         const bool hosted_pipeline_generation = original_global &&
             !original_global->requiresOriginalRankGPUTransport();
-        if (!mtp.enabled && runner_->primaryDeviceId().is_gpu() && !hosted_pipeline_generation)
+        const bool mtp_fresh_context_tail =
+            mtp.enabled &&
+            runner_->primaryDeviceId().is_gpu() &&
+            !hosted_pipeline_generation &&
+            !ready_mtp_condition_.has_value() &&
+            device_generation_admission_.awaitsAdmission() &&
+            device_generation_admission_.admissionKind() ==
+                sampling_math::DeviceGenerationAdmissionKind::NewRequest &&
+            mtpDecodeBypassReason() == "context_boundary_tail";
+        if ((!mtp.enabled || mtp_fresh_context_tail) &&
+            runner_->primaryDeviceId().is_gpu() && !hosted_pipeline_generation)
         {
+            if (mtp_fresh_context_tail)
+                recordMTPBypass("context_boundary_tail");
             result = decodeOrdinaryDeviceResidentGeneration();
             if (result.success())
             {

@@ -41,7 +41,7 @@ namespace
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int H = 2560;
         constexpr int R = 320;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         __shared__ alignas(64) std::uint8_t lds_raw[16384];
 
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
@@ -61,16 +61,16 @@ namespace
         // Phase 1+2 (ZERO Bar 1!): In-CTA single-branch BranchRMSNorm -> lds_q8/lds_sc
         //   + 15-wave (5x3) even-aligned Pipe=3 S32 HC_Down (0-ULP exact!).
         // Every CTA's even-aligned part-column slice [pc0, pc1) lies strictly inside
-        // one branch br = bid / 15 (15 * 2560 / 60 * 2 = 1280 = 4 * 320 exactly!).
+        // one branch br = bid / 14 (14 * 2560 / 56 * 2 = 1280 = 4 * 320 exactly!).
         // Deferred trunk_out write: prev_write_residual may alias trunk_out in-place,
         // so owner CTAs flush def_p4 to trunk_out strictly AFTER Bar 2 (zero race!).
         // =====================================================================
-        const int norm_br = __builtin_amdgcn_readfirstlane(bid / 15);
-        const bool is_br_owner = (bid == norm_br * 15);
+        const int norm_br = __builtin_amdgcn_readfirstlane(bid / 14);
+        const bool is_br_owner = (bid == norm_br * 14);
         const std::size_t norm_base = static_cast<std::size_t>(norm_br) * 2560u;
         float4 def_p4{};
         {
-            constexpr int kDownStride = 87;
+            constexpr int kDownStride = 93;
             const int br = norm_br;
 
             auto *lds_q8_u32 = reinterpret_cast<unsigned *>(lds_raw);       // [0..2560)    2,560 B (80 Q8 blks)
@@ -175,15 +175,15 @@ namespace
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            // Phase 2: 10-wave (5 K-groups x 2 col-waves of 43 cols, 1-lane/col, ZERO pairSumXor1!) Pipe=3 HC_Down!
-            float *lds_terms = reinterpret_cast<float *>(lds_raw + 2880u); // 17 * 87 * 4 = 5,916 B (ends 8,796 B)
+            // Phase 2: 10-wave (5 K-groups x 2 col-waves of 46 cols, 1-lane/col, ZERO pairSumXor1!) Pipe=3 HC_Down!
+            float *lds_terms = reinterpret_cast<float *>(lds_raw + 2880u); // 17 * 93 * 4 = 6,324 B (ends 9,204 B)
             const int pc0 = __builtin_amdgcn_readfirstlane(((bid * 2560) / kGrid) << 1);
             const int pc1 = __builtin_amdgcn_readfirstlane((((bid + 1) * 2560) / kGrid) << 1);
-            const int pc_cnt = pc1 - pc0; // 84 or 86 (even-aligned)
+            const int pc_cnt = pc1 - pc0; // 90 or 92 (even-aligned)
             const int wg = __builtin_amdgcn_readfirstlane(wave >> 1);
             const int wc = __builtin_amdgcn_readfirstlane(wave & 1);
-            const int pc_loc = wc * 43 + lane;
-            if (wave < 10 && lane < 43 && pc_loc < pc_cnt)
+            const int pc_loc = wc * 46 + lane;
+            if (wave < 10 && lane < 46 && pc_loc < pc_cnt)
             {
                 const int pc = pc0 + pc_loc;
                 const int part = pc / 320;
@@ -327,8 +327,8 @@ namespace
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            // Coalesced 4-wave 1-lane/col channel partition (4 branches x 42..44 cols, ZERO pairSumXor1!)
-            float *lds_logits = reinterpret_cast<float *>(lds_raw + 768u); // 4 * 44 * 4 = 704 B
+            // Coalesced 4-wave 1-lane/col channel partition (4 branches x 44..46 cols, ZERO pairSumXor1!)
+            float *lds_logits = reinterpret_cast<float *>(lds_raw + 768u); // 4 * 48 * 4 = 768 B
             const int ch0 = __builtin_amdgcn_readfirstlane(((bid * (H >> 1)) / kGrid) << 1);
             const int ch1 = __builtin_amdgcn_readfirstlane((((bid + 1) * (H >> 1)) / kGrid) << 1);
             const int n_ch = ch1 - ch0;
@@ -400,7 +400,7 @@ namespace
                 cs(8, w0C, w1C, sC);
                 cs(9, w0A, w1A, sA);
                 const float lg_v = TwoTermUp ? device_fp32_contract::add(sp, sr) : sp;
-                lds_logits[br * 44 + lane] = lg_v;
+                lds_logits[br * 48 + lane] = lg_v;
                 if (inv.hc.read_logits_out != nullptr)
                     inv.hc.read_logits_out[col] = lg_v;
             }
@@ -415,10 +415,10 @@ namespace
                 float n3 = __uint_as_float(fast_cb::loadG32<false>(nr + 7680));
                 asm volatile("" : "+v"(n0), "+v"(n1), "+v"(n2), "+v"(n3));
                 float m = 0.0f;
-                m = appendReadBranch0ULP(m, lds_logits[0 * 44 + tid], n0);
-                m = appendReadBranch0ULP(m, lds_logits[1 * 44 + tid], n1);
-                m = appendReadBranch0ULP(m, lds_logits[2 * 44 + tid], n2);
-                m = appendReadBranch0ULP(m, lds_logits[3 * 44 + tid], n3);
+                m = appendReadBranch0ULP(m, lds_logits[0 * 48 + tid], n0);
+                m = appendReadBranch0ULP(m, lds_logits[1 * 48 + tid], n1);
+                m = appendReadBranch0ULP(m, lds_logits[2 * 48 + tid], n2);
+                m = appendReadBranch0ULP(m, lds_logits[3 * 48 + tid], n3);
                 inv.hc.mixed_out[ch] = m * 0.25f;
             }
         }
@@ -1197,7 +1197,13 @@ hipError_t prepareROCmGroupedVerifierHCHead(
     admission.invocation = bound;
     admission.function = fn;
     admission.block_dim = static_cast<unsigned>(launch_threads);
-    admission.grid_dim = static_cast<unsigned>(cu_count * (fast_1024 ? 1 : std::min(max_blocks_per_cu, 4)));
+    const int per_cu = fast_1024 ? 1 : std::min(max_blocks_per_cu, 4);
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+    // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with cross-CTA barriers.
+    const int usable_cus = (per_cu == 1)
+        ? llaminar2::rocmSafe1WGPerCUPersistentCUs(arch_major, warp_size, cu_count)
+        : cu_count;
+    admission.grid_dim = static_cast<unsigned>(usable_cus * per_cu);
     return hipSuccess;
 }
 

@@ -54,9 +54,11 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#endif // HAVE_CUDA
 
 namespace llaminar2
 {
+#ifdef HAVE_CUDA
 namespace
 {
     namespace mapped_gv = cuda::mapped_grouped_verifier_hc_ffn;

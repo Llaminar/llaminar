@@ -65,8 +65,11 @@ namespace llaminar2::rocm::grouped_verifier
                                      : "=s"(cur) : "s"(counter) : "memory");
                     if ((cur & ~kMask) != before)
                         break;
-                    if constexpr (!TightPoll)
-                        __builtin_amdgcn_s_sleep(1);
+                    // Always yield 64 cycles (~40 ns) between global-coherent scalar
+                    // polls on GFX9: zero-sleep tight polling saturates L2 coherence
+                    // across 60 CUs and blocks KFD CWSR UNMAP_QUEUES preemption.
+                    (void)TightPoll;
+                    __builtin_amdgcn_s_sleep(1);
                 }
             }
             if constexpr (InvScalarCache)
@@ -837,26 +840,26 @@ namespace llaminar2::rocm::grouped_verifier
         // in kernel entry prologue; matches 21e9a76ec's 5-atomic shared-barrier CFG so HCFFN
         // unique SGPR spill slots stay <= 128 on every gfx906 codebook shard).
         constexpr int kH = 2560;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         constexpr std::uint32_t kLdsBytes =
             static_cast<std::uint32_t>(kPrefix1024LdsFloats) * sizeof(float);
         constexpr std::uint32_t kP2MetaOff = 20480u;
         constexpr std::uint32_t kP2ScOff = 23040u;
         constexpr std::uint32_t kInjLdsOff = 26880u;
-        constexpr std::uint32_t kP3OutOff = 11264u;
-        constexpr std::uint32_t kP3ScOff = 22528u;
+        constexpr std::uint32_t kP3OutOff = 12288u;
+        constexpr std::uint32_t kP3ScOff = 24576u;
         static_assert((512u + 2u * static_cast<std::uint32_t>(kH)) * sizeof(float) <= kP2ScOff,
                       "P1 DualSq lv0/lv1 overlaps lds_p2sc");
         static_assert(16u * 40u * 32u <= kP2MetaOff, "P2 normQ8 overlaps normMeta");
         static_assert(kP2MetaOff + 16u * 40u * sizeof(float) <= kP2ScOff,
                       "P2 normMeta overlaps lds_p2sc");
-        static_assert(kP2ScOff + 20u * 44u * 4u <= kInjLdsOff, "lds_p2sc overlaps lds_inj");
+        static_assert(kP2ScOff + 20u * 48u * 4u <= kInjLdsOff, "lds_p2sc overlaps lds_inj");
         static_assert(kInjLdsOff + 2u * 260u * sizeof(float) <= kLdsBytes,
                       "P2 lds_inj exceeds kPrefix1024LdsFloats");
-        static_assert(16u * 4u * 44u * sizeof(float) <= kP3OutOff, "P3b lnorm overlaps lds_logits");
-        static_assert(kP3OutOff + 16u * 4u * 44u * sizeof(float) <= kP3ScOff,
+        static_assert(16u * 4u * 48u * sizeof(float) <= kP3OutOff, "P3b lnorm overlaps lds_logits");
+        static_assert(kP3OutOff + 16u * 4u * 48u * sizeof(float) <= kP3ScOff,
                       "P3b lds_logits overlaps lds_p3sc");
-        static_assert(kP3ScOff + 40u * 22u * 4u <= kLdsBytes,
+        static_assert(kP3ScOff + 40u * 24u * 4u <= kLdsBytes,
                       "P3b lds_p3sc exceeds kPrefix1024LdsFloats");
         static_assert(80u * 64u + 80u * 8u <= 4u * static_cast<std::uint32_t>(kH),
                       "M<=8 packed PR+meta must fit inside 1-row sc.normQ8() (10,240 B)");
@@ -987,13 +990,13 @@ namespace llaminar2::rocm::grouped_verifier
 #pragma unroll 1
                         for (int idx = tid - 640; idx < tot_p2p; idx += 384)
                         {
-                            int jj = (n_pairs == 43) ? ((idx * 1525) >> 16) : ((idx * 1490) >> 16);
+                            int jj = (n_pairs == 46) ? ((idx * 1425) >> 16) : ((idx * 1395) >> 16);
                             int pp = idx - jj * n_pairs;
                             if (pp < 0) { --jj; pp += n_pairs; }
                             const int pc = pc0_ev + (pp << 1);
                             const int part = ((pc >> 5) * 6554) >> 16;
                             const int col = pc - part * 320;
-                            sc32[jj * 44 + pp] = fast_cb::loadBufSlc32(
+                            sc32[jj * 48 + pp] = fast_cb::loadBufSlc32(
                                 r_dws, (static_cast<std::uint32_t>(part * 20 + jj) * 320u +
                                         static_cast<std::uint32_t>(col)) << 1u);
                         }
@@ -1037,13 +1040,13 @@ namespace llaminar2::rocm::grouped_verifier
                     if (tid < n_pairs * 20)
                     {
                         const auto r_dws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(hc.hc_down.quantised.scales));
-                        int jj = (n_pairs == 43) ? ((tid * 1525) >> 16) : ((tid * 1490) >> 16);
+                        int jj = (n_pairs == 46) ? ((tid * 1425) >> 16) : ((tid * 1395) >> 16);
                         int pp = tid - jj * n_pairs;
                         if (pp < 0) { --jj; pp += n_pairs; }
                         const int pc = pc0_ev + (pp << 1);
                         const int part = ((pc >> 5) * 6554) >> 16;
                         const int col = pc - part * 320;
-                        reinterpret_cast<std::uint32_t *>(lds_p2sc)[jj * 44 + pp] =
+                        reinterpret_cast<std::uint32_t *>(lds_p2sc)[jj * 48 + pp] =
                             fast_cb::loadBufSlc32(
                                 r_dws, (static_cast<std::uint32_t>(part * 20 + jj) * 320u +
                                         static_cast<std::uint32_t>(col)) << 1u);
@@ -1218,7 +1221,7 @@ namespace llaminar2::rocm::grouped_verifier
                     if (!p1_preloaded_sc && tid < tot_p2p)
                     {
                         const auto r_dws = fast_cb::makeSlcBufferRsrc(fast_cb::uniformPtr(hc.hc_down.quantised.scales));
-                        jj = (n_pairs == 43) ? ((tid * 1525) >> 16) : ((tid * 1490) >> 16);
+                        jj = (n_pairs == 46) ? ((tid * 1425) >> 16) : ((tid * 1395) >> 16);
                         pp = tid - jj * n_pairs;
                         if (pp < 0) { --jj; pp += n_pairs; }
                         const int pc = pc0_ev + (pp << 1);
@@ -1260,7 +1263,7 @@ namespace llaminar2::rocm::grouped_verifier
                     if (tid < total_u4) reinterpret_cast<uint4 *>(lds_raw)[tid] = sq0;
                     if (tid + 1024 < total_u4) reinterpret_cast<uint4 *>(lds_raw)[tid + 1024] = sq1;
                     if (tid < total_sc) reinterpret_cast<float *>(lds_raw + kP2MetaOff)[tid] = __uint_as_float(ssc);
-                    if (!p1_preloaded_sc && tid < tot_p2p) reinterpret_cast<std::uint32_t *>(lds_p2sc)[jj * 44 + pp] = ws_u;
+                    if (!p1_preloaded_sc && tid < tot_p2p) reinterpret_cast<std::uint32_t *>(lds_p2sc)[jj * 48 + pp] = ws_u;
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
                     // Classify injection strictly inside P2 so hc.injection.* stays out of kernel prologue.
@@ -1305,7 +1308,7 @@ namespace llaminar2::rocm::grouped_verifier
                             ld(2, w2); ld(3, w3);
                             float acc_a = 0.0f, acc_b = 0.0f;
                             auto cs = [&](int j, const uint4 &wv) __attribute__((always_inline)) {
-                                const float wsf = __half2float(__ushort_as_half(lds_p2sc[j * 88 + sc_col]));
+                                const float wsf = __half2float(__ushort_as_half(lds_p2sc[j * 96 + sc_col]));
                                 const int wx = static_cast<int>(wv.x), wy = static_cast<int>(wv.y);
                                 const int wz = static_cast<int>(wv.z), ww = static_cast<int>(wv.w);
                                 {
@@ -1366,7 +1369,7 @@ namespace llaminar2::rocm::grouped_verifier
                         // behind P2 across all M=1..16; handles 1 or 2 tasks on waves 12..13 / 14..15
                         // without duplicating a separate 4-wave injection body).
                         const int inj_tasks = total_branches;
-                        const int shifted_bid = (bid >= 8) ? (bid - 8) : (bid + 52);
+                        const int shifted_bid = (bid >= 8) ? (bid - 8) : (bid + (kGrid - 8));
                         const int w_rel = wave - 12;
                         const int team = (w_rel >= 2) ? 1 : 0;
                         const int ti = team * kGrid + shifted_bid;
@@ -1383,7 +1386,7 @@ namespace llaminar2::rocm::grouped_verifier
                     {
                         if (wave == 12 && inj_kind == 2)
                         {
-                            const int row = (bid >= 8) ? (bid - 8) : (bid + 52);
+                            const int row = (bid >= 8) ? (bid - 8) : (bid + (kGrid - 8));
                             if (row < live)
                             {
                                 const int p = lane >> 2, col_i = lane & 3;
@@ -1554,10 +1557,10 @@ namespace llaminar2::rocm::grouped_verifier
                         const int tot_p = 40 * ch_pairs;
                         for (int idx = tid - 192; idx < tot_p; idx += 832)
                         {
-                            int tb = (ch_pairs == 21) ? ((idx * 3121) >> 16) : ((idx * 2979) >> 16);
+                            int tb = (ch_pairs == 23) ? ((idx * 2850) >> 16) : ((idx * 2731) >> 16);
                             int pp_u = idx - tb * ch_pairs;
                             if (pp_u < 0) { --tb; pp_u += ch_pairs; }
-                            reinterpret_cast<std::uint32_t *>(lds_p3sc)[tb * 22 + pp_u] =
+                            reinterpret_cast<std::uint32_t *>(lds_p3sc)[tb * 24 + pp_u] =
                                 fast_cb::loadBufSlc32(
                                     r_uws, (static_cast<std::uint32_t>(tb >> 2) * 10240u +
                                             static_cast<std::uint32_t>((tb & 3) * kH + ch0_ev + (pp_u << 1))) << 1u);
@@ -1591,7 +1594,7 @@ namespace llaminar2::rocm::grouped_verifier
                             if (c >= n_ch) { c -= n_ch; ++br; }
                             const std::uint32_t v0 = static_cast<std::uint32_t>(br * kH + ch0 + c) << 5u;
                             const std::uint32_t v1 = v0 | 16u;
-                            const std::uint16_t *sc_b = lds_p3sc + br * 44 + c + p3_sc_bias;
+                            const std::uint16_t *sc_b = lds_p3sc + br * 48 + c + p3_sc_bias;
                             const auto *s_pr = toPrefixSmemPtr(sc.normQ8());
                             const auto *s_m = s_pr + __builtin_amdgcn_readfirstlane((live <= 8) ? 5120u : 10240u);
                             const std::uint32_t pb0 = __builtin_amdgcn_readfirstlane(static_cast<std::uint32_t>(r0) * 640u);
@@ -1645,7 +1648,7 @@ namespace llaminar2::rocm::grouped_verifier
                                     srb, device_native_quantised_contract::singleScaleBlock(eb, wsf, __uint_as_float(msb[1])));
                             };
                             auto cs = [&](std::uint32_t bk, const uint4 &w0, const uint4 &w1) __attribute__((always_inline)) {
-                                const float wsf = __half2float(__ushort_as_half(sc_b[bk * 176u]));
+                                const float wsf = __half2float(__ushort_as_half(sc_b[bk * 192u]));
                                 const std::uint32_t bo = __builtin_amdgcn_readfirstlane(bk << 6u);
                                 const std::uint32_t mo = __builtin_amdgcn_readfirstlane(bk << 3u);
                                 do2(__builtin_amdgcn_readfirstlane(pb0 + bo),
@@ -1682,7 +1685,7 @@ namespace llaminar2::rocm::grouped_verifier
                             auto storeLogit = [&](int row, float v) __attribute__((always_inline)) {
                                 if (__builtin_amdgcn_readfirstlane(hc.read_logits_out != nullptr ? 1 : 0) != 0)
                                     hc.read_logits_out[static_cast<std::size_t>(row) * 10240u + static_cast<std::size_t>(br * kH + ch0 + c)] = v;
-                                lds_logits[(row * 4 + br) * 44 + c] = v;
+                                lds_logits[(row * 4 + br) * 48 + c] = v;
                             };
                             storeLogit(r0, device_fp32_contract::add(sp0, sr0));
                             if (r0 + 1 < live) storeLogit(r1, device_fp32_contract::add(sp1, sr1));
@@ -1710,10 +1713,10 @@ namespace llaminar2::rocm::grouped_verifier
                                     const std::uint32_t x1 = fast_cb::loadG32<false>(nr + 2560u);
                                     const std::uint32_t x2 = fast_cb::loadG32<false>(nr + 5120u);
                                     const std::uint32_t x3 = fast_cb::loadG32<false>(nr + 7680u);
-                                    lnorm[(rr * 4 + 0) * 44 + lane] = __uint_as_float(x0);
-                                    lnorm[(rr * 4 + 1) * 44 + lane] = __uint_as_float(x1);
-                                    lnorm[(rr * 4 + 2) * 44 + lane] = __uint_as_float(x2);
-                                    lnorm[(rr * 4 + 3) * 44 + lane] = __uint_as_float(x3);
+                                    lnorm[(rr * 4 + 0) * 48 + lane] = __uint_as_float(x0);
+                                    lnorm[(rr * 4 + 1) * 48 + lane] = __uint_as_float(x1);
+                                    lnorm[(rr * 4 + 2) * 48 + lane] = __uint_as_float(x2);
+                                    lnorm[(rr * 4 + 3) * 48 + lane] = __uint_as_float(x3);
                                 }
                             }
                         }
@@ -1722,10 +1725,10 @@ namespace llaminar2::rocm::grouped_verifier
                     if (wave < live && lane < n_ch)
                     {
                         float m = 0.0f;
-                        m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 0) * 44 + lane], lnorm[(wave * 4 + 0) * 44 + lane]);
-                        m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 1) * 44 + lane], lnorm[(wave * 4 + 1) * 44 + lane]);
-                        m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 2) * 44 + lane], lnorm[(wave * 4 + 2) * 44 + lane]);
-                        m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 3) * 44 + lane], lnorm[(wave * 4 + 3) * 44 + lane]);
+                        m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 0) * 48 + lane], lnorm[(wave * 4 + 0) * 48 + lane]);
+                        m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 1) * 48 + lane], lnorm[(wave * 4 + 1) * 48 + lane]);
+                        m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 2) * 48 + lane], lnorm[(wave * 4 + 2) * 48 + lane]);
+                        m = appendReadBranch0ULP(m, lds_logits[(wave * 4 + 3) * 48 + lane], lnorm[(wave * 4 + 3) * 48 + lane]);
                         hc.mixed_out[static_cast<std::size_t>(wave) * 2560u + static_cast<std::size_t>(ch0 + lane)] = m * 0.25f;
                     }
                 }
@@ -1936,16 +1939,16 @@ namespace llaminar2::rocm::grouped_verifier
         using SmemU8 = const U8 __attribute__((address_space(4))) *;
 
         constexpr int H = 2560;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         constexpr std::uint32_t kLdsBytes = static_cast<std::uint32_t>(kPrefix1024LdsFloats) * sizeof(float);
-        constexpr std::uint32_t kP2ScOff = 12288u;   // 20 * 44 * 4 = 3,520 B -> ends 15,808
-        constexpr std::uint32_t kP3OutOff = 5760u;   // 8 * 4 * 44 * 4 = 5,632 B -> ends 11,392
-        constexpr std::uint32_t kP3ScOff = 11392u;   // 40 * 22 * 4 = 3,520 B -> ends 14,912
+        constexpr std::uint32_t kP2ScOff = 12288u;   // 20 * 48 * 4 = 3,840 B -> ends 16,128
+        constexpr std::uint32_t kP3OutOff = 6144u;   // 8 * 4 * 48 * 4 = 6,144 B -> ends 12,288
+        constexpr std::uint32_t kP3ScOff = 12288u;   // 40 * 24 * 4 = 3,840 B -> ends 16,128
         static_assert(10240u + 1280u <= kP2ScOff, "P2 normQ8/normMeta overlaps lds_p2sc");
-        static_assert(kP2ScOff + 20u * 44u * 4u <= kLdsBytes, "lds_p2sc exceeds kPrefix1024LdsFloats");
-        static_assert(8u * 4u * 44u * 4u <= kP3OutOff, "P3b lnorm overlaps lout");
-        static_assert(kP3OutOff + 8u * 4u * 44u * 4u <= kP3ScOff, "P3b lout overlaps lds_p3sc");
-        static_assert(kP3ScOff + 40u * 22u * 4u <= kLdsBytes, "P3b lds_p3sc exceeds kPrefix1024LdsFloats");
+        static_assert(kP2ScOff + 20u * 48u * 4u <= kLdsBytes, "lds_p2sc exceeds kPrefix1024LdsFloats");
+        static_assert(8u * 4u * 48u * 4u <= kP3OutOff, "P3b lnorm overlaps lout");
+        static_assert(kP3OutOff + 8u * 4u * 48u * 4u <= kP3ScOff, "P3b lout overlaps lds_p3sc");
+        static_assert(kP3ScOff + 40u * 24u * 4u <= kLdsBytes, "P3b lds_p3sc exceeds kPrefix1024LdsFloats");
         static_assert(80u * 64u + 80u * 8u <= 4u * static_cast<std::uint32_t>(H),
                       "Packed TwoTermQ8 PR+meta must fit inside 1-row sc.normQ8() (10,240 B)");
 
@@ -2028,7 +2031,7 @@ namespace llaminar2::rocm::grouped_verifier
                     const int idx = ti + k * 384;
                     if (idx < tot_p2p)
                     {
-                        int jj = (n_pairs == 43) ? ((idx * 1525) >> 16) : ((idx * 1490) >> 16);
+                        int jj = (n_pairs == 46) ? ((idx * 1425) >> 16) : ((idx * 1395) >> 16);
                         int pp = idx - jj * n_pairs;
                         if (pp < 0) { --jj; pp += n_pairs; }
                         const int pc = pc0_ev + (pp << 1);
@@ -2037,7 +2040,7 @@ namespace llaminar2::rocm::grouped_verifier
                         sc_v[k] = fast_cb::loadBufSlc32(
                             r_dws, (static_cast<std::uint32_t>(part * 20 + jj) * 320u +
                                     static_cast<std::uint32_t>(col)) << 1u);
-                        sc_o[k] = jj * 44 + pp;
+                        sc_o[k] = jj * 48 + pp;
                     }
                 }
             }
@@ -2086,13 +2089,13 @@ namespace llaminar2::rocm::grouped_verifier
         {
             if (tid < tot_p2p)
             {
-                int jj = (n_pairs == 43) ? ((tid * 1525) >> 16) : ((tid * 1490) >> 16);
+                int jj = (n_pairs == 46) ? ((tid * 1425) >> 16) : ((tid * 1395) >> 16);
                 int pp = tid - jj * n_pairs;
                 if (pp < 0) { --jj; pp += n_pairs; }
                 const int pc = pc0_ev + (pp << 1);
                 const int part = ((pc >> 5) * 6554) >> 16;
                 const int col = pc - part * 320;
-                reinterpret_cast<std::uint32_t *>(lds_p2sc)[jj * 44 + pp] =
+                reinterpret_cast<std::uint32_t *>(lds_p2sc)[jj * 48 + pp] =
                     fast_cb::loadBufSlc32(r_dws, (static_cast<std::uint32_t>(part * 20 + jj) * 320u +
                                                   static_cast<std::uint32_t>(col)) << 1u);
             }
@@ -2176,7 +2179,7 @@ namespace llaminar2::rocm::grouped_verifier
                     ld(2, w2); ld(3, w3);
                     float acc = 0.0f;
                     auto cs = [&](int j, const uint4 &wv) __attribute__((always_inline)) {
-                        const float wsf = __half2float(__ushort_as_half(lds_p2sc[j * 88 + sc_col]));
+                        const float wsf = __half2float(__ushort_as_half(lds_p2sc[j * 96 + sc_col]));
                         const int4 a0 = lds_q8_i4[((r0 * blk_cnt + b_off + j) << 1) + hp];
                         const int4 a1 = lds_q8_i4[((r1 * blk_cnt + b_off + j) << 1) + hp];
                         int d0 = rocm_integer_contract::signedDot4(a0.x, static_cast<int>(wv.x), 0);
@@ -2295,10 +2298,10 @@ namespace llaminar2::rocm::grouped_verifier
                 auto doSc = [&](int it, int str) __attribute__((always_inline)) {
                     for (int idx = it; idx < tot_p; idx += str)
                     {
-                        int tb = (ch_pairs == 21) ? ((idx * 3121) >> 16) : ((idx * 2979) >> 16);
+                        int tb = (ch_pairs == 23) ? ((idx * 2850) >> 16) : ((idx * 2731) >> 16);
                         int pp = idx - tb * ch_pairs;
                         if (pp < 0) { --tb; pp += ch_pairs; }
-                        reinterpret_cast<std::uint32_t *>(lds_p3sc)[tb * 22 + pp] = fast_cb::loadBufSlc32(
+                        reinterpret_cast<std::uint32_t *>(lds_p3sc)[tb * 24 + pp] = fast_cb::loadBufSlc32(
                             r_uws, (static_cast<std::uint32_t>(tb >> 2) * 10240u +
                                     static_cast<std::uint32_t>((tb & 3) * H + ch0_ev + (pp << 1))) << 1u);
                     }
@@ -2349,7 +2352,7 @@ namespace llaminar2::rocm::grouped_verifier
                     if (c >= n_ch) { c -= n_ch; ++br; }
                     const std::uint32_t v_col0 = static_cast<std::uint32_t>(br * H + ch0 + c) << 5u;
                     const std::uint32_t v_col1 = v_col0 | 16u;
-                    const std::uint16_t *sc_base = lds_p3sc + br * 44 + c + p3_sc_bias;
+                    const std::uint16_t *sc_base = lds_p3sc + br * 48 + c + p3_sc_bias;
                     const auto *s_pr0 = toPrefixSmemPtr(pr_buf + static_cast<std::size_t>(r0) * 640u);
                     const auto *s_pr1 = toPrefixSmemPtr(pr_buf + static_cast<std::size_t>(r1) * 640u);
                     const auto *s_m0 = toPrefixSmemPtr(pr_meta + static_cast<std::size_t>(r0) * 10u);
@@ -2369,7 +2372,7 @@ namespace llaminar2::rocm::grouped_verifier
                         const U8 pp1 = *reinterpret_cast<SmemU8>(s_pr1 + bo);
                         const U2 ms0 = *reinterpret_cast<SmemU2>(s_m0 + mo);
                         const U2 ms1 = *reinterpret_cast<SmemU2>(s_m1 + mo);
-                        const float wsf = __half2float(__ushort_as_half(sc_base[bk * 176u]));
+                        const float wsf = __half2float(__ushort_as_half(sc_base[bk * 192u]));
                         int d0 = prefixSignedDot4SV(pp0[0], w0.x, 0);
                         int d1 = prefixSignedDot4SV(pp1[0], w0.x, 0);
                         d0 = prefixSignedDot4SV(pp0[1], w0.y, d0); d1 = prefixSignedDot4SV(pp1[1], w0.y, d1);
@@ -2413,9 +2416,9 @@ namespace llaminar2::rocm::grouped_verifier
                     }
                     cs(8u, wA0, wA1);
                     cs(9u, wB0, wB1);
-                    lds_logits[(r0 * 4 + br) * 44 + c] = device_fp32_contract::add(sp0, sr0);
+                    lds_logits[(r0 * 4 + br) * 48 + c] = device_fp32_contract::add(sp0, sr0);
                     if (r0 + 1 < live)
-                        lds_logits[(r1 * 4 + br) * 44 + c] = device_fp32_contract::add(sp1, sr1);
+                        lds_logits[(r1 * 4 + br) * 48 + c] = device_fp32_contract::add(sp1, sr1);
                 }
             }
             else
@@ -2433,10 +2436,10 @@ namespace llaminar2::rocm::grouped_verifier
                         const std::uint32_t x1 = fast_cb::loadG32<false>(nr + 2560u);
                         const std::uint32_t x2 = fast_cb::loadG32<false>(nr + 5120u);
                         const std::uint32_t x3 = fast_cb::loadG32<false>(nr + 7680u);
-                        lnorm[(iw * 4 + 0) * 44 + lane] = __uint_as_float(x0);
-                        lnorm[(iw * 4 + 1) * 44 + lane] = __uint_as_float(x1);
-                        lnorm[(iw * 4 + 2) * 44 + lane] = __uint_as_float(x2);
-                        lnorm[(iw * 4 + 3) * 44 + lane] = __uint_as_float(x3);
+                        lnorm[(iw * 4 + 0) * 48 + lane] = __uint_as_float(x0);
+                        lnorm[(iw * 4 + 1) * 48 + lane] = __uint_as_float(x1);
+                        lnorm[(iw * 4 + 2) * 48 + lane] = __uint_as_float(x2);
+                        lnorm[(iw * 4 + 3) * 48 + lane] = __uint_as_float(x3);
                     }
                     const int r2 = iw + 4;
                     if (r2 < live)
@@ -2446,10 +2449,10 @@ namespace llaminar2::rocm::grouped_verifier
                         const std::uint32_t x1 = fast_cb::loadG32<false>(nr + 2560u);
                         const std::uint32_t x2 = fast_cb::loadG32<false>(nr + 5120u);
                         const std::uint32_t x3 = fast_cb::loadG32<false>(nr + 7680u);
-                        lnorm[(r2 * 4 + 0) * 44 + lane] = __uint_as_float(x0);
-                        lnorm[(r2 * 4 + 1) * 44 + lane] = __uint_as_float(x1);
-                        lnorm[(r2 * 4 + 2) * 44 + lane] = __uint_as_float(x2);
-                        lnorm[(r2 * 4 + 3) * 44 + lane] = __uint_as_float(x3);
+                        lnorm[(r2 * 4 + 0) * 48 + lane] = __uint_as_float(x0);
+                        lnorm[(r2 * 4 + 1) * 48 + lane] = __uint_as_float(x1);
+                        lnorm[(r2 * 4 + 2) * 48 + lane] = __uint_as_float(x2);
+                        lnorm[(r2 * 4 + 3) * 48 + lane] = __uint_as_float(x3);
                     }
                 }
             }
@@ -2457,10 +2460,10 @@ namespace llaminar2::rocm::grouped_verifier
             if (wave < live && lane < n_ch)
             {
                 float mixed = 0.0f;
-                mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 0) * 44 + lane], lnorm[(wave * 4 + 0) * 44 + lane]);
-                mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 1) * 44 + lane], lnorm[(wave * 4 + 1) * 44 + lane]);
-                mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 2) * 44 + lane], lnorm[(wave * 4 + 2) * 44 + lane]);
-                mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 3) * 44 + lane], lnorm[(wave * 4 + 3) * 44 + lane]);
+                mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 0) * 48 + lane], lnorm[(wave * 4 + 0) * 48 + lane]);
+                mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 1) * 48 + lane], lnorm[(wave * 4 + 1) * 48 + lane]);
+                mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 2) * 48 + lane], lnorm[(wave * 4 + 2) * 48 + lane]);
+                mixed = appendReadBranch0ULP(mixed, lds_logits[(wave * 4 + 3) * 48 + lane], lnorm[(wave * 4 + 3) * 48 + lane]);
                 mixed *= 0.25f;
                 const std::size_t mix_off = static_cast<std::size_t>(wave) * 2560u + static_cast<std::size_t>(ch0 + lane);
                 hc.mixed_out[mix_off] = mixed;

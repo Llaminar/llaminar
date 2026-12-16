@@ -372,13 +372,19 @@ hipError_t prepareROCmGroupedVerifierHCFFN(
     }
 
     const unsigned cap_per_cu = uses_compat ? 4u : 1u;
-    const unsigned resident = static_cast<unsigned>(cu_count) *
-                              static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu));
+    const unsigned per_cu = std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu);
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+    // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with cross-CTA barriers.
+    const int usable_cus = (per_cu == 1u)
+        ? llaminar2::rocmSafe1WGPerCUPersistentCUs(arch_major, warp_size, cu_count)
+        : cu_count;
+    const unsigned resident = static_cast<unsigned>(usable_cus) * per_cu;
     if (bound.inline_out_peer_push_enabled)
     {
         const auto &pp = bound.inline_out_peer_push;
         if (!isROCmHCFFNM1TP4InlinePeerPushKernel(fn) ||
-            resident != 60u || launch_threads != 1024 ||
+            resident != static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid) ||
+            launch_threads != 1024 ||
             bound.row_capacity != 1 || bound.live_rows != nullptr ||
             bound.hc.hidden != 2560 ||
             pp.endpoints == nullptr || pp.abort == nullptr ||

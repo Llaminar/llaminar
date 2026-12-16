@@ -80,7 +80,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int H = 2560;
         constexpr int R = 320;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         __shared__ alignas(64) std::uint8_t lds_raw[22528];
 
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
@@ -291,11 +291,11 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         lds_sc[80 + tid] = src_m[80 + tid].x;
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-                    // Partition all 2560 cols across the 59 worker CTAs (bid != 4), even-aligned (42..44 cols/CTA).
+                    // Partition all 2560 cols across the 55 worker CTAs (bid != 4), even-aligned (46..48 cols/CTA).
                     // Use all 16 waves (2 col-halves x 8 K-parts) with 2 lanes/col + Pipe=3 (0-ULP integer fold).
                     const int wbid = (bid < 4) ? bid : (bid - 1);
-                    const int c0 = __builtin_amdgcn_readfirstlane(((wbid * (H >> 1)) / 59) << 1);
-                    const int c1 = __builtin_amdgcn_readfirstlane((((wbid + 1) * (H >> 1)) / 59) << 1);
+                    const int c0 = __builtin_amdgcn_readfirstlane(((wbid * (H >> 1)) / (kGrid - 1)) << 1);
+                    const int c1 = __builtin_amdgcn_readfirstlane((((wbid + 1) * (H >> 1)) / (kGrid - 1)) << 1);
                     const int nc = c1 - c0;
                     const int half_nc = nc >> 1;
                     const int ch = wave >> 3;
@@ -357,10 +357,10 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         cs4(b0 + 7, wB, sB); cs4(b0 + 8, wC, sC); cs4(b0 + 9, wA, sA);
                         if (hp == 0)
                         {
-                            lds_fold[(8 + 0 * 8 + hw) * 44 + col_in] = ac0;
-                            lds_fold[(8 + 1 * 8 + hw) * 44 + col_in] = ac1;
-                            lds_fold[(8 + 2 * 8 + hw) * 44 + col_in] = ac2;
-                            lds_fold[(8 + 3 * 8 + hw) * 44 + col_in] = ac3;
+                            lds_fold[(8 + 0 * 8 + hw) * 48 + col_in] = ac0;
+                            lds_fold[(8 + 1 * 8 + hw) * 48 + col_in] = ac1;
+                            lds_fold[(8 + 2 * 8 + hw) * 48 + col_in] = ac2;
+                            lds_fold[(8 + 3 * 8 + hw) * 48 + col_in] = ac3;
                         }
                     }
 
@@ -409,20 +409,20 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         cs1(b0 + 6, wA, sA); ld(b0 + 9, wA, sA);
                         cs1(b0 + 7, wB, sB); cs1(b0 + 8, wC, sC); cs1(b0 + 9, wA, sA);
                         if (hp == 0)
-                            lds_fold[hw * 44 + col_in] = ac;
+                            lds_fold[hw * 48 + col_in] = ac;
                     }
                     workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                     if (wave < 4 && lane < nc)
                     {
                         const float *fp_emb = lds_fold + lane;
-                        const float *fp_hid = lds_fold + (8 + wave * 8) * 44 + lane;
+                        const float *fp_hid = lds_fold + (8 + wave * 8) * 48 + lane;
                         float s = 0.0f;
 #pragma unroll
                         for (int pi = 0; pi < 8; ++pi)
-                            s = device_fp32_contract::add(s, fp_emb[pi * 44]);
+                            s = device_fp32_contract::add(s, fp_emb[pi * 48]);
 #pragma unroll
                         for (int pi = 0; pi < 8; ++pi)
-                            s = device_fp32_contract::add(s, fp_hid[pi * 44]);
+                            s = device_fp32_contract::add(s, fp_hid[pi * 48]);
                         inv.mtp_mix.projected_out[static_cast<std::size_t>(wave) * static_cast<std::size_t>(H) +
                                                   static_cast<std::size_t>(c0 + lane)] = s;
                     }
@@ -507,7 +507,7 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         cs1(b0 + 6, wA, sA); ld(b0 + 9, wA, sA);
                         cs1(b0 + 7, wB, sB); cs1(b0 + 8, wC, sC); cs1(b0 + 9, wA, sA);
                         if (hp == 0)
-                            lds_fold[hw * 44 + col_in] = ac;
+                            lds_fold[hw * 48 + col_in] = ac;
                     }
                     // Part 2: W_eh_hid (bk 80..159) — all 16 waves (2 col-halves x 8 K-parts), 2 lanes/col, Pipe=3.
                     {
@@ -548,10 +548,10 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                         cs4(b0 + 7, wB, sB); cs4(b0 + 8, wC, sC); cs4(b0 + 9, wA, sA);
                         if (hp == 0)
                         {
-                            lds_fold[(8 + 0 * 8 + hw) * 44 + col_in] = ac0;
-                            lds_fold[(8 + 1 * 8 + hw) * 44 + col_in] = ac1;
-                            lds_fold[(8 + 2 * 8 + hw) * 44 + col_in] = ac2;
-                            lds_fold[(8 + 3 * 8 + hw) * 44 + col_in] = ac3;
+                            lds_fold[(8 + 0 * 8 + hw) * 48 + col_in] = ac0;
+                            lds_fold[(8 + 1 * 8 + hw) * 48 + col_in] = ac1;
+                            lds_fold[(8 + 2 * 8 + hw) * 48 + col_in] = ac2;
+                            lds_fold[(8 + 3 * 8 + hw) * 48 + col_in] = ac3;
                         }
                     }
                 }
@@ -559,14 +559,14 @@ namespace llaminar2::rocm::grouped_verifier_qsa::detail
                 if (wave < 4 && lane < nc)
                 {
                     const float *fp_emb = lds_fold + lane;
-                    const float *fp_hid = lds_fold + (8 + wave * 8) * 44 + lane;
+                    const float *fp_hid = lds_fold + (8 + wave * 8) * 48 + lane;
                     float s = 0.0f;
 #pragma unroll
                     for (int pi = 0; pi < 8; ++pi)
-                        s = device_fp32_contract::add(s, fp_emb[pi * 44]);
+                        s = device_fp32_contract::add(s, fp_emb[pi * 48]);
 #pragma unroll
                     for (int pi = 0; pi < 8; ++pi)
-                        s = device_fp32_contract::add(s, fp_hid[pi * 44]);
+                        s = device_fp32_contract::add(s, fp_hid[pi * 48]);
                     inv.mtp_mix.projected_out[static_cast<std::size_t>(wave) * static_cast<std::size_t>(H) +
                                               static_cast<std::size_t>(c0 + lane)] = s;
                 }
