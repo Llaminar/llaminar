@@ -228,7 +228,7 @@ class ToolchainCacheTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         pr = yaml.load((workflows / "pr-arm64.yml").read_text(), Loader=yaml.BaseLoader)
         publication = yaml.load((workflows / "ci.yml").read_text(), Loader=yaml.BaseLoader)
-        pr_steps = pr["jobs"]["arm64"]["steps"]
+        pr_steps = [step for job in pr["jobs"].values() for step in job["steps"]]
         publication_steps = publication["jobs"]["master-arm64"]["steps"]
         for steps in (pr_steps, publication_steps):
             cache_step = next(step for step in steps if step.get("id") == "toolchain")

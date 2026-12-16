@@ -1,5 +1,16 @@
 # @file pr-arm64.yml
 # @brief Build native Linux ARM64 Llaminar and run its model-free PR test scope.
+#
+# Execution topology (the PR — Unit and preflight tests fan-out, on ubuntu-24.04-arm):
+#   1. Toolchain restore (NEON)
+#   2. In parallel:
+#      - compile fan-out (cuda:2, cpp:2) of the Integration+Release objects, as master's
+#        ARM64 publication does, exported as compiler-cache deltas;
+#      - one job per optional ISA register proof (NEON_DOTPROD, NEON_I8MM x Release,
+#        Integration), each reporting on its own.
+#   3. The required check "ARM64 build and Unit + host": merges the shard deltas, runs the
+#      canonical Integration build and proof, the sealed test-runner, the Release runtime
+#      smoke test and Unit + host preflight. It fails when any fan-out job did not pass.
 name: PR — ARM64
 
 on:
@@ -17,28 +28,219 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  arm64:
-    name: ARM64 build and Unit + host
+  toolchain:
+    name: Prepare PR toolchain (NEON)
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 360
+    timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v6
+      - &checkout
+        uses: actions/checkout@v6
         with:
           submodules: false
           lfs: false
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
+      - &buildx
+        uses: docker/setup-buildx-action@v4
         with:
           version: v0.38.1
           driver: docker-container
           driver-opts: |
             image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
           cache-binary: false
-      - uses: ./.github/actions/cache-toolchain
+      - &toolchain
+        uses: ./.github/actions/cache-toolchain
         id: toolchain
         with:
           cpu-isa: NEON
+
+  compile-shards:
+    name: Compile PR shard (NEON / ${{ matrix.shard.id }})
+    if: ${{ !github.event.pull_request.draft }}
+    needs: toolchain
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - { id: cuda-0, kind: cuda, index: 0, count: 2 }
+          - { id: cuda-1, kind: cuda, index: 1, count: 2 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 2 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 2 }
+    steps:
+      - *checkout
+      - name: Prepare the disposable build VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/share/swift /usr/local/.ghcup; do
+            if [[ -d "$sdk" && ! -L "$sdk" ]]; then
+              sudo find "$sdk" -xdev -depth -delete
+            fi
+          done
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          sudo sysctl -w kernel.core_pattern=/proc/llaminar-core-disabled
+      - *buildx
+      - *toolchain
+      - name: Prepare ARM64 compiler cache identity
+        id: ccache-key
+        shell: bash
+        env:
+          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          : "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}"
+          toolchain_digest=${TOOLCHAIN_CONTEXT##*@sha256:}
+          [[ "$toolchain_digest" =~ ^[0-9a-f]{64}$ ]]
+          {
+            echo "ccache-prefix=llaminar-ccache-v1-neon-$toolchain_digest-"
+            echo "source-tree=$(git rev-parse HEAD^{tree})"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore ARM64 compiler objects
+        id: ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/llaminar-neon-ccache
+          key: ${{ steps.ccache-key.outputs.ccache-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: ${{ steps.ccache-key.outputs.ccache-prefix }}
+      - name: Seed the BuildKit compiler cache mount
+        if: steps.ccache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        shell: bash
+        run: bash scripts/ci/transfer_arm64_ccache.sh restore
+      - name: Compile Integration+Release object shard and export ccache delta
+        shell: bash
+        env:
+          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
+          SHARD_KIND: ${{ matrix.shard.kind }}
+          SHARD_INDEX: ${{ matrix.shard.index }}
+          SHARD_COUNT: ${{ matrix.shard.count }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          exec python3 scripts/ci/run_compile_shard.py \
+            --cpu-isa NEON \
+            --platform linux/arm64 \
+            --build-type Integration+Release \
+            --cmake-targets v2_arm64_pr_gate \
+            --cuda-archs 121 \
+            --enable-cuda ON \
+            --enable-rocm OFF \
+            --build-jobs 2 \
+            --toolchain-context "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}" \
+            --kind "$SHARD_KIND" \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count "$SHARD_COUNT" \
+            --source-tree "$SOURCE_TREE" \
+            --output "$RUNNER_TEMP/shard-export"
+      - name: Upload compiled PR shard delta
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-shard-${{ github.run_id }}-${{ github.run_attempt }}-NEON-${{ matrix.shard.id }}
+          path: |
+            ${{ runner.temp }}/shard-export/ccache-delta.tar
+            ${{ runner.temp }}/shard-export/shard-receipt.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  envelopes:
+    name: ARM64 register proof (${{ matrix.envelope.isa }} / ${{ matrix.envelope.configuration }})
+    if: ${{ !github.event.pull_request.draft }}
+    needs: toolchain
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        envelope:
+          - { id: dotprod-release, isa: NEON_DOTPROD, configuration: Release }
+          - { id: dotprod-integration, isa: NEON_DOTPROD, configuration: Integration }
+          - { id: i8mm-release, isa: NEON_I8MM, configuration: Release }
+          - { id: i8mm-integration, isa: NEON_I8MM, configuration: Integration }
+    steps:
+      - *checkout
+      - *buildx
+      - *toolchain
+      - uses: crazy-max/ghaction-github-runtime@v3
+      - name: Compile and verify the ${{ matrix.envelope.isa }} ${{ matrix.envelope.configuration }} register proof
+        shell: bash
+        env:
+          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
+          ENVELOPE_ISA: ${{ matrix.envelope.isa }}
+          ENVELOPE_CONFIGURATION: ${{ matrix.envelope.configuration }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes"
+          cat > "$RUNNER_TEMP/arm-envelope.Dockerfile" <<'EOF'
+          FROM toolchain AS proofs
+          COPY . /envelope-source
+          WORKDIR /envelope-source
+          ARG ARM_ENVELOPE_MANIFEST_SHA256
+          ARG ENVELOPE_ISA
+          ARG ENVELOPE_CONFIGURATION
+          # Export failed-attempt evidence too; the host enforces this exact status.
+          RUN python3 scripts/ci/arm_envelope_checks.py /envelope-source /evidence "$ENVELOPE_ISA" "$ENVELOPE_CONFIGURATION"; \
+              status=$?; printf '%s\n' "$status" > /evidence/exit-code
+          FROM scratch AS evidence
+          COPY --from=proofs /evidence/ /
+          EOF
+          # This immutable git archive is already the complete admitted context.
+          # Override root .dockerignore so COPY cannot silently omit manifest files.
+          : > "$RUNNER_TEMP/arm-envelope.Dockerfile.dockerignore"
+          context=$(mktemp -d)
+          git archive HEAD | tar -x -C "$context"
+          git rev-parse HEAD HEAD^{tree} > "$context/arm-envelope-source.txt"
+          python3 - "$context" <<'PYTHON'
+          import hashlib, json, os, pathlib, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          manifest = dict(commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), tree=subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(), files={str(p.relative_to(root)): ({'symlink': os.readlink(p)} if p.is_symlink() else {'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}) for p in root.rglob('*') if p.is_file() or p.is_symlink()})
+          (root / 'arm-envelope-manifest.json').write_text(json.dumps(manifest, sort_keys=True))
+          PYTHON
+          manifest_sha=$(sha256sum "$context/arm-envelope-manifest.json" | cut -d' ' -f1)
+          cp "$context/arm-envelope-manifest.json" "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/"
+          cp "$RUNNER_TEMP/arm-envelope.Dockerfile" "$context/arm-envelope.Dockerfile"
+          docker buildx build --platform linux/arm64 --target evidence \
+            --build-context "$TOOLCHAIN_CONTEXT" -f "$RUNNER_TEMP/arm-envelope.Dockerfile" \
+            --build-arg "ARM_ENVELOPE_MANIFEST_SHA256=$manifest_sha" \
+            --build-arg "ENVELOPE_ISA=$ENVELOPE_ISA" --build-arg "ENVELOPE_CONFIGURATION=$ENVELOPE_CONFIGURATION" \
+            --cache-from type=gha,scope=llaminar-arm-envelope-proofs-${{ matrix.envelope.id }},version=2 \
+            --cache-to type=gha,scope=llaminar-arm-envelope-proofs-${{ matrix.envelope.id }},mode=max,version=2,ignore-error=true \
+            --output "type=local,dest=$RUNNER_TEMP/llaminar-arm64-evidence/envelopes" \
+            "$context" 2>&1 | tee "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes-build.log"
+          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/source.txt"
+          printf '%s\n' "$TOOLCHAIN_CONTEXT" > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/toolchain.txt"
+          read -r proof_status < "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/exit-code"
+          [[ "$proof_status" == 0 ]]
+      - name: Retain the register proof evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-arm64-envelope-${{ matrix.envelope.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/llaminar-arm64-evidence/
+          retention-days: 30
+
+  arm64:
+    name: ARM64 build and Unit + host
+    # Runs after a failed fan-out too, so the required check reports failure rather than a skip.
+    if: ${{ !cancelled() && !github.event.pull_request.draft }}
+    needs: [toolchain, compile-shards, envelopes]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - name: Admit the parallel ARM64 compile shards and register proofs
+        shell: bash
+        env:
+          SHARDS: ${{ needs.compile-shards.result }}
+          ENVELOPES: ${{ needs.envelopes.result }}
+        run: |
+          # A failed or cancelled fan-out job fails this required check; never skip it.
+          test "$SHARDS" = success || { echo "::error::ARM64 compile shards: $SHARDS"; exit 1; }
+          test "$ENVELOPES" = success || { echo "::error::ARM64 optional ISA register proofs: $ENVELOPES"; exit 1; }
+      - *checkout
+      - *buildx
+      - *toolchain
       - name: Prepare the native image build
         id: build
         shell: bash
@@ -76,8 +278,25 @@ jobs:
           path: ${{ runner.temp }}/llaminar-neon-ccache
           key: ${{ steps.build.outputs.ccache-prefix }}${{ steps.build.outputs.source-tree }}
           restore-keys: ${{ steps.build.outputs.ccache-prefix }}
+      - name: Download compiled PR shard deltas
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pr-shard-${{ github.run_id }}-${{ github.run_attempt }}-NEON-*
+          path: ${{ runner.temp }}/shard-deltas
+      - name: Merge PR shard compiler objects and guard receipts
+        shell: bash
+        env:
+          SOURCE_TREE: ${{ steps.build.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/merge_ccache_shards.py \
+            --shards-dir "$RUNNER_TEMP/shard-deltas" \
+            --ccache-dir "$RUNNER_TEMP/llaminar-neon-ccache" \
+            --cpu-isa NEON \
+            --source-tree "$SOURCE_TREE" \
+            --expected "cuda:2,cpp:2" \
+            --cleanup
       - name: Seed the BuildKit compiler cache mount
-        if: steps.ccache.outputs.cache-matched-key != ''
         continue-on-error: true
         shell: bash
         run: bash scripts/ci/transfer_arm64_ccache.sh restore
@@ -167,50 +386,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/llaminar-neon-ccache
           key: ${{ steps.build.outputs.ccache-prefix }}${{ steps.build.outputs.source-tree }}
-      - name: Compile and verify required ARM optional ISA envelopes
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        shell: bash
-        env:
-          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes"
-          cat > "$RUNNER_TEMP/arm-envelope.Dockerfile" <<'EOF'
-          FROM toolchain AS proofs
-          COPY . /envelope-source
-          WORKDIR /envelope-source
-          ARG ARM_ENVELOPE_MANIFEST_SHA256
-          # Export failed-attempt evidence too; the host enforces this exact status.
-          RUN python3 scripts/ci/arm_envelope_checks.py /envelope-source /evidence; \
-              status=$?; printf '%s\n' "$status" > /evidence/exit-code
-          FROM scratch AS evidence
-          COPY --from=proofs /evidence/ /
-          EOF
-          # This immutable git archive is already the complete admitted context.
-          # Override root .dockerignore so COPY cannot silently omit manifest files.
-          : > "$RUNNER_TEMP/arm-envelope.Dockerfile.dockerignore"
-          context=$(mktemp -d)
-          git archive HEAD | tar -x -C "$context"
-          git rev-parse HEAD HEAD^{tree} > "$context/arm-envelope-source.txt"
-          python3 - "$context" <<'PYTHON'
-          import hashlib, json, os, pathlib, subprocess, sys
-          root = pathlib.Path(sys.argv[1])
-          manifest = dict(commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), tree=subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(), files={str(p.relative_to(root)): ({'symlink': os.readlink(p)} if p.is_symlink() else {'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}) for p in root.rglob('*') if p.is_file() or p.is_symlink()})
-          (root / 'arm-envelope-manifest.json').write_text(json.dumps(manifest, sort_keys=True))
-          PYTHON
-          manifest_sha=$(sha256sum "$context/arm-envelope-manifest.json" | cut -d' ' -f1)
-          cp "$context/arm-envelope-manifest.json" "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/"
-          cp "$RUNNER_TEMP/arm-envelope.Dockerfile" "$context/arm-envelope.Dockerfile"
-          docker buildx build --platform linux/arm64 --target evidence \
-            --build-context "$TOOLCHAIN_CONTEXT" -f "$RUNNER_TEMP/arm-envelope.Dockerfile" \
-            --build-arg "ARM_ENVELOPE_MANIFEST_SHA256=$manifest_sha" \
-            --cache-from type=gha,scope=llaminar-arm-envelope-proofs,version=2 \
-            --cache-to type=gha,scope=llaminar-arm-envelope-proofs,mode=max,version=2,ignore-error=true \
-            --output "type=local,dest=$RUNNER_TEMP/llaminar-arm64-evidence/envelopes" \
-            "$context" 2>&1 | tee "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes-build.log"
-          git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/source.txt"
-          printf '%s\n' "$TOOLCHAIN_CONTEXT" > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/toolchain.txt"
-          read -r proof_status < "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/exit-code"
-          [[ "$proof_status" == 0 ]]
       - name: Retain ARM64 build and test evidence
         if: always()
         uses: actions/upload-artifact@v4

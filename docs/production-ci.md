@@ -63,9 +63,14 @@ cached attempts by their retained nonce. The workflow exposes GitHub's runtime
 cache credentials to subsequent build steps through
 `crazy-max/ghaction-github-runtime`; these credentials are not build arguments
 or evidence artifacts.
+The ARM PR fans out like the x86 PR: after the NEON toolchain restore, four
+compile shards (`cuda:2`, `cpp:2`, the same shards as the master ARM64
+publication) export Integration+Release compiler-cache deltas, and the required
+check merges them with `merge_ccache_shards.py` before its canonical build. The
+required check runs after a failed fan-out job and fails instead of skipping.
 Optional-ISA register proofs cover DotProd and I8MM in Release and Integration
-inside one cached BuildKit operation, exporting evidence directly without
-loading another test image. Failed proofs still export diagnostics, but their
+as four parallel jobs, each one cached BuildKit operation that exports evidence
+directly without loading another test image. Failed proofs still export diagnostics, but their
 recorded exit status fails the job; cache hits are reused evidence, not fresh
 compiler execution. These probes do not replace the canonical NEON gates.
 See [GitHub's standard ARM64 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).

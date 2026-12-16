@@ -297,7 +297,39 @@ class ImageGateTests(unittest.TestCase):
         job = workflow["jobs"]["arm64"]
         self.assertIn(job["name"], ruleset.MASTER_REQUIRED_CHECKS)
         self.assertEqual(job["runs-on"], "ubuntu-24.04-arm")
-        self.assertEqual(job["if"], "${{ !github.event.pull_request.draft }}")
+        # The required check runs after a failed fan-out job and fails, never reports a skip.
+        self.assertEqual(job["if"], "${{ !cancelled() && !github.event.pull_request.draft }}")
+        self.assertEqual(job["needs"], ["toolchain", "compile-shards", "envelopes"])
+        guard = job["steps"][0]
+        self.assertEqual(guard["env"], {"SHARDS": "${{ needs.compile-shards.result }}",
+                                        "ENVELOPES": "${{ needs.envelopes.result }}"})
+        self.assertIn('test "$SHARDS" = success', guard["run"])
+        self.assertIn('test "$ENVELOPES" = success', guard["run"])
+        for name in ("toolchain", "compile-shards", "envelopes"):
+            with self.subTest(job=name):
+                self.assertEqual(workflow["jobs"][name]["if"], "${{ !github.event.pull_request.draft }}")
+                self.assertEqual(workflow["jobs"][name]["runs-on"], "ubuntu-24.04-arm")
+
+    def test_arm64_pr_fans_out_like_the_x86_pr_and_master_arm64(self):
+        """Same compile shards as master ARM64, merged by the same driver; one job per register proof."""
+        workflow = yaml.load((ROOT / ".github/workflows/pr-arm64.yml").read_text(), Loader=yaml.BaseLoader)
+        master = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+        shards = workflow["jobs"]["compile-shards"]
+        self.assertEqual(shards["strategy"]["matrix"]["shard"],
+                         master["jobs"]["master-arm64-shards"]["strategy"]["matrix"]["shard"])
+        compile_step = next(step for step in shards["steps"] if "run_compile_shard.py" in step.get("run", ""))["run"]
+        for flag in ("--cpu-isa NEON", "--platform linux/arm64", "--build-type Integration+Release",
+                     "--cmake-targets v2_arm64_pr_gate", "--enable-rocm OFF", "--cuda-archs 121"):
+            self.assertIn(flag, compile_step)
+        merge = next(step for step in workflow["jobs"]["arm64"]["steps"]
+                     if "merge_ccache_shards.py" in step.get("run", ""))["run"]
+        self.assertIn('--expected "cuda:2,cpp:2"', merge)
+        cells = {(cell["isa"], cell["configuration"])
+                 for cell in workflow["jobs"]["envelopes"]["strategy"]["matrix"]["envelope"]}
+        self.assertEqual(cells, {(isa, config) for isa in ("NEON_DOTPROD", "NEON_I8MM")
+                                 for config in ("Release", "Integration")})
+        self.assertFalse(any("arm_envelope_checks.py" in step.get("run", "")
+                             for step in workflow["jobs"]["arm64"]["steps"]))
 
     def test_arm64_pr_driver_runs_only_scoped_unit_and_host_tests(self):
         """Execute real CTest with unrelated cases around the selected indices."""

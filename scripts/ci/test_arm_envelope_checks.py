@@ -10,11 +10,12 @@ from arm_envelope_checks import run
 
 class EnvelopeChecks(unittest.TestCase):
     def test_workflow_exports_cached_proofs_without_loading_an_image(self):
-        """Keep all proof cells in one source/toolchain-bound BuildKit export."""
+        """Each matrix cell runs one envelope in one source/toolchain-bound BuildKit export."""
         workflow = (Path(__file__).resolve().parents[2] /
                     '.github/workflows/pr-arm64.yml').read_text()
-        step = workflow.split('      - name: Compile and verify required ARM optional ISA envelopes\n', 1)[1]
-        step = step.split('      - name: Retain ARM64 build and test evidence\n', 1)[0]
+        step = workflow.split('      - name: Compile and verify the ${{ matrix.envelope.isa }} '
+                              '${{ matrix.envelope.configuration }} register proof\n', 1)[1]
+        step = step.split('      - name: Retain the register proof evidence\n', 1)[0]
         self.assertEqual(step.count('docker buildx build'), 1)
         self.assertNotIn('docker run', step)
         self.assertNotIn('--load', step)
@@ -22,8 +23,9 @@ class EnvelopeChecks(unittest.TestCase):
         self.assertIn('ARG ARM_ENVELOPE_MANIFEST_SHA256', step)
         self.assertIn('--build-arg "ARM_ENVELOPE_MANIFEST_SHA256=$manifest_sha"', step)
         self.assertIn('COPY --from=proofs /evidence/ /', step)
-        self.assertIn('--cache-from type=gha,scope=llaminar-arm-envelope-proofs', step)
-        self.assertIn('--cache-to type=gha,scope=llaminar-arm-envelope-proofs', step)
+        self.assertIn('--cache-from type=gha,scope=llaminar-arm-envelope-proofs-${{ matrix.envelope.id }}', step)
+        self.assertIn('--cache-to type=gha,scope=llaminar-arm-envelope-proofs-${{ matrix.envelope.id }}', step)
+        self.assertIn('/envelope-source /evidence "$ENVELOPE_ISA" "$ENVELOPE_CONFIGURATION"', step)
         self.assertIn('--output "type=local,dest=', step)
         self.assertIn('[[ "$proof_status" == 0 ]]', step)
 
@@ -42,6 +44,25 @@ class EnvelopeChecks(unittest.TestCase):
                     ['bash', '-c', 'read -r proof_status < "$1"; [[ "$proof_status" == 0 ]]',
                      'proof-gate', str(status)], check=False)
                 self.assertEqual(gate.returncode, int(code != 0))
+
+    def test_one_selected_envelope_runs_alone_and_unknown_selections_fail(self):
+        from arm_envelope_checks import ENVELOPES
+        self.assertEqual(len(ENVELOPES), 4)
+        seen = []
+        def execute(command, **_):
+            seen.append(command)
+            return SimpleNamespace(returncode=0)
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(run('.', directory, execute, test_identity=True,
+                                 envelopes=(('NEON_I8MM', 'Release'),)), 0)
+            attempt, = Path(directory).iterdir()
+            stages = json.loads((attempt / 'stages.json').read_text())
+        self.assertEqual({(r['isa'], r['configuration']) for r in stages}, {('NEON_I8MM', 'Release')})
+        self.assertEqual(len(stages), 3)
+        for selection in ((), (('NEON', 'Release'),), (('NEON_I8MM', 'Debug'),)):
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as directory, \
+                    self.assertRaises(ValueError):
+                run('.', directory, execute, test_identity=True, envelopes=selection)
 
     def test_stage_controls(self):
         for failure in (None, 0, 1, 2, 'missing'):
