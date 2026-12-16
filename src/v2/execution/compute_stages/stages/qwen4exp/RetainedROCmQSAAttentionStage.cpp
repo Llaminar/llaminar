@@ -763,7 +763,7 @@ namespace
             }
         }
 
-        ComputeStageType type() const override { return ComputeStageType::ATTENTION; }
+        ComputeStageType type() const override { return ComputeStageType::QWEN4EXP_QSA_ATTENTION; }
         bool supportsBackend(ComputeBackendType backend) const override { return backend == ComputeBackendType::GPU_ROCM; }
         bool isGraphCapturable() const override { return admission_.has_value(); }
         bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
@@ -779,20 +779,8 @@ namespace
         {
             if (!context || context->deviceId() != device() || !stream)
                 return false;
-            if (transition == GraphCaptureActivityTransition::Completed &&
-                PerfStatsCollector::isDomainEnabled("gpu_graph_inventory"))
-            {
-                PerfStatsCollector::addCounter("gpu_graph_inventory", "qsa_attention_program_captures",
-                    1.0, "capture_setup", device().to_string(),
-                    {{"policy", std::string(llaminar2::qwen4exp::qwenSparseAttentionArithmeticName(attn_sel_.arithmetic))},
-                     {"rows", "1"},
-                     {"query_heads", std::to_string(attn_sel_.queryHeads)},
-                     {"kv_heads", std::to_string(attn_sel_.kvHeads)},
-                     {"phase", "decode"},
-                     {"program", std::string(llaminar2::qwen4exp::qwenSparseAttentionArithmeticName(attn_sel_.arithmetic))},
-                     {"parts", std::to_string(llaminar2::qwen4exp::qwenSparseAttentionPartialCount(attn_sel_.arithmetic))},
-                     {"capture_signature", std::to_string(graphCaptureVariantSignature())}});
-            }
+            if (transition == GraphCaptureActivityTransition::Completed)
+                publishAttentionProgram("gpu_graph_inventory", "qsa_attention_program_captures", "capture_setup");
             return true;
         }
 
@@ -974,6 +962,7 @@ namespace
             admission_ = admitted;
             stream_ = stream;
             validateStorage(stream);
+            publishAttentionProgram("qsa", "attention_arithmetic_policy", "setup");
             return true;
         }
 
@@ -1053,6 +1042,23 @@ namespace
         }
 
     private:
+        void publishAttentionProgram(const char *domain, const char *name, const char *phase) const
+        {
+            if (!PerfStatsCollector::isDomainEnabled(domain))
+                return;
+            PerfStatsCollector::addCounter(domain, name, 1.0, phase, device().to_string(),
+                {{"policy", std::string(llaminar2::qwen4exp::qwenSparseAttentionArithmeticName(attn_sel_.arithmetic))},
+                 {"rows", "1"},
+                 {"query_heads", std::to_string(attn_sel_.queryHeads)},
+                 {"kv_heads", std::to_string(attn_sel_.kvHeads)},
+                 {"query_head_start", std::to_string(attn_sel_.queryHeadStart)},
+                 {"kv_head_start", std::to_string(attn_sel_.kvHeadStart)},
+                 {"phase", "decode"},
+                 {"program", std::string(llaminar2::qwen4exp::qwenSparseAttentionArithmeticName(attn_sel_.arithmetic))},
+                 {"parts", std::to_string(llaminar2::qwen4exp::qwenSparseAttentionPartialCount(attn_sel_.arithmetic))},
+                 {"capture_signature", std::to_string(graphCaptureVariantSignature())}});
+        }
+
         void validateStorage(void *stream) const
         {
             require(admission_ && stream == stream_ && workspace_ &&

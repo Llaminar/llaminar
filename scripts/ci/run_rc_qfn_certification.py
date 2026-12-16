@@ -720,6 +720,7 @@ def execute_opencode_lane_inner(args: argparse.Namespace) -> int:
         port=lane.port,
         mtp_model=mtp_path,
         env=lane.env,
+        cpuset_cpus=lane.numa_cpus,
     )
     report: dict = {
         "schema": contract.RC_OPENCODE_REPORT_SCHEMA,
