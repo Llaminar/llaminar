@@ -504,20 +504,41 @@ namespace llaminar2::cpu::native_quantised
                 return vreinterpretq_s8_u8(index);
         }
 
-        /** @brief Decode one 4-element K group for four columns of 2-bit packed Q2_0 ({-1, 0, +1, +2}). */
+        /** @brief Decode one 4-element K group for four columns of 2-bit packed Q2_0 ({-1, 0, +1, +2}).
+         * @param unit Prepared interleaved unit of the current block (four payload bytes per column).
+         * @param column First of four output columns.
+         * @param group Four-value K group in [0,7].
+         * @details One 16-byte load covers the four columns' payload words (one 32-bit lane
+         *          per column). Immediate shifts move the group's byte to the lane front,
+         *          isolate it and replicate it into all four bytes; a per-byte shift raises
+         *          byte k's code bits 2k+1:2k to the top, and one immediate unsigned shift plus
+         *          a subtract maps them onto the canonical domain {-1, 0, +1, +2}. Only the
+         *          shift pattern and the unit constant stay live and nothing is staged on the
+         *          stack, so the register-proof tiles keep their accumulators resident. The
+         *          load spans exactly the four column words the scalar walk read, inside the
+         *          prepared unit's 256-byte group half.
+         */
         static int8x16_t q2_0Group(const std::uint8_t *unit, int column, int group) noexcept
         {
-            const std::uint8_t *base = unit + (group / 4) * 256 + column * 4 + (group % 4);
-            alignas(16) std::int8_t out[16];
-            for (int c = 0; c < 4; ++c)
+            /// Raises lane k's code to bits 7:6 of each byte after the spread, so one shift reaches it.
+            static constexpr std::int8_t kRaise[16] = {6, 4, 2, 0, 6, 4, 2, 0, 6, 4, 2, 0, 6, 4, 2, 0};
+            const uint8x16_t packed = vld1q_u8(unit + (group / 4) * 256 + column * 4);
+            // One column's four payload bytes are one 32-bit lane (stride 4 in memory). Move the
+            // group's byte to the lane front with an immediate shift, isolate it, then replicate
+            // it across the lane with two immediate or-shifts: no gather table stays live.
+            uint32x4_t front;
+            switch (group & 3)
             {
-                const std::uint8_t b = base[c * 4];
-                out[c * 4 + 0] = static_cast<std::int8_t>((b & 3u) - 1);
-                out[c * 4 + 1] = static_cast<std::int8_t>(((b >> 2) & 3u) - 1);
-                out[c * 4 + 2] = static_cast<std::int8_t>(((b >> 4) & 3u) - 1);
-                out[c * 4 + 3] = static_cast<std::int8_t>(((b >> 6) & 3u) - 1);
+            case 0: front = vreinterpretq_u32_u8(packed); break;
+            case 1: front = vshrq_n_u32(vreinterpretq_u32_u8(packed), 8); break;
+            case 2: front = vshrq_n_u32(vreinterpretq_u32_u8(packed), 16); break;
+            default: front = vshrq_n_u32(vreinterpretq_u32_u8(packed), 24); break;
             }
-            return vld1q_s8(out);
+            const auto isolated = vshrq_n_u32(vshlq_n_u32(front, 24), 24);
+            auto replicated = vorrq_u32(isolated, vshlq_n_u32(isolated, 8));
+            replicated = vorrq_u32(replicated, vshlq_n_u32(replicated, 16));
+            const auto code = vshrq_n_u8(vshlq_u8(vreinterpretq_u8_u32(replicated), vld1q_s8(kRaise)), 6);
+            return vreinterpretq_s8_u8(vsubq_u8(code, vdupq_n_u8(1)));
         }
 
         /** @brief Add one shared signed-byte weight vector to every independent row dot.
@@ -1201,7 +1222,9 @@ namespace llaminar2::cpu::native_quantised
             }
             else if constexpr (Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0)
             {
-#pragma GCC unroll 4
+                // Rolled: two decoded groups live at a time. Unrolling all four pairs
+                // hoists eight decodes ahead of the SMMLAs and spills the pair dots.
+#pragma GCC unroll 1
                 for (int group = 0; group < 8; group += 2)
                     consumePair<Ops>(q2_0Group(unit, column, group), q2_0Group(unit, column, group + 1),
                         block, group, low01, low23, low);
@@ -1967,7 +1990,9 @@ namespace llaminar2::cpu::native_quantised
                             }
                             else if constexpr (nibble && Map == NibbleMap::Q2_0)
                             {
-#pragma GCC unroll 8
+                                // Rolled: unrolling all eight groups lets GCC hoist every decode
+                                // ahead of the dots and spill the wider tiles' accumulators.
+#pragma GCC unroll 1
                                 for (int group = 0; group < 8; ++group)
                                     consume<Ops>(q2_0Group(unit, strip, group), block, group, low);
                             }
@@ -2235,17 +2260,26 @@ namespace llaminar2::cpu::native_quantised
                     }
                     else if constexpr (nibble && Map == NibbleMap::Q2_0)
                     {
+                        // Strip-outer: one strip's decoded groups are live at a time. GCC's
+                        // pre-RA scheduler otherwise hoists all strips' decodes ahead of the
+                        // first dot and evicts the partition fold; retiring each strip's dots
+                        // through the unit pointer keeps the next strip's loads behind them.
+                        // Integer dots are exact in any order.
                         const auto blocks = activationBlocks<Ops>(block);
-                        forEachGroup<8>([&]<int Group>() __attribute__((always_inline)) {
+                        const std::uint8_t *strip_unit = unit;
 #pragma GCC unroll 4
-                            for (int strip = 0; strip < S; ++strip)
-                            {
-                                const auto weights = std::bit_cast<I>(q2_0Group(unit, column0 + 4 * strip, Group));
+                        for (int strip = 0; strip < S; ++strip)
+                        {
+                            forEachGroup<8>([&]<int Group>() __attribute__((always_inline)) {
+                                const auto weights = std::bit_cast<I>(q2_0Group(strip_unit, column0 + 4 * strip, Group));
 #pragma GCC unroll 4
                                 for (std::size_t row = 0; row < Rows; ++row)
                                     low[row][strip] = Ops::template dotLane<Group>(low[row][strip], weights, blocks[row]);
-                            }
-                        });
+                            });
+#pragma GCC unroll 4
+                            for (std::size_t row = 0; row < Rows; ++row)
+                                asm("" : "+w"(low[row][strip]), "+r"(strip_unit));
+                        }
                     }
                     else if constexpr (nibble)
                     {
