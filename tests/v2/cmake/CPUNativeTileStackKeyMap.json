@@ -195,7 +195,10 @@
   },
   "0:4:0": {
    "develop": [
-    "new"
+    "0:0:0",
+    "0:1:1",
+    "0:2:0",
+    "0:3:0"
    ],
    "formats": [
     "Q2_0"
@@ -268,7 +271,7 @@
    ]
   }
  },
- "note": "Derived mechanically: CPUNativeTileStackFormats.cpp compiled against each tree prints preparedEncodingForSource(source) and source.is_asymmetric per catalogued source format (no rotation); each tree's dispatch() is transcribed as ordered rules over E (encoding), C (codebook), A (asymmetric), bound by the hash of its dispatch() text. A candidate tile key is compared with every develop tile program its formats ran on (strict minimum); a format with no develop tile path adds the zero-K rule; a format (codebook) the develop tree does not catalogue at all is recorded with develop tail \"new\" and takes the same zero-K rule.",
+ "note": "Derived mechanically: CPUNativeTileStackFormats.cpp compiled against each tree prints preparedEncodingForSource(source) and source.is_asymmetric per catalogued source format (no rotation); each tree's dispatch() is transcribed as ordered rules over E (encoding), C (codebook), A (asymmetric), bound by the hash of its dispatch() text. A candidate tile key is compared with every develop tile program its formats ran on (strict minimum); a format with no develop tile path adds the zero-K rule; a format (codebook) the develop tree does not catalogue at all is recorded with develop tail \"new\" and is compared with every develop tile program of its prepared encoding (strict minimum), or takes the zero-K rule when develop never tiled that encoding.",
  "probe_sha256": "8df16501e18b03fdc715e3f6cb5f03b2d53b11d288f2b1ef2047cf162c485eb6",
  "trees": {
   "candidate": {

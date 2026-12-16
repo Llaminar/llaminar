@@ -93,8 +93,9 @@ NEW_FORMAT_TAIL = "new"
 
 def develop_tail(keymap: dict, name: str) -> str:
     """The develop key tail of candidate format `name`. A format the develop tree does not catalogue at all is a
-    new addition (NEW_FORMAT_TAIL): it had no develop path, so its candidate programs take the zero-K rule. Only a
-    genuinely new codebook qualifies; a catalogued codebook under another name is a changed identity."""
+    new addition (NEW_FORMAT_TAIL): derive_keys() holds its tile key to every develop program of the same prepared
+    encoding (encoding_siblings()), or to the zero-K rule when develop never tiled that encoding. Only a genuinely
+    new codebook qualifies; a catalogued codebook under another name is a changed identity."""
     develop, after = keymap["trees"]["develop"], keymap["trees"]["candidate"]["formats"][name]
     before = develop["formats"].get(name)
     if before is None:
@@ -105,6 +106,18 @@ def develop_tail(keymap: dict, name: str) -> str:
     if (before["codebook"], before["superblock"]) != (after["codebook"], after["superblock"]):
         raise ValueError(f"format {name} changed identity between the trees")
     return tail_of(develop["dispatch"], before["encoding"], before["codebook"], before["asymmetric"])
+
+
+def encoding_siblings(keymap: dict, tail: str) -> list[str]:
+    """The develop tile tails that develop's catalogued formats ran on with the candidate tail's prepared encoding
+    (its first key field), sorted. A new format runs the same tile kernel as these programs (only its nibble map
+    or minimum differs), so it is held to every one of them - the strict minimum a format with several develop
+    paths already gets. Only an encoding no develop format was tiled with leaves none (the zero-K rule then
+    applies). Derived from develop's formats, never from rule text a develop format does not reach."""
+    develop, encoding = keymap["trees"]["develop"], tail.split(":")[0]
+    found = {tail_of(develop["dispatch"], f["encoding"], f["codebook"], f["asymmetric"])
+             for f in develop["formats"].values()}
+    return sorted(old for old in found if TAIL.match(old) and old.split(":")[0] == encoding)
 
 
 def derive_keys(keymap: dict) -> tuple[dict, dict]:
@@ -124,8 +137,9 @@ def derive_keys(keymap: dict) -> tuple[dict, dict]:
         if TAIL.match(new):
             entry = keys.setdefault(new, {"formats": [], "develop": []})
             entry["formats"].append(name)
-            if old not in entry["develop"]:
-                entry["develop"].append(old)
+            for tail in (encoding_siblings(keymap, new) or [old]) if old == NEW_FORMAT_TAIL else [old]:
+                if tail not in entry["develop"]:
+                    entry["develop"].append(tail)
     for entry in keys.values():
         entry["develop"] = sorted(entry["develop"])
     return formats, keys
