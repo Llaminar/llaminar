@@ -192,6 +192,23 @@ void DeepSeekV4CUDAKernels::replayPackedPrefillPost(int capacity, bool replayChu
     ASSERT_TRUE(preparedGate.kernel->inspectPreparedNativeQuantisedMatrixDesc(g));
     ASSERT_TRUE(preparedUp.kernel->inspectPreparedNativeQuantisedMatrixDesc(u));
     ASSERT_TRUE(preparedDown.kernel->inspectPreparedNativeQuantisedMatrixDesc(d));
+    if (mxShape && mxShape->edgeExponents)
+    {
+        // Every third K128 chunk gets E8M0 bytes outside the wide body's
+        // exact power-of-two fold domain (2^-108, plus +0 columns), so warps
+        // take the canonical fold there and the exact form on adjacent
+        // chunks. The standalone oracle reads the same prepared bytes.
+        for (const auto *m : {&g, &u, &d})
+        {
+            ASSERT_EQ(m->codebook_id, llaminar2::kNativeQuantisedMXFP4Codebook);
+            std::vector<std::uint8_t> plane(std::size_t(m->n) * m->blocks_per_row);
+            CUDA_OK(cudaMemcpy(plane.data(), m->scales, plane.size(), cudaMemcpyDeviceToHost));
+            for (std::uint32_t b = 0; b < m->blocks_per_row; ++b)
+                if ((b / 4u) % 3u == 1u)
+                    for (std::uint32_t c = 0; c < m->n; ++c) plane[std::size_t(b) * m->n + c] = c % 5u ? 20u : 0u;
+            CUDA_OK(cudaMemcpy(const_cast<void *>(m->scales), plane.data(), plane.size(), cudaMemcpyHostToDevice));
+        }
+    }
 
     using llaminar2::moe_runtime_abi::DeviceMoERuntimeHistogramBank;
     namespace history = llaminar2::moe_runtime_abi;
@@ -981,10 +998,12 @@ TEST_F(DeepSeekV4CUDAKernels, PackedPrefillRoutedMXFP4ShapeReplay)
     // in the same captured parent. K=1056 has 33 K32 blocks, so an odd
     // partition must use the general projection. N=4128 leaves 32 columns
     // on the register-total path; both compare every live word and guard.
+    // The edge-exponent copy mixes the wide body's exact power-of-two fold
+    // with its canonical fold inside one ticket, on both Gate/Up and Down.
     for (const auto shape : {RoutedMXFP4Shape{4096, 1024}, RoutedMXFP4Shape{4096, 1056},
-                           RoutedMXFP4Shape{4128, 1024}})
+                           RoutedMXFP4Shape{4128, 1024}, RoutedMXFP4Shape{4096, 1024, true}})
     {
-        SCOPED_TRACE(::testing::Message() << shape.hidden << 'x' << shape.intermediate);
+        SCOPED_TRACE(::testing::Message() << shape.hidden << 'x' << shape.intermediate << (shape.edgeExponents ? " edge" : ""));
         // Exercise the paired-shared entry on 33 tickets of one expert,
         // with a one-row final tile. Its dense shared geometry fixes N=4096.
         const int rows = shape.hidden == 4096 && shape.intermediate == 1024 ? 2049 : 67;

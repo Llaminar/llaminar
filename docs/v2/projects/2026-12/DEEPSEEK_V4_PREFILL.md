@@ -134,24 +134,25 @@ terms, and an issue-ahead L1 hint of the next compressed key tile.
 
 ## Ordered FFN HC mixer delivery
 
-The FFN HC mixer (`hc_ffn_fn`, K = hc · hidden = 16,384, N = 24 on the released model) keeps the ordered
-FP32 cell arithmetic of `originalBlockDot` in every prefill post-attention owner: 256 K chains per cell in ascending
-K, one FFMA.FTZ per present term from +0, then the original 128/64/32 pairing and the shuffle-down tree.
-`kernels/cuda/gemm/CUDAResidentPositionMajorFloatingTile.cuh` delivers it position-major: thread t holds
-chain t of every cell of a row pass in registers, so the K loop has no shared staging or CTA join, and the
-tree folds 24 cells per round through the 24 KiB `ResidentProjectionScratch` member (at most eight joins
-per 8 × 8 tile instead of sixteen). Delivery is fixed per owner by its register budget:
+The FFN HC mixer (`hc_ffn_fn`, K = 16,384, N = 24) keeps the ordered FP32 cell arithmetic of `originalBlockDot`
+in every prefill post owner: 256 ascending-K chains, one FFMA.FTZ per term from +0, then the original
+128/64/32 pairing, shuffle tree. `CUDAResidentPositionMajorFloatingTile.cuh` delivers it position-major:
+thread t holds chain t of every cell of a row pass in registers, and the tree folds 24 cells per round through
+the 24 KiB `ResidentProjectionScratch` member. Exact, inline and paired-shared posts (255 registers) use 4-row
+passes with lookahead 2 (8-row passes spill); shared-FP8 and grouped BF16 posts use 8 rows, lookahead 1. The exact
+owners' mixer loop drops from 376 instructions (64 FFMA, 64 LDS, 2 BAR) per step to 160 (64 FFMA), zero spills.
+No device replay or timing yet.
 
-| Owner | Pass rows | Lookahead |
-|---|---:|---:|
-| 256-thread exact, inline and paired-shared posts (255 registers) | 4 | 2 |
-| Shared-FP8 post | 8 | 1 |
-| Grouped BF16 post (384 threads, 256 logical lanes on named barrier 4) | 8 | 1 |
+## Routed MXFP4 power-of-two fold
 
-Eight-row passes spill in the 255-register owners; four-row passes read the weights twice. Statically the
-exact owners' mixer loop drops from 376 instructions (64 FFMA, 64 LDS, 2 BAR) per 256-wide step to 160
-(64 FFMA, no LDS or BAR), zero spills, unchanged FMUL counts. Device byte replay
-(`ResidentPrefillFloatingTileReplay`, all three deliveries) and timing have not run yet.
+Most issue slots of the wide MXFP4 routed body (`CUDAResidentRoutedImmaMXFP4Wide.cuh`) go to its exact K32
+fold `fadd(total, mul.rn(mul.rn(as, ws), float(d)))` (static SASS). An MXFP4 scale ws is +0 or a power of two, so
+while `as·ws` is normal and finite `__fmaf_rn(mul.rn(as, float(d)), ws, total)` rounds the same exact sum with
+the same flush policy with one FMUL fewer. Each warp proves the domain per staged K128 chunk (E8M0 byte
+0 or 26–223, activation scale +0 or in [2^-24, 65504]); other chunks keep the canonical fold, so bytes never
+depend on the choice. Per IMMA, Gate/Up drops from 28.4 to 24.4 instructions and paired-shared
+Down 31.5 to ~24.5, zero spills. `PackedPrefillRoutedMXFP4ShapeReplay` adds an edge-exponent copy mixing
+both forms; no device replay or timing yet.
 
 ## Private candidates (host-local, not published)
 
@@ -160,8 +161,7 @@ exact against their controls, not TP2 or end-to-end results, and not additive:
 
 - Packed MXFP4 GU and Down K1024 slabs, grouped FP8, HC mixer off: 6.442 → 5.793 ms (−10.1%).
 - Ordered FP32 HC mixer in position-major form, same arithmetic: native M64 owner 8.414 → 7.946 ms;
-  inside the packed slab owner 5.789 → 5.389 ms (−6.8%). The production form is described under
-  "Ordered FFN HC mixer delivery" below.
+  inside the packed slab owner 5.789 → 5.389 ms (−6.8%); production form above.
 - Grouped FP8 routed prefill on TP2 failed the paired gate (mixer off 1/47, mixer on 6/47); the `grouped-fp8`
   member was removed.
 - A flattened original K16 sparse attention owner was exact but 3–6% slower on R128 layers; rejected.

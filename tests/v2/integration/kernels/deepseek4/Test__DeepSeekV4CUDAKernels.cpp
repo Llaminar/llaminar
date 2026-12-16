@@ -98,7 +98,8 @@ protected:
     void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles);
 
     /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
-    struct RoutedMXFP4Shape { int hidden, intermediate; };
+    /** @brief Routed MXFP4 replay shape; edgeExponents forces E8M0 bytes outside the exact power-of-two fold domain. */
+    struct RoutedMXFP4Shape { int hidden, intermediate; bool edgeExponents = false; };
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
     void replayGroupedRoutedSmallShape(CountedRoutedArithmetic routed,
