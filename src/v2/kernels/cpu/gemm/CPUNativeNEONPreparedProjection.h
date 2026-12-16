@@ -1244,17 +1244,19 @@ namespace llaminar2::cpu::native_quantised
             {
                 // One 16-byte load per half feeds its two group pairs; compile-time group
                 // shifts keep the walk free of runtime selects and address arithmetic.
-                // Retiring each pair's dots through the unit pointer keeps the next decode
-                // behind them (a plain unroll hoists all eight and spills the pair dots).
-                // Fully unrolled, so the walk forms no machine loop.
-                const std::uint8_t *pair_unit = unit;
+                // One column base serves both halves through an immediate offset (two
+                // hoisted half pointers spill a loop counter in the ordered 3/4-row tiles).
+                // Retiring each pair's dots through that base keeps the next decode behind
+                // them (a plain unroll hoists all eight and spills the pair dots). Fully
+                // unrolled, so the walk forms no machine loop.
+                const std::uint8_t *base = unit + column * 4;
                 forEachGroup<4>([&]<int Pair>() __attribute__((always_inline)) {
-                    const auto raw = q2_0Half(pair_unit, column, Pair / 2);
+                    const auto raw = vld1q_u8(base + (Pair / 2) * 256);
                     consumePair<Ops>(q2_0Decode<(2 * Pair) % 4>(raw), q2_0Decode<(2 * Pair + 1) % 4>(raw),
                         block, 2 * Pair, low01, low23, low);
 #pragma GCC unroll 2
                     for (std::size_t pair = 0; pair < Pairs; ++pair)
-                        asm("" : "+w"(low01[pair]), "+w"(low23[pair]), "+r"(pair_unit));
+                        asm("" : "+w"(low01[pair]), "+w"(low23[pair]), "+r"(base));
                     if constexpr (Rows % 2 != 0)
                         asm("" : "+w"(low[Rows - 1]));
                 });
@@ -1810,6 +1812,8 @@ namespace llaminar2::cpu::native_quantised
                 return !((Rows == 1 && sdot && ordered) || (pairs && !ordered && (Rows == 2 || Rows == 3)));
             else if constexpr (Coded == 7)
                 return !(ordered && ((Rows == 1 && sdot) || (Rows == 2 && pairs) || (Rows == 3 && sdot)));
+            else if constexpr (Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0)
+                return false; // Its walks derive one base per block already; the barrier costs a register.
             else if constexpr (Physical == Encoding::NibbleLUT)
                 return (Map == NibbleMap::Unsigned && (Rows == 2 || (Rows == 3 && pairs))) || (pairs && Rows == 4 && ordered);
             else if constexpr (Physical == Encoding::SignedInt8SingleScale)
@@ -2365,22 +2369,24 @@ namespace llaminar2::cpu::native_quantised
                         // Strip-outer: one strip's decoded groups are live at a time. GCC's
                         // pre-RA scheduler otherwise hoists all strips' decodes ahead of the
                         // first dot and evicts the partition fold; retiring each strip's dots
-                        // through the unit pointer keeps the next strip's loads behind them.
+                        // through the panel base keeps the next strip's loads behind them. Every
+                        // strip and half is an immediate offset of that one base: per-strip
+                        // pointers spill a loop counter in the ordered single-row tile.
                         // Integer dots are exact in any order.
                         const auto blocks = activationBlocks<Ops>(block);
-                        const std::uint8_t *strip_unit = unit;
+                        const std::uint8_t *panel_base = unit + column0 * 4;
 #pragma GCC unroll 4
                         for (int strip = 0; strip < S; ++strip)
                         {
                             forEachGroup<8>([&]<int Group>() __attribute__((always_inline)) {
-                                const auto weights = std::bit_cast<I>(q2_0Group<Group>(strip_unit, column0 + 4 * strip));
+                                const auto weights = std::bit_cast<I>(q2_0Decode<Group % 4>(vld1q_u8(panel_base + 16 * strip + (Group / 4) * 256)));
 #pragma GCC unroll 4
                                 for (std::size_t row = 0; row < Rows; ++row)
                                     low[row][strip] = Ops::template dotLane<Group>(low[row][strip], weights, blocks[row]);
                             });
 #pragma GCC unroll 4
                             for (std::size_t row = 0; row < Rows; ++row)
-                                asm("" : "+w"(low[row][strip]), "+r"(strip_unit));
+                                asm("" : "+w"(low[row][strip]), "+r"(panel_base));
                         }
                     }
                     else if constexpr (nibble)
