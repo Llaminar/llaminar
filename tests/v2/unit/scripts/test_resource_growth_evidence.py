@@ -294,11 +294,38 @@ class ResourceEvidenceTests(unittest.TestCase):
         observation_extra['cells']['coding']['processes'][1]['ppid'] = 999
         with self.assertRaisesRegex(ValueError, 'sealed process roster'):
             bind_discovery_membership(lines, observation_extra, 'coding')
-        # A guardian launcher holding GPU DRM clients also fails closed.
+        # A guardian launcher holding GPU DRM, KFD, or CUDA handles also fails closed.
         observation_gpu = deepcopy(observation)
         observation_gpu['cells']['coding']['processes'][0]['drm_clients'] = [{'drm-pdev': '0000:01:00.0'}]
         with self.assertRaisesRegex(ValueError, 'sealed process roster'):
             bind_discovery_membership(lines, observation_gpu, 'coding')
+        observation_cuda = deepcopy(observation)
+        observation_cuda['cuda']['processes'].append({'pid': 90, 'gpu_uuid': UUID, 'used_gpu_memory_bytes': 1024**2})
+        with self.assertRaisesRegex(ValueError, 'sealed process roster'):
+            bind_discovery_membership(lines, observation_cuda, 'coding')
+
+        # Periodic resource growth assessment across all samples also excludes the idle guardian parent.
+        samples = [sample(i) for i in (9, 10, 11)]
+        for obs in samples:
+            obs['cells']['coding']['processes'] = [
+                {
+                    'pid': 90,
+                    'comm': 'llaminar2',
+                    'start_ticks': 40,
+                    'status': {'VmRSS': 1024, 'VmHWM': 1024, 'RssAnon': 512, 'RssFile': 512, 'RssShmem': 0, 'VmSwap': 0},
+                    'namespace_pids': [90, 7],
+                    'drm_clients': [],
+                },
+                {'pid': 95, 'ppid': 90, 'comm': 'llaminar_mpi_se', 'start_ticks': 45},
+                *obs['cells']['coding']['processes'],
+            ]
+        assessed = self.assess(samples)
+        self.assertTrue(assessed['passed'], assessed)
+        self.assertEqual(assessed['growth']['samples'], 3)
+        # If the guardian parent opens a CUDA context mid-run, assessment still fails closed.
+        samples_cuda = deepcopy(samples)
+        samples_cuda[1]['cuda']['processes'].append({'pid': 90, 'gpu_uuid': UUID, 'used_gpu_memory_bytes': 1024**2})
+        self.assert_failure(self.assess(samples_cuda), 'Missing, replaced or duplicate')
 
     def test_native_pid_namespace_missing_alias_or_wrong_host_is_fatal(self):
         for namespace in ([], [101, 7], [100, 8], [100, True], [100, 0]):

@@ -41,7 +41,7 @@ from opencode_tool_stress import wait_for_client
 from prefix_reuse_measurement import integer
 from ranked_perf_artifacts import collect_and_publish_ranked_perf_stats, validate_memory_authority
 from resource_growth_evidence import (WorkloadWindow, assess_observations, bind_discovery_membership,
-                                      bind_native_ranks)
+                                      bind_native_ranks, serving_processes)
 from runtime_feature_perf_policy import MovementEvidence, validate_runtime_feature_policy
 from runtime_stats_observer import RuntimeStatsObserver
 from server_execution_contract import (automatic_selection_policy, validate_automatic_selection,
@@ -549,7 +549,7 @@ def run_app(cell: CodingCell) -> dict:
             baseline = fresh_observation(cell.output, state['container_id'])
             write_json(cell.output / 'sealed-baseline.json', baseline)
             processes = [{key: row[key] for key in ('pid', 'start_ticks')}
-                         for row in baseline['cells']['app']['processes'] if row['comm'] == 'llaminar2']
+                         for row in serving_processes(baseline, 'app')]
             collective_binding = json.loads(command(['docker', 'exec', observer_name, 'python3',
                 '/scripts/collective_runtime_binding.py', json.dumps(processes)]))
             write_json(cell.output / 'collective-runtime-binding.json', collective_binding)
