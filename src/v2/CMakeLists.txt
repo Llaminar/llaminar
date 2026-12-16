@@ -2905,6 +2905,21 @@ if(HAVE_ROCM)
     endif()
 endif()
 
+# The combined CUDA+HIP device images are referenced only through absolute
+# 64-bit pointers (fatbin registration control structs), never through
+# PC32-relative relocations, so the host linker may hoist them outside the
+# host code<->data window. See cmake/CoreDeviceImageSections.ld; the
+# post-link reporter prints the measured layout and the host span and fails
+# at 1.9 GiB (cmake/CoreLinkLayout.py).
+if(LLAMINAR_SHARED_CORE AND (HAVE_CUDA OR HAVE_ROCM))
+    target_link_options(llaminar2_core PRIVATE
+        "LINKER:-T,${REPO_ROOT}/cmake/CoreDeviceImageSections.ld")
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set_property(TARGET llaminar2_core PROPERTY RULE_LAUNCH_LINK
+            "\"${Python3_EXECUTABLE}\" \"${REPO_ROOT}/cmake/CoreLinkLayout.py\"")
+    endif()
+endif()
+
 if(HAVE_VULKAN)
     target_compile_definitions(llaminar2_core PUBLIC HAVE_VULKAN)
     find_package(Vulkan REQUIRED)
