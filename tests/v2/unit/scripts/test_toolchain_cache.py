@@ -230,19 +230,25 @@ class ToolchainCacheTests(unittest.TestCase):
         publication = yaml.load((workflows / "ci.yml").read_text(), Loader=yaml.BaseLoader)
         pr_steps = [step for job in pr["jobs"].values() for step in job["steps"]]
         publication_steps = publication["jobs"]["master-arm64"]["steps"]
-        for steps in (pr_steps, publication_steps):
-            cache_step = next(step for step in steps if step.get("id") == "toolchain")
-            self.assertEqual(cache_step["uses"], "./.github/actions/cache-toolchain")
-            self.assertEqual(cache_step["with"]["cpu-isa"], "NEON")
-        # The PR builds through shell `docker buildx build` commands.  Every one
-        # must consume the admitted NEON toolchain context, and none may write
-        # the trusted registry cache.
+        cache_step = next(step for step in publication_steps if step.get("id") == "toolchain")
+        self.assertEqual(cache_step["uses"], "./.github/actions/cache-toolchain")
+        self.assertEqual(cache_step["with"]["cpu-isa"], "NEON")
+        # The PR prepares NEON exactly as the x86 PR prepares AVX2/AVX512: the
+        # shared action on a cache miss, then an authenticated restore per job.
+        prepare = next(step for step in pr["jobs"]["toolchain"]["steps"]
+                       if step.get("uses") == "./.github/actions/cache-toolchain")
+        self.assertEqual(prepare["with"]["cpu-isa"], "NEON")
+        for job in ("compile-shards", "build-test-runner"):
+            with self.subTest(job=job):
+                verify = next(step for step in pr["jobs"][job]["steps"] if step.get("id") == "toolchain-verify")
+                self.assertIn("toolchain_cache.py verify", verify["run"])
+                self.assertIn("LLAMINAR_DOCKER_TOOLCHAIN_ROOT", verify["run"])
+        # The only PR shell build is the ARM register proof; it consumes the verified context.
         pr_builds = [step for step in pr_steps if "docker buildx build" in step.get("run", "")]
-        self.assertTrue(pr_builds)
-        for step in pr_builds:
-            with self.subTest(step=step.get("name")):
-                self.assertEqual(step["env"]["TOOLCHAIN_CONTEXT"], "${{ steps.toolchain.outputs.neon-context }}")
-                self.assertRegex(step["run"], r'--build-context "\$(TOOLCHAIN_CONTEXT|\{TOOLCHAIN_CONTEXT:\?\})"')
+        self.assertEqual(len(pr_builds), 1)
+        self.assertEqual(pr_builds[0]["env"]["TOOLCHAIN_CONTEXT"],
+                         "${{ steps.toolchain-verify.outputs.build_context }}")
+        self.assertRegex(pr_builds[0]["run"], r'--build-context "\$TOOLCHAIN_CONTEXT"')
         # No PR step, of any kind, may export to the trusted registry cache, in
         # any spelling (quoted, unquoted or --cache-to=).
         # Allowlist: the only cache a PR may export is the job-scoped gha cache.
@@ -256,11 +262,10 @@ class ToolchainCacheTests(unittest.TestCase):
                             for line in action_cache.splitlines() if line.strip()]
             with self.subTest(step=step.get("name")):
                 self.assertTrue(all(kind == "gha" for kind in exports), exports)
-        build = next(step for step in pr_builds if "--target test-runner" in step["run"])["run"]
-        self.assertIn("--cache-from type=registry,ref=${{ steps.toolchain.outputs.neon-registry-cache }}", build)
-        self.assertIn("--cache-from type=gha,scope=llaminar-build-neon-pr,", build)
-        self.assertIn("--cache-to type=gha,scope=llaminar-build-neon-pr,", build)
-        self.assertEqual(build.count("--cache-to "), 1)
+        # The test-runner imports the master registry cache read-only, as the x86 PR does.
+        stage = next(step for step in pr["jobs"]["build-test-runner"]["steps"]
+                     if "--stage-test-runner" in step.get("run", ""))
+        self.assertEqual(stage["env"]["LLAMINAR_DOCKER_BUILD_CACHE_ACCESS"], "import-only")
         publish_build = next(step for step in publication_steps if "--cache-to" in step.get("run", ""))
         login = next(step for step in publication_steps if step.get("uses") == "docker/login-action@v4")
         self.assertLess(publication_steps.index(login), publication_steps.index(publish_build))

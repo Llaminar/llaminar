@@ -28,12 +28,13 @@ import sys
 import uuid
 
 import docker_paths
-from run_pr_tests import PRTestScope
+import platform
+from run_pr_tests import ARM64_REPORT_SCOPE, PRTestScope
 from production_artifacts import CPUISA, digest, image_identity, write_json, validate_preflight_qualification
 from run_production_cross_host_e2e import CPU_ISA_FEATURES
 from run_production_pipeline import (
-    TestRunnerInventory, ImageRole, SHIPPING_ISAS, build, logged_container_command,
-    require_image, run, source_identity,
+    ARM64_PR_ISA, IMAGE_ISAS, TestRunnerInventory, ImageRole, SHIPPING_ISAS, build,
+    logged_container_command, require_image, run, source_identity,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,6 +52,18 @@ class PRGPUCoverage(str, Enum):
         return "unit-and-host" if self is PRGPUCoverage.NONE else "unit-and-hardware-preflight"
 
 
+def pr_test_inventory(isa: str) -> TestRunnerInventory:
+    """The PR test-runner inventory of one ISA: x86 runs model-free, ARM64 its arm64-pr scope."""
+    if isa not in IMAGE_ISAS:
+        raise ValueError(f"unknown image CPU ISA {isa!r}")
+    return TestRunnerInventory.ARM64_PR if isa == ARM64_PR_ISA else TestRunnerInventory.MODEL_FREE
+
+
+def pr_host_report_scope(isa: str) -> str:
+    """The scope a host shard's pr-tests.json declares for one ISA."""
+    return ARM64_REPORT_SCOPE if pr_test_inventory(isa) is TestRunnerInventory.ARM64_PR else PRTestScope.HOST.value
+
+
 def require_host_cpu_isa(isa: str) -> None:
     """Reject incompatible PR test execution before spending time compiling.
 
@@ -59,6 +72,14 @@ def require_host_cpu_isa(isa: str) -> None:
     image; a partial feature set cannot authorize unrestricted test workers.
     Build-only publication deliberately does not require native ISA support.
     """
+    if isa == ARM64_PR_ISA:
+        # AArch64 lists "Features" per CPU; NEON is the mandatory Advanced SIMD (asimd).
+        if platform.machine() != "aarch64":
+            raise ValueError(f"{isa} PR tests require a native AArch64 runner")
+        rows = re.findall(r"^Features[ \t]*:[ \t]*(.*)$", Path("/proc/cpuinfo").read_text(), re.M)
+        if not rows or any("asimd" not in row.split() for row in rows):
+            raise ValueError(f"{isa} PR tests require Advanced SIMD on every visible CPU")
+        return
     required = CPU_ISA_FEATURES[CPUISA(isa)]
     rows = re.findall(r"^flags[ \t]*:[ \t]*(.*)$", Path("/proc/cpuinfo").read_text(), re.M)
     if not rows:
@@ -70,12 +91,12 @@ def require_host_cpu_isa(isa: str) -> None:
 
 
 def runtime_tag(base: str, isa: str) -> str:
-    """Return the public tag for one explicitly named shipping ISA."""
-    if isa not in SHIPPING_ISAS:
-        raise ValueError("image publication requires an explicit shipping ISA")
+    """Return the tag for one explicitly named image ISA (ARM64 uses the master-arm64 suffix)."""
+    if isa not in IMAGE_ISAS:
+        raise ValueError("image publication requires an explicit image ISA")
     if not isinstance(base, str) or not base or any(character.isspace() for character in base):
         raise ValueError("image tag must be a nonempty Docker reference without whitespace")
-    return base + ("-avx2" if isa == "AVX2" else "")
+    return base + {"AVX2": "-avx2", ARM64_PR_ISA: "-arm64"}.get(isa, "")
 
 
 def revision_tag(base: str, isa: str, revision: str) -> str:
@@ -138,6 +159,13 @@ def _run_pr_scope(
                "--build-dir", "build_v2_integration",
                "--installed-build-receipt", "/src/installed-tests.json",
                "--output", f"/ci-results/{prefix}"]
+    # The authenticated image label selects the inventory; ARM64 admits Unit + host only.
+    arm64 = ((images[ImageRole.TEST_RUNNER.value].get("labels") or {}).get(
+        "org.llaminar.test_runner_inventory") == TestRunnerInventory.ARM64_PR.value)
+    if arm64:
+        if scope is not PRTestScope.HOST:
+            raise ValueError("the ARM64 PR test-runner admits only the Unit + host scope")
+        command.append("--arm64")
     if scope is PRTestScope.GPU:
         command += ["--scope", scope.value]
     elif shard_count > 1:
@@ -174,7 +202,7 @@ def _run_pr_scope(
     report_path = directory / prefix / "pr-tests.json"
     report = json.loads(report_path.read_text())
     lanes_expected = expected_lanes if expected_lanes is not None else scope.lanes
-    if (report.get("scope") != scope.value or report.get("complete") is not True
+    if (report.get("scope") != (ARM64_REPORT_SCOPE if arm64 else scope.value) or report.get("complete") is not True
             or report.get("return_code") != 0
             or set(report.get("lanes", {})) != set(lanes_expected)):
         raise ValueError(f"PR {scope.value} receipt is incomplete or unsuccessful")
@@ -273,7 +301,7 @@ def pull_and_authenticate_staged_test_runner(
     run(["docker", "pull", registry_ref], directory / "pull-test-runner.log")
     identity = image_identity(registry_ref)
     require_image(identity, source, isa, ImageRole.TEST_RUNNER,
-                  test_inventory=TestRunnerInventory.MODEL_FREE)
+                  test_inventory=pr_test_inventory(isa))
     return {ImageRole.TEST_RUNNER.value: identity}
 
 
@@ -312,7 +340,7 @@ def aggregate_pr_shards(
             raise ValueError(f"host shard {idx} used a different test-runner image ID")
         pr_path = shards_root / f"host-shard-{idx}" / isa.lower() / "pr-tests" / "pr-tests.json"
         pr_doc = json.loads(pr_path.read_text(encoding="utf-8"))
-        if (pr_doc.get("scope") != PRTestScope.HOST.value or pr_doc.get("complete") is not True
+        if (pr_doc.get("scope") != pr_host_report_scope(isa) or pr_doc.get("complete") is not True
                 or pr_doc.get("return_code") != 0):
             raise ValueError(f"host shard {idx} did not complete cleanly")
         if expected_host_shards > 1:
@@ -527,8 +555,9 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
                              help="pull and execute PR tests from a digest-pinned staged test-runner")
     publication.add_argument("--aggregate-pr-shards", type=Path,
                              help="verify disjoint union across fanned-out PR host shard and GPU receipts")
-    parser.add_argument("--cpu-isa", choices=SHIPPING_ISAS, action="append", dest="cpu_isas",
-                        help="explicit local diagnostic ISA subset; publication requires both")
+    parser.add_argument("--cpu-isa", choices=IMAGE_ISAS, action="append", dest="cpu_isas",
+                        help="explicit local diagnostic ISA subset; publication requires both x86 ISAs; "
+                             "NEON only stages, tests and aggregates the ARM64 PR test-runner")
     parser.add_argument("--pr-gpus", type=PRGPUCoverage,
                         choices=[coverage.value for coverage in PRGPUCoverage],
                         default=None,
@@ -547,7 +576,10 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     requested = args.cpu_isas or list(SHIPPING_ISAS)
     if len(set(requested)) != len(requested):
         parser.error("duplicate CPU ISA selection")
-    args.cpu_isas = [isa for isa in SHIPPING_ISAS if isa in requested]
+    args.cpu_isas = [isa for isa in IMAGE_ISAS if isa in requested]
+    if ARM64_PR_ISA in args.cpu_isas and not (
+            args.stage_test_runner or args.test_staged_image or args.aggregate_pr_shards):
+        parser.error("NEON requires --stage-test-runner, --test-staged-image or --aggregate-pr-shards")
     if args.pr_gpus is None:
         # The protected reusable workflow selects one ISA per runner.
         args.pr_gpus = (PRGPUCoverage.CUDA_ROCM if args.cpu_isas == ["AVX2"] and not args.build_only
@@ -617,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         variant = {
             "test_runner_image": agg["test_runner_image"],
-            "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+            "test_runner_inventory": pr_test_inventory(isa).value,
             "pr_tests_digest": digest(agg),
             "unit_test_count": agg["lanes"]["unit"]["test_count"],
             "host_test_count": agg["lanes"]["host"]["test_count"],
@@ -647,15 +679,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.stage_test_runner:
             images = build(build_args, source, directory,
                            roles=(ImageRole.TEST_RUNNER,),
-                           test_inventory=TestRunnerInventory.MODEL_FREE)
+                           test_inventory=pr_test_inventory(isa))
             require_image(images[ImageRole.TEST_RUNNER.value], source, isa, ImageRole.TEST_RUNNER,
-                          test_inventory=TestRunnerInventory.MODEL_FREE)
+                          test_inventory=pr_test_inventory(isa))
             test_id = images[ImageRole.TEST_RUNNER.value]["id"]
             manifest = stage_runtime(test_id, isa, args.image, directory)
             repo_base = args.image.rsplit(":", 1)[0]
             variant = {
                 "test_runner_image": test_id,
-                "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+                "test_runner_inventory": pr_test_inventory(isa).value,
                 "staged_manifest": manifest,
                 "staged_ref": f"{repo_base}@{manifest}",
             }
@@ -664,7 +696,7 @@ def main(argv: list[str] | None = None) -> int:
             test_id = images[ImageRole.TEST_RUNNER.value]["id"]
             variant = {
                 "test_runner_image": test_id,
-                "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+                "test_runner_inventory": pr_test_inventory(isa).value,
                 "staged_ref": args.test_staged_image,
             }
             if args.pr_scope == "host":

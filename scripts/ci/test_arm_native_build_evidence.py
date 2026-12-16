@@ -86,28 +86,3 @@ class EvidenceTests(unittest.TestCase):
                         evidence.enforce()
                 else:
                     evidence.enforce()
-
-    def test_workflow_waits_for_complete_progress_and_preserves_exit(self):
-        """Execute both actual workflow pipelines with a large-output build stub."""
-        import re
-        import shlex
-        import subprocess
-        import sys
-        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/pr-arm64.yml').read_text()
-        pipelines = re.findall(r'\{ docker buildx build .*?3>&1[^\n]*', workflow, re.S)
-        self.assertEqual(len(pipelines), 2)
-        marker = 'FINAL-PROGRESS-MARKER'
-        for index, pipeline in enumerate(pipelines):
-            pipeline = re.sub(r'\$\{\{.*?\}\}', 'fixture-cache', pipeline)
-            for code in (0, 7):
-                with self.subTest(pipeline=index, code=code), tempfile.TemporaryDirectory() as directory:
-                    output = Path(directory) / 'llaminar-arm64-evidence'
-                    output.mkdir()
-                    producer = f'import sys; sys.stderr.write("x"*3000000+"{marker}")'
-                    script = ('set -e -o pipefail\nargs=()\n'
-                              f'docker() {{ {shlex.quote(sys.executable)} -c {shlex.quote(producer)}; return {code}; }}\n'
-                              + pipeline + '\nexit "${build_status:-0}"\n')
-                    result = subprocess.run(['bash', '-c', script], env=dict(os.environ, RUNNER_TEMP=directory, TOOLCHAIN_CONTEXT='fixture', EXPECTED_NONCE='fixture'), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    self.assertEqual(result.returncode, code)
-                    name = 'canonical-export.rawjson' if index == 0 else 'canonical-main.rawjson'
-                    self.assertEqual((output / name).read_text(), 'x' * 3000000 + marker)

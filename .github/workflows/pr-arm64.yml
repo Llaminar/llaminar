@@ -1,18 +1,15 @@
 # @file pr-arm64.yml
-# @brief Build native Linux ARM64 Llaminar and run its model-free PR test scope.
-#
-# Execution topology (the PR — Unit and preflight tests fan-out, on ubuntu-24.04-arm):
-#   1. Toolchain restore (NEON)
-#   2. In parallel:
-#      - compile fan-out (cuda:2, cpp:2) of the Integration+Release objects, as master's
-#        ARM64 publication does, exported as compiler-cache deltas;
-#      - one job per optional ISA register proof (NEON_DOTPROD, NEON_I8MM x Release,
-#        Integration), each reporting on its own.
-#   3. The required check "ARM64 build and Unit + host": merges the shard deltas, runs the
-#      canonical Integration build and proof, the sealed test-runner, the Release runtime
-#      smoke test and Unit + host preflight. It fails when any fan-out job did not pass.
+# @brief Fan out ARM64 PR Integration+Release compilation and Unit + host tests like the x86 PR.
 name: PR — ARM64
 
+# The same job layout and drivers as the x86 PR (pr-tests.yml), on GitHub's ubuntu-24.04-arm:
+#   1. Toolchain restore (NEON)
+#   2. Compile fan-out (4 shards: cuda:2, cpp:2; no ROCm on ARM64) of Integration+Release objects
+#   3. Test-runner assembly and digest-pinned GHCR staging (arm64-pr inventory), plus the
+#      ARM-only optional ISA register proofs (NEON_DOTPROD, NEON_I8MM)
+#   4. 4 disjoint Unit + host shards pulling the staged test-runner
+#   5. Aggregator proving exact disjoint completeness; emits the required check
+#      "ARM64 build and Unit + host".
 on:
   pull_request:
     branches: [master]
@@ -22,17 +19,22 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  group: pr-arm64-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  packages: write
 
 jobs:
   toolchain:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
     name: Prepare PR toolchain (NEON)
-    if: ${{ !github.event.pull_request.draft }}
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-toolchain-NEON
+      cancel-in-progress: true
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 240
+    env:
+      CPU_ISA: NEON
     steps:
       - &checkout
         uses: actions/checkout@v6
@@ -40,37 +42,8 @@ jobs:
           submodules: false
           lfs: false
           persist-credentials: false
-      - &buildx
-        uses: docker/setup-buildx-action@v4
-        with:
-          version: v0.38.1
-          driver: docker-container
-          driver-opts: |
-            image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
-          cache-binary: false
-      - &toolchain
-        uses: ./.github/actions/cache-toolchain
-        id: toolchain
-        with:
-          cpu-isa: NEON
-
-  compile-shards:
-    name: Compile PR shard (NEON / ${{ matrix.shard.id }})
-    if: ${{ !github.event.pull_request.draft }}
-    needs: toolchain
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard:
-          - { id: cuda-0, kind: cuda, index: 0, count: 2 }
-          - { id: cuda-1, kind: cuda, index: 1, count: 2 }
-          - { id: cpp-0, kind: cpp, index: 0, count: 2 }
-          - { id: cpp-1, kind: cpp, index: 1, count: 2 }
-    steps:
-      - *checkout
-      - name: Prepare the disposable build VM
+      - &prepare-vm
+        name: Prepare the disposable build VM
         shell: bash
         run: |
           set -euo pipefail
@@ -81,39 +54,132 @@ jobs:
           done
           df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
           sudo sysctl -w kernel.core_pattern=/proc/llaminar-core-disabled
+      - &buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: v0.38.1
+          driver: docker-container
+          driver-opts: |
+            network=host
+            image=moby/buildkit@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+          cache-binary: false
+      - &registry-login
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - &cache-identity
+        name: Resolve the exact toolchain cache entry
+        id: toolchain-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          metadata=$(mktemp)
+          python3 scripts/ci/toolchain_cache.py prepare \
+            --root "$RUNNER_TEMP/toolchain-cache-identity" --cpu-isa "$CPU_ISA" \
+            --github-output "$metadata"
+          key=$(sed -n "s/^key_${CPU_ISA,,}=//p" "$metadata")
+          test -n "$key"
+          printf 'key=%s\npath=%s/llaminar-toolchains/%s\n' \
+            "$key" "$RUNNER_TEMP" "${CPU_ISA,,}" >> "$GITHUB_OUTPUT"
+      - name: Check for an exact handoff cache hit
+        id: lookup
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          lookup-only: true
+      - uses: ./.github/actions/cache-toolchain
+        if: steps.lookup.outputs.cache-hit != 'true'
+        with:
+          cpu-isa: NEON
+      - name: Confirm the prepared toolchain is available for compile shards
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          lookup-only: true
+          fail-on-cache-miss: true
+
+  compile-shards:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Compile PR shard (NEON / ${{ matrix.shard.id }})
+    needs: toolchain
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      CPU_ISA: NEON
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - { id: cuda-0, kind: cuda, index: 0, count: 2 }
+          - { id: cuda-1, kind: cuda, index: 1, count: 2 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 2 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 2 }
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-shard-NEON-${{ matrix.shard.id }}
+      cancel-in-progress: true
+    steps:
+      - *checkout
+      - *prepare-vm
       - *buildx
-      - *toolchain
-      - name: Prepare ARM64 compiler cache identity
+      - *registry-login
+      - *cache-identity
+      - name: Restore the prepared toolchain
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          fail-on-cache-miss: true
+      - &verify-toolchain
+        name: Authenticate the restored OCI image before compiling
+        id: toolchain-verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/llaminar-toolchains"
+          python3 scripts/ci/toolchain_cache.py verify \
+            --root "$root" --cpu-isa "$CPU_ISA" --cache-hit true --github-output "$GITHUB_OUTPUT"
+          printf 'LLAMINAR_DOCKER_TOOLCHAIN_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - &ccache-identity
+        name: Prepare PR compiler cache identity
         id: ccache-key
         shell: bash
         env:
-          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
+          TOOLCHAIN_KEY: ${{ steps.toolchain-cache.outputs.key }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = aarch64
-          : "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}"
-          toolchain_digest=${TOOLCHAIN_CONTEXT##*@sha256:}
-          [[ "$toolchain_digest" =~ ^[0-9a-f]{64}$ ]]
-          {
-            echo "ccache-prefix=llaminar-ccache-v1-neon-$toolchain_digest-"
-            echo "source-tree=$(git rev-parse HEAD^{tree})"
-          } >> "$GITHUB_OUTPUT"
-      - name: Restore ARM64 compiler objects
+          source_tree=$(git rev-parse HEAD^{tree})
+          test -n "$TOOLCHAIN_KEY"
+          test -n "$source_tree"
+          printf 'pr-prefix=llaminar-pr-ccache-v1-%s-\nmaster-prefix=llaminar-ccache-v1-%s-\npath=%s/llaminar-%s-ccache\nsource-tree=%s\n' \
+            "$TOOLCHAIN_KEY" "$TOOLCHAIN_KEY" "$RUNNER_TEMP" "${CPU_ISA,,}" "$source_tree" >> "$GITHUB_OUTPUT"
+      - &restore-ccache
+        name: Restore compiler objects
         id: ccache
         uses: actions/cache/restore@v5
         with:
-          path: ${{ runner.temp }}/llaminar-neon-ccache
-          key: ${{ steps.ccache-key.outputs.ccache-prefix }}${{ steps.ccache-key.outputs.source-tree }}
-          restore-keys: ${{ steps.ccache-key.outputs.ccache-prefix }}
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+          restore-keys: |
+            ${{ steps.ccache-key.outputs.pr-prefix }}
+            ${{ steps.ccache-key.outputs.master-prefix }}
       - name: Seed the BuildKit compiler cache mount
         if: steps.ccache.outputs.cache-matched-key != ''
         continue-on-error: true
         shell: bash
-        run: bash scripts/ci/transfer_arm64_ccache.sh restore
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
       - name: Compile Integration+Release object shard and export ccache delta
         shell: bash
         env:
-          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
           SHARD_KIND: ${{ matrix.shard.kind }}
           SHARD_INDEX: ${{ matrix.shard.index }}
           SHARD_COUNT: ${{ matrix.shard.count }}
@@ -121,19 +187,17 @@ jobs:
         run: |
           set -euo pipefail
           exec python3 scripts/ci/run_compile_shard.py \
-            --cpu-isa NEON \
+            --cpu-isa "$CPU_ISA" \
             --platform linux/arm64 \
+            --cuda-archs 121 \
+            --enable-rocm OFF \
             --build-type Integration+Release \
             --cmake-targets v2_arm64_pr_gate \
-            --cuda-archs 121 \
-            --enable-cuda ON \
-            --enable-rocm OFF \
-            --build-jobs 2 \
-            --toolchain-context "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}" \
             --kind "$SHARD_KIND" \
             --shard-index "$SHARD_INDEX" \
             --shard-count "$SHARD_COUNT" \
             --source-tree "$SOURCE_TREE" \
+            --network host \
             --output "$RUNNER_TEMP/shard-export"
       - name: Upload compiled PR shard delta
         uses: actions/upload-artifact@v4
@@ -146,31 +210,103 @@ jobs:
           overwrite: true
           retention-days: 1
 
-  envelopes:
-    name: ARM64 register proof (${{ matrix.envelope.isa }} / ${{ matrix.envelope.configuration }})
-    if: ${{ !github.event.pull_request.draft }}
-    needs: toolchain
+  build-test-runner:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Build and stage PR test-runner (NEON)
+    needs: [toolchain, compile-shards]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        envelope:
-          - { id: dotprod-release, isa: NEON_DOTPROD, configuration: Release }
-          - { id: dotprod-integration, isa: NEON_DOTPROD, configuration: Integration }
-          - { id: i8mm-release, isa: NEON_I8MM, configuration: Release }
-          - { id: i8mm-integration, isa: NEON_I8MM, configuration: Integration }
+    timeout-minutes: 180
+    env:
+      CPU_ISA: NEON
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-stage-NEON
+      cancel-in-progress: true
     steps:
       - *checkout
+      - *prepare-vm
       - *buildx
-      - *toolchain
-      - uses: crazy-max/ghaction-github-runtime@v3
-      - name: Compile and verify the ${{ matrix.envelope.isa }} ${{ matrix.envelope.configuration }} register proof
+      - *registry-login
+      - *cache-identity
+      - name: Restore the prepared toolchain
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.toolchain-cache.outputs.key }}
+          path: ${{ steps.toolchain-cache.outputs.path }}
+          fail-on-cache-miss: true
+      - *verify-toolchain
+      - *ccache-identity
+      - *restore-ccache
+      - name: Download compiled PR shard deltas
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pr-shard-${{ github.run_id }}-${{ github.run_attempt }}-NEON-*
+          path: ${{ runner.temp }}/shard-deltas
+      - name: Merge PR shard compiler objects and guard receipts
         shell: bash
         env:
-          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
-          ENVELOPE_ISA: ${{ matrix.envelope.isa }}
-          ENVELOPE_CONFIGURATION: ${{ matrix.envelope.configuration }}
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+          SOURCE_TREE: ${{ steps.ccache-key.outputs.source-tree }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/merge_ccache_shards.py \
+            --shards-dir "$RUNNER_TEMP/shard-deltas" \
+            --ccache-dir "$CCACHE_PATH" \
+            --cpu-isa "$CPU_ISA" \
+            --source-tree "$SOURCE_TREE" \
+            --expected "cuda:2,cpp:2" \
+            --cleanup
+      - name: Seed the BuildKit compiler cache mount
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
+      - name: Build and stage the sealed PR test-runner image
+        id: stage-test-runner
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
+          LLAMINAR_DOCKER_CCACHE_MAXSIZE: 8G
+        run: |
+          set -euo pipefail
+          export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"
+          exec python3 scripts/ci/run_image_gate.py \
+            --stage-test-runner \
+            --cpu-isa "$CPU_ISA" \
+            --image "ghcr.io/${GITHUB_REPOSITORY,,}:pr-${PR_NUMBER}" \
+            --output "$RUNNER_TEMP/llaminar-pr-stage-$CPU_ISA"
+      - name: Export the BuildKit compiler cache mount
+        id: export-ccache
+        if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
+        run: bash scripts/ci/transfer_buildkit_ccache.sh save "$CCACHE_PATH"
+      - name: Save PR compiler objects
+        if: ${{ !cancelled() && steps.export-ccache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ steps.ccache-key.outputs.path }}
+          key: ${{ steps.ccache-key.outputs.pr-prefix }}${{ steps.ccache-key.outputs.source-tree }}
+      - name: Upload staged test-runner handoff receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-stage-${{ github.run_id }}-${{ github.run_attempt }}-NEON
+          path: ${{ runner.temp }}/llaminar-pr-stage-NEON/image-gate.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      - name: Compile and verify required ARM optional ISA envelopes
+        if: ${{ !cancelled() && steps.toolchain-verify.outcome == 'success' }}
+        shell: bash
+        env:
+          TOOLCHAIN_CONTEXT: ${{ steps.toolchain-verify.outputs.build_context }}
         run: |
           mkdir -p "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes"
           cat > "$RUNNER_TEMP/arm-envelope.Dockerfile" <<'EOF'
@@ -178,10 +314,8 @@ jobs:
           COPY . /envelope-source
           WORKDIR /envelope-source
           ARG ARM_ENVELOPE_MANIFEST_SHA256
-          ARG ENVELOPE_ISA
-          ARG ENVELOPE_CONFIGURATION
           # Export failed-attempt evidence too; the host enforces this exact status.
-          RUN python3 scripts/ci/arm_envelope_checks.py /envelope-source /evidence "$ENVELOPE_ISA" "$ENVELOPE_CONFIGURATION"; \
+          RUN python3 scripts/ci/arm_envelope_checks.py /envelope-source /evidence; \
               status=$?; printf '%s\n' "$status" > /evidence/exit-code
           FROM scratch AS evidence
           COPY --from=proofs /evidence/ /
@@ -204,194 +338,133 @@ jobs:
           docker buildx build --platform linux/arm64 --target evidence \
             --build-context "$TOOLCHAIN_CONTEXT" -f "$RUNNER_TEMP/arm-envelope.Dockerfile" \
             --build-arg "ARM_ENVELOPE_MANIFEST_SHA256=$manifest_sha" \
-            --build-arg "ENVELOPE_ISA=$ENVELOPE_ISA" --build-arg "ENVELOPE_CONFIGURATION=$ENVELOPE_CONFIGURATION" \
-            --cache-from type=gha,scope=llaminar-arm-envelope-proofs-${{ matrix.envelope.id }},version=2 \
-            --cache-to type=gha,scope=llaminar-arm-envelope-proofs-${{ matrix.envelope.id }},mode=max,version=2,ignore-error=true \
+            --cache-from type=gha,scope=llaminar-arm-envelope-proofs,version=2 \
+            --cache-to type=gha,scope=llaminar-arm-envelope-proofs,mode=max,version=2,ignore-error=true \
             --output "type=local,dest=$RUNNER_TEMP/llaminar-arm64-evidence/envelopes" \
             "$context" 2>&1 | tee "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes-build.log"
           git rev-parse HEAD HEAD^{tree} > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/source.txt"
           printf '%s\n' "$TOOLCHAIN_CONTEXT" > "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/toolchain.txt"
           read -r proof_status < "$RUNNER_TEMP/llaminar-arm64-evidence/envelopes/exit-code"
           [[ "$proof_status" == 0 ]]
-      - name: Retain the register proof evidence
+      - name: Retain test-runner build logs and register proof evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-arm64-envelope-${{ matrix.envelope.id }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/llaminar-arm64-evidence/
+          name: pr-${{ github.event.pull_request.number }}-build-NEON-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/llaminar-toolchains/*-toolchain.json
+            ${{ runner.temp }}/llaminar-pr-stage-NEON/image-gate.json
+            ${{ runner.temp }}/llaminar-pr-stage-NEON/*/build-*.log
+            ${{ runner.temp }}/llaminar-pr-stage-NEON/*/build-timeline.jsonl
+            ${{ runner.temp }}/llaminar-pr-stage-NEON/*/stage.log
+            ${{ runner.temp }}/llaminar-arm64-evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
+  host-shards:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    name: Unit + host shard (${{ matrix.shard }}/4, NEON)
+    needs: build-test-runner
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    concurrency:
+      group: llaminar-pr-${{ github.event.pull_request.number }}-neon-host-${{ matrix.shard }}
+      cancel-in-progress: true
+    steps:
+      - *checkout
+      - *prepare-vm
+      - *registry-login
+      - name: Download staged NEON test-runner receipt
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-stage-${{ github.run_id }}-${{ github.run_attempt }}-NEON
+          path: ${{ runner.temp }}/pr-stage-NEON
+      - name: Pull staged NEON image and run host shard ${{ matrix.shard }}/4
+        shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          staged_ref=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["variants"]["NEON"]["staged_ref"])' \
+            "$RUNNER_TEMP/pr-stage-NEON/image-gate.json")
+          test -n "$staged_ref"
+          exec python3 scripts/ci/run_image_gate.py \
+            --cpu-isa NEON \
+            --test-staged-image "$staged_ref" \
+            --pr-scope host \
+            --pr-gpus none \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count 4 \
+            --output "$RUNNER_TEMP/llaminar-pr-neon-shard-$SHARD_INDEX"
+      - name: Upload NEON host shard receipt and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-neon-host-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/llaminar-pr-neon-shard-${{ matrix.shard }}/image-gate.json
+            ${{ runner.temp }}/llaminar-pr-neon-shard-${{ matrix.shard }}/*/pr-tests.log
+            ${{ runner.temp }}/llaminar-pr-neon-shard-${{ matrix.shard }}/*/pr-tests.process.log
+            ${{ runner.temp }}/llaminar-pr-neon-shard-${{ matrix.shard }}/*/pr-tests/**
+          if-no-files-found: warn
+          overwrite: true
           retention-days: 30
 
   arm64:
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'master' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
     name: ARM64 build and Unit + host
-    # Runs after a failed fan-out too, so the required check reports failure rather than a skip.
-    if: ${{ !cancelled() && !github.event.pull_request.draft }}
-    needs: [toolchain, compile-shards, envelopes]
+    needs: [build-test-runner, host-shards]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 360
+    timeout-minutes: 15
     steps:
-      - name: Admit the parallel ARM64 compile shards and register proofs
-        shell: bash
-        env:
-          SHARDS: ${{ needs.compile-shards.result }}
-          ENVELOPES: ${{ needs.envelopes.result }}
-        run: |
-          # A failed or cancelled fan-out job fails this required check; never skip it.
-          test "$SHARDS" = success || { echo "::error::ARM64 compile shards: $SHARDS"; exit 1; }
-          test "$ENVELOPES" = success || { echo "::error::ARM64 optional ISA register proofs: $ENVELOPES"; exit 1; }
       - *checkout
-      - *buildx
-      - *toolchain
-      - name: Prepare the native image build
-        id: build
-        shell: bash
-        env:
-          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
-        run: |
-          test "$(uname -m)" = aarch64
-          : "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}"
-          mkdir -p "$RUNNER_TEMP/llaminar-arm64-evidence"
-          source_tree=$(git rev-parse HEAD^{tree})
-          toolchain_digest=${TOOLCHAIN_CONTEXT##*@sha256:}
-          [[ "$toolchain_digest" =~ ^[0-9a-f]{64}$ ]]
-          {
-            echo "ccache-prefix=llaminar-ccache-v1-neon-$toolchain_digest-"
-            echo "source-tree=$source_tree"
-            echo 'args<<BUILD_ARGS'
-            echo "LLAMINAR_TOOLCHAIN_CONTEXT=$TOOLCHAIN_CONTEXT"
-            echo "VCS_REF=$(git rev-parse HEAD)"
-            echo "LLAMINAR_SOURCE_TREE=$source_tree"
-            echo 'LLAMINAR_CPU_ISA=NEON'
-            echo 'LLAMINAR_ENABLE_CUDA=ON'
-            echo 'LLAMINAR_ENABLE_ROCM=OFF'
-            echo 'LLAMINAR_CUDA_ARCHS=121'
-            echo 'LLAMINAR_SKIP_INTEGRATION=0'
-            echo 'LLAMINAR_BUILD_MODEL_PARITY_MATRICES=OFF'
-            echo 'LLAMINAR_TEST_RUNNER_INVENTORY=arm64-pr'
-            echo "LLAMINAR_TEST_UID=$(id -u)"
-            echo "LLAMINAR_TEST_GID=$(id -g)"
-            echo BUILD_ARGS
-          } >> "$GITHUB_OUTPUT"
-      - name: Restore ARM64 compiler objects
-        id: ccache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/llaminar-neon-ccache
-          key: ${{ steps.build.outputs.ccache-prefix }}${{ steps.build.outputs.source-tree }}
-          restore-keys: ${{ steps.build.outputs.ccache-prefix }}
-      - name: Download compiled PR shard deltas
+      - name: Download NEON host shard 0 evidence
         uses: actions/download-artifact@v4
         with:
-          pattern: pr-shard-${{ github.run_id }}-${{ github.run_attempt }}-NEON-*
-          path: ${{ runner.temp }}/shard-deltas
-      - name: Merge PR shard compiler objects and guard receipts
+          name: pr-neon-host-shard-0-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-neon-shards/host-shard-0
+      - name: Download NEON host shard 1 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-neon-host-shard-1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-neon-shards/host-shard-1
+      - name: Download NEON host shard 2 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-neon-host-shard-2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-neon-shards/host-shard-2
+      - name: Download NEON host shard 3 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-neon-host-shard-3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-neon-shards/host-shard-3
+      - name: Verify complete disjoint NEON Unit + host receipts
         shell: bash
-        env:
-          SOURCE_TREE: ${{ steps.build.outputs.source-tree }}
         run: |
           set -euo pipefail
-          python3 scripts/ci/merge_ccache_shards.py \
-            --shards-dir "$RUNNER_TEMP/shard-deltas" \
-            --ccache-dir "$RUNNER_TEMP/llaminar-neon-ccache" \
+          exec python3 scripts/ci/run_image_gate.py \
             --cpu-isa NEON \
-            --source-tree "$SOURCE_TREE" \
-            --expected "cuda:2,cpp:2" \
-            --cleanup
-      - name: Seed the BuildKit compiler cache mount
-        continue-on-error: true
-        shell: bash
-        run: bash scripts/ci/transfer_arm64_ccache.sh restore
-      - uses: crazy-max/ghaction-github-runtime@v3
-      - name: Export original canonical Integration attempt evidence
-        id: integration-evidence
-        shell: bash
-        env:
-          BUILD_ARGS: ${{ steps.build.outputs.args }}
-          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/llaminar-arm64-evidence"
-          args=()
-          while IFS= read -r arg; do [[ -z "$arg" ]] || args+=(--build-arg "$arg"); done <<< "$BUILD_ARGS"
-          set -o pipefail
-          { docker buildx build "${args[@]}" --build-context "$TOOLCHAIN_CONTEXT" \
-            --platform linux/arm64 --progress rawjson --target arm64-build-evidence \
-            --output "type=local,dest=$RUNNER_TEMP/llaminar-arm64-evidence/canonical-integration" . \
-            2>&1 1>&3 | tee "$RUNNER_TEMP/llaminar-arm64-evidence/canonical-export.rawjson" >&2; } 3>&1
-          nonce=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["nonce"])' "$RUNNER_TEMP/llaminar-arm64-evidence/canonical-integration/status.json")
-          echo "nonce=$nonce" >> "$GITHUB_OUTPUT"
-          python3 scripts/ci/native_build_cache_receipt.py "$RUNNER_TEMP/llaminar-arm64-evidence/canonical-export.rawjson" "$RUNNER_TEMP/llaminar-arm64-evidence/canonical-integration/status.json" > "$RUNNER_TEMP/llaminar-arm64-evidence/export-cache.json"
-      - name: Build the sealed ARM64 test-runner
-        shell: bash
-        env:
-          BUILD_ARGS: ${{ steps.build.outputs.args }}
-          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
-          EXPECTED_NONCE: ${{ steps.integration-evidence.outputs.nonce }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/llaminar-arm64-evidence"
-          args=()
-          while IFS= read -r arg; do [[ -z "$arg" ]] || args+=(--build-arg "$arg"); done <<< "$BUILD_ARGS"
-          set -o pipefail
-          { docker buildx build "${args[@]}" --build-arg "LLAMINAR_EXPECTED_BUILD_NONCE=$EXPECTED_NONCE" \
-            --build-context "$TOOLCHAIN_CONTEXT" --platform linux/arm64 --progress rawjson \
-            --load --target test-runner --tag llaminar-arm64-test-runner:pr \
-            --cache-from type=gha,scope=llaminar-build-neon-pr,version=2 \
-            --cache-from type=registry,ref=${{ steps.toolchain.outputs.neon-registry-cache }} \
-            --cache-to type=gha,scope=llaminar-build-neon-pr,mode=max,version=2,ignore-error=true . \
-            2>&1 1>&3 | tee "$RUNNER_TEMP/llaminar-arm64-evidence/canonical-main.rawjson" >&2; } 3>&1 || build_status=$?
-          python3 scripts/ci/native_build_cache_receipt.py "$RUNNER_TEMP/llaminar-arm64-evidence/canonical-main.rawjson" "$RUNNER_TEMP/llaminar-arm64-evidence/canonical-integration/status.json" > "$RUNNER_TEMP/llaminar-arm64-evidence/main-cache.json" || provenance_status=$?
-          if [[ "${build_status:-0}" != 0 ]]; then exit "$build_status"; fi
-          exit "${provenance_status:-0}"
-      - name: Export the sibling Release runtime from the same builder
-        shell: bash
-        env:
-          BUILD_ARGS: ${{ steps.build.outputs.args }}
-          TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/llaminar-arm64-evidence"
-          args=()
-          while IFS= read -r arg; do
-            [[ -z "$arg" ]] || args+=(--build-arg "$arg")
-          done <<< "$BUILD_ARGS"
-          docker buildx build "${args[@]}" --build-context "${TOOLCHAIN_CONTEXT:?}" \
-            --platform linux/arm64 --progress plain --load --target runtime \
-            --tag llaminar-arm64-runtime:pr . 2>&1 \
-            | tee "$RUNNER_TEMP/llaminar-arm64-evidence/build-runtime.log"
-      - name: Smoke-test the ARM64 CUDA runtime
-        shell: bash
-        run: |
-          docker run --rm --entrypoint /usr/local/bin/llaminar2 \
-            llaminar-arm64-runtime:pr --help
-      - name: Run ARM64 Unit and host preflight
-        shell: bash
-        run: |
-          image="$(docker image inspect --format '{{.Id}}' llaminar-arm64-test-runner:pr)"
-          docker run --rm --user "$(id -u):$(id -g)" --ulimit core=0:0 \
-            --network host --ipc private --shm-size=1g \
-            --cap-add=SYS_NICE --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
-            --env LLAMINAR_FORCE_CPU_ONLY_STARTUP=1 \
-            --mount "type=bind,source=$RUNNER_TEMP/llaminar-arm64-evidence,target=/evidence" \
-            "$image" python3 scripts/ci/run_pr_tests.py --arm64 \
-              --build-dir build_v2_integration --installed-build-receipt /src/installed-tests.json \
-              --output /evidence/tests
-      - name: Export the BuildKit compiler cache mount
-        id: export-ccache
-        # Also after a failed build or test step: the compiled objects are still
-        # valid, and skipping the save leaves every later run on this cache prefix cold.
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.ccache.outputs.cache-hit != 'true' }}
-        continue-on-error: true
-        shell: bash
-        run: bash scripts/ci/transfer_arm64_ccache.sh save
-      - name: Save ARM64 compiler objects
-        if: ${{ !cancelled() && steps.export-ccache.outcome == 'success' }}
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ runner.temp }}/llaminar-neon-ccache
-          key: ${{ steps.build.outputs.ccache-prefix }}${{ steps.build.outputs.source-tree }}
-      - name: Retain ARM64 build and test evidence
+            --pr-gpus none \
+            --aggregate-pr-shards "$RUNNER_TEMP/pr-neon-shards" \
+            --expected-host-shards 4 \
+            --output "$RUNNER_TEMP/llaminar-pr-NEON-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      - name: Retain aggregated NEON PR evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: pr-${{ github.event.pull_request.number }}-NEON-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/llaminar-arm64-evidence/
-            ${{ runner.temp }}/llaminar-toolchains/neon-toolchain.json
+            ${{ runner.temp }}/llaminar-pr-NEON-${{ github.run_id }}-${{ github.run_attempt }}/image-gate.json
+            ${{ runner.temp }}/llaminar-pr-NEON-${{ github.run_id }}-${{ github.run_attempt }}/pr-validation.json
+          if-no-files-found: warn
           retention-days: 30
