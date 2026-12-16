@@ -88,19 +88,37 @@ def parse_formats(text: str) -> dict[str, dict]:
     return formats
 
 
+NEW_FORMAT_TAIL = "new"
+
+
+def develop_tail(keymap: dict, name: str) -> str:
+    """The develop key tail of candidate format `name`. A format the develop tree does not catalogue at all is a
+    new addition (NEW_FORMAT_TAIL): it had no develop path, so its candidate programs take the zero-K rule. Only a
+    genuinely new codebook qualifies; a catalogued codebook under another name is a changed identity."""
+    develop, after = keymap["trees"]["develop"], keymap["trees"]["candidate"]["formats"][name]
+    before = develop["formats"].get(name)
+    if before is None:
+        if any(other["codebook"] == after["codebook"] for other in develop["formats"].values()):
+            raise ValueError(f"format {name} is not catalogued by the develop tree but its codebook "
+                             f"{after['codebook']} is")
+        return NEW_FORMAT_TAIL
+    if (before["codebook"], before["superblock"]) != (after["codebook"], after["superblock"]):
+        raise ValueError(f"format {name} changed identity between the trees")
+    return tail_of(develop["dispatch"], before["encoding"], before["codebook"], before["asymmetric"])
+
+
 def derive_keys(keymap: dict) -> tuple[dict, dict]:
     """Per source format the develop and candidate key tails, and per candidate tile tail its formats and the
     develop tails those formats ran on - derived mechanically from the recorded per-tree encodings and the
-    transcribed dispatch rules. Non-tile tails (compact, coded:N) are kept per format but are no candidate key."""
+    transcribed dispatch rules. Non-tile tails (compact, coded:N, new) are kept per format but are no candidate
+    key. The candidate may add new formats (develop_tail()); it may not drop a develop format."""
     develop, candidate = keymap["trees"]["develop"], keymap["trees"]["candidate"]
-    if set(develop["formats"]) != set(candidate["formats"]):
+    if not set(develop["formats"]) <= set(candidate["formats"]):
         raise ValueError("the trees' format lists differ")
     formats, keys = {}, {}
     for name in sorted(candidate["formats"]):
-        before, after = develop["formats"][name], candidate["formats"][name]
-        if (before["codebook"], before["superblock"]) != (after["codebook"], after["superblock"]):
-            raise ValueError(f"format {name} changed identity between the trees")
-        old = tail_of(develop["dispatch"], before["encoding"], before["codebook"], before["asymmetric"])
+        after = candidate["formats"][name]
+        old = develop_tail(keymap, name)
         new = tail_of(candidate["dispatch"], after["encoding"], after["codebook"], after["asymmetric"])
         formats[name] = {"develop": old, "candidate": new}
         if TAIL.match(new):
@@ -132,12 +150,11 @@ def derive_compact(keymap: dict) -> dict:
     develop, candidate = keymap["trees"]["develop"], keymap["trees"]["candidate"]
     keys: dict[str, dict] = {}
     for name in sorted(candidate["formats"]):
-        before, after = develop["formats"][name], candidate["formats"][name]
+        after = candidate["formats"][name]
         new = tail_of(candidate["dispatch"], after["encoding"], after["codebook"], after["asymmetric"])
         if new != COMPACT_TAIL:
             continue
-        old = compact_tail(tail_of(develop["dispatch"], before["encoding"], before["codebook"], before["asymmetric"]),
-                           before["codebook"])
+        old = compact_tail(develop_tail(keymap, name), after["codebook"])
         entry = keys.setdefault(compact_tail(new, after["codebook"]), {"formats": [], "develop": []})
         entry["formats"].append(name)
         if old not in entry["develop"]:
