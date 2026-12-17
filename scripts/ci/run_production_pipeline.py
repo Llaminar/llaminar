@@ -392,26 +392,40 @@ def source_image_tag(source: dict, cpu_isa: str, role: ImageRole, *,
     return f"llaminar-ci:{source['tree'][:16]}-{cpu_isa.lower()}{suffix}-{role.value}"
 
 
-def oci_label_arguments() -> list[str]:
-    """Inject docker/metadata-action OCI labels into the buildx invocation.
+OCI_LABELS_ENV = "LLAMINAR_OCI_LABELS"
+OCI_LABEL_PREFIX = "org.opencontainers.image."
 
-    The workflow computes ``org.opencontainers.image.*`` labels from git
-    context via ``docker/metadata-action`` and exports them here as
-    newline-separated ``key=value`` pairs. Each becomes a buildx ``--label``
-    that overrides the Dockerfile's static ``LABEL`` for the same key, so the
-    published image carries the standard provenance labels the registry and
-    attestation tooling expect. ``org.llaminar.*`` labels are untouched and
-    still come from the Dockerfile build args, keeping image admission intact.
+
+def oci_label_arguments(source: dict) -> list[str]:
+    """Translate docker/metadata-action OCI labels into buildx ``--label`` flags.
+
+    The workflow computes standard ``org.opencontainers.image.*`` labels from
+    git context with ``docker/metadata-action`` and exports its ``labels``
+    output (newline-separated ``key=value``) in ``LLAMINAR_OCI_LABELS``. Each
+    becomes a buildx ``--label`` overriding the Dockerfile's static value.
+
+    Only standard OCI keys are admitted: ``org.llaminar.*`` labels are image
+    admission evidence and stay owned by the Dockerfile build arguments. A
+    revision label must name the admitted source revision; this is checked
+    before any build starts, rather than after hours of compilation in
+    ``require_image``. Empty metadata values (for example a repository without
+    a description) are skipped so they never erase a Dockerfile default.
     """
-    raw = os.environ.get("LLAMINAR_OCI_LABELS", "")
     arguments: list[str] = []
-    for line in raw.splitlines():
+    for line in os.environ.get(OCI_LABELS_ENV, "").splitlines():
         line = line.strip()
         if not line:
             continue
-        key, _, value = line.partition("=")
-        if not key or not value:
-            raise ValueError(f"LLAMINAR_OCI_LABELS requires key=value labels, got {line!r}")
+        key, separator, value = line.partition("=")
+        if not separator or not key.startswith(OCI_LABEL_PREFIX) \
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", key):
+            raise ValueError(f"{OCI_LABELS_ENV} admits only {OCI_LABEL_PREFIX}* key=value labels, "
+                             f"got {line!r}")
+        if not value:
+            continue
+        if key == OCI_LABEL_PREFIX + "revision" and value != source["revision"]:
+            raise ValueError(f"{OCI_LABELS_ENV} revision {value} is not the admitted source revision "
+                             f"{source['revision']}")
         arguments.extend(["--label", f"{key}={value}"])
     return arguments
 
@@ -436,6 +450,7 @@ def build(args, source: dict, directory: Path, *,
             or any(not isinstance(role, ImageRole) for role in roles)):
         raise ValueError("image build requires distinct typed image roles")
     toolchain_arguments = toolchain_cache.build_context_arguments(args.cpu_isa, source["tree"])
+    label_arguments = oci_label_arguments(source)
     context = directory / "source"
     if not context.exists():
         snapshot(source["tree"], context)
@@ -467,7 +482,7 @@ def build(args, source: dict, directory: Path, *,
                    "--build-arg", f"LLAMINAR_CPU_ISA={args.cpu_isa}",
                    *ccache_arguments,
                    *toolchain_arguments,
-                   *oci_label_arguments(),
+                   *label_arguments,
                    *persistent_build_cache_arguments(args.cpu_isa, role,
                                                      external_cache_owner), str(context)]
         started = time.monotonic()

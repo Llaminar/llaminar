@@ -250,15 +250,13 @@ jobs:
         env:
           CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
         run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
-      - name: Generate OCI tags and labels from git context
+      # Labels only: this per-ISA job stages by digest and must never write a
+      # public alias. The paired publisher in ci.yml owns metadata-action tags.
+      - name: Generate OCI labels from git context
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=ref,event=branch
-            type=sha,format=long
-            type=raw,value=latest,enable={{is_default_branch}}
           labels: |
             org.opencontainers.image.title=Llaminar
             org.opencontainers.image.description=Llaminar LLM inference runtime
@@ -271,7 +269,6 @@ jobs:
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: read-write
           LLAMINAR_DOCKER_CCACHE_MAXSIZE: 5G
           LLAMINAR_OCI_LABELS: ${{ steps.meta.outputs.labels }}
-          LLAMINAR_OCI_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
           export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"

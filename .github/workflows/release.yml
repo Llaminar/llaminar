@@ -102,14 +102,16 @@ jobs:
             sudo apt-get install --yes --no-install-recommends gh
           fi
           gh --version
-      - name: Generate OCI tags from git context
+      # `latest` names the newest certified release, never a master build. The
+      # release tag and source pins come from publish_master_release.py, which
+      # resolves the certified commit (github.sha may differ on dispatch).
+      - name: Generate OCI release aliases
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=sha,format=long
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest
       - name: Authenticate certification evidence and promote the exact runtime bytes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

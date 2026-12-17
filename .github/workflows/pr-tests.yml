@@ -298,12 +298,12 @@ jobs:
         run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
       - name: Generate OCI labels from git context
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
           labels: |
-            org.opencontainers.image.title=Llaminar
-            org.opencontainers.image.description=Llaminar LLM inference runtime
+            org.opencontainers.image.title=Llaminar test runner
+            org.opencontainers.image.description=Sealed Unit and ProductionTestPreflight runner
             org.opencontainers.image.licenses=AGPL-3.0-only
       - name: Build and stage the sealed PR test-runner image
         id: stage-test-runner

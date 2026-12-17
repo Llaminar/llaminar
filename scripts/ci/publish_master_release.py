@@ -166,6 +166,30 @@ def master_image_tags(repository: str, master_sha: str, tag: str,
             f"{image}:master{suffix}")
 
 
+def release_alias_tags(repository: str, extra_tags: list[str], isa: str) -> list[str]:
+    """Admit docker/metadata-action release aliases for one ISA.
+
+    Aliases are movable pointers (for example ``latest``) that name the
+    certified repository; the AVX2 sibling gets the same ``-avx2`` suffix as the
+    release, source-pinned and ``master`` tags. Source pins and the ``master``
+    grammar stay owned by ``master_image_tags`` and are rejected here.
+    """
+    if isa not in suite.ISAS:
+        raise ValueError("invalid release alias ISA")
+    image = f"ghcr.io/{repository.lower()}"
+    suffix = "-avx2" if isa == "AVX2" else ""
+    aliases = []
+    for reference in extra_tags:
+        prefix, _, tag = reference.rpartition(":")
+        if prefix != image or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,122}", tag):
+            raise ValueError(f"release alias {reference!r} is not a valid tag of {image}")
+        if tag == "master" or tag.startswith(("master-", "sha-")) or RELEASE_TAG.fullmatch(tag):
+            raise ValueError(f"release alias {reference!r} shadows a release or source-pinned tag")
+        if f"{reference}{suffix}" not in aliases:
+            aliases.append(f"{reference}{suffix}")
+    return aliases
+
+
 def commit_changes(previous_tag: str | None, master_sha: str) -> list[str]:
     """List every post-release commit subject; omit the unbounded first history."""
     if previous_tag is None:
@@ -308,9 +332,8 @@ def publish(repository: str, master_sha: str, tag: str, notes: Path,
         tagged, pinned, _ = master_image_tags(repository, master_sha, tag, isa)
         promote_tag(tagged, image, immutable=True)
         promote_tag(pinned, image, immutable=True)
-        if isa == "AVX512":
-            for extra in extra_tags or []:
-                promote_tag(extra, image, immutable=False)
+        for alias in release_alias_tags(repository, extra_tags or [], isa):
+            promote_tag(alias, image, immutable=False)
     subprocess.run(["gh", "release", "upload", tag, "--repo", repository,
                     "--clobber", *(str(asset) for asset in assets)], check=True)
     subprocess.run(["gh", "release", "edit", tag, "--repo", repository,
@@ -327,13 +350,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--plan-only", action="store_true",
                         help="validate and render without writing registry or GitHub release state")
     parser.add_argument("--extra-tags", action="append", dest="extra_tags", default=[],
-                        help="docker/metadata-action full reference to alias on the release "
-                             "(repeatable); promoted as mutable aliases on the default ISA")
+                        help="docker/metadata-action reference (e.g. ghcr.io/owner/repo:latest) "
+                             "promoted as a movable alias; AVX2 receives the -avx2 suffix")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository):
         parser.error("--repository requires OWNER/REPO")
     if not re.fullmatch(r"[0-9a-f]{40}", args.master_sha):
         parser.error("--master-sha requires a full Git SHA")
+    try:
+        for isa in suite.ISAS:
+            release_alias_tags(args.repository, args.extra_tags, isa)
+    except ValueError as error:
+        parser.error(str(error))
     args.output = args.output.resolve()
     if args.output.exists():
         raise ValueError("release output already exists; preserve evidence and choose a new path")
