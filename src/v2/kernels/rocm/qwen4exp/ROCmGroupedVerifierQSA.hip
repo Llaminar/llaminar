@@ -278,9 +278,9 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
         const int n_tot = bound.wq.n + (kv_stride << 1);
         if (bound.wq.n > 0 && kv_stride > 0 && n_tot <= 5120)
         {
-            const int g_q_est = (120 * bound.wq.n + (n_tot >> 1)) / n_tot;
-            const int g_kv = (120 - g_q_est) >> 1;
-            const int g_q = 120 - (g_kv << 1);
+            const int g_q_est = (112 * bound.wq.n + (n_tot >> 1)) / n_tot;
+            const int g_kv = (112 - g_q_est) >> 1;
+            const int g_q = 112 - (g_kv << 1);
             if (g_q > 0 && g_kv > 0 &&
                 ((bound.wq.n + g_q - 1) / g_q) <= 44 && ((kv_stride + g_kv - 1) / g_kv) <= 44)
             {
@@ -373,13 +373,19 @@ hipError_t prepareROCmGroupedVerifierQSAPre(
     }
 
     const unsigned cap_per_cu = uses_gen ? 4u : 1u;
-    const unsigned grid_blocks = std::max(1u, static_cast<unsigned>(cu_count) *
-                                              static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
+    const unsigned per_cu = std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu);
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+    // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with cross-CTA barriers.
+    const int usable_cus = (per_cu == 1u)
+        ? llaminar2::rocmSafe1WGPerCUPersistentCUs(arch_major, warp_size, cu_count)
+        : cu_count;
+    const unsigned grid_blocks = std::max(1u, static_cast<unsigned>(usable_cus) * per_cu);
     if (bound.mtp_mix.inline_embedding_peer_push_enabled)
     {
         const auto &pp = bound.mtp_mix.inline_embedding_peer_push;
         if (fn != detail::getDenseFAM1WithInputMixVerifierKernelFast(true) ||
-            grid_blocks != 60u || launch_threads != 1024 ||
+            grid_blocks != static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid) ||
+            launch_threads != 1024 ||
             bound.row_capacity != 1 || bound.live_rows != nullptr ||
             bound.hc.hidden != 2560 || bound.mtp_mix.embedding_in_out == nullptr ||
             pp.endpoints == nullptr || pp.abort == nullptr ||
@@ -517,15 +523,21 @@ hipError_t prepareROCmGroupedVerifierQSAPost(
     }
 
     const unsigned cap_per_cu = uses_gen ? 4u : 1u;
+    const unsigned per_cu = std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu);
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+    // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with cross-CTA barriers.
+    const int usable_cus = (per_cu == 1u)
+        ? llaminar2::rocmSafe1WGPerCUPersistentCUs(arch_major, warp_size, cu_count)
+        : cu_count;
     const unsigned grid_blocks = use_densefa_m1_post
-        ? 60u
-        : std::max(1u, static_cast<unsigned>(cu_count) *
-                       static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu)));
+        ? static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid)
+        : std::max(1u, static_cast<unsigned>(usable_cus) * per_cu);
     if (bound.inline_out_peer_push_enabled)
     {
         const auto &pp = bound.inline_out_peer_push;
         if (!use_densefa_m1_post || fn != detail::getDenseFAM1PostVerifierKernelFast() ||
-            grid_blocks != 60u || launch_threads != 1024 ||
+            grid_blocks != static_cast<unsigned>(llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid) ||
+            launch_threads != 1024 ||
             bound.row_capacity != 1 || bound.live_rows != nullptr ||
             bound.hidden != 2560 ||
             pp.endpoints == nullptr || pp.abort == nullptr ||

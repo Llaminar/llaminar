@@ -192,12 +192,11 @@ namespace llaminar2
             return shutdownAndReturn(1);
         }
 
-        // Determine max tokens: -1 means unlimited
-        int max_tokens = config.n_predict;
-        if (max_tokens < 0)
-        {
-            max_tokens = config.max_seq_len - token_count;
-        }
+        // Determine max tokens bounded by remaining context capacity (-1 means unlimited).
+        const int remaining_context = std::max(0, config.max_seq_len - token_count);
+        int max_tokens = (config.n_predict < 0)
+                             ? remaining_context
+                             : std::min(config.n_predict, remaining_context);
 
         LOG_INFO("Generating response (max " << max_tokens << " tokens)...");
         console_output::printPromptAndResponseHeader(config.prompt);
@@ -244,6 +243,10 @@ namespace llaminar2
                     stop_generation = true;
                     break;
                 }
+            }
+            if (result.reached_context_limit)
+            {
+                stop_generation = true;
             }
         }
 

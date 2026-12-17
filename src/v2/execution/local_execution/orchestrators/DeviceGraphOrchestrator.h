@@ -5809,6 +5809,20 @@ namespace llaminar2
                 retained_device_sources = {});
 
         /**
+         * @brief Publish durable GPU completion for an async prefix harvest.
+         *
+         * Prefix harvest runs logical-block export kernels and SDMA D2H/D2D
+         * copies on the explicit archive stream. Recording this event orders
+         * later non-blocking compute/sidecar streams and live-state writers
+         * after harvest reads without any host synchronization.
+         */
+        bool recordPrefixHarvestArchiveReady(
+            void *producer_stream,
+            const char *producer_name) const;
+
+        void clearPendingPrefixHarvestArchiveReady() const;
+
+        /**
          * @brief Join every published live-state event through one typed API.
          *
          * The caller supplies only its semantic timeline role. This method
@@ -10455,6 +10469,7 @@ namespace llaminar2
             accepted_spec_publication_ready_;
         mutable PendingLivePrefixCheckpointReadyState live_prefix_checkpoint_ready_;
         mutable PendingLivePrefixMutationReadyState live_prefix_mutation_ready_;
+        mutable PendingLivePrefixCheckpointReadyState prefix_harvest_archive_ready_;
         mutable std::vector<PendingPrefixPayloadUse>
             pending_prefix_payload_uses_;
         mutable PendingMTPPrefillTerminalArchiveReadyState

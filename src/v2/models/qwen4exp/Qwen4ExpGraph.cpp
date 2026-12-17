@@ -1264,6 +1264,7 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
             prior?prior->convolution():history.acceptedConvolution,qwen4ExpTrunkBinding(buffers_.layer_buffers)},storage,
         dependencies,early?early->frame.get():nullptr,residentEarly?residentEarly->frame.get():nullptr,
         pooledEarly?pooledEarly->frame.get():nullptr);
+#ifdef HAVE_ROCM
     if (!prior && !residentEarly && device.is_rocm() &&
         input.execution_phase == ForwardExecutionPhase::Prefill &&
         input.seq_len > 1 && input.batch_size == 1)
@@ -1279,6 +1280,7 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
         (void)reserve_rocm_ple_coresidency;
 #endif
     }
+#endif
     if(prior)
         return owner.appendVerifierPLERetain(graph,prefix,std::move(*prior),tokenRows,normalized,{terminal,prefix+"conv_norm"});
     return owner.appendAcceptedPLECommit(graph,prefix,0,rows,{rows.liveRows,rows.capacity},tokenRows,

@@ -1253,6 +1253,9 @@ namespace llaminar2
         append("live_prefix_mutation",
                live_prefix_mutation_ready_.event,
                live_prefix_mutation_ready_.valid);
+        append("prefix_harvest_archive",
+               prefix_harvest_archive_ready_.event,
+               prefix_harvest_archive_ready_.valid);
         append("mtp_prefill_terminal_archive",
                mtp_prefill_terminal_archive_ready_.event,
                mtp_prefill_terminal_archive_ready_.valid);

@@ -82,89 +82,162 @@ is_allowed_file()
 }
 
 # ==========================================================================
-# Pattern 1: CUDA kernel launch with only 3 args (no stream)
-#   Matches: <<<expr, expr, expr>>>  (exactly 2 commas inside <<<>>>)
-#   Good:    <<<expr, expr, expr, stream>>>  (3 commas = has stream)
+# Pattern 1: CUDA/HIP triple-chevron launch with < 4 args OR default stream
+#   Matches single- and multi-line launches (after stripping comments):
+#   Bad:  <<<grid, block, smem>>>
+#   Bad:  <<<grid, block, smem, 0>>>  /  nullptr / hipStreamDefault / cudaStreamDefault
+#   Good: <<<grid, block, smem, stream>>>
 # ==========================================================================
 check_cuda_launch_no_stream()
 {
     local file="$1"
-    # Find all <<<...>>> launches and filter to those with exactly 2 commas (no stream)
-    grep -n '<<<' "$file" 2>/dev/null | while IFS= read -r line; do
-        # Extract the content between <<< and >>>
-        launch_args=$(echo "$line" | sed -n 's/.*<<<\([^>]*\)>>>.*/\1/p')
-        if [[ -z "$launch_args" ]]; then
-            continue
-        fi
-        # Count commas — 2 commas = 3 args (grid, block, smem) = missing stream
-        comma_count=$(echo "$launch_args" | tr -cd ',' | wc -c)
-        if [[ "$comma_count" -lt 3 ]]; then
-            echo "$line"
-        fi
-    done
+    LC_ALL=C perl -0777 -e '
+        use strict;
+        use warnings;
+        my $file = shift @ARGV;
+        open my $fh, "<", $file or die "cannot open $file: $!";
+        local $/;
+        my $src = <$fh>;
+        close $fh;
+        $src =~ s{/\*.*?\*/}{ my $c = $&; $c =~ s/[^\n]/ /g; $c }gsex;
+        $src =~ s{//[^\n]*}{ }g;
+        my @lines = split(/\n/, $src, -1);
+        while ($src =~ /<<<(.*?)>>>/gs) {
+            my $pos = $-[0];
+            my $body = $1;
+            my $line_no = 1 + (() = substr($src, 0, $pos) =~ /\n/g);
+            my $dp = 0;
+            my @args = ();
+            my $cur = "";
+            for my $ch (split //, $body) {
+                if ($ch =~ /[\(\[\{]/) { $dp++; $cur .= $ch; }
+                elsif ($ch =~ /[\)\]\}]/) { $dp--; $cur .= $ch; }
+                elsif ($ch eq "," && $dp == 0) { push @args, $cur; $cur = ""; }
+                else { $cur .= $ch; }
+            }
+            push @args, $cur;
+            my $bad = 0;
+            if (scalar(@args) < 4) {
+                $bad = 1;
+            } else {
+                my $s = $args[3];
+                $s =~ s/^\s+|\s+$//g;
+                if ($s =~ /^(0|nullptr|NULL|hipStreamDefault|cudaStreamDefault|hipStreamLegacy|cudaStreamLegacy)$/) {
+                    $bad = 1;
+                }
+            }
+            if ($bad) {
+                my $snip = $lines[$line_no - 1] // "";
+                print "${line_no}:${snip}\n";
+            }
+        }
+    ' "$file"
 }
 
 # ==========================================================================
-# Pattern 2: hipLaunchKernelGGL with 0/nullptr as stream
+# Pattern 2: hipLaunchKernelGGL with 0/nullptr/default stream (single or multi-line)
 #   Format: hipLaunchKernelGGL(kernel, grid, block, smem, stream, ...)
-#   Bad:    hipLaunchKernelGGL(kernel, dim3(N), dim3(N), 0, 0, ...)
-#                                                           ^ stream = 0
-#
-#   Note: kernel arg may contain template commas like (kernel<64, TILE>).
-#   We handle this by matching the ", 0, 0," pattern (smem=0, stream=0)
-#   or by using perl to count balanced parens.
 # ==========================================================================
 check_hip_launch_default_stream()
 {
     local file="$1"
-    grep -n 'hipLaunchKernelGGL' "$file" 2>/dev/null | while IFS= read -r line; do
-        # Use perl to properly parse the 5th argument accounting for balanced parens
-        # hipLaunchKernelGGL(kernel, grid, block, smem, STREAM, ...)
-        stream_arg=$(echo "$line" | LC_ALL=C perl -ne '
-            if (/hipLaunchKernelGGL\s*\(/) {
-                my $rest = $'\'';  # after the match
-                $rest = substr($_, pos($_));
-                # Remove "hipLaunchKernelGGL(" prefix
-                $rest =~ s/^.*?hipLaunchKernelGGL\s*\(//;
-                # Parse args respecting balanced parens and angle brackets
-                my @args;
-                my $depth_p = 0; my $depth_a = 0;
-                my $current = "";
-                for my $ch (split //, $rest) {
-                    if ($ch eq "(" ) { $depth_p++; $current .= $ch; }
-                    elsif ($ch eq ")") {
-                        if ($depth_p == 0) { push @args, $current; last; }
-                        $depth_p--; $current .= $ch;
-                    }
-                    elsif ($ch eq "<") { $depth_a++; $current .= $ch; }
-                    elsif ($ch eq ">") { $depth_a--; $current .= $ch; }
-                    elsif ($ch eq "," && $depth_p == 0 && $depth_a == 0) {
-                        push @args, $current; $current = "";
-                    }
-                    else { $current .= $ch; }
+    LC_ALL=C perl -0777 -e '
+        use strict;
+        use warnings;
+        my $file = shift @ARGV;
+        open my $fh, "<", $file or die "cannot open $file: $!";
+        local $/;
+        my $src = <$fh>;
+        close $fh;
+        $src =~ s{/\*.*?\*/}{ my $c = $&; $c =~ s/[^\n]/ /g; $c }gsex;
+        $src =~ s{//[^\n]*}{ }g;
+        my @lines = split(/\n/, $src, -1);
+        while ($src =~ /\bhipLaunchKernelGGL\s*\(/g) {
+            my $match_start = $-[0];
+            my $idx = $+[0];
+            my $len = length($src);
+            my $dp = 1;
+            my $da = 0;
+            my @args = ();
+            my $cur = "";
+            while ($idx < $len && $dp > 0) {
+                my $ch = substr($src, $idx, 1);
+                if ($ch eq "(") { $dp++; $cur .= $ch; }
+                elsif ($ch eq ")") {
+                    $dp--;
+                    if ($dp == 0) { push @args, $cur; last; }
+                    $cur .= $ch;
                 }
-                # 5th arg (index 4) is the stream
-                if (scalar(@args) >= 5) {
-                    my $stream = $args[4];
-                    $stream =~ s/^\s+|\s+$//g;
-                    if ($stream eq "0" || $stream eq "nullptr" || $stream eq "NULL") {
-                        print "VIOLATION";
-                    }
+                elsif ($ch eq "<") { $da++; $cur .= $ch; }
+                elsif ($ch eq ">") { $da-- if $da > 0; $cur .= $ch; }
+                elsif ($ch eq "," && $dp == 1 && $da == 0) { push @args, $cur; $cur = ""; }
+                else { $cur .= $ch; }
+                $idx++;
+            }
+            if (scalar(@args) >= 5) {
+                my $stream = $args[4];
+                $stream =~ s/^\s+|\s+$//g;
+                if ($stream =~ /^(0|nullptr|NULL|hipStreamDefault|hipStreamLegacy)$/) {
+                    my $line_no = 1 + (() = substr($src, 0, $match_start) =~ /\n/g);
+                    my $snip = $lines[$line_no - 1] // "";
+                    print "${line_no}:${snip}\n";
                 }
             }
-        ')
-        if [[ "$stream_arg" == "VIOLATION" ]]; then
-            echo "$line"
-        fi
-    done
+        }
+    ' "$file"
 }
 
 # ==========================================================================
-# Pattern 3: Async API with nullptr/0 as stream
+# Pattern 3: Async API with nullptr/0/default stream (single or multi-line)
 #   hipMemcpyAsync(..., nullptr)  hipMemcpyAsync(..., 0)
-#   cudaMemcpyAsync(..., nullptr) cudaMemsetAsync(..., nullptr)
+#   cudaMemcpyAsync(..., nullptr) cudaMemsetAsync(..., cudaStreamDefault)
 # ==========================================================================
-pattern_async_nullptr='(hip|cuda)(Memcpy|Memset|Memcpy2D)Async\s*\([^;]*,\s*(nullptr|0)\s*\)'
+pattern_async_nullptr='(hip|cuda)(Memcpy|Memset|Memcpy2D|MemcpyPeer|MemcpyDtoH|MemcpyHtoD)Async\s*\('
+check_async_api_default_stream()
+{
+    local file="$1"
+    LC_ALL=C perl -0777 -e '
+        use strict;
+        use warnings;
+        my $file = shift @ARGV;
+        open my $fh, "<", $file or die "cannot open $file: $!";
+        local $/;
+        my $src = <$fh>;
+        close $fh;
+        $src =~ s{/\*.*?\*/}{ my $c = $&; $c =~ s/[^\n]/ /g; $c }gsex;
+        $src =~ s{//[^\n]*}{ }g;
+        my @lines = split(/\n/, $src, -1);
+        while ($src =~ /\b(hip|cuda)(Memcpy|Memset|Memcpy2D|MemcpyPeer|MemcpyDtoH|MemcpyHtoD)Async\s*\(/g) {
+            my $match_start = $-[0];
+            my $idx = $+[0];
+            my $len = length($src);
+            my $dp = 1;
+            my @args = ();
+            my $cur = "";
+            while ($idx < $len && $dp > 0) {
+                my $ch = substr($src, $idx, 1);
+                if ($ch eq "(") { $dp++; $cur .= $ch; }
+                elsif ($ch eq ")") {
+                    $dp--;
+                    if ($dp == 0) { push @args, $cur; last; }
+                    $cur .= $ch;
+                }
+                elsif ($ch eq "," && $dp == 1) { push @args, $cur; $cur = ""; }
+                else { $cur .= $ch; }
+                $idx++;
+            }
+            if (@args) {
+                my $stream = $args[-1];
+                $stream =~ s/^\s+|\s+$//g;
+                if ($stream =~ /^(0|nullptr|NULL|hipStreamDefault|cudaStreamDefault|hipStreamLegacy|cudaStreamLegacy)$/) {
+                    my $line_no = 1 + (() = substr($src, 0, $match_start) =~ /\n/g);
+                    my $snip = $lines[$line_no - 1] // "";
+                    print "${line_no}:${snip}\n";
+                }
+            }
+        }
+    ' "$file"
+}
 
 # ==========================================================================
 # Pattern 4: Default stream parameter in function signatures
@@ -347,7 +420,7 @@ for dir in "${scan_dirs[@]}"; do
     # files still execute the unchanged parsers and diagnostics below.
     # Physical-shard implementation bodies (*.cu.inc) are CUDA translation-unit
     # code included by the shard .cu files; they receive every CUDA rule.
-    mapfile -d '' source_files < <(find "$abs_dir" -type f \( -name '*.cu' -o -name '*.cu.inc' -o -name '*.hip' -o -name '*.cpp' -o -name '*.h' \) -print0)
+    mapfile -d '' source_files < <(find "$abs_dir" -type f \( -name '*.cu' -o -name '*.cu.inc' -o -name '*.cuh' -o -name '*.hip' -o -name '*.hip.inc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) -print0)
     (( ${#source_files[@]} )) || continue
     declare -A candidates=() cuda_candidates=() hip_candidates=()
     declare -A async_candidates=() default_candidates=() null_candidates=() override_candidates=()
@@ -375,26 +448,26 @@ for dir in "${scan_dirs[@]}"; do
 
         file_violations=""
 
-        # Check Pattern 1: CUDA 3-arg launch (CUDA sources and shard bodies)
-        if [[ ( "$file" == *.cu || "$file" == *.cu.inc ) && -n "${cuda_candidates[$file]:-}" ]]; then
+        # Check Pattern 1: CUDA/HIP triple-chevron launch missing stream or using default stream
+        if [[ ( "$file" == *.cu || "$file" == *.cu.inc || "$file" == *.cuh || "$file" == *.hip || "$file" == *.hip.inc ) && -n "${cuda_candidates[$file]:-}" ]]; then
             p1_hits=$(check_cuda_launch_no_stream "$file" || true)
             if [[ -n "$p1_hits" ]]; then
                 file_violations+="$p1_hits"$'\n'
             fi
         fi
 
-        # Check Pattern 2: hipLaunchKernelGGL with 0/nullptr stream
-        if [[ ( "$file" == *.hip || "$file" == *.cpp ) && -n "${hip_candidates[$file]:-}" ]]; then
+        # Check Pattern 2: hipLaunchKernelGGL with 0/nullptr/default stream
+        if [[ ( "$file" == *.hip || "$file" == *.hip.inc || "$file" == *.cuh || "$file" == *.cpp || "$file" == *.h ) && -n "${hip_candidates[$file]:-}" ]]; then
             p2_hits=$(check_hip_launch_default_stream "$file" || true)
             if [[ -n "$p2_hits" ]]; then
                 file_violations+="$p2_hits"$'\n'
             fi
         fi
 
-        # Check Pattern 3: Async API with nullptr/0
+        # Check Pattern 3: Async API with nullptr/0/default stream (single or multi-line)
         p3_hits=""
         if [[ -n "${async_candidates[$file]:-}" ]]; then
-            p3_hits=$(grep -n -E "$pattern_async_nullptr" "$file" 2>/dev/null || true)
+            p3_hits=$(check_async_api_default_stream "$file" || true)
         fi
         if [[ -n "$p3_hits" ]]; then
             file_violations+="$p3_hits"$'\n'

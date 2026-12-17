@@ -537,9 +537,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             }
         };
 
-        constexpr int kQuadCap = 240;
-        constexpr int kPairCap = 480;
-        constexpr int kTotalWaves = 960;
+        constexpr int kGrid = 56;
+        constexpr int kQuadCap = kGrid * 4;
+        constexpr int kPairCap = kGrid * 8;
+        constexpr int kTotalWaves = kGrid * 16;
         constexpr int kMaxFoldFloats = static_cast<int>((64000u - kIQReserve - 448u) / 4u);
         constexpr int kHybridMaxPairsPerCta =
             ((kMaxFoldRowsPair / kMultiRMax) < 6) ? (kMaxFoldRowsPair / kMultiRMax) : ((kMultiRMax == 4) ? 6 : 7);
@@ -547,9 +548,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                       "Compact16 Tier-3 Hybrid 2W-Heavy LDS rows must fit in kMaxFoldRowsPair");
         const int n_hyb_4w = (total_tiles > kQuadCap && total_tiles < kPairCap) ? (kPairCap - total_tiles) : 0;
         int n_hyb_2w = ((total_tiles > kPairCap) && (total_tiles < kTotalWaves))
-            ? (((kTotalWaves - total_tiles) < (60 * kHybridMaxPairsPerCta))
+            ? (((kTotalWaves - total_tiles) < (kGrid * kHybridMaxPairsPerCta))
                    ? (kTotalWaves - total_tiles)
-                   : (60 * kHybridMaxPairsPerCta))
+                   : (kGrid * kHybridMaxPairsPerCta))
             : 0;
         int tier = (total_tiles <= kQuadCap) ? 2
                  : ((n_hyb_4w > 0) ? 4
@@ -561,8 +562,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             {
                 const int q_idx = wlane >> 1;
                 const int half = wlane & 1;
-                const int q_bid = (q_idx & 1) ? (59 - bid) : bid;
-                const int q_tile = q_idx * 60 + q_bid;
+                const int q_bid = (q_idx & 1) ? ((kGrid - 1) - bid) : bid;
+                const int q_tile = q_idx * kGrid + q_bid;
                 int flt = 0;
                 if (q_tile < n_hyb_4w)
                 {
@@ -594,13 +595,13 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             const int n_grp = (tier == 2) ? 4 : 8;
             const int r_stride = (tier == 2) ? 832 : 576;
             const int lim_tiles = (tier == 3) ? n_hyb_2w : total_tiles;
-            const int last_g = (lim_tiles - 1) / 60;
+            const int last_g = (lim_tiles - 1) / kGrid;
             if (wave == 0 && wlane < n_grp)
             {
                 const int g_bid = (tier == 3)
-                    ? ((wlane & 1) ? (59 - bid) : bid)
-                    : ((wlane == last_g && (wlane & 1)) ? bid : ((wlane & 1) ? (59 - bid) : bid));
-                const int tile = wlane * 60 + g_bid;
+                    ? ((wlane & 1) ? ((kGrid - 1) - bid) : bid)
+                    : ((wlane == last_g && (wlane & 1)) ? bid : ((wlane & 1) ? ((kGrid - 1) - bid) : bid));
+                const int tile = wlane * kGrid + g_bid;
                 const int flt = (tile < lim_tiles) ? ((static_cast<int>(ec_r0rc[tile / 5]) & 15) * r_stride) : 0;
                 int inc = flt;
 #pragma unroll
@@ -618,7 +619,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 if (tier == 1)
                 {
                     tier = 3;
-                    n_hyb_2w = 60 * kHybridMaxPairsPerCta;
+                    n_hyb_2w = kGrid * kHybridMaxPairsPerCta;
                 }
                 else
                 {
@@ -638,8 +639,8 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         if (tier == 4)
         {
             const int q_idx = __builtin_amdgcn_readfirstlane(wave >> 2);
-            const int q_bid = (q_idx & 1) ? (59 - bid) : bid;
-            const int q_tile = q_idx * 60 + q_bid;
+            const int q_bid = (q_idx & 1) ? ((kGrid - 1) - bid) : bid;
+            const int q_tile = q_idx * kGrid + q_bid;
             is_split = true;
             if (q_tile < n_hyb_4w)
             {
@@ -664,7 +665,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         else if (tier == 3)
         {
             const int grp_id = __builtin_amdgcn_readfirstlane(wave >> 1);
-            const int gp_tile = grp_id * 60 + ((grp_id & 1) ? (59 - bid) : bid);
+            const int gp_tile = grp_id * kGrid + ((grp_id & 1) ? ((kGrid - 1) - bid) : bid);
             is_split = (gp_tile < n_hyb_2w);
             if (is_split)
             {
@@ -686,9 +687,9 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             is_split = (tier == 2 || tier == 1);
             const int grp_id = is_4w ? __builtin_amdgcn_readfirstlane(wave >> 2)
                                      : (is_split ? __builtin_amdgcn_readfirstlane(wave >> 1) : wave);
-            const int last_g = (total_tiles - 1) / 60;
-            const int g_bid = (grp_id == last_g && (grp_id & 1)) ? bid : ((grp_id & 1) ? (59 - bid) : bid);
-            rt_tile = grp_id * 60 + g_bid;
+            const int last_g = (total_tiles - 1) / kGrid;
+            const int g_bid = (grp_id == last_g && (grp_id & 1)) ? bid : ((grp_id & 1) ? ((kGrid - 1) - bid) : bid);
+            rt_tile = grp_id * kGrid + g_bid;
             if (rt_tile >= total_tiles) rt_tile = -1;
             n_parts_u = is_4w ? 4 : (is_split ? 8 : 16);
             row_stride_u = is_4w ? 832 : 576;
@@ -764,7 +765,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                       "Compact16 requires Scalar-K$-capable Routed GU codebook");
 
         using Inv = GroupedVerifierHCFFNInvocation;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         constexpr int kH = 2560;
         constexpr int kR = 320;
         constexpr int kE = 512;
@@ -832,14 +833,14 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
         {
             const int e_begin = __builtin_amdgcn_readfirstlane((bid * kE) / kGrid);
             const int e_end = __builtin_amdgcn_readfirstlane(((bid + 1) * kE) / kGrid);
-            const int nl = __builtin_amdgcn_readfirstlane(e_end - e_begin); // 8 or 9
+            const int nl = __builtin_amdgcn_readfirstlane(e_end - e_begin); // 9 or 10
             const float *mixed_base = fast_cb::uniformPtr(inv.hc.mixed_out);
             const auto *mixed_h2_u4 = reinterpret_cast<const uint4 *>(fast_cb::uniformPtr(sc.hc.mixedHalf2()));
             const auto *gate_base = fast_cb::uniformPtr(
                 static_cast<const std::uint32_t *>(inv.router_weights.floating_weights));
             auto *lds_h2 = reinterpret_cast<uint4 *>(shared.u.raw);
             auto *lds_w = reinterpret_cast<uint4 *>(shared.u.raw + 49152u);
-            float *lds_aux = reinterpret_cast<float *>(shared.u.raw + 58368u);
+            float *lds_aux = reinterpret_cast<float *>(shared.u.raw + 59392u);
 
             const int p_loc = wlane >> 3;
             const int r_loc = wlane & 7;
@@ -929,7 +930,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     w3 = fast_cb::loadBufSlc4(r_wbuf, wb + 384u);
                     w4 = fast_cb::loadBufSlc4(r_wbuf, wb + 512u);
                 }
-                else if (wave >= 9)
+                else if (wave >= 10)
                 {
                     if (bid < live && wave >= 12)
                     {
@@ -941,10 +942,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                     }
                     else
                     {
-                        const int tot_sw = live * 6 + (kGrid - live) * 14;
+                        const int tot_sw = live * 4 + (kGrid - live) * 12;
                         const int w_off = (bid < live)
-                            ? (bid * 3 + (wave - 9))
-                            : (live * 3 + (bid - live) * 7 + (wave - 9));
+                            ? (bid * 2 + (wave - 10))
+                            : (live * 2 + (bid - live) * 6 + (wave - 10));
                         const int sw_id = w_off * 2 + (wlane >> 5);
                         const int wl32 = wlane & 31;
                         const int total_h_blks = live * 80;
@@ -1385,7 +1386,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
             std::uint8_t *my_wave_lds = shared.u.raw + static_cast<std::size_t>(wave) * kP6WaveLdsBytes;
             const int sh_dn_rg = (live + kP6ShRMax - 1) / kP6ShRMax;
             const int sh_dn_tiles = 40 * sh_dn_rg; // 80 for Q8_0 live=16
-            const int wave_gid = (wave >> 2) * 240 + bid * 4 + (wave & 3);
+            const int wave_gid = (wave >> 2) * (kGrid * 4) + bid * 4 + (wave & 3);
 
             auto runShDnTile = [&](int tile) __attribute__((always_inline)) {
                 int lw = wlane;
