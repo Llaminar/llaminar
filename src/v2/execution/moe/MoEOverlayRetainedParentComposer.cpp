@@ -94,17 +94,40 @@ namespace llaminar2
                     }
                 }
             }
-            if (dynamic_cast<const
+            const auto stage_owned_role =
+                node->stage->stageOwnedActivationPacketRole();
+            const bool stage_owned_envelope =
+                heterogeneous_ticket_transaction || native_auxiliary;
+            if (stage_owned_role != IComputeStage::StageOwnedActivationPacketRole::None)
+            {
+                if (stage_owned_role == IComputeStage::StageOwnedActivationPacketRole::Dispatch ||
+                    stage_owned_role == IComputeStage::StageOwnedActivationPacketRole::DispatchAndReturn)
+                {
+                    ++stage_owned_dispatches;
+                }
+                if (stage_owned_role == IComputeStage::StageOwnedActivationPacketRole::Return ||
+                    stage_owned_role == IComputeStage::StageOwnedActivationPacketRole::DispatchAndReturn)
+                {
+                    ++stage_owned_returns;
+                }
+            }
+            else if (dynamic_cast<const
                     MoEOverlayActivationDispatchPackStage *>(
                     node->stage.get()))
             {
-                ++continuation_dispatches;
+                if (stage_owned_envelope)
+                    ++stage_owned_dispatches;
+                else
+                    ++continuation_dispatches;
             }
             else if (dynamic_cast<const
                          MoEOverlayActivationReturnConsumeStage *>(
                          node->stage.get()))
             {
-                ++continuation_returns;
+                if (stage_owned_envelope)
+                    ++stage_owned_returns;
+                else
+                    ++continuation_returns;
             }
             else if (dynamic_cast<const
                          MoEOverlayActivationDispatchConsumeStage *>(
@@ -117,18 +140,6 @@ namespace llaminar2
                          node->stage.get()))
             {
                 ++follower_returns;
-            }
-            else if (dynamic_cast<const
-                         MoEOverlayActivationDispatchPackBatchStage *>(
-                         node->stage.get()))
-            {
-                ++stage_owned_dispatches;
-            }
-            else if (dynamic_cast<const
-                         MoEOverlayActivationReturnConsumeBatchStage *>(
-                         node->stage.get()))
-            {
-                ++stage_owned_returns;
             }
 
             if (node->stage->type() ==

@@ -181,13 +181,9 @@ namespace llaminar2
         const bool mapped_cuda_retained_m1 = cuda_apportioned_retained_m1 || (config_.flash_next &&
             mapped_intermediate_shards && !mapped_shard_grouped && !mtp_sidecar_context &&
             forward_input_construction_ &&
-            ((device.is_cuda() && useQwen4ExpRetainedM1HCFFN(qfnCUDAMappedRetainedM1HCFFNCandidate(),
+            device.is_cuda() && useQwen4ExpRetainedM1HCFFN(qfnCUDAMappedRetainedM1HCFFNCandidate(),
                 forward_input_construction_->execution_phase, forward_input_construction_->execution_role,
-                total_tokens, batch_size)) ||
-             (device.is_rocm() && overlay_plan->usesGFX906MI50Kernels() &&
-                useQwen4ExpRetainedM1HCFFN(qfnROCmMappedRetainedM1HCFFNCandidate(),
-                forward_input_construction_->execution_phase, forward_input_construction_->execution_role,
-                total_tokens, batch_size))));
+                total_tokens, batch_size));
         const bool mapped_decode_shared_overlap = [&] {
             if (!config_.flash_next || !mapped_intermediate_shards || mapped_shard_grouped || mapped_cuda_retained_m1)
                 return false;

@@ -1260,6 +1260,28 @@ namespace llaminar2
         }
 
         /**
+         * @brief Stage-owned mapped activation packet role(s) carried by a stage or megakernel.
+         *
+         * Standalone batch packet stages and persistent megakernels that absorb mapped
+         * activation dispatch/return packets report their packet ownership through this
+         * typed contract so retained-parent protocol verification never relies on fragile
+         * concrete stage downcasts.
+         */
+        enum class StageOwnedActivationPacketRole : uint8_t
+        {
+            None = 0,
+            Dispatch = 1,
+            Return = 2,
+            DispatchAndReturn = 3,
+        };
+
+        /** @return Stage-owned mapped activation packet ownership for retained-parent discovery. */
+        virtual StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept
+        {
+            return StageOwnedActivationPacketRole::None;
+        }
+
+        /**
          * @brief Execution mode when a pure-CPU fast-decode loop holds a retained OpenMP team.
          *
          * - @c None: stage executes outside any executor-owned outer parallel region.
