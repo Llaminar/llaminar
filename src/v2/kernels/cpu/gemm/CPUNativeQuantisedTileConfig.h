@@ -594,8 +594,22 @@ namespace llaminar2::cpu::native_quantised
         CPUProjectionNumericalPolicy numerical_policy, int policy_n, int k,
         int workers, const CPUCacheGeometry &cache)
     {
+#if defined(__aarch64__)
+        // ARM's register-resident K trees (CPUProjectionScheduleABI::ARMRegisterK)
+        // never partition from cache geometry, which hosts may not report: the
+        // serial tree is the native NEON tile's own, one partition for
+        // BackendNative and the ordered expert partitions for GPUAlignedExpert
+        // (CPUNativeNEONProjectionTile::partitionsFor()).
+        (void)footprint, (void)policy_n, (void)workers, (void)cache;
+        if (k <= 0)
+            throw std::invalid_argument("CPU NativeQuantised serial tree requires a positive K");
+        NativeQuantisedTileConfig config{};
+        config.k_tiles = 1;
+        if (numerical_policy == CPUProjectionNumericalPolicy::BackendNative) return config;
+#else
         auto config = computeTileConfig(policy_n, k, 1, footprint, workers, cache);
         if (numerical_policy == CPUProjectionNumericalPolicy::BackendNative) return config;
+#endif
         if (numerical_policy != CPUProjectionNumericalPolicy::GPUAlignedExpert ||
             !MoEProjectionNumericalContract::ownsOrderedKPartitionTree(codebook))
             throw std::invalid_argument("CPU NativeQuantised projection has no certified arithmetic tree");
