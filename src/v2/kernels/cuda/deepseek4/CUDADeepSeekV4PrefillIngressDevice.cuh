@@ -36,6 +36,7 @@ namespace llaminar2::deepseek4::cuda::ingress
         wave::ResidentProjectionWave<2> query;
         HeadNormRopeArgs queryFinish, indexFinish;
         QueryFinishOwner queryOwner = QueryFinishOwner::FixedCTA;
+        IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact;
         wave::ResidentDenseK32Bank bank;
         IngressCompactStateBinding compressedAttention, compressedIndexer;
         IngressMember member = IngressMember::Original; ///< Exact cold-bound entry and selector geometry.
@@ -247,7 +248,7 @@ namespace llaminar2::deepseek4::cuda::ingress
                 counted_query::publishHead(a.queryFinish, task);
             // Index QAT owns disjoint heads; no scratch reuse edge from the
             // primary query warps, and compact state reads other projections.
-            counted_index_query::publish(a.indexFinish, indexHeads);
+            counted_index_query::publish(a.indexFinish, indexHeads, a.indexerArithmetic);
         }
         else
         {

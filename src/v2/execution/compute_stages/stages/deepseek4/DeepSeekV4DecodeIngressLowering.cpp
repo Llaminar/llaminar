@@ -409,6 +409,7 @@ namespace
             {
                 cuda::PrefillIngressBinding binding{p->rows, inv};
                 binding.queryArithmetic = p->queryArithmetic;
+                if (p->denseGrid && inv.indexer) binding.indexerArithmetic = p->denseGrid->indexerArithmetic();
                 if (const auto bytes = splitBankBytes())
                 {
                     split_ = workspace_->retainBuffer(kPrefillIngressSplitBank, 0u, bytes);

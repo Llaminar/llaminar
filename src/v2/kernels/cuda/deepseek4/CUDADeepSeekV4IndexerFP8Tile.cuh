@@ -14,47 +14,22 @@ __device__ __forceinline__ std::uint64_t descriptor(const void *p) {
     return (static_cast<std::uint64_t>(__cvta_generic_to_shared(p)) >> 4) |
         (std::uint64_t{64} << 32) | (std::uint64_t{1} << 62);
 }
-// One warp per packed key or query head. Keep scaling homogeneous over
-// all 128 elements so that the K32 issues share one FP32 accumulator.
-__device__ __forceinline__ float stageRow(const float (&x)[4], unsigned row,
-                                         unsigned lane, std::uint8_t *tile) {
-    float peak = fmaxf(fmaxf(fabsf(x[0]),fabsf(x[1])),fmaxf(fabsf(x[2]),fabsf(x[3])));
-    #pragma unroll
-    for (unsigned d=16; d; d>>=1)
-        peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,d));
-    const float bound=fmaxf(peak/448.f,0x1p-126f);
-    int exponent;
-    const float fraction=frexpf(bound,&exponent);
-    const float scale=ldexpf(1.f,exponent-(fraction==0.5f));
-    #pragma unroll
-    for (unsigned i=0;i<4;++i)
-        tile[swizzled(row,lane+32*i)]=__nv_cvt_float_to_fp8(x[i]/scale,__NV_SATFINITE,__NV_E4M3);
-    return scale;
-}
-
-__device__ __forceinline__ void stageKey(const std::uint8_t *packed, unsigned row,
-                                        unsigned lane, std::uint8_t *tile, float *scales) {
-    float x[4]{};
-    if (packed) {
-        constexpr unsigned table=0xc8643210u;
-        #pragma unroll
-        for (unsigned g=0;g<4;++g) {
-            const unsigned code=(packed[g*16+lane/2]>>(4*(lane&1)))&15;
-            const float magnitude=0.5f*float((table>>(4*(code&7)))&15);
-            x[g]=ldexpf(code&8 ? -magnitude : magnitude,int(packed[64+g])-127);
-        }
-    }
-    const float scale=stageRow(x,row,lane,tile);
-    if (!lane) scales[row]=scale;
-}
-
+/** @brief One warp rounds a Hadamard query directly to E4M3, sharing a
+ * full-range FP32 scale across the four K32 issues of the same head. */
 __device__ __forceinline__ void stageQueryHead(const float *query, float weight,
                                               unsigned head, unsigned lane,
                                               std::uint8_t *tile, float *weights) {
     float x[4];
     #pragma unroll
     for (unsigned g=0;g<4;++g) x[g]=query[g*32+lane];
-    const float scale=stageRow(x,head,lane,tile);
+    float peak = fmaxf(fmaxf(fabsf(x[0]),fabsf(x[1])),fmaxf(fabsf(x[2]),fabsf(x[3])));
+    #pragma unroll
+    for (unsigned d=16; d; d>>=1)
+        peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,d));
+    const float scale=fmaxf(peak/448.f,0x1p-126f);
+    #pragma unroll
+    for (unsigned i=0;i<4;++i)
+        tile[swizzled(head,lane+32*i)]=__nv_cvt_float_to_fp8(x[i]/scale,__NV_SATFINITE,__NV_E4M3);
     if (!lane) weights[head]=weight*scale;
 }
 

@@ -478,7 +478,8 @@ __global__ __launch_bounds__(Threads,1) void countedAttentionIngressHopperKernel
             for (auto task = first; task < rows * static_cast<unsigned>(a.queryFinish.heads);
                 task += gridDim.x * warps)
                 counted_query::publishHead512Rotary64(a.queryFinish, task);
-            counted_index_query::publish(a.indexFinish, rows * static_cast<unsigned>(a.indexFinish.heads));
+            counted_index_query::publish(a.indexFinish, rows * static_cast<unsigned>(a.indexFinish.heads),
+                a.indexerArithmetic);
         }
         else finishIngressQueryHeads(a, rows, head);
     }

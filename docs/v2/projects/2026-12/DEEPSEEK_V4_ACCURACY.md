@@ -8,10 +8,10 @@ Arithmetic members are described in [`DEEPSEEK_V4_PREFILL.md`](DEEPSEEK_V4_PREFI
 
 - **Release KLD panel:** DeepSeek-V4 is not yet a model of `scripts/ci/release_accuracy_panels.py` (it needs
   a model entry, a reference family and a native full-stage parity cell). No release certification exists.
-- **Paired frozen-history panel:** the Dec 17 compensated HC profile passed 47/47 CUDA TP2 checks against
-  the default control. This is not a two-topology gate: fast arithmetic rejects hosted CPU experts.
-- **Answer quality against vLLM:** the compensated profile missed the first blinded 32K answer threshold
-  (27/72 vs 31/72 and 29/72). The numerical diagnostics alone do not establish answer parity.
+- **Paired frozen-history panel:** both the Dec 17 automatic family and the prior compensated HC profile
+  passed 47/47 CUDA TP2 checks against `14befeff9`. Hosted CPU experts were not qualified.
+- **Answer quality against vLLM:** the automatic family missed the better pass by three answers on
+  each split. The prior compensated profile missed the original threshold (27/72 vs 31/72 and 29/72).
 
 ## Frozen-history paired panel
 
@@ -67,7 +67,7 @@ byte for byte from the raw banks. Single-threaded BLAS changes gated values by a
 
 ### Results
 
-Paired against the default arithmetic on TP2 (2 × H100 NVL):
+Historical profiles paired against the original arithmetic on TP2 (2 × H100 NVL):
 
 | Candidate | TP2 checks failed | Failing checks |
 |---|---:|---|
@@ -88,7 +88,27 @@ query on all topologies (91/94), shared on all topologies (93/94), shared Down (
 (91/94) failed. Earlier BF16 variants failed: single-term 85/94, three-term 88/94 (all failures on hosted
 rows), compensated K64 85/94.
 
-### Dec 17 supplementary TP2 diagnostics
+### Dec 17 automatic family: direct queries
+
+Release core `1bd314fd3ecd…`, no arithmetic overrides. Short prefill/decode KL 0.007176/0.008160.
+The two supplementary panels below each passed 30/30 TP2 checks. Competitive prefill/decode KL was
+1.38e−6/1.57e−6, top-5 overlap 0.867/0.900; long KL 1.05e−6/1.35e−6, top-5 overlap 0.867/0.867.
+All nine winners matched on each. Original/reset FP32 banks equaled the development arithmetic
+witness at 12,288 rows and also at 4,096 on short and long. These panels overlap; do not pool them.
+
+Direct queries scored 24/48 on development vs 23/48 before. Freeze before testing: selection digest
+`de09d83fea65…`. Same exact-answer rubric below, two vLLM passes, one native, no exclusions.
+Independent confirmation uses 24 new prompts per task. Do not combine the counts.
+
+| Split | Native | vLLM | Native wins/losses vs better pass | Paired 95% interval (pp) | Sign p |
+|---|---:|---:|---:|---:|---:|
+| Original | 28/72 | 31, 29 | 1/4 | −11.11 to +1.39 | 0.375 |
+| Confirmation | 65/144 | 68, 66 | 5/8 | −6.94 to +2.78 | 0.581 |
+
+Native counts in retrieval/two-hop/comparison/sum/code/filter order: 12/0/4/3/4/5 and 24/1/8/7/9/16.
+Length stops (native, vLLM 0, vLLM 1): 0/2/2 and 2/5/2. Neither result establishes parity.
+
+### Dec 17 supplementary TP2 diagnostics before direct queries
 
 Release candidate (core SHA-256 `df0162638480…`), compared to default arithmetic at `14befeff9`. The
 short panel above has no competitive top-512 selection. Two more panels exercise this regime, including

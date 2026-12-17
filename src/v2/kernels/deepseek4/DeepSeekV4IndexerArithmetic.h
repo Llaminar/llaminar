@@ -1,54 +1,55 @@
 #pragma once
 /** @file DeepSeekV4IndexerArithmetic.h
- * @brief Process-wide diagnostic shortlist arithmetic and its durable identity. */
-#include "config/DeepSeekV4FastArithmeticAdmission.h"
-#include <cstdint>
+ * @brief The counted Hopper TP query is rounded once, after Hadamard, in the FP8 scorer.
+ * Packed MXFP4 keys, decode and verifier arithmetic remain unchanged.
+ */
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 #include <stdexcept>
-#include <string_view>
 
 namespace llaminar2::deepseek4
 {
-    enum class IndexerArithmetic : unsigned { Exact, HopperE4M3 };
+    enum class IndexerArithmetic : unsigned { Exact = 0, HopperDirectQuery = 2 };
 
-    /** @brief Exact retains the published fingerprint; FP8 owns a versioned field. */
+    /** @brief Select the query producer and consumer together from the admitted family. */
+    constexpr IndexerArithmetic prefillIndexerArithmetic(CountedRoutedArithmetic family) noexcept
+    {
+        return requiresGroupedRoutedPrefillWorkspace(family) ? IndexerArithmetic::HopperDirectQuery
+                                                            : IndexerArithmetic::Exact;
+    }
+
+    /** @brief Direct Q cannot extend a prefix built using the old twice-rounded query. */
     template<class Fields>
     void appendIndexerArithmeticFingerprint(Fields &fields, IndexerArithmetic arithmetic)
     {
-        if (arithmetic == IndexerArithmetic::HopperE4M3)
-            fields.push_back({"deepseek4_prefill_indexer_arithmetic", "e4m3-wgmma-k128-v1"});
+        switch (arithmetic)
+        {
+        case IndexerArithmetic::Exact: return;
+        case IndexerArithmetic::HopperDirectQuery:
+            fields.push_back({"deepseek4_prefill_indexer_arithmetic", "e4m3-direct-query-k128-v1"});
+            return;
+        }
+        throw std::invalid_argument("invalid DeepSeek-V4 indexer prefix arithmetic");
     }
 
-    /** @brief Bind the non-exact scorer to the retained stage signature. */
+    /** @brief Authenticate both ends of the query graph edge. */
     constexpr std::uint64_t mixIndexerCaptureArithmetic(std::uint64_t signature, IndexerArithmetic mode)
     {
-        return mode == IndexerArithmetic::Exact ? signature
-            : (signature ^ 0x494e445850380001ull) * 1099511628211ull;
+        switch (mode)
+        {
+        case IndexerArithmetic::Exact: return signature;
+        case IndexerArithmetic::HopperDirectQuery: return (signature ^ 0x494e445850380002ull) * 1099511628211ull;
+        }
+        throw std::invalid_argument("invalid DeepSeek-V4 indexer capture arithmetic");
     }
 
-    /** @brief Resolve once, during cold startup; reject ambiguous values. */
-    inline IndexerArithmetic prefillIndexerArithmetic()
-    {
-        static const auto arithmetic = [] {
-            const auto value = startupFastArithmeticValue(FastArithmeticSwitch::Indexer);
-            if (value == "0") return IndexerArithmetic::Exact;
-            if (value != "1")
-                throw std::invalid_argument("LLAMINAR_DSV4_FP8_INDEXER must be 0 or 1");
-            return IndexerArithmetic::HopperE4M3;
-        }();
-        return arithmetic;
-    }
-
-    /** @brief Shared planner and graph admission for the counted ratio-four scorer.
-     * A metadata-only quote may defer device validation; it still has no extra arena bytes.
-     */
-    inline IndexerArithmetic resolveCountedIndexerArithmetic(bool countedSelected,
+    /** @brief Validate the sealed arithmetic, including during metadata-only workspace quotes. */
+    inline IndexerArithmetic resolveCountedIndexerArithmetic(IndexerArithmetic mode, bool countedSelected,
         bool hopperImage, bool hardwareKnown, int major, int minor)
     {
-        if (!countedSelected) return IndexerArithmetic::Exact;
-        const auto mode = prefillIndexerArithmetic();
-        if (mode == IndexerArithmetic::HopperE4M3 &&
-            (!hopperImage || (hardwareKnown && (major != 9 || minor != 0))))
-            throw std::invalid_argument("FP8 counted indexer requires a compiled SM90 Hopper entry");
+        if (mode == IndexerArithmetic::Exact) return mode;
+        if (mode != IndexerArithmetic::HopperDirectQuery || !countedSelected || !hopperImage ||
+            (hardwareKnown && (major != 9 || minor != 0)))
+            throw std::invalid_argument("DeepSeek-V4 direct FP8 indexer requires a counted SM90 Hopper TP entry");
         return mode;
     }
 }

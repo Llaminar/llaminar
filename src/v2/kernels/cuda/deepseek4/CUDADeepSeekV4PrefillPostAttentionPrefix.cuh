@@ -30,7 +30,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // field, enclosing packet and following `resident` argument keep
         // their exact offsets for the original verifier and decode work.
         CountedPostArithmetic arithmetic = CountedPostArithmetic::Original;
-        PrefillHCMixerArithmetic mixerArithmetic = PrefillHCMixerArithmetic::OrderedFP32;
         wave::ResidentDenseK32Bank mixBank;
         wave::ResidentProjectionWave<1u> ffnMix;
         HCReadArgs ffnRead;

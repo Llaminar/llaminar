@@ -51,12 +51,15 @@
 #include <tuple>
 #include <vector>
 
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+
 using namespace llaminar2::deepseek4;
 
 namespace llaminar2::test
 {
     struct QuantizedVerifierFormatCase;
-    cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream);
+    cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream,
+        deepseek4::IndexerArithmetic mode = deepseek4::IndexerArithmetic::Exact);
 }
 
 namespace
@@ -101,10 +104,6 @@ protected:
     /** @brief Routed MXFP4 replay shape; edgeExponents forces E8M0 bytes outside the exact power-of-two fold domain. */
     struct RoutedMXFP4Shape { int hidden, intermediate; bool edgeExponents = false; };
 
-#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
-    void replayGroupedRoutedSmallShape(CountedRoutedArithmetic routed,
-        PrefillHCMixerArithmetic mixer, bool sharedFP8);
-#endif
 
     enum class IndexerReplayGeometry { DeepGrid, Shape };
     void replayPartitionedIndexer(int context, int capacity, int deepRows, int idxWidth, int idxHeads,
@@ -218,9 +217,12 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
         values[7 * width] = qat::floatOf(0xff800000u);
         values[8 * width] = qat::floatOf(0x7fc00100u);
         DeviceBuffer<float> ref(input.size()), candidate(input.size());
+        for (const auto mode : {IndexerArithmetic::Exact, IndexerArithmetic::HopperDirectQuery})
         for (const int rotary : {0, 2, width / 2 + 2, width})
         {
-            SCOPED_TRACE(::testing::Message() << "width=" << width << " rope=" << rotary);
+            const bool direct = mode == IndexerArithmetic::HopperDirectQuery;
+            if (direct && width != 128) continue;
+            SCOPED_TRACE(::testing::Message() << "width=" << width << " rope=" << rotary << " direct=" << direct);
             const auto rope = rotary ? RopePolicy::make(rotary, 10000.0f, 4096, 8.0f, 32.0f, 1.0f) :
                 RopePolicy{.ropeDim = 0};
             HeadNormRopeArgs a{{rows, nullptr}, heads, width, false, 1.e-6f, nullptr, rope, rotary == width,
@@ -229,11 +231,18 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
             CUDA_OK(cudaGetDevice(&device));
             llaminar2::CUDAGraphCapture graph(stream_, device);
             ASSERT_TRUE(graph.beginCapture());
-            CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_));
+            CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_, mode));
             ASSERT_TRUE(graph.endCapture());
             ASSERT_TRUE(graph.instantiate());
             auto original = a;
             original.data = ref.data + 1;
+            if (direct)
+            {
+                // Independent direct-query reference: original CTA RoPE, then
+                // host Sylvester butterflies, without the FP4 projection cut.
+                original.quant = ActivationQuant::None;
+                std::fill_n(values + 3 * width, 6 * width, 0.125f); // finite head contract
+            }
             for (float guard : {-913.125f, 2039.5f})
             {
                 input.front() = input.back() = guard;
@@ -241,7 +250,9 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
                 upload(candidate, input);
                 gpu_->headNormRope(original, stream_);
                 ASSERT_TRUE(graph.launch());
-                const auto expected = download(ref);
+                auto expected = download(ref);
+                if (direct)
+                    for (int h = 0; h < rows * heads; ++h) qat::hadamard(expected.data() + 1 + h * width, width);
                 const auto actual = download(candidate);
                 ASSERT_EQ(qat::bitsOf(actual.front()), qat::bitsOf(guard));
                 ASSERT_EQ(qat::bitsOf(actual.back()), qat::bitsOf(guard));
@@ -836,7 +847,6 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PartitionedIndexerReplay.inc"
 #include "DeepSeekV4CountedSparseTileReplay.inc"
 #include "DeepSeekV4PrefillDecodedKVReplay.inc"
-#include "DeepSeekV4PrefillK64Replay.inc"
 #include "DeepSeekV4CountedImageAttentionReplay.inc"
 #include "DeepSeekV4PrefillOutputSplitReplay.inc"
 #include "DeepSeekV4PrefillIngressSplitReplay.inc"

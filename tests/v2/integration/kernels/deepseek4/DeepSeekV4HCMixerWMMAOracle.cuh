@@ -16,7 +16,6 @@ namespace llaminar2::deepseek4::cuda::post_attention::mixer_wmma_93a1de1db
      * BF16 conversion and the tensor accumulator are a separate numerical
      * policy. The residual still belongs to the original FP32 trunk bank.
      */
-    template<bool Compensated>
     __device__ __forceinline__ void project(const wave::ResidentProjectionWave<1u> &arg,
         unsigned rows, Tile *tiles, float *parts, cooperative_groups::grid_group grid)
     {
@@ -41,7 +40,7 @@ namespace llaminar2::deepseek4::cuda::post_attention::mixer_wmma_93a1de1db
             // Deliberately independent of the production register layout:
             // stage each product through WMMA, including both residual terms.
             for (unsigned base=part*kPart; base<(part+1u)*kPart; base+=16u)
-            for (unsigned term=0; term<(Compensated ? 3u : 1u); ++term)
+            for (unsigned term=0; term<3u; ++term)
             {
 #pragma unroll
                 for (unsigned item=2u*lane; item<32u*16u; item+=64u)

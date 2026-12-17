@@ -1,31 +1,28 @@
 #pragma once
 /** @file DeepSeekV4SharedFP8WeightRole.h
- * @brief Translate frozen weight identity into the diagnostic triplet's logical roles.
+ * @brief Translate frozen weight identity into the admitted Hopper triplet's logical roles.
  */
 #include "WeightIdentity.h"
-#include "config/DeepSeekV4FastArithmeticAdmission.h"
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4SharedArithmetic.h"
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #endif
 #include "kernels/deepseek4/DeepSeekV4SharedFP8Geometry.h"
 #include <optional>
-#include <cstdlib>
+#include <stdexcept>
 #include <string_view>
 #include "models/ModelCapabilities.h"
 
 namespace llaminar2::deepseek4 {
-/** @brief Private, process-fixed diagnostic opt-in, shared by planning and loading. */
-[[nodiscard]] inline bool sharedFP8DiagnosticRequested()
+/** @brief The physical weight encoding follows the original capacity decision,
+ * not a second choice based solely on the GPU that happens to load the tensor. */
+[[nodiscard]] inline SharedArithmetic resolveSharedArithmetic(DeviceId device, std::string_view architecture,
+    CountedRoutedArithmetic family)
 {
-    return startupFastArithmeticValue(FastArithmeticSwitch::Shared) == "1";
-}
-/** @brief Resolve the same participant policy for BOM, loading and execution. */
-[[nodiscard]] inline SharedArithmetic resolveSharedArithmetic(DeviceId device, std::string_view architecture)
-{
-    if (!device.is_cuda() || modelCapabilitiesOf(architecture).diagnostic_arithmetic != ModelDiagnosticArithmetic::DeepSeekV4 ||
-        !sharedFP8DiagnosticRequested())
-        return SharedArithmetic::Original;
+    if (family == CountedRoutedArithmetic::ExactQ8) return SharedArithmetic::Original;
+    if (family != CountedRoutedArithmetic::GroupedBF16 || !device.is_cuda() || architecture != kDeepSeekV4Architecture)
+        throw std::invalid_argument("DeepSeek-V4 grouped weight policy lost its admitted CUDA cohort");
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
     if (hardware.sm_major == 9 && hardware.sm_minor == 0)

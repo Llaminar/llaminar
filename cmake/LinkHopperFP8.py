@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep Hopper FP8 inputs out of the ordinary CUDA device link."""
+"""Keep the Hopper FP8 decode TU out of the ordinary CUDA device link."""
 import os
 from pathlib import Path
 import re
@@ -14,10 +14,10 @@ def main(args):
     cuda = Path(args[0]).resolve().parent
     index = args.index('-o') + 1
     output = Path(args[index]).resolve()
-    suffixes = ('CUDADeepSeekV4PrefillSharedFP8Hopper.cu.o', 'CUDADeepSeekV4DecodeSharedFP8Hopper.cu.o')
-    special = [x for x in args if x.endswith(suffixes)]
-    if len(special) != 2 or not all(sum(x.endswith(s) for x in special) == 1 for s in suffixes):
-        raise ValueError('expected one owner per Hopper FP8 entry TU')
+    # Prefill is part of the grouped post. Only decode has a separate RDC owner.
+    special = [x for x in args if x.endswith('CUDADeepSeekV4DecodeSharedFP8Hopper.cu.o')]
+    if len(special) != 1:
+        raise ValueError('expected one Hopper shared FP8 decode owner')
     with tempfile.TemporaryDirectory(prefix='.cuda-link-', dir=output.parent) as tmp:
         work = Path(tmp)
         fleet, hopper = work/'fleet.o', work/'hopper.o'

@@ -1458,7 +1458,7 @@ class ProductionParityCampaignTest(unittest.TestCase):
             (local_name, remote_name), requirements, observed)["selected"])
 
     def test_optional_local_ordinal_zero_requires_exact_isa(self):
-        name = "V2_Integration_CUDA_DeepSeekV4GroupedHCMixerReplay"
+        name = "V2_Integration_CUDA_DeepSeekV4GroupedCompensatedHCMixerReplay"
         labels = frozenset(("CUDA", "HardwareOptional", "Devices1", "LocalHostDevices",
                             "LocalHostOrdinal0", "NativeISA-sm_90"))
         def row(labels, ranks=None):

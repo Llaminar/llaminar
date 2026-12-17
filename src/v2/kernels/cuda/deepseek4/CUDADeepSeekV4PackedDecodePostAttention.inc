@@ -315,7 +315,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     {
         const auto &s = std::get<FloatingDecodeSharedExpertBinding>(*b.shared);
         requirePostSpan(s.output, width, "floating decode shared output");
-        if ((!s.diagnosticFP8 && (!deviceMoEWeightFormatIsFloating(s.format) || !s.gate.valid() || !s.up.valid() || !s.down.valid())) ||
+        if ((!s.preparedFP8 && (!deviceMoEWeightFormatIsFloating(s.format) || !s.gate.valid() || !s.up.valid() || !s.down.valid())) ||
             s.gate.k != width || s.up.k != width || s.gate.n != s.up.n || s.down.k != s.gate.n || s.down.n != width ||
             s.output.data() == b.routed.data() || s.output.data() == b.combined.data() || s.gateScratch.data() == s.upScratch.data())
             throw std::invalid_argument("DeepSeek-V4 floating decode shared expert requires one exact original triplet");
@@ -323,13 +323,13 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         requirePostSpan(s.upScratch, s.up.n, "floating decode shared up");
         sharedFloating = {s.gate, s.up, s.down, s.format, s.activation.operandLimit(),
             s.gateScratch.data(), s.upScratch.data(), s.output.data()};
-        if (s.diagnosticFP8)
+        if (s.preparedFP8)
         {
             using G = ::llaminar2::deepseek4::SharedFP8Geometry;
             using M = shared_fp8::ExactWeight::Matrix;
             if (!G::supports(width, s.gate.n))
                 throw std::invalid_argument("DeepSeek-V4 shared FP8 decode shape mismatch");
-            fp8Owner = s.diagnosticFP8;
+            fp8Owner = s.preparedFP8;
             const auto &p = fp8Owner->planes;
             sharedFP8 = {{p.gateUpCodes.data(), p.gateUpScales.data(), G::hidden, M::Gate},
                          {p.gateUpCodes.data(), p.gateUpScales.data(), G::hidden, M::Up},

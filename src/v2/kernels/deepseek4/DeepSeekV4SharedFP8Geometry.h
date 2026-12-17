@@ -1,6 +1,6 @@
 #pragma once
 /** @file DeepSeekV4SharedFP8Geometry.h
- * @brief Workspace and scale geometry of the Hopper shared-expert diagnostic.
+ * @brief Workspace and scale geometry of the Hopper FP8 shared expert.
  */
 #include <cstddef>
 #include <cstdint>

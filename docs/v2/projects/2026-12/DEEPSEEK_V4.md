@@ -53,7 +53,7 @@ Generic code reads these rules from one typed record, `src/v2/models/ModelCapabi
 (`modelCapabilitiesOf()`), never from the architecture name: attention-state owner, chat-template source,
 planning geometry, compute backends (the ROCm flag), pipeline support, the dense TP contract with FP32
 collectives, learned-MTP admission, DSpark pairing and the backends it is admitted on (none yet), the continuation backends with
-image prompts and the diagnostic arithmetic switches. The dense TP contract is backend-neutral: its FP32
+image prompts. The dense TP contract is backend-neutral: its FP32
 sums run on the participants' own collective (NCCL on CUDA, RCCL on ROCm). Enabling a backend for
 DeepSeek-V4 is a one-line flag change there once that backend is qualified (`compute.rocm` for the native
 ROCm lane, `prompt_images.rocm` for a ROCm vision tower, `dspark.*` after the main-GGUF DSpark redesign). Automatic
@@ -94,8 +94,11 @@ Official QAT (`inference/kernel.py`, `scale_fmt=ue8m0`) is implemented once for 
 
 - Window KV and main compressor output: nope channels pass through FP8 E4M3 in blocks of 64 with scale
   `2^ceil(log2(max(amax, 1e-4) · fl(1/448)))`; the RoPE channels are BF16.
-- Indexer query (after RoPE) and indexer compressor output: Hadamard (Sylvester order, scaled by d^-0.5),
+- Indexer compressor output and original-path queries (after RoPE): Hadamard (Sylvester order, scaled by d^-0.5),
   then FP4 E2M1 in blocks of 32 with scale `2^ceil(log2(max(amax, 6·2^-126) · fl(1/6)))`.
+  The [grouped Hopper TP prefill family](DEEPSEEK_V4_PREFILL.md#cohort-admission) instead rounds transient
+  queries directly from Hadamard to E4M3, with scale `max(peak/448, 2^-126)` per head. The packed key
+  format and decode contract do not change.
 - Rounding is round-to-nearest-even; the scale formulas match `fast_round_scale`.
 
 `HeadNormRope` applies the QAT as a post-operation, so `K_PROJ` holds exactly the stored window values.
@@ -111,15 +114,15 @@ Persistent banks are arena roots of packed records, laid out `[layer][sequence][
 | Indexer score scratch | FP32 | min(rows, 64 MiB / (4 · ctx/4)) | ≤ 64 MiB |
 
 Context-proportional state is 3,514 B/token (3.43 GiB at 1M context). vLLM uses 3.4–3.8 KB with an FP8 indexer;
-the MXFP4 indexer here is lossless under the FP4 QAT.
+the stored MXFP4 keys here are lossless under the FP4 QAT.
 
 Each chunk reads its own window keys and compressor projections from scratch; earlier positions come from the
 ring and state, which are overwritten only after their readers. Blocks that straddle chunks are therefore
-exact for any chunking. The banks are zeroed and published once at setup. Lightning-indexer per-32-block FP4
+exact for any chunking. The banks are zeroed and published once at setup. In the original indexer, per-32-block FP4
 dot products are exact in FP32 and heads accumulate with FMA in a fixed order, so CPU and CUDA scores are
 bit-identical; the CUDA QAT, Hadamard, record and score arithmetic uses explicit non-FTZ `.rn` operations
 (the TU builds with `--use_fast_math --ftz=true`), so subnormal results such as FP4 0.5 at the E8M0 floor
-match the CPU. Norm, RoPE and softmax arithmetic is not part of this byte contract. GPU indexer scoring runs
+match the CPU. Direct E4M3 query scoring, norm, RoPE and softmax are outside this byte contract. GPU indexer scoring runs
 in passes bounded by `kDeepSeekV4IndexerScoreBudgetBytes` (64 MiB) with an exact top-k (score descending,
 block id ascending). Decode rows use a split sparse-attention kernel (head groups × 4 key chunks plus a
 combine; only chunk 0 seeds the sink).

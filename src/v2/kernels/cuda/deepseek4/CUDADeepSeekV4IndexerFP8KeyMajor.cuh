@@ -2,7 +2,7 @@
 #include "CUDADeepSeekV4IndexerFP8Group.cuh"
 
 namespace llaminar2::deepseek4::cuda::indexer_fp8 {
-// Diagnostic key-major ownership: a CTA keeps a decoded key tile until
+// Long-pool key-major ownership: a CTA keeps a decoded key tile until
 // every causal query in the current bounded score pass has consumed it.
 // Three async query slots overlap 16-byte copies with WGMMA consumption.
 __device__ __forceinline__ void scoreKeyMajor(const float *query,

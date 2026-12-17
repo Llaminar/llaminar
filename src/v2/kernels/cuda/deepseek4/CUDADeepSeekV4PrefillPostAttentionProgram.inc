@@ -137,12 +137,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 grouped->activation.data() == grouped->middle.data() ||
                 reinterpret_cast<std::uintptr_t>(grouped->activation.data()) % kPrefillPostRoundedAlignment ||
                 reinterpret_cast<std::uintptr_t>(grouped->middle.data()) % kPrefillPostRoundedAlignment ||
-                !a.commit.shared || (!fp8 && (!a.shared.gateUp.fixedKDouble || !a.shared.down.fixedKDouble)) ||
+                !a.commit.shared || !fp8 ||
                 a.prefix.ffnMix.count != 1 || a.prefix.ffnMix.projections[0].kind != wave::ResidentProjectionEncoding::F32)
                 throw std::invalid_argument("DeepSeek-V4 Hopper grouped BF16 post requires the admitted H4096/F1024/top6 packed TP shard and exact workspace");
         }
-        else if (grouped)
-            throw std::invalid_argument("DeepSeek-V4 original post cannot borrow grouped BF16 workspace");
+        else if (grouped || fp8 || requiresGroupedRoutedPrefillWorkspace(arithmetic))
+            throw std::invalid_argument("DeepSeek-V4 grouped BF16 and shared FP8 require one admitted Hopper TP post");
         if (prefix.arithmetic == kCountedPostInlineArithmetic)
         {
             const auto need = countedPrefillPostRoundedBytes(capacity, width);
@@ -154,7 +154,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             throw std::invalid_argument("DeepSeek-V4 original post cannot borrow a rounded BF16 plane");
         const auto entry = [&]<bool FloatingRoutes>() -> const void * {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-            if (a16) return groupedBF16PostEntry();
+            if (a16) return groupedBF16SharedFP8PostEntry();
 #endif
             if constexpr (kDeepSeekV4HopperSplitCompiled)
                 if (prefix.arithmetic == kCountedPostInlineArithmetic)
@@ -199,7 +199,6 @@ namespace llaminar2::deepseek4::cuda::post_attention
             if (exact || hosted || floating || a.dsparkTape.bank || !a.commit.shared || fp8->output != a.commit.shared || fp8->input != prefix.ffnRead.output ||
                 hardware.sm_major != 9 || hardware.sm_minor != 0 || !rounded.data() || fp8->capacity != capacity)
                 throw std::invalid_argument("DeepSeek-V4 shared FP8 requires counted local Hopper prefill");
-            kernel = a16 ? groupedBF16SharedFP8PostEntry() : sharedFP8HopperEntry(onlyQ8);
 #else
             throw std::invalid_argument("DeepSeek-V4 shared FP8 Hopper entry was not built");
 #endif
@@ -746,7 +745,7 @@ namespace llaminar2::deepseek4::cuda
         }
 
         post::NativeDenseSharedPrefill shared{};
-        if (b.shared && !b.shared->diagnosticFP8)
+        if (b.shared && !b.shared->preparedFP8)
             shared = bindDenseSharedPrefill(device, *b.shared, rows, width, b.ffnRead.output,
                 b.combined.data(), b.routed.routed.data(),
                 !std::holds_alternative<ColocatedCPUPostAttention>(b.boundary));
@@ -816,15 +815,15 @@ namespace llaminar2::deepseek4::cuda
             return std::array<void *, 3>{p.gate.data(), p.up.data(), p.down.data()};
         }, projection);
         std::optional<shared_fp8::Wave> fp8;
-        if (b.shared && b.shared->diagnosticFP8)
+        if (b.shared && b.shared->preparedFP8)
         {
             using Geometry = ::llaminar2::deepseek4::SharedFP8Geometry;
             const auto *packed = std::get_if<PackedExpertPrefillBinding>(&b.routed.projection);
             if (!packed || !Geometry::supports(width, b.shared->gate.columns))
                 throw std::invalid_argument("DeepSeek-V4 shared FP8 requires compatible packed routed backing");
-            const auto &p = b.shared->diagnosticFP8->planes;
-            // Routed IMMA joins the same grid before shared publication; the
-            // terminal commit still reads compact routes and all original FP32 banks.
+            const auto &p = b.shared->preparedFP8->planes;
+            // The grouped post reuses the activation banks after shared publication;
+            // the terminal commit still reads compact routes and the original FP32 banks.
             const auto codesRange = hcInterval(hiddenCodes, Geometry::activationCodes(rows), 1u);
             const auto scalesRange = hcInterval(hiddenScales, Geometry::activationScaleWords(rows), sizeof(float));
             const auto checkAlias = [&](const void *ptr, std::size_t count, std::size_t size) {
@@ -849,7 +848,7 @@ namespace llaminar2::deepseek4::cuda
                 rows, b.ffnRead.output, b.shared->gate.output, b.shared->up.output, b.shared->down.output,
                 b.shared->activation.operandLimit());
         }
-        if (!exact && startupPrefillHCMixerArithmetic() != PrefillHCMixerArithmetic::OrderedFP32)
+        if (!exact && requiresGroupedRoutedPrefillWorkspace(b.routedArithmetic))
         {
             const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
             const auto &mix = prefix.ffnMix;
@@ -859,13 +858,10 @@ namespace llaminar2::deepseek4::cuda
                     mix.reduction, mix.projections[0].columns,
                     mix.count == 1 && !mix.packs && mix.projections[0].kind == post::wave::ResidentProjectionEncoding::F32,
                     aligned))
-                throw std::invalid_argument("DeepSeek-V4 diagnostic HC mixer requires the counted grouped-BF16 Hopper shared-FP8 post and its rounded bank");
-            const auto mixer = startupPrefillHCMixerArithmetic();
-            if (mixer == PrefillHCMixerArithmetic::HopperCompensatedBF16 &&
-                ((reinterpret_cast<std::uintptr_t>(mix.input) |
-                  reinterpret_cast<std::uintptr_t>(mix.projections[0].floating)) & (alignof(float2) - 1u)))
+                throw std::invalid_argument("DeepSeek-V4 compensated HC requires grouped BF16, shared FP8 and its rounded bank");
+            if ((reinterpret_cast<std::uintptr_t>(mix.input) |
+                 reinterpret_cast<std::uintptr_t>(mix.projections[0].floating)) & (alignof(float2) - 1u))
                 throw std::invalid_argument("DeepSeek-V4 compensated HC mixer requires float2-aligned FP32 operands");
-            prefix.mixerArithmetic = mixer;
         }
         auto program = post::sealNativePrefillPost(device, {b.rows, {
             .prefix = prefix,
@@ -879,7 +875,7 @@ namespace llaminar2::deepseek4::cuda
                 exact ? verifierShared.output : (b.shared ? b.shared->down.output : nullptr), b.combined.data(), b.terminal},
             .verifierShared = verifierShared, .dsparkTape = dsparkTape,
         }, ticket}, role, workspaceGeneration, reserve, exact, rounded, b.groupedBF16, b.routedArithmetic, std::move(fp8));
-        return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program), b.shared ? b.shared->diagnosticFP8 : nullptr}));
+        return PackedPrefillPostAttentionProgram(std::make_shared<const Impl>(Impl{std::move(program), b.shared ? b.shared->preparedFP8 : nullptr}));
     }
 
     void PackedPrefillPostAttentionProgram::record(void *stream, std::uint64_t workspaceGeneration) const

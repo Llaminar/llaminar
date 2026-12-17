@@ -984,6 +984,7 @@ namespace llaminar2
                 // Build unified WeightManagerConfig
                 WeightManagerConfig wm_config;
                 wm_config.tp_config = dense_tp_enabled ? tp_config : nullptr;
+                wm_config.deepseek_v4_family = config_.deepseek_v4_routed_prefill_arithmetic;
                 wm_config.sharding = SchemaFactoryRegistry::getWeightShardingConfig(model_ctx_->architecture());
                 if (routedOverlayUsesExpertIdApportionment(config_.moe_routed_expert_plan))
                 {

@@ -1899,34 +1899,20 @@ Without the option, an explicit environment bucket list remains authoritative.
 ExpertOverlay's separate `--moe-overlay-prefill-segment-rows` limit may further
 bound its chunk size; raise both limits to request larger overlay segments.
 
-**DeepSeek-V4 Hopper diagnostics (experimental, accuracy limits exceeded).**
-Leave these process-start switches unset for the default arithmetic, which is
-required for any topology with a CPU participant:
+**DeepSeek-V4 Hopper arithmetic.** No DeepSeek-specific arithmetic switches are
+needed. Before pricing weights and workspace, the planner checks the entire
+local tensor-parallel cohort, source encodings and shard geometry. Eligible
+Hopper shards use grouped BF16 routed prefill, a three-product compensated
+BF16 HC mixer and shared FP8 weights (also used in decode). The counted
+indexer rounds Hadamard queries directly to E4M3 with a per-head scale.
+Packed keys and decode indexer scoring are unchanged. Other placements,
+including CPU experts, retain their original-weight implementation.
 
-```sh
-export LLAMINAR_DSV4_FP8_INDEXER=1
-export LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=1
-export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16   # default exact-q8
-export LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=1
-```
-
-Run them with `--prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096`.
-The mixer requires grouped BF16 and shared FP8; shared FP8 also changes decode.
-For a separate three-product HC mixer diagnostic, set
-`LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=compensated` instead of `1`.
-It retains BF16 rounding residuals of the FP32 operands and has its own graph and prefix identity.
-Neither mixer is enabled by default.
-`LLAMINAR_DSV4_PREFILL_R4_K64=1` additionally selects K64 sparse attention on a
-fixed 4,096-row geometry (`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and the
-segment option, without the max-bucket option). Arithmetic choices participate
-in graph and prefix identity.
-
-On two H100 NVL with TP2, cold uncached 32K prefill took 4.372 s (median of
-five) with the four switches and about 7.2 s with the default arithmetic; the
-2.033 s target is vLLM's time on the same cards. The four-switch profile fails
-2 of 47 paired TP2 accuracy checks, so it is a diagnostic, not a certified
-mode. Details: `docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md` and
-`DEEPSEEK_V4_ACCURACY.md`.
+Graph capture and prefix identities distinguish the arithmetic families.
+See [prefill measurements](docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md)
+and [accuracy limits](docs/v2/projects/2026-12/DEEPSEEK_V4_ACCURACY.md).
+The Dec 17 switch-free build measured 3.913 s median cold 32K engine prefill
+on two H100 NVLs, but missed both blinded vLLM answer thresholds.
 
 Production GPU inference uses retained captured graphs, including compatible
 NCCL/RCCL collectives. Request reset publishes new execution state without

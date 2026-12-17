@@ -19,7 +19,7 @@ struct alignas(1024) ResidentBank {
 };
 
 /** @brief Convert a query into CTA scratch before replacing its F32 image.
- * Only the key-major measurement branch owns this destructive transition.
+ * Only key-major tiling owns this destructive transition.
  */
 __device__ __forceinline__ void prepareKeyMajorQuery(const IndexerTopKArgs &args,
     unsigned row, ResidentBank &bank)

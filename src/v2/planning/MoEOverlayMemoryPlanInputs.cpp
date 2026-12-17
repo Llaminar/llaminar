@@ -727,7 +727,6 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
             .max_gpu_memory_bytes = config.memoryLimitBytes(DeviceType::CUDA),
             .max_cpu_memory_bytes = config.memoryLimitBytes(DeviceType::CPU),
             .resident_graph_rows = resolveRetainedGraphRowCapacity(resident_prefill_rows, mtp),
-            .requested_routed_prefill_arithmetic = deepseek4::startupCountedRoutedArithmetic(),
             .activation_channel_row_capacity = std::max(decode_rows, segment_rows),
             .activation_graph_family_count = family_count,
             .activation_prefill_graph_rows = retained_buckets,

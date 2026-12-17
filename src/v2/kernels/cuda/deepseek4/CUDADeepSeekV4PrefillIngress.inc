@@ -243,6 +243,10 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         throw std::invalid_argument("DeepSeek-V4 counted prefill query requires the original FP32 RMS/RoPE role");
     if (extent.count && b.indexer && !counted_index_query::admits(b.indexer->queryFinish))
         throw std::invalid_argument("DeepSeek-V4 counted prefill index query requires the original packed FP4 head geometry");
+    if (inv.indexerArithmetic != IndexerArithmetic::Exact &&
+        (!extent.count || !b.indexer || b.indexer->queryFinish.headDim != 128 ||
+            b.indexer->queryFinish.heads != 64 || inv.indexerArithmetic != IndexerArithmetic::HopperDirectQuery))
+        throw std::invalid_argument("DeepSeek-V4 FP8 index query requires counted 64x128 heads and a matching scorer");
     PrefillIngressArgs a{.rows = inv.rows,
         .mix = {.input = b.read.trunk, .reduction = static_cast<unsigned>(b.read.hc * b.read.hidden)}, .read = b.read,
         .normalized = {.input = b.read.output, .reduction = static_cast<unsigned>(b.read.hidden)},
@@ -252,7 +256,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         // A standalone head operation defaults to one head. The absent
         // indexer is zero work, not a head with an unbound activation pointer.
         .indexFinish = {.heads = 0},
-        .queryOwner = extent.count ? QueryFinishOwner::CountedWarp : QueryFinishOwner::FixedCTA};
+        .queryOwner = extent.count ? QueryFinishOwner::CountedWarp : QueryFinishOwner::FixedCTA,
+        .indexerArithmetic = inv.indexerArithmetic};
     const auto bind = [&](auto &target, const DecodeProjectionOutput &p) {
         wave::bindResidentProjection(target, device, p.weights, p.output, p.columns, rows);
     };

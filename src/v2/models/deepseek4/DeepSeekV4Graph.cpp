@@ -28,7 +28,6 @@
  */
 #include "DeepSeekV4Graph.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
 #include "backends/cuda/CUDAHardwareMetadata.h"
@@ -80,11 +79,7 @@
 namespace llaminar2
 {
 DeepSeekV4Graph::DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPIContext> mpi)
-    : Qwen35MoEGraph(config, std::move(mpi)),
-      counted_sparse_layer_recipes_(deepseek4::countedSparseLayerRecipes(
-          config.deepseek_v4 && !config.deepseek_v4_verifier ? deepseek4::requestedCountedSparseRecipe() :
-              deepseek4::CountedSparseRecipe::Original, config.pp_layer_offset, config.n_layers,
-          [&](int layer) { return config.deepseek_v4->layer(layer).ratio; }))
+    : Qwen35MoEGraph(config, std::move(mpi))
 {
     if (!config_.deepseek_v4)
         throw std::invalid_argument("DeepSeek-V4 graph requires an authenticated deepseek4 GGUF configuration");
@@ -96,26 +91,6 @@ DeepSeekV4Graph::DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPI
     if (!config_.default_device.is_cuda()) config_.deepseek4_head_mix_arithmetic=PrefillProjectionArithmetic::Ordinary;
     else if (config_.deepseek4_head_mix_arithmetic==PrefillProjectionArithmetic::Ordinary)
         throw std::invalid_argument("DeepSeek-V4 CUDA graph lacks its original terminal HC arithmetic family");
-    if (!counted_sparse_layer_recipes_.empty())
-    {
-#ifdef HAVE_CUDA
-        bool admitted=deepseek4::kDeepSeekV4HopperSplitCompiled && config_.default_device.is_cuda() &&
-            hasDenseAttentionTP() && config_.pp_contexts.empty() && !deepseek4::graphAdmitsPromptImages(config_);
-        if (admitted)
-            for (unsigned rank=0; rank<config_.tp_config->worldSize(); ++rank)
-            {
-                const auto &shard=config_.tp_config->forRank(rank);
-                if (!shard.device.is_cuda() || shard.head_count!=32) { admitted=false; break; }
-                const auto &hw=cudaHardwareMetadata().at(shard.device.ordinal);
-                if (hw.sm_major!=9 || hw.sm_minor) { admitted=false; break; }
-            }
-        if (!admitted)
-#endif
-            throw std::invalid_argument("DeepSeek-V4 R4 K64 requires text-only homogeneous Hopper TP with 32 local heads");
-        if (std::ranges::find(counted_sparse_layer_recipes_, deepseek4::CountedSparseRecipe::HopperR4K64) ==
-            counted_sparse_layer_recipes_.end())
-            throw std::invalid_argument("DeepSeek-V4 R4 K64 requires at least one nonterminal R4 layer");
-    }
     if (const auto &verifier = config_.deepseek_v4_verifier)
     {
         if (!(config_.default_device.is_cpu() || config_.default_device.is_cuda()) || verifier->geometry().device != config_.default_device ||
@@ -723,11 +698,12 @@ void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMate
         // S3: the hook only gathers facts; the pure header function composes
         // the values (the same function the device-free tests call).
         const auto roster = deepSeekV4PrefillArithmeticRosterFacts();
-        appendDeepSeekV4HCMixerFingerprintField(material.runtime, deepseek4::startupPrefillHCMixerArithmetic());
+        const auto family = config_.deepseek_v4_verifier ? deepseek4::CountedRoutedArithmetic::ExactQ8 : countedRoutedArithmetic();
+        appendDeepSeekV4HCMixerFingerprintField(material.runtime, deepseek4::prefillHCMixerArithmetic(family));
         if (const auto values = deepseek4::deepSeekV4PrefillArithmeticFieldValues(roster))
             appendDeepSeekV4PrefillArithmeticFingerprintFields(material.runtime,
                 (*values)[0], (*values)[1], (*values)[2], deepseek4::deepSeekV4PrefillRouterArithmeticFieldValue(roster),
-                deepseek4::resolveSharedArithmetic(config_.default_device, "deepseek4"));
+                deepseek4::resolveSharedArithmetic(config_.default_device, "deepseek4", family));
         appendDeepSeekV4PrefillRoutedArithmeticFingerprintField(material.runtime, roster);
 #ifdef HAVE_CUDA
         const bool splitIngress = std::any_of(roster.begin(), roster.end(), [](const auto &f) {
@@ -751,9 +727,7 @@ void DeepSeekV4Graph::appendPrefixCacheFingerprintMaterial(PrefixFingerprintMate
             });
         }
         // Leave the published exact identity unchanged; never share FP8 prefixes with it.
-        deepseek4::appendIndexerArithmeticFingerprint(material.runtime, deepseek4::prefillIndexerArithmetic());
-        deepseek4::appendCountedSparseLayerRecipes(material.runtime, config_.pp_layer_offset,
-                                                  counted_sparse_layer_recipes_);
+        deepseek4::appendIndexerArithmeticFingerprint(material.runtime, deepseek4::prefillIndexerArithmetic(family));
         const auto qp = deepseek4::cuda::prefillDecodedKVArithmetic();
         if (qp == deepseek4::DecodedSparseQP::RoundedBF16)
         {
@@ -1032,50 +1006,18 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     auto prefill_rows = deepseek4::ExactPrefillIngressRows::from(
         forward_input_construction_, device, stage_rows, positions_data);
     using GridControl = deepseek4::cuda::DenseTPPrefillGridControl;
-    const auto sparseRecipe = counted_sparse_layer_recipes_.empty() ? deepseek4::CountedSparseRecipe::Original :
-        counted_sparse_layer_recipes_.at(layer_idx - config_.pp_layer_offset);
-    const bool requestedR4K64 = sparseRecipe == deepseek4::CountedSparseRecipe::HopperR4K64;
     const bool fusedWo = tp && prefill_rows && !workspace_declaration && !standaloneFrontier &&
-        (rows >= static_cast<int>(deepseek4::kSplitOutputRows / 2) || requestedR4K64) && deepseek4::kDeepSeekV4HopperSplitCompiled &&
+        rows >= static_cast<int>(deepseek4::kSplitOutputRows / 2) && deepseek4::kDeepSeekV4HopperSplitCompiled &&
         deepseek4::cuda::prefillDecodedKVArithmetic() == deepseek4::DecodedSparseQP::RoundedBF16 &&
         (policy.ratio == 0 || policy.ratio == 4 || policy.ratio == 128) && device.is_cuda() &&
         cudaHardwareMetadata().at(device.ordinal).sm_major == 9 && cudaHardwareMetadata().at(device.ordinal).sm_minor == 0 &&
         w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor &&
         deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
                                       deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput);
-    // A cached fast prefix may extend only through the same arithmetic on
-    // later chunks. The private recipe admits partial live rows within the
-    // fixed physical bucket, not an automatic exact R4 retry in another one.
-    if (!workspace_declaration && forward_input_construction_ &&
-        modelForwardInput().execution_phase==ForwardExecutionPhase::Prefill && requestedR4K64 &&
-        (!fusedWo || prefill_rows->rows.physicalRows()!=deepseek4::kR4K64PhysicalRows))
-    {
-        const auto physicalRows = prefill_rows ? prefill_rows->rows.physicalRows() : 0;
-        throw std::invalid_argument("DeepSeek-V4 R4 K64 prefix extension requires the same M4096 fused counted chunk: layer=" +
-            std::to_string(layer_idx) + " terminal_layer=" + std::to_string(terminal_layer) +
-            " physical_rows=" + std::to_string(physicalRows) + " counted_ingress=" +
-            std::to_string(prefill_rows.has_value()) + " local_tp=" + std::to_string(bool(tp)) +
-            " ratio=" + std::to_string(policy.ratio) + " stage_rows=" + std::to_string(rows) +
-            " standalone_frontier=" + std::to_string(standaloneFrontier) +
-            " paired_frontier=" + std::to_string(pairedFrontier) +
-            " hopper_split_compiled=" + std::to_string(deepseek4::kDeepSeekV4HopperSplitCompiled) +
-            " rounded_bf16=" + std::to_string(deepseek4::cuda::prefillDecodedKVArithmetic() ==
-                                             deepseek4::DecodedSparseQP::RoundedBF16) +
-            " hopper=" + std::to_string(device.is_cuda() && cudaHardwareMetadata().at(device.ordinal).sm_major == 9 &&
-                                        cudaHardwareMetadata().at(device.ordinal).sm_minor == 0) +
-            " split_weights=" + std::to_string(w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor &&
-                deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
-                                              deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput)) +
-            " fused_wo=" + std::to_string(fusedWo));
-    }
-    if (prefill_rows && !workspace_declaration)
-    {
-        prefill_rows->sparseRecipe = sparseRecipe;
-        prefill_rows->modelLayer = layer_idx;
-    }
     if (tp && prefill_rows)
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
-            policy.ratio == 4, fusedWo ? GridControl::WoCut::FusedSparse : GridControl::WoCut::ProjectionNode);
+            policy.ratio == 4, fusedWo ? GridControl::WoCut::FusedSparse : GridControl::WoCut::ProjectionNode,
+            countedRoutedArithmetic());
     // The same boundary policy is used by retained admission and the
     // prefix identity resolver. Decode, verifier and draft never enter here.
     if (prefill_rows)

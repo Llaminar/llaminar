@@ -1204,15 +1204,21 @@ namespace llaminar2
                 }
                 if(config.associated_host_memory)config.associated_host_memory=source->originalResource(DeviceId::cpu());
             }
-            // Resolve the opt-in once for the whole continuation cohort. Invalid
-            // placements must not silently execute a different arithmetic policy.
-            if (deepseek4::requiresGroupedRoutedPrefillWorkspace(input.requested_routed_prefill_arithmetic))
+            // Select one family for the entire cohort before pricing prepared weights
+            // and arena planes. CPU experts, other source encodings and different
+            // shard widths have their own original-weight execution contract.
+            if (profile.deepseek_v4 && rank_plan.usesLocalTP() && !rank_plan.usesLocalPP() &&
+                deepseek4::groupedRoutedModelGeometry(*profile.deepseek_v4) &&
+                // The local BOM alone cannot exclude a CPU expert on another rank.
+                std::all_of(overlay_plan.domains.begin(), overlay_plan.domains.end(), [](const auto &domain) {
+                    return std::all_of(domain.participants.begin(), domain.participants.end(),
+                        [](const auto &member) { return member.device_type == DeviceType::CUDA; });
+                }) &&
+                std::all_of(configs.begin(), configs.end(), [](const auto &cfg) { return cfg.device.is_cuda(); }) &&
+                std::all_of(rank_plan.local_tp_devices.begin(), rank_plan.local_tp_devices.end(),
+                    [](const auto &participant) { return participant.toLocalDeviceId().is_cuda(); }))
             {
-                if (!profile.deepseek_v4 || !rank_plan.usesLocalTP() || rank_plan.usesLocalPP() ||
-                    !std::all_of(rank_plan.local_tp_devices.begin(), rank_plan.local_tp_devices.end(),
-                        [](const auto &participant) { return participant.toLocalDeviceId().is_cuda(); }))
-                    throw std::invalid_argument("Grouped routed prefill requires a homogeneous local Hopper TP cohort");
-                const auto &m = *profile.deepseek_v4;
+                constexpr auto grouped = deepseek4::CountedRoutedArithmetic::GroupedBF16;
                 const auto nativeShard = [](const DevicePlanConfig &config) {
                     return config.routed_projection_workspace ==
                         RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
@@ -1237,22 +1243,22 @@ namespace llaminar2
                     return deepseek4::hasGroupedRoutedPost(deepseek4::deepSeekV4CountedRoutedPost({.cuda = true,
                         .sm_major = observed->compute_capability_major, .sm_minor = observed->compute_capability_minor,
                         .boundary = deepseek4::PostAttentionBoundary::LocalIntermediateShard,
-                        .routed_arithmetic = input.requested_routed_prefill_arithmetic}));
+                        .routed_arithmetic = grouped}));
                 };
-                const bool admitted = m.hidden == 4096 && m.experts == 256 && m.experts_used == 6 &&
-                    static_cast<std::size_t>(std::count_if(configs.begin(), configs.end(), nativeShard)) ==
-                        rank_plan.local_tp_devices.size() && sourceEncodings() &&
+                const auto nativeCount = static_cast<std::size_t>(std::count_if(configs.begin(), configs.end(), nativeShard));
+                const bool admitted = nativeCount == rank_plan.local_tp_devices.size() && sourceEncodings() &&
                     std::all_of(configs.begin(), configs.end(), [&](const auto &cfg) {
-                        return !nativeShard(cfg) || (supportsGrouped(cfg) && MoEIntermediateShardArenaGeometry::resolve(profile,
+                        if (!nativeShard(cfg)) return true;
+                        if (!supportsGrouped(cfg)) return false;
+                        const auto shard = MoEIntermediateShardArenaGeometry::resolve(profile,
                             cfg.total_shards, cfg.shard_index, cfg.tensor_parallel_assignment, cfg.first_layer,
                             cfg.last_layer < 0 ? profile.mainLayerCount() - 1 : std::min(cfg.last_layer, profile.mainLayerCount() - 1),
-                            cfg.gpu_expert_intermediate_tiling, cfg.mtp_shifted_kv_head_layout).routedIntermediate() == 1024);
+                            cfg.gpu_expert_intermediate_tiling, cfg.mtp_shifted_kv_head_layout);
+                        return shard.routedIntermediate() == 1024 && shard.sharedIntermediate() == 1024;
                     });
-                if (!admitted)
-                    throw std::invalid_argument("Grouped routed prefill requires the compiled Hopper MXFP4 4096x1024 intermediate shard");
-                for (auto &cfg : configs)
-                    if (nativeShard(cfg))
-                        cfg.deepseek_v4_resolved_routed_prefill_arithmetic = input.requested_routed_prefill_arithmetic;
+                if (admitted)
+                    for (auto &cfg : configs)
+                        if (nativeShard(cfg)) cfg.deepseek_v4_resolved_routed_prefill_arithmetic = grouped;
             }
             return {.device_inputs = std::move(configs), .resource_devices = std::move(resource_devices),
                 .endpoint_devices = std::move(endpoint_devices), .activation_channel_plan = std::move(activation_channel_plan),

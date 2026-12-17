@@ -12,6 +12,7 @@
 #include "config/TensorParallelConfig.h"
 #include "config/GDNProjectionArithmeticPolicy.h"
 #include "config/MoERouterArithmeticPolicy.h"
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -32,6 +33,7 @@ namespace llaminar2
         std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
         GDNProjectionArithmetic gdn_projection_arithmetic;
         MoERouterArithmetic moe_router_arithmetic;
+        deepseek4::CountedRoutedArithmetic deepseek_v4_family = deepseek4::kDefaultCountedRoutedArithmetic;
         /** @return Current original arithmetic selectors, captured once per quote boundary. */
         static PlanningWeightSourcePolicy current();
         bool operator==(const PlanningWeightSourcePolicy &) const = default;

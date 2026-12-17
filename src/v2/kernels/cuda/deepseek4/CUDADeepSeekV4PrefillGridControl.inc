@@ -145,7 +145,7 @@ struct DenseTPPrefillGridControl::Impl
     std::shared_ptr<const PackedPrefillPostAttentionProgram::Impl> post;
     void *stream = nullptr;
     std::uint64_t generation = 0;
-    IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact;
+    CountedRoutedArithmetic family;
 
     template<class P>
     void attach(std::shared_ptr<const P> &slot, const std::shared_ptr<const P> &bound,
@@ -161,21 +161,27 @@ struct DenseTPPrefillGridControl::Impl
 };
 
 DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows,
-    const std::int32_t *positions, bool selected, WoCut wo)
+    const std::int32_t *positions, bool selected, WoCut wo, CountedRoutedArithmetic family)
     : impl_(std::make_unique<Impl>(Impl{.device = device, .rows = rows.captureIdentity(), .positions = positions,
           .selected = selected, .wo = wo, .group = std::make_shared<const CUDASharedDeferredKernelGroup>(
               CUDASharedDeferredKernelGroup{3u + static_cast<unsigned>(selected) + static_cast<unsigned>(wo == WoCut::ProjectionNode)})}))
 {
     if (!device.is_cuda() || !rows.countOwner() || !positions)
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster requires its original CUDA chunk publication");
-    if (selected) impl_->indexerArithmetic = prefillIndexerArithmetic();
+    impl_->family = family;
+}
+
+IndexerArithmetic DenseTPPrefillGridControl::indexerArithmetic() const noexcept
+{
+    return impl_->selected ? prefillIndexerArithmetic(impl_->family) : IndexerArithmetic::Exact;
 }
 DenseTPPrefillGridControl::~DenseTPPrefillGridControl() = default;
 
 void DenseTPPrefillGridControl::bind(const PrefillIngressProgram &p, void *stream, std::uint64_t generation)
 {
     if (!p.impl_ || p.impl_->native.device() != impl_->device || p.impl_->native.generation() != generation ||
-        p.impl_->arguments.queryFinish.positions != impl_->positions)
+        p.impl_->arguments.queryFinish.positions != impl_->positions ||
+        p.impl_->arguments.indexerArithmetic != indexerArithmetic())
         throw std::invalid_argument("DeepSeek-V4 grid roster lost its original prefill ingress");
     impl_->attach(impl_->ingress, p.impl_, p.impl_->arguments.rows, stream, generation);
 }
@@ -188,7 +194,7 @@ void DenseTPPrefillGridControl::bind(const NativeAttentionProgram &p, void *stre
         p.impl_->fusedWo.has_value() != (impl_->wo == WoCut::FusedSparse) ||
         p.impl_->indexed.has_value() != impl_->selected || p.impl_->cooperative.has_value() != impl_->selected ||
         (impl_->selected && (p.impl_->cooperative->device() != impl_->device ||
-            p.impl_->indexed->arithmetic != impl_->indexerArithmetic)))
+            p.impl_->indexed->arithmetic != indexerArithmetic())))
         throw std::invalid_argument("DeepSeek-V4 grid roster lost its original sparse/shortlist program");
     impl_->attach(impl_->attention, p.impl_, p.impl_->rows.rows, stream, generation);
 }
@@ -205,6 +211,7 @@ void DenseTPPrefillGridControl::bind(const PackedPrefillPostAttentionProgram &p,
 {
     if (!p.impl_ || p.impl_->program.admission.device() != impl_->device ||
         p.impl_->program.admission.generation() != generation || p.impl_->program.selectorThreads != 1u ||
+        hasGroupedRoutedPost(p.impl_->program.routedPost) != requiresGroupedRoutedPrefillWorkspace(impl_->family) ||
         p.impl_->program.args.compute.prefix.producer != post::AttentionHCProducer::Reduced ||
         p.impl_->program.args.compute.ownership.ownership != ::llaminar2::cuda::moe::ResidentWholeExpertOwnership::LocalIntermediateShard)
         throw std::invalid_argument("DeepSeek-V4 grid roster requires device-only post-attention following the original sum");
@@ -234,8 +241,9 @@ std::uint64_t DenseTPPrefillGridControl::captureSignature(Role role) const noexc
     // fingerprints its own immutable operand values and verifies its leases.
     const auto signature = 0x4453503454500000ull | (impl_->group->roles << 8u) |
         (static_cast<unsigned>(impl_->wo) << 4u) | static_cast<unsigned>(role);
-    return role == Role::Attention && impl_->selected
-        ? mixIndexerCaptureArithmetic(signature, impl_->indexerArithmetic) : signature;
+    // Direct Q changes both ends of this graph edge.
+    return (role == Role::Attention || role == Role::Ingress) && impl_->selected
+        ? mixIndexerCaptureArithmetic(signature, indexerArithmetic()) : signature;
 }
 
 void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t generation) const
@@ -292,7 +300,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             auto shortlist = *p.attention->indexed;
             unsigned resident = p.attention->cooperative->availableProcessors();
             void *arguments[]{&shortlist, &resident};
-            if (shortlist.arithmetic == IndexerArithmetic::HopperE4M3) arguments[0] = &shortlist.indexer;
+            if (shortlist.arithmetic != IndexerArithmetic::Exact) arguments[0] = &shortlist.indexer;
             const std::array chain{denseCooperativeWork(*p.attention->cooperative, arguments), sparse};
             status = appendCUDASharedDeferredKernelChain(native, p.group, 1, nullptr, 0, chain);
         }

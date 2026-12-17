@@ -1,6 +1,6 @@
 #pragma once
 /** @file CUDADeepSeekV4SharedFP8Quantize.cuh
- * @brief Participant-local activation conversion for the shared FP8 diagnostic.
+ * @brief Participant-local activation conversion for the Hopper shared expert.
  */
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>

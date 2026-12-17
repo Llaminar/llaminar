@@ -4,7 +4,6 @@
 #pragma once
 
 #include "CUDADeepSeekV4GroupedBF16PhaseAdapters.cuh"
-#include "CUDADeepSeekV4PrefillHCMixerBF16.cuh"
 #include "CUDADeepSeekV4PrefillHCMixerCompensated.cuh"
 
 #include <type_traits>
@@ -125,52 +124,19 @@ __device__ __forceinline__ void publishAttentionHCQuads(const HCWriteArgs &h,uns
     }
 }
 
-/** @brief The dense shared owner never admits either tensor mixer. Keep those
- * operand lifetimes out of its register budget, and reject inconsistent bindings. */
-template<bool SharedFP8>
+/** @brief Publish the compensated mixer before the router reuses its rounded rows. */
 __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,unsigned rows,
     Scratch &scratch,cooperative_groups::grid_group grid,std::uint16_t *rounded,
     scored256::Stage *routerRing)
 {
     publishAttentionHCQuads(a.attention.trunk,rows);
     grid.sync();
-    if (a.mixerArithmetic != PrefillHCMixerArithmetic::OrderedFP32)
-    {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-        static_assert(sizeof(mixer_bf16::Tile) * (grouped_bf16::kThreads / 32u) <=
-            4 * sizeof(scored256::Stage));
-        static_assert(8u * 24u * sizeof(float) <= 4096u * sizeof(std::uint16_t));
-        // Both policies borrow the rounded rows for ordered partials. Only
-        // single-term WMMA needs the router ring for operand staging.
-        auto *parts = reinterpret_cast<float *>(rounded);
-        if constexpr (!SharedFP8) cuda_detail::invalidDeviceState();
-        else if (a.mixerArithmetic == PrefillHCMixerArithmetic::HopperCompensatedBF16)
-            mixer_compensated::project(a.ffnMix, rows, parts, grid);
-        else if (a.mixerArithmetic == PrefillHCMixerArithmetic::HopperBF16)
-            mixer_bf16::project(a.ffnMix, rows, reinterpret_cast<mixer_bf16::Tile *>(routerRing), parts, grid);
-        else cuda_detail::invalidDeviceState();
+    static_assert(8u * 24u * sizeof(float) <= 4096u * sizeof(std::uint16_t));
+    mixer_compensated::project(a.ffnMix, rows, reinterpret_cast<float *>(rounded), grid);
 #else
-        cuda_detail::invalidDeviceState();
+    cuda_detail::invalidDeviceState();
 #endif
-    }
-    else if (Logical::participates())
-    {
-        const auto &w=a.ffnMix;
-        const auto &p=w.projections[0];
-        const auto cols=tiles::residentBK64Tiles(p.columns,wave::kResidentFloatingColumns);
-        const auto work=tiles::residentBK64Tiles(rows,kPrefixRows)*cols;
-        // Same ordered FP32 cells in position-major delivery (no K-loop joins). The 256
-        // logical lanes join on named barrier 4/256; the third warpgroup never enters.
-        // One step of lookahead keeps the 168-register 384-lane owner spill-free (two spilled an earlier port).
-        static_assert(std::is_same_v<Logical,::llaminar2::cuda::PrefixWarpPhase<wave::position_major::kChains,4>>);
-        for (auto t=blockIdx.x;t<work;t+=gridDim.x)
-        {
-            const auto first=t/cols*kPrefixRows;
-            wave::position_major::publishTile<Logical,wave::position_major::Delivery{.passRows=8u,.lookahead=1u}>(static_cast<const float *>(p.floating),p.output,p.columns,
-                w.input,w.reduction,first,min(rows-first,kPrefixRows),t%cols*wave::kResidentFloatingColumns,
-                scratch.shared.positionMajor);
-        }
-    }
     grid.sync();
     if (Logical::participates()) hc_warp::publishRows<true>(a.ffnRead,rows,scratch.hc);
     grid.sync();

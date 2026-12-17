@@ -3791,48 +3791,6 @@ namespace llaminar2
     };
 
     /**
-     * @brief Experimental DeepSeek-V4 Hopper prefill arithmetic switches.
-     *
-     * Raw process-start values only. DeepSeekV4FastArithmeticAdmission.h owns
-     * validation, topology admission and the process-fixed snapshot that graph
-     * and prefix identity consume. Unset values select the published arithmetic.
-     *
-     * Environment variables:
-     * - `LLAMINAR_DSV4_FP8_INDEXER` (default `0`)
-     * - `LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8` (default `0`)
-     * - `LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL` (default `exact-q8`)
-     * - `LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16` (`0` ordered FP32, default;
-     *   `1` single-term BF16; `compensated` three-product BF16)
-     * - `LLAMINAR_DSV4_PREFILL_R4_K64` (default `0`)
-     */
-    struct DeepSeekV4DiagnosticConfig
-    {
-        std::string fp8_indexer = "0";
-        std::string shared_fp8 = "0";
-        std::string routed_prefill = "exact-q8";
-        std::string hc_mixer_bf16 = "0";
-        std::string r4_k64 = "0";
-
-        DeepSeekV4DiagnosticConfig()
-        {
-            reload();
-        }
-
-        void reload()
-        {
-            const auto read = [](const char *name, const char *fallback) {
-                const char *value = std::getenv(name);
-                return std::string(value ? value : fallback);
-            };
-            fp8_indexer = read("LLAMINAR_DSV4_FP8_INDEXER", "0");
-            shared_fp8 = read("LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8", "0");
-            routed_prefill = read("LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL", "exact-q8");
-            hc_mixer_bf16 = read("LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16", "0");
-            r4_k64 = read("LLAMINAR_DSV4_PREFILL_R4_K64", "0");
-        }
-    };
-
-    /**
      * @brief CPU NativeQuantised tile dispatch configuration
      *
      * Override the auto-tuned tile parameters for the CPU NativeQuantised GEMV/GEMM
@@ -3896,7 +3854,6 @@ namespace llaminar2
         ValidationConfig validation;               ///< Buffer validation configuration
         StreamingEnv streaming;                    ///< Weight streaming configuration (Option B)
         HybridQ16Config hybrid_q16;                ///< HybridQ16 debug configuration
-        DeepSeekV4DiagnosticConfig deepseek4;      ///< Experimental DeepSeek-V4 prefill arithmetic switches
         ROCmConfig rocm;                           ///< ROCm-specific debugging configuration
         TransferTracingConfig transfer_tracing;    ///< Memory transfer tracing for H2D/D2H debugging
         LoggerConfig logger;                       ///< Logger environment configuration
