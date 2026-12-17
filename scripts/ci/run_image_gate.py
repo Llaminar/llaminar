@@ -156,7 +156,7 @@ def _run_pr_scope(
     (directory / home_rel).mkdir(parents=True, exist_ok=True)
     launch = ["docker", "run", "--rm", "--name", name, "--ulimit", "core=0:0",
               "--tmpfs", "/src/build_v2_integration/Testing:rw,mode=1777",
-              "--tmpfs", "/src/build_v2_integration/tests/v2/mpi-sessions:rw,mode=1777",
+              "--tmpfs", "/src/build_v2_integration/tests/v2/mpi-sessions:rw,exec,mode=1777",
               "-e", f"HOME=/ci-results/{home_rel}",
               "-e", "PYTHONDONTWRITEBYTECODE=1",
               *docker_paths.device_args(image, backends, user=f"{os.getuid()}:{os.getgid()}"),
