@@ -43347,6 +43347,11 @@ if(TEST V2_Integration_MPIBootstrapNativeApplicationBoundary)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/V2CPUArchitectureTests.cmake")
+if(TARGET v2_integration_captured_transfer_channel AND
+   ((HAVE_CUDA AND HAVE_NCCL) OR (HAVE_ROCM AND HAVE_RCCL)))
+    add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/native_codec_inventory"
+        "${CMAKE_CURRENT_BINARY_DIR}/native_codec_inventory")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/V2CPUHostCompilerTests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/V2ARMEnvelopeWorkflowTests.cmake")
 
@@ -45936,20 +45941,9 @@ if(TARGET v2_integration_captured_transfer_channel)
         list(APPEND _fixed_native_backends ROCm)
     endif()
     if(_fixed_native_backends)
-        # Host-portable inventory emitter compiled from the exact same
-        # CanonicalVerifierFormatLabels.h header and backend macros so
-        # cross-ISA builds (e.g. AVX-512 on an AVX2 cloud runner) never
-        # execute AVX-512-compiled libllaminar2_core.so during POST_BUILD.
-        add_executable(v2_native_fixed_head_pipeline_inventory
-            integration/transfer/NativeFixedHeadPipelineInventoryMain.cpp)
-        target_include_directories(v2_native_fixed_head_pipeline_inventory PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}")
-        target_compile_features(v2_native_fixed_head_pipeline_inventory PRIVATE cxx_std_23)
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
-            target_compile_options(v2_native_fixed_head_pipeline_inventory PRIVATE
-                -mno-avx512f -mno-avx512bw -mno-avx512dq -mno-avx512vl -mno-avx512vnni
-                -mno-avx2 -mno-avx -mno-fma -mno-f16c -mno-bmi -mno-bmi2 -mno-popcnt -mno-sse4.1)
-        endif()
+        # v2_native_fixed_head_pipeline_inventory is declared in tests/v2/native_codec_inventory
+        # under the SCALAR secondary CPU envelope on x86-64 (before V2CPUHostCompilerTests.cmake
+        # seals the contract inventory) so cross-ISA builds never run AVX-512 code at POST_BUILD.
         discover_v2_parity_tests(v2_integration_captured_transfer_channel
             MODEL_FREE_NATIVE NATIVE_BACKENDS ${_fixed_native_backends}
             DISCOVERY_EXECUTABLE v2_native_fixed_head_pipeline_inventory
