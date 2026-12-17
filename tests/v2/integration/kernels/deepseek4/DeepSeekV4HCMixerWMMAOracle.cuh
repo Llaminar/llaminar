@@ -16,6 +16,7 @@ namespace llaminar2::deepseek4::cuda::post_attention::mixer_wmma_93a1de1db
      * BF16 conversion and the tensor accumulator are a separate numerical
      * policy. The residual still belongs to the original FP32 trunk bank.
      */
+    template<bool Compensated>
     __device__ __forceinline__ void project(const wave::ResidentProjectionWave<1u> &arg,
         unsigned rows, Tile *tiles, float *parts, cooperative_groups::grid_group grid)
     {
@@ -37,7 +38,10 @@ namespace llaminar2::deepseek4::cuda::post_attention::mixer_wmma_93a1de1db
             for (unsigned i=0; i<2; ++i)
 #pragma unroll
                 for (unsigned j=0; j<2; ++j) mma::fill_fragment(c[i][j], 0.0f);
+            // Deliberately independent of the production register layout:
+            // stage each product through WMMA, including both residual terms.
             for (unsigned base=part*kPart; base<(part+1u)*kPart; base+=16u)
+            for (unsigned term=0; term<(Compensated ? 3u : 1u); ++term)
             {
 #pragma unroll
                 for (unsigned item=2u*lane; item<32u*16u; item+=64u)
@@ -47,8 +51,14 @@ namespace llaminar2::deepseek4::cuda::post_attention::mixer_wmma_93a1de1db
                     const auto *w=weights+std::size_t(min(r,n-1u))*k+base+col;
                     const auto x0=first+r<rows ? x[0] : 0.0f, x1=first+r<rows ? x[1] : 0.0f;
                     const auto w0=r<n ? w[0] : 0.0f, w1=r<n ? w[1] : 0.0f;
-                    *reinterpret_cast<__nv_bfloat162 *>(tile.x+item)=__floats2bfloat162_rn(x0,x1);
-                    *reinterpret_cast<__nv_bfloat162 *>(tile.w+item)=__floats2bfloat162_rn(w0,w1);
+                    const auto component=[](float v, bool residual) {
+                        const float hi = __bfloat162float(__float2bfloat16_rn(v));
+                        return residual ? __fsub_rn(v, hi) : v;
+                    };
+                    *reinterpret_cast<__nv_bfloat162 *>(tile.x+item)=__floats2bfloat162_rn(
+                        component(x0,term==2),component(x1,term==2));
+                    *reinterpret_cast<__nv_bfloat162 *>(tile.w+item)=__floats2bfloat162_rn(
+                        component(w0,term==1),component(w1,term==1));
                 }
                 __syncwarp();
                 mma::fragment<mma::matrix_b,16,16,16,__nv_bfloat16,mma::col_major> b[2];

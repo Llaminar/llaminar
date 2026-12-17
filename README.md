@@ -1912,6 +1912,10 @@ export LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=1
 
 Run them with `--prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096`.
 The mixer requires grouped BF16 and shared FP8; shared FP8 also changes decode.
+For a separate three-product HC mixer diagnostic, set
+`LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=compensated` instead of `1`.
+It retains BF16 rounding residuals of the FP32 operands and has its own graph and prefix identity.
+Neither mixer is enabled by default.
 `LLAMINAR_DSV4_PREFILL_R4_K64=1` additionally selects K64 sparse attention on a
 fixed 4,096-row geometry (`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and the
 segment option, without the max-bucket option). Arithmetic choices participate

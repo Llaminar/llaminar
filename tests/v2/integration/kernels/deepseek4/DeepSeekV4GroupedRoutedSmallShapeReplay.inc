@@ -37,6 +37,12 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedHCMixerAdmittedReplay)
     replayGroupedRoutedSmallShape(CountedRoutedArithmetic::GroupedBF16, PrefillHCMixerArithmetic::HopperBF16, true);
 }
 
+TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
+{
+    replayGroupedRoutedSmallShape(CountedRoutedArithmetic::GroupedBF16,
+        PrefillHCMixerArithmetic::HopperCompensatedBF16, true);
+}
+
 void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmetic routedArithmetic,
     PrefillHCMixerArithmetic mixerPolicy, bool sharedFP8)
 {
@@ -45,7 +51,7 @@ void DeepSeekV4CUDAKernels::replayGroupedRoutedSmallShape(CountedRoutedArithmeti
     ASSERT_EQ(ll::deepseek4::startupCountedRoutedArithmetic(), routedArithmetic);
     ASSERT_EQ(ll::deepseek4::startupPrefillHCMixerArithmetic(), mixerPolicy);
     ASSERT_EQ(ll::deepseek4::startupFastArithmeticValue(ll::deepseek4::FastArithmeticSwitch::Shared), sharedFP8 ? "1" : "0");
-    const bool admittedMixer = mixerPolicy == PrefillHCMixerArithmetic::HopperBF16;
+    const bool admittedMixer = mixerPolicy != PrefillHCMixerArithmetic::OrderedFP32;
     using Projection = ll::cuda::FloatingDecodeProjection;
     using Matrix = ll::DeviceNativeQuantisedMatrixDesc;
     // The FP8 TMA backing requires full 64-row capacity tiles; live rows remain ragged.
@@ -650,6 +656,10 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedBF16SharedLoanReplay)
     FAIL() << "Grouped replay requires the CUDA 13 Hopper split build";
 }
 TEST_F(DeepSeekV4CUDAKernels, GroupedHCMixerAdmittedReplay)
+{
+    FAIL() << "Grouped replay requires the CUDA 13 Hopper split build";
+}
+TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
 {
     FAIL() << "Grouped replay requires the CUDA 13 Hopper split build";
 }

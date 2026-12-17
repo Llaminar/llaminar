@@ -849,7 +849,7 @@ namespace llaminar2::deepseek4::cuda
                 rows, b.ffnRead.output, b.shared->gate.output, b.shared->up.output, b.shared->down.output,
                 b.shared->activation.operandLimit());
         }
-        if (!exact && startupPrefillHCMixerArithmetic() == PrefillHCMixerArithmetic::HopperBF16)
+        if (!exact && startupPrefillHCMixerArithmetic() != PrefillHCMixerArithmetic::OrderedFP32)
         {
             const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
             const auto &mix = prefix.ffnMix;
@@ -860,7 +860,12 @@ namespace llaminar2::deepseek4::cuda
                     mix.count == 1 && !mix.packs && mix.projections[0].kind == post::wave::ResidentProjectionEncoding::F32,
                     aligned))
                 throw std::invalid_argument("DeepSeek-V4 diagnostic HC mixer requires the counted grouped-BF16 Hopper shared-FP8 post and its rounded bank");
-            prefix.mixerArithmetic = PrefillHCMixerArithmetic::HopperBF16;
+            const auto mixer = startupPrefillHCMixerArithmetic();
+            if (mixer == PrefillHCMixerArithmetic::HopperCompensatedBF16 &&
+                ((reinterpret_cast<std::uintptr_t>(mix.input) |
+                  reinterpret_cast<std::uintptr_t>(mix.projections[0].floating)) & (alignof(float2) - 1u)))
+                throw std::invalid_argument("DeepSeek-V4 compensated HC mixer requires float2-aligned FP32 operands");
+            prefix.mixerArithmetic = mixer;
         }
         auto program = post::sealNativePrefillPost(device, {b.rows, {
             .prefix = prefix,

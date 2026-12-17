@@ -44,17 +44,21 @@ namespace llaminar2::deepseek4
         throw std::invalid_argument("Invalid DeepSeek-V4 fast arithmetic switch");
     }
 
-    enum class PrefillHCMixerArithmetic : std::uint8_t { OrderedFP32, HopperBF16 };
+    enum class PrefillHCMixerArithmetic : std::uint8_t { OrderedFP32, HopperBF16, HopperCompensatedBF16 };
+
+    /** @brief Select an explicit arithmetic contract, never reinterpret an old diagnostic request. */
+    [[nodiscard]] constexpr PrefillHCMixerArithmetic parsePrefillHCMixerArithmetic(std::string_view value)
+    {
+        if (value == "0") return PrefillHCMixerArithmetic::OrderedFP32;
+        if (value == "1") return PrefillHCMixerArithmetic::HopperBF16;
+        if (value == "compensated") return PrefillHCMixerArithmetic::HopperCompensatedBF16;
+        throw std::invalid_argument("DeepSeek-V4 diagnostic HC mixer switch must be 0, 1 or compensated");
+    }
 
     /** @brief Independent, process-fixed opt-in; the published profile is unchanged. */
     [[nodiscard]] inline PrefillHCMixerArithmetic startupPrefillHCMixerArithmetic()
     {
-        static const auto arithmetic = [] {
-            const std::string_view v = debugEnv().deepseek4.hc_mixer_bf16;
-            if (v == "0") return PrefillHCMixerArithmetic::OrderedFP32;
-            if (v == "1") return PrefillHCMixerArithmetic::HopperBF16;
-            throw std::invalid_argument("DeepSeek-V4 diagnostic HC mixer switch must be 0 or 1");
-        }();
+        static const auto arithmetic = parsePrefillHCMixerArithmetic(debugEnv().deepseek4.hc_mixer_bf16);
         return arithmetic;
     }
 
@@ -66,21 +70,32 @@ namespace llaminar2::deepseek4
     }
 
     [[nodiscard]] constexpr std::uint64_t mixPrefillHCMixerIdentity(std::uint64_t key,
-        PrefillHCMixerArithmetic arithmetic) noexcept
+        PrefillHCMixerArithmetic arithmetic)
     {
-        return arithmetic == PrefillHCMixerArithmetic::OrderedFP32 ? key :
-            (key ^ 0x48434d4958424631ull) * 1099511628211ull;
+        switch (arithmetic)
+        {
+        case PrefillHCMixerArithmetic::OrderedFP32: return key;
+        case PrefillHCMixerArithmetic::HopperBF16: return (key ^ 0x48434d4958424631ull) * 1099511628211ull;
+        case PrefillHCMixerArithmetic::HopperCompensatedBF16: return (key ^ 0x48434d4958434631ull) * 1099511628211ull;
+        }
+        throw std::invalid_argument("Unknown DeepSeek-V4 HC mixer capture arithmetic");
     }
 
-    [[nodiscard]] constexpr std::string_view prefillHCMixerFingerprintValue(PrefillHCMixerArithmetic arithmetic) noexcept
+    [[nodiscard]] constexpr std::string_view prefillHCMixerFingerprintValue(PrefillHCMixerArithmetic arithmetic)
     {
-        return arithmetic == PrefillHCMixerArithmetic::HopperBF16 ? "grouped_hopper_bf16_k8_v1" : "";
+        switch (arithmetic)
+        {
+        case PrefillHCMixerArithmetic::OrderedFP32: return "";
+        case PrefillHCMixerArithmetic::HopperBF16: return "grouped_hopper_bf16_k8_v1";
+        case PrefillHCMixerArithmetic::HopperCompensatedBF16: return "grouped_hopper_bf16_compensated_k8_v1";
+        }
+        throw std::invalid_argument("Unknown DeepSeek-V4 HC mixer prefix arithmetic");
     }
 
     /** @brief Reject fast arithmetic before any per-device policy can silently choose exact. */
     inline void requireFastArithmeticTopology(FastArithmeticTopology topology)
     {
-        if (startupPrefillHCMixerArithmetic() == PrefillHCMixerArithmetic::HopperBF16 &&
+        if (startupPrefillHCMixerArithmetic() != PrefillHCMixerArithmetic::OrderedFP32 &&
             (startupFastArithmeticValue(FastArithmeticSwitch::Shared) != "1" ||
              startupFastArithmeticValue(FastArithmeticSwitch::RoutedPrefill) != "grouped-bf16"))
             throw std::invalid_argument("DeepSeek-V4 diagnostic HC mixer requires grouped BF16 with Hopper shared FP8");

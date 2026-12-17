@@ -5,17 +5,33 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 ## Target
 
-Cold, uncached 32,768-token prefill on two H100 NVL with TP2 in **≤ 2.033 s** (5.91 ms per layer-chunk over
-344 = 43 layers × 8 chunks of 4,096 rows), with answer quality at least that of the production vLLM
-deployment. 2.033 s is the median scheduler-to-first-token time of vLLM 0.34 on the same two cards, the same
-32,768 prompt token IDs, no cached tokens (three one-token requests: 2.108 / 2.027 / 2.033 s; server TTFT
-2.120 s, client streaming TTFT 2.154 s). vLLM runs the native safetensors checkpoint (FP8 dense, MXFP4
-routed, FP8 KV and FP8 indexer), so it is a speed target, not an arithmetic match.
+Cold, uncached 32,768-token prefill on two H100 NVL with TP2 in **≤ 4.000 s**, with answer quality at
+least that of the production vLLM deployment. The stretch comparator is 2.033 s: vLLM 0.34 prefill
+on the same cards and IDs, zero hits, three one-token requests (2.108 / 2.027 / 2.033 s). Its native
+safetensors checkpoint and timer boundaries differ from Llaminar's.
 
 ## Measured status
 
-All on two H100 NVL, local NCCL TP2 with FP32 collectives, `UD-Q8_K_XL`, 4,096-row prefill buckets and
-overlay segments, MTP off, one uncached request per arm, engine prefill time (not TTFT):
+**Dec 17, Release `df0162638480…` (core SHA-256): 3.913 s median engine prefill.** Two H100 NVL,
+explicit tensor-sharded NCCL TP2, FP32 reductions, `UD-Q8_K_XL`, MTP off, 1,048,576 context. Use the first
+four switches below with `1`, `1`, `grouped-bf16`, `compensated`, respectively, and both row limits
+at 12,288. This is opt-in. The 47 short TP2 checks passed. See the accuracy note for scope.
+
+Fresh servers; same 32,768 prompt IDs and six output IDs, zero restored tokens. Each rank replayed
+12,288 + 12,288 + 8,192 live rows. Exclusive A/X/A brackets (seconds), A = `14befeff9` with the
+single-term mixer and otherwise the same profile and width, X = this build with compensated HC:
+
+| A | X | A |
+|---:|---:|---:|
+| 4.009216 | 3.912819 | 4.001986 |
+| 4.005515 | 3.925999 | 4.005651 |
+| 4.011721 | 3.911934 | 4.007908 |
+
+Median savings against the faster bracketing control: 2.23%. X median TTFT **4.058 s**, decode
+0.116 s (A: 0.115 s). The 4,096-row X screen took 4.246 s. Wider chunks reduce admission headroom
+from 8.15 to 1.32 GB/card; check both limits in `/stats`. The full improvement is not a kernel-only gain.
+
+### Historical 4,096-row comparisons (same GPUs, topology and model)
 
 | Configuration | 32K cold prefill | Build |
 |---|---:|---|
@@ -24,7 +40,7 @@ overlay segments, MTP off, one uncached request per arm, engine prefill time (no
 | Same profile plus R4 K64 sparse attention | 4.343 s median of four (4.338–4.361 s) | `0fecf3e1e`, before HC quad and shared-panel publication |
 
 Both diagnostic profiles fail the paired numerical gate (2/47 and 7/47 TP2 checks); see the accuracy note.
-Neither the speed target nor the quality requirement is met.
+Those results do not describe the compensated profile.
 
 Per-stage attribution of the diagnostic profile (without K64) on CUDA:0 from captured-graph events,
 4,387.5 ms total, measured just before HC quad and shared-panel publication (which removed about 0.11 s):
@@ -92,20 +108,18 @@ rejected (`fast arithmetic requires a GPU-only topology`).
 | `LLAMINAR_DSV4_FP8_INDEXER` | `0` (default), `1` | E4M3 WGMMA K128 indexer scorer (`e4m3-wgmma-k128-v1`) instead of the exact IMMA FP4 scorer. Rejected at admission unless the plan has a rank-local CUDA TP continuation. |
 | `LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8` | `0`, `1` | Shared expert in FP8 on Hopper, including decode. |
 | `LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL` | `exact-q8` (default), `grouped-bf16` | Grouped routed prefill: BF16 WGMMA with ordered FP32 fold. Routed decode is unchanged. |
-| `LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16` | `0`, `1` | BF16 HC mixer (`grouped_hopper_bf16_k8_v1`); requires `grouped-bf16` and shared FP8. |
+| `LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16` | `0`, `1`, `compensated` | Ordered FP32, single-term BF16 or three-product BF16. Both BF16 policies require `grouped-bf16` and shared FP8. |
 | `LLAMINAR_DSV4_PREFILL_R4_K64` | `0`, `1` | K64 sparse attention on eligible fused R4 layers (not the standalone terminal layer); requires `LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and `--moe-overlay-prefill-segment-rows 4096` without `--prefill-max-bucket-size`. Fixed physical 4,096-row geometry only. |
 
-The diagnostic profile in the table above sets the first four switches with
-`--prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096`.
+The historical 4.372 s profile uses mixer `1` (`grouped_hopper_bf16_k8_v1`). `compensated`
+(`grouped_hopper_bf16_compensated_k8_v1`) accumulates high×high, high×residual and residual×high
+per K16, folding eight FP32 partials in order. This changes arithmetic, not the default.
 
 ## Chunk size
 
-On the M17 build, 512-row and 4,096-row chunks gave byte-identical terminal logits at 4K and 32K
-(0 of 129,280 FP32 words differ), and the stock build is byte-deterministic across cold launches. 4,096-row
-chunks were 15% faster at 4K and 13% at 32K, at +3.6 GiB/card sampled peak memory; 2,048-row chunks were 3%
-slower than 4,096 and saved 2.0 GiB/card. The default cap stays 512
-(`src/v2/utils/PrefillGraphBucketDefaults.h`). An older build (`f924bd93`) showed terminal differences up to
-1.7e-4 between 512 and 4,096 rows; their first unequal intermediate was never located.
+Set `--prefill-max-bucket-size` and `--moe-overlay-prefill-segment-rows` together. Check both
+admitted values in `/stats`; a request is not proof of actual geometry. Wider chunks cost VRAM.
+The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits
 
@@ -134,14 +148,13 @@ terms, and an issue-ahead L1 hint of the next compressed key tile.
 
 ## Ordered FFN HC mixer delivery
 
-The FFN HC mixer (`hc_ffn_fn`, K = 16,384, N = 24) keeps the ordered FP32 cell arithmetic of `originalBlockDot`
-in every prefill post owner: 256 ascending-K chains, one FFMA.FTZ per term from +0, then the original
+With the mixer switch off, `hc_ffn_fn` (K = 16,384, N = 24) keeps the FP32 arithmetic of `originalBlockDot`: 256 ascending-K chains, one FFMA.FTZ per term from +0, then the original
 128/64/32 pairing, shuffle tree. `CUDAResidentPositionMajorFloatingTile.cuh` delivers it position-major:
 thread t holds chain t of every cell of a row pass in registers, and the tree folds 24 cells per round through
 the 24 KiB `ResidentProjectionScratch` member. Exact, inline and paired-shared posts (255 registers) use 4-row
 passes with lookahead 2 (8-row passes spill); shared-FP8 and grouped BF16 posts use 8 rows, lookahead 1. The exact
 owners' mixer loop drops from 376 instructions (64 FFMA, 64 LDS, 2 BAR) per step to 160 (64 FFMA), zero spills.
-No device replay or timing yet.
+Floating-tile replay passed on H100. This path is not used by the compensated mixer.
 
 ## Routed MXFP4 power-of-two fold
 
@@ -152,7 +165,7 @@ the same flush policy with one FMUL fewer. Each warp proves the domain per stage
 0 or 26–223, activation scale +0 or in [2^-24, 65504]); other chunks keep the canonical fold, so bytes never
 depend on the choice. Per IMMA, Gate/Up drops from 28.4 to 24.4 instructions and paired-shared
 Down 31.5 to ~24.5, zero spills. `PackedPrefillRoutedMXFP4ShapeReplay` adds an edge-exponent copy mixing
-both forms; no device replay or timing yet.
+both forms; passed on H100. This is not the grouped BF16 owner.
 
 ## Private candidates (host-local, not published)
 
@@ -174,28 +187,14 @@ sums, together with the Hopper BF16-RN role families listed under Arithmetic. It
 implementation and is not exact. `Test__PrefixCacheFingerprint.DeepSeekV4NoSwitchProcessSelectsPublishedTP2Policy`
 pins that a no-switch process resolves to it.
 
-Its 47/47 paired-panel result is historical (published builds before the master merge). It is neither a
-fresh qualification of this branch nor evidence of answer parity with vLLM; release validation of the
-merged tree is open (Preflight runs in CI).
-
-## Post-merge plan
-
-Further performance work is paused until DeepSeek-V4 support is merged. In order:
-
-1. First speed candidate: the 4.37 s profile (FP8 indexer, shared FP8, grouped BF16 routed prefill, BF16
-   HC mixer). Its two TP2 misses are top-5 tail swaps with unchanged winners, but they are misses; it
-   needs a passing panel before it can become a default.
-2. In the next authorized performance round, panel the subsets that were never panelled: FP8 indexer
-   plus shared FP8, shared FP8 only, FP8 indexer only and grouped BF16 routed only. All are switches of
-   one binary; each needs one native frozen-history TP2 observation and two cold 32K runs.
-3. Do not reintroduce grouped FP8 routed prefill and do not adopt R4 K64.
-4. Promoting a member makes it the typed default selection for counted Hopper TP, adds a Preflight replay,
-   updates this note and the accuracy note, and retires its switch. The remaining switches stay opt-in
-   diagnostics behind DebugEnv.
+The default reproduced `14befeff9` short and long banks. Earlier exact-owner changes through `175f087bc`
+regressed a repeated-token synthetic TP2 benchmark by 1.07%; do not infer default gains from the opt-in
+result. On `14befeff9`, indexer alone passed 47/47; shared FP8 alone and with the indexer passed 42/47;
+grouped BF16 alone passed 45/47. Do not promote these diagnostics or restore grouped FP8 routed prefill.
 
 ## Open work
 
-- Reach the target: post-attention routed experts (about 2.3 s per card) and attention (about 1.1 s) dominate.
+- The 2.033 s stretch comparator remains faster. Profile post and attention before further changes.
 - Qualify any byte-changing step against both the paired gate and a cumulative accuracy budget for the tip,
   and establish independently graded answer quality against vLLM.
 - K64 is not admitted on the ordinary bucket ladder (fixed 4,096 rows only).

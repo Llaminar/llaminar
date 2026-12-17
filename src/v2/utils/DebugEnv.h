@@ -3801,7 +3801,8 @@ namespace llaminar2
      * - `LLAMINAR_DSV4_FP8_INDEXER` (default `0`)
      * - `LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8` (default `0`)
      * - `LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL` (default `exact-q8`)
-     * - `LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16` (default `0`)
+     * - `LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16` (`0` ordered FP32, default;
+     *   `1` single-term BF16; `compensated` three-product BF16)
      * - `LLAMINAR_DSV4_PREFILL_R4_K64` (default `0`)
      */
     struct DeepSeekV4DiagnosticConfig

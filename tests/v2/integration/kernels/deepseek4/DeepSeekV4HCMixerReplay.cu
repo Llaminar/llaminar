@@ -6,7 +6,9 @@
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
 #include "kernels/cuda/gemm/CUDAResidentProjectionWave.cuh"
 namespace llaminar2::deepseek4::cuda::post_attention { namespace wave = ::llaminar2::cuda::resident_projection; }
+#include "config/DeepSeekV4FastArithmeticAdmission.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillHCMixerBF16.cuh"
+#include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillHCMixerCompensated.cuh"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillHCReadWarp.cuh"
 #include "DeepSeekV4HCMixerWMMAOracle.cuh"
 #include "DeepSeekV4HCMixerObservedLeaf.cuh"
@@ -19,7 +21,7 @@ namespace
     namespace post = backend::post_attention;
     constexpr unsigned threads = deepseek4::kGroupedBF16PostThreads;
 
-    template<bool OriginalWMMA>
+    template<bool OriginalWMMA, bool Compensated>
     __global__ __launch_bounds__(threads, 1) void observeHCMixer(const __grid_constant__ deepseek4::HCReadArgs read,
         const float *weights, float *mix, float *parts)
     {
@@ -36,8 +38,9 @@ namespace
         if constexpr (OriginalWMMA)
         {
             __shared__ post::mixer_wmma_93a1de1db::Tile tiles[threads / 32u];
-            post::mixer_wmma_93a1de1db::project(wave, rows, tiles, parts, grid);
+            post::mixer_wmma_93a1de1db::project<Compensated>(wave, rows, tiles, parts, grid);
         }
+        else if constexpr (Compensated) post::mixer_compensated::project(wave, rows, parts, grid);
         else post::observed_hc_leaf::project(wave, rows, parts, grid);
         grid.sync(); // The compact mix output is published before HC read.
         __shared__ backend::hc_warp::Scratch scratch;
@@ -53,12 +56,16 @@ cudaError_t recordDeepSeekV4HCMixerOracle(deepseek4::HCReadArgs direct,
     float *directParts, float *originalParts, cudaStream_t stream)
 {
     if (!stream) return cudaErrorInvalidResourceHandle;
+    const bool compensated = deepseek4::startupPrefillHCMixerArithmetic() ==
+        deepseek4::PrefillHCMixerArithmetic::HopperCompensatedBF16;
+    const auto leaf = compensated ? observeHCMixer<false, true> : observeHCMixer<false, false>;
+    const auto oracle = compensated ? observeHCMixer<true, true> : observeHCMixer<true, false>;
     void *directArgs[] = {&direct, &weights, &directMix, &directParts};
-    const auto status = cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(observeHCMixer<false>),
+    const auto status = cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(leaf),
         dim3(4), dim3(threads), directArgs, 0, stream);
     if (status != cudaSuccess) return status;
     void *originalArgs[] = {&original, &weights, &originalMix, &originalParts};
-    return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(observeHCMixer<true>),
+    return cudaLaunchCooperativeKernel(reinterpret_cast<const void *>(oracle),
         dim3(4), dim3(threads), originalArgs, 0, stream);
 }
 } // namespace llaminar2::test

@@ -5,6 +5,7 @@
 
 #include "CUDADeepSeekV4GroupedBF16PhaseAdapters.cuh"
 #include "CUDADeepSeekV4PrefillHCMixerBF16.cuh"
+#include "CUDADeepSeekV4PrefillHCMixerCompensated.cuh"
 
 #include <type_traits>
 
@@ -124,22 +125,30 @@ __device__ __forceinline__ void publishAttentionHCQuads(const HCWriteArgs &h,uns
     }
 }
 
+/** @brief The dense shared owner never admits either tensor mixer. Keep those
+ * operand lifetimes out of its register budget, and reject inconsistent bindings. */
+template<bool SharedFP8>
 __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,unsigned rows,
     Scratch &scratch,cooperative_groups::grid_group grid,std::uint16_t *rounded,
     scored256::Stage *routerRing)
 {
     publishAttentionHCQuads(a.attention.trunk,rows);
     grid.sync();
-    if (a.mixerArithmetic == PrefillHCMixerArithmetic::HopperBF16)
+    if (a.mixerArithmetic != PrefillHCMixerArithmetic::OrderedFP32)
     {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
         static_assert(sizeof(mixer_bf16::Tile) * (grouped_bf16::kThreads / 32u) <=
             4 * sizeof(scored256::Stage));
         static_assert(8u * 24u * sizeof(float) <= 4096u * sizeof(std::uint16_t));
-        // Router tiles and rounded rows are not published yet. Borrow their
-        // backing for warp tiles and ordered partials, then retire at the join.
-        mixer_bf16::project(a.ffnMix, rows, reinterpret_cast<mixer_bf16::Tile *>(routerRing),
-            reinterpret_cast<float *>(rounded), grid);
+        // Both policies borrow the rounded rows for ordered partials. Only
+        // single-term WMMA needs the router ring for operand staging.
+        auto *parts = reinterpret_cast<float *>(rounded);
+        if constexpr (!SharedFP8) cuda_detail::invalidDeviceState();
+        else if (a.mixerArithmetic == PrefillHCMixerArithmetic::HopperCompensatedBF16)
+            mixer_compensated::project(a.ffnMix, rows, parts, grid);
+        else if (a.mixerArithmetic == PrefillHCMixerArithmetic::HopperBF16)
+            mixer_bf16::project(a.ffnMix, rows, reinterpret_cast<mixer_bf16::Tile *>(routerRing), parts, grid);
+        else cuda_detail::invalidDeviceState();
 #else
         cuda_detail::invalidDeviceState();
 #endif

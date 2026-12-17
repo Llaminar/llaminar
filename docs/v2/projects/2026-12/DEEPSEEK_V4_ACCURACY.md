@@ -8,11 +8,10 @@ Arithmetic members are described in [`DEEPSEEK_V4_PREFILL.md`](DEEPSEEK_V4_PREFI
 
 - **Release KLD panel:** DeepSeek-V4 is not yet a model of `scripts/ci/release_accuracy_panels.py` (it needs
   a model entry, a reference family and a native full-stage parity cell). No release certification exists.
-- **Paired frozen-history panel:** the published default arithmetic is the control arm. Every measured fast
-  diagnostic profile fails at least one TP2 check (results below); the hosted topology was not collected for
-  the current profiles.
-- **Answer quality against vLLM:** not established. No authenticated production confidence producer and no
-  independently graded, blinded answer panel exist yet.
+- **Paired frozen-history panel:** the Dec 17 compensated HC profile passed 47/47 CUDA TP2 checks against
+  the default control. This is not a two-topology gate: fast arithmetic rejects hosted CPU experts.
+- **Answer quality against vLLM:** the compensated profile missed the first blinded 32K answer threshold
+  (27/72 vs 31/72 and 29/72). The numerical diagnostics alone do not establish answer parity.
 
 ## Frozen-history paired panel
 
@@ -72,7 +71,8 @@ Paired against the default arithmetic on TP2 (2 × H100 NVL):
 
 | Candidate | TP2 checks failed | Failing checks |
 |---|---:|---|
-| FP8 indexer, shared FP8, grouped BF16, BF16 HC mixer (diagnostic profile) | 2/47 | `compressor-boundary` decode offsets 1 and 2: top-5 overlap 1.0 → 0.8 (decrease 0.20) |
+| FP8 indexer, shared FP8, grouped BF16, **compensated** HC mixer | 0/47 | None at 4,096 or 12,288 rows; both widths match byte for byte including reset |
+| FP8 indexer, shared FP8, grouped BF16, single-term BF16 HC mixer | 2/47 | `compressor-boundary` decode offsets 1 and 2: top-5 overlap 1.0 → 0.8 (decrease 0.20) |
 | Same, HC mixer off | 3/47 | `archive-b33:decode:0` TV +0.0326; the two top-5 checks above |
 | Mixer profile plus R4 K64 | 7/47 | `archive-a15:decode:0` KL +0.0323, TV +0.0382; two top-5 losses; group mean KL short/decode/0 +0.0177, short/decode/pooled +0.0099, short/prefill +0.0051 |
 | Grouped FP8 routed prefill, mixer off | 1/47 | needle decode 2 top-5 (winner unchanged, displaced reference mass 2.2e-7) |
@@ -88,7 +88,25 @@ query on all topologies (91/94), shared on all topologies (93/94), shared Down (
 (91/94) failed. Earlier BF16 variants failed: single-term 85/94, three-term 88/94 (all failures on hosted
 rows), compensated K64 85/94.
 
-### Known weaknesses
+### Dec 17 supplementary TP2 diagnostics
+
+Release candidate (core SHA-256 `df0162638480…`), compared to default arithmetic at `14befeff9`. The
+short panel above has no competitive top-512 selection. Two more panels exercise this regime, including
+the first competitive position (2,052 tokens). Each has three prefill rows and two forced decode rows per
+prompt. The same paired limits passed 30/30 on each. All candidate rows reproduced after reset. The old
+single-term mixer and default profiles retained their respective short and long banks from `14befeff9`.
+
+| Prompt lengths | CPU/FP32 reference | Mean prefill / decode KL (nats) | Top-1 agreement | Mean top-5 overlap (prefill / decode) |
+|---|---|---:|---:|---:|
+| 2,052 / 2,560 / 4,096 | PyTorch 2.15 layer-major, 4 threads | 5.09e−7 / 1.73e−6 | 9/9 | 0.80 / 0.833 |
+| 2,052 / 4,096 / 32,768 | query-blocked, grouped BLAS, 8 threads | 9.34e−8 / 9.75e−7 | 9/9 | 0.80 / 0.90 |
+
+The second reference uses the same GGUF but different arithmetic order; it is a host-local diagnostic,
+not the standard collector. On the six shared rows the CPU orders agree on winners but differ by up to
+4.66e−6 nats KL and 1.57e−5 TV. The 32K prefill row alone has KL 2.20e−7 and TV 3.68e−6;
+all three 32K top-five sets match. These rows overlap across panels and do not measure free answers.
+
+### Known weaknesses of the short panel
 
 - Three prompts and 10 scored rows per topology; many group checks rest on one prompt. No long prefill is
   scored.
@@ -110,6 +128,28 @@ CPU thread count by a similar amount (4 vs 8 threads: KL 0.0060/0.0024), so this
 long-context certification. One reference history takes over 20 minutes on four CPU threads.
 
 ## Answer quality against vLLM
+
+### Dec 17 blinded 32K evaluation
+
+The first Release candidate (`df0162638480…`) was frozen after three sub-4 s cold prefills. A separate
+host-local test used 72 synthetic ledger questions, 32,768 identical prompt IDs per engine, 1M context,
+no restored tokens, thinking off, greedy, seed 42, 64 completion tokens or EOS. A frozen key graded
+anonymous responses exactly after stripping surrounding whitespace only. No exclusions. Both vLLM 0.34
+passes used the official checkpoint with the deployed DSpark policy and independent cache salts.
+
+| Engine | Retrieval | Two-hop | Comparison | Sum | Code | Filter | Total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| vLLM 1 | 12 | 0 | 5 | 5 | 4 | 5 | 31 |
+| vLLM 2 | 12 | 0 | 4 | 5 | 4 | 4 | 29 |
+| Compensated | 12 | 1 | 2 | 4 | 1 | 7 | 27 |
+
+**Failed:** required at least the better pass overall. Candidate wins/losses: 3/7 and 4/6, paired
+bootstrap 95% score differences −13.89 to +2.78 and −11.11 to +5.56 percentage points respectively.
+A confidence interval including zero is not evidence of parity. The six task types share a template;
+this is not a general benchmark. On the separate 97 repeated teacher-forced histories below, the
+compensated profile scored 94.63% top-1 and 91.37% top-5; its top-1 delta was −0.56 pp (−4.30, +2.65).
+
+### Earlier single-term mixer evidence
 
 vLLM is a practical comparator, not an infallible oracle. On 8 × 256 teacher-forced rows with vLLM top-20
 logprobs (no full vLLM logits), equal-history top-1 agreement was vLLM against itself 95.19% (95% CI

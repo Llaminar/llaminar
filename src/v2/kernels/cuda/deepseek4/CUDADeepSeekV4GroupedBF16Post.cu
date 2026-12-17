@@ -117,7 +117,7 @@ __device__ __forceinline__ void executeGroupedBF16Post(
     auto &bank=*reinterpret_cast<grouped_bf16::Bank *>(storage);
     const auto grid=cooperative_groups::this_grid();
     static_assert(4 * sizeof(scored256::Stage) <= kGroupedBF16PostDynamicBytes);
-    grouped_bf16_phases::prefix(a.prefix, rows, scratch, grid, rounded,
+    grouped_bf16_phases::prefix<SharedFP8>(a.prefix, rows, scratch, grid, rounded,
         reinterpret_cast<scored256::Stage *>(storage));
     if constexpr (SharedFP8)
     {
