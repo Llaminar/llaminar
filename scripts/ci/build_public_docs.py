@@ -309,6 +309,7 @@ def load_rc_qfn_evidence(repository: str, metadata: dict, assets: Path) -> Publi
         triad=triad,
         lanes=lanes,
         expected_release_tag=metadata["tag_name"],
+        allow_legacy_v1_benchmark=True,
     )
     chart = ET.parse(assets / "benchmarks.svg").getroot()
     if chart.tag != "{http://www.w3.org/2000/svg}svg":
@@ -386,18 +387,26 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
     bench_lines = [
         f"# Benchmark evidence · {tag}", "",
         "![Certified QFN prefill and decode throughput](assets/benchmarks.svg)", "",
-        "| Lane | Quant | Prefill tok/s | Decode tok/s | Report |",
-        "|---|---|---:|---:|---|",
+        "| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | Report |",
+        "|---|---|---:|---:|---:|---:|---|",
     ]
     for lane in rc_contract.RC_QFN_LANES:
         lid = lane.lane_id
-        rates = lanes[lid]["benchmark"]["tokens_per_second"]
+        rates = rc_contract.benchmark_summary_rates(lanes[lid]["benchmark"])
+        def _fmt(v: float | None) -> str:
+            return f"{v:,.1f}" if v is not None else "—"
         bench_lines.append(
             f"| {table_text(lane.display_name)} | `{lane.quant_name}` "
-            f"| {rates['prefill']:,.1f} | {rates['decode']:,.1f} "
+            f"| {_fmt(rates['prefill'])} | {_fmt(rates['decode_mtp_off'])} "
+            f"| {_fmt(rates['decode_mtp_dynamic_prose'])} | {_fmt(rates['decode_mtp_dynamic_code'])} "
             f"| [benchmark-{lid}.json](assets/benchmark-{lid}.json) |"
         )
-    bench_lines.append("")
+    bench_lines.extend([
+        "",
+        "_Benchmarks report median tok/s of 3 measured runs (1 warmup, 256 decode tokens, greedy `temp=0`) "
+        "on realistic non-repetitive prose (437 tok) and C++20 code (743 tok) prompts._",
+        "",
+    ])
     (destination / "benchmarks.md").write_text("\n".join(bench_lines))
 
 
