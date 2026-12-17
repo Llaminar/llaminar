@@ -9,6 +9,7 @@ contracts with its own label-scoped inventory.
 """
 from __future__ import annotations
 
+import argparse
 import json
 from dataclasses import replace
 import os
@@ -30,6 +31,7 @@ sys.path.insert(0, str(ROOT / "scripts/ci"))
 
 import apply_master_ruleset as ruleset
 import run_image_gate as gate
+import run_production_pipeline as pipeline
 import prebuilt_test_image
 import run_pr_tests as pr_runner
 
@@ -431,7 +433,7 @@ class ImageGateTests(unittest.TestCase):
                 events.append(("build", args.cpu_isa))
                 return {"runtime": images(args.cpu_isa)["runtime"]}
 
-            def publish(built, isa, tag, revision, directory):
+            def publish(built, isa, tag, revision, directory, extra_tags=None):
                 if isa == "AVX512":
                     self.assertEqual(events, [("build", "AVX512"), ("build", "AVX2")])
                 events.append(("publish", isa))
@@ -1286,6 +1288,71 @@ esac
                      patch.object(gate, "run"), patch.object(gate.subprocess, "run"), \
                      self.assertRaisesRegex(ValueError, "incomplete"):
                     gate.run_pr_tests(images("AVX2"), directory)
+
+    def test_oci_label_arguments_inject_metadata_action_labels(self):
+        revision = "a" * 40
+        with patch.dict(os.environ, {"LLAMINAR_OCI_LABELS":
+                f"org.opencontainers.image.revision={revision}\n"
+                "org.opencontainers.image.source=https://github.com/llaminar/llaminar\n"}):
+            self.assertEqual(pipeline.oci_label_arguments(),
+                ["--label", f"org.opencontainers.image.revision={revision}",
+                 "--label", "org.opencontainers.image.source=https://github.com/llaminar/llaminar"])
+        with patch.dict(os.environ, {"LLAMINAR_OCI_LABELS": ""}):
+            self.assertEqual(pipeline.oci_label_arguments(), [])
+        with patch.dict(os.environ, {"LLAMINAR_OCI_LABELS": "noequals"}):
+            with self.assertRaises(ValueError):
+                pipeline.oci_label_arguments()
+
+    def test_extra_runtime_tags_admits_same_repository_only(self):
+        base = "ghcr.io/llaminar/llaminar:master"
+        sha_tag = "ghcr.io/llaminar/llaminar:sha-" + "a" * 40
+        args = argparse.Namespace(extra_tags=[sha_tag])
+        with patch.dict(os.environ, {"LLAMINAR_OCI_TAGS": "ghcr.io/llaminar/llaminar:latest"}):
+            tags = gate.extra_runtime_tags(args, base)
+        self.assertIn(sha_tag, tags)
+        self.assertIn("ghcr.io/llaminar/llaminar:latest", tags)
+        with patch.dict(os.environ, {"LLAMINAR_OCI_TAGS": ""}):
+            with self.assertRaises(ValueError):
+                gate.extra_runtime_tags(argparse.Namespace(extra_tags=["ghcr.io/other/repo:master"]), base)
+
+    def test_publish_extra_tags_gates_to_default_isa(self):
+        runtime = "sha256:" + "1" * 64
+        latest = "ghcr.io/llaminar/llaminar:latest"
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with patch.object(gate, "run") as execute, \
+                 patch.object(gate, "image_identity", return_value={"id": runtime}):
+                gate.publish_extra_tags(runtime, "AVX2", [latest], directory)
+            execute.assert_not_called()
+            with patch.object(gate, "run") as execute, \
+                 patch.object(gate, "image_identity", return_value={"id": runtime}):
+                gate.publish_extra_tags(runtime, "AVX512", [latest], directory)
+            self.assertEqual([call.args[0][:2] for call in execute.call_args_list],
+                             [["docker", "tag"], ["docker", "push"]])
+
+    def test_workflows_generate_oci_metadata_from_git_context(self):
+        workflows = ROOT / ".github/workflows"
+        master = yaml.load((workflows / "master-image-isa.yml").read_text(), Loader=yaml.BaseLoader)
+        runtime_steps = master["jobs"]["runtime"]["steps"]
+        meta = next(step for step in runtime_steps
+                    if str(step.get("uses", "")).startswith("docker/metadata-action@"))
+        self.assertEqual(meta["id"], "meta")
+        build = next(step for step in runtime_steps if "--stage" in step.get("run", ""))
+        self.assertEqual(build["env"]["LLAMINAR_OCI_LABELS"], "${{ steps.meta.outputs.labels }}")
+        self.assertEqual(build["env"]["LLAMINAR_OCI_TAGS"], "${{ steps.meta.outputs.tags }}")
+        pr = yaml.load((workflows / "pr-tests.yml").read_text(), Loader=yaml.BaseLoader)
+        pr_steps = pr["jobs"]["build-test-runner"]["steps"]
+        self.assertTrue(any(str(step.get("uses", "")).startswith("docker/metadata-action@")
+                            for step in pr_steps))
+        pr_build = next(step for step in pr_steps if "--stage-test-runner" in step.get("run", ""))
+        self.assertEqual(pr_build["env"]["LLAMINAR_OCI_LABELS"], "${{ steps.meta.outputs.labels }}")
+        release = yaml.load((workflows / "release.yml").read_text(), Loader=yaml.BaseLoader)
+        release_steps = release["jobs"]["promote"]["steps"]
+        self.assertTrue(any(str(step.get("uses", "")).startswith("docker/metadata-action@")
+                            for step in release_steps))
+        promote = next(step for step in release_steps if "publish_master_release.py" in step.get("run", ""))
+        self.assertEqual(promote["env"]["OCI_TAGS"], "${{ steps.meta.outputs.tags }}")
+        self.assertIn("--extra-tags", promote["run"])
 
 
 if __name__ == "__main__":

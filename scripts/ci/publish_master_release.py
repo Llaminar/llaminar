@@ -293,7 +293,8 @@ def promote_tag(alias: str, image: dict, *, immutable: bool) -> None:
 
 
 def publish(repository: str, master_sha: str, tag: str, notes: Path,
-            assets: list[Path], evidence: dict, draft_exists: bool) -> None:
+            assets: list[Path], evidence: dict, draft_exists: bool,
+            extra_tags: list[str] | None = None) -> None:
     """Create a draft, promote immutable release refs, attach proof, then publish."""
     if draft_exists:
         subprocess.run(["gh", "release", "edit", tag, "--repo", repository,
@@ -307,6 +308,9 @@ def publish(repository: str, master_sha: str, tag: str, notes: Path,
         tagged, pinned, _ = master_image_tags(repository, master_sha, tag, isa)
         promote_tag(tagged, image, immutable=True)
         promote_tag(pinned, image, immutable=True)
+        if isa == "AVX512":
+            for extra in extra_tags or []:
+                promote_tag(extra, image, immutable=False)
     subprocess.run(["gh", "release", "upload", tag, "--repo", repository,
                     "--clobber", *(str(asset) for asset in assets)], check=True)
     subprocess.run(["gh", "release", "edit", tag, "--repo", repository,
@@ -322,6 +326,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--plan-only", action="store_true",
                         help="validate and render without writing registry or GitHub release state")
+    parser.add_argument("--extra-tags", action="append", dest="extra_tags", default=[],
+                        help="docker/metadata-action full reference to alias on the release "
+                             "(repeatable); promoted as mutable aliases on the default ISA")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repository):
         parser.error("--repository requires OWNER/REPO")
@@ -369,7 +376,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.plan_only:
         draft_exists = any(release.get("tag_name") == tag and release.get("draft")
                            for release in releases)
-        publish(args.repository, args.master_sha, tag, notes, assets, evidence, draft_exists)
+        publish(args.repository, args.master_sha, tag, notes, assets, evidence, draft_exists,
+                args.extra_tags)
         receipt["published"] = True
         write_json(args.output / "master-release.json", receipt)
     return 0

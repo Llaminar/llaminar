@@ -262,6 +262,14 @@ movable. The build receipt explicitly records `validation: build-only` and
 contains no invented test result. These are uncertified trunk images, not
 certified release artifacts.
 
+The build and publication jobs derive their OCI metadata from git context with
+`docker/metadata-action`. Its `labels` output is injected into the build as
+`org.opencontainers.image.*` provenance labels (revision, source, created) via
+`LLAMINAR_OCI_LABELS`, and its `tags` output adds the standard `sha-<sha>` and
+`latest` aliases to the default-ISA runtime through `LLAMINAR_OCI_TAGS`. The
+`org.llaminar.*` admission labels and the digest-pinned publication logic are
+unchanged.
+
 The ARM64 PR check and ARM64 publication job use the same OCI toolchain
 cache action and bind the verified NEON manifest to each source build. A
 cold ARM64 job checkpoints the CUDA SDK in the Actions cache under

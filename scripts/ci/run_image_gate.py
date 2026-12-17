@@ -85,6 +85,43 @@ def revision_tag(base: str, isa: str, revision: str) -> str:
     return runtime_tag(f"{base}-{revision}", isa)
 
 
+def extra_runtime_tags(args, base: str) -> list[str]:
+    """Collect docker/metadata-action aliases to publish alongside master tags.
+
+    ``--extra-tags`` and the ``LLAMINAR_OCI_TAGS`` environment variable (one
+    full reference per line, as emitted by ``docker/metadata-action``) are
+    merged. Only refs naming the same repository as the certified master tag
+    are admitted, so an unrelated reference can never be moved by this gate.
+    """
+    repository = base.rsplit(":", 1)[0]
+    tags = list(getattr(args, "extra_tags", None) or [])
+    tags.extend(line.strip() for line in os.environ.get("LLAMINAR_OCI_TAGS", "").splitlines()
+                if line.strip())
+    admitted: list[str] = []
+    for tag in tags:
+        if tag.rsplit(":", 1)[0] != repository:
+            raise ValueError(f"extra tag {tag!r} does not name the master repository {repository!r}")
+        if tag not in admitted:
+            admitted.append(tag)
+    return admitted
+
+
+def publish_extra_tags(runtime: str, isa: str, extra_tags: list[str], directory: Path) -> None:
+    """Alias metadata-action refs to the admitted runtime for the default ISA.
+
+    The standard branch/sha/latest aliases name the repository, not a per-ISA
+    variant, so they are published only for the AVX512 (default) runtime; the
+    AVX2 sibling keeps its own ``-avx2`` grammar and is never collided with.
+    """
+    if isa != "AVX512":
+        return
+    for tag in extra_tags:
+        run(["docker", "tag", runtime, tag], directory / "stage.log")
+        if image_identity(tag)["id"] != runtime:
+            raise ValueError(f"metadata-action tag {tag!r} no longer names its admitted runtime image")
+        run(["docker", "push", tag], directory / "stage.log")
+
+
 def remote_image_id(tag: str) -> str | None:
     """Read a registry tag's config digest before writing a source-pinned alias.
 
@@ -424,7 +461,7 @@ def run_pr_tests(images: dict, directory: Path,
 
 
 def publish_runtime(images: dict, isa: str, base: str, revision: str,
-                    directory: Path) -> dict:
+                    directory: Path, extra_tags: list[str] | None = None) -> dict:
     """Publish an authenticated source-ref alias before moving its branch alias."""
     runtime = images[ImageRole.RUNTIME.value]
     tag = runtime_tag(base, isa)
@@ -438,10 +475,12 @@ def publish_runtime(images: dict, isa: str, base: str, revision: str,
             raise ValueError("master publication tag no longer names its admitted runtime image")
         if alias != pinned or existing is None:
             run(["docker", "push", alias], directory / "publish.log")
+    publish_extra_tags(runtime["id"], isa, extra_tags or [], directory)
     return {"tag": tag, "ref_tag": pinned, "image": runtime["id"]}
 
 
-def stage_runtime(runtime: str, isa: str, base: str, directory: Path) -> str:
+def stage_runtime(runtime: str, isa: str, base: str, directory: Path,
+                  extra_tags: list[str] | None = None) -> str:
     """Upload one admitted image to a rolling scratch tag and capture its manifest digest."""
     tag = runtime_tag(f"{base}-staging", isa)
     run(["docker", "tag", runtime, tag], directory / "stage.log")
@@ -453,10 +492,12 @@ def stage_runtime(runtime: str, isa: str, base: str, directory: Path) -> str:
         raise ValueError("master staging tag has no immutable manifest digest")
     if remote_image_id(f"{base.rsplit(':', 1)[0]}@{manifest}") != runtime:
         raise ValueError("staged manifest does not contain the admitted runtime")
+    publish_extra_tags(runtime, isa, extra_tags or [], directory)
     return manifest
 
 
-def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path) -> dict:
+def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path,
+                        extra_tags: list[str] | None = None) -> dict:
     """Admit both immutable registry images before writing any public master alias."""
     images = {}
     repository = base.rsplit(":", 1)[0]
@@ -501,6 +542,9 @@ def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path)
     for isa, (ref, runtime, pinned, _) in images.items():
         tag = runtime_tag(base, isa)
         copy(ref, tag, runtime)
+        if isa == "AVX512":
+            for extra in extra_tags or []:
+                copy(ref, extra, runtime)
         result[isa] = {"runtime_image": runtime,
                        "publication": {"tag": tag, "ref_tag": pinned, "image": runtime}}
     return result
@@ -529,6 +573,9 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
                              help="verify disjoint union across fanned-out PR host shard and GPU receipts")
     parser.add_argument("--cpu-isa", choices=SHIPPING_ISAS, action="append", dest="cpu_isas",
                         help="explicit local diagnostic ISA subset; publication requires both")
+    parser.add_argument("--extra-tags", action="append", dest="extra_tags",
+                        help="docker/metadata-action full reference to alias alongside the master "
+                             "tags (repeatable); merged with LLAMINAR_OCI_TAGS")
     parser.add_argument("--pr-gpus", type=PRGPUCoverage,
                         choices=[coverage.value for coverage in PRGPUCoverage],
                         default=None,
@@ -578,6 +625,7 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     """Finish both admitted ISA transactions before publishing either runtime."""
     args = parse_arguments(argv)
+    extra_tags = extra_runtime_tags(args, args.image) if args.image else []
     needs_native_cpu = (
         not args.build_only
         and not args.publish_staged
@@ -601,7 +649,8 @@ def main(argv: list[str] | None = None) -> int:
                "validation": validation_label}
     write_json(args.output / "image-gate.json", receipt)
     if args.publish_staged:
-        receipt["variants"] = publish_staged_pair(args.publish_staged, source, args.image, args.output)
+        receipt["variants"] = publish_staged_pair(args.publish_staged, source, args.image, args.output,
+                                                  extra_tags)
         receipt["complete"] = receipt["published"] = True
         write_json(args.output / "image-gate.json", receipt)
         return 0
@@ -643,7 +692,8 @@ def main(argv: list[str] | None = None) -> int:
             require_image(images[ImageRole.RUNTIME.value], source, isa, ImageRole.RUNTIME)
             variant = {"runtime_image": images[ImageRole.RUNTIME.value]["id"]}
             if args.stage:
-                variant["staged_manifest"] = stage_runtime(variant["runtime_image"], isa, args.image, directory)
+                variant["staged_manifest"] = stage_runtime(variant["runtime_image"], isa, args.image,
+                                                            directory, extra_tags)
         elif args.stage_test_runner:
             images = build(build_args, source, directory,
                            roles=(ImageRole.TEST_RUNNER,),
@@ -651,7 +701,7 @@ def main(argv: list[str] | None = None) -> int:
             require_image(images[ImageRole.TEST_RUNNER.value], source, isa, ImageRole.TEST_RUNNER,
                           test_inventory=TestRunnerInventory.MODEL_FREE)
             test_id = images[ImageRole.TEST_RUNNER.value]["id"]
-            manifest = stage_runtime(test_id, isa, args.image, directory)
+            manifest = stage_runtime(test_id, isa, args.image, directory, extra_tags)
             repo_base = args.image.rsplit(":", 1)[0]
             variant = {
                 "test_runner_image": test_id,
@@ -725,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
         for isa in args.cpu_isas:
             images = {ImageRole.RUNTIME.value: {"id": receipt["variants"][isa]["runtime_image"]}}
             receipt["variants"][isa]["publication"] = publish_runtime(
-                images, isa, args.image, source["revision"], args.output / isa.lower())
+                images, isa, args.image, source["revision"], args.output / isa.lower(), extra_tags)
             write_json(args.output / "image-gate.json", receipt)
         receipt["published"] = True
     write_json(args.output / "image-gate.json", receipt)

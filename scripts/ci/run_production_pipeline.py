@@ -392,6 +392,30 @@ def source_image_tag(source: dict, cpu_isa: str, role: ImageRole, *,
     return f"llaminar-ci:{source['tree'][:16]}-{cpu_isa.lower()}{suffix}-{role.value}"
 
 
+def oci_label_arguments() -> list[str]:
+    """Inject docker/metadata-action OCI labels into the buildx invocation.
+
+    The workflow computes ``org.opencontainers.image.*`` labels from git
+    context via ``docker/metadata-action`` and exports them here as
+    newline-separated ``key=value`` pairs. Each becomes a buildx ``--label``
+    that overrides the Dockerfile's static ``LABEL`` for the same key, so the
+    published image carries the standard provenance labels the registry and
+    attestation tooling expect. ``org.llaminar.*`` labels are untouched and
+    still come from the Dockerfile build args, keeping image admission intact.
+    """
+    raw = os.environ.get("LLAMINAR_OCI_LABELS", "")
+    arguments: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        key, _, value = line.partition("=")
+        if not key or not value:
+            raise ValueError(f"LLAMINAR_OCI_LABELS requires key=value labels, got {line!r}")
+        arguments.extend(["--label", f"{key}={value}"])
+    return arguments
+
+
 def build(args, source: dict, directory: Path, *,
           test_inventory: TestRunnerInventory = TestRunnerInventory.FULL_MATRIX,
           roles: tuple[ImageRole, ...] = tuple(ImageRole)) -> dict:
@@ -443,6 +467,7 @@ def build(args, source: dict, directory: Path, *,
                    "--build-arg", f"LLAMINAR_CPU_ISA={args.cpu_isa}",
                    *ccache_arguments,
                    *toolchain_arguments,
+                   *oci_label_arguments(),
                    *persistent_build_cache_arguments(args.cpu_isa, role,
                                                      external_cache_owner), str(context)]
         started = time.monotonic()
