@@ -147,14 +147,16 @@ def _run_pr_scope(
     # vendors through the same Docker device/group authority as production.
     # Death tests intentionally trap in subprocesses. A core dump for each trap
     # can exhaust the replay deadline on hosts with a crash-reporting service.
-    # Mount a writable tmpfs on CTest's Testing/ directory and give each
-    # container an isolated writable HOME under /ci-results so a cloud-built
-    # test-runner image executes cleanly across runners with different host UIDs
-    # and across concurrent single-vendor GPU containers.
+    # Mount writable tmpfs volumes on CTest's Testing/ and mpi-sessions/
+    # directories and give each container an isolated writable HOME under
+    # /ci-results so a cloud-built test-runner image executes cleanly across
+    # runners with different host UIDs and across concurrent single-vendor GPU
+    # containers.
     home_rel = f"{prefix}-home"
     (directory / home_rel).mkdir(parents=True, exist_ok=True)
     launch = ["docker", "run", "--rm", "--name", name, "--ulimit", "core=0:0",
               "--tmpfs", "/src/build_v2_integration/Testing:rw,mode=1777",
+              "--tmpfs", "/src/build_v2_integration/tests/v2/mpi-sessions:rw,mode=1777",
               "-e", f"HOME=/ci-results/{home_rel}",
               "-e", "PYTHONDONTWRITEBYTECODE=1",
               *docker_paths.device_args(image, backends, user=f"{os.getuid()}:{os.getgid()}"),

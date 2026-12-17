@@ -1239,6 +1239,8 @@ esac
 
             def run(command, log):
                 self.assertEqual(command[:3], ["docker", "run", "--rm"])
+                self.assertIn("/src/build_v2_integration/Testing:rw,mode=1777", command)
+                self.assertIn("/src/build_v2_integration/tests/v2/mpi-sessions:rw,mode=1777", command)
                 start = command.index("test-runner-avx512")
                 self.assertNotIn("--gpus", command)
                 self.assertNotIn("--device", command)
