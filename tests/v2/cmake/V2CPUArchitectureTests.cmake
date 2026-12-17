@@ -1676,8 +1676,10 @@ foreach(scope IN ITEMS Unit Integration)
         COMMAND "${CMAKE_COMMAND}" -P
             "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/cmake/TestCPUInstructionSet.cmake"
         LABELS ${labels})
+    # Place mock ELF/Mach-O reader scripts under tests/v2/mpi-sessions, which is
+    # mounted rw,exec inside read-only PR test-runner containers (Testing/ is noexec).
     v2_add_core_free_test(V2_${scope}_OpenMPNativeIdentityContract
-        COMMAND "${CMAKE_COMMAND}" "-DWORK_DIR=${CMAKE_BINARY_DIR}/Testing/cpu_native_identity_${scope}"
+        COMMAND "${CMAKE_COMMAND}" "-DWORK_DIR=${CMAKE_BINARY_DIR}/tests/v2/mpi-sessions/cpu_native_identity_${scope}"
             -P "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/cmake/TestOpenMPNativeIdentity.cmake"
         LABELS ${labels})
 endforeach()

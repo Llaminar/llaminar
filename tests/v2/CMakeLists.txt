@@ -43663,14 +43663,16 @@ foreach(QFN_PROVIDER_BACKEND IN ITEMS CUDA ROCm)
             set(QFN_PROVIDER_LOCK rocm_gpu_0)
         endif()
         add_v2_test(V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderSourceReplay
-            COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
-                --gtest_filter=PooledImmutableProviderSourceDevice.${QFN_PROVIDER_BACKEND}CapturedRealProviderResetReplay
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py
+                $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
+                --gtest_filter=Capacity/ProviderCapacityReplay.${QFN_PROVIDER_BACKEND}CapturedRealProviderResetReplay/*
             LABELS "V2;Integration;ProductionTestPreflight;${QFN_PROVIDER_BACKEND};Ngram;Source;Ownership;TraceReplay;Capture;Component;Regression"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_PROVIDER_LOCK} ENVIRONMENT ${QFN_PROVIDER_ENV})
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderSourceReplay)
         add_v2_test(V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderFailureReplay
-            COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
-                --gtest_filter=PooledImmutableProviderSourceDevice.${QFN_PROVIDER_BACKEND}CapturedRealProviderFailureReplay
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py
+                $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
+                --gtest_filter=Capacity/ProviderCapacityReplay.${QFN_PROVIDER_BACKEND}CapturedRealProviderFailureReplay/*
             LABELS "V2;Integration;ProductionTestPreflight;${QFN_PROVIDER_BACKEND};Ngram;Source;Ownership;TraceReplay;Capture;Component;Regression"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_PROVIDER_LOCK} ENVIRONMENT ${QFN_PROVIDER_ENV})
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderFailureReplay)
@@ -43760,6 +43762,9 @@ foreach(QFN_POOLED_PRODUCTION_BACKEND IN ITEMS CUDA ROCm)
             if(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionColdArenaSealReplay")
                 set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
                 set(_provider_filter Capacity/ProviderColdArenaSeal.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
+            elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ACKReadyCancellationReplay")
+                set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
+                set(_provider_filter ACKCase/ProviderACKReadyCancellation.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
             endif()
             add_v2_test(V2_Integration_${QFN_POOLED_PRODUCTION_BACKEND}_PooledImmutable${QFN_POOLED_PRODUCTION_CASE}
                 COMMAND ${_provider_launcher} $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
