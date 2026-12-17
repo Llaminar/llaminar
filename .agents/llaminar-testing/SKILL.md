@@ -54,23 +54,21 @@ MTP activity, movement obligations and captured production-path evidence.
 Non-draft feature PRs into `master` use `.github/workflows/pr.yml` through the
 protected `pr-tests.yml@master` reusable workflow. Both the caller and
 reusable job reject drafts before allocating runners; `ready_for_review` starts
-the checks when a draft becomes ready. The dedicated
-`llaminar-develop-108` runner (label `llaminar-develop-avx2`) builds the AVX2
-companion; the repository runner labeled `llaminar-avx512` builds AVX512. These
-full-backend `model-free` transactions run in parallel. Each runs complete
-device-free `Unit` and
-the production-preflight `host` lane selected by the canonical scheduler.
-The Unit/host container exposes no GPU devices or model mounts.
-Each job calls `run_image_gate.py --cpu-isa <ISA>`
-without `--build-only` or `--publish`. CPU admission rejects unsupported
-hardware before compiling. Every discovered Unit and host test must run
-without skips. Unit uses unrestricted parallelism; host retains canonical
-serial scheduling. AVX2 adds `--pr-gpus CUDA+ROCm`; AVX512 selects `none`.
-The AVX2 driver then opens a separate GPU container and runs every supported
-CUDA, ROCm and exclusive test in the canonical `ProductionTestPreflight`
-inventory. The production scheduler and native hardware observation own
-selection, including mixed-backend and multi-rank cases. CUDA, ROCm and
-exclusive lanes run sequentially on this host's one CPU package. Both vendors
+the checks when a draft becomes ready. GitHub-hosted `ubuntu-24.04` runners fan
+out `AVX2` `Integration+Release` compile shards and stage a digest-pinned
+`model-free` `test-runner` image. Four parallel `ubuntu-24.04` runners then run
+disjoint shards of complete device-free `AVX2` `Unit` and the
+production-preflight `host` lane (with no GPU devices or model mounts), while
+the dedicated `llaminar-develop-108` runner (label `llaminar-develop-avx2`)
+concurrently pulls the staged `AVX2` image (zero local compile) and runs
+parallel `CUDA || ROCm` hardware preflight followed by the `exclusive` lane.
+Every discovered Unit and host test must run without skips. Unit uses
+unrestricted parallelism; host retains canonical serial scheduling.
+The AVX2 GPU preflight runs every supported CUDA, ROCm and exclusive test in
+the canonical `ProductionTestPreflight` inventory. The production scheduler and
+native hardware observation own selection, including mixed-backend and
+multi-rank cases. Single-vendor CUDA and ROCm containers run in parallel on
+`llaminar-develop-avx2`, followed by the `exclusive` mixed-vendor lane. Both vendors
 are required. Missing declared geometry produces a pre-launch JUnit skip in
 `pr-tests/gpu/hardware-skips.xml` with the original observations. Failures and
 runtime skips in selected tests fail the gate. Never infer GPU counts from
@@ -130,8 +128,8 @@ open a PR into `master`. Use Conventional Commit messages and PR titles. See
 branch policy and the documentation/CI-only maintenance exception. Use the
 current protected workflow definitions when working from an older feature checkout.
 
-The `master` ruleset requires `PR / Unit + hardware preflight (AVX2)`,
-`PR / Unit + host (AVX512)` and `ARM64 build and Unit + host` on an
+The `master` ruleset requires `PR / Unit + hardware preflight (AVX2)`
+and `ARM64 build and Unit + host` on an
 up-to-date merge candidate. Keep the context names bound to their GitHub
 Actions job names. Preview the CI ruleset with
 `python3 scripts/ci/apply_master_ruleset.py --master-only`. With repository

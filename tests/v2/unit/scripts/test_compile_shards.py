@@ -281,6 +281,64 @@ class CompileShardTests(unittest.TestCase):
         self.assertNotIn("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", rel_cmd)
         self.assertIn("-DLLAMINAR_BUILD_TESTS=OFF", rel_cmd)
 
+    def test_filter_isolated_targets_defers_cross_backend_integration_tests_for_all_kinds(self):
+        from unittest.mock import patch
+
+        inputs_by_probe = {
+            "CMakeFiles/cuda_backend.dir/k.cu.o": "src/k.cu\n",
+            "tests/CMakeFiles/v2_test_cuda_e2e.dir/t.cu.o": (
+                "tests/t.cu\nCMakeFiles/rocm_backend.dir/r.hip.o\nCMakeFiles/cuda_backend.dir/cmake_device_link.o\n"
+            ),
+            "CMakeFiles/rocm_backend.dir/r.hip.o": "src/r.hip\n",
+            "tests/CMakeFiles/v2_test_rocm_e2e.dir/t.hip.o": (
+                "tests/t.hip\nCMakeFiles/cuda_backend.dir/k.cu.o\n"
+            ),
+            "CMakeFiles/llaminar2_core.dir/a.cpp.o": "src/a.cpp\n",
+            "CMakeFiles/llaminar2.dir/main.cpp.o": "src/main.cpp\nCMakeFiles/cuda_backend.dir/k.cu.o\n",
+        }
+        with patch.object(shard_mod.subprocess, "check_output", side_effect=lambda cmd, **_: inputs_by_probe[cmd[-1]]):
+            kept_cu, skip_cu = shard_mod.filter_isolated_targets(
+                Path("/unused"), "cuda",
+                ["CMakeFiles/cuda_backend.dir/k.cu.o", "tests/CMakeFiles/v2_test_cuda_e2e.dir/t.cu.o"],
+            )
+            kept_hip, skip_hip = shard_mod.filter_isolated_targets(
+                Path("/unused"), "rocm",
+                ["CMakeFiles/rocm_backend.dir/r.hip.o", "tests/CMakeFiles/v2_test_rocm_e2e.dir/t.hip.o"],
+            )
+            kept_cpp, skip_cpp = shard_mod.filter_isolated_targets(
+                Path("/unused"), "cpp",
+                ["CMakeFiles/llaminar2_core.dir/a.cpp.o", "CMakeFiles/llaminar2.dir/main.cpp.o"],
+            )
+        self.assertEqual(kept_cu, ["CMakeFiles/cuda_backend.dir/k.cu.o"])
+        self.assertEqual(skip_cu, ["tests/CMakeFiles/v2_test_cuda_e2e.dir/t.cu.o"])
+        self.assertEqual(kept_hip, ["CMakeFiles/rocm_backend.dir/r.hip.o"])
+        self.assertEqual(skip_hip, ["tests/CMakeFiles/v2_test_rocm_e2e.dir/t.hip.o"])
+        self.assertEqual(kept_cpp, ["CMakeFiles/llaminar2_core.dir/a.cpp.o"])
+        self.assertEqual(skip_cpp, ["CMakeFiles/llaminar2.dir/main.cpp.o"])
+
+    def test_resolve_object_source_path_resolves_tests_subdir_and_parent_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            src_v2 = repo / "src/v2"
+            (src_v2 / "core").mkdir(parents=True)
+            (repo / "tests/v2/integration").mkdir(parents=True)
+            hdr = src_v2 / "core/big_header.h"
+            hdr.write_text("// " + ("x" * 4096) + "\n", encoding="utf-8")
+            test_cpp = repo / "tests/v2/integration/Test__Heavy.cpp"
+            test_cpp.write_text('#include "core/big_header.h"\nint main() { return 0; }\n', encoding="utf-8")
+
+            target = "tests/v2/CMakeFiles/v2_test_heavy.dir/integration/Test__Heavy.cpp.o"
+            resolved = shard_mod.resolve_object_source_path(target, src_v2, repo / "build_v2_integration")
+            self.assertEqual(resolved, test_cpp.resolve())
+            weights = shard_mod.estimate_target_weights([target], src_v2, repo / "build_v2_integration")
+            self.assertGreater(weights[target], 4096)
+
+            parent_target = "CMakeFiles/v2_test_heavy.dir/__/__/tests/v2/integration/Test__Heavy.cpp.o"
+            self.assertEqual(
+                shard_mod.resolve_object_source_path(parent_target, src_v2, repo / "build_v2_integration"),
+                test_cpp.resolve(),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

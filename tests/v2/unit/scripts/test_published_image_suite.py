@@ -1484,8 +1484,6 @@ class PublishedImageSuiteTests(unittest.TestCase):
         self.assertEqual(checks["required_status_checks"], [
             {"context": "PR / Unit + hardware preflight (AVX2)",
              "integration_id": 15368},
-            {"context": "PR / Unit + host (AVX512)",
-             "integration_id": 15368},
             {"context": "ARM64 build and Unit + host",
              "integration_id": 15368}])
         self.assertEqual(master_ruleset.proposed_master_ruleset(proposed), proposed)
