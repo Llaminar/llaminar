@@ -802,7 +802,7 @@ function(discover_v2_parity_tests TARGET)
     cmake_parse_arguments(
         ARG
         "MODEL_FREE_NATIVE"
-        "MPI_PROCS;TEST_PREFIX;TIMEOUT;PRODUCTION_PERF_STATS_FILTER;SOURCE_ADMISSION_MTP_SOURCE_KIND;SOURCE_ADMISSION_TIMEOUT"
+        "MPI_PROCS;TEST_PREFIX;TIMEOUT;PRODUCTION_PERF_STATS_FILTER;SOURCE_ADMISSION_MTP_SOURCE_KIND;SOURCE_ADMISSION_TIMEOUT;DISCOVERY_EXECUTABLE"
         "NATIVE_BACKENDS;LABELS;MODEL_FILES;CPU_MODEL_FILES;CUDA_MODEL_FILES;ROCM_MODEL_FILES;PRODUCTION_ISOLATED_TESTS;SOURCE_ADMISSION_MTP_MODEL_FILES;ENVIRONMENT"
         ${ARGN})
     # Native discovery retains the explicitly selected original Release owner;
@@ -825,6 +825,17 @@ function(discover_v2_parity_tests TARGET)
         message(FATAL_ERROR "Parity discovery requires the original MPI session helper target")
     endif()
     add_dependencies(${TARGET} llaminar_mpi_session)
+
+    set(_discovery_executable_arg "")
+    set(_discovery_executable_identity "")
+    if(ARG_DISCOVERY_EXECUTABLE)
+        if(NOT TARGET ${ARG_DISCOVERY_EXECUTABLE})
+            message(FATAL_ERROR "Parity discovery DISCOVERY_EXECUTABLE target does not exist: ${ARG_DISCOVERY_EXECUTABLE}")
+        endif()
+        add_dependencies(${TARGET} ${ARG_DISCOVERY_EXECUTABLE})
+        set(_discovery_executable_arg "$<TARGET_FILE:${ARG_DISCOVERY_EXECUTABLE}>")
+        set(_discovery_executable_identity "discovery_executable=$<TARGET_FILE:${ARG_DISCOVERY_EXECUTABLE}>\n")
+    endif()
 
     # The same executable inventory serves numerical and tagged HTTP discovery.
     # No runner or CI adapter maintains a second list of model binaries.
@@ -904,6 +915,7 @@ function(discover_v2_parity_tests TARGET)
     endif()
     string(CONCAT _discovery_identity
         "${_native_identity}"
+        "${_discovery_executable_identity}"
         "target=${TARGET}\n"
         "mpi_session_helper=$<TARGET_FILE:llaminar_mpi_session>\n"
         "mpi_session_root=${CMAKE_CURRENT_BINARY_DIR}/mpi-sessions/parity\n"
@@ -929,6 +941,10 @@ function(discover_v2_parity_tests TARGET)
     file(GENERATE OUTPUT "${_discovery_identity_file}" CONTENT "${_discovery_identity}")
     set_property(TARGET ${TARGET} APPEND PROPERTY
         LINK_DEPENDS "${_discovery_identity_file}" "$<TARGET_FILE:llaminar_mpi_session>")
+    if(ARG_DISCOVERY_EXECUTABLE)
+        set_property(TARGET ${TARGET} APPEND PROPERTY
+            LINK_DEPENDS "$<TARGET_FILE:${ARG_DISCOVERY_EXECUTABLE}>")
+    endif()
 
     # Working directory: project root (CMAKE_SOURCE_DIR is src/v2, go up two levels)
     get_filename_component(_working_dir "${CMAKE_SOURCE_DIR}/../.." ABSOLUTE)
@@ -940,6 +956,7 @@ function(discover_v2_parity_tests TARGET)
             -D "MODEL_FREE_NATIVE=${ARG_MODEL_FREE_NATIVE}"
             -D "NATIVE_BACKENDS=${ARG_NATIVE_BACKENDS}"
             -D "TEST_EXECUTABLE=$<TARGET_FILE:${TARGET}>"
+            -D "DISCOVERY_EXECUTABLE=${_discovery_executable_arg}"
             -D "CTEST_FILE=${_ctest_file}"
             -D "MPI_SESSION_HELPER=$<TARGET_FILE:llaminar_mpi_session>"
             -D "MPI_SESSION_ROOT=${CMAKE_CURRENT_BINARY_DIR}/mpi-sessions/parity"
@@ -45919,8 +45936,23 @@ if(TARGET v2_integration_captured_transfer_channel)
         list(APPEND _fixed_native_backends ROCm)
     endif()
     if(_fixed_native_backends)
+        # Host-portable inventory emitter compiled from the exact same
+        # CanonicalVerifierFormatLabels.h header and backend macros so
+        # cross-ISA builds (e.g. AVX-512 on an AVX2 cloud runner) never
+        # execute AVX-512-compiled libllaminar2_core.so during POST_BUILD.
+        add_executable(v2_native_fixed_head_pipeline_inventory
+            integration/transfer/NativeFixedHeadPipelineInventoryMain.cpp)
+        target_include_directories(v2_native_fixed_head_pipeline_inventory PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_features(v2_native_fixed_head_pipeline_inventory PRIVATE cxx_std_23)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
+            target_compile_options(v2_native_fixed_head_pipeline_inventory PRIVATE
+                -mno-avx512f -mno-avx512bw -mno-avx512dq -mno-avx512vl -mno-avx512vnni
+                -mno-avx2 -mno-avx -mno-fma -mno-f16c -mno-bmi -mno-bmi2 -mno-popcnt -mno-sse4.1)
+        endif()
         discover_v2_parity_tests(v2_integration_captured_transfer_channel
             MODEL_FREE_NATIVE NATIVE_BACKENDS ${_fixed_native_backends}
+            DISCOVERY_EXECUTABLE v2_native_fixed_head_pipeline_inventory
             TEST_PREFIX V2_Integration_NativeFixedHeadPipeline
             LABELS "V2;Integration;ProductionTestPreflight;HardwareOptional;Devices2;FullDeviceInventory;Qwen4Exp;Pipeline;Collective;LiveExtent;ByteExact;GraphCapture;Component;Regression"
             MPI_PROCS 1 TIMEOUT 120)

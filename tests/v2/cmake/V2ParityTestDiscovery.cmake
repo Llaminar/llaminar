@@ -24,7 +24,11 @@
 # Inputs (via -D):
 #   MODEL_FREE_NATIVE - Explicit model-free original singleton codec discovery
 #   NATIVE_BACKENDS  - Configured compiled CUDA/ROCm families (no codec roster)
-#   TEST_EXECUTABLE  - Full path to the GTest binary
+#   TEST_EXECUTABLE  - Full path to the GTest binary registered in CTest
+#   DISCOVERY_EXECUTABLE - Optional host-portable listing binary (defaults to
+#                      TEST_EXECUTABLE) so cross-ISA builds can discover
+#                      compiled format inventories without executing target-ISA
+#                      instructions on the build host.
 #   CTEST_FILE       - Output .cmake file to generate
 #   MPI_SESSION_HELPER - Exact built original native MPI owner executable
 #   MPI_SESSION_ROOT - Absolute build-owned parent for per-test session bases
@@ -71,11 +75,19 @@ if(NOT IS_ABSOLUTE "${MPI_SESSION_ROOT}")
 endif()
 
 # --- Run the binary to discover tests (no mpirun needed) --------------------
+set(_discovery_executable "${TEST_EXECUTABLE}")
+if(DEFINED DISCOVERY_EXECUTABLE AND NOT "${DISCOVERY_EXECUTABLE}" STREQUAL "")
+    if(NOT IS_ABSOLUTE "${DISCOVERY_EXECUTABLE}" OR NOT EXISTS "${DISCOVERY_EXECUTABLE}" OR IS_DIRECTORY "${DISCOVERY_EXECUTABLE}")
+        message(FATAL_ERROR "V2ParityTestDiscovery: Invalid DISCOVERY_EXECUTABLE: ${DISCOVERY_EXECUTABLE}")
+    endif()
+    set(_discovery_executable "${DISCOVERY_EXECUTABLE}")
+endif()
+
 execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env
         "HWLOC_COMPONENTS=-gl,-opencl"
         "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1"
-        "${TEST_EXECUTABLE}" --gtest_list_tests
+        "${_discovery_executable}" --gtest_list_tests
     OUTPUT_VARIABLE _test_list_output
     ERROR_VARIABLE _discovery_error
     RESULT_VARIABLE _result
@@ -83,7 +95,7 @@ execute_process(
 )
 
 if(NOT _result EQUAL 0)
-    message(FATAL_ERROR "V2ParityTestDiscovery: Failed to list tests from ${TEST_EXECUTABLE} (exit ${_result}): ${_discovery_error}")
+    message(FATAL_ERROR "V2ParityTestDiscovery: Failed to list tests from ${_discovery_executable} (exit ${_result}): ${_discovery_error}")
 endif()
 
 # --- Parse gtest_list_tests output -------------------------------------------
