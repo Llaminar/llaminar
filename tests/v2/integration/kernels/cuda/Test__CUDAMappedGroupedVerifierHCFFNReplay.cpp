@@ -2202,7 +2202,15 @@ TEST(CUDAMappedGroupedVerifierHCFFNReplay, ProductionQ4KXLAndIQ1SWholeExpertM1An
             if (row_cap == 1)
             {
                 EXPECT_TRUE(spec.uses_m1_kernel) << "M=1 specialized TieredOverlay shard must dispatch dedicated M1 kernel";
-                EXPECT_GE(spec.grid, 200u) << "M=1 kernel must achieve 3-CTA/SM occupancy on sm_86";
+                int sm_count = 0;
+                ASSERT_EQ(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+                ASSERT_GT(sm_count, 0);
+                // prepareCUDAMappedGroupedVerifierHCFFN reserves 2 co-residency SMs when sm_count > 4.
+                const unsigned active_sms = sm_count > 4 ? static_cast<unsigned>(sm_count - 2)
+                                                         : static_cast<unsigned>(sm_count);
+                EXPECT_GE(spec.grid, active_sms * 3u)
+                    << "M=1 kernel must achieve 3-CTA/SM occupancy on sm_86 (sm_count=" << sm_count
+                    << ", active_sms=" << active_sms << ")";
             }
             else
             {

@@ -1677,7 +1677,7 @@ foreach(scope IN ITEMS Unit Integration)
             "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/cmake/TestCPUInstructionSet.cmake"
         LABELS ${labels})
     v2_add_core_free_test(V2_${scope}_OpenMPNativeIdentityContract
-        COMMAND "${CMAKE_COMMAND}" "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cpu_native_identity_${scope}"
+        COMMAND "${CMAKE_COMMAND}" "-DWORK_DIR=${CMAKE_BINARY_DIR}/Testing/cpu_native_identity_${scope}"
             -P "${V2_CPU_ARCHITECTURE_ROOT}/tests/v2/unit/cmake/TestOpenMPNativeIdentity.cmake"
         LABELS ${labels})
 endforeach()

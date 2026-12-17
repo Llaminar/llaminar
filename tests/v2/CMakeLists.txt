@@ -28998,7 +28998,7 @@ if(HAVE_CUDA)
             ${CMAKE_CURRENT_SOURCE_DIR}/integration/execution/graph/test_native_graph_stage_timing.py
             --observer $<TARGET_FILE:v2_cuda_native_graph_event_observer>
             --gpu-test $<TARGET_FILE:v2_test_gpu_graph_capture_execution_cuda>
-            --output-root ${CMAKE_CURRENT_BINARY_DIR}/native-stage-timing-preflight
+            --output-root ${CMAKE_BINARY_DIR}/Testing/native-stage-timing-preflight
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Observability;Timing;Regression"
         MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 60)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDANativeGraphStageTiming)

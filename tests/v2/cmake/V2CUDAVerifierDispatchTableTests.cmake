@@ -78,11 +78,21 @@ if(HAVE_CUDA)
         v2_test_device_scope(v2_integration_cuda_mapped_overlay_prefill_hcffn_replay FullInventory)
         add_v2_test(V2_Integration_CUDAMappedOverlayPrefillHCFFNReplay
             COMMAND $<TARGET_FILE:v2_integration_cuda_mapped_overlay_prefill_hcffn_replay>
+                --gtest_filter=-Test__CUDAMappedOverlayPrefillHCFFNReplay.Region2DirectP2PBroadcastOverlapReplay
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;MoE;ExpertOverlay;NativeQuantised;Prefill;Replay;Regression;Devices1"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
         if(TEST V2_Integration_CUDAMappedOverlayPrefillHCFFNReplay)
             list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAMappedOverlayPrefillHCFFNReplay)
+        endif()
+        add_v2_test(V2_Integration_CUDAMappedOverlayPrefillHCFFNP2PReplay
+            COMMAND $<TARGET_FILE:v2_integration_cuda_mapped_overlay_prefill_hcffn_replay>
+                --gtest_filter=Test__CUDAMappedOverlayPrefillHCFFNReplay.Region2DirectP2PBroadcastOverlapReplay
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;MoE;ExpertOverlay;NativeQuantised;Prefill;Replay;Regression;HardwareOptional;Devices2;CompletePeerAccess"
+            MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120
+            ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1;LLAMINAR_PERF_STATS_SUMMARY=1")
+        if(TEST V2_Integration_CUDAMappedOverlayPrefillHCFFNP2PReplay)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDAMappedOverlayPrefillHCFFNP2PReplay)
         endif()
     endif()
 
