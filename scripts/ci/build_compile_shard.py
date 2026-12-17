@@ -78,53 +78,68 @@ def _target_group_prefix(obj_target: str) -> str:
     return obj_target
 
 
-def filter_independent_cpp_targets(build_dir: Path, cpp_targets: list[str]) -> tuple[list[str], list[str]]:
-    """Exclude C++ targets whose Ninja order-only deps pull in GPU objects.
+def _forbidden_cross_backend_suffixes(kind: str) -> tuple[str, ...]:
+    """Return Ninja input suffixes forbidden inside a shard of @p kind."""
+    if kind == "cpp":
+        return (".cu.o", ".hip.o", "device_link.o")
+    if kind == "cuda":
+        return (".hip.o", "device_link.o")
+    if kind == "rocm":
+        return (".cu.o", "device_link.o")
+    return ()
 
-    Top-level executable wrappers (e.g. `CMakeFiles/llaminar2.dir/main.cpp.o`)
-    can depend via `add_dependencies()` on sibling executables that link
-    `libllaminar2_core.so` -> `libcuda_backend.a` / `librocm_backend.a`.
-    Leaving those 1-3 tiny entrypoints for the final `runtime` link job keeps
-    every `cpp` shard 100% free of GPU compilation.
+
+def filter_isolated_targets(
+    build_dir: Path, kind: str, targets: list[str]
+) -> tuple[list[str], list[str]]:
+    """Exclude target groups whose Ninja order-only deps pull in forbidden cross-backend objects.
+
+    Top-level executable or Integration test targets can depend via CMake order-only
+    edges on `libllaminar2_core.so` -> `libcuda_backend.a` + `librocm_backend.a`.
+    Leaving those few cross-backend test/wrapper objects for the final assembly job
+    (which has all backend objects cached) keeps every `cpp`, `cuda`, and `rocm`
+    shard strictly isolated with zero cross-backend compilation.
     """
+    forbidden_suffixes = _forbidden_cross_backend_suffixes(kind)
+    if not forbidden_suffixes:
+        return sorted(targets), []
+
     by_prefix: dict[str, list[str]] = defaultdict(list)
-    for target in cpp_targets:
+    for target in targets:
         by_prefix[_target_group_prefix(target)].append(target)
 
     kept: list[str] = []
     skipped: list[str] = []
-    for prefix, members in sorted(by_prefix.items()):
+    for _prefix, members in sorted(by_prefix.items()):
         probe = members[0]
         inputs = subprocess.check_output(
             ["ninja", "-C", str(build_dir), "-t", "inputs", probe],
             text=True,
         ).splitlines()
-        has_gpu_dep = any(
-            line.endswith((".cu.o", ".hip.o", "device_link.o")) for line in inputs
-        )
-        if has_gpu_dep:
+        if any(line.endswith(forbidden_suffixes) for line in inputs):
             skipped.extend(members)
         else:
             kept.extend(members)
     return sorted(kept), sorted(skipped)
 
 
+def filter_independent_cpp_targets(build_dir: Path, cpp_targets: list[str]) -> tuple[list[str], list[str]]:
+    """Backward-compatible wrapper filtering cross-backend dependencies for C++ shards."""
+    return filter_isolated_targets(build_dir, "cpp", cpp_targets)
+
+
 def verify_shard_isolation(build_dir: Path, kind: str, shard_targets: list[str]) -> None:
     """Fail fast if a shard's Ninja closure leaks forbidden cross-backend compiles."""
     if not shard_targets:
+        return
+    forbidden_suffixes = _forbidden_cross_backend_suffixes(kind)
+    if not forbidden_suffixes:
         return
     inputs = subprocess.check_output(
         ["ninja", "-C", str(build_dir), "-t", "inputs", *shard_targets],
         text=True,
     ).splitlines()
-    if kind == "cpp":
-        forbidden = [x for x in inputs if x.endswith((".cu.o", ".hip.o", "device_link.o"))]
-    elif kind == "cuda":
-        forbidden = [x for x in inputs if x.endswith((".hip.o", "device_link.o"))]
-    elif kind == "rocm":
-        forbidden = [x for x in inputs if x.endswith((".cu.o", "device_link.o"))]
-    else:
-        forbidden = []
+    forbidden = [x for x in inputs if x.endswith(forbidden_suffixes)]
     if forbidden:
         raise RuntimeError(
             f"shard kind={kind} leaked {len(forbidden)} forbidden cross-backend Ninja dependency(s): "
@@ -140,16 +155,31 @@ def resolve_object_source_path(obj_target: str, source_root: Path, build_dir: Pa
     marker = ".dir/"
     if marker in stem:
         rel = stem.split(marker, 1)[1]
-        candidate = source_root / rel
-        if candidate.is_file():
-            return candidate
+        # CMake encodes parent directory segments in Ninja object paths as `__`.
+        rel_norm = Path(*(".." if part == "__" else part for part in Path(rel).parts))
+        subdir = obj_target.split("CMakeFiles/", 1)[0] if "CMakeFiles/" in obj_target else ""
+        resolved_src = source_root.resolve()
+        repo_root = resolved_src.parents[1] if len(resolved_src.parents) >= 2 else resolved_src.parent
+        candidates: list[Path] = [source_root / rel_norm]
+        if subdir:
+            candidates.append(source_root / subdir / rel_norm)
+            candidates.append(repo_root / subdir / rel_norm)
+        candidates.append(repo_root / rel_norm)
+        if not rel.startswith("__"):
+            candidates.append(Path("/") / rel)
+        for candidate in candidates:
+            try:
+                if candidate.is_file():
+                    return candidate.resolve()
+            except OSError:
+                continue
         # FetchContent targets under _deps/<name>-build/.../CMakeFiles/<t>.dir/<rel>
         if obj_target.startswith("_deps/"):
             dep_build = obj_target.split("/", 2)[1]
             dep_src = dep_build.removesuffix("-build") + "-src"
             for probe in (
-                build_dir / "_deps" / dep_src / rel,
-                build_dir / "_deps" / dep_src / "src" / rel,
+                build_dir / "_deps" / dep_src / rel_norm,
+                build_dir / "_deps" / dep_src / "src" / rel_norm,
             ):
                 if probe.is_file():
                     return probe
@@ -235,9 +265,11 @@ def estimate_target_weights(
                         text = cur.read_text(encoding="utf-8", errors="ignore")
                     except OSError:
                         text = ""
+                    resolved_src = source_root.resolve()
+                    repo_root = resolved_src.parents[1] if len(resolved_src.parents) >= 2 else resolved_src.parent
                     for match in INCLUDE_RE.finditer(text):
                         inc = match.group(1)
-                        for base in (cur.parent, source_root):
+                        for base in (cur.parent, resolved_src, repo_root, repo_root / "tests" / "v2"):
                             candidate = (base / inc).resolve()
                             if candidate.is_file():
                                 includes.append(candidate)
@@ -448,15 +480,14 @@ def _compile_single_phase(
         configure_release_build(args, build_type=build_type, build_dir=build_dir)
 
     grouped = discover_llaminar2_objects(build_dir, targets=cmake_targets)
-    kind_targets = grouped[args.kind]
-    if args.kind == "cpp":
-        kind_targets, skipped_cpp = filter_independent_cpp_targets(build_dir, kind_targets)
-        if skipped_cpp:
-            print(
-                f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "
-                f"({build_type}) deferred {len(skipped_cpp)} GPU-linked wrapper object(s): {skipped_cpp[:5]}",
-                flush=True,
-            )
+    kind_targets, skipped_cross = filter_isolated_targets(build_dir, args.kind, grouped[args.kind])
+    if skipped_cross:
+        print(
+            f"==> [shard {args.kind}-{args.shard_index}/{args.shard_count}] "
+            f"({build_type}) deferred {len(skipped_cross)} cross-backend dependent {args.kind} object(s): "
+            f"{skipped_cross[:5]}",
+            flush=True,
+        )
     weights = estimate_target_weights(kind_targets, Path(args.source_dir), build_dir)
     shards = partition_targets_lpt(kind_targets, args.shard_count, weights=weights)
     my_targets = shards[args.shard_index]

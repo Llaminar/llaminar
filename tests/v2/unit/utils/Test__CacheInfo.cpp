@@ -41,9 +41,10 @@ namespace llaminar2::test
     TEST_F(Test__CacheInfo, L3CacheSizeIsReasonable)
     {
         uint32_t l3 = cpu_l3_cache_size();
-        // L3 cache is typically 4MB to 64MB shared
-        EXPECT_GE(l3, 2 * 1024 * 1024) << "L3 cache should be at least 2MB";
-        EXPECT_LE(l3, 256 * 1024 * 1024) << "L3 cache should be at most 256MB";
+        // L3 cache ranges from ~4MB on small CPUs up to >1GB on server 3D V-Cache parts
+        // (e.g. 260MB on Azure Emerald Rapids runners, 384-1152MB on EPYC server SKUs).
+        EXPECT_GE(l3, 2u * 1024u * 1024u) << "L3 cache should be at least 2MB";
+        EXPECT_LE(l3, 2u * 1024u * 1024u * 1024u) << "L3 cache should be at most 2GB";
     }
 
     TEST_F(Test__CacheInfo, CacheHierarchyIsOrdered)
