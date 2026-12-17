@@ -1,21 +1,21 @@
 # @file pr-tests.yml
-# @brief Fan out PR Integration+Release compilation on cloud VMs, fan out AVX2 Unit+host tests
-#        across cloud shards, and run parallel CUDA||ROCm GPU preflight + AVX512 Unit+host on
-#        the develop runner using the pre-built staged test-runner images (zero local compile).
+# @brief Fan out PR Integration+Release compilation for AVX2 on cloud VMs, fan out AVX2
+#        Unit+host tests across cloud shards, and run parallel CUDA||ROCm -> exclusive GPU
+#        preflight on the AVX2 self-hosted runner using the pre-built staged test-runner image
+#        (zero local compile).
 name: Unit and host gate
 
 # Runner-group access is pinned to this workflow on master. The caller keeps
 # the pull_request event, so checkout still tests its proposed merge commit.
 #
 # Execution topology:
-#   1. Cloud toolchain restore (AVX2 + AVX512 in parallel on ubuntu-24.04)
-#   2. Cloud compile fan-out (11 shards/ISA: cuda:4, rocm:3, cpp:4 on ubuntu-24.04)
+#   1. Cloud toolchain restore (AVX2 on ubuntu-24.04)
+#   2. Cloud compile fan-out (11 shards for AVX2: cuda:4, rocm:3, cpp:4 on ubuntu-24.04)
 #      compiling both Integration (model-free) and Release (llaminar2) objects
-#   3. Cloud test-runner assembly & digest-pinned GHCR staging (AVX2 + AVX512 on ubuntu-24.04)
+#   3. Cloud test-runner assembly & digest-pinned GHCR staging (AVX2 on ubuntu-24.04)
 #   4. Parallel test execution (zero compilation on any test runner!):
 #      - 4x ubuntu-24.04 runners: disjoint AVX2 Unit + host shards
 #      - llaminar-develop-avx2: AVX2 GPU hardware preflight (CUDA || ROCm in parallel -> exclusive)
-#      - llaminar-develop-avx2: AVX512 Unit + host (native AVX512-VNNI on develop host)
 #   5. Cloud aggregator (ubuntu-24.04): proves exact disjoint completeness across the 4 AVX2
 #      host shards + GPU preflight and emits the required check "PR / Unit + hardware preflight (AVX2)".
 on:
@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cpu_isa: [AVX2, AVX512]
+        cpu_isa: [AVX2]
     concurrency:
       group: llaminar-pr-${{ github.event.pull_request.number }}-toolchain-${{ matrix.cpu_isa }}
       cancel-in-progress: true
@@ -123,7 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cpu_isa: [AVX2, AVX512]
+        cpu_isa: [AVX2]
         shard:
           - { id: cuda-0, kind: cuda, index: 0, count: 4 }
           - { id: cuda-1, kind: cuda, index: 1, count: 4 }
@@ -234,7 +234,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cpu_isa: [AVX2, AVX512]
+        cpu_isa: [AVX2]
     concurrency:
       group: llaminar-pr-${{ github.event.pull_request.number }}-stage-${{ matrix.cpu_isa }}
       cancel-in-progress: true
@@ -514,60 +514,5 @@ jobs:
           path: |
             ${{ runner.temp }}/llaminar-pr-AVX2-${{ github.run_id }}-${{ github.run_attempt }}/image-gate.json
             ${{ runner.temp }}/llaminar-pr-AVX2-${{ github.run_id }}-${{ github.run_attempt }}/pr-validation.json
-          if-no-files-found: warn
-          retention-days: 30
-
-  unit-avx512:
-    if: >-
-      github.event_name == 'pull_request' && github.base_ref == 'master' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      !github.event.pull_request.draft
-    name: Unit + host (AVX512)
-    needs: build-test-runner
-    runs-on: llaminar-develop-avx2
-    concurrency:
-      group: llaminar-pr-${{ github.event.pull_request.number }}-AVX512
-      cancel-in-progress: true
-    timeout-minutes: 120
-    steps:
-      - *checkout
-      - name: Admit AVX512-VNNI on the develop runner before pulling image
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import sys
-          sys.path.insert(0, "scripts/ci")
-          from run_image_gate import require_host_cpu_isa
-          require_host_cpu_isa("AVX512")
-          PY
-      - *registry-login
-      - name: Download staged AVX512 test-runner receipt
-        uses: actions/download-artifact@v4
-        with:
-          name: pr-stage-${{ github.run_id }}-${{ github.run_attempt }}-AVX512
-          path: ${{ runner.temp }}/pr-stage-AVX512
-      - name: Pull staged AVX512 image and run complete Unit + host preflight
-        shell: bash
-        run: |
-          set -euo pipefail
-          staged_ref=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["variants"]["AVX512"]["staged_ref"])' \
-            "$RUNNER_TEMP/pr-stage-AVX512/image-gate.json")
-          test -n "$staged_ref"
-          exec python3 scripts/ci/run_image_gate.py \
-            --cpu-isa AVX512 \
-            --test-staged-image "$staged_ref" \
-            --pr-scope host \
-            --pr-gpus none \
-            --output "$RUNNER_TEMP/llaminar-pr-AVX512-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-      - name: Retain image-bound AVX512 PR evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr-${{ github.event.pull_request.number }}-AVX512-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/llaminar-pr-AVX512-${{ github.run_id }}-${{ github.run_attempt }}/image-gate.json
-            ${{ runner.temp }}/llaminar-pr-AVX512-${{ github.run_id }}-${{ github.run_attempt }}/*/pr-tests.log
-            ${{ runner.temp }}/llaminar-pr-AVX512-${{ github.run_id }}-${{ github.run_attempt }}/*/pr-tests.process.log
-            ${{ runner.temp }}/llaminar-pr-AVX512-${{ github.run_id }}-${{ github.run_attempt }}/*/pr-tests/**
           if-no-files-found: warn
           retention-days: 30

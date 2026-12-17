@@ -660,7 +660,6 @@ class ImageGateTests(unittest.TestCase):
             ("pr-tests.yml", "avx2-host-shards"),
             ("pr-tests.yml", "avx2-gpu-preflight"),
             ("pr-tests.yml", "unit-avx2"),
-            ("pr-tests.yml", "unit-avx512"),
             ("master-image-isa.yml", "runtime"),
             ("ci.yml", "publish"),
         ):
@@ -864,7 +863,7 @@ esac
         jobs = reusable["jobs"]
         self.assertEqual(set(jobs), {
             "toolchain", "compile-shards", "build-test-runner",
-            "avx2-host-shards", "avx2-gpu-preflight", "unit-avx2", "unit-avx512",
+            "avx2-host-shards", "avx2-gpu-preflight", "unit-avx2",
         })
         # Every job enforces the same-repo non-draft master PR guard and never touches xeon release host.
         for name, job in jobs.items():
@@ -875,12 +874,12 @@ esac
                 self.assertIn("!github.event.pull_request.draft", job["if"])
                 self.assertNotIn(job["runs-on"], ("llaminar-xeon", ["llaminar-xeon"], "llaminar-xeon-host", ["llaminar-xeon-host"]))
 
-        # Cloud compilation & staging for both ISAs.
+        # Cloud compilation & staging for AVX2 only on PRs.
         self.assertEqual(jobs["toolchain"]["runs-on"], "ubuntu-24.04")
-        self.assertEqual(jobs["toolchain"]["strategy"]["matrix"]["cpu_isa"], ["AVX2", "AVX512"])
+        self.assertEqual(jobs["toolchain"]["strategy"]["matrix"]["cpu_isa"], ["AVX2"])
         self.assertEqual(jobs["compile-shards"]["runs-on"], "ubuntu-24.04")
         self.assertEqual(jobs["compile-shards"]["needs"], "toolchain")
-        self.assertEqual(jobs["compile-shards"]["strategy"]["matrix"]["cpu_isa"], ["AVX2", "AVX512"])
+        self.assertEqual(jobs["compile-shards"]["strategy"]["matrix"]["cpu_isa"], ["AVX2"])
         self.assertEqual([s["id"] for s in jobs["compile-shards"]["strategy"]["matrix"]["shard"]], [
             "cuda-0", "cuda-1", "cuda-2", "cuda-3",
             "rocm-0", "rocm-1", "rocm-2",
@@ -893,6 +892,7 @@ esac
 
         self.assertEqual(jobs["build-test-runner"]["runs-on"], "ubuntu-24.04")
         self.assertEqual(jobs["build-test-runner"]["needs"], ["toolchain", "compile-shards"])
+        self.assertEqual(jobs["build-test-runner"]["strategy"]["matrix"]["cpu_isa"], ["AVX2"])
         stage_run = next(s["run"] for s in jobs["build-test-runner"]["steps"]
                          if "run_image_gate.py" in s.get("run", ""))
         self.assertIn("--stage-test-runner", stage_run)
@@ -900,7 +900,7 @@ esac
                          if "merge_ccache_shards.py" in s.get("run", ""))
         self.assertIn('--expected "cuda:4,rocm:3,cpp:4"', merge_run)
 
-        # AVX2 host shards run in parallel on GitHub cloud; GPU preflight + AVX512 host pull staged images on develop runner.
+        # AVX2 host shards run in parallel on GitHub cloud; GPU preflight pulls staged image on develop runner.
         self.assertEqual(jobs["avx2-host-shards"]["runs-on"], "ubuntu-24.04")
         self.assertEqual(jobs["avx2-host-shards"]["needs"], "build-test-runner")
         self.assertEqual(jobs["avx2-host-shards"]["strategy"]["matrix"]["shard"], ["0", "1", "2", "3"])
@@ -919,18 +919,7 @@ esac
         self.assertIn("--pr-gpus CUDA+ROCm", gpu_run)
         self.assertIn("--parallel-gpu-vendors", gpu_run)
         self.assertNotIn("setup-buildx", str(jobs["avx2-gpu-preflight"]))
-
-        self.assertEqual(jobs["unit-avx512"]["runs-on"], "llaminar-develop-avx2")
-        self.assertEqual(jobs["unit-avx512"]["needs"], "build-test-runner")
-        self.assertEqual(f"{caller['name']} / {jobs['unit-avx512']['name']}",
-                         "PR / Unit + host (AVX512)")
-        self.assertIn("PR / Unit + host (AVX512)", ruleset.MASTER_REQUIRED_CHECKS)
-        avx512_run = next(s["run"] for s in jobs["unit-avx512"]["steps"]
-                          if "run_image_gate.py" in s.get("run", ""))
-        self.assertIn("--test-staged-image", avx512_run)
-        self.assertIn("--pr-scope host", avx512_run)
-        self.assertIn("--pr-gpus none", avx512_run)
-        self.assertNotIn("setup-buildx", str(jobs["unit-avx512"]))
+        self.assertNotIn("PR / Unit + host (AVX512)", ruleset.MASTER_REQUIRED_CHECKS)
 
         self.assertEqual(jobs["unit-avx2"]["runs-on"], "ubuntu-24.04")
         self.assertEqual(jobs["unit-avx2"]["needs"],

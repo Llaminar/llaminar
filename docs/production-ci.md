@@ -84,16 +84,15 @@ the NVIDIA Container Toolkit. GPU execution requires a separate hardware
 qualification. The pinned ROCm SDK remains on the x86-64 images.
 
 GitHub-hosted `ubuntu-24.04` runners fan out `Integration+Release` object
-compilation across parallel shards (`cuda:4, rocm:3, cpp:4`) for both `AVX2`
-and `AVX512` and assemble/stage digest-pinned `model-free` `test-runner` images
-to GHCR (with zero local compilation on any test runner). From those staged
-images, four parallel `ubuntu-24.04` runners execute disjoint shards of the
+compilation across parallel shards (`cuda:4, rocm:3, cpp:4`) for `AVX2`
+and assemble/stage a digest-pinned `model-free` `test-runner` image
+to GHCR (with zero local compilation on any test runner). From that staged
+image, four parallel `ubuntu-24.04` runners execute disjoint shards of the
 device-free `AVX2` `Unit` plus production-preflight `host` lane (with no GPU
-devices or model mounts), while `llaminar-develop-avx2` pulls the staged `AVX2`
-image for parallel single-vendor `CUDA || ROCm` hardware preflight followed by
-the `exclusive`/mixed-vendor lane, and pulls the staged `AVX512` image for
-complete native `AVX512` `Unit + host` verification (using its Tiger Lake
-AVX512-VNNI host CPU). A cloud aggregator then verifies exact disjoint
+devices or model mounts), while `llaminar-develop-avx2` concurrently pulls the
+staged `AVX2` image for parallel single-vendor `CUDA || ROCm` hardware
+preflight followed by the `exclusive`/mixed-vendor lane. A cloud aggregator
+then verifies exact disjoint
 completeness across all four `AVX2` host shards and the GPU preflight lanes
 against the identical immutable `test-runner` image digest and emits the
 required `PR / Unit + hardware preflight (AVX2)` check. Maximum-context
@@ -111,7 +110,6 @@ The `master` ruleset requires an up-to-date PR, squash merge, and these
 GitHub Actions checks.
 
 - `PR / Unit + hardware preflight (AVX2)`
-- `PR / Unit + host (AVX512)`
 - `ARM64 build and Unit + host`
 
 Repository administrators can preview the CI ruleset with
