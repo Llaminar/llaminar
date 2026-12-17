@@ -55,17 +55,24 @@ benchmarks**, and **5-phase OpenCode stress**) across `4xMI50` (ROCm TP=4) and
 
 <!-- latest-release:begin -->
 
-**Latest vetted release:** [`2026-09-27.1`](https://github.com/Llaminar/llaminar/releases/tag/2026-09-27.1) (2026-09-27) · commit [`d3348d9a8c28`](https://github.com/Llaminar/llaminar/commit/d3348d9a8c28d753195bc11734a026f3af6d63ce) · [Release docs & certificates](https://llaminar.github.io/llaminar/releases/latest/)
+**Latest vetted release:** [`2026-12-15.1`](https://github.com/Llaminar/llaminar/releases/tag/2026-12-15.1) (2026-12-17) · commit [`c89d87c21afc`](https://github.com/Llaminar/llaminar/commit/c89d87c21afcafc48209e236bafa77101d480403) · [Release docs & certificates](https://llaminar.github.io/llaminar/releases/latest/)
 
-| Platform / CPU | Pinned release (`2026-09-27.1`) | Latest `master` |
+| Platform / CPU | Pinned release (`2026-12-15.1`) | Latest `master` |
 |---|---|---|
-| Linux x86-64 (`AVX512-VNNI`, CPU + CUDA + ROCm) | `ghcr.io/llaminar/llaminar:2026-09-27.1` | `ghcr.io/llaminar/llaminar:master` |
-| Linux x86-64 (`AVX2`, CPU + CUDA + ROCm) | `ghcr.io/llaminar/llaminar:2026-09-27.1-avx2` | `ghcr.io/llaminar/llaminar:master-avx2` |
-| Linux ARM64 (`NEON`, CPU + CUDA `sm_121` / DGX Spark) | `ghcr.io/llaminar/llaminar:2026-09-27.1-arm64` | `ghcr.io/llaminar/llaminar:master-arm64` |
+| Linux x86-64 (`AVX512-VNNI`, CPU + CUDA + ROCm) | `ghcr.io/llaminar/llaminar:2026-12-15.1` | `ghcr.io/llaminar/llaminar:master` |
+| Linux x86-64 (`AVX2`, CPU + CUDA + ROCm) | `ghcr.io/llaminar/llaminar:2026-12-15.1-avx2` | `ghcr.io/llaminar/llaminar:master-avx2` |
+| Linux ARM64 (`NEON`, CPU + CUDA `sm_121` / DGX Spark) | `ghcr.io/llaminar/llaminar:2026-12-15.1-arm64` | `ghcr.io/llaminar/llaminar:master-arm64` |
 
-[![Latest release benchmark results (2026-09-27.1)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)
+Certified in parallel on `llaminar-xeon` ([certification run](https://github.com/Llaminar/llaminar/actions/runs/49942372886)) across `4xMI50` (ROCm TP=4) and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD accuracy, production benchmarks, and 10-phase OpenCode stress:
 
-[GitHub release & assets](https://github.com/Llaminar/llaminar/releases/tag/2026-09-27.1) · [Release notes & test certificates](https://llaminar.github.io/llaminar/releases/latest/) · [Benchmark your own hardware](#benchmarks)
+| Lane | Quant | Prefill tok/s | Decode tok/s | KLD Prefill (mean) | KLD Decode (mean) | OpenCode 10-Phase |
+|---|---|---:|---:|---:|---:|---:|
+| 4xMI50 (ROCm TP=4) · QFN UD-Q4_K_XL | `UD-Q4_K_XL` | 2,485.6 | 669.1 | `0.027282` | `0.021710` | PASS (122 reqs) |
+| 2xRTX 3090 (CUDA TP=2) · QFN UD-IQ1_M | `UD-IQ1_M` | 2,073.2 | 906.3 | `0.009325` | `0.011478` | PASS (80 reqs) |
+
+[![Latest release benchmark results (2026-12-15.1)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)
+
+[GitHub release & assets](https://github.com/Llaminar/llaminar/releases/tag/2026-12-15.1) · [Release notes & test certificates](https://llaminar.github.io/llaminar/releases/latest/) · [Benchmark your own hardware](#benchmarks)
 
 <!-- latest-release:end -->
 
