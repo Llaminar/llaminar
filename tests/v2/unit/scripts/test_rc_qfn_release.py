@@ -160,6 +160,52 @@ def _synthetic_proof_bundle(
             "complete": True,
             "passed": True,
         }
+        bench_modes = {
+            "mtp_off": {
+                "mode_id": "mtp_off",
+                "label": "MTP Off",
+                "mtp_enabled": False,
+                "prompt_kind": "prose",
+                "prompt_sha256": contract.RC_BENCHMARK_WORKLOAD["prompts"]["prose"]["sha256"],
+                "prefill_tokens": 437,
+                "decode_tokens": 256,
+                "tokens_per_second": {
+                    "prefill": 2400.0 + idx * 700.0,
+                    "decode": 148.0 - idx * 18.0,
+                },
+                "samples": {"prefill": [2400.0 + idx * 700.0] * 3, "decode": [148.0 - idx * 18.0] * 3},
+            },
+            "mtp_dynamic_prose": {
+                "mode_id": "mtp_dynamic_prose",
+                "label": "Dynamic MTP (Prose)",
+                "mtp_enabled": True,
+                "prompt_kind": "prose",
+                "prompt_sha256": contract.RC_BENCHMARK_WORKLOAD["prompts"]["prose"]["sha256"],
+                "prefill_tokens": 437,
+                "decode_tokens": 256,
+                "tokens_per_second": {
+                    "prefill": 2350.0 - idx * 420.0,
+                    "decode": 201.5 + idx * 8.0,
+                },
+                "samples": {"prefill": [2350.0 - idx * 420.0] * 3, "decode": [201.5 + idx * 8.0] * 3},
+                "mtp_acceptance_rate": 0.35 + idx * 0.03,
+            },
+            "mtp_dynamic_code": {
+                "mode_id": "mtp_dynamic_code",
+                "label": "Dynamic MTP (Code)",
+                "mtp_enabled": True,
+                "prompt_kind": "code",
+                "prompt_sha256": contract.RC_BENCHMARK_WORKLOAD["prompts"]["code"]["sha256"],
+                "prefill_tokens": 743,
+                "decode_tokens": 256,
+                "tokens_per_second": {
+                    "prefill": 2340.0 - idx * 400.0,
+                    "decode": 220.5 + idx * 60.0,
+                },
+                "samples": {"prefill": [2340.0 - idx * 400.0] * 3, "decode": [220.5 + idx * 60.0] * 3},
+                "mtp_acceptance_rate": 0.42 + idx * 0.03,
+            },
+        }
         bench = {
             "schema": contract.RC_BENCHMARK_REPORT_SCHEMA,
             "lane_id": lid,
@@ -169,12 +215,13 @@ def _synthetic_proof_bundle(
             "runtime_image": avx512_id,
             "context_length": lane.benchmark_context,
             "workload": contract.RC_BENCHMARK_WORKLOAD,
-            "prefill_tokens": 512,
+            "modes": bench_modes,
             "tokens_per_second": {
-                "prefill": 1250.0 + idx * 350.0,
-                "decode": 75.0 + idx * 25.0,
+                "prefill": bench_modes["mtp_off"]["tokens_per_second"]["prefill"],
+                "decode_mtp_off": bench_modes["mtp_off"]["tokens_per_second"]["decode"],
+                "decode_mtp_dynamic_prose": bench_modes["mtp_dynamic_prose"]["tokens_per_second"]["decode"],
+                "decode_mtp_dynamic_code": bench_modes["mtp_dynamic_code"]["tokens_per_second"]["decode"],
             },
-            "samples": [{"prefill": 1250.0, "decode": 75.0}],
             "complete": True,
             "passed": True,
         }
@@ -361,10 +408,12 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 expected_rc_tag="2026-12-15.1-rc.1",
                 expected_release_tag="2026-12-15.1",
             )
-            # Valid SVG chart and release notes.
+            # Valid SVG chart and release notes must clearly label MTP Off and Dynamic MTP (Prose & Code).
             svg = (root / "benchmarks.svg").read_text(encoding="utf-8")
             svg_root = ET.fromstring(svg)
             self.assertEqual(svg_root.tag, "{http://www.w3.org/2000/svg}svg")
+            for svg_label in ("Decode · MTP Off", "Decode · Dynamic MTP (Prose)", "Decode · Dynamic MTP (Code)"):
+                self.assertIn(svg_label, svg)
             notes = contract.render_rc_release_notes(
                 release_tag="2026-12-15.1",
                 rc_tag="2026-12-15.1-rc.1",
@@ -380,6 +429,9 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 "ghcr.io/llaminar/llaminar:2026-12-15.1",
                 "ghcr.io/llaminar/llaminar:2026-12-15.1-avx2",
                 "ghcr.io/llaminar/llaminar:2026-12-15.1-arm64",
+                "Decode · MTP Off (tok/s)",
+                "Decode · Dynamic MTP Prose (tok/s)",
+                "Decode · Dynamic MTP Code (tok/s)",
                 "UD-Q4_K_XL",
                 "UD-IQ1_M",
                 "kld-4xmi50-rows.csv",
@@ -388,6 +440,40 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 "opencode-2x3090.json",
             ):
                 self.assertIn(expected, notes)
+
+            # Reject missing or mismatched benchmark modes (e.g. omitting MTP Off or Code).
+            bad_bench = deepcopy(lanes)
+            del bad_bench["4xmi50"]["benchmark"]["modes"]["mtp_dynamic_code"]
+            with self.assertRaisesRegex(ValueError, "must declare modes"):
+                contract.validate_benchmark_report(bad_bench["4xmi50"]["benchmark"], "4xmi50", "a" * 40, triad["images"]["AVX512"]["id"])
+
+            # Verify realistic prompts are non-repetitive and validate_rc_benchmark_measurement enforces MTP flag.
+            for kind, text in contract.RC_BENCHMARK_PROMPTS.items():
+                self.assertNotIn(" test test test", text)
+                self.assertGreater(len(text), 1500)
+            mode_off = contract.RC_BENCHMARK_MODES[0]
+            prompt_bytes = contract.RC_BENCHMARK_PROMPTS[mode_off.prompt_kind].encode("utf-8")
+            raw_sample = {
+                "schema": "llaminar.benchmark.v1",
+                "success": True,
+                "prefill_success": True,
+                "decode_success": True,
+                "warmup_iterations": 1,
+                "measurement_iterations": 3,
+                "prompt": {"bytes": len(prompt_bytes), "sha256": hashlib.sha256(prompt_bytes).hexdigest()},
+                "mtp": {"config_enabled": False},
+                "iterations": [
+                    {"tokens": {"prefill": 437, "decode": 256}, "throughput_tokens_per_sec": {"prefill": 2400.0, "decode_after_prefill": 148.0}},
+                    {"tokens": {"prefill": 437, "decode": 256}, "throughput_tokens_per_sec": {"prefill": 2410.0, "decode_after_prefill": 149.0}},
+                    {"tokens": {"prefill": 437, "decode": 256}, "throughput_tokens_per_sec": {"prefill": 2405.0, "decode_after_prefill": 148.5}},
+                ],
+            }
+            validated = contract.validate_rc_benchmark_measurement(raw_sample, mode=mode_off)
+            self.assertEqual(validated["tokens_per_second"]["decode"], 148.5)
+            wrong_mtp = deepcopy(raw_sample)
+            wrong_mtp["mtp"]["config_enabled"] = True
+            with self.assertRaisesRegex(ValueError, "mtp.config_enabled"):
+                contract.validate_rc_benchmark_measurement(wrong_mtp, mode=mode_off)
 
             # Mutated KLD reset_byte_equal=False must fail.
             bad_kld = deepcopy(lanes)
@@ -562,6 +648,9 @@ class RCPromoterAndDocsTests(unittest.TestCase):
             self.assertIn("UD-Q4_K_XL", e2e_md)
             self.assertIn("UD-IQ1_M", e2e_md)
             self.assertIn("assets/benchmarks.svg", bench_md)
+            self.assertIn("Decode · MTP Off (tok/s)", bench_md)
+            self.assertIn("Decode · Dynamic MTP Prose (tok/s)", bench_md)
+            self.assertIn("Decode · Dynamic MTP Code (tok/s)", bench_md)
 
     def test_readme_latest_release_markers_and_fast_forward_publication(self):
         repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -622,6 +711,9 @@ class RCPromoterAndDocsTests(unittest.TestCase):
                 "ghcr.io/llaminar/llaminar:2026-12-15.1",
                 "ghcr.io/llaminar/llaminar:2026-12-15.1-avx2",
                 "ghcr.io/llaminar/llaminar:2026-12-15.1-arm64",
+                "Decode · MTP Off (tok/s)",
+                "Decode · Dynamic MTP Prose (tok/s)",
+                "Decode · Dynamic MTP Code (tok/s)",
                 "UD-Q4_K_XL",
                 "UD-IQ1_M",
             ):

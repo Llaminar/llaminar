@@ -8,7 +8,7 @@ both parallel Xeon hardware lanes (``4xmi50`` and ``2x3090``). It never rebuilds
 an image or weakens a gate:
 1. Revalidates protected ``master`` ancestry, all 3 GHCR image identities
    (``AVX512``, ``AVX2``, ``ARM64``), and all 6 lane reports (KLD, benchmark,
-   and 5-phase OpenCode stress on both lanes).
+   and 10-phase OpenCode stress on both lanes).
 2. Aliases the exact already-published GHCR image digests to ``<tag>``,
    ``<tag>-avx2``, and ``<tag>-arm64`` via ``docker buildx imagetools create``.
 3. Creates and publishes the full GitHub release + final git tag ``<tag>``
