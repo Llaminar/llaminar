@@ -1385,6 +1385,33 @@ namespace llaminar2::sampling_math
         control[kDeviceGenerationControlActiveVerifierRowCount] =
             depth_policy.isOrdinary() || depth_policy.isForwardOnly()
                 ? 0 : control[kDeviceGenerationControlCurrentDraftDepth] + 1;
+        control[kDeviceGenerationControlRemainingKVHeadroom] =
+            initialization.initial_kv_headroom;
+        if (!depth_policy.isOrdinary() && !depth_policy.isForwardOnly() &&
+            initialization.initial_kv_headroom >= 0)
+        {
+            const int effective_min_depth =
+                depth_policy.mode == DeviceGenerationPolicyMode::Dynamic
+                    ? depth_policy.minimum_depth
+                    : depth_policy.initial_depth;
+            const int max_by_kv = initialization.initial_kv_headroom - 1;
+            const int max_spec_budget =
+                initialization.initial_kv_headroom -
+                initial_leading_committed_output_count -
+                effective_min_depth;
+            if (max_by_kv < effective_min_depth ||
+                max_new_tokens > max_spec_budget)
+            {
+                return fail_device_generation_control(
+                    control, DeviceGenerationError::InvalidInitialization);
+            }
+            if (control[kDeviceGenerationControlCurrentDraftDepth] > max_by_kv)
+            {
+                control[kDeviceGenerationControlCurrentDraftDepth] = max_by_kv;
+                control[kDeviceGenerationControlActiveVerifierRowCount] =
+                    max_by_kv + 1;
+            }
+        }
         control[kDeviceGenerationControlMinimumDraftDepth] =
             depth_policy.minimum_depth;
         control[kDeviceGenerationControlMaximumDraftDepth] =
@@ -1517,10 +1544,18 @@ namespace llaminar2::sampling_math
             control[kDeviceGenerationControlMinimumDraftDepth] > 0
                 ? control[kDeviceGenerationControlMinimumDraftDepth]
                 : 1);
-        const uint32_t max_d = static_cast<uint32_t>(
+        const int raw_max_d =
             control[kDeviceGenerationControlMaximumDraftDepth] > 0
                 ? control[kDeviceGenerationControlMaximumDraftDepth]
-                : 1);
+                : 1;
+        const int kv_headroom =
+            control[kDeviceGenerationControlRemainingKVHeadroom];
+        const int clamped_max_d =
+            (kv_headroom >= 0 && (kv_headroom - 1) < raw_max_d)
+                ? (kv_headroom - 1)
+                : raw_max_d;
+        const uint32_t max_d = static_cast<uint32_t>(
+            clamped_max_d > 0 ? clamped_max_d : 1);
 
         float survival = (draft_slot == 0)
             ? 1.0f
@@ -2584,6 +2619,14 @@ namespace llaminar2::sampling_math
             consumed_rows;
         control[kDeviceGenerationControlPublishedStateCommitCount] +=
             published_state_count;
+        if (control[kDeviceGenerationControlRemainingKVHeadroom] >= 0)
+        {
+            const int next_headroom =
+                control[kDeviceGenerationControlRemainingKVHeadroom] -
+                published_state_count;
+            control[kDeviceGenerationControlRemainingKVHeadroom] =
+                next_headroom > 0 ? next_headroom : 0;
+        }
         control[kDeviceGenerationControlAttemptedDraftTokenCount] +=
             active_depth;
         control[kDeviceGenerationControlVerifierTokenCount] +=
@@ -2596,6 +2639,30 @@ namespace llaminar2::sampling_math
             static_cast<int>(DeviceGenerationError::None);
         if (!record_device_generation_depth_observation(
                 accepted_prefix, rejected_transaction, budget_limited, control, publication)) return false;
+        if (control[kDeviceGenerationControlRequestComplete] == 0 &&
+            control[kDeviceGenerationControlRemainingKVHeadroom] >= 0)
+        {
+            const int max_by_kv =
+                control[kDeviceGenerationControlRemainingKVHeadroom] - 1;
+            const int mode =
+                control[kDeviceGenerationControlDepthPolicyMode];
+            const int effective_min_depth =
+                mode == static_cast<int>(DeviceGenerationPolicyMode::Dynamic)
+                    ? control[kDeviceGenerationControlMinimumDraftDepth]
+                    : control[kDeviceGenerationControlCurrentDraftDepth];
+            if (max_by_kv < effective_min_depth)
+            {
+                return fail_device_generation_control(
+                    control, DeviceGenerationError::InvalidVerifierCounts);
+            }
+            if (control[kDeviceGenerationControlCurrentDraftDepth] > max_by_kv)
+            {
+                consume_device_generation_depth_window(control);
+                control[kDeviceGenerationControlCurrentDraftDepth] = max_by_kv;
+                control[kDeviceGenerationControlActiveVerifierRowCount] =
+                    max_by_kv + 1;
+            }
+        }
         if (trace)
         {
             MTPDepthTransactionTraceRecord encoded;

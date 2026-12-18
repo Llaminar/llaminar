@@ -1648,9 +1648,14 @@ namespace llaminar2::rocm::mapped_overlay_return_fold_gate
             // Reserve CUs for concurrent co-residency (Dynamic controller/telemetry streams & RCCL),
             // matching `NativeCoResidencyReservation::reserveProcessors(6u)` across all persistent
             // ROCm TieredOverlay megakernels so full-CU cooperative launches cannot deadlock background streams.
+            // Also enforce the Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation
+            // deadlock guard (`rocmSafe1WGPerCUPersistentCUs`, 56 = 4 x 14) on 1-WG/CU cooperative launches.
             const unsigned cus = static_cast<unsigned>(hw.compute_units);
+            const unsigned safe_cus = (max_active_per_cu == 1)
+                ? static_cast<unsigned>(rocmSafe1WGPerCUPersistentCUs(hw))
+                : cus;
             const unsigned reserved_cus = (cus > 8u) ? 6u : ((cus > 4u) ? 4u : 0u);
-            const unsigned usable_cus = std::max(1u, cus - reserved_cus);
+            const unsigned usable_cus = std::min(safe_cus, std::max(1u, cus - reserved_cus));
             const unsigned max_resident = usable_cus * static_cast<unsigned>(max_active_per_cu);
             if (max_resident == 0u)
                 throw std::runtime_error("ROCmMappedOverlayReturnFoldGate zero resident grid");

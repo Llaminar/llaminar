@@ -19,7 +19,7 @@ GPU passthrough, ports, driver containers, and output directories. Each lane run
    frozen-history references via ``/usr/local/bin/llaminar_model_kld_canary``
    inside the immutable published runtime image (with byte-identical reset proof).
 2. Production benchmark via ``/usr/local/bin/llaminar2 benchmark``.
-3. Five-phase OpenCode stress session via ``opencode_cell_runtime.run_app()``
+3. Ten-phase OpenCode stress session via ``opencode_cell_runtime.run_app()``
    inside an isolated ``suite-driver`` container.
 """
 from __future__ import annotations
@@ -49,7 +49,6 @@ from production_artifacts import digest, image_identity, write_json
 import rc_release_contract as contract
 import release_source
 from run_image_gate import remote_image_id
-from run_model_parity_benchmarks import validate_measurement
 from run_published_image_suite import (
     build_driver_for_runtime,
     driver_shared_root_environment,
@@ -571,42 +570,55 @@ def run_lane_benchmark(
     mtp_path: Path,
     lane_dir: Path,
 ) -> dict:
-    """Run production benchmark inside the immutable published runtime image."""
+    """Run all three production benchmark modes (MTP Off, Dynamic MTP Prose, Dynamic MTP Code)."""
     bench_dir = lane_dir / "benchmark"
     bench_dir.mkdir(parents=True, exist_ok=True)
     workload = contract.RC_BENCHMARK_WORKLOAD
-    prompt = workload["prompt_unit"] * workload["prompt_repetitions"]
     devices = docker_paths.device_args(runtime_image, lane.backends)
     env_args: list[str] = []
     for k, v in lane.env:
         env_args.extend(["--env", f"{k}={v}"])
-    mounts = docker_paths.mounts([
-        (model_path.parent, "/model", True),
-        (mtp_path.parent, "/mtp", True),
-        (bench_dir, "/benchmark-output", False),
-    ])
-    cmd = [
-        "docker", "run", "--rm", "--name", f"llaminar-rc-bench-{lane.lane_id}-{uuid.uuid4().hex[:10]}",
-        f"--cpuset-cpus={lane.numa_cpus}", *devices, *env_args, *mounts,
-        "--env", f"LLAMINAR_BENCHMARK_ITERATIONS={workload['measurement_iterations']}",
-        "--env", f"LLAMINAR_BENCHMARK_WARMUP_ITERATIONS={workload['warmup_iterations']}",
-        runtime_image,
-        "benchmark",
-        *lane.serving_args,
-        "-m", f"/model/{model_path.name}",
-        "--mtp-model", f"/mtp/{mtp_path.name}",
-        "--context-length", str(lane.benchmark_context),
-        "--prompt", prompt,
-        "-n", str(workload["decode_tokens"]),
-        "--seed", str(workload["seed"]),
-        "--temperature", str(workload["temperature"]),
-        "--top-k", str(workload["top_k"]),
-        "--top-p", str(workload["top_p"]),
-        "--benchmark-json-output", "/benchmark-output/benchmark.json",
-    ]
-    _run_logged(cmd, bench_dir / "benchmark.log")
-    raw = json.loads((bench_dir / "benchmark.json").read_text())
-    measured = validate_measurement(raw, workload)
+    modes_report: dict[str, dict] = {}
+    for mode in contract.RC_BENCHMARK_MODES:
+        mode_dir = bench_dir / mode.mode_id
+        mode_dir.mkdir(parents=True, exist_ok=True)
+        prompt = contract.RC_BENCHMARK_PROMPTS[mode.prompt_kind]
+        mounts = docker_paths.mounts([
+            (model_path.parent, "/model", True),
+            (mtp_path.parent, "/mtp", True),
+            (mode_dir, "/benchmark-output", False),
+        ])
+        mtp_args = ["--mtp-model", f"/mtp/{mtp_path.name}"] if mode.mtp_enabled else ["--no-mtp"]
+        cmd = [
+            "docker", "run", "--rm", "--name",
+            f"llaminar-rc-bench-{lane.lane_id}-{mode.mode_id}-{uuid.uuid4().hex[:8]}",
+            f"--cpuset-cpus={lane.numa_cpus}", *devices, *env_args, *mounts,
+            "--env", f"LLAMINAR_BENCHMARK_ITERATIONS={workload['measurement_iterations']}",
+            "--env", f"LLAMINAR_BENCHMARK_WARMUP_ITERATIONS={workload['warmup_iterations']}",
+            runtime_image,
+            "benchmark",
+            *lane.serving_args,
+            *mtp_args,
+            "-m", f"/model/{model_path.name}",
+            "--context-length", str(lane.benchmark_context),
+            "--prompt", prompt,
+            "-n", str(workload["decode_tokens"]),
+            "--seed", str(workload["seed"]),
+            "--temperature", str(workload["temperature"]),
+            "--top-k", str(workload["top_k"]),
+            "--top-p", str(workload["top_p"]),
+            "--benchmark-json-output", "/benchmark-output/benchmark.json",
+        ]
+        _run_logged(cmd, mode_dir / "benchmark.log")
+        raw = json.loads((mode_dir / "benchmark.json").read_text())
+        measured = contract.validate_rc_benchmark_measurement(raw, mode=mode, workload=workload)
+        modes_report[mode.mode_id] = measured
+        print(
+            f"[rc-cert][{lane.lane_id}] BENCHMARK {mode.label}: "
+            f"prefill={measured['tokens_per_second']['prefill']:.1f} tok/s ({measured['prefill_tokens']} tok), "
+            f"decode={measured['tokens_per_second']['decode']:.1f} tok/s",
+            flush=True,
+        )
     report = {
         "schema": contract.RC_BENCHMARK_REPORT_SCHEMA,
         "lane_id": lane.lane_id,
@@ -616,20 +628,18 @@ def run_lane_benchmark(
         "runtime_image": runtime_image,
         "context_length": lane.benchmark_context,
         "workload": workload,
-        "prefill_tokens": measured["prefill_tokens"],
-        "tokens_per_second": measured["tokens_per_second"],
-        "samples": measured["samples"],
+        "modes": modes_report,
+        "tokens_per_second": {
+            "prefill": modes_report["mtp_off"]["tokens_per_second"]["prefill"],
+            "decode_mtp_off": modes_report["mtp_off"]["tokens_per_second"]["decode"],
+            "decode_mtp_dynamic_prose": modes_report["mtp_dynamic_prose"]["tokens_per_second"]["decode"],
+            "decode_mtp_dynamic_code": modes_report["mtp_dynamic_code"]["tokens_per_second"]["decode"],
+        },
         "complete": True,
         "passed": True,
     }
     write_json(lane_dir / f"benchmark-{lane.lane_id}.json", report)
     contract.validate_benchmark_report(report, lane.lane_id, revision, runtime_image)
-    print(
-        f"[rc-cert][{lane.lane_id}] BENCHMARK PASS: "
-        f"prefill={measured['tokens_per_second']['prefill']:.1f} tok/s, "
-        f"decode={measured['tokens_per_second']['decode']:.1f} tok/s",
-        flush=True,
-    )
     return report
 
 
@@ -644,7 +654,7 @@ def run_lane_opencode(
     mtp_path: Path,
     lane_dir: Path,
 ) -> dict:
-    """Run five-phase OpenCode stress test inside an isolated lane suite-driver container."""
+    """Run ten-phase OpenCode stress test inside an isolated lane suite-driver container."""
     oc_dir = lane_dir / "opencode"
     oc_dir.mkdir(parents=True, exist_ok=True)
     endpoint = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")

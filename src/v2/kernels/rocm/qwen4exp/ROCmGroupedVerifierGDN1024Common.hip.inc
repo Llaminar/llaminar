@@ -1547,7 +1547,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int H = 2560;
         constexpr int R = 320;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         __shared__ VerifierGDN1024Shared shared;
 
         const int live = readLiveRows(inv.live_rows, inv.row_capacity);
@@ -1603,8 +1603,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         // =====================================================================
         {
             const int n_tot = n_qkv + n_z;
-            const int g_qkv = __builtin_amdgcn_readfirstlane((120 * n_qkv + (n_tot >> 1)) / n_tot);
-            const int g_z = 120 - g_qkv;
+            constexpr int kGroups = 2 * kGrid;
+            const int g_qkv = __builtin_amdgcn_readfirstlane((kGroups * n_qkv + (n_tot >> 1)) / n_tot);
+            const int g_z = kGroups - g_qkv;
             const int gid0 = bid << 1;
             const int gid1 = gid0 | 1;
             const int q_c0 = (gid0 < g_qkv) ? ((gid0 * n_qkv) / g_qkv) : n_qkv;
@@ -2183,7 +2184,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             alignas(16) float q_rows[8][160];   //  5,120 B (20-float stride/gl -> zero 4-way ds_read_b128 conflicts!)
             alignas(16) float k_rows[8][160];   //  5,120 B
             alignas(16) float v_rows[8][32];    //  1,024 B
-            alignas(16) float cp_slab[55][128]; // 28,160 B ([0..25] init/cp0, [26..51] cp store, [52..54] deferred inj)
+            alignas(16) float cp_slab[67][128]; // 34,304 B ([0..31] init/cp0, [32..63] cp store, [64..66] deferred inj)
             float decay[8];                     //     32 B
             float beta[8];                      //     32 B
         } rec;
@@ -2205,7 +2206,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int H = 2560;
         constexpr int R = 320;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         constexpr int Nk = 4;
         constexpr int Nv = 12;
         constexpr int Nq = 2560;
@@ -2388,21 +2389,21 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             };
 
             // Pass 2:
-            //   - CTAs 0..27 (28 CTAs, all is_q): waves 1..7 (7*28 = 196 >= 192) run ALL w_a/w_b
-            //     || waves 8..15 run 1-row/wave parallel ShortConv1d!
-            //   - CTAs 28..59 (32 CTAs): ALL 16 waves run 64/64-lane per-wave LDS Z2 (8 cols/CTA = 256 cols!),
-            //     and CTAs 28..39 run 1-row/wave parallel ShortConv1d on idle waves (0, 2..15) concurrently
-            //     with wave 1 folding Z2 -> eliminates the ~2.0 us c28..39 CTA skew!
-            if (bid < 28)
+            //   - CTAs 0..23 (24 CTAs, all is_q): waves 1..8 (8*24 = 192 == 8*24 exact) run ALL w_a/w_b
+            //     || waves 0 & 9..15 run 8-wave parallel ShortConv1d!
+            //   - CTAs 24..55 (32 CTAs): ALL 16 waves run 64/64-lane per-wave LDS Z[1024..1279] then Z[1280..1535],
+            //     and CTAs 24..39 run 1-row/wave parallel ShortConv1d on idle waves in the 2nd callback.
+            if (bid < 24)
             {
-                if (wave >= 8)
+                if (wave == 0 || wave >= 9)
                 {
-                    runConv1dRows(wave - 8, 8, wave == 8);
+                    const int cslot = (wave == 0) ? 0 : (wave - 8);
+                    runConv1dRows(cslot, 8, cslot == 0);
                 }
-                else if (wave >= 1)
+                else
                 {
-                    const int total_ab = live * (Nv << 1); // <= 8 * 24 = 192 <= 7 * 28 = 196
-                    const int ti = (wave - 1) * 28 + bid;
+                    const int total_ab = live * (Nv << 1); // <= 8 * 24 = 192 == 8 * 24
+                    const int ti = (wave - 1) * 24 + bid;
                     if (ti < total_ab)
                     {
                         const int row = ti / (Nv << 1);
@@ -2529,7 +2530,11 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             else
             {
                 tailLDS32ProjExact<ZCB, 8, Nz>(
-                    inv.w_z.quantised, 1280, bid - 28, live,
+                    inv.w_z.quantised, 1024, bid - 24, live,
+                    hc_sc.mixed_q8, mixed_sc_T, s_qh_lut, lds_raw, inv.z_out, [](int) {});
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                tailLDS32ProjExact<ZCB, 8, Nz>(
+                    inv.w_z.quantised, 1280, bid - 24, live,
                     hc_sc.mixed_q8, mixed_sc_T, s_qh_lut, lds_raw, inv.z_out,
                     [&](int w) __attribute__((always_inline)) {
                         if (is_q)
@@ -2555,17 +2560,19 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const bool full_snapshots = gdn1024IsFullSnapshotRetention(ret_prog, live, tx_rows_cap);
             const bool retain_rec = !full_snapshots;
             constexpr int key_span = Nk << 7;
-            constexpr int cph = 5;
+            constexpr int cph = 4;
+            if (bid < Nv * cph)
+            {
             const int gl = tid & 7;        // 0..7 within each 8-lane local_vi group
             const int seg = gl & 1;        // 0: elems 0..15 of quarter, 1: elems 16..31 of quarter
-            const int local_vi = tid >> 3; // 0..25 -> waves 0..3 (4 waves = 1.0 wave/SIMD!)
+            const int local_vi = tid >> 3; // 0..31 -> waves 0..3 (4 waves = 1.0 wave/SIMD!)
             const int key_begin = gl << 4;
             const int qk_begin = gl * 20;  // 20-float bank-disjoint stride -> 0 bank conflicts on ds_read_b128!
             const int h = bid / cph;
             const int chunk = bid - h * cph;
             const int vi_begin = (chunk * 128) / cph;
             const int vi_end = ((chunk + 1) * 128) / cph;
-            const int vi_cnt = vi_end - vi_begin; // 25 or 26
+            const int vi_cnt = vi_end - vi_begin; // 32 exact
             const bool rec_active = (local_vi < vi_cnt);
             const int vi = vi_begin + (rec_active ? local_vi : 0);
             int src_h = (h + inv.global_v_offset) % Nk;
@@ -2581,7 +2588,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             //   - waves 8..15: 256B coalesced initial_state loads -> cp_slab[0..vi_cnt-1]; wave 8 computes
             //     decay/beta for lane < live (L2-hot a_out/b_out issued before cold initial_state loads).
             if (tid == 0)
-                reinterpret_cast<std::uint32_t *>(shared.rec.cp_slab[52] + 256)[0] = 0u;
+                reinterpret_cast<std::uint32_t *>(shared.rec.cp_slab[64] + 256)[0] = 0u;
             if (wave < live)
             {
                 const int r_slot = wave;
@@ -2752,7 +2759,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     ld4(9216, xb0, xb1, xb2, xb3, wb0, wb1, wb2, wb3);
                     partial += xa0 * wa0; partial += xa1 * wa1; partial += xa2 * wa2; partial += xa3 * wa3;
                     partial += xb0 * wb0; partial += xb1 * wb1; partial += xb2 * wb2; partial += xb3 * wb3;
-                    float *lds_inj = shared.rec.cp_slab[52];
+                    float *lds_inj = shared.rec.cp_slab[64];
                     lds_inj[t256] = partial;
                     __asm__ volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
                     unsigned arr = 0u;
@@ -2854,8 +2861,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                             const std::size_t cp_slot = full_snapshots
                                 ? static_cast<std::size_t>(completed)
                                 : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
-                            // Wave-local 128B coalesced NT checkpoint store in `cp_slab[26..51]` (zero hazard with `cp0`!).
-                            float4 *srow = reinterpret_cast<float4 *>(shared.rec.cp_slab[26 + local_vi]);
+                            // Wave-local 128B coalesced NT checkpoint store in `cp_slab[32..63]` (zero hazard with `cp0`!).
+                            float4 *srow = reinterpret_cast<float4 *>(shared.rec.cp_slab[32 + local_vi]);
 #pragma unroll
                             for (int i = 0; i < 4; ++i)
                                 srow[(gl << 2) + i] = make_float4(
@@ -2881,10 +2888,11 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     inv.compact_transaction.layout, inv.compact_transaction.arithmetic,
                     h, static_cast<unsigned>(live), static_cast<unsigned>(live), suppressed_cp_mask);
             }
-            // Only waves 0..3 write attn_output (consumed by Phase 6b); waves 8..11 (injection_out)
+            }
+            // Only waves 0..3 on active CTAs write attn_output (consumed by Phase 6b); waves 8..11 (injection_out)
             // and 12..15 (cp0 NT stores) are never read inside this kernel and drain at s_endpgm.
             // gridBarrier1024 always drains lgkmcnt(0) before workgroupJoin, retiring cp_slab LDS reads.
-            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
+            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, (bid < Nv * cph) && (wave < 4));
         }
 
         // Phase 6b: 1-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (ZERO CTA barrier, ZERO LDS!)
@@ -3019,7 +3027,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             alignas(16) float q_rows[16][160];        // 10,240 B (20-float bank-disjoint stride -> 0 bank conflicts!)
             alignas(16) float k_rows[16][160];        // 10,240 B
             alignas(16) float v_rows[16][32];         //  2,048 B (vi_cnt <= 26 <= 32)
-            alignas(16) float cp_slab[52][128];       // 26,624 B ([0..25] init/cp0, [26..51] cp store)
+            alignas(16) float cp_slab[64][128];       // 32,768 B ([0..31] init/cp0, [32..63] cp store)
             float decay[16];                          //     64 B
             float beta[16];                           //     64 B
         } rec;
@@ -3029,8 +3037,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
         } norm;
         struct
         {
-            alignas(16) float fold[16 * 15 * 44];     // 42,240 B (1-bar 15-slot Fold16, kStride=44)
-            alignas(16) std::uint32_t qh_lut[256];    //  1,024 B (ends 43,264 B <= 65,536 B)
+            alignas(16) float fold[16 * 15 * 48];     // 46,080 B (1-bar 15-slot Fold16, kStride=48)
+            alignas(16) std::uint32_t qh_lut[256];    //  1,024 B (ends 47,104 B <= 65,536 B)
         } p7;
     };
     static_assert(sizeof(VerifierGDN16Shared) <= 65536u, "VerifierGDN16Shared exceeds 64 KB MI50 LDS");
@@ -3063,7 +3071,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int H = 2560;
         constexpr int R = 320;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         constexpr int Nk = 4;
         constexpr int Nv = 12;
         constexpr int Nq = 2560;
@@ -3266,25 +3274,24 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             };
 
             // Pass 2:
-            //   - CTAs 0..27 (28 CTAs, all is_q): waves 1..14 (14*28 = 392 >= 384) run ALL w_a/w_b
-            //     || waves 0 & 15 run 2-wave parallel ShortConv1d!
-            //   - CTAs 28..59 (32 CTAs): ALL 16 waves run 64/64-lane per-wave LDS Z2 (8 cols/CTA = 256 cols!),
-            //     and CTAs 28..39 run 14-wave parallel ShortConv1d on idle waves (0, 3..15) concurrently
-            //     with waves 1..2 folding Z2 -> eliminates the ~3.5 us c28..39 CTA skew!
-            if (bid < 28)
+            //   - CTAs 0..23 (24 CTAs, all is_q): waves 1..8 x 2 passes (2*8*24 = 384 == 16*24 exact) run ALL w_a/w_b
+            //     || waves 0 & 9..15 run 8-wave parallel ShortConv1d!
+            //   - CTAs 24..55 (32 CTAs): ALL 16 waves run 64/64-lane per-wave LDS Z[1024..1279] then Z[1280..1535],
+            //     and CTAs 24..39 run 14-wave parallel ShortConv1d on idle waves in the 2nd callback.
+            if (bid < 24)
             {
-                if (wave == 0 || wave >= 8)
+                if (wave == 0 || wave >= 9)
                 {
-                    const int cslot = (wave == 0) ? 0 : (wave - 7); // 0..8 (9 waves -> <= 2 rows/wave!)
-                    runConv1dRows(cslot, 9, cslot == 0);
+                    const int cslot = (wave == 0) ? 0 : (wave - 8); // 0..7 (8 waves -> <= 2 rows/wave!)
+                    runConv1dRows(cslot, 8, cslot == 0);
                 }
                 else
                 {
-                    const int total_ab = live * (Nv << 1); // <= 16 * 24 = 384 <= 2 * 7 * 28 = 392
+                    const int total_ab = live * (Nv << 1); // <= 16 * 24 = 384 == 2 * 8 * 24
 #pragma unroll 1
                     for (int ab_pass = 0; ab_pass < 2; ++ab_pass)
                     {
-                    const int ti = ((wave - 1) + ab_pass * 7) * 28 + bid;
+                    const int ti = ((wave - 1) + ab_pass * 8) * 24 + bid;
                     if (ti < total_ab)
                     {
                         auto *a_p = phaseKernargField<
@@ -3423,7 +3430,11 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     GroupedVerifierGDNInvocation, float *,
                     offsetof(GroupedVerifierGDNInvocation, z_out)>();
                 tailLDS32ProjExact<ZCB, 16, Nz>(
-                    inv.w_z.quantised, 1280, bid - 28, live,
+                    inv.w_z.quantised, 1024, bid - 24, live,
+                    hc_sc.mixed_q8, mixed_sc_T, shared.p4.qh_lut, shared.p4.tail_buf, z_p, [](int) {});
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
+                tailLDS32ProjExact<ZCB, 16, Nz>(
+                    inv.w_z.quantised, 1280, bid - 24, live,
                     hc_sc.mixed_q8, mixed_sc_T, shared.p4.qh_lut, shared.p4.tail_buf, z_p,
                     [&](int w) __attribute__((always_inline)) {
                         if (is_q)
@@ -3449,17 +3460,19 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const bool full_snapshots = gdn1024IsFullSnapshotRetention(ret_prog, live, tx_rows_cap);
             const bool retain_rec = !full_snapshots;
             constexpr int key_span = Nk << 7;
-            constexpr int cph = 5;
+            constexpr int cph = 4;
+            if (bid < Nv * cph)
+            {
             const int gl = tid & 7;        // 0..7 within each 8-lane local_vi group
             const int seg = gl & 1;        // 0: elems 0..15 of quarter, 1: elems 16..31 of quarter
-            const int local_vi = tid >> 3; // 0..25 -> waves 0..3 (4 waves = 1.0 wave/SIMD!)
+            const int local_vi = tid >> 3; // 0..31 -> waves 0..3 (4 waves = 1.0 wave/SIMD!)
             const int key_begin = gl << 4;
             const int qk_begin = gl * 20;  // 20-float bank-disjoint stride -> 0 bank conflicts on ds_read_b128!
             const int h = bid / cph;
             const int chunk = bid - h * cph;
             const int vi_begin = (chunk * 128) / cph;
             const int vi_end = ((chunk + 1) * 128) / cph;
-            const int vi_cnt = vi_end - vi_begin; // 25 or 26
+            const int vi_cnt = vi_end - vi_begin; // 32 exact
             const bool rec_active = (local_vi < vi_cnt);
             const int vi = vi_begin + (rec_active ? local_vi : 0);
             int src_h = (h + inv.global_v_offset) % Nk;
@@ -3646,7 +3659,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                             inv.attn_output[static_cast<std::size_t>(row) * static_cast<std::size_t>(Nz) + out_base_off] = out_7;
                         if (write_cp)
                         {
-                            float4 *srow = reinterpret_cast<float4 *>(shared.rec.cp_slab[26 + local_vi]);
+                            float4 *srow = reinterpret_cast<float4 *>(shared.rec.cp_slab[32 + local_vi]);
 #pragma unroll
                             for (int i = 0; i < 4; ++i)
                                 srow[(gl << 2) + i] = make_float4(
@@ -3695,7 +3708,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     const std::size_t slot_off = (seg_idx == 0) ? 0u : static_cast<std::size_t>(cp_stride_f);
                     float4 *dst_cp = reinterpret_cast<float4 *>(
                         compact_head + cp_offset_f + slot_off + static_cast<std::size_t>(vi_begin) * 128u);
-                    const float4 *src_lds = reinterpret_cast<const float4 *>(shared.rec.cp_slab[(seg_idx == 0) ? 0 : 26]);
+                    const float4 *src_lds = reinterpret_cast<const float4 *>(shared.rec.cp_slab[(seg_idx == 0) ? 0 : 32]);
                     for (int i = t256; i < n_f4; i += 256)
                         fast_cb::storeG4NT(dst_cp + i, src_lds[i]);
                 }
@@ -3715,7 +3728,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     inv.compact_transaction.layout, inv.compact_transaction.arithmetic,
                     h, static_cast<unsigned>(live), static_cast<unsigned>(live), suppressed_cp_mask);
             }
-            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, (wave < 4) || (wave >= 12));
+            }
+            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, (bid < Nv * cph) && ((wave < 4) || (wave >= 12)));
         }
 
         // Phase 6b: All-60-CTA 1-Wave-per-Head GatedRMSNorm + Transposed SingleQ8 (ZERO CTA barrier, ZERO LDS!)
@@ -3847,12 +3861,12 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             alignas(16) float q_row[160];          //    640 B (20-float bank-disjoint stride -> 0 bank conflicts!)
             alignas(16) float k_row[160];          //    640 B
             alignas(16) float v_row[32];           //    128 B
-            alignas(16) float cp_slab[52][128];    // 26,624 B ([0..25] init/cp0, [26..51] cp1)
+            alignas(16) float cp_slab[64][128];    // 32,768 B ([0..31] init/cp0, [32..63] cp1)
             float decay;
             float beta;
         } rec;
     };
-    static_assert(sizeof(VerifierGDN1Shared) <= 32768u, "VerifierGDN1Shared exceeds 32 KB LDS");
+    static_assert(sizeof(VerifierGDN1Shared) <= 65536u, "VerifierGDN1Shared exceeds 64 KB LDS");
 #endif
 
     /**
@@ -3880,7 +3894,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         constexpr int H = 2560;
         constexpr int R = 320;
-        constexpr int kGrid = 60;
+        constexpr int kGrid = 56;
         constexpr int Nk = 4;
         constexpr int Nv = 12;
         constexpr int Nq = 2560;
@@ -4025,20 +4039,24 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             }
             workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
 
-            // Pass 2: 32-CTA 40-lane 1-shot Z2 || 24-CTA AB || 4-CTA Deferred FP32 HC Injection!
+            // Pass 2: 32-CTA 40-lane Z[1024..1535] (2x256) || 20-CTA AB (24 tasks) || 4-CTA Deferred FP32 HC Injection!
             if (bid < 32)
             {
                 const auto wz_desc = loadKernDesc(offsetof(Inv, w_z) + offsetof(VerifierMatrixOperand, quantised));
+                float *z_out_p = phaseKernargField<Inv, float *, offsetof(Inv, z_out)>();
+                tailLDS32ProjM1Exact<ZCB, Nz>(
+                    wz_desc, 1024, bid, lds_q8_i4, shared.p4.lds_sc,
+                    shared.p4.qh_lut, shared.p4.fold, z_out_p);
+                workgroupJoin<WorkgroupJoinMemory::LDSOnly>();
                 tailLDS32ProjM1Exact<ZCB, Nz>(
                     wz_desc, 1280, bid, lds_q8_i4, shared.p4.lds_sc,
-                    shared.p4.qh_lut, shared.p4.fold,
-                    phaseKernargField<Inv, float *, offsetof(Inv, z_out)>());
+                    shared.p4.qh_lut, shared.p4.fold, z_out_p);
             }
-            else if (bid < 56)
+            else if (bid < 52)
             {
-                if (wave == 0)
+                const int c_ab = (wave == 0) ? (bid - 32) : ((wave == 1 && bid < 36) ? (20 + (bid - 32)) : -1);
+                if (c_ab >= 0)
                 {
-                    const int c_ab = bid - 32;
                     const bool is_a = (c_ab < Nv);
                     const int col = is_a ? c_ab : (c_ab - Nv);
                     const std::size_t op_off = is_a ? offsetof(Inv, w_a) : offsetof(Inv, w_b);
@@ -4235,7 +4253,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     hc_inj.injection.floating_weights = phaseKernargField<
                         Inv, const void *,
                         offsetof(Inv, hc) + offsetof(VerifierHCPrefixArgs, injection) + offsetof(VerifierMatrixOperand, floating_weights)>();
-                    runDeferredFP32InjectionM1Cta(hc_inj, bid - 56, shared.p4.fold);
+                    runDeferredFP32InjectionM1Cta(hc_inj, bid - 52, shared.p4.fold);
                 }
             }
         }
@@ -4264,7 +4282,9 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
             const bool full_snapshots = gdn1024IsFullSnapshotRetention(ret_prog, 1, tx_rows_cap);
             const bool retain_rec = !full_snapshots;
             constexpr int key_span = Nk << 7;
-            constexpr int cph = 5;
+            constexpr int cph = 4;
+            if (bid < Nv * cph)
+            {
             const int gl = tid & 7;
             const int seg = gl & 1;
             const int local_vi = tid >> 3;
@@ -4450,7 +4470,7 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                         const std::size_t cp_slot = full_snapshots
                             ? 1u
                             : static_cast<std::size_t>(completed / gdn::GDNDenseCompactGeometry::checkpoint_interval);
-                        float4 *csrow = reinterpret_cast<float4 *>(shared.rec.cp_slab[26 + local_vi]);
+                        float4 *csrow = reinterpret_cast<float4 *>(shared.rec.cp_slab[32 + local_vi]);
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
                             csrow[(gl << 2) + i] = make_float4(
@@ -4484,7 +4504,8 @@ namespace llaminar2::rocm::grouped_verifier_gdn::detail
                     tx.layout, tx.arithmetic,
                     h, 1u, 1u, suppressed_cp_mask);
             }
-            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, wave < 4);
+            }
+            gridBarrier1024<false>(bar_ptr, kGrid, barrier_phase, (bid < Nv * cph) && (wave < 4));
         }
 
         // Phase 6b: 12-CTA 1-Wave GatedRMSNorm + SingleQ8 || OutCB==8 LUT init on waves 4..7 (ZERO s_dcache_inv!)

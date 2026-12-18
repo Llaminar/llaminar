@@ -459,6 +459,49 @@ TEST(PlanningExecutionMeasurement, PublishedObservationPropagatesNativeAndPublic
     });
 }
 
+/** @test Sub-quantum single-sample stop==start stays unbiased across published replays while all-zero/unwritten/reversed clocks fail closed. */
+TEST(PlanningExecutionMeasurement, PublishedObservationToleratesSingleSubQuantumTickAndRejectsStuckOrReversedClock)
+{
+    {
+        ProjectionClockState state;
+        ProjectionClockWorker worker(state);
+        worker.submitAndWait([&] {
+            int publications = 0;
+            auto token = PlanningExecutionMeasurement::recordPublishedGPU(work(), worker,
+                std::make_unique<ProjectionClockBuffer>(worker), std::make_unique<ProjectionClockGraph>(state, true), [&] {
+                    ++publications;
+                    // Warmup (1) and timed sample 1 (2) land inside one clock quantum (stop == start);
+                    // timed samples 2 and 3 (3, 4) cross a tick boundary (+18 ticks each).
+                    state.ticks = (publications <= 2)
+                        ? std::vector<uint64_t>{uint64_t(100 * publications), uint64_t(100 * publications)}
+                        : std::vector<uint64_t>{uint64_t(100 * publications), uint64_t(100 * publications + 18)};
+                });
+            token.prepare(projectionClockMemory());
+            const auto observation = token.observe();
+            EXPECT_EQ(publications, 4);
+            EXPECT_EQ(observation.completedWork(), 3 * work().perInvocation());
+            EXPECT_DOUBLE_EQ(observation.elapsedSeconds(), .036);
+        });
+        EXPECT_EQ(state.graphs_live, 0);
+        EXPECT_EQ(state.graphs_retired, 4);
+    }
+    for (const auto &bad_ticks : std::vector<std::vector<uint64_t>>{{0, 10}, {200, 199}, {100, 100}})
+    {
+        ProjectionClockState state;
+        ProjectionClockWorker worker(state);
+        worker.submitAndWait([&] {
+            auto token = PlanningExecutionMeasurement::recordPublishedGPU(work(), worker,
+                std::make_unique<ProjectionClockBuffer>(worker), std::make_unique<ProjectionClockGraph>(state, true), [&] {
+                    state.ticks = bad_ticks;
+                });
+            token.prepare(projectionClockMemory());
+            EXPECT_THROW(token.observe(), std::runtime_error);
+        });
+        EXPECT_EQ(state.graphs_live, 0);
+        EXPECT_EQ(state.graphs_retired, 4);
+    }
+}
+
 TEST(PlanningExecutionMeasurement, CpuExcludesWarmupAndNeverRetriesFailedWork)
 {
     int calls = 0;

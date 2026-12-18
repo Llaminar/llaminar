@@ -516,6 +516,56 @@ namespace llaminar2::test
         EXPECT_EQ(records.front().event, event);
     }
 
+    TEST(Test__DeviceExecutionTimeline, PrefixHarvestArchiveOrdersSidecarAndMainForwardWithoutHostSync)
+    {
+        MockBackend backend(DeviceType::ROCm);
+        void *event = reinterpret_cast<void *>(0xE201);
+        void *harvest_stream = reinterpret_cast<void *>(0xA201);
+        void *sidecar_stream = reinterpret_cast<void *>(0xB201);
+        void *main_forward_stream = reinterpret_cast<void *>(0xC201);
+
+        const auto publish =
+            DeviceEventEdge::at(DeviceTimelinePoint::PrefixHarvestArchiveReady)
+                .from(DeviceTimelineRole::PrefixCheckpointArchive);
+        ASSERT_TRUE(publish.validForPublication());
+        ASSERT_TRUE(publish.publish(
+            backend,
+            DeviceId::rocm(0),
+            event,
+            harvest_stream));
+
+        for (const DeviceTimelineRole consumer : {
+                 DeviceTimelineRole::TargetSampler,
+                 DeviceTimelineRole::MTPSidecarGraph,
+                 DeviceTimelineRole::MainForwardGraph,
+                 DeviceTimelineRole::DeviceGenerationController,
+                 DeviceTimelineRole::PrefixRestoreMutation,
+                 DeviceTimelineRole::RequestStateReset,
+             })
+        {
+            EXPECT_TRUE(publish.to(consumer).validForConsumption())
+                << deviceTimelineRoleName(consumer);
+        }
+
+        EXPECT_TRUE(publish.to(DeviceTimelineRole::MTPSidecarGraph)
+                        .enqueuePublishedWait(
+                            backend,
+                            DeviceId::rocm(0),
+                            event,
+                            sidecar_stream));
+        EXPECT_TRUE(publish.to(DeviceTimelineRole::MainForwardGraph)
+                        .enqueuePublishedWait(
+                            backend,
+                            DeviceId::rocm(0),
+                            event,
+                            main_forward_stream));
+        EXPECT_EQ(backend.getEventWaitCount(), 2u);
+        EXPECT_FALSE(
+            DeviceEventEdge::at(DeviceTimelinePoint::PrefixHarvestArchiveReady)
+                .from(DeviceTimelineRole::MainForwardGraph)
+                .validForPublication());
+    }
+
     TEST(Test__DeviceExecutionTimeline, HostRolesNeverProduceExecutionState)
     {
         const auto &manifest = deviceExecutionTimelineManifest();

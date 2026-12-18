@@ -402,10 +402,16 @@ hipError_t prepareROCmRetainedPrefillSPHC(
     hipError_t st = hipOccupancyMaxActiveBlocksPerMultiprocessor(&active_blocks_per_cu, fn, kThreads, 0);
     if (st == hipSuccess)
     {
-        const int cu_count = llaminar2::rocmHardwareMetadata().at(device).compute_units;
+        const auto &hw = llaminar2::rocmHardwareMetadata().at(device);
+        const int cu_count = hw.compute_units;
         if (active_blocks_per_cu > 0 && cu_count > 0)
         {
-            int max_grid = active_blocks_per_cu * cu_count;
+            // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+            // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with `prefillGridSync`.
+            const int safe_cus = (active_blocks_per_cu == 1)
+                ? llaminar2::rocmSafe1WGPerCUPersistentCUs(hw)
+                : cu_count;
+            int max_grid = active_blocks_per_cu * safe_cus;
             if (invocation.write_only && !has_fused_peer)
             {
                 const int max_tasks = invocation.local_row_capacity * 4;

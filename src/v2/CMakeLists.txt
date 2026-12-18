@@ -2582,6 +2582,13 @@ endif()
 # =============================================================================
 # Link GPU Backend Libraries (Phase 3)
 # =============================================================================
+if((HAVE_CUDA OR HAVE_ROCM) AND LLAMINAR_SHARED_CORE AND UNIX AND NOT APPLE)
+    set(LLAMINAR_FATBIN_LAYOUT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/llaminar-fatbin-layout.lds")
+    target_link_options(llaminar2_core PRIVATE "LINKER:-T,${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+    set_property(TARGET llaminar2_core APPEND PROPERTY LINK_DEPENDS "${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+    message(STATUS "V2: Placing CUDA/ROCm fatbin sections after .bss via ${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+endif()
+
 if(HAVE_CUDA)
     if(LLAMINAR_SHARED_CORE)
         target_link_libraries(llaminar2_core PRIVATE

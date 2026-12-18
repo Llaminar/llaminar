@@ -848,9 +848,13 @@ hipError_t prepareROCmGroupedVerifierMTPInputMix(
     admission.invocation = bound;
     admission.function = fn;
     admission.block_dim = static_cast<unsigned>(launch_threads);
-    admission.grid_dim = use_m1_1024
-        ? static_cast<unsigned>(cu_count * 2)
-        : static_cast<unsigned>(cu_count * (fast_q8 ? 1 : std::min(max_blocks_per_cu, 4)));
+    const int per_cu = use_m1_1024 ? 2 : (fast_q8 ? 1 : std::min(max_blocks_per_cu, 4));
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+    // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with cross-CTA barriers.
+    const int usable_cus = (per_cu == 1)
+        ? llaminar2::rocmSafe1WGPerCUPersistentCUs(arch_major, warp_size, cu_count)
+        : cu_count;
+    admission.grid_dim = static_cast<unsigned>(usable_cus * per_cu);
     return hipSuccess;
 }
 
