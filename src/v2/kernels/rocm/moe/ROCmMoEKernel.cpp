@@ -1741,6 +1741,8 @@ namespace llaminar2
         publication.blocks_per_row_capacity =
             router_q8_hidden_blocks_cap_;
         publication.capture_recorded = recorded_during_capture;
+        publication.capture_sequence =
+            recorded_during_capture ? hipStreamCaptureSequence(getStream()) : 0;
         if (router_basis == RouterQ8Basis::SignedHadamard32)
             PerfStatsCollector::addCounter("kernel", "rocm_moe_router_hadamard32_calls", 1.0,
                 "router", "rocm:" + std::to_string(device_ordinal_),
@@ -1786,9 +1788,18 @@ namespace llaminar2
          * HIP stream even though neither has run yet.  Outside capture, those
          * recorded kernels have not materialized bytes, so only an eager
          * publication may be reused by eager expert decode.
+         *
+         * Inside capture, only the capture that recorded the producer orders
+         * it before this consumer. A payload recorded by an earlier, finished
+         * capture holds whatever that graph last wrote; a new tensor at the
+         * freed source address would otherwise consume another input's Q8
+         * rows. Require the exact native capture sequence.
          */
-        return !router_q8_hidden_publication_->capture_recorded ||
-               isDecodeGraphCaptureActive();
+        if (!router_q8_hidden_publication_->capture_recorded)
+            return true;
+        const unsigned long long sequence = hipStreamCaptureSequence(getStream());
+        return isDecodeGraphCaptureActive() && sequence != 0 &&
+               sequence == router_q8_hidden_publication_->capture_sequence;
     }
 
     const ROCmMoEKernel::RouterQ8GateCacheEntry *ROCmMoEKernel::getOrCreateQ8RouterGateCache(

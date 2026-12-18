@@ -506,6 +506,22 @@ namespace
     }
 
     /**
+     * @brief Return the native capture sequence active on @p stream, or 0.
+     *
+     * Forked streams joined into one capture report the same sequence, so this
+     * identifies one capture session rather than one stream.
+     */
+    [[maybe_unused]] unsigned long long hipStreamCaptureSequence(void *stream)
+    {
+        if (!stream)
+            return 0;
+        hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+        unsigned long long sequence = 0;
+        const hipError_t err = hipStreamGetCaptureInfo(static_cast<hipStream_t>(stream), &status, &sequence);
+        return err == hipSuccess && status == hipStreamCaptureStatusActive ? sequence : 0;
+    }
+
+    /**
      * @brief Publish an asynchronous HIP tensor write through TransferEngine.
      *
      * The kernel wrapper supplies the exact producer device and stream. The

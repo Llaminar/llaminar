@@ -213,6 +213,13 @@ namespace llaminar2
         int d_model_capacity = 0;              ///< Hidden-width capacity of the payload.
         int blocks_per_row_capacity = 0;       ///< Scale blocks available per row.
         bool capture_recorded = false;         ///< Producer is recorded in the active capture.
+        /**
+         * Native stream-capture sequence that recorded the producer, or 0 when
+         * eager or unknown. A capture-recorded payload is valid only inside this
+         * exact capture: the source pointer alone cannot prove provenance after
+         * the producer's tensor is freed and its address reused (ABA).
+         */
+        unsigned long long capture_sequence = 0;
 
         /** Original M1 candidate seal; no payload bytes or allocation ledger are duplicated. */
         std::shared_ptr<const OriginalM1HiddenQ8Binding> original_m1_binding;
@@ -276,6 +283,7 @@ namespace llaminar2
             d_model_capacity = 0;
             blocks_per_row_capacity = 0;
             capture_recorded = false;
+            capture_sequence = 0;
         }
 
     private:
