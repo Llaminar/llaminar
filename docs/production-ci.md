@@ -43,31 +43,25 @@ triggers the required checks through `ready_for_review`. PR-triggered Copilot
 setup uses the same draft policy.
 GitHub can still show a skipped workflow entry for a draft event; no PR job runs.
 
-The `ARM64 build and Unit + host` check builds the shared Dockerfile
-`test-runner` and `runtime` targets on GitHub's standard `ubuntu-24.04-arm`
-runner for ready PRs into `master`. Both images enable baseline NEON and
-CUDA for GB10 (`sm_121`). The `arm64-pr` test inventory builds Integration
-executables and seals them in the test-runner alongside the Release runtime
-closure. CMake derives the `ARM64PR` scope from the ARM and NEON
-registrations in Unit and production preflight. These cover NEON arithmetic
-and code generation, native grouped projections and GDN, quantized KV and
-sparse attention, and Linux OpenMP/MPI placement and loader behavior. The
-shared PR driver verifies the installed receipt, runs both subsets without
-GPU devices or models, and retains JUnit logs. The check also starts the
-sibling Release application with `--help`.
-The ARM PR exports compact diagnostics from the original Integration build
-attempt before enforcing its status at the shared builder boundary. Failed
-attempts cannot produce runtime or test-runner images. Other inventories retain
-ordinary build-failure cache semantics. BuildKit progress records distinguish
-cached attempts by their retained nonce. The workflow exposes GitHub's runtime
-cache credentials to subsequent build steps through
-`crazy-max/ghaction-github-runtime`; these credentials are not build arguments
-or evidence artifacts.
+The `ARM64 build and Unit + host` check runs the x86 PR layout and drivers on
+GitHub's standard `ubuntu-24.04-arm` runners for ready PRs into `master`: a NEON
+toolchain job, four Integration+Release compile shards (`cuda:2`, `cpp:2`; ARM64
+has no ROCm), a test-runner job that merges the shard compiler caches and stages
+a digest-pinned `arm64-pr` test-runner to GHCR through `run_image_gate.py`, four
+disjoint Unit + host shards pulling that image, and the aggregator that proves
+their exact disjoint union and reports the required check. The image enables
+baseline NEON and CUDA for GB10 (`sm_121`). CMake derives the `ARM64PR` scope
+from the ARM and NEON registrations in Unit and production preflight. These
+cover NEON arithmetic and code generation, native grouped projections and GDN,
+quantized KV and sparse attention, and Linux OpenMP/MPI placement and loader
+behavior. The shared PR driver verifies the installed receipt, runs both subsets
+without GPU devices or models, and retains JUnit logs.
 Optional-ISA register proofs cover DotProd and I8MM in Release and Integration
-inside one cached BuildKit operation, exporting evidence directly without
-loading another test image. Failed proofs still export diagnostics, but their
-recorded exit status fails the job; cache hits are reused evidence, not fresh
-compiler execution. These probes do not replace the canonical NEON gates.
+inside one cached BuildKit operation of the test-runner job, exporting evidence
+directly without loading another test image. Failed proofs still export
+diagnostics, but their recorded exit status fails the job; cache hits are reused
+evidence, not fresh compiler execution. These probes do not replace the
+canonical NEON gates.
 See [GitHub's standard ARM64 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 
 The ARM host scope generates deterministic QFN fixture weights for bounded
@@ -88,12 +82,15 @@ compilation across parallel shards (`cuda:4, rocm:3, cpp:8`) for both `AVX2`
 and `AVX512` and assemble/stage digest-pinned `model-free` `test-runner` images
 to GHCR (with zero local compilation on any test runner). From those staged
 images, four parallel `ubuntu-24.04` runners execute disjoint shards of the
+compilation across parallel shards (`cuda:4, rocm:3, cpp:8`) for `AVX2`
+and assemble/stage a digest-pinned `model-free` `test-runner` image
+to GHCR (with zero local compilation on any test runner). From that staged
+image, four parallel `ubuntu-24.04` runners execute disjoint shards of the
 device-free `AVX2` `Unit` plus production-preflight `host` lane (with no GPU
-devices or model mounts), while `llaminar-develop-avx2` pulls the staged `AVX2`
-image for parallel single-vendor `CUDA || ROCm` hardware preflight followed by
-the `exclusive`/mixed-vendor lane, and pulls the staged `AVX512` image for
-complete native `AVX512` `Unit + host` verification (using its Tiger Lake
-AVX512-VNNI host CPU). A cloud aggregator then verifies exact disjoint
+devices or model mounts), while `llaminar-develop-avx2` concurrently pulls the
+staged `AVX2` image for parallel single-vendor `CUDA || ROCm` hardware
+preflight followed by the `exclusive`/mixed-vendor lane. A cloud aggregator
+then verifies exact disjoint
 completeness across all four `AVX2` host shards and the GPU preflight lanes
 against the identical immutable `test-runner` image digest and emits the
 required `PR / Unit + hardware preflight (AVX2)` check. Maximum-context
@@ -111,7 +108,6 @@ The `master` ruleset requires an up-to-date PR, squash merge, and these
 GitHub Actions checks.
 
 - `PR / Unit + hardware preflight (AVX2)`
-- `PR / Unit + host (AVX512)`
 - `ARM64 build and Unit + host`
 
 Repository administrators can preview the CI ruleset with

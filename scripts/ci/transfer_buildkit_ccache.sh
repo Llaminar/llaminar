@@ -33,7 +33,11 @@ DOCKERFILE
     save)
         # Export into a fresh directory so evicted objects from the restored
         # archive cannot sneak back into the new cache or grow it past its cap.
-        "${build[@]}" --output "type=local,dest=$transfer_dir/export" "$transfer_dir" <<'DOCKERFILE'
+        # Stream a single tar archive instead of BuildKit type=local FileSync,
+        # which stalls on large multi-gigabyte ccache trees (tens of thousands
+        # of small object files).
+        mkdir -p "$transfer_dir/export"
+        "${build[@]}" --output "type=tar,dest=-" "$transfer_dir" <<'DOCKERFILE' | tar -xf - -C "$transfer_dir/export"
 FROM ghcr.io/containerd/busybox@sha256:52f73a0a43a16cf37cd0720c90887ce972fe60ee06a687ee71fb93a7ca601df7 AS copy
 ARG TRANSFER_NONCE
 RUN --mount=type=cache,id=llaminar-ccache,target=/root/.ccache,sharing=locked \

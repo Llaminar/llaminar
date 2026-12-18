@@ -50,7 +50,7 @@ Earlier GGUF families (Qwen 3.5 / 3.6 dense and MoE, Qwen 3 dense, and Qwen 2.5 
 
 Every vetted release updates this section automatically after passing parallel
 Xeon certification (**PyTorch/HF full-vocabulary KLD panels**, **production
-benchmarks**, and **5-phase OpenCode stress**) across `4xMI50` (ROCm TP=4) and
+benchmarks**, and **10-phase OpenCode stress**) across `4xMI50` (ROCm TP=4) and
 `2xRTX 3090` (CUDA TP=2), promoting the exact vetted `AVX512`, `AVX2`, and
 `ARM64` GHCR runtime images without rebuilding.
 
@@ -64,12 +64,14 @@ benchmarks**, and **5-phase OpenCode stress**) across `4xMI50` (ROCm TP=4) and
 | Linux x86-64 (`AVX2`, CPU + CUDA + ROCm) | `ghcr.io/llaminar/llaminar:2026-12-15.1-avx2` | `ghcr.io/llaminar/llaminar:master-avx2` |
 | Linux ARM64 (`NEON`, CPU + CUDA `sm_121` / DGX Spark) | `ghcr.io/llaminar/llaminar:2026-12-15.1-arm64` | `ghcr.io/llaminar/llaminar:master-arm64` |
 
-Certified in parallel on `llaminar-xeon` ([certification run](https://github.com/Llaminar/llaminar/actions/runs/49942372886)) across `4xMI50` (ROCm TP=4) and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD accuracy, production benchmarks, and 10-phase OpenCode stress:
+Certified in parallel on `llaminar-xeon` ([certification run](https://github.com/Llaminar/llaminar/actions/runs/49942372886)) across `4xMI50` (ROCm TP=4) and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD accuracy, production benchmarks (MTP Off + Dynamic MTP on realistic prose & C++20 code prompts), and 10-phase OpenCode stress:
 
-| Lane | Quant | Prefill tok/s | Decode tok/s | KLD Prefill (mean) | KLD Decode (mean) | OpenCode 10-Phase |
-|---|---|---:|---:|---:|---:|---:|
-| 4xMI50 (ROCm TP=4) · QFN UD-Q4_K_XL | `UD-Q4_K_XL` | 2,485.6 | 669.1 | `0.027282` | `0.021710` | PASS (122 reqs) |
-| 2xRTX 3090 (CUDA TP=2) · QFN UD-IQ1_M | `UD-IQ1_M` | 2,073.2 | 906.3 | `0.009325` | `0.011478` | PASS (80 reqs) |
+| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | KLD Prefill (mean) | KLD Decode (mean) | OpenCode 10-Phase |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 4xMI50 (ROCm TP=4) · QFN UD-Q4_K_XL | `UD-Q4_K_XL` | 2,471.4 | 148.7 | 201.5 | 220.5 | `0.027282` | `0.021710` | PASS (122 reqs) |
+| 2xRTX 3090 (CUDA TP=2) · QFN UD-IQ1_M | `UD-IQ1_M` | 3,207.5 | 129.3 | 209.5 | 280.7 | `0.009325` | `0.011478` | PASS (80 reqs) |
+
+_Benchmarks report median tok/s of 3 measured runs (1 warmup, 256 decode tokens, greedy `temp=0`) on realistic non-repetitive prose (437 tok) and C++20 code (743 tok) prompts._
 
 [![Latest release benchmark results (2026-12-15.1)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)](https://llaminar.github.io/llaminar/releases/latest/assets/benchmarks.svg)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+import os
 import sys
 import tempfile
 import unittest
@@ -113,10 +114,10 @@ class CPUDecodeAdapterTest(unittest.TestCase):
     """Protect byte, route, ISA, and arithmetic-bundle admission gates."""
 
     def test_corpus_identity_canonicalizes_relative_path_aliases(self) -> None:
-        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             evidence = Path(directory) / "evidence.csv"
             evidence.write_bytes(b"candidate,timing\nnbc4,1.0\n")
-            relative = evidence.relative_to(Path.cwd())
+            relative = Path(os.path.relpath(evidence, Path.cwd()))
 
             self.assertEqual(
                 raw_corpus_id((relative,)),
