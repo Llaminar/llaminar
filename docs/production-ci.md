@@ -254,6 +254,18 @@ movable. The build receipt explicitly records `validation: build-only` and
 contains no invented test result. These are uncertified trunk images, not
 certified release artifacts.
 
+OCI metadata comes from git context through `docker/metadata-action`. Each
+build job passes its `labels` output in `LLAMINAR_OCI_LABELS`; the build turns
+them into `org.opencontainers.image.*` labels (revision, source, created). Only
+standard OCI keys are admitted, a revision label must match the admitted
+source, and the `org.llaminar.*` admission labels stay owned by the
+Dockerfile. Staging jobs never write public aliases. The paired publisher
+passes metadata-action's `sha-<40-character SHA>` tag in `LLAMINAR_OCI_TAGS`
+and writes it, with the `-avx2` suffix for the AVX2 sibling, as an immutable
+source pin beside `master-<SHA>`, matching ARM64's `sha-<SHA>-arm64`. The
+release workflow moves `latest` (and `latest-avx2`) to the newest certified
+release.
+
 The ARM64 PR check and ARM64 publication job use the same OCI toolchain
 cache action and bind the verified NEON manifest to each source build. A
 cold ARM64 job checkpoints the CUDA SDK in the Actions cache under

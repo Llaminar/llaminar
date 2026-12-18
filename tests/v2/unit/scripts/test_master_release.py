@@ -152,5 +152,45 @@ class MasterReleaseTests(unittest.TestCase):
             rules.verify_policy({**clone, 'enforcement': 'disabled'}, clone)
 
 
+    def test_release_aliases_are_movable_per_isa_and_never_shadow_pins(self):
+        """metadata-action `latest` follows the release grammar's -avx2 suffix."""
+        repository, sha = 'Llaminar/llaminar', 'a' * 40
+        image = 'ghcr.io/llaminar/llaminar'
+        self.assertEqual(release.release_alias_tags(repository, [f'{image}:latest'], 'AVX512'),
+                         [f'{image}:latest'])
+        self.assertEqual(release.release_alias_tags(repository, [f'{image}:latest'], 'AVX2'),
+                         [f'{image}:latest-avx2'])
+        for defect in ('ghcr.io/other/repo:latest', f'{image}:master', f'{image}:master-{sha}',
+                       f'{image}:sha-{sha}', f'{image}:2026-01-01.1', f'{image}:v1.2.3', f'{image}:-x'):
+            with self.subTest(defect=defect), self.assertRaises(ValueError):
+                release.release_alias_tags(repository, [defect], 'AVX512')
+
+        evidence = {'pair': {'images': {isa: {'id': f'sha256:{isa}', 'registry_ref': f'{image}@{isa}'}
+                                        for isa in release.suite.ISAS}}}
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.object(release.subprocess, 'run') as gh, \
+             patch.object(release, 'promote_tag') as promote:
+            release.publish(repository, sha, '2026-01-01.1', Path(temporary) / 'notes.md', [],
+                            evidence, False, [f'{image}:latest'])
+        calls = [(call.args[0], call.kwargs['immutable']) for call in promote.call_args_list]
+        expected = []
+        for isa in release.suite.ISAS:
+            tagged, pinned, _ = release.master_image_tags(repository, sha, '2026-01-01.1', isa)
+            suffix = '-avx2' if isa == 'AVX2' else ''
+            expected += [(tagged, True), (pinned, True), (f'{image}:latest{suffix}', False)]
+        self.assertEqual(calls, expected)
+        # The release is published only after every image alias resolved.
+        self.assertIn('--draft=false', gh.call_args_list[-1].args[0])
+
+    def test_release_cli_rejects_invalid_aliases_before_any_side_effect(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(release, 'git') as git:
+            output = Path(temporary) / 'out'
+            with self.assertRaises(SystemExit):
+                release.main(['--repository', 'Llaminar/llaminar', '--master-sha', 'a' * 40,
+                              '--output', str(output),
+                              '--extra-tags', 'ghcr.io/llaminar/llaminar:sha-' + 'a' * 40])
+            git.assert_not_called()
+            self.assertFalse(output.exists())
+
 if __name__ == '__main__':
     unittest.main()

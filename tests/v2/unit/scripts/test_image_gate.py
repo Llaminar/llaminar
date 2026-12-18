@@ -9,6 +9,7 @@ contracts with its own label-scoped inventory.
 """
 from __future__ import annotations
 
+import argparse
 import json
 from dataclasses import replace
 import os
@@ -30,6 +31,7 @@ sys.path.insert(0, str(ROOT / "scripts/ci"))
 
 import apply_master_ruleset as ruleset
 import run_image_gate as gate
+import run_production_pipeline as pipeline
 import prebuilt_test_image
 import run_pr_tests as pr_runner
 
@@ -509,7 +511,7 @@ class ImageGateTests(unittest.TestCase):
                 events.append(("build", args.cpu_isa))
                 return {"runtime": images(args.cpu_isa)["runtime"]}
 
-            def publish(built, isa, tag, revision, directory):
+            def publish(built, isa, tag, revision, directory, extra_tags=None):
                 if isa == "AVX512":
                     self.assertEqual(events, [("build", "AVX512"), ("build", "AVX2")])
                 events.append(("publish", isa))
@@ -590,7 +592,9 @@ class ImageGateTests(unittest.TestCase):
         """A missing, stale, mislabeled or conflicting lane cannot publish either ISA."""
         source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
         base = "ghcr.io/llaminar/llaminar:master"
-        for defect in (None, "missing", "foreign-tree", "foreign-isa", "different-config", "pinned-conflict"):
+        sha_tag = base.rsplit(":", 1)[0] + ":sha-" + source["revision"]
+        for defect in (None, "missing", "foreign-tree", "foreign-isa", "different-config", "pinned-conflict",
+                       "sha-conflict"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 registry, configs, expected = {}, {}, {}
@@ -612,6 +616,8 @@ class ImageGateTests(unittest.TestCase):
                     }}}
                     if negative == "pinned-conflict":
                         registry[gate.revision_tag(base, isa, source["revision"])] = "sha256:" + "f" * 64
+                    if negative == "sha-conflict":
+                        registry[gate.runtime_tag(sha_tag, isa)] = "sha256:" + "f" * 64
                     artifact = root / f"master-stage-{isa}"
                     artifact.mkdir()
                     gate.write_json(artifact / "image-gate.json", {
@@ -629,7 +635,8 @@ class ImageGateTests(unittest.TestCase):
                      patch.object(gate, "remote_image_id", side_effect=registry.get), \
                      patch.object(gate.subprocess, "check_output", side_effect=lambda cmd, **_: json.dumps(configs[cmd[-1]])), \
                      patch.object(gate, "run", side_effect=copy) as run, \
-                     patch.object(gate, "build") as build:
+                     patch.object(gate, "build") as build, \
+                     patch.dict(os.environ, {gate.OCI_TAGS_ENV: sha_tag + "\n"}):
                     args = ["--output", str(output), "--image", base, "--publish-staged", str(root)]
                     if defect is not None:
                         with self.assertRaises((ValueError, FileNotFoundError)):
@@ -637,10 +644,15 @@ class ImageGateTests(unittest.TestCase):
                         run.assert_not_called()
                     else:
                         self.assertEqual(gate.main(args), 0)
+                        # Both ISAs' immutable pins (master-<sha>, sha-<sha>) precede every
+                        # movable master alias; AVX2 receives the -avx2 suffix on both.
                         self.assertEqual([call.args[0][-2] for call in run.call_args_list], [
-                            *(gate.revision_tag(base, isa, source["revision"]) for isa in gate.SHIPPING_ISAS),
+                            *(alias for isa in gate.SHIPPING_ISAS
+                              for alias in (gate.revision_tag(base, isa, source["revision"]),
+                                            gate.runtime_tag(sha_tag, isa))),
                             *(gate.runtime_tag(base, isa) for isa in gate.SHIPPING_ISAS),
                         ])
+                        self.assertEqual(registry[sha_tag + "-avx2"], expected["AVX2"])
                     build.assert_not_called()
                 receipt = json.loads((output / "image-gate.json").read_text())
                 self.assertEqual(receipt["complete"], defect is None)
@@ -1495,6 +1507,131 @@ esac
                      self.assertRaisesRegex(ValueError, "incomplete"):
                     gate.run_pr_tests(images("AVX2"), directory)
 
+    def test_oci_label_arguments_admit_only_standard_labels_for_the_admitted_source(self):
+        """metadata-action labels cannot override admission labels or name another commit."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        oci = "org.opencontainers.image."
+        with patch.dict(os.environ, {pipeline.OCI_LABELS_ENV:
+                f"{oci}revision={source['revision']}\n{oci}title=Llaminar\n"
+                f"{oci}description=\n{oci}created=2026-01-01T00:00:00Z\n\n"}):
+            self.assertEqual(pipeline.oci_label_arguments(source), [
+                "--label", f"{oci}revision={source['revision']}",
+                "--label", f"{oci}title=Llaminar",
+                # The empty description is skipped, keeping the Dockerfile default.
+                "--label", f"{oci}created=2026-01-01T00:00:00Z"])
+        with patch.dict(os.environ, {pipeline.OCI_LABELS_ENV: ""}):
+            self.assertEqual(pipeline.oci_label_arguments(source), [])
+        for defect in (f"{oci}revision={'b' * 40}", "org.llaminar.cpu_isa=AVX2",
+                       f"{oci}title", "Org.Opencontainers.Image.title=x"):
+            with self.subTest(defect=defect), patch.dict(os.environ, {pipeline.OCI_LABELS_ENV: defect}):
+                with self.assertRaises(ValueError):
+                    pipeline.oci_label_arguments(source)
+
+    def test_build_rejects_foreign_oci_revision_before_compiling(self):
+        """A mismatched metadata-action revision fails before any buildx invocation."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        with tempfile.TemporaryDirectory() as temporary, \
+             patch.dict(os.environ, {pipeline.OCI_LABELS_ENV: "org.opencontainers.image.revision=" + "b" * 40}), \
+             patch.object(pipeline.toolchain_cache, "build_context_arguments", return_value=[]), \
+             patch.object(pipeline, "snapshot"), \
+             patch.object(pipeline, "run") as run:
+            with self.assertRaisesRegex(ValueError, "admitted source revision"):
+                pipeline.build(argparse.Namespace(cpu_isa="AVX2"), source, Path(temporary),
+                               roles=(pipeline.ImageRole.RUNTIME,))
+            run.assert_not_called()
+
+    def test_extra_runtime_tags_admit_only_this_repository_and_revision(self):
+        base = "ghcr.io/llaminar/llaminar:master"
+        revision = "a" * 40
+        sha_tag = "ghcr.io/llaminar/llaminar:sha-" + revision
+        with patch.dict(os.environ, {gate.OCI_TAGS_ENV: f"{sha_tag}\n\nghcr.io/llaminar/llaminar:edge"}):
+            self.assertEqual(gate.extra_runtime_tags([sha_tag], base, revision),
+                             [sha_tag, "ghcr.io/llaminar/llaminar:edge"])
+        for defect in ("ghcr.io/other/repo:sha-" + revision,
+                       "ghcr.io/llaminar/llaminar:sha-" + "b" * 40,
+                       "ghcr.io/llaminar/llaminar:sha-abc1234",
+                       "ghcr.io/llaminar/llaminar:master",
+                       "ghcr.io/llaminar/llaminar:master-avx2",
+                       "ghcr.io/llaminar/llaminar:edge-staging",
+                       "ghcr.io/llaminar/llaminar:-bad"):
+            with self.subTest(defect=defect), patch.dict(os.environ, {gate.OCI_TAGS_ENV: ""}):
+                with self.assertRaises(ValueError):
+                    gate.extra_runtime_tags([defect], base, revision)
+
+    def test_staging_and_pr_modes_never_accept_public_aliases(self):
+        """Per-ISA staging would otherwise move a public alias before the pair is admitted."""
+        sha_tag = "ghcr.io/llaminar/llaminar:sha-" + "a" * 40
+        for mode in (["--build-only", "--stage", "--cpu-isa", "AVX2"],
+                     ["--stage-test-runner", "--cpu-isa", "AVX2"]):
+            for flag, env in ((["--extra-tags", sha_tag], ""), ([], sha_tag)):
+                with self.subTest(mode=mode, flag=flag), \
+                     patch.dict(os.environ, {gate.OCI_TAGS_ENV: env}), \
+                     self.assertRaises(SystemExit):
+                    gate.parse_arguments(["--output", "/tmp/unused", "--image",
+                                          "ghcr.io/llaminar/llaminar:master", *mode, *flag])
+
+    def test_local_publish_writes_sha_pins_before_movable_aliases(self):
+        runtime = {"runtime": {"id": "sha256:" + "1" * 64}}
+        base = "ghcr.io/llaminar/llaminar:master"
+        revision = "a" * 40
+        sha_tag = "ghcr.io/llaminar/llaminar:sha-" + revision
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(gate, "remote_image_id", return_value=None), \
+                 patch.object(gate, "run") as execute, \
+                 patch.object(gate, "image_identity", return_value=runtime["runtime"]):
+                gate.publish_runtime(runtime, "AVX2", base, revision, Path(temporary), [sha_tag])
+            pushed = [call.args[0][-1] for call in execute.call_args_list if call.args[0][1] == "push"]
+            self.assertEqual(pushed, [f"{base}-{revision}-avx2", sha_tag + "-avx2", base + "-avx2"])
+            with patch.object(gate, "remote_image_id", return_value="sha256:" + "2" * 64), \
+                 patch.object(gate, "run") as execute:
+                with self.assertRaisesRegex(ValueError, "different image bytes"):
+                    gate.publish_runtime(runtime, "AVX2", base, revision, Path(temporary), [sha_tag])
+                execute.assert_not_called()
+
+    def test_workflows_generate_oci_metadata_from_git_context(self):
+        """Labels on every build; public aliases only on the paired publishers."""
+        workflows = ROOT / ".github/workflows"
+        load = lambda name: yaml.load((workflows / name).read_text(), Loader=yaml.BaseLoader)
+
+        def meta(steps):
+            step, = [s for s in steps if str(s.get("uses", "")).startswith("docker/metadata-action@")]
+            self.assertEqual(step["uses"], "docker/metadata-action@v6")
+            self.assertEqual(step["id"], "meta")
+            self.assertEqual(step["with"]["images"], "ghcr.io/${{ github.repository }}")
+            return step
+
+        labels = "${{ steps.meta.outputs.labels }}"
+        tags = "${{ steps.meta.outputs.tags }}"
+        stage_steps = load("master-image-isa.yml")["jobs"]["runtime"]["steps"]
+        self.assertNotIn("tags", meta(stage_steps)["with"])
+        stage = next(s for s in stage_steps if "--stage" in s.get("run", ""))
+        self.assertEqual(stage["env"]["LLAMINAR_OCI_LABELS"], labels)
+        self.assertNotIn("LLAMINAR_OCI_TAGS", stage["env"])
+
+        ci = load("ci.yml")["jobs"]
+        publisher = ci["publish"]["steps"]
+        self.assertEqual(meta(publisher)["with"]["tags"].split(), ["type=sha,format=long"])
+        publish = next(s for s in publisher if "--publish-staged" in s.get("run", ""))
+        self.assertEqual(publish["env"]["LLAMINAR_OCI_TAGS"], tags)
+        self.assertLess(publisher.index(meta(publisher)), publisher.index(publish))
+        arm64 = ci["master-arm64"]["steps"]
+        arm64_build = next(s for s in arm64 if s.get("id") == "build-arm64")
+        self.assertEqual(arm64_build["env"]["OCI_LABELS"], labels)
+        self.assertIn('"${labels[@]}"', arm64_build["run"])
+        self.assertNotIn("tags", meta(arm64)["with"])
+
+        pr_steps = load("pr-tests.yml")["jobs"]["build-test-runner"]["steps"]
+        self.assertIn("org.opencontainers.image.title=Llaminar test runner", meta(pr_steps)["with"]["labels"])
+        pr_build = next(s for s in pr_steps if "--stage-test-runner" in s.get("run", ""))
+        self.assertEqual(pr_build["env"]["LLAMINAR_OCI_LABELS"], labels)
+        self.assertNotIn("LLAMINAR_OCI_TAGS", pr_build["env"])
+
+        release = load("release.yml")["jobs"]["promote"]["steps"]
+        # Never type=sha: github.sha is not the certified commit on dispatch.
+        self.assertEqual(meta(release)["with"]["tags"].split(), ["type=raw,value=latest"])
+        promote = next(s for s in release if "publish_master_release.py" in s.get("run", ""))
+        self.assertEqual(promote["env"]["OCI_TAGS"], tags)
+        self.assertIn("--extra-tags", promote["run"])
 
 if __name__ == "__main__":
     unittest.main()
