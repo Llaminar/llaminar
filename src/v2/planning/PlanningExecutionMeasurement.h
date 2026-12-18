@@ -99,6 +99,8 @@ namespace llaminar2
         /** @brief Launch a sealed parent's clock-bracketed work once, then read its compact clock bank. */
         std::vector<PlanningServiceObservation> samplesFromPreparedParent(
             std::span<const PlanningMeasurementWork> work, const IGPUGraphCapture &graph);
+        /** @brief Launch a sealed single-window parent once and return non-decreasing raw ticks (0 allowed for sub-quantum replays). */
+        std::uint64_t sampleSingleWindowTicksFromPreparedParent(const IGPUGraphCapture &graph);
         /** @brief Drain submitted stream work using the sampler's existing nonblocking Ordering event. */
         void awaitStreamCompletion();
         struct Impl;

@@ -88,32 +88,64 @@ def parse_formats(text: str) -> dict[str, dict]:
     return formats
 
 
+NEW_FORMAT_TAIL = "new"
+
+
+def develop_tail(keymap: dict, name: str) -> str:
+    """The develop key tail of candidate format `name`. A format the develop tree does not catalogue at all is a
+    new addition (NEW_FORMAT_TAIL): derive_keys() holds its tile key to every develop program of the same prepared
+    encoding (encoding_siblings()), or to the zero-K rule when develop never tiled that encoding. Only a genuinely
+    new codebook qualifies; a catalogued codebook under another name is a changed identity."""
+    develop, after = keymap["trees"]["develop"], keymap["trees"]["candidate"]["formats"][name]
+    before = develop["formats"].get(name)
+    if before is None:
+        if any(other["codebook"] == after["codebook"] for other in develop["formats"].values()):
+            raise ValueError(f"format {name} is not catalogued by the develop tree but its codebook "
+                             f"{after['codebook']} is")
+        return NEW_FORMAT_TAIL
+    if (before["codebook"], before["superblock"]) != (after["codebook"], after["superblock"]):
+        raise ValueError(f"format {name} changed identity between the trees")
+    return tail_of(develop["dispatch"], before["encoding"], before["codebook"], before["asymmetric"])
+
+
+def encoding_siblings(keymap: dict, tail: str) -> list[str]:
+    """The develop tile tails that develop's catalogued formats ran on with the candidate tail's prepared encoding
+    (its first key field), sorted. A new format runs the same tile kernel as these programs (only its nibble map
+    or minimum differs), so it is held to every one of them - the strict minimum a format with several develop
+    paths already gets. Only an encoding no develop format was tiled with leaves none (the zero-K rule then
+    applies). Derived from develop's formats, never from rule text a develop format does not reach."""
+    develop, encoding = keymap["trees"]["develop"], tail.split(":")[0]
+    found = {tail_of(develop["dispatch"], f["encoding"], f["codebook"], f["asymmetric"])
+             for f in develop["formats"].values()}
+    return sorted(old for old in found if TAIL.match(old) and old.split(":")[0] == encoding)
+
+
 def derive_keys(keymap: dict) -> tuple[dict, dict]:
     """Per source format the develop and candidate key tails, and per candidate tile tail its formats and the
     develop tails those formats ran on - derived mechanically from the recorded per-tree encodings and the
-    transcribed dispatch rules. Non-tile tails (compact, coded:N) are kept per format but are no candidate key."""
+    transcribed dispatch rules. Non-tile tails (compact, coded:N, new) are kept per format but are no candidate
+    key. The candidate may add new formats (develop_tail()); it may not drop a develop format."""
     develop, candidate = keymap["trees"]["develop"], keymap["trees"]["candidate"]
-    if set(develop["formats"]) != set(candidate["formats"]):
+    if not set(develop["formats"]) <= set(candidate["formats"]):
         raise ValueError("the trees' format lists differ")
     formats, keys = {}, {}
     for name in sorted(candidate["formats"]):
-        before, after = develop["formats"][name], candidate["formats"][name]
-        if (before["codebook"], before["superblock"]) != (after["codebook"], after["superblock"]):
-            raise ValueError(f"format {name} changed identity between the trees")
-        old = tail_of(develop["dispatch"], before["encoding"], before["codebook"], before["asymmetric"])
+        after = candidate["formats"][name]
+        old = develop_tail(keymap, name)
         new = tail_of(candidate["dispatch"], after["encoding"], after["codebook"], after["asymmetric"])
         formats[name] = {"develop": old, "candidate": new}
         if TAIL.match(new):
             entry = keys.setdefault(new, {"formats": [], "develop": []})
             entry["formats"].append(name)
-            if old not in entry["develop"]:
-                entry["develop"].append(old)
+            for tail in (encoding_siblings(keymap, new) or [old]) if old == NEW_FORMAT_TAIL else [old]:
+                if tail not in entry["develop"]:
+                    entry["develop"].append(tail)
     for entry in keys.values():
         entry["develop"] = sorted(entry["develop"])
     return formats, keys
 
 
-TAIL = re.compile(r"^[0-9]:(?:[0-3]|7|11):[01]$")
+TAIL = re.compile(r"^[0-9]:(?:[0-4]|7|11):[01]$")
 COMPACT_TAIL = "compact"
 
 
@@ -132,12 +164,11 @@ def derive_compact(keymap: dict) -> dict:
     develop, candidate = keymap["trees"]["develop"], keymap["trees"]["candidate"]
     keys: dict[str, dict] = {}
     for name in sorted(candidate["formats"]):
-        before, after = develop["formats"][name], candidate["formats"][name]
+        after = candidate["formats"][name]
         new = tail_of(candidate["dispatch"], after["encoding"], after["codebook"], after["asymmetric"])
         if new != COMPACT_TAIL:
             continue
-        old = compact_tail(tail_of(develop["dispatch"], before["encoding"], before["codebook"], before["asymmetric"]),
-                           before["codebook"])
+        old = compact_tail(develop_tail(keymap, name), after["codebook"])
         entry = keys.setdefault(compact_tail(new, after["codebook"]), {"formats": [], "develop": []})
         entry["formats"].append(name)
         if old not in entry["develop"]:

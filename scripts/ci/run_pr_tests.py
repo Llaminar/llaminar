@@ -35,6 +35,10 @@ from run_production_parity_campaigns import (
 )
 
 
+## Report scope of the ARM64 PR inventory (Unit + host only, ARM64PR label).
+ARM64_REPORT_SCOPE = "arm64-unit-and-host"
+
+
 class PRTestScope(str, Enum):
     """Disjoint container ownership: device-free checks or required GPU checks."""
 
@@ -237,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
             })
             return 0
         lanes = tuple((lane, plan[lane], 1) for lane in selected_gpu_lanes)
-    report_scope = "arm64-unit-and-host" if args.arm64 else args.scope.value
+    report_scope = ARM64_REPORT_SCOPE if args.arm64 else args.scope.value
     report = {"schema": 1, "scope": report_scope, "complete": False,
               "return_code": None, "lanes": {}}
     if args.scope is PRTestScope.HOST and args.shard_count > 1:

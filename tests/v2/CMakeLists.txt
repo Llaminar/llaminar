@@ -28998,7 +28998,7 @@ if(HAVE_CUDA)
             ${CMAKE_CURRENT_SOURCE_DIR}/integration/execution/graph/test_native_graph_stage_timing.py
             --observer $<TARGET_FILE:v2_cuda_native_graph_event_observer>
             --gpu-test $<TARGET_FILE:v2_test_gpu_graph_capture_execution_cuda>
-            --output-root ${CMAKE_CURRENT_BINARY_DIR}/native-stage-timing-preflight
+            --output-root ${CMAKE_BINARY_DIR}/Testing/native-stage-timing-preflight
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Observability;Timing;Regression"
         MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 60)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDANativeGraphStageTiming)
@@ -43663,14 +43663,16 @@ foreach(QFN_PROVIDER_BACKEND IN ITEMS CUDA ROCm)
             set(QFN_PROVIDER_LOCK rocm_gpu_0)
         endif()
         add_v2_test(V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderSourceReplay
-            COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
-                --gtest_filter=PooledImmutableProviderSourceDevice.${QFN_PROVIDER_BACKEND}CapturedRealProviderResetReplay
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py
+                $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
+                --gtest_filter=Capacity/ProviderCapacityReplay.${QFN_PROVIDER_BACKEND}CapturedRealProviderResetReplay/*
             LABELS "V2;Integration;ProductionTestPreflight;${QFN_PROVIDER_BACKEND};Ngram;Source;Ownership;TraceReplay;Capture;Component;Regression"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_PROVIDER_LOCK} ENVIRONMENT ${QFN_PROVIDER_ENV})
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderSourceReplay)
         add_v2_test(V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderFailureReplay
-            COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
-                --gtest_filter=PooledImmutableProviderSourceDevice.${QFN_PROVIDER_BACKEND}CapturedRealProviderFailureReplay
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py
+                $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
+                --gtest_filter=Capacity/ProviderCapacityReplay.${QFN_PROVIDER_BACKEND}CapturedRealProviderFailureReplay/*
             LABELS "V2;Integration;ProductionTestPreflight;${QFN_PROVIDER_BACKEND};Ngram;Source;Ownership;TraceReplay;Capture;Component;Regression"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_PROVIDER_LOCK} ENVIRONMENT ${QFN_PROVIDER_ENV})
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderFailureReplay)
@@ -43760,6 +43762,9 @@ foreach(QFN_POOLED_PRODUCTION_BACKEND IN ITEMS CUDA ROCm)
             if(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionColdArenaSealReplay")
                 set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
                 set(_provider_filter Capacity/ProviderColdArenaSeal.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
+            elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ACKReadyCancellationReplay")
+                set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
+                set(_provider_filter ACKCase/ProviderACKReadyCancellation.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
             endif()
             add_v2_test(V2_Integration_${QFN_POOLED_PRODUCTION_BACKEND}_PooledImmutable${QFN_POOLED_PRODUCTION_CASE}
                 COMMAND ${_provider_launcher} $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
@@ -46640,8 +46645,12 @@ if((HAVE_CUDA OR HAVE_ROCM) AND TARGET v2_integration_captured_transfer_channel)
     target_sources(v2_integration_captured_transfer_channel PRIVATE
         integration/transfer/Test__MappedActivationPacketCUDAAndROCm.cpp)
     set(_original_component_cases
-        "V2_Integration_CanonicalRouteTicketAckRace_CUDA|CPUCanonicalRouteTicketReusesSafelyOnCUDA|CUDA|1"
-        "V2_Integration_CanonicalRouteTicketAckRace_ROCm|CPUCanonicalRouteTicketReusesSafelyOnROCm|ROCm|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_Full|CPUCanonicalRouteTicketFullReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_Varying|CPUCanonicalRouteTicketVaryingReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_HighAndCompletion|CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_Full|CPUCanonicalRouteTicketFullReusesSafelyOnROCm|ROCm|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_Varying|CPUCanonicalRouteTicketVaryingReusesSafelyOnROCm|ROCm|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_HighAndCompletion|CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnROCm|ROCm|1"
         "V2_Integration_CanonicalRoutes_CUDA2_Async|SparseCanonicalRoutesAcrossTwoCUDADevicesAreExactAndAsync|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_OrnithPrefill|SparseCanonicalRoutesAcrossTwoCUDADevicesMatchOrnithQ4KPrefillGeometry|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_ModelEpochs|SparseCanonicalRoutesAcrossTwoCUDADevicesSurviveOrnithModelEpochCount|CUDA|2"
