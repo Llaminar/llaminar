@@ -105,7 +105,7 @@ std::size_t requireVerifierIndexer(const DeepSeekV4CUDAVerifierIndexer &a)
 {
     using namespace DSV4_BACKEND_NAMESPACE;
     const auto slots = quoteCUDADeepSeekV4VerifierIndexerScoreFloats(a.rows, a.contextLimit);
-    require(a.heads > 0 && a.heads <= INT_MAX - kIndexerHeadTile && a.format.valid() && a.format.headDim <= kMaxHeadDim &&
+    require(a.heads > 0 && a.heads <= INT_MAX - kIndexerHeadTile && a.format.valid() && !a.format.fp8() && a.format.headDim <= kMaxHeadDim &&
             a.topK > 0 && a.weightScale > 0.0f && std::isfinite(a.weightScale), "verifier indexer original geometry");
     require(a.originalFrontier && a.query && a.weights && a.selected && a.selected != a.scoreOffsets &&
             (!slots || (a.pool && a.pendingPool && a.pool != a.pendingPool && a.scores &&

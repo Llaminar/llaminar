@@ -358,6 +358,7 @@ namespace
             if (a.splitDecodePartial) operand(*a.splitDecodePartial);
             if (const auto &i = indexer_)
             {
+                if (i->format.fp8()) mix(i->format.entryBytes());
                 mix(i->heads); mix(i->format.headDim); mix(i->ratio); mix(i->topK); mix(i->poolRows); mix(i->scoreRows); mix(i->admittedContext); fp(i->weightScale);
                 operand(i->query); operand(i->weights); operand(i->pool); operand(*i->scores); operand(i->selected);
             }

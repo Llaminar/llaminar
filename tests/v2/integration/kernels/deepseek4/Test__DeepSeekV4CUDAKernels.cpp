@@ -58,6 +58,7 @@ using namespace llaminar2::deepseek4;
 namespace llaminar2::test
 {
     struct QuantizedVerifierFormatCase;
+    cudaError_t recordDeepSeekV4IndexKeyCut(const float *, unsigned, std::uint8_t *, cudaStream_t);
     cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream,
         deepseek4::IndexerArithmetic mode = deepseek4::IndexerArithmetic::Exact);
 }
@@ -226,12 +227,15 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
             const auto rope = rotary ? RopePolicy::make(rotary, 10000.0f, 4096, 8.0f, 32.0f, 1.0f) :
                 RopePolicy{.ropeDim = 0};
             HeadNormRopeArgs a{{rows, nullptr}, heads, width, false, 1.e-6f, nullptr, rope, rotary == width,
-                              ActivationQuant::HadamardFP4, positions.data, candidate.data + 1};
+                              direct ? ActivationQuant::HadamardE4M3 : ActivationQuant::HadamardFP4,
+                              positions.data, candidate.data + 1};
+            DeviceBuffer<std::uint8_t> keys(8 + rows * heads * kHopperIndexerFormat.entryBytes());
             int device = -1;
             CUDA_OK(cudaGetDevice(&device));
             llaminar2::CUDAGraphCapture graph(stream_, device);
             ASSERT_TRUE(graph.beginCapture());
             CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_, mode));
+            if (direct) CUDA_OK(llaminar2::test::recordDeepSeekV4IndexKeyCut(a.data, rows * heads, keys.data + 4, stream_));
             ASSERT_TRUE(graph.endCapture());
             ASSERT_TRUE(graph.instantiate());
             auto original = a;
@@ -248,11 +252,21 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
                 input.front() = input.back() = guard;
                 upload(ref, input);
                 upload(candidate, input);
+                std::vector<std::uint8_t> packed(keys.count, guard < 0.f ? 0x59 : 0xba);
+                if (direct) upload(keys, packed);
                 gpu_->headNormRope(original, stream_);
                 ASSERT_TRUE(graph.launch());
                 auto expected = download(ref);
                 if (direct)
-                    for (int h = 0; h < rows * heads; ++h) qat::hadamard(expected.data() + 1 + h * width, width);
+                {
+                    for (int h = 0; h < rows * heads; ++h)
+                    {
+                        auto *head = expected.data() + 1 + h * width;
+                        qat::hadamard(head, width);
+                        qat::packIndexerKey(kHopperIndexerFormat, head, packed.data() + 4 + h * 132);
+                    }
+                    ASSERT_EQ(download(keys), packed);
+                }
                 const auto actual = download(candidate);
                 ASSERT_EQ(qat::bitsOf(actual.front()), qat::bitsOf(guard));
                 ASSERT_EQ(qat::bitsOf(actual.back()), qat::bitsOf(guard));
@@ -740,7 +754,8 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
     DeviceBuffer<std::int32_t> pos(1);
     for (const auto g : {CompressorGeometry{4, 512, 16, CompressedStream::Attention, 64},
                          CompressorGeometry{128, 512, 16, CompressedStream::Attention, 64},
-                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0}})
+                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0},
+                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0, IndexerStorage::HopperE4M3}})
     {
         SCOPED_TRACE(g.ratio);
         SCOPED_TRACE(static_cast<int>(g.stream));
@@ -827,6 +842,14 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
                     EXPECT_EQ(before, after);
                 initial = actual;
             }
+        }
+        if (g.indexerStorage == IndexerStorage::HopperE4M3)
+        {
+            auto foreign = pooling;
+            foreign.geometry.headDim = 64;
+            EXPECT_THROW(gpu_->compressorPool(foreign, stream_), std::invalid_argument);
+            EXPECT_THROW(gpu_->compressorCommitSingleRow(foreign, stateKV.data + 1, stateScore.data + 1, stream_),
+                std::invalid_argument);
         }
         EXPECT_THROW(gpu_->compressorCommitSingleRow(pooling, stateScore.data + 1, stateKV.data + 1, stream_),
             std::invalid_argument);

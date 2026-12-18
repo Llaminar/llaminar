@@ -191,7 +191,7 @@ DeepSeekV4PrimitiveStage::DeepSeekV4PrimitiveStage(Params params)
             const auto w = sz(g.projectionWidth());
             require(g.headDim <= deepseek4::kMaxHeadDim && g.entryBytes() % 4 == 0 &&
                         (g.stream == deepseek4::CompressedStream::Indexer
-                             ? deepseek4::PackedIndexerKeyFormat{g.headDim}.valid()
+                             ? deepseek4::PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid()
                              : deepseek4::PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() &&
                                    g.ropeDim == a.rope.ropeDim),
                     "compressor record geometry is not representable");

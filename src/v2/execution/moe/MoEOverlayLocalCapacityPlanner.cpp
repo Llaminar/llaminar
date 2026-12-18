@@ -1207,7 +1207,9 @@ namespace llaminar2
             // Select one family for the entire cohort before pricing prepared weights
             // and arena planes. CPU experts, other source encodings and different
             // shard widths have their own original-weight execution contract.
+            // Retained verifier workspaces share the exact target's MXFP4 banks.
             if (profile.deepseek_v4 && rank_plan.usesLocalTP() && !rank_plan.usesLocalPP() &&
+                !retainsMTPGraphCapacity(rank_plan.runtime.mtp) &&
                 deepseek4::groupedRoutedModelGeometry(*profile.deepseek_v4) &&
                 // The local BOM alone cannot exclude a CPU expert on another rank.
                 std::all_of(overlay_plan.domains.begin(), overlay_plan.domains.end(), [](const auto &domain) {

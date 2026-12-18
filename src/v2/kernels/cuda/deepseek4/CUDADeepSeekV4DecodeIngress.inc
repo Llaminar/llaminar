@@ -304,7 +304,7 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
             g.stream != kind || (g.ratio != 4 && g.ratio != 128) || g.poolRows <= 0 ||
             g.headDim <= 0 || g.headDim > kMaxHeadDim || input.kv.columns != g.projectionWidth() ||
             input.score.columns != input.kv.columns ||
-            (kind == CompressedStream::Indexer ? g.ratio != 4 || !PackedIndexerKeyFormat{g.headDim}.valid()
+            (kind == CompressedStream::Indexer ? g.ratio != 4 || !PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid()
              : !PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() || g.ropeDim != a.rope.ropeDim))
             throw std::invalid_argument("DeepSeek-V4 decode ingress requires original compact commit geometry and carry aliases");
         return s;
@@ -337,6 +337,11 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
     args.codes = inv.codes.data();
     args.scales = inv.scales.data();
     const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+    const bool direct = args.indexFinish.quant == ActivationQuant::HadamardE4M3;
+    if (direct != (args.compressedIndexer.pool.geometry.indexerStorage == IndexerStorage::HopperE4M3) ||
+        (direct && (!args.compressedIndexer.pool.pool || args.indexFinish.heads != 64 ||
+            args.indexFinish.headDim != 128 || hardware.sm_major != 9 || hardware.sm_minor != 0)))
+        throw std::invalid_argument("DeepSeek-V4 E4M3 decode query requires its matching Hopper key owner");
     bool lookahead = hardware.sm_major == 9 && hardware.sm_minor == 0 && args.bottleneck.count != 0;
     for (unsigned i = 0; lookahead && i < args.bottleneck.count; ++i)
     {

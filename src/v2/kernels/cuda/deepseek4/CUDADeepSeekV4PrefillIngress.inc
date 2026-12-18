@@ -241,8 +241,10 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         throw std::invalid_argument("DeepSeek-V4 prefill ingress requires its original exact eligible prefix and operator roles");
     if (extent.count && !counted_query::admits(b.queryFinish))
         throw std::invalid_argument("DeepSeek-V4 counted prefill query requires the original FP32 RMS/RoPE role");
-    if (extent.count && b.indexer && !counted_index_query::admits(b.indexer->queryFinish))
-        throw std::invalid_argument("DeepSeek-V4 counted prefill index query requires the original packed FP4 head geometry");
+    const bool direct = inv.indexerArithmetic == IndexerArithmetic::HopperDirectQuery;
+    if (extent.count && b.indexer && (!counted_index_query::admits(b.indexer->queryFinish) ||
+        direct != (b.indexer->queryFinish.quant == ActivationQuant::HadamardE4M3)))
+        throw std::invalid_argument("DeepSeek-V4 counted prefill index query requires matching quantization");
     if (inv.indexerArithmetic != IndexerArithmetic::Exact &&
         (!extent.count || !b.indexer || b.indexer->queryFinish.headDim != 128 ||
             b.indexer->queryFinish.heads != 64 || inv.indexerArithmetic != IndexerArithmetic::HopperDirectQuery))
@@ -333,7 +335,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         const auto &p = state->pool;
         const auto &g = p.geometry;
         const bool format = kind == CompressedStream::Indexer
-            ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid()
+            ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid() &&
+                direct == (g.indexerStorage == IndexerStorage::HopperE4M3)
             : (g.ratio == 4 || g.ratio == 128) && g.ropeDim == p.rope.ropeDim &&
                 PackedKVEntryFormat{g.headDim, g.ropeDim}.valid();
         if (!original || !same(p.extent) || !p.positions || p.positions != b.rawFinish.positions ||
@@ -347,6 +350,8 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     };
     a.compressedAttention = bindState(inv.compressedAttention, b.compressor ? &*b.compressor : nullptr,
         CompressedStream::Attention);
+    if (direct && !inv.compressedIndexer)
+        throw std::invalid_argument("DeepSeek-V4 E4M3 ingress requires its paired persistent compressor");
     a.compressedIndexer = bindState(inv.compressedIndexer, b.indexer ? &b.indexer->compressor : nullptr,
         CompressedStream::Indexer);
     const auto packWidth = std::max({a.mix.packs ? a.mix.reduction : 0u,

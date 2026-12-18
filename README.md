@@ -1903,16 +1903,18 @@ bound its chunk size; raise both limits to request larger overlay segments.
 needed. Before pricing weights and workspace, the planner checks the entire
 local tensor-parallel cohort, source encodings and shard geometry. Eligible
 Hopper shards use grouped BF16 routed prefill, a three-product compensated
-BF16 HC mixer and shared FP8 weights (also used in decode). The counted
-indexer rounds Hadamard queries directly to E4M3 with a per-head scale.
-Packed keys and decode indexer scoring are unchanged. Other placements,
-including CPU experts, retain their original-weight implementation.
+BF16 HC mixer and shared FP8 weights (also used in decode). Both prefill and
+decode round Hadamard indexer queries and keys through BF16 to E4M3 with one
+power-of-two scale per head. The 132-byte keys cost 336 MiB more per card at
+1,048,576 tokens. Other placements, including hosted CPU experts and retained
+verifiers, use the original 68-byte MXFP4 keys.
 
 Graph capture and prefix identities distinguish the arithmetic families.
 See [prefill measurements](docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md)
 and [accuracy limits](docs/v2/projects/2026-12/DEEPSEEK_V4_ACCURACY.md).
-The Dec 17 switch-free build measured 3.913 s median cold 32K engine prefill
-on two H100 NVLs, but missed both blinded vLLM answer thresholds.
+The Dec 18 build measured 3.897 s median cold 32K engine prefill on two H100
+NVLs with both row limits at 12,288. It missed all three blinded vLLM answer
+thresholds. Sequential 32K prefill medians remained above four seconds.
 
 Production GPU inference uses retained captured graphs, including compatible
 NCCL/RCCL collectives. Request reset publishes new execution state without

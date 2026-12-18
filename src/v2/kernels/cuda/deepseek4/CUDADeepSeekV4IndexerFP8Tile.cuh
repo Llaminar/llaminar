@@ -1,5 +1,6 @@
 #pragma once
-#include "DeepSeekV4IndexerSelectorWord.h"
+#include "kernels/deepseek4/DeepSeekV4KVFormat.h"
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cute/arch/mma_sm90_gmma.hpp>
 #include <cstdint>
@@ -14,85 +15,35 @@ __device__ __forceinline__ std::uint64_t descriptor(const void *p) {
     return (static_cast<std::uint64_t>(__cvta_generic_to_shared(p)) >> 4) |
         (std::uint64_t{64} << 32) | (std::uint64_t{1} << 62);
 }
-/** @brief One warp rounds a Hadamard query directly to E4M3, sharing a
- * full-range FP32 scale across the four K32 issues of the same head. */
+/** @brief Match persistent keys: BF16 before absmax, one power-of-two
+ * scale across the four K32 issues. Fold that scale into the head weight. */
 __device__ __forceinline__ void stageQueryHead(const float *query, float weight,
                                               unsigned head, unsigned lane,
                                               std::uint8_t *tile, float *weights) {
     float x[4];
     #pragma unroll
-    for (unsigned g=0;g<4;++g) x[g]=query[g*32+lane];
+    for (unsigned g=0;g<4;++g) x[g]=__bfloat162float(__float2bfloat16_rn(query[g*32+lane]));
     float peak = fmaxf(fmaxf(fabsf(x[0]),fabsf(x[1])),fmaxf(fabsf(x[2]),fabsf(x[3])));
     #pragma unroll
     for (unsigned d=16; d; d>>=1)
         peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,d));
-    const float scale=fmaxf(peak/448.f,0x1p-126f);
+    const float scale=qat::exp2i(qat::fp8ScaleExponent(peak));
     #pragma unroll
     for (unsigned i=0;i<4;++i)
         tile[swizzled(head,lane+32*i)]=__nv_cvt_float_to_fp8(x[i]/scale,__NV_SATFINITE,__NV_E4M3);
     if (!lane) weights[head]=weight*scale;
 }
 
-// Express values in units of the E4M3 minimum subnormal, 2^-9.
-// A code with doubled magnitude q maps to q * 2^(14-delta) units.
-// Evaluate the complete RNE table at compile time, including subnormals.
-constexpr unsigned fp8Units(unsigned code) {
-    const unsigned e=code>>3, m=code&7;
-    return e ? (8+m)<<(e-1) : m;
-}
-struct KeyDecodeTable {
-    unsigned lo[20]{}, hi[20]{};
-    constexpr KeyDecodeTable() {
-        constexpr unsigned magnitude[]{0,1,2,3,4,6,8,12};
-        for (unsigned delta=0; delta<20; ++delta) {
-            for (unsigned m=1; m<8; ++m) {
-                const unsigned target=magnitude[m]<<14;
-                unsigned nearest=0;
-                std::uint64_t best=target;
-                for (unsigned c=1; c<=126; ++c) {
-                    const std::uint64_t x=std::uint64_t{fp8Units(c)}<<delta;
-                    const std::uint64_t error=x<target ? target-x : x-target;
-                    if (error<best || (error==best && !(c&1))) {
-                        best=error; nearest=c;
-                    }
-                }
-                (m<4 ? lo[delta] : hi[delta]) |= nearest << ((m&3)*8);
-            }
-        }
-    }
-};
-static __device__ __constant__ KeyDecodeTable keyDecodeTable{};
-static_assert(KeyDecodeTable{}.hi[0]==0x7c787470u);
-
-__device__ __forceinline__ uint2 decodeKeyWord(unsigned word,unsigned delta) {
-    const unsigned lo=keyDecodeTable.lo[delta];
-    const unsigned hi=keyDecodeTable.hi[delta];
-    const unsigned selectors=word&0x77777777u;
-    unsigned a,b;
-    asm("prmt.b32 %0,%1,%2,%3;":"=r"(a):"r"(lo),"r"(hi),"r"(selectors));
-    asm("prmt.b32 %0,%1,%2,%3;":"=r"(b):"r"(lo),"r"(hi),"r"(selectors>>16));
-    return make_uint2(a|((word<<4)&0x80808080u),b|(word&0x80808080u));
-}
-
-// Four lanes per K32 block, sixteen lanes per key. Magnitude selectors
-// are transposed in the fixture bank; sign positions are unchanged.
+/** @brief Sixteen lanes deliver a key. The 132-byte pitch only guarantees
+ * four-byte alignment in the pool; the swizzled tile permits eight. */
 __device__ __forceinline__ void stageSelectorKey(const std::uint8_t *packed,
     unsigned row, unsigned part, std::uint8_t *tile, float *scales) {
     uint2 values{};
     float scale=1.f;
     if(packed) {
-        const unsigned exponents=*reinterpret_cast<const unsigned *>(packed+64);
-        const unsigned top=max(max(exponents&255u,(exponents>>8)&255u),
-                               max((exponents>>16)&255u,exponents>>24));
-        const unsigned e=(exponents>>(8*(part/4)))&255u;
-        const unsigned basis=max(top,7u);
-        const auto parity=decodeKeyWord(indexerSelectorWord(reinterpret_cast<const unsigned *>(packed)[part]),
-                                        min(basis-e,19u));
-        // The routed register operand uses even/odd vectors. Our shared
-        // K-major tile instead needs the original consecutive K order.
-        asm("prmt.b32 %0,%1,%2,0x5140;":"=r"(values.x):"r"(parity.x),"r"(parity.y));
-        asm("prmt.b32 %0,%1,%2,0x7362;":"=r"(values.y):"r"(parity.x),"r"(parity.y));
-        scale=__uint_as_float((basis-6u)<<23);
+        const auto *words = reinterpret_cast<const unsigned *>(packed) + 2 * part;
+        values = make_uint2(words[0], words[1]);
+        scale = *reinterpret_cast<const float *>(packed + kHopperIndexerFormat.scaleOffset());
     }
     const unsigned at=swizzled(row,part*8);
     *reinterpret_cast<uint2 *>(tile+at)=values;

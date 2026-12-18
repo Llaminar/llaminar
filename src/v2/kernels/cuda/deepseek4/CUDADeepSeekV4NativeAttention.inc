@@ -188,10 +188,19 @@ namespace
     }
 
     /** @brief Publish the CSA shortlist, original nonempty split partials and ordered combine in one resident attention program. */
-    template<bool Selected, bool PublishesRaw, bool Spread = false>
+    template<bool Selected, bool PublishesRaw, bool Spread = false, bool HopperKeys = false>
     __global__ __launch_bounds__(backend::kThreads) void residentSparseDecodeKernel(
         const __grid_constant__ ResidentSparseDecode a, unsigned resident)
     {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
+        // The fat binary exports one symbol per admitted host binding. Never
+        // assemble a partial Hopper scorer (or execute its tail) on other SMs.
+        if constexpr (HopperKeys)
+        {
+            backend::invalidDeviceState();
+            return;
+        }
+#endif
         const auto start = checkedStart(a.attention.positions, 1u);
         if (gridDim.x != residentSparseDecodeBlocks<Selected>(a, start, resident)) backend::invalidDeviceState();
         const auto grid = cooperative_groups::this_grid();
@@ -209,8 +218,11 @@ namespace
             auto &dots = *reinterpret_cast<backend::IndexerDotScratch *>(scratch);
             for (std::uint64_t task = blockIdx.x; task < tiles; task += gridDim.x)
             {
-                backend::scoreVisibleIndexerTile(i, 0, 0, static_cast<int>(visible),
-                    static_cast<int>(task * backend::kThreads), static_cast<int>(stride), scratch + sizeof(dots), dots);
+                const int first = static_cast<int>(task * backend::kThreads);
+                // The pool representation is immutable. Specialize at cold bind
+                // so integer and FP8 operand lifetimes never share a register budget.
+                backend::scoreVisibleIndexerTile<HopperKeys>(i, 0, 0, static_cast<int>(visible), first,
+                    static_cast<int>(stride), scratch + sizeof(dots), dots);
                 __syncthreads();
             }
             if (tiles) grid.sync();
@@ -528,6 +540,14 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             !i.selected || i.selected != a.selected || i.topK <= 0 || i.topK != a.topK || i.ratio != 4 || i.ratio != a.ratio ||
             i.poolRows <= 0 || i.scoreRows <= 0 || !i.format.valid() || i.heads <= 0)
             throw std::invalid_argument("DeepSeek-V4 native CSA requires the original bounded score window and shortlist view");
+        if (prefill && i.format.fp8() != (b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery))
+            throw std::invalid_argument("DeepSeek-V4 CSA query and persistent key formats disagree");
+        if (i.format.fp8())
+        {
+            const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+            if (hardware.sm_major != 9 || hardware.sm_minor != 0 || i.heads != 64 || i.topK != 512)
+                throw std::invalid_argument("DeepSeek-V4 E4M3 keys require a Hopper 64x128 top-512 owner");
+        }
         const auto scratch = backend::indexerScoreSharedBytes(i.heads, i.format.headDim);
         if (scratch + sizeof(float) * backend::kIndexerHeadTile * backend::kIndexerDotStride > 48u * 1024u)
             throw std::invalid_argument("DeepSeek-V4 native CSA score scratch exceeds the admitted CTA layout");
@@ -585,11 +605,11 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
     if (!prefill)
     {
         const bool rawOwner = b.phase == NativeAttentionPhase::FixedDecodePosition;
-        const auto entry = [rawOwner]<bool Selected> {
-            return rawOwner ? reinterpret_cast<const void *>(residentSparseDecodeKernel<Selected, true>)
-                            : reinterpret_cast<const void *>(residentSparseDecodeKernel<Selected, false>);
+        const auto entry = [rawOwner]<bool Selected, bool Spread, bool HopperKeys> {
+            return rawOwner ? reinterpret_cast<const void *>(residentSparseDecodeKernel<Selected, true, Spread, HopperKeys>)
+                            : reinterpret_cast<const void *>(residentSparseDecodeKernel<Selected, false, Spread, HopperKeys>);
         };
-        const auto *function = p.indexed ? entry.template operator()<true>() : entry.template operator()<false>();
+        const auto *function = entry.template operator()<false, false, false>();
         p.decodeMode = NativeAttentionDecodeMode::Direct;
         p.admittedContext = b.admittedContext;
         if (p.indexed)
@@ -598,11 +618,12 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             const SparseSpreadGeometry geometry{p.admittedContext, a.window, a.ratio,
                 a.topK, a.format.headDim, i.scoreRows, i.poolRows};
             p.decodeMode = nativeAttentionDecodeMode(device, b.phase, geometry);
-            if (p.decodeMode == NativeAttentionDecodeMode::Spread)
-            {
-                function = rawOwner ? reinterpret_cast<const void *>(residentSparseDecodeKernel<true, true, true>)
-                                    : reinterpret_cast<const void *>(residentSparseDecodeKernel<true, false, true>);
-            }
+            const auto select = [&]<bool Spread> {
+                return i.format.fp8() ? entry.template operator()<true, Spread, true>()
+                                      : entry.template operator()<true, Spread, false>();
+            };
+            function = p.decodeMode == NativeAttentionDecodeMode::Spread
+                ? select.template operator()<true>() : select.template operator()<false>();
         }
         static_assert(sizeof(backend::RawRingPackScratch) <= sizeof(backend::SparsePartitionScratch));
         auto shared = sizeof(backend::SparsePartitionScratch);

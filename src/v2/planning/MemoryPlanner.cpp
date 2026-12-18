@@ -70,6 +70,7 @@
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
 #include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
@@ -842,7 +843,8 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .attention_arithmetic = cfg.attention_arithmetic,
             .attention_phase_schedule = cfg.attention_phase_schedule,
             .mtp_shifted_kv_head_layout = cfg.mtp_shifted_kv_head_layout,
-            .local_hot_terminal_observation = hasLocalHotTerminalObservation(cfg)};
+            .local_hot_terminal_observation = hasLocalHotTerminalObservation(cfg),
+            .indexer_storage = deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)};
 }
 /** @return Source-owned worker label from the original policy and concurrent topology. */
 DeviceId ngramIOConsumer(const DevicePlanConfig& cfg)
@@ -2225,7 +2227,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     // Same authority as the live owner's prefixPayloadCapacityLayout().
                     prefix_capacity_layout.model_state_layers = persistent_state.main_model_owned_layers;
                     prefix_capacity_layout = deepSeekV4PrefixCapacityLayout(prefix_capacity_layout,
-                        deepSeekV4ArchiveGeometry(*profile.deepseek_v4, max_seq));
+                        deepSeekV4ArchiveGeometry(profile.deepseek_v4->withIndexerStorage(
+                            deepseek4::indexerStorage(cfg.deepseek_v4_resolved_routed_prefill_arithmetic)), max_seq));
                 }
                 const size_t prefix_block_bytes = prefix_capacity_layout.totalBytes();
 

@@ -134,7 +134,8 @@ DeepSeekV4AttentionShard DeepSeekV4Graph::attentionShard(DeviceId device) const
 GraphResolverConfig DeepSeekV4Graph::getResolverConfig(int seq_len) const
 {
     auto resolver = Qwen35MoEGraph::getResolverConfig(seq_len);
-    const auto model = DeepSeekV4MemoryGeometry::fromConfig(*config_.deepseek_v4);
+    const auto model = DeepSeekV4MemoryGeometry::fromConfig(*config_.deepseek_v4)
+        .withIndexerStorage(deepseek4::indexerStorage(countedRoutedArithmetic()));
     const int rows = std::max(resolver.seq_len, config_.max_activation_rows);
     applyDeepSeekV4BufferGeometry(resolver, model, rows, config_.max_seq_len, attentionShard(config_.default_device));
     // The persistent attention banks are written by participant-local device
@@ -597,7 +598,8 @@ void DeepSeekV4Graph::initializeCacheAuxiliaryState(IKVCache &cache, void *publi
 void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStream) const
 {
     const auto &m = *config_.deepseek_v4;
-    const auto layout = deepSeekV4StateLayout(m, 1, config_.max_seq_len);
+    const auto storage = deepseek4::indexerStorage(countedRoutedArithmetic());
+    const auto layout = deepSeekV4StateLayout(m, 1, config_.max_seq_len, storage);
     const auto root = [&](BufferId role) -> TensorBase * {
         auto *tensor = buffers_.layer_buffers.get(role);
         if (!tensor)
@@ -610,7 +612,7 @@ void DeepSeekV4Graph::attachAuxiliaryState(IKVCache &cache, void *publicationStr
     };
     // Memory admission derives the same extents from planning geometry
     // through deepSeekV4ArchiveGeometry(DeepSeekV4MemoryGeometry, ...).
-    auto geometry = deepSeekV4ArchiveGeometry(m, config_.max_seq_len);
+    auto geometry = deepSeekV4ArchiveGeometry(m, config_.max_seq_len, storage);
     std::vector<Owner::Layer> layers;
     for (int il = 0; il < m.layers(); ++il)
     {
@@ -749,7 +751,8 @@ deepseek4::CountedRoutedArithmetic DeepSeekV4Graph::countedRoutedArithmetic() co
 {
     const auto resolved = config_.deepseek_v4_routed_prefill_arithmetic;
     if (deepseek4::requiresGroupedRoutedPrefillWorkspace(resolved) &&
-        (!hasDenseAttentionTP() || !config_.deepseek_v4 || !config_.deepseek_v4->groupedRoutedPrefillEncodings()))
+        (config_.deepseek_v4_verifier || !hasDenseAttentionTP() || !config_.deepseek_v4 ||
+            !config_.deepseek_v4->groupedRoutedPrefillEncodings()))
         throw std::logic_error("DeepSeek-V4 grouped routed graph lost its admitted source or native TP owner");
     return resolved;
 }
@@ -829,7 +832,8 @@ std::optional<Qwen4ExpIntInput> DeepSeekV4Graph::imageTokens(int rows, DeviceId 
 DeepSeekV4StateLayout DeepSeekV4Graph::stateLayout() const
 {
     const auto &m = *config_.deepseek_v4;
-    auto layout = deepSeekV4StateLayout(m, 1, config_.max_seq_len);
+    auto layout = deepSeekV4StateLayout(m, 1, config_.max_seq_len,
+        deepseek4::indexerStorage(countedRoutedArithmetic()));
     // The admitted score scratch fixes the bounded indexer pass height.
     const auto *scores = buffers_.layer_buffers.get(BufferId::DSV4_IDX_SCORES);
     if (!scores)
@@ -1083,12 +1087,13 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         {
             const int ihd = m.indexerHeadDim();
             const deepseek4::CompressorGeometry indexer_geometry{4, ihd, layout.csaPoolRows,
-                deepseek4::CompressedStream::Indexer, 0};
+                deepseek4::CompressedStream::Indexer, 0, layout.indexer.storage};
             const auto istate = layout.indexerStateElementOffset(m, layer_idx);
             const auto ipool = layout.indexerPoolWordOffset(m, layer_idx);
             const auto i_q = gemm(prefix + "idx_q", w.indexer_q_b, BufferId::DSV4_QR, BufferId::DSV4_IDX_Q, q_a_norm);
             const auto i_q_rope = prim(prefix + "idx_q_rope", Stage::HeadNormRope{m.indexerHeads(), ihd, false, eps,
-                std::nullopt, policy.rope, false, deepseek4::ActivationQuant::HadamardFP4, positions,
+                std::nullopt, policy.rope, false, layout.indexer.fp8() ? deepseek4::ActivationQuant::HadamardE4M3
+                                                                      : deepseek4::ActivationQuant::HadamardFP4, positions,
                 f32(BufferId::DSV4_IDX_Q)}, {i_q});
             const auto i_w = gemm(prefix + "idx_w", w.indexer_proj, BufferId::NORMALIZED, BufferId::DSV4_IDX_W, normalized);
             const auto i_kv = gemm(prefix + "idx_kv", w.indexer_compressor.kv, BufferId::NORMALIZED, BufferId::DSV4_IDX_KV, normalized);

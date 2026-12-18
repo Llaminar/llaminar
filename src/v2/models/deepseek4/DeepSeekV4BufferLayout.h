@@ -79,8 +79,16 @@ struct DeepSeekV4MemoryGeometry
     {
         return {static_cast<int>(head_dim), static_cast<int>(rope_dim)};
     }
-    /** @brief Packed indexer key record. */
-    deepseek4::PackedIndexerKeyFormat indexerFormat() const { return {static_cast<int>(index_head_dim)}; }
+    /** @brief Runtime projection only: the checkpoint profile never selects a participant's storage. */
+    deepseek4::IndexerStorage indexer_storage = deepseek4::IndexerStorage::MXFP4;
+    [[nodiscard]] DeepSeekV4MemoryGeometry withIndexerStorage(deepseek4::IndexerStorage storage) const
+    {
+        auto layout = *this;
+        layout.indexer_storage = storage;
+        return layout;
+    }
+    /** @brief Packed indexer key record used by both the arena and archive formulas. */
+    deepseek4::PackedIndexerKeyFormat indexerFormat() const { return {static_cast<int>(index_head_dim), indexer_storage}; }
 };
 
 /**
@@ -179,7 +187,8 @@ struct DeepSeekV4StateLayout
 };
 
 /** @brief Resolve the state-bank geometry from the admitted row and context envelope. */
-DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens);
+DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens,
+    deepseek4::IndexerStorage storage = deepseek4::IndexerStorage::MXFP4);
 
 /**
  * @brief Prefix-archive geometry of one layer with compression @p ratio.
@@ -195,7 +204,8 @@ deepseek4::DeepSeekV4LayerArchive deepSeekV4LayerArchive(int ratio, int headDim,
  * @param model Authenticated configuration whose per-layer ratios own the banks.
  * @param contextTokens Admitted per-request context.
  */
-deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens);
+deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens,
+    deepseek4::IndexerStorage storage = deepseek4::IndexerStorage::MXFP4);
 
 /**
  * @brief The same archive extents from planning geometry, before any graph exists.

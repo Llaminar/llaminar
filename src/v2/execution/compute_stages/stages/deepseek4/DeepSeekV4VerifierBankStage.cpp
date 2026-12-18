@@ -100,7 +100,8 @@ void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Compre
             g.poolRows >= frame_.contextLimit / g.ratio && std::isfinite(op.epsilon) && op.epsilon > 0.0f &&
             (g.stream == CompressedStream::Attention
                 ? PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == op.rope.ropeDim
-                : g.stream == CompressedStream::Indexer && g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid()),
+                : g.stream == CompressedStream::Indexer && g.ratio == 4 && g.indexerStorage == IndexerStorage::MXFP4 &&
+                  PackedIndexerKeyFormat{g.headDim}.valid()),
             "invalid original compressor geometry or operator parameters");
     const auto width = static_cast<std::size_t>(g.projectionWidth());
     const auto projection = frame_.rows * width * sizeof(float);
@@ -144,7 +145,7 @@ void DeepSeekV4VerifierBankStage::declarePool(const BufferArena &arena, const st
 void DeepSeekV4VerifierBankStage::declare(const BufferArena &arena, const Select &op)
 {
     require(op.heads > 0 && frame_.rows <= std::numeric_limits<int>::max() / op.heads && op.topK > 0 &&
-            op.format.valid() && op.format.headDim <= kMaxHeadDim && std::isfinite(op.weightScale) && op.weightScale > 0,
+            op.format.valid() && !op.format.fp8() && op.format.headDim <= kMaxHeadDim && std::isfinite(op.weightScale) && op.weightScale > 0,
             "foreign CSA selector arithmetic geometry");
     const auto rows = static_cast<std::size_t>(frame_.rows);
     add(arena, op.query, rows * op.heads * op.format.headDim * sizeof(float), Access::Read);

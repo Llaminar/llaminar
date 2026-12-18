@@ -516,6 +516,7 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(state->ape.tensor));
                 const auto &g = state->geometry;
                 mix(g.ratio); mix(g.headDim); mix(g.poolRows); mix(static_cast<unsigned>(g.stream)); mix(g.ropeDim);
+                if (g.indexerStorage != IndexerStorage::MXFP4) mix(static_cast<unsigned>(g.indexerStorage));
                 const auto &r = state->rope;
                 mix(r.ropeDim); mix(r.yarn);
                 for (auto value : {state->eps, r.base, r.factor, r.rampLow, r.rampHigh})
@@ -903,6 +904,7 @@ static void contractAttentionIngress(ComputeGraph &graph, LocalIngressRows rows,
         const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&carry->positions.value);
         const auto &a = pool->geometry, &b = carry->geometry;
         require(a.ratio == b.ratio && a.headDim == b.headDim && a.stream == b.stream && a.ropeDim == b.ropeDim &&
+            a.indexerStorage == b.indexerStorage &&
             a.poolRows == b.poolRows && pos && pos->owner == device && pos->data == p->positions &&
             pos->capacity == static_cast<std::size_t>(capacity) && pool->ape.tensor == carry->ape.tensor &&
             sameView(pool->kv, carry->kv) && sameView(pool->score, carry->score) &&

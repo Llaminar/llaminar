@@ -63,7 +63,7 @@ __device__ __forceinline__ void scoreGroup(const IndexerTopKArgs &args,
     for (unsigned key = 0; key < extent; key += kKeys) {
         for (unsigned i = tid; i < kKeys * 16; i += kThreads) {
             const unsigned k = i / 16;
-            stageSelectorKey(key + k < extent ? args.pool + std::size_t(key + k) * 68 : nullptr,
+            stageSelectorKey(key + k < extent ? args.pool + std::size_t(key + k) * kHopperIndexerFormat.entryBytes() : nullptr,
                              k, i % 16, bank.keys, bank.scales);
         }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");

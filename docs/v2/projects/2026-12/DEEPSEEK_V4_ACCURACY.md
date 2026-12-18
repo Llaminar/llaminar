@@ -8,10 +8,10 @@ Arithmetic members are described in [`DEEPSEEK_V4_PREFILL.md`](DEEPSEEK_V4_PREFI
 
 - **Release KLD panel:** DeepSeek-V4 is not yet a model of `scripts/ci/release_accuracy_panels.py` (it needs
   a model entry, a reference family and a native full-stage parity cell). No release certification exists.
-- **Paired frozen-history panel:** both the Dec 17 automatic family and the prior compensated HC profile
-  passed 47/47 CUDA TP2 checks against `14befeff9`. Hosted CPU experts were not qualified.
-- **Answer quality against vLLM:** the automatic family missed the better pass by three answers on
-  each split. The prior compensated profile missed the original threshold (27/72 vs 31/72 and 29/72).
+- **Paired frozen-history panel:** Dec 17 and 18 automatic families passed 94/94 against `14befeff9`.
+  Each reproduced the control's logits with one CUDA and one hosted CPU participant, including reset.
+  This is static assignment, not two CPUs plus two GPUs or dynamic migration.
+- **Answer quality:** neither family matched the better vLLM pass.
 
 ## Frozen-history paired panel
 
@@ -88,25 +88,30 @@ query on all topologies (91/94), shared on all topologies (93/94), shared Down (
 (91/94) failed. Earlier BF16 variants failed: single-term 85/94, three-term 88/94 (all failures on hosted
 rows), compensated K64 85/94.
 
-### Dec 17 automatic family: direct queries
+### Automatic Hopper TP families
 
-Release core `1bd314fd3ecd…`, no arithmetic overrides. Short prefill/decode KL 0.007176/0.008160.
-The two supplementary panels below each passed 30/30 TP2 checks. Competitive prefill/decode KL was
-1.38e−6/1.57e−6, top-5 overlap 0.867/0.900; long KL 1.05e−6/1.35e−6, top-5 overlap 0.867/0.867.
-All nine winners matched on each. Original/reset FP32 banks equaled the development arithmetic
-witness at 12,288 rows and also at 4,096 on short and long. These panels overlap; do not pool them.
+Dec 17 direct queries (`1bd314fd3ecd…`) and Dec 18 E4M3 keys (`640b3ba6f0c0…`) each passed
+30/30 on both supplementary TP2 panels below, all winners matched. Mean prefill/decode KL:
 
-Direct queries scored 24/48 on development vs 23/48 before. Freeze before testing: selection digest
-`de09d83fea65…`. Same exact-answer rubric below, two vLLM passes, one native, no exclusions.
-Independent confirmation uses 24 new prompts per task. Do not combine the counts.
+| Build | Short | Competitive | Long |
+|---|---|---|---|
+| Dec 17 | 0.007176/0.008160 | 1.38e−6/1.57e−6 | 1.05e−6/1.35e−6 |
+| Dec 18 | 0.007176/0.008160 | 6.87e−7/1.28e−6 | 1.06e−5/1.25e−6 |
+
+Each matched its development witness's original/reset FP32 bytes at 12,288 rows and, on short
+and long, at 4,096. Development improved 23→24→25/48. Selections `de09d83fea65…` and
+`e13ebaf6f53f…` were frozen before testing. Same exact rubric below, one native pass per build,
+two vLLM passes. Confirmation and validation each add 24 new questions per task. Never pool splits.
 
 | Split | Native | vLLM | Native wins/losses vs better pass | Paired 95% interval (pp) | Sign p |
 |---|---:|---:|---:|---:|---:|
-| Original | 28/72 | 31, 29 | 1/4 | −11.11 to +1.39 | 0.375 |
-| Confirmation | 65/144 | 68, 66 | 5/8 | −6.94 to +2.78 | 0.581 |
+| Dec 17 original | 28/72 | 31, 29 | 1/4 | −11.11 to +1.39 | 0.375 |
+| Dec 17 confirmation | 65/144 | 68, 66 | 5/8 | −6.94 to +2.78 | 0.581 |
+| Dec 18 original | 29/72 | 31, 29 | 0/2 | −6.94 to 0 | 0.500 |
+| Dec 18 confirmation | 66/144 | 68, 66 | 5/7 | −6.25 to +3.47 | 0.774 |
+| Dec 18 validation | 66/144 | 71, 70 | 3/8 | −8.33 to +0.69 | 0.227 |
 
-Native counts in retrieval/two-hop/comparison/sum/code/filter order: 12/0/4/3/4/5 and 24/1/8/7/9/16.
-Length stops (native, vLLM 0, vLLM 1): 0/2/2 and 2/5/2. Neither result establishes parity.
+Length stops counted (Dec 17, Dec 18, vLLM 0, vLLM 1): 0/0/2/2, 2/1/5/2 and –/4/3/4.
 
 ### Dec 17 supplementary TP2 diagnostics before direct queries
 

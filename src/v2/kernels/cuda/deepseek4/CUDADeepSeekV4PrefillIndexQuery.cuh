@@ -21,8 +21,9 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
     /** @brief Match the original graph-owned index QAT binding on all packed index head widths. */
     [[nodiscard]] inline bool admits(const HeadNormRopeArgs &a) noexcept
     {
-        return !a.normalize && !a.gain && a.quant == ActivationQuant::HadamardFP4 &&
-            a.headDim <= kMaxHeadDim && PackedIndexerKeyFormat{a.headDim}.valid();
+        return !a.normalize && !a.gain &&
+            ((a.quant == ActivationQuant::HadamardE4M3 && a.headDim == 128) ||
+             (a.quant == ActivationQuant::HadamardFP4 && a.headDim <= kMaxHeadDim && PackedIndexerKeyFormat{a.headDim}.valid()));
     }
 
     /** @brief CTA work count for the live head wave, independent of capacity. */

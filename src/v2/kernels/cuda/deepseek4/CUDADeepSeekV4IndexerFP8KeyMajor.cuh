@@ -14,7 +14,7 @@ __device__ __forceinline__ void scoreKeyMajor(const float *query,
     for (unsigned key=blockIdx.x*64; key<extent; key+=gridDim.x*64) {
         for (unsigned i=tid; i<64*16; i+=512) {
             const unsigned k=i/16;
-            stageSelectorKey(key+k<extent ? keys+std::size_t(key+k)*68 : nullptr,
+            stageSelectorKey(key+k<extent ? keys+std::size_t(key+k)*kHopperIndexerFormat.entryBytes() : nullptr,
                              k,i%16,bank.keys,bank.scales);
         }
         // First row whose causal prefix contains at least one key in this tile.

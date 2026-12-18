@@ -332,13 +332,14 @@ struct alignas(16) IndexerDotScratch { float dots[kIndexerHeadTile][kIndexerDotS
  * 16 heads into its score in ascending head order (qat::indexerAccumulate),
  * so the score keeps the CPU's operation sequence exactly.
  */
-template <class IndexerArgs>
+template <bool Hopper = false, class IndexerArgs>
 __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, int r, int passRow,
     int visible, int first, int stride, std::uint8_t *indexerShared, IndexerDotScratch &bank,
     int poolStride = 0, int pendingBase = 0)
 {
     const int dim = a.format.headDim;
-    const int blocks = a.format.scaleCount();
+    // A Hopper head has four MMA issues, but only one scale, not four.
+    const int blocks = Hopper ? 4 : a.format.scaleCount();
     const int heads16 = (a.heads + kIndexerHeadTile - 1) / kIndexerHeadTile * kIndexerHeadTile;
     const int qStride = dim + kIndexerQueryPad;
     const int warp = static_cast<int>(threadIdx.x) / 32;
@@ -350,7 +351,13 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, in
 
     // Stage the row's query: one warp per (head, FP4 block), one value per lane.
     const float *q = a.query + static_cast<std::size_t>(r) * a.heads * dim;
-    stageIndexerIntegerQuery(q, a.heads, dim, blocks, heads16, qStride, qInt, basis);
+    if constexpr (Hopper)
+    {
+        for (int h = warp; h < 64; h += kWarps)
+            packHopperIndexerHead(q + 128 * h, reinterpret_cast<std::uint8_t *>(qInt + h * qStride),
+                reinterpret_cast<float *>(basis) + h);
+    }
+    else stageIndexerIntegerQuery(q, a.heads, dim, blocks, heads16, qStride, qInt, basis);
     __syncthreads();
 
     const float *w = a.weights + static_cast<std::size_t>(r) * a.heads;
@@ -384,6 +391,29 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, in
                                              *reinterpret_cast<const std::uint32_t *>(rowHi + off),
                                              *reinterpret_cast<const std::uint32_t *>(rowLo + off + 16),
                                              *reinterpret_cast<const std::uint32_t *>(rowHi + off + 16)};
+                if constexpr (Hopper)
+                {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+#pragma unroll
+                    for (int n = 0; n < 4; ++n)
+                    {
+                        const int key = tile + warp * 32 + n * 8 + g;
+                        std::uint32_t b0 = 0, b1 = 0;
+                        if (key < visible)
+                        {
+                            const auto *p = reinterpret_cast<const std::uint32_t *>(keyAt(key) + off);
+                            b0 = p[0]; b1 = p[4];
+                        }
+                        asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(dot[n][0]), "+f"(dot[n][1]), "+f"(dot[n][2]), "+f"(dot[n][3])
+                            : "r"(af[0]), "r"(af[1]), "r"(af[2]), "r"(af[3]), "r"(b0), "r"(b1));
+                    }
+#else
+                    invalidDeviceState();
+#endif
+                    continue;
+                }
                 const int basisLo = basis[(h0 + g) * blocks + blk];
                 const int basisHi = basis[(h0 + g + 8) * blocks + blk];
 #pragma unroll
@@ -417,6 +447,19 @@ __device__ __forceinline__ void scoreVisibleIndexerTile(const IndexerArgs &a, in
             for (int n = 0; n < 4; ++n)
             {
                 const int col = warp * 32 + n * 8 + 2 * t;
+                if constexpr (Hopper)
+                {
+                    // Apply the power-of-two scales once, after the last ordered K32.
+                    const auto *scales = reinterpret_cast<const float *>(basis);
+#pragma unroll
+                    for (int j = 0; j < 2; ++j)
+                    {
+                        const int key = tile + col + j;
+                        const float k = key < visible ? *reinterpret_cast<const float *>(keyAt(key) + scaleOffset) : 0.f;
+                        dot[n][j] *= k * scales[h0 + g];
+                        dot[n][2 + j] *= k * scales[h0 + g + 8];
+                    }
+                }
                 *reinterpret_cast<float2 *>(&dots[g][col]) = make_float2(dot[n][0], dot[n][1]);
                 *reinterpret_cast<float2 *>(&dots[g + 8][col]) = make_float2(dot[n][2], dot[n][3]);
             }
@@ -1437,7 +1480,8 @@ public:
                 "headNormRope operands");
         require(a.quant == ActivationQuant::None ||
                     (a.quant == ActivationQuant::FP8NopeBF16Rope ? PackedKVEntryFormat{a.headDim, a.rope.ropeDim}.valid()
-                                                                 : PackedIndexerKeyFormat{a.headDim}.valid()),
+                    : a.quant == ActivationQuant::HadamardE4M3 ? a.headDim == 128
+                    : a.quant == ActivationQuant::HadamardFP4 && PackedIndexerKeyFormat{a.headDim}.valid()),
                 "headNormRope QAT geometry is not representable");
         headNormRopeKernel<<<grid(static_cast<std::size_t>(a.extent.rows) * a.heads, 1), kThreads, 0,
                              explicitStream(stream)>>>(a);
@@ -1456,7 +1500,7 @@ public:
         require(a.positions && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain && a.pool &&
                     g.headDim <= kMaxHeadDim,
                 "compressorPool operands");
-        require(g.stream == CompressedStream::Indexer ? PackedIndexerKeyFormat{g.headDim}.valid()
+        require(g.stream == CompressedStream::Indexer ? PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid()
                     : PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim,
                 "compressorPool record geometry is not representable");
         compressorPoolKernel<<<grid(a.extent.rows, 1), kThreads, 0, explicitStream(stream)>>>(a);
@@ -1473,7 +1517,7 @@ public:
                     stateScore == a.stateScore && stateKV != stateScore && g.headDim > 0 &&
                     g.headDim <= kMaxHeadDim && (g.ratio == 4 || g.ratio == 128),
                 "single-row compressor commit requires the original FP32 carry aliases and position");
-        require(g.stream == CompressedStream::Indexer ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid()
+        require(g.stream == CompressedStream::Indexer ? g.ratio == 4 && PackedIndexerKeyFormat{g.headDim, g.indexerStorage}.valid()
                     : PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim,
                 "single-row compressor commit geometry is not representable");
         compressorCommitSingleRowKernel<<<1u, kThreads, 0, explicitStream(stream)>>>(a, stateKV, stateScore);
@@ -1490,7 +1534,7 @@ public:
     void indexerTopK(const IndexerTopKArgs &a, void *stream) const override
     {
         require(a.positions && a.query && a.weights && a.pool && a.selected && a.scores && a.topK > 0 &&
-                    a.scoreRows > 0 && a.poolRows > 0 && a.format.valid(),
+                    a.scoreRows > 0 && a.poolRows > 0 && a.format.valid() && !a.format.fp8(),
                 "indexerTopK operands (GPU requires bounded score scratch)");
         // The int8 query, its bases and the static head-tile dots share the
         // default (non-opt-in) shared-memory budget.

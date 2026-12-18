@@ -79,6 +79,8 @@ void requireQuant(ActivationQuant quant, int headDim, int ropeDim)
 {
     if (quant == ActivationQuant::FP8NopeBF16Rope)
         require(PackedKVEntryFormat{headDim, ropeDim}.valid(), "FP8 QAT requires nope width divisible by 64");
+    else if (quant == ActivationQuant::HadamardE4M3)
+        throw std::invalid_argument("DeepSeek-V4 E4M3 index queries require Hopper");
     else if (quant == ActivationQuant::HadamardFP4)
         require(PackedIndexerKeyFormat{headDim}.valid(), "Hadamard FP4 QAT requires a power-of-two width >= 32");
 }
@@ -447,7 +449,7 @@ public:
         require(a.positions && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain && a.pool,
                 "compressorPool requires operands");
         require(g.headDim <= kMaxHeadDim && (g.stream == CompressedStream::Indexer
-                    ? PackedIndexerKeyFormat{g.headDim}.valid()
+                    ? g.indexerStorage == IndexerStorage::MXFP4 && PackedIndexerKeyFormat{g.headDim}.valid()
                     : PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim),
                 "compressorPool record geometry is not representable");
         const int rows = liveRows(a.extent);
@@ -533,7 +535,7 @@ public:
 
     void indexerTopK(const IndexerTopKArgs &a, void *) const override
     {
-        require(a.positions && a.query && a.weights && a.pool && a.selected && a.topK > 0 && a.format.valid(),
+        require(a.positions && a.query && a.weights && a.pool && a.selected && a.topK > 0 && a.format.valid() && !a.format.fp8(),
                 "indexerTopK requires operands");
         const int rows = liveRows(a.extent);
         // The CPU bundle scores every row at once; an optional score publication
@@ -759,7 +761,8 @@ void runCPUDeepSeekV4VerifierCompressor(const DeepSeekV4CPUVerifierCompressor &a
     const auto &g = a.geometry;
     require(a.frame.valid() && (g.ratio == 4 || g.ratio == 128) && g.headDim > 0 && g.headDim <= kMaxHeadDim &&
             (g.stream == CompressedStream::Attention ? PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim
-                : g.stream == CompressedStream::Indexer && g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid()),
+                : g.stream == CompressedStream::Indexer && g.ratio == 4 && g.indexerStorage == IndexerStorage::MXFP4 &&
+                  PackedIndexerKeyFormat{g.headDim}.valid()),
             "verifier compressor has foreign stream, input extent or packed geometry");
     const auto completed = a.frame.pendingPoolRows(g.ratio, in.size());
     const int width = g.projectionWidth();
@@ -806,7 +809,7 @@ void runCPUDeepSeekV4VerifierIndexer(const DeepSeekV4CPUVerifierIndexer &a)
     constexpr int ratio = 4;
     const auto in = a.frame.inputs();
     require(a.frame.valid() && a.heads > 0 && a.topK > 0 && in.size() <= std::numeric_limits<int>::max() / a.heads &&
-            a.format.valid() && a.format.headDim <= kMaxHeadDim, "verifier indexer requires exact rows, heads and key format");
+            a.format.valid() && !a.format.fp8() && a.format.headDim <= kMaxHeadDim, "verifier indexer requires exact rows, heads and key format");
     const auto completed = a.frame.pendingPoolRows(ratio, in.size());
     const auto entry = static_cast<std::size_t>(a.format.entryBytes());
     const auto queryHeads = static_cast<std::size_t>(in.size()) * a.heads;

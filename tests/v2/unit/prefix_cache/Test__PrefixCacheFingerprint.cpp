@@ -1452,6 +1452,7 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4IndexerCaptureArithmeticDropAliases
     const auto direct = mixIndexerCaptureArithmetic(original, IndexerArithmetic::HopperDirectQuery);
     EXPECT_NE(exact, direct);
     EXPECT_NE(legacy, direct);
+    EXPECT_NE((original ^ 0x494e445850380002ull) * 1099511628211ull, direct);
     EXPECT_EQ(prefillIndexerArithmetic(CountedRoutedArithmetic::ExactQ8), IndexerArithmetic::Exact);
     EXPECT_EQ(prefillIndexerArithmetic(CountedRoutedArithmetic::GroupedBF16), IndexerArithmetic::HopperDirectQuery);
     EXPECT_THROW(mixIndexerCaptureArithmetic(original, static_cast<IndexerArithmetic>(99)), std::invalid_argument);
@@ -1471,6 +1472,8 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4IndexerArithmeticDropAliasesExactPr
     appendIndexerArithmeticFingerprint(direct, IndexerArithmetic::HopperDirectQuery);
     ASSERT_EQ(direct.size(), 1u);
     EXPECT_NE(key(direct), key(exact));
+    EXPECT_NE(key(direct), key(fp8));
+    fp8 = {{"deepseek4_prefill_indexer_arithmetic", "e4m3-direct-query-k128-v1"}};
     EXPECT_NE(key(direct), key(fp8));
     EXPECT_THROW(appendIndexerArithmeticFingerprint(direct, static_cast<IndexerArithmetic>(99)), std::invalid_argument);
     fp8.clear();
@@ -1672,6 +1675,21 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillCohortSealsDirectQueryAndSha
     using namespace deepseek4;
     constexpr auto grouped = CountedRoutedArithmetic::GroupedBF16;
     constexpr auto direct = prefillIndexerArithmetic(grouped);
+    const DeepSeekV4MemoryGeometry flash{.layers = 43, .hidden = 4096, .hc = 4, .heads = 64, .head_dim = 512,
+        .q_rank = 1024, .o_groups = 8, .o_rank = 1024, .window = 128, .index_heads = 64, .index_head_dim = 128,
+        .index_topk = 512, .experts = 256, .experts_used = 6, .csa_layers = 21, .hca_layers = 20, .rope_dim = 64};
+    const auto hopper = flash.withIndexerStorage(indexerStorage(grouped));
+    EXPECT_EQ(flash.indexerFormat().entryBytes(), 68);
+    EXPECT_EQ(hopper.indexerFormat().entryBytes(), 132);
+    EXPECT_FALSE((PackedIndexerKeyFormat{64, IndexerStorage::HopperE4M3}.valid()));
+    EXPECT_FALSE((PackedIndexerKeyFormat{128, static_cast<IndexerStorage>(7)}.valid()));
+    for (const int context : {32769, 1048576})
+    {
+        EXPECT_EQ(deepSeekV4ArchiveGeometry(hopper, context).indexerEntryBytes, 132u);
+        EXPECT_EQ(deepSeekV4ArchiveGeometry(flash, context).indexerEntryBytes, 68u);
+        EXPECT_EQ(deepSeekV4PersistentPoolBytes(hopper, context) - deepSeekV4PersistentPoolBytes(flash, context),
+            21u * 64u * ((context + 3u) / 4u));
+    }
     EXPECT_EQ(resolveCountedIndexerArithmetic(direct, true, true, true, 9, 0), IndexerArithmetic::HopperDirectQuery);
     EXPECT_THROW(resolveCountedIndexerArithmetic(direct, false, true, true, 9, 0), std::invalid_argument);
     EXPECT_THROW(resolveCountedIndexerArithmetic(direct, true, false, true, 9, 0), std::invalid_argument);

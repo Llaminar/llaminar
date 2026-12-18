@@ -12,6 +12,22 @@ safetensors checkpoint and timer boundaries differ from Llaminar's.
 
 ## Measured status
 
+### Dec 18: E4M3 indexer keys and queries
+
+Release core `640b3ba6f0c0…`, same deployment and A/X/A protocol as Dec 17 below. No arithmetic
+switches. All 32 CUDA replays and 94 paired numerical checks passed. **All three answer gates failed.**
+
+| A | X | A |
+|---:|---:|---:|
+| 3.998048 | 3.890150 | 4.002103 |
+| 4.005536 | 3.897084 | 4.015060 |
+| 4.008439 | 3.903177 | 4.008305 |
+
+**Cold median 3.897 s**, 2.70% below the faster control per bracket (median). TTFT 4.036 s, decode
+0.113 s. Separate 4,096-row screen 4.251 s. Admission margin fell to 962,477,552 B/card. Sequential
+answer-set prefill medians were 4.117, 4.117 and 4.095 s. Full 32K text restore and a 22-token
+extension of that frontier reproduced independent cold completion IDs. Neither counts as cold timing.
+
 ### Dec 17: automatic Hopper TP arithmetic
 
 Release core `1bd314fd3ecd…`, two H100 NVLs, `UD-Q8_K_XL`, tensor-sharded NCCL TP2, FP32 reductions,
@@ -38,24 +54,9 @@ Down output storage (FP32 vs BF16). This does not imply twice the total traffic.
 
 ### Historical compensated HC, before direct queries
 
-**Dec 17, Release `df0162638480…` (core SHA-256): 3.913 s median engine prefill.** Two H100 NVL,
-explicit tensor-sharded NCCL TP2, FP32 reductions, `UD-Q8_K_XL`, MTP off, 1,048,576 context. Both row limits
-were 12,288. This build used the twice-rounded FP8 indexer. It passed 47 short TP2 checks but missed
-the blinded answer threshold (27/72 vs 31/72). These are not measurements of the current implementation.
-
-Fresh servers; same 32,768 prompt IDs and six output IDs, zero restored tokens. Each rank replayed
-12,288 + 12,288 + 8,192 live rows. Exclusive A/X/A brackets (seconds), A = `14befeff9` with the
-single-term mixer and otherwise the same profile and width, X = `df0162638480…` with compensated HC:
-
-| A | X | A |
-|---:|---:|---:|
-| 4.009216 | 3.912819 | 4.001986 |
-| 4.005515 | 3.925999 | 4.005651 |
-| 4.011721 | 3.911934 | 4.007908 |
-
-Median savings against the faster bracketing control: 2.23%. X median TTFT **4.058 s**, decode
-0.116 s (A: 0.115 s). The 4,096-row X screen took 4.246 s. Wider chunks reduce admission headroom
-from 8.15 to 1.32 GB/card; check both limits in `/stats`. The full improvement is not a kernel-only gain.
+Dec 17, Release `df0162638480…`, same protocol, twice-rounded indexer. Cold runs 3.912819, 3.925999,
+3.911934 s (median saving 2.23%); median TTFT 4.058 s, decode 0.116 s. Screen at 4,096 rows 4.246 s.
+47/47 short TP2 checks; blinded answers failed (27/72 vs 31/72).
 
 ### Historical 4,096-row comparisons (same GPUs, topology and model)
 
@@ -108,7 +109,7 @@ Roles on the default Hopper TP2 path (counted main prefill, local intermediate s
 | `deepseek4_prefill_router_arithmetic` | `counted-hopper-tp-mma-router-bf16-rn-whole-k-fp32-v1` | Live normalized activations round once to BF16 into a 32 MiB/card bank; BF16 weights, ascending K16, FP32 accumulation. Top-6 IDs may change; score transform, bias, hash, ties and normalization are unchanged. |
 | `deepseek4_shared_diagnostic` (retained key spelling) | `fp8-prefill-n64-decode-n8-k128-v2` | Prepared FP8 shared triplet for prefill and decode. |
 | `deepseek4_prefill_routed_arithmetic` | `counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1` | Grouped BF16 WGMMA with ordered FP32 route fold. Routed decode is unchanged. |
-| `deepseek4_prefill_indexer_arithmetic` | `e4m3-direct-query-k128-v1` | Round FP32 Hadamard queries directly to E4M3 using per-head peak/448; persistent MXFP4 keys and decode scoring unchanged. |
+| `deepseek4_prefill_indexer_arithmetic` | `e4m3-hadamard-query-key-bf16-ue8-k128-v2` | Hadamard queries and keys round to BF16 then E4M3 with one power-of-two scale per head. The 132-byte keys also serve decode. |
 | `deepseek4_prefill_sparse_arithmetic` | `counted-hopper-tp-compressed-rn-bf16-qp-ordered-f32-v1` | Decoded compressed KV rounded to BF16 for QK/PV, ordered FP32 accumulation. Other rows use `sparse-three-term-qp-ordered-f32-v1`. |
 
 Other families: standalone counted single-participant Hopper uses `counted-hopper-bf16-fixed-k64-fp64-*-v2`
@@ -127,7 +128,7 @@ cross-family restore on H100 versus non-Hopper hardware has not been run.
 ### Cohort admission
 
 `MoEOverlayLocalCapacityPlanner` selects one family before pricing the shared weight triplet and
-routed workspace. Grouped execution requires local CUDA TP with native Hopper intermediate shards,
+routed workspace. Grouped execution requires no retained verifier, local CUDA TP with native Hopper shards,
 1,024 local routed and shared columns, H4096, HC4, top-6 of 256 experts, supported index geometry
 and all original source encodings in `DeepSeekV4GroupedRoutedSource.h`. The compensated HC mixer
 (`grouped_hopper_bf16_compensated_k8_v1`) accumulates high×high, high×residual and residual×high

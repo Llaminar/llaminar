@@ -152,7 +152,7 @@ inline constexpr int kMaxHeadDim = 512;
 enum class CompressedStream : std::uint8_t
 {
     Attention, ///< Main KV: FP8 nope + BF16 rope (PackedKVEntryFormat).
-    Indexer,   ///< Indexer keys: Hadamard + MXFP4 (PackedIndexerKeyFormat).
+    Indexer,   ///< Indexer keys: Hadamard + the admitted PackedIndexerKeyFormat.
 };
 
 /**
@@ -175,6 +175,7 @@ struct CompressorGeometry
     int poolRows = 0;       ///< Compressed pool capacity (max context / ratio).
     CompressedStream stream = CompressedStream::Attention; ///< Output record format.
     int ropeDim = 0;        ///< Rope channels of the record (Attention stream).
+    IndexerStorage indexerStorage = IndexerStorage::MXFP4; ///< Immutable for the entire pool lifetime.
     DSV4_HD bool overlap() const noexcept { return ratio == 4; }
     DSV4_HD int projectionWidth() const noexcept { return overlap() ? 2 * headDim : headDim; }
     DSV4_HD int stateRows() const noexcept { return 2 * ratio; }
@@ -182,7 +183,7 @@ struct CompressorGeometry
     DSV4_HD int entryBytes() const noexcept
     {
         return stream == CompressedStream::Attention ? PackedKVEntryFormat{headDim, ropeDim}.entryBytes()
-                                                     : PackedIndexerKeyFormat{headDim}.entryBytes();
+                                                     : PackedIndexerKeyFormat{headDim, indexerStorage}.entryBytes();
     }
 };
 
