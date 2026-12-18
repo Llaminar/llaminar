@@ -228,13 +228,37 @@ namespace llaminar2
         for (size_t window = 0; window < work.size(); ++window)
         {
             const auto start = ticks[2 * window], stop = ticks[2 * window + 1];
-            if (!start || stop <= start) throw std::runtime_error("Captured clock interval is unwritten, zero, reversed or wrapped");
+            if (!start || stop <= start)
+                throw std::runtime_error("Captured clock interval is unwritten, zero, reversed or wrapped (start=" +
+                    std::to_string(start) + ", stop=" + std::to_string(stop) + ")");
             observations.emplace_back(work[window].unit(), work[window].perInvocation(),
                 double(stop - start) / double(owner.frequency),
                 work[window].provenance() + "; captured fixed-device-clock window=" + std::to_string(window) +
                 "; timed graph replay; final timestamp-bank readback only");
         }
         return observations;
+    }
+
+    std::uint64_t PlanningCapturedGPUClockSampler::sampleSingleWindowTicksFromPreparedParent(
+        const IGPUGraphCapture &graph)
+    {
+        auto &owner = *impl_;
+        owner.requireOriginal();
+        if (owner.sealed != &graph || windowCount() != 1u || !graph.hasExecutable() ||
+            graph.executionStream() != owner.stream.get())
+            throw std::invalid_argument("Captured clock timed transaction lost its original seal");
+        if (!graph.launchOnStream(owner.stream.get()))
+            throw std::runtime_error("Captured clock timed graph submission failed");
+        owner.clock.enqueueReadback(owner.stream);
+        owner.awaitGraphCompletion();
+        const auto ticks = owner.clock.ticks();
+        if (ticks.size() != 2u)
+            throw std::runtime_error("Captured clock returned an incomplete timestamp bank");
+        const auto start = ticks[0], stop = ticks[1];
+        if (!start || stop < start)
+            throw std::runtime_error("Captured clock interval is unwritten, reversed or wrapped (start=" +
+                std::to_string(start) + ", stop=" + std::to_string(stop) + ")");
+        return stop - start;
     }
 
     void PlanningCapturedGPUClockSampler::awaitStreamCompletion()
@@ -505,16 +529,28 @@ namespace llaminar2
         if(owner.state!=Impl::State::Prepared)throw std::logic_error("Prepared GPU observation is incomplete or consumed");
         owner.state=Impl::State::Consumed;
         if(owner.publish) {
-            double seconds=0;
-            const std::array work{owner.work};
+            // Fixed device clocks (e.g. GeForce %globaltimer at 1024 ns steps) can
+            // quantize a single sub-microsecond transfer to stop == start. Exclude
+            // discarded warmup ticks from the positive-sum check and sum raw ticks
+            // across all kTimedInvocations replays so 0-tick quantized samples stay
+            // statistically unbiased while unwritten/reversed/all-zero clocks fail closed.
+            std::uint64_t total_ticks = 0u;
             for(int sample=0;sample<=PlanningExecutionMeasurement::kTimedInvocations;++sample) {
                 // The previous compact readback and Ordering completion retire
                 // before CPU writes these same mapped pages again. No host
                 // submission gap can enter the captured timestamp interval.
                 owner.publish();
-                const auto observed=owner.timer->samplesFromPreparedParent(work,*owner.parent).front();
-                if(sample)seconds+=observed.elapsedSeconds();
+                const auto delta = owner.timer->sampleSingleWindowTicksFromPreparedParent(*owner.parent);
+                if (sample)
+                {
+                    if (delta > std::numeric_limits<std::uint64_t>::max() - total_ticks)
+                        throw std::overflow_error("Captured clock accumulated tick sum overflow");
+                    total_ticks += delta;
+                }
             }
+            if (total_ticks == 0u)
+                throw std::runtime_error("Captured clock interval is unwritten, zero, reversed or wrapped (total_ticks=0 across timed published samples)");
+            const double seconds = double(total_ticks) / double(owner.clock->ticksPerSecond());
             return {owner.work.unit(),owner.work.perInvocation()*PlanningExecutionMeasurement::kTimedInvocations,seconds,
                 owner.work.provenance()+"; fresh host publication before every invocation; one warmup excluded; "
                 "timed_invocations=3; sum of captured fixed-device-clock intervals; compact readback after every replay"};

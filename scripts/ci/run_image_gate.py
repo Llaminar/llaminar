@@ -293,6 +293,7 @@ def aggregate_pr_shards(
     unit_tests: list[str] = []
     host_tests: list[str] = []
     expected_image_id: str | None = None
+    expected_staged_ref: str | None = None
     expected_totals: dict | None = None
     shard_digests: dict[str, str] = {}
 
@@ -308,10 +309,21 @@ def aggregate_pr_shards(
         img_id = variant.get("test_runner_image")
         if not isinstance(img_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", img_id):
             raise ValueError(f"host shard {idx} missing immutable test-runner image ID")
-        if expected_image_id is None:
+        staged_ref = variant.get("staged_ref")
+        if staged_ref is not None and (
+            not isinstance(staged_ref, str)
+            or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", staged_ref)
+        ):
+            raise ValueError(f"host shard {idx} invalid staged_ref: {staged_ref!r}")
+        if idx == 0:
             expected_image_id = img_id
-        elif expected_image_id != img_id:
-            raise ValueError(f"host shard {idx} used a different test-runner image ID")
+            expected_staged_ref = staged_ref
+        elif expected_staged_ref is not None:
+            if staged_ref != expected_staged_ref:
+                raise ValueError(f"host shard {idx} used a different staged_ref")
+        else:
+            if staged_ref is not None or expected_image_id != img_id:
+                raise ValueError(f"host shard {idx} used a different test-runner image ID")
         pr_path = shards_root / f"host-shard-{idx}" / isa.lower() / "pr-tests" / "pr-tests.json"
         pr_doc = json.loads(pr_path.read_text(encoding="utf-8"))
         if (pr_doc.get("scope") != PRTestScope.HOST.value or pr_doc.get("complete") is not True
@@ -355,9 +367,21 @@ def aggregate_pr_shards(
             raise ValueError(f"missing PR GPU preflight gate receipt: {gpu_gate_path}")
         gpu_gate = json.loads(gpu_gate_path.read_text(encoding="utf-8"))
         gpu_variant = (gpu_gate.get("variants") or {}).get(isa)
+        gpu_img_id = gpu_variant.get("test_runner_image") if isinstance(gpu_variant, dict) else None
+        gpu_img_valid = isinstance(gpu_img_id, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", gpu_img_id))
+        # Match on digest-pinned staged_ref when present: Docker's local image.Id is
+        # the OCI config digest on classic graphdriver runners (GitHub ubuntu-latest)
+        # and the OCI manifest/index digest on containerd-store runners (self-hosted
+        # GPU), whereas staged_ref is the exact immutable manifest digest pulled and
+        # label-authenticated by every shard.
+        gpu_image_matches = (
+            gpu_variant.get("staged_ref") == expected_staged_ref
+            if expected_staged_ref is not None
+            else gpu_img_id == expected_image_id
+        ) if isinstance(gpu_variant, dict) else False
         if (gpu_gate.get("schema") != 1 or gpu_gate.get("source") != source
                 or gpu_gate.get("complete") is not True or not isinstance(gpu_variant, dict)
-                or gpu_variant.get("test_runner_image") != expected_image_id):
+                or not gpu_img_valid or not gpu_image_matches):
             raise ValueError("PR GPU preflight receipt source or image ID disagrees with host shards")
         gpu_pr = json.loads((shards_root / "gpu" / isa.lower() / "pr-tests/gpu/pr-tests.json").read_text(encoding="utf-8"))
         if (gpu_pr.get("scope") != PRTestScope.GPU.value or gpu_pr.get("complete") is not True
@@ -389,6 +413,8 @@ def aggregate_pr_shards(
         "lanes": lanes,
         "scope_digests": shard_digests,
     }
+    if expected_staged_ref is not None:
+        validation["staged_ref"] = expected_staged_ref
     if qualification is not None:
         validation["qualification"] = qualification
     write_json(output / "pr-validation.json", validation)
@@ -624,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
             "unit_test_count": agg["lanes"]["unit"]["test_count"],
             "host_test_count": agg["lanes"]["host"]["test_count"],
         }
+        if "staged_ref" in agg:
+            variant["staged_ref"] = agg["staged_ref"]
         if args.pr_gpus is PRGPUCoverage.CUDA_ROCM:
             variant["gpu_test_counts"] = {
                 lane: agg["lanes"][lane]["test_count"] for lane in PRTestScope.GPU.lanes

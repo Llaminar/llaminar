@@ -6,8 +6,8 @@
 if(HAVE_CUDA AND HAVE_ROCM)
     foreach(_pooled_read_direction CUDAConsumerROCmStorage ROCmConsumerCUDAStorage)
         foreach(_pooled_read_capacity C0 Positive)
-            # One original CTest process per PooledFormatReplayGroup.
-            foreach(_pooled_read_group RANGE 0 5)
+            # One original CTest process per PooledFormatReplayGroup (Count = 13).
+            foreach(_pooled_read_group RANGE 0 12)
                 set(_pooled_read_test "V2_Integration_CrossVendor_PooledImmutable_${_pooled_read_direction}_${_pooled_read_capacity}_ReadAllFormatsReplayGroup${_pooled_read_group}")
                 add_v2_test(${_pooled_read_test}
                     COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
@@ -28,8 +28,9 @@ if(HAVE_CUDA AND HAVE_ROCM AND TARGET v2_test_qwen4exp_device_primitives)
     foreach(_cold_direction CUDAConsumerROCmStorage ROCmConsumerCUDAStorage)
         set(_cold_gate "V2_Integration_CrossVendor_PooledImmutable_${_cold_direction}_ColdPrefillFirstErrorReplay")
         add_v2_test(${_cold_gate}
-            COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
-                --gtest_filter=PooledImmutableProviderSourceDevice.CrossVendor${_cold_direction}ColdPrefillFirstError
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py
+                $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
+                --gtest_filter=ColdPrefillCase/CrossVendorColdPrefillReplay.${_cold_direction}/*
             LABELS "V2;Integration;ProductionTestPreflight;CUDA;ROCm;CrossVendor;Ngram;Source;Ownership;TraceReplay;Capture;Component;ByteExact;Regression"
             CUDA_DEVICES 1 ROCM_DEVICES 1
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK "cuda_gpu_0;rocm_gpu_0"

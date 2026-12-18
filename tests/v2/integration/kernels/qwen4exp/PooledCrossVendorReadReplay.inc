@@ -568,17 +568,22 @@ void crossVendorReadFormats(DeviceId sourceDevice,DeviceId ownerDevice,std::uint
     });}
     programs.retire();EXPECT_EQ(unsupported,1u);EXPECT_EQ(supported+unsupported,embeddingVerifierFormats().size());
 }
+/** @brief Disjoint cold-prefill lifecycle cases so each process admits one 4-slot graph population. */
+enum class CrossVendorColdPrefillCase : unsigned { C0Lifecycle = 0, PositiveLifecycle = 1, PreLookupException = 2 };
 /** @brief Focused first-error regression on the same real provider/source/cohort path, without an all-format campaign. */
-void crossVendorColdPrefillLifecycle(DeviceId sourceDevice,DeviceId ownerDevice){
+void crossVendorColdPrefillLifecycle(DeviceId sourceDevice,DeviceId ownerDevice,CrossVendorColdPrefillCase phase){
     if(!hasCPUBackend())initCPUBackend(-1);
-    const auto file=std::make_shared<ProviderFile>();CrossVendorReadReplayPrograms programs({{file,0},{file,3},{file,0}});
+    const auto file=std::make_shared<ProviderFile>();
+    const std::uint32_t slots=(phase==CrossVendorColdPrefillCase::PositiveLifecycle)?3u:0u;
+    CrossVendorReadReplayPrograms programs({{file,slots}});
     programs.prepare(sourceDevice,ownerDevice);
-    // An original body exception after admission must survive original captured
-    // reset/join cleanup, not be replaced by an active-cohort destructor abort.
-    try{programs.run(2,[](CrossVendorReadReplay& replay){replay.admit(1);throw std::runtime_error("recorded failure before first lookup");});FAIL()<<"Missing original fixture failure";}
-    catch(const std::runtime_error& error){EXPECT_STREQ(error.what(),"recorded failure before first lookup");}
-    for(std::size_t index=0;index<2;++index){const auto slots=programs.program(index).spec.slots;
-        programs.run(index,[&](CrossVendorReadReplay& replay){
+    if(phase==CrossVendorColdPrefillCase::PreLookupException){
+        // An original body exception after admission must survive original captured
+        // reset/join cleanup, not be replaced by an active-cohort destructor abort.
+        try{programs.run(0,[](CrossVendorReadReplay& replay){replay.admit(1);throw std::runtime_error("recorded failure before first lookup");});FAIL()<<"Missing original fixture failure";}
+        catch(const std::runtime_error& error){EXPECT_STREQ(error.what(),"recorded failure before first lookup");}
+    }else{
+        programs.run(0,[&](CrossVendorReadReplay& replay){
             const std::vector<std::uint64_t> missing(16,1);
             EXPECT_THROW(replay.prepareTiming(missing,0,0),std::invalid_argument);
             std::vector<std::uint64_t> warm(16,7),small(16,ProviderFile::High);
