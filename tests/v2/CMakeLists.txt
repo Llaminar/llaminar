@@ -46645,8 +46645,12 @@ if((HAVE_CUDA OR HAVE_ROCM) AND TARGET v2_integration_captured_transfer_channel)
     target_sources(v2_integration_captured_transfer_channel PRIVATE
         integration/transfer/Test__MappedActivationPacketCUDAAndROCm.cpp)
     set(_original_component_cases
-        "V2_Integration_CanonicalRouteTicketAckRace_CUDA|CPUCanonicalRouteTicketReusesSafelyOnCUDA|CUDA|1"
-        "V2_Integration_CanonicalRouteTicketAckRace_ROCm|CPUCanonicalRouteTicketReusesSafelyOnROCm|ROCm|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_Full|CPUCanonicalRouteTicketFullReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_Varying|CPUCanonicalRouteTicketVaryingReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_HighAndCompletion|CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_Full|CPUCanonicalRouteTicketFullReusesSafelyOnROCm|ROCm|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_Varying|CPUCanonicalRouteTicketVaryingReusesSafelyOnROCm|ROCm|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_HighAndCompletion|CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnROCm|ROCm|1"
         "V2_Integration_CanonicalRoutes_CUDA2_Async|SparseCanonicalRoutesAcrossTwoCUDADevicesAreExactAndAsync|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_OrnithPrefill|SparseCanonicalRoutesAcrossTwoCUDADevicesMatchOrnithQ4KPrefillGeometry|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_ModelEpochs|SparseCanonicalRoutesAcrossTwoCUDADevicesSurviveOrnithModelEpochCount|CUDA|2"

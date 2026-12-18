@@ -98,8 +98,8 @@ auto geometry(const ReplayCase& c,DeviceId device,std::uint32_t slots,std::uint3
         PhysicalMemoryOwner::ActivationArena,DeviceId::cpu());
     return std::tuple{std::move(layout),std::move(physical),std::move(policy),std::move(cpu),std::move(channel),std::move(local),std::move(declarations)};
 }
-/** @brief Bound each process to two formats, each of which retains five General graph slots. */
-constexpr unsigned kLocalHotFormatsPerProcess = 2;
+/** @brief Bound each process to one format (5 General graph slots = 5 GiB host reservation). */
+constexpr unsigned kLocalHotFormatsPerProcess = 1;
 
 /** @return Group count for all original GGUF formats, excluding the internal Q8_1 case. */
 unsigned localHotReplayGroupCount()
