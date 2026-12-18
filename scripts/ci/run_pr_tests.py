@@ -191,6 +191,21 @@ def main(argv: list[str] | None = None) -> int:
     inventory = json.loads(subprocess.run(
         ["ctest", "--test-dir", str(build), "--show-only=json-v1"],
         check=True, capture_output=True, text=True).stdout)
+    # When a sealed test-runner container mounts a fresh mode-1777 tmpfs over
+    # <build>/tests/v2/mpi-sessions so arbitrary runner UIDs can own private
+    # session roots, materialize all declared subdirectories under that root
+    # (including nested `parity/<digest>` bases) before owned_session_bases()
+    # validates them.
+    mpi_sessions_root = (build / "tests" / "v2" / "mpi-sessions").resolve()
+    if mpi_sessions_root.is_dir():
+        for test in inventory.get("tests", []):
+            command = test.get("command", [])
+            if (len(command) >= 5 and Path(command[0]).name == "llaminar_mpi_session"
+                    and command[1] == "--session-base" and command[3] == "--"):
+                declared = Path(command[2])
+                if declared.is_absolute() and declared.is_relative_to(mpi_sessions_root):
+                    declared.mkdir(parents=True, exist_ok=True)
+        (mpi_sessions_root / "parity").mkdir(exist_ok=True)
     session_bases = owned_session_bases(inventory)
     qualification = None
     total_inventory = None

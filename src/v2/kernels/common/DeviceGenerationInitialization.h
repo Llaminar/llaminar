@@ -52,6 +52,13 @@ namespace llaminar2::sampling_math
         const DeviceGenerationDispatchTicket *prior_tickets = nullptr; ///< Existing device ticket storage.
         DeviceGenerationForwardFailurePolicy forward_failure_policy =
             DeviceGenerationForwardFailurePolicy::ResetAtResponseAdmission; ///< Immutable graph-owned failure lifetime.
+        /**
+         * Immutable remaining KV capacity (`max_seq_len - initial_kv_tokens`)
+         * at this admission boundary. `-1` leaves KV headroom unconstrained
+         * (device-free tests); `>= 0` bounds speculative draft/verifier width
+         * so `prefix + live_rows <= kv_token_capacity` holds on every step.
+         */
+        int initial_kv_headroom = -1;
 
         /** @return Whether the immutable descriptor can authenticate its boundary. */
         LLAMINAR_GENERATION_ADMISSION_HD bool valid() const
@@ -59,7 +66,8 @@ namespace llaminar2::sampling_math
             const bool valid_forward_policy =
                 forward_failure_policy == DeviceGenerationForwardFailurePolicy::ResetAtResponseAdmission ||
                 forward_failure_policy == DeviceGenerationForwardFailurePolicy::PreserveUntilRequestReset;
-            return valid_forward_policy && (kind == DeviceGenerationAdmissionKind::NewRequest ||
+            return valid_forward_policy && initial_kv_headroom >= -1 &&
+                (kind == DeviceGenerationAdmissionKind::NewRequest ||
                 (kind == DeviceGenerationAdmissionKind::ContinueResponse &&
                  session_epoch != 0 && workspace_generation != 0 && prior_tickets));
         }

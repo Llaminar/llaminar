@@ -184,8 +184,13 @@ enum DeviceGenerationControlIndex : int
     kDeviceGenerationControlMtp2DraftConfQ7 = 129,
     /** Immutable admission flag: `1` when captured graph supports mid-transaction per-hop stopping. */
     kDeviceGenerationControlMtp2PerHopStopEnabled = 130,
-    /** 8-byte alignment pad so trailing 64-bit QSA terminal counters stay naturally aligned. */
-    kDeviceGenerationControlMtp2ReservedPad = 131,
+    /**
+     * Remaining KV token capacity (`kv_token_capacity - committed_kv_tokens`).
+     * `-1` means unconstrained (host/unit tests without KV capacity metadata);
+     * `>= 0` enforces `committed_kv_tokens + live_rows <= kv_token_capacity`
+     * across both MTP sidecar drafting and grouped verifier evaluation.
+     */
+    kDeviceGenerationControlRemainingKVHeadroom = 131,
     kDeviceGenerationControlCount = 132,
 };
 /** The mutable comparison and its response-local reporting have disjoint ranges. */
@@ -195,7 +200,7 @@ static_assert(kDeviceGenerationControlDepthUtilityReturns + 1 ==
               kDeviceGenerationControlMtp2PrefixHist0);
 static_assert(kDeviceGenerationControlMtp2PrefixHist7 -
               kDeviceGenerationControlMtp2PrefixHist0 + 1 == 8);
-static_assert(kDeviceGenerationControlMtp2ReservedPad + 1 ==
+static_assert(kDeviceGenerationControlRemainingKVHeadroom + 1 ==
               kDeviceGenerationControlCount);
 static_assert(kDeviceGenerationControlCount % 2 == 0);
 } // namespace llaminar2::sampling_math

@@ -175,11 +175,13 @@ hipError_t prepareROCmGroupedVerifierGDN(
             std::move(tags));
     }
     const int launch_threads = uses_gen ? kThreads : 1024;
+    int arch_major = 0;
     int cu_count = 0;
     int warp_size = 0;
     try
     {
         const auto &hw = llaminar2::rocmHardwareMetadata().at(device_ordinal);
+        arch_major = llaminar2::rocmHardwareArchMajor(hw);
         cu_count = hw.compute_units;
         warp_size = hw.native_wave_width;
         st = (cu_count > 0 && warp_size > 0) ? hipSuccess : hipErrorInvalidDevice;
@@ -286,8 +288,8 @@ hipError_t prepareROCmGroupedVerifierGDN(
             }
             else
             {
-                const int g_qkv = (120 * n_qkv + (n_tot >> 1)) / n_tot;
-                const int g_z = 120 - g_qkv;
+                const int g_qkv = (112 * n_qkv + (n_tot >> 1)) / n_tot;
+                const int g_z = 112 - g_qkv;
                 if (g_qkv > 0 && g_z > 0 && ((n_qkv + g_qkv - 1) / g_qkv) <= 44 && ((n_z + g_z - 1) / g_z) <= 44)
                 {
                     if (const void *compact_fn = selectGroupedVerifierGDNCompact8Kernel(qkv_cb, z_cb, out_cb))
@@ -353,8 +355,13 @@ hipError_t prepareROCmGroupedVerifierGDN(
     }
 
     const unsigned cap_per_cu = uses_gen ? 4u : 1u;
-    const unsigned resident = static_cast<unsigned>(cu_count) *
-                              static_cast<unsigned>(std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu));
+    const unsigned per_cu = std::min(static_cast<unsigned>(max_blocks_per_cu), cap_per_cu);
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard:
+    // reserve 1 CU/SE (56 = 4 x 14 CTAs) on MI50 when launching 1 WG/CU with cross-CTA barriers.
+    const int usable_cus = (per_cu == 1u)
+        ? llaminar2::rocmSafe1WGPerCUPersistentCUs(arch_major, warp_size, cu_count)
+        : cu_count;
+    const unsigned resident = static_cast<unsigned>(usable_cus) * per_cu;
     admission.invocation = bound;
     admission.function = fn;
     admission.grid_blocks = std::max(1u, resident);

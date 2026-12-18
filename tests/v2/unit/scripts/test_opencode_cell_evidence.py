@@ -53,13 +53,13 @@ class CodingEvidenceTests(unittest.TestCase):
         native = {'Running': False, 'Pid': 0, 'Status': 'exited', 'OOMKilled': False,
                   'ExitCode': 0, 'Error': ''}
         app = finished_report(errors=1, task_errors=['generated app has a failing test'])
-        group = {'requests': 15, 'prompt_tokens': 3000, 'restored_tokens': 2500,
+        group = {'requests': 30, 'prompt_tokens': 3000, 'restored_tokens': 2500,
                  'token_reuse_rate': 2500 / 3000, 'ttft_mean_seconds': 2,
                  'ttft_median_seconds': 1, 'ttft_p95_seconds': 4, 'prefill_seconds': 40}
         empty = {'requests': 0, 'prompt_tokens': 0, 'restored_tokens': 0,
                  'token_reuse_rate': None, 'ttft_mean_seconds': None,
                  'ttft_median_seconds': None, 'ttft_p95_seconds': None, 'prefill_seconds': 0}
-        app['results'][0]['prefix_reuse'] = {'schema': 1, 'complete': True, 'requests': 15,
+        app['results'][0]['prefix_reuse'] = {'schema': 1, 'complete': True, 'requests': 30,
             'scope': 'exclusive_sequential_workload_request_boundary_observations',
             'groups': {'all': dict(group), 'ordinary': dict(group),
                        'compaction': dict(empty), 'post_compaction': dict(empty)},
@@ -87,7 +87,7 @@ class CodingEvidenceTests(unittest.TestCase):
                                               'context_tokens': 131072, 'context_alignment_tokens': 64},
                            'admission_probes': [{'context_tokens': 131072, 'outcome': 'accepted',
                                                  'retired_container': native}],
-                           'native': {'complete': True, 'passed': True, 'joined_responses': 15,
+                           'native': {'complete': True, 'passed': True, 'joined_responses': 30,
                                       'verified_native_calls': 21, 'changed_responses': 0, 'changes': []},
                            'perf': {'world_size': 1, 'records': [
                                {'domain': 'server', 'name': 'process_identity', 'rank': 0,

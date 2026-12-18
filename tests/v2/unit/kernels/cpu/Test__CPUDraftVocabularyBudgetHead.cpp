@@ -61,6 +61,8 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedCodedMetadata.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedFP16.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "kernels/common/DeviceRowRange.h"

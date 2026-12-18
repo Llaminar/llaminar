@@ -254,7 +254,7 @@ def validate_rc_archive(assets: Path, pair: dict, manifest: dict, receipt: dict,
             or coding.get('expected_jobs')!=len(manifest['cells'])
             or {(job['case'],job['cpu_isa']) for job in coding['jobs']} !=
                {(row['case'],'AVX512') for row in manifest['cells']}):
-        raise ValueError('published numerical or five-phase coding coverage is incomplete')
+        raise ValueError('published numerical or ten-phase coding coverage is incomplete')
     panels={}
     for isa in suite.ISAS:
         panel=read_json(assets/f'accuracy-{isa.lower()}.json');panels[isa]=panel
@@ -309,6 +309,7 @@ def load_rc_qfn_evidence(repository: str, metadata: dict, assets: Path) -> Publi
         triad=triad,
         lanes=lanes,
         expected_release_tag=metadata["tag_name"],
+        allow_legacy_v1_benchmark=True,
     )
     chart = ET.parse(assets / "benchmarks.svg").getroot()
     if chart.tag != "{http://www.w3.org/2000/svg}svg":
@@ -344,7 +345,7 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
         "## Certified parallel QFN results", "",
         f"Promoted from RC `{cert['rc_tag']}` after both parallel Xeon hardware lanes "
         "(`4xMI50` ROCm TP=4 and `2xRTX 3090` CUDA TP=2) passed full-vocabulary PyTorch/HF KLD panels, "
-        "production benchmarks, and 5-phase OpenCode stress.", "",
+        "production benchmarks, and 10-phase OpenCode stress.", "",
         "- [Release notes](release-notes.md)",
         "- [KLD & OpenCode test evidence](e2e.md)",
         "- [Benchmark certificate and chart](benchmarks.md)", "",
@@ -361,7 +362,7 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
     )
     tests = [
         f"# KLD & OpenCode evidence · {tag}", "",
-        "| Lane | Quant | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 5-Phase |",
+        "| Lane | Quant | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 10-Phase |",
         "|---|---|---|---|---|---|",
     ]
     for lane in rc_contract.RC_QFN_LANES:
@@ -386,18 +387,26 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
     bench_lines = [
         f"# Benchmark evidence · {tag}", "",
         "![Certified QFN prefill and decode throughput](assets/benchmarks.svg)", "",
-        "| Lane | Quant | Prefill tok/s | Decode tok/s | Report |",
-        "|---|---|---:|---:|---|",
+        "| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | Report |",
+        "|---|---|---:|---:|---:|---:|---|",
     ]
     for lane in rc_contract.RC_QFN_LANES:
         lid = lane.lane_id
-        rates = lanes[lid]["benchmark"]["tokens_per_second"]
+        rates = rc_contract.benchmark_summary_rates(lanes[lid]["benchmark"])
+        def _fmt(v: float | None) -> str:
+            return f"{v:,.1f}" if v is not None else "—"
         bench_lines.append(
             f"| {table_text(lane.display_name)} | `{lane.quant_name}` "
-            f"| {rates['prefill']:,.1f} | {rates['decode']:,.1f} "
+            f"| {_fmt(rates['prefill'])} | {_fmt(rates['decode_mtp_off'])} "
+            f"| {_fmt(rates['decode_mtp_dynamic_prose'])} | {_fmt(rates['decode_mtp_dynamic_code'])} "
             f"| [benchmark-{lid}.json](assets/benchmark-{lid}.json) |"
         )
-    bench_lines.append("")
+    bench_lines.extend([
+        "",
+        "_Benchmarks report median tok/s of 3 measured runs (1 warmup, 256 decode tokens, greedy `temp=0`) "
+        "on realistic non-repetitive prose (437 tok) and C++20 code (743 tok) prompts._",
+        "",
+    ])
     (destination / "benchmarks.md").write_text("\n".join(bench_lines))
 
 
@@ -477,14 +486,14 @@ def render_rc_release(evidence: PublishedEvidence, destination: Path) -> None:
     tag=evidence.tag
     summary=[f'# Llaminar {tag}','',
         f"All **{len(evidence.manifest['cells'])} blessed configurations** passed numerical panels and benchmarks on AVX512 and AVX2.",
-        'Complete Unit/production preflight passed on both images. Each configuration completed one five-phase OpenCode session on AVX512.','',
+        'Complete Unit/production preflight passed on both images. Each configuration completed one ten-phase OpenCode session on AVX512.','',
         '- [Release notes](release-notes.md)','- [Test and accuracy evidence](e2e.md)',
         '- [Benchmark evidence](benchmarks.md)','',
         '[Frozen RC proof](assets/release-candidate.json) · [Test run](assets/test-run.json)',
         '[Exact images](assets/image-pair.json) · [Blessed matrix](assets/matrix.json)','']
     (destination/'index.md').write_text('\n'.join(summary))
     (destination/'release-notes.md').write_text(escape(evidence.metadata.get('body') or '',quote=False)+'\n')
-    tests=[f'# Release test evidence · {tag}','','Full Unit and production preflight, frozen-history numerical panels, and six five-phase OpenCode sessions.','']
+    tests=[f'# Release test evidence · {tag}','','Full Unit and production preflight, frozen-history numerical panels, and six ten-phase OpenCode sessions.','']
     for isa in suite.ISAS:
         suffix=isa.lower()
         tests.append(f'- {isa}: [preflight](assets/production-preflight-{suffix}.json), '

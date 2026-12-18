@@ -417,4 +417,27 @@ namespace llaminar2::test
                 [&](int *value, int) { *value = incomplete; return 0; }), std::runtime_error);
     }
 
+    /** @test Only MI50 (gfx906, 60-CU wave64) reserves 1 CU/SE (56 CTAs) to prevent CWSR SE saturation. */
+    TEST(ROCmHardwareMetadata, Safe1WGPerCUPersistentCUsCapsMI50Only)
+    {
+        EXPECT_EQ(kROCmMI50Safe1WGPerCUPersistentGrid, 56);
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(9, 64, 60), 56);
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(9, 64, 120), 120);
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(9, 64, 104), 104);
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(9, 64, 304), 304);
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(11, 32, 96), 96);
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(11, 32, 60), 60);
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(10, 32, 60), 60);
+
+        auto devices = records(2);
+        devices[0].isa_target = "gfx906:sramecc+:xnack-";
+        devices[0].native_wave_width = 64;
+        devices[0].compute_units = 60;
+        devices[1].isa_target = "gfx90a:sramecc+:xnack-";
+        devices[1].native_wave_width = 64;
+        devices[1].compute_units = 104;
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(devices[0]), 56);
+        EXPECT_EQ(rocmSafe1WGPerCUPersistentCUs(devices[1]), 104);
+    }
+
 }
