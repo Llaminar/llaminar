@@ -446,7 +446,8 @@ namespace llaminar2
         CPUStoragePlacement native_source_placement,const PlanningWeightSourcePolicy &source_policy)
     {
         if(source_policy.source_tensor_index)source_policy.source_tensor_index->requireProfile(profile);
-        const auto shared_arithmetic = deepseek4::resolveSharedArithmetic(device, profile.architecture);
+        const auto shared_arithmetic = deepseek4::resolveSharedArithmetic(device, profile.architecture,
+            source_policy.deepseek_v4_family);
         const auto sourceRole=[&](const TensorSizeInfo &tensor) {
             if(source_policy.source_tensor_index)
                 if(const auto role=source_policy.source_tensor_index->roleForOriginal(tensor))return *role;

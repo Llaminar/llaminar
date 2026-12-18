@@ -156,7 +156,8 @@ int deepSeekV4IndexerScoreRows(int rows, int contextTokens)
     return static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(rows), budget_rows));
 }
 
-DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens)
+DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int maxRows, int contextTokens,
+    deepseek4::IndexerStorage storage)
 {
     if (maxRows <= 0 || contextTokens <= 0)
         throw std::invalid_argument("DeepSeek-V4 state layout requires positive row and context envelopes");
@@ -167,7 +168,7 @@ DeepSeekV4StateLayout deepSeekV4StateLayout(const DeepSeekV4Config &model, int m
     layout.hcaPoolRows = ceilDiv(contextTokens, 128);
     layout.indexerScoreRows = deepSeekV4IndexerScoreRows(maxRows, contextTokens);
     layout.kv = {model.headDim(), model.ropeDim()};
-    layout.indexer = {model.indexerHeadDim()};
+    layout.indexer = {model.indexerHeadDim(), storage};
     if (!layout.kv.valid() || !layout.indexer.valid() || layout.window <= 0)
         throw std::invalid_argument("DeepSeek-V4 packed KV record geometry is not representable");
     return layout;
@@ -232,9 +233,10 @@ deepseek4::DeepSeekV4LayerArchive deepSeekV4LayerArchive(int ratio, int headDim,
     return {ratio, ratio == 0 ? 0 : (ratio == 4 ? 2 * headDim : headDim), ratio == 4 ? 2 * indexerHeadDim : 0};
 }
 
-deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens)
+deepseek4::DeepSeekV4ArchiveGeometry deepSeekV4ArchiveGeometry(const DeepSeekV4Config &model, int contextTokens,
+    deepseek4::IndexerStorage storage)
 {
-    const auto layout = deepSeekV4StateLayout(model, 1, contextTokens);
+    const auto layout = deepSeekV4StateLayout(model, 1, contextTokens, storage);
     deepseek4::DeepSeekV4ArchiveGeometry geometry;
     geometry.window = layout.window;
     geometry.contextTokens = contextTokens;

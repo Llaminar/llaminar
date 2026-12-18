@@ -362,8 +362,9 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
             if (!assignment || assignment->device != device || assignment->local_rank != geometry.shard_index ||
                 assignment->head_count != geometry.local_n_heads || assignment->kv_head_count != geometry.local_n_kv_heads)
                 throw std::invalid_argument("DeepSeek-V4 arena admission requires its original TP participant");
-            const auto partition = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, geometry.total_shards);
-            applyDeepSeekV4BufferGeometry(resolver, *profile.deepseek_v4, resolver.seq_len, geometry.context_tokens,
+            const auto layout = profile.deepseek_v4->withIndexerStorage(geometry.indexer_storage);
+            const auto partition = DeepSeekV4TensorParallelGeometry::partition(layout, geometry.total_shards);
+            applyDeepSeekV4BufferGeometry(resolver, layout, resolver.seq_len, geometry.context_tokens,
                                          partition.shardForAssignment(*assignment));
         }
         else
@@ -755,7 +756,8 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
     // elsewhere (deepSeekV4ArenaExtensionBytes minus the widened trunk).
     const std::size_t trunk = checkedMultiply(2u * static_cast<size_t>(rows),
         checkedMultiply(profile.deepseek_v4->hc - 1u, profile.deepseek_v4->hidden, "trunk"), "trunk") * sizeof(float);
-    const auto partition = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, geometry.total_shards);
+    const auto banks = profile.deepseek_v4->withIndexerStorage(geometry.indexer_storage);
+    const auto partition = DeepSeekV4TensorParallelGeometry::partition(banks, geometry.total_shards);
     if (dsv4 + trunk != partition.participantArenaExtensionBytes(geometry.shard_index, rows, geometry.context_tokens,
             promptEmbeddingPublication(geometry)))
         throw std::logic_error("DeepSeek-V4 schema roots disagree with the declared extension inventory");
@@ -767,7 +769,7 @@ std::size_t ActivationMemoryEstimator::deepSeekV4DeviceArenaBytes(const ModelMem
         geometry.batch_size, geometry.generation_request_capacity).bytes(), "resident generation request seeds");
     bytes = checkedAdd(bytes, DeviceArgmaxArenaGeometry::bytes(), "resident device argmax partials");
     LOG_DEBUG("[ActivationMemoryEstimator] DeepSeek-V4 device arena: total=" << bytes << " B, declared DeepSeek-V4 roots="
-              << dsv4 << " B (context pools=" << deepSeekV4PersistentPoolBytes(*profile.deepseek_v4, geometry.context_tokens)
+              << dsv4 << " B (context pools=" << deepSeekV4PersistentPoolBytes(banks, geometry.context_tokens)
               << " B, indexer score scratch="
               << static_cast<std::size_t>(deepSeekV4IndexerScoreRows(rows, geometry.context_tokens)) *
                      ((static_cast<std::size_t>(geometry.context_tokens) + 3) / 4) * sizeof(float)

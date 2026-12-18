@@ -2,7 +2,7 @@
 #include "CUDADeepSeekV4IndexerFP8Group.cuh"
 
 namespace llaminar2::deepseek4::cuda::indexer_fp8 {
-// Diagnostic key-major ownership: a CTA keeps a decoded key tile until
+// Long-pool key-major ownership: a CTA keeps a decoded key tile until
 // every causal query in the current bounded score pass has consumed it.
 // Three async query slots overlap 16-byte copies with WGMMA consumption.
 __device__ __forceinline__ void scoreKeyMajor(const float *query,
@@ -14,7 +14,7 @@ __device__ __forceinline__ void scoreKeyMajor(const float *query,
     for (unsigned key=blockIdx.x*64; key<extent; key+=gridDim.x*64) {
         for (unsigned i=tid; i<64*16; i+=512) {
             const unsigned k=i/16;
-            stageSelectorKey(key+k<extent ? keys+std::size_t(key+k)*68 : nullptr,
+            stageSelectorKey(key+k<extent ? keys+std::size_t(key+k)*kHopperIndexerFormat.entryBytes() : nullptr,
                              k,i%16,bank.keys,bank.scales);
         }
         // First row whose causal prefix contains at least one key in this tile.

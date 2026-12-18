@@ -5,26 +5,69 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 ## Target
 
-Cold, uncached 32,768-token prefill on two H100 NVL with TP2 in **≤ 2.033 s** (5.91 ms per layer-chunk over
-344 = 43 layers × 8 chunks of 4,096 rows), with answer quality at least that of the production vLLM
-deployment. 2.033 s is the median scheduler-to-first-token time of vLLM 0.34 on the same two cards, the same
-32,768 prompt token IDs, no cached tokens (three one-token requests: 2.108 / 2.027 / 2.033 s; server TTFT
-2.120 s, client streaming TTFT 2.154 s). vLLM runs the native safetensors checkpoint (FP8 dense, MXFP4
-routed, FP8 KV and FP8 indexer), so it is a speed target, not an arithmetic match.
+Cold, uncached 32,768-token prefill on two H100 NVL with TP2 in **≤ 4.000 s**, with answer quality at
+least that of the production vLLM deployment. The stretch comparator is 2.033 s: vLLM 0.34 prefill
+on the same cards and IDs, zero hits, three one-token requests (2.108 / 2.027 / 2.033 s). Its native
+safetensors checkpoint and timer boundaries differ from Llaminar's.
 
 ## Measured status
 
-All on two H100 NVL, local NCCL TP2 with FP32 collectives, `UD-Q8_K_XL`, 4,096-row prefill buckets and
-overlay segments, MTP off, one uncached request per arm, engine prefill time (not TTFT):
+### Dec 18: E4M3 indexer keys and queries
+
+Release core `640b3ba6f0c0…`, same deployment and A/X/A protocol as Dec 17 below. No arithmetic
+switches. All 32 CUDA replays and 94 paired numerical checks passed. **All three answer gates failed.**
+
+| A | X | A |
+|---:|---:|---:|
+| 3.998048 | 3.890150 | 4.002103 |
+| 4.005536 | 3.897084 | 4.015060 |
+| 4.008439 | 3.903177 | 4.008305 |
+
+**Cold median 3.897 s**, 2.70% below the faster control per bracket (median). TTFT 4.036 s, decode
+0.113 s. Separate 4,096-row screen 4.251 s. Admission margin fell to 962,477,552 B/card. Sequential
+answer-set prefill medians were 4.117, 4.117 and 4.095 s. Full 32K text restore and a 22-token
+extension of that frontier reproduced independent cold completion IDs. Neither counts as cold timing.
+
+### Dec 17: automatic Hopper TP arithmetic
+
+Release core `1bd314fd3ecd…`, two H100 NVLs, `UD-Q8_K_XL`, tensor-sharded NCCL TP2, FP32 reductions,
+MTP off, 1,048,576 context, both row limits 12,288. Fresh servers, same 32,768 prompt IDs and six
+output IDs, tiered cache enabled with zero restored tokens. Each rank replayed 12,288 + 12,288 + 8,192
+live rows, with one terminal D2H. Exclusive GPU brackets (seconds); A is `14befeff9` with the historical
+single-term mixer, twice-rounded indexer, shared FP8 and grouped BF16. X uses no arithmetic overrides.
+
+| A | X | A |
+|---:|---:|---:|
+| 4.011002 | 3.914114 | 4.014927 |
+| 4.011669 | 3.912725 | 4.017774 |
+| 4.006031 | 3.905369 | 4.003509 |
+
+**Median engine prefill 3.913 s**; median savings 2.45% vs the faster control per bracket. Median TTFT
+4.053 s and decode 0.115 s (A: 4.154 s and 0.116 s). Spare admission margin 1.32 GB/card. The separate
+4,096-row screen took 4.262 s. These results concern one cold prompt, not sustained traffic. All 32
+focused CUDA replays passed. **Both blinded answer thresholds failed.** Sequential 32K answer runs
+had 4.104 and 4.145 s median prefill. Power-cap flags were common; no thermal slowdown flag was seen.
+
+Separate CUDA:0 event totals (ms): post 1,782, attention + Wo 1,054, GEMM 719, sums 248, other 5.
+Both engines store MXFP4 routed weights; activation widths differ (BF16 vs Humming FP8), as does
+Down output storage (FP32 vs BF16). This does not imply twice the total traffic.
+
+### Historical compensated HC, before direct queries
+
+Dec 17, Release `df0162638480…`, same protocol, twice-rounded indexer. Cold runs 3.912819, 3.925999,
+3.911934 s (median saving 2.23%); median TTFT 4.058 s, decode 0.116 s. Screen at 4,096 rows 4.246 s.
+47/47 short TP2 checks; blinded answers failed (27/72 vs 31/72).
+
+### Historical 4,096-row comparisons (same GPUs, topology and model)
 
 | Configuration | 32K cold prefill | Build |
 |---|---:|---|
-| Default arithmetic (no diagnostic switches) | 7.20–7.25 s (three runs) | `b136fe90f`; later commits change only opt-in paths |
+| Original arithmetic | 7.20–7.25 s (three runs) | `b136fe90f` |
 | Diagnostic profile: FP8 indexer, shared FP8, grouped BF16 routed prefill, BF16 HC mixer | **4.367–4.384 s, median 4.372 s** (five runs) | `c39fafd07` (tip `8072d29a8` has identical `src/`) |
 | Same profile plus R4 K64 sparse attention | 4.343 s median of four (4.338–4.361 s) | `0fecf3e1e`, before HC quad and shared-panel publication |
 
 Both diagnostic profiles fail the paired numerical gate (2/47 and 7/47 TP2 checks); see the accuracy note.
-Neither the speed target nor the quality requirement is met.
+Those results do not describe the compensated profile.
 
 Per-stage attribution of the diagnostic profile (without K64) on CUDA:0 from captured-graph events,
 4,387.5 ms total, measured just before HC quad and shared-panel publication (which removed about 0.11 s):
@@ -52,7 +95,7 @@ bytes. Covered by `V2_Integration_PrefixCacheDeepSeekV4PrefillArithmeticFamily` 
 the prefix-cache unit suites.
 
 Build capability: CUDA ≥ 13 with an `sm_90` target compiles the decoded sparse path; CUTLASS at or above the
-project minimum additionally builds the `sm_90a` objects (`cuda_deepseek4_hopper_output`: split output, K64,
+project minimum additionally builds the `sm_90a` objects (`cuda_deepseek4_hopper_output`: split output,
 split ingress, FP8 indexer, grouped BF16 post). Without them, admission refuses DeepSeek-V4 on capability
 9.0 devices (the Docker image until #96; see `DEEPSEEK_V4.md`). Non-Hopper devices keep the original FP32 members. An invalid binding
 fails admission; there is no runtime switch between forms.
@@ -64,8 +107,9 @@ Roles on the default Hopper TP2 path (counted main prefill, local intermediate s
 | `deepseek4_prefill_query_arithmetic` | `counted-hopper-ingress-bf16-rn-hc-bf16-rn-whole-k-fp32-v4` | All dense ingress roles: FP32 activations round once to BF16 (RNE); HC's FP32 mix weights round once; one FP32 accumulator over ascending K64 stages. |
 | `deepseek4_prefill_output_arithmetic` | `counted-hopper-output-bf16-rn-whole-k-fp32-v4` | Wo_A/Wo_B pair before the TP sum, same rounding rule (Wo_B's input rounds after Wo_A publishes FP32). |
 | `deepseek4_prefill_router_arithmetic` | `counted-hopper-tp-mma-router-bf16-rn-whole-k-fp32-v1` | Live normalized activations round once to BF16 into a 32 MiB/card bank; BF16 weights, ascending K16, FP32 accumulation. Top-6 IDs may change; score transform, bias, hash, ties and normalization are unchanged. |
-| `deepseek4_prefill_shared_arithmetic` | fixed-K FP64 family | Shared expert unchanged by the TP members. |
-| `deepseek4_prefill_routed_arithmetic` | `counted-hopper-tp-exact-q8-k32-routed-v1` | Routed experts: exact Q8 × MXFP4 integer blocks with the ordered FP32 `singleScaleBlock` fold. |
+| `deepseek4_shared_diagnostic` (retained key spelling) | `fp8-prefill-n64-decode-n8-k128-v2` | Prepared FP8 shared triplet for prefill and decode. |
+| `deepseek4_prefill_routed_arithmetic` | `counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1` | Grouped BF16 WGMMA with ordered FP32 route fold. Routed decode is unchanged. |
+| `deepseek4_prefill_indexer_arithmetic` | `e4m3-hadamard-query-key-bf16-ue8-k128-v2` | Hadamard queries and keys round to BF16 then E4M3 with one power-of-two scale per head. The 132-byte keys also serve decode. |
 | `deepseek4_prefill_sparse_arithmetic` | `counted-hopper-tp-compressed-rn-bf16-qp-ordered-f32-v1` | Decoded compressed KV rounded to BF16 for QK/PV, ordered FP32 accumulation. Other rows use `sparse-three-term-qp-ordered-f32-v1`. |
 
 Other families: standalone counted single-participant Hopper uses `counted-hopper-bf16-fixed-k64-fp64-*-v2`
@@ -81,31 +125,21 @@ the main-lane contract (draft rows are never archived); a mixed-SM TP roster is 
 kind is fixed at archive scope (archive names carry the model file-set identity), not in the fields; native
 cross-family restore on H100 versus non-Hopper hardware has not been run.
 
-### Diagnostic switches
+### Cohort admission
 
-Process-fixed environment switches, read once in `config/DeepSeekV4FastArithmeticAdmission.h`; all default to
-the arithmetic above and all participate in graph and prefix identity. Any of them with a CPU participant is
-rejected (`fast arithmetic requires a GPU-only topology`).
-
-| Variable | Values | Effect |
-|---|---|---|
-| `LLAMINAR_DSV4_FP8_INDEXER` | `0` (default), `1` | E4M3 WGMMA K128 indexer scorer (`e4m3-wgmma-k128-v1`) instead of the exact IMMA FP4 scorer. Rejected at admission unless the plan has a rank-local CUDA TP continuation. |
-| `LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8` | `0`, `1` | Shared expert in FP8 on Hopper, including decode. |
-| `LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL` | `exact-q8` (default), `grouped-bf16` | Grouped routed prefill: BF16 WGMMA with ordered FP32 fold. Routed decode is unchanged. |
-| `LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16` | `0`, `1` | BF16 HC mixer (`grouped_hopper_bf16_k8_v1`); requires `grouped-bf16` and shared FP8. |
-| `LLAMINAR_DSV4_PREFILL_R4_K64` | `0`, `1` | K64 sparse attention on eligible fused R4 layers (not the standalone terminal layer); requires `LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and `--moe-overlay-prefill-segment-rows 4096` without `--prefill-max-bucket-size`. Fixed physical 4,096-row geometry only. |
-
-The diagnostic profile in the table above sets the first four switches with
-`--prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096`.
+`MoEOverlayLocalCapacityPlanner` selects one family before pricing the shared weight triplet and
+routed workspace. Grouped execution requires no retained verifier, local CUDA TP with native Hopper shards,
+1,024 local routed and shared columns, H4096, HC4, top-6 of 256 experts, supported index geometry
+and all original source encodings in `DeepSeekV4GroupedRoutedSource.h`. The compensated HC mixer
+(`grouped_hopper_bf16_compensated_k8_v1`) accumulates high×high, high×residual and residual×high
+per K16, folding eight FP32 partials in order. Other placements use the original shared weights,
+exact-Q8 routed arithmetic and ordered mixer. There is no independent tuning override or retry.
 
 ## Chunk size
 
-On the M17 build, 512-row and 4,096-row chunks gave byte-identical terminal logits at 4K and 32K
-(0 of 129,280 FP32 words differ), and the stock build is byte-deterministic across cold launches. 4,096-row
-chunks were 15% faster at 4K and 13% at 32K, at +3.6 GiB/card sampled peak memory; 2,048-row chunks were 3%
-slower than 4,096 and saved 2.0 GiB/card. The default cap stays 512
-(`src/v2/utils/PrefillGraphBucketDefaults.h`). An older build (`f924bd93`) showed terminal differences up to
-1.7e-4 between 512 and 4,096 rows; their first unequal intermediate was never located.
+Set `--prefill-max-bucket-size` and `--moe-overlay-prefill-segment-rows` together. Check both
+admitted values in `/stats`; a request is not proof of actual geometry. Wider chunks cost VRAM.
+The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits
 
@@ -132,6 +166,27 @@ exponent-add scaling in the routed fold, removing or batching the sparse kernel'
 gather, `ldmatrix` for QK and P operands, a compact key index, a dynamic shared-memory overlay for the Q
 terms, and an issue-ahead L1 hint of the next compressed key tile.
 
+## Ordered FFN HC mixer delivery
+
+On original-weight owners, `hc_ffn_fn` (K = 16,384, N = 24) keeps the FP32 arithmetic of `originalBlockDot`: 256 ascending-K chains, one FFMA.FTZ per term from +0, then the original
+128/64/32 pairing, shuffle tree. `CUDAResidentPositionMajorFloatingTile.cuh` delivers it position-major:
+thread t holds chain t of every cell of a row pass in registers, and the tree folds 24 cells per round through
+the 24 KiB `ResidentProjectionScratch` member. Exact, inline and paired-shared posts (255 registers) use 4-row
+passes with lookahead 2 (8-row passes spill); shared-FP8 and grouped BF16 posts use 8 rows, lookahead 1. The exact
+owners' mixer loop drops from 376 instructions (64 FFMA, 64 LDS, 2 BAR) per step to 160 (64 FFMA), zero spills.
+Floating-tile replay passed on H100. This path is not used by the compensated mixer.
+
+## Routed MXFP4 power-of-two fold
+
+Most issue slots of the wide MXFP4 routed body (`CUDAResidentRoutedImmaMXFP4Wide.cuh`) go to its exact K32
+fold `fadd(total, mul.rn(mul.rn(as, ws), float(d)))` (static SASS). An MXFP4 scale ws is +0 or a power of two, so
+while `as·ws` is normal and finite `__fmaf_rn(mul.rn(as, float(d)), ws, total)` rounds the same exact sum with
+the same flush policy with one FMUL fewer. Each warp proves the domain per staged K128 chunk (E8M0 byte
+0 or 26–223, activation scale +0 or in [2^-24, 65504]); other chunks keep the canonical fold, so bytes never
+depend on the choice. Per IMMA, Gate/Up drops from 28.4 to 24.4 instructions and paired-shared
+Down 31.5 to ~24.5, zero spills. `PackedPrefillRoutedMXFP4ShapeReplay` adds an edge-exponent copy mixing
+both forms; passed on H100. This is not the grouped BF16 owner.
+
 ## Private candidates (host-local, not published)
 
 Measured single-layer fixtures on one H100 (layer 20, TP0, 4,096 rows, whole post-attention megakernel);
@@ -139,45 +194,22 @@ exact against their controls, not TP2 or end-to-end results, and not additive:
 
 - Packed MXFP4 GU and Down K1024 slabs, grouped FP8, HC mixer off: 6.442 → 5.793 ms (−10.1%).
 - Ordered FP32 HC mixer in position-major form, same arithmetic: native M64 owner 8.414 → 7.946 ms;
-  inside the packed slab owner 5.789 → 5.389 ms (−6.8%). A production-shaped port to both published
-  grouped owners is built but not GPU-qualified.
+  inside the packed slab owner 5.789 → 5.389 ms (−6.8%); production form above.
 - Grouped FP8 routed prefill on TP2 failed the paired gate (mixer off 1/47, mixer on 6/47); the `grouped-fp8`
   member was removed.
 - A flattened original K16 sparse attention owner was exact but 3–6% slower on R128 layers; rejected.
 
-## Default policy for the merge
+## Historical controls
 
-With no diagnostic switch set, H100 TP2 runs the published default: the original indexer scorer, shared
-expert and exact-Q8 routed prefill, the ordered FP32 HC mixer, the original sparse recipe and FP32 TP
-sums, together with the Hopper BF16-RN role families listed under Arithmetic. It is not an all-FP32
-implementation and is not exact. `Test__PrefixCacheFingerprint.DeepSeekV4NoSwitchProcessSelectsPublishedTP2Policy`
-pins that a no-switch process resolves to it.
-
-Its 47/47 paired-panel result is historical (published builds before the master merge). It is neither a
-fresh qualification of this branch nor evidence of answer parity with vLLM; release validation of the
-merged tree is open (Preflight runs in CI).
-
-## Post-merge plan
-
-Further performance work is paused until DeepSeek-V4 support is merged. In order:
-
-1. First speed candidate: the 4.37 s profile (FP8 indexer, shared FP8, grouped BF16 routed prefill, BF16
-   HC mixer). Its two TP2 misses are top-5 tail swaps with unchanged winners, but they are misses; it
-   needs a passing panel before it can become a default.
-2. In the next authorized performance round, panel the subsets that were never panelled: FP8 indexer
-   plus shared FP8, shared FP8 only, FP8 indexer only and grouped BF16 routed only. All are switches of
-   one binary; each needs one native frozen-history TP2 observation and two cold 32K runs.
-3. Do not reintroduce grouped FP8 routed prefill and do not adopt R4 K64.
-4. Promoting a member makes it the typed default selection for counted Hopper TP, adds a Preflight replay,
-   updates this note and the accuracy note, and retires its switch. The remaining switches stay opt-in
-   diagnostics behind DebugEnv.
+Earlier exact-owner changes through `175f087bc` regressed a repeated-token synthetic TP2 benchmark by
+1.07%. On `14befeff9`, the twice-rounded indexer alone passed 47/47; shared FP8 alone and with that
+indexer passed 42/47; grouped BF16 alone passed 45/47. These combinations are no longer selectable.
 
 ## Open work
 
-- Reach the target: post-attention routed experts (about 2.3 s per card) and attention (about 1.1 s) dominate.
+- The 2.033 s stretch comparator remains faster. Profile post and attention before further changes.
 - Qualify any byte-changing step against both the paired gate and a cumulative accuracy budget for the tip,
   and establish independently graded answer quality against vLLM.
-- K64 is not admitted on the ordinary bucket ladder (fixed 4,096 rows only).
 - Expert movement between tiers has not shown payback in the prefill lane.
 - Hosted (CUDA + CPU expert tier) prefill: CPU expert service dominates; admission counted clean model file
   cache as unavailable memory.

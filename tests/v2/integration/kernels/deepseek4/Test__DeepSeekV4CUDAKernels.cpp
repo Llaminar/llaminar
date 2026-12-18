@@ -51,12 +51,16 @@
 #include <tuple>
 #include <vector>
 
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+
 using namespace llaminar2::deepseek4;
 
 namespace llaminar2::test
 {
     struct QuantizedVerifierFormatCase;
-    cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream);
+    cudaError_t recordDeepSeekV4IndexKeyCut(const float *, unsigned, std::uint8_t *, cudaStream_t);
+    cudaError_t recordDeepSeekV4IndexQueryProjectionCut(const deepseek4::HeadNormRopeArgs &a, cudaStream_t stream,
+        deepseek4::IndexerArithmetic mode = deepseek4::IndexerArithmetic::Exact);
 }
 
 namespace
@@ -98,12 +102,9 @@ protected:
     void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles);
 
     /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
-    struct RoutedMXFP4Shape { int hidden, intermediate; };
+    /** @brief Routed MXFP4 replay shape; edgeExponents forces E8M0 bytes outside the exact power-of-two fold domain. */
+    struct RoutedMXFP4Shape { int hidden, intermediate; bool edgeExponents = false; };
 
-#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && CUDART_VERSION >= 13000
-    void replayGroupedRoutedSmallShape(CountedRoutedArithmetic routed,
-        PrefillHCMixerArithmetic mixer, bool sharedFP8);
-#endif
 
     enum class IndexerReplayGeometry { DeepGrid, Shape };
     void replayPartitionedIndexer(int context, int capacity, int deepRows, int idxWidth, int idxHeads,
@@ -217,30 +218,55 @@ TEST_F(DeepSeekV4CUDAKernels, CountedIndexQueryProjectionCutReplay)
         values[7 * width] = qat::floatOf(0xff800000u);
         values[8 * width] = qat::floatOf(0x7fc00100u);
         DeviceBuffer<float> ref(input.size()), candidate(input.size());
+        for (const auto mode : {IndexerArithmetic::Exact, IndexerArithmetic::HopperDirectQuery})
         for (const int rotary : {0, 2, width / 2 + 2, width})
         {
-            SCOPED_TRACE(::testing::Message() << "width=" << width << " rope=" << rotary);
+            const bool direct = mode == IndexerArithmetic::HopperDirectQuery;
+            if (direct && width != 128) continue;
+            SCOPED_TRACE(::testing::Message() << "width=" << width << " rope=" << rotary << " direct=" << direct);
             const auto rope = rotary ? RopePolicy::make(rotary, 10000.0f, 4096, 8.0f, 32.0f, 1.0f) :
                 RopePolicy{.ropeDim = 0};
             HeadNormRopeArgs a{{rows, nullptr}, heads, width, false, 1.e-6f, nullptr, rope, rotary == width,
-                              ActivationQuant::HadamardFP4, positions.data, candidate.data + 1};
+                              direct ? ActivationQuant::HadamardE4M3 : ActivationQuant::HadamardFP4,
+                              positions.data, candidate.data + 1};
+            DeviceBuffer<std::uint8_t> keys(8 + rows * heads * kHopperIndexerFormat.entryBytes());
             int device = -1;
             CUDA_OK(cudaGetDevice(&device));
             llaminar2::CUDAGraphCapture graph(stream_, device);
             ASSERT_TRUE(graph.beginCapture());
-            CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_));
+            CUDA_OK(llaminar2::test::recordDeepSeekV4IndexQueryProjectionCut(a, stream_, mode));
+            if (direct) CUDA_OK(llaminar2::test::recordDeepSeekV4IndexKeyCut(a.data, rows * heads, keys.data + 4, stream_));
             ASSERT_TRUE(graph.endCapture());
             ASSERT_TRUE(graph.instantiate());
             auto original = a;
             original.data = ref.data + 1;
+            if (direct)
+            {
+                // Independent direct-query reference: original CTA RoPE, then
+                // host Sylvester butterflies, without the FP4 projection cut.
+                original.quant = ActivationQuant::None;
+                std::fill_n(values + 3 * width, 6 * width, 0.125f); // finite head contract
+            }
             for (float guard : {-913.125f, 2039.5f})
             {
                 input.front() = input.back() = guard;
                 upload(ref, input);
                 upload(candidate, input);
+                std::vector<std::uint8_t> packed(keys.count, guard < 0.f ? 0x59 : 0xba);
+                if (direct) upload(keys, packed);
                 gpu_->headNormRope(original, stream_);
                 ASSERT_TRUE(graph.launch());
-                const auto expected = download(ref);
+                auto expected = download(ref);
+                if (direct)
+                {
+                    for (int h = 0; h < rows * heads; ++h)
+                    {
+                        auto *head = expected.data() + 1 + h * width;
+                        qat::hadamard(head, width);
+                        qat::packIndexerKey(kHopperIndexerFormat, head, packed.data() + 4 + h * 132);
+                    }
+                    ASSERT_EQ(download(keys), packed);
+                }
                 const auto actual = download(candidate);
                 ASSERT_EQ(qat::bitsOf(actual.front()), qat::bitsOf(guard));
                 ASSERT_EQ(qat::bitsOf(actual.back()), qat::bitsOf(guard));
@@ -728,7 +754,8 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
     DeviceBuffer<std::int32_t> pos(1);
     for (const auto g : {CompressorGeometry{4, 512, 16, CompressedStream::Attention, 64},
                          CompressorGeometry{128, 512, 16, CompressedStream::Attention, 64},
-                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0}})
+                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0},
+                         CompressorGeometry{4, 128, 16, CompressedStream::Indexer, 0, IndexerStorage::HopperE4M3}})
     {
         SCOPED_TRACE(g.ratio);
         SCOPED_TRACE(static_cast<int>(g.stream));
@@ -816,6 +843,14 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
                 initial = actual;
             }
         }
+        if (g.indexerStorage == IndexerStorage::HopperE4M3)
+        {
+            auto foreign = pooling;
+            foreign.geometry.headDim = 64;
+            EXPECT_THROW(gpu_->compressorPool(foreign, stream_), std::invalid_argument);
+            EXPECT_THROW(gpu_->compressorCommitSingleRow(foreign, stateKV.data + 1, stateScore.data + 1, stream_),
+                std::invalid_argument);
+        }
         EXPECT_THROW(gpu_->compressorCommitSingleRow(pooling, stateScore.data + 1, stateKV.data + 1, stream_),
             std::invalid_argument);
     }
@@ -835,7 +870,6 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 #include "DeepSeekV4PartitionedIndexerReplay.inc"
 #include "DeepSeekV4CountedSparseTileReplay.inc"
 #include "DeepSeekV4PrefillDecodedKVReplay.inc"
-#include "DeepSeekV4PrefillK64Replay.inc"
 #include "DeepSeekV4CountedImageAttentionReplay.inc"
 #include "DeepSeekV4PrefillOutputSplitReplay.inc"
 #include "DeepSeekV4PrefillIngressSplitReplay.inc"

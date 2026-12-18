@@ -56,7 +56,8 @@ void runCUDADeepSeekV4VerifierCompressor(const DeepSeekV4CUDAVerifierCompressor 
             "verifier compressor original geometry");
     require(g.stream == CompressedStream::Attention
                 ? PackedKVEntryFormat{g.headDim, g.ropeDim}.valid() && g.ropeDim == a.rope.ropeDim
-                : g.stream == CompressedStream::Indexer && g.ratio == 4 && PackedIndexerKeyFormat{g.headDim}.valid(),
+                : g.stream == CompressedStream::Indexer && g.ratio == 4 && g.indexerStorage == IndexerStorage::MXFP4 &&
+                  PackedIndexerKeyFormat{g.headDim}.valid(),
             "verifier compressor packed record format");
     require(a.originalFrontier && a.kv && a.score && a.ape && a.stateKV && a.stateScore && a.gain &&
             (a.pool || a.contextLimit < g.ratio) && a.kv != a.score && a.stateKV != a.score &&

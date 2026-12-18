@@ -6,6 +6,7 @@
 
 #include "backends/DeviceId.h"
 #include "kernels/common/DeviceRowRange.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include <cstdint>
 #include <memory>
 
@@ -27,7 +28,9 @@ namespace llaminar2::deepseek4::cuda
     public:
         enum class WoCut : std::uint8_t { ProjectionNode, FusedSparse };
         DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected,
-            WoCut wo = WoCut::ProjectionNode);
+            WoCut wo = WoCut::ProjectionNode, CountedRoutedArithmetic family = kDefaultCountedRoutedArithmetic);
+        /** @return The single query arithmetic shared by ingress and attention. */
+        [[nodiscard]] IndexerArithmetic indexerArithmetic() const noexcept;
         ~DenseTPPrefillGridControl();
         DenseTPPrefillGridControl(const DenseTPPrefillGridControl &) = delete;
         DenseTPPrefillGridControl &operator=(const DenseTPPrefillGridControl &) = delete;

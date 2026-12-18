@@ -8,7 +8,7 @@
  * cooperative score/shortlist program to reuse the original score scratch.
  */
 #pragma once
-#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 
 #include "kernels/common/DeviceRowRange.h"
@@ -53,7 +53,7 @@ namespace llaminar2::deepseek4::cuda
         std::optional<NativeDecodedKVBinding> decoded;
         std::shared_ptr<const split_output::FusedWoOutputCut> fusedWo; ///< Exact additional original obligations; never inferred from scratch shape.
         int admittedContext = 0; ///< Exact model context bound for fixed CSA scratch admission.
-        CountedSparseRecipe sparseRecipe = CountedSparseRecipe::Original; ///< Immutable counted fused attention member.
+        IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Same immutable recipe as ingress.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread };

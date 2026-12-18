@@ -18,10 +18,9 @@
 
 #include "execution/moe/MoERuntimeTable.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
-#include "DeepSeekV4PrefillK64Layout.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "models/deepseek4/DeepSeekV4GroupedRoutedSource.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 
 using namespace llaminar2;
@@ -1448,7 +1447,15 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4IndexerCaptureArithmeticDropAliases
     constexpr std::uint64_t original = 14695981039346656037ull;
     const auto exact = mixIndexerCaptureArithmetic(original, IndexerArithmetic::Exact);
     EXPECT_EQ(exact, original);
-    EXPECT_NE(exact, mixIndexerCaptureArithmetic(original, IndexerArithmetic::HopperE4M3));
+    constexpr auto legacy = (original ^ 0x494e445850380001ull) * 1099511628211ull;
+    EXPECT_NE(exact, legacy);
+    const auto direct = mixIndexerCaptureArithmetic(original, IndexerArithmetic::HopperDirectQuery);
+    EXPECT_NE(exact, direct);
+    EXPECT_NE(legacy, direct);
+    EXPECT_NE((original ^ 0x494e445850380002ull) * 1099511628211ull, direct);
+    EXPECT_EQ(prefillIndexerArithmetic(CountedRoutedArithmetic::ExactQ8), IndexerArithmetic::Exact);
+    EXPECT_EQ(prefillIndexerArithmetic(CountedRoutedArithmetic::GroupedBF16), IndexerArithmetic::HopperDirectQuery);
+    EXPECT_THROW(mixIndexerCaptureArithmetic(original, static_cast<IndexerArithmetic>(99)), std::invalid_argument);
 }
 
 TEST(Test__PrefixCacheFingerprint, DeepSeekV4IndexerArithmeticDropAliasesExactPrefix)
@@ -1456,108 +1463,21 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4IndexerArithmeticDropAliasesExactPr
     using namespace llaminar2::deepseek4;
     std::vector<PrefixFingerprintField> exact, fp8;
     appendIndexerArithmeticFingerprint(exact, IndexerArithmetic::Exact);
-    appendIndexerArithmeticFingerprint(fp8, IndexerArithmetic::HopperE4M3);
+    fp8.push_back({"deepseek4_prefill_indexer_arithmetic", "e4m3-wgmma-k128-v1"}); // retired prefix
     ASSERT_TRUE(exact.empty());
     ASSERT_EQ(fp8.size(), 1u);
     const auto key = [](const auto &fields) { return hashPrefixFingerprintFields("runtime", fields); };
     EXPECT_NE(key(exact), key(fp8));
+    std::vector<PrefixFingerprintField> direct;
+    appendIndexerArithmeticFingerprint(direct, IndexerArithmetic::HopperDirectQuery);
+    ASSERT_EQ(direct.size(), 1u);
+    EXPECT_NE(key(direct), key(exact));
+    EXPECT_NE(key(direct), key(fp8));
+    fp8 = {{"deepseek4_prefill_indexer_arithmetic", "e4m3-direct-query-k128-v1"}};
+    EXPECT_NE(key(direct), key(fp8));
+    EXPECT_THROW(appendIndexerArithmeticFingerprint(direct, static_cast<IndexerArithmetic>(99)), std::invalid_argument);
     fp8.clear();
     EXPECT_EQ(key(exact), key(fp8));
-}
-
-TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillR4K64RejectsDroppedCaptureAndPrefixIdentity)
-{
-    using namespace llaminar2::deepseek4;
-    constexpr auto original=CountedSparseRecipe::Original, fast=CountedSparseRecipe::HopperR4K64;
-    constexpr auto seed=14695981039346656037ull;
-    EXPECT_EQ(countedSparseRecipe(fast,true,4),fast);
-    EXPECT_EQ(countedSparseRecipe(fast,true,128),original);
-    EXPECT_EQ(countedSparseRecipe(fast,false,4),original);
-    EXPECT_EQ(mixCountedSparseRecipeCapture(seed,original),seed);
-    EXPECT_NE(mixCountedSparseRecipeCapture(seed,fast),seed);
-
-    std::vector<PrefixFingerprintField> exact, optedIn;
-    const auto ratio=[](int layer) { return layer == 4 ? 128 : 4; };
-    const auto selected=countedSparseLayerRecipes(fast,3,4,ratio);
-    ASSERT_EQ(selected,(std::vector{fast,original,fast,original}));
-    appendCountedSparseLayerRecipes(exact,3,countedSparseLayerRecipes(original,3,4,ratio));
-    appendCountedSparseLayerRecipes(optedIn,3,selected);
-    auto missing=selected;
-    missing[2]=original;
-    std::vector<PrefixFingerprintField> missingLayer;
-    appendCountedSparseLayerRecipes(missingLayer,3,missing);
-    ASSERT_TRUE(exact.empty());
-    ASSERT_EQ(optedIn.size(),1u);
-    const auto key=[](const auto &fields) { return hashPrefixFingerprintFields("runtime",fields); };
-    EXPECT_NE(key(optedIn),key(exact));
-    EXPECT_NE(key(optedIn),key(missingLayer));
-    auto dropped=optedIn;
-    dropped.pop_back();
-    EXPECT_EQ(key(dropped),key(exact));
-
-    EXPECT_TRUE(r4K64Geometry(4096,32,512,64,128,512,4,4096));
-    EXPECT_FALSE(r4K64Geometry(2048,32,512,64,128,512,4,4096));
-    EXPECT_EQ(r4K64Grid(4096,132),132u);
-    EXPECT_EQ(r4K64Grid(17,132),17u);
-    EXPECT_EQ(r4K64Grid(0,132),0u);
-    const auto capacity=std::size_t(132)*kR4K64TailFloatsPerCTA*sizeof(float);
-    EXPECT_TRUE(r4K64TailFits(132,capacity));
-    EXPECT_FALSE(r4K64TailFits(132,capacity-1));
-}
-
-TEST(Test__PrefixCacheFingerprint, DeepSeekV4K64LayoutLadderAndLiveLoanRetirement)
-{
-    using llaminar2::deepseek4::PrefillK64Layout;
-    for (const unsigned rows : {64u,128u,256u,512u,1024u,1536u,2560u,4096u})
-    {
-        SCOPED_TRACE(rows);
-        const auto layout = PrefillK64Layout::quote(rows,1024,std::size_t(rows)*32768,132);
-        EXPECT_EQ(layout.ctaLimit(), std::min(rows/2u,132u));
-        EXPECT_EQ(layout.stripe().operandWord(16,8,0), std::size_t(rows+16)*4096);
-        for (const unsigned live : {rows,17u,0u,17u,rows})
-        {
-            const auto grid = std::min(live,layout.ctaLimit());
-            EXPECT_EQ(layout.liveCTAs(live),grid);
-            EXPECT_THROW((void)layout.tailOffset(live,grid),std::out_of_range);
-            if (grid)
-            {
-                EXPECT_EQ(layout.tailOffset(live,grid-1),std::size_t(grid-1)*32768);
-                EXPECT_LE(layout.tailOffset(live,grid-1)+32768,layout.resultBytes());
-            }
-        }
-        EXPECT_THROW((void)layout.liveCTAs(rows+1),std::invalid_argument);
-    }
-    const auto ragged = PrefillK64Layout::quote(65,1024,128u*32768,132);
-    EXPECT_EQ(ragged.stripe().rowsPerGroup(),128u);
-    EXPECT_EQ(ragged.ctaLimit(),32u); // BF16 padding does not enlarge the FP32 loan.
-}
-
-TEST(Test__PrefixCacheFingerprint, DeepSeekV4K64LayoutRejectsBadOwners)
-{
-    using llaminar2::deepseek4::PrefillK64Layout;
-    using Range = PrefillK64Layout::ByteRange;
-    constexpr std::size_t stripeBytes = 64u*32768, resultBytes = 64u*16384;
-    constexpr Range stripe{0x100000,stripeBytes}, result{0x300000,resultBytes};
-    constexpr Range live[]{ {0x400000,128}, {0,0} };
-    const auto layout = PrefillK64Layout::quote(64,1024,stripeBytes,132);
-    EXPECT_NO_THROW(layout.requireBinding(stripe,result,live));
-    EXPECT_THROW(layout.requireBinding(stripe,{result.base,result.bytes-1},live),std::invalid_argument);
-    EXPECT_THROW(layout.requireBinding(stripe,{result.base+4,result.bytes},live),std::invalid_argument);
-    EXPECT_THROW(layout.requireBinding(stripe,{stripe.base+256,result.bytes},live),std::invalid_argument);
-    constexpr Range alias[]{ {result.base+result.bytes-1,2} };
-    EXPECT_THROW(layout.requireBinding(stripe,result,alias),std::invalid_argument);
-    constexpr Range stripeAlias[]{ {stripe.base+stripe.bytes-1,2} };
-    EXPECT_THROW(layout.requireBinding(stripe,result,stripeAlias),std::invalid_argument);
-    constexpr Range wrapped[]{ {std::numeric_limits<std::uintptr_t>::max()-15,32} };
-    EXPECT_THROW(layout.requireBinding(stripe,result,wrapped),std::invalid_argument);
-    EXPECT_THROW((void)PrefillK64Layout::quote(64,1024,stripeBytes-1,132),std::invalid_argument);
-    EXPECT_THROW((void)PrefillK64Layout::quote(1,1, stripeBytes,132),std::invalid_argument);
-    EXPECT_THROW((void)PrefillK64Layout::quote(0,1024,stripeBytes,132),std::invalid_argument);
-    EXPECT_THROW(layout.requireBinding({stripe.base+16,stripe.bytes},result,live),std::invalid_argument);
-    EXPECT_THROW((void)PrefillK64Layout::quote(std::numeric_limits<unsigned>::max(),1024,
-        std::numeric_limits<std::size_t>::max(),132),std::invalid_argument);
-    EXPECT_THROW((void)PrefillK64Layout::quote(std::numeric_limits<unsigned>::max()-63u,
-        std::numeric_limits<unsigned>::max(),std::numeric_limits<std::size_t>::max(),132),std::invalid_argument);
 }
 
 TEST(Test__PrefixCacheFingerprint, DeepSeekV4HCMixerArithmeticDropAliasesExactIdentities)
@@ -1566,13 +1486,22 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4HCMixerArithmeticDropAliasesExactId
     using Arithmetic = PrefillHCMixerArithmetic;
     constexpr std::uint64_t original = 14695981039346656037ull;
     EXPECT_EQ(mixPrefillHCMixerIdentity(original, Arithmetic::OrderedFP32), original);
-    EXPECT_NE(mixPrefillHCMixerIdentity(original, Arithmetic::HopperBF16), original);
-    std::vector<PrefixFingerprintField> exact, fast;
+    std::vector<PrefixFingerprintField> exact;
     appendDeepSeekV4HCMixerFingerprintField(exact, Arithmetic::OrderedFP32);
-    appendDeepSeekV4HCMixerFingerprintField(fast, Arithmetic::HopperBF16);
     ASSERT_TRUE(exact.empty());
-    ASSERT_EQ(fast.size(), 1u);
-    EXPECT_NE(hashPrefixFingerprintFields("runtime", exact), hashPrefixFingerprintFields("runtime", fast));
+    EXPECT_EQ(prefillHCMixerArithmetic(CountedRoutedArithmetic::GroupedBF16), Arithmetic::HopperCompensatedBF16);
+    EXPECT_EQ(prefillHCMixerArithmetic(CountedRoutedArithmetic::ExactQ8), Arithmetic::OrderedFP32);
+    EXPECT_NE(prefillHCMixerFingerprintValue(Arithmetic::HopperCompensatedBF16), "grouped_hopper_bf16_k8_v1");
+    std::vector<PrefixFingerprintField> compensated;
+    appendDeepSeekV4HCMixerFingerprintField(compensated, Arithmetic::HopperCompensatedBF16);
+    ASSERT_EQ(compensated.size(), 1u);
+    const auto capture = mixPrefillHCMixerIdentity(original, Arithmetic::HopperCompensatedBF16);
+    EXPECT_NE(capture, original);
+    EXPECT_NE(capture, (original ^ 0x48434d4958424631ull) * 1099511628211ull);
+    const auto prefix = hashPrefixFingerprintFields("runtime", compensated);
+    EXPECT_NE(prefix, hashPrefixFingerprintFields("runtime", exact));
+    EXPECT_THROW((void)mixPrefillHCMixerIdentity(original, static_cast<Arithmetic>(255)), std::invalid_argument);
+    EXPECT_THROW((void)prefillHCMixerFingerprintValue(static_cast<Arithmetic>(255)), std::invalid_argument);
     EXPECT_TRUE(admitsPrefillHCMixer(true, 9, 0, 16384, 24, true, true));
     EXPECT_FALSE(admitsPrefillHCMixer(false, 9, 0, 16384, 24, true, true));
     EXPECT_FALSE(admitsPrefillHCMixer(true, 9, 0, 16384, 24, true, false));
@@ -1721,48 +1650,51 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillArithmeticDoesNotTouchOtherF
         return field.name.rfind("deepseek4_prefill_", 0) == 0; }), 0);
 }
 
-/**
- * @test The published DeepSeek-V4 TP2 policy is what a process with no
- * diagnostic switch resolves. Every opt-in resolves to its default member,
- * admission accepts any topology, and a counted Hopper TP2 roster keys no
- * diagnostic field: original indexer scorer, original shared expert, exact-Q8
- * routed prefill, ordered FP32 HC mixer and the original sparse recipe. The
- * Hopper BF16-RN role families stay as pinned by the M15 cases above.
- * Fails if a switch default changes or the CTest environment sets one.
- */
-TEST(Test__PrefixCacheFingerprint, DeepSeekV4NoSwitchProcessSelectsPublishedTP2Policy)
+/** @test A single incompatible role excludes the whole grouped model before workspace pricing. */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillGroupedModelRequiresEveryRole)
+{
+    using M = DeepSeekV4MemoryGeometry;
+    constexpr M flash{.hidden = 4096, .hc = 4, .index_heads = 64, .index_head_dim = 128,
+        .index_topk = 512, .experts = 256, .experts_used = 6, .csa_layers = 21};
+    EXPECT_TRUE(deepseek4::groupedRoutedModelGeometry(flash));
+    for (auto member : {&M::hidden, &M::hc, &M::index_heads, &M::index_head_dim, &M::index_topk,
+                        &M::experts, &M::experts_used})
+    {
+        auto incompatible = flash;
+        incompatible.*member /= 2;
+        EXPECT_FALSE(deepseek4::groupedRoutedModelGeometry(incompatible));
+    }
+    auto noIndexer = flash;
+    noIndexer.csa_layers = noIndexer.index_heads = noIndexer.index_head_dim = noIndexer.index_topk = 0;
+    EXPECT_TRUE(deepseek4::groupedRoutedModelGeometry(noIndexer));
+}
+
+/** @test Once admitted, the grouped family cannot be silently reinterpreted on a foreign owner. */
+TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillCohortSealsDirectQueryAndSharedWeights)
 {
     using namespace deepseek4;
-    const auto &env = debugEnv().deepseek4;
-    EXPECT_EQ(env.fp8_indexer, "0");
-    EXPECT_EQ(env.shared_fp8, "0");
-    EXPECT_EQ(env.routed_prefill, "exact-q8");
-    EXPECT_EQ(env.hc_mixer_bf16, "0");
-    EXPECT_EQ(env.r4_k64, "0");
-
-    EXPECT_EQ(prefillIndexerArithmetic(), IndexerArithmetic::Exact);
-    EXPECT_FALSE(sharedFP8DiagnosticRequested());
-    EXPECT_EQ(startupCountedRoutedArithmetic(), CountedRoutedArithmetic::ExactQ8);
-    EXPECT_EQ(startupPrefillHCMixerArithmetic(), PrefillHCMixerArithmetic::OrderedFP32);
-    EXPECT_EQ(requestedCountedSparseRecipe(), CountedSparseRecipe::Original);
-    EXPECT_NO_THROW(requireFastArithmeticTopology(FastArithmeticTopology::IncludesCPU));
-    EXPECT_NO_THROW(requireFastIndexerTopology(false));
-
-    const auto hopper = cudaFact(9, 0, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
-    const std::array tp{hopper, hopper};
-    EXPECT_EQ(hopper.routed_arithmetic, CountedRoutedArithmetic::ExactQ8);
-    // Only a grouped routed member emits a routed field; the default emits none.
-    EXPECT_FALSE(deepSeekV4PrefillRoutedArithmeticFieldValue(tp).has_value());
-#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-    EXPECT_EQ(deepSeekV4CountedRoutedPost(hopper), CountedRoutedPost::HopperInlineExactQ8);
-#else
-    EXPECT_EQ(deepSeekV4CountedRoutedPost(hopper), CountedRoutedPost::Original);
-#endif
-    EXPECT_TRUE(prefillHCMixerFingerprintValue(startupPrefillHCMixerArithmetic()).empty());
-    constexpr std::uint64_t key = 0x0123456789abcdefull;
-    EXPECT_EQ(mixPrefillHCMixerIdentity(key, startupPrefillHCMixerArithmetic()), key);
-    EXPECT_EQ(mixIndexerCaptureArithmetic(key, prefillIndexerArithmetic()), key);
-    std::vector<PrefixFingerprintField> indexer;
-    appendIndexerArithmeticFingerprint(indexer, prefillIndexerArithmetic());
-    EXPECT_TRUE(indexer.empty());
+    constexpr auto grouped = CountedRoutedArithmetic::GroupedBF16;
+    constexpr auto direct = prefillIndexerArithmetic(grouped);
+    const DeepSeekV4MemoryGeometry flash{.layers = 43, .hidden = 4096, .hc = 4, .heads = 64, .head_dim = 512,
+        .q_rank = 1024, .o_groups = 8, .o_rank = 1024, .window = 128, .index_heads = 64, .index_head_dim = 128,
+        .index_topk = 512, .experts = 256, .experts_used = 6, .csa_layers = 21, .hca_layers = 20, .rope_dim = 64};
+    const auto hopper = flash.withIndexerStorage(indexerStorage(grouped));
+    EXPECT_EQ(flash.indexerFormat().entryBytes(), 68);
+    EXPECT_EQ(hopper.indexerFormat().entryBytes(), 132);
+    EXPECT_FALSE((PackedIndexerKeyFormat{64, IndexerStorage::HopperE4M3}.valid()));
+    EXPECT_FALSE((PackedIndexerKeyFormat{128, static_cast<IndexerStorage>(7)}.valid()));
+    for (const int context : {32769, 1048576})
+    {
+        EXPECT_EQ(deepSeekV4ArchiveGeometry(hopper, context).indexerEntryBytes, 132u);
+        EXPECT_EQ(deepSeekV4ArchiveGeometry(flash, context).indexerEntryBytes, 68u);
+        EXPECT_EQ(deepSeekV4PersistentPoolBytes(hopper, context) - deepSeekV4PersistentPoolBytes(flash, context),
+            21u * 64u * ((context + 3u) / 4u));
+    }
+    EXPECT_EQ(resolveCountedIndexerArithmetic(direct, true, true, true, 9, 0), IndexerArithmetic::HopperDirectQuery);
+    EXPECT_THROW(resolveCountedIndexerArithmetic(direct, false, true, true, 9, 0), std::invalid_argument);
+    EXPECT_THROW(resolveCountedIndexerArithmetic(direct, true, false, true, 9, 0), std::invalid_argument);
+    EXPECT_THROW(resolveCountedIndexerArithmetic(direct, true, true, true, 8, 9), std::invalid_argument);
+    EXPECT_THROW((void)resolveSharedArithmetic(DeviceId::cpu(), "deepseek4", grouped), std::invalid_argument);
+    EXPECT_EQ(resolveSharedArithmetic(DeviceId::cpu(), "deepseek4", CountedRoutedArithmetic::ExactQ8),
+        SharedArithmetic::Original);
 }

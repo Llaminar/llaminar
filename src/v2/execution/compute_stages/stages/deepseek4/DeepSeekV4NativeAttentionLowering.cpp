@@ -48,15 +48,13 @@ namespace
         const std::int32_t *positions;
         cuda::NativeAttentionPhase phase;
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid;
-        CountedSparseRecipe sparseRecipe = CountedSparseRecipe::Original;
-        int modelLayer = -1;
 
         /** @return Fixed decode only when the original position publication admits an exact row. */
         static AttentionAuthority from(const AttentionIngressRows &original)
         {
             if (const auto *prefill = std::get_if<ExactPrefillIngressRows>(&original))
                 return {prefill->device, prefill->rows, prefill->positions, cuda::NativeAttentionPhase::CountedPrefill,
-                    prefill->denseGrid, prefill->sparseRecipe, prefill->modelLayer};
+                    prefill->denseGrid};
             const auto &decode = std::get<ExactDecodeRow>(original);
             return {decode.device(), DeviceRowRange::fullyActive(1), decode.snapshot().position,
                 cuda::NativeAttentionPhase::FixedDecodePosition, {}};
@@ -121,12 +119,8 @@ namespace
             : IComputeStage(rows.device), rows_(rows), attention_(std::get<Primitive::SparseAttention>(attention.getParams().operation)),
               raw_(std::get<Primitive::RawStore>(raw.getParams().operation)),
               indexer_(indexer ? std::optional{std::get<Primitive::IndexerTopK>(indexer->getParams().operation)} : std::nullopt),
-              decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows())), fused_(std::move(fused)),
-              sparseRecipe_(rows.sparseRecipe)
+              decoded_(declaredDecodedKV(rows.device, rows.phase, attention_, rows.rows.physicalRows())), fused_(std::move(fused))
         {
-            checkAttention(countedSparseRecipe(sparseRecipe_,
-                fused_ && rows.phase==cuda::NativeAttentionPhase::CountedTensorParallelPrefill, attention_.ratio) == sparseRecipe_,
-                "DeepSeek-V4 native attention lost the graph's sealed sparse recipe owner");
             checkAttention(attention_.splitDecodePartial.has_value() == !rows.counted() &&
                 (attention_.access == CompressedAccess::Selected) == indexer_.has_value() &&
                 coordinate(attention_.positions) == rows.positions && coordinate(raw_.positions) == rows.positions &&
@@ -276,7 +270,7 @@ namespace
                 checkAttention(fused_->prepareGraphLaunch(ctx,stream), "DeepSeek-V4 fused Wo cold preparation failed");
                 binding.fusedWo = fused_->fusedCut(stream);
             }
-            binding.sparseRecipe = sparseRecipe_;
+            if (rows_.denseGrid) binding.indexerArithmetic = rows_.denseGrid->indexerArithmetic();
             // Fixed decode identity must survive the transition from declaration to
             // prepared executable; matching a retained plan happens before prepare.
             const auto fixedIdentity = rows_.counted() ? std::nullopt
@@ -285,9 +279,6 @@ namespace
             checkAttention(program_->decodeMode() == admittedDecodeMode(),
                 "DeepSeek-V4 native attention launch form disagrees with capture identity");
             if (rows_.denseGrid) rows_.denseGrid->bind(*program_, stream, generation_);
-            if (sparseRecipe_ == CountedSparseRecipe::HopperR4K64)
-                LOG_DEBUG("[DeepSeekV4] prepared K64 binding layer=" << rows_.modelLayer << " physical_rows="
-                          << rows_.rows.physicalRows() << " cuda_ordinal=" << device().ordinal);
             stream_ = stream;
             verify(stream);
             checkAttention(!fixedIdentity || *fixedIdentity == graphCaptureVariantSignature(),
@@ -358,9 +349,6 @@ namespace
                 }
             }
             if (fused_) mix(fused_->graphCaptureVariantSignature());
-            // Loan uses the original Wo-a output binding in the fused owner
-            // identity. The recipe fixes launch width, tail stride and arithmetic.
-            h=mixCountedSparseRecipeCapture(h,sparseRecipe_);
             mix(a.heads); mix(a.format.headDim); mix(a.format.ropeDim); mix(a.window); mix(a.ratio); mix(a.topK); mix(a.poolRows);
             mix(static_cast<unsigned>(a.access)); fp(a.scale); mix(a.rope.ropeDim); mix(a.rope.yarn);
             for (const auto v : {a.rope.base, a.rope.factor, a.rope.rampLow, a.rope.rampHigh}) fp(v);
@@ -370,6 +358,7 @@ namespace
             if (a.splitDecodePartial) operand(*a.splitDecodePartial);
             if (const auto &i = indexer_)
             {
+                if (i->format.fp8()) mix(i->format.entryBytes());
                 mix(i->heads); mix(i->format.headDim); mix(i->ratio); mix(i->topK); mix(i->poolRows); mix(i->scoreRows); mix(i->admittedContext); fp(i->weightScale);
                 operand(i->query); operand(i->weights); operand(i->pool); operand(*i->scores); operand(i->selected);
             }
@@ -442,7 +431,6 @@ namespace
         const std::optional<Primitive::IndexerTopK> indexer_;
         const std::optional<PrefillDecodedKVLayout> decoded_;
         std::unique_ptr<FusedWoProjectionOwner> fused_;
-        const CountedSparseRecipe sparseRecipe_;
         StageBufferContract contract_;
         std::vector<OperandLease> leases_;
         std::optional<cuda::NativeAttentionProgram> program_;

@@ -3022,16 +3022,15 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionCaptureSeparates
     for (const bool fp8 : {false, true})
     {
         ASSERT_EXIT(([&] {
-            if (fp8) setenv("LLAMINAR_DSV4_FP8_INDEXER", "1", 1);
-            else unsetenv("LLAMINAR_DSV4_FP8_INDEXER");
+            const auto family = fp8 ? deepseek4::CountedRoutedArithmetic::GroupedBF16 : deepseek4::CountedRoutedArithmetic::ExactQ8;
             // Only pointer identity is read: no device work or host mirror.
             std::int32_t count = 0, position = 0;
             const auto rows = DeviceRowRange::deviceCounted(1, &count);
-            const Grid grid(DeviceId::cuda(0), rows, &position, true);
+            const Grid grid(DeviceId::cuda(0), rows, &position, true, Grid::WoCut::ProjectionNode, family);
             constexpr auto published = 0x4453503454500501ull;
             const auto actual = grid.captureSignature(Grid::Role::Attention);
             if ((actual != published) != fp8) std::exit(6);
-            if (grid.captureSignature(Grid::Role::Ingress) != (published & ~1ull)) std::exit(7);
+            if ((grid.captureSignature(Grid::Role::Ingress) != (published & ~1ull)) != fp8) std::exit(7);
             std::exit(0);
         }()), ::testing::ExitedWithCode(0), "");
     }
@@ -3043,13 +3042,10 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionPrefixRejectsCro
     const auto archive = archivePath(directory);
     const auto layout = makeLayout();
     const auto capacity = 4 * layout.totalBytes();
-    // Fork before resolving the process-wide diagnostic option. Each child
-    // owns a separate initialization of the same production graph hook.
+    // Reopen the archive in an independent process with the other cohort's query contract.
     for (const bool fp8 : {false, true})
     {
         ASSERT_EXIT(([&] {
-            if (fp8) setenv("LLAMINAR_DSV4_FP8_INDEXER", "1", 1);
-            else unsetenv("LLAMINAR_DSV4_FP8_INDEXER");
             GraphConfig config;
             config.default_device = DeviceId::cuda(0);
             DeepSeekV4GraphConfigBuilder::populateFromDirectory(test::deepSeekV4MetadataFixture(), config);
@@ -3060,6 +3056,9 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionPrefixRejectsCro
             DeepSeekV4Graph graph(config);
             PrefixFingerprintMaterial material;
             static_cast<const IGraphBuilder &>(graph).appendPrefixCacheFingerprintMaterial(material);
+            // Isolate this one field; the full grouped family also changes shared, HC and routed identities.
+            if (fp8) deepseek4::appendIndexerArithmeticFingerprint(material.runtime,
+                deepseek4::prefillIndexerArithmetic(deepseek4::CountedRoutedArithmetic::GroupedBF16));
             const auto fingerprint = buildPrefixCacheFingerprint(std::move(material), true,
                 PrefixCacheMoEPolicy::PlacementFingerprint);
             const auto key = makePrefixCacheKey(fingerprint.key, 0, 0, 0, {1, 2});

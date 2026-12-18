@@ -4,7 +4,9 @@
 #pragma once
 
 #include "CUDADeepSeekV4GroupedBF16PhaseAdapters.cuh"
-#include "CUDADeepSeekV4PrefillHCMixerBF16.cuh"
+#include "CUDADeepSeekV4PrefillHCMixerCompensated.cuh"
+
+#include <type_traits>
 
 namespace llaminar2::deepseek4::cuda::post_attention::grouped_bf16_phases
 {
@@ -122,40 +124,19 @@ __device__ __forceinline__ void publishAttentionHCQuads(const HCWriteArgs &h,uns
     }
 }
 
+/** @brief Publish the compensated mixer before the router reuses its rounded rows. */
 __device__ __forceinline__ void prefix(const PrefillBF16PostAttentionPrefix &a,unsigned rows,
     Scratch &scratch,cooperative_groups::grid_group grid,std::uint16_t *rounded,
     scored256::Stage *routerRing)
 {
     publishAttentionHCQuads(a.attention.trunk,rows);
     grid.sync();
-    if (a.mixerArithmetic == PrefillHCMixerArithmetic::HopperBF16)
-    {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
-        static_assert(sizeof(mixer_bf16::Tile) * (grouped_bf16::kThreads / 32u) <=
-            4 * sizeof(scored256::Stage));
-        static_assert(8u * 24u * sizeof(float) <= 4096u * sizeof(std::uint16_t));
-        // Router tiles and rounded rows are not published yet. Borrow their
-        // backing for warp tiles and ordered partials, then retire at the join.
-        mixer_bf16::project(a.ffnMix, rows, reinterpret_cast<mixer_bf16::Tile *>(routerRing),
-            reinterpret_cast<float *>(rounded), grid);
+    static_assert(8u * 24u * sizeof(float) <= 4096u * sizeof(std::uint16_t));
+    mixer_compensated::project(a.ffnMix, rows, reinterpret_cast<float *>(rounded), grid);
 #else
-        cuda_detail::invalidDeviceState();
+    cuda_detail::invalidDeviceState();
 #endif
-    }
-    else if (Logical::participates())
-    {
-        const auto &w=a.ffnMix;
-        const auto &p=w.projections[0];
-        const auto cols=tiles::residentBK64Tiles(p.columns,wave::kResidentFloatingColumns);
-        const auto work=tiles::residentBK64Tiles(rows,kPrefixRows)*cols;
-        for (auto t=blockIdx.x;t<work;t+=gridDim.x)
-        {
-            const auto first=t/cols*kPrefixRows;
-            masked_projection::publishResidentFloatingTile<wave::fp::NativeWeight::FP32,Logical>(p,[&](unsigned r,unsigned k) {
-                return w.input[std::size_t(r)*w.reduction+k];
-            },w.reduction,first,min(rows-first,kPrefixRows),t%cols*wave::kResidentFloatingColumns,scratch.floating);
-        }
-    }
     grid.sync();
     if (Logical::participates()) hc_warp::publishRows<true>(a.ffnRead,rows,scratch.hc);
     grid.sync();

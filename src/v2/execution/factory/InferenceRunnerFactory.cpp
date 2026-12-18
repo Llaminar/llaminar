@@ -1780,6 +1780,7 @@ namespace llaminar2
         if (include_tp_config)
         {
             wm_config.tp_config = graph_config.tp_config;
+            wm_config.deepseek_v4_family = graph_config.deepseek_v4_routed_prefill_arithmetic;
         }
         wm_config.routed_expert_assignment = {
             .owner_order = graph_config.moe.owner_order,

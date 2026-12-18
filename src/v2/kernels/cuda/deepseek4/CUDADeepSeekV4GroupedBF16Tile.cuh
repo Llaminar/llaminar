@@ -103,14 +103,21 @@ struct ExponentByteTable
         high1=(odd ? 0x02020202u : 0x02020101u)+base*0x01010101u;
     }
 
-    __device__ __forceinline__ uint2 unpack(std::uint32_t nibbles) const
+    /** @brief Decode four low and four high nibbles together, without repacking weights.
+     * The magnitude nibbles are already byte selectors. Attach the signs to
+     * the high bytes, then interleave even and odd results separately: x,y
+     * belong to this K quartet and z,w to its partner 16 positions later.
+     */
+    __device__ __forceinline__ uint4 unpack8(std::uint32_t x) const
     {
-        const auto m=nibbles&0x07070707u;
-        const auto spans=(m|(m>>4u))&0x00770077u;
-        const auto selectors=(spans|(spans>>8u))&0x7777u;
-        const auto lo=__byte_perm(low0,low1,selectors);
-        const auto hi=__byte_perm(high0,high1,selectors)|((nibbles&0x08080808u)<<4u);
-        return make_uint2(__byte_perm(lo,hi,0x5140u),__byte_perm(lo,hi,0x7362u));
+        const auto signs = x << 4u;
+        const auto select = x & 0x77777777u;
+        const auto lo = __byte_perm(low0, low1, select);
+        const auto hi = __byte_perm(high0, high1, select) | (__byte_perm(signs, x, 0x5140u) & 0x80808080u);
+        const auto lo2 = __byte_perm(low0, low1, select >> 16u);
+        const auto hi2 = __byte_perm(high0, high1, select >> 16u) | (__byte_perm(signs, x, 0x7362u) & 0x80808080u);
+        return make_uint4(__byte_perm(lo, hi, 0x6240u), __byte_perm(lo2, hi2, 0x6240u),
+                          __byte_perm(lo, hi, 0x7351u), __byte_perm(lo2, hi2, 0x7351u));
     }
 };
 
@@ -209,18 +216,13 @@ __device__ __forceinline__ void produce(Bank &bank,const Panel &p,unsigned activ
                 continue;
             }
             const ExponentByteTable table(exponent);
-            const auto unpack = [&](std::uint32_t word) {
-                return table.unpack(word);
-            };
-            const auto packed=s.packed[h][c];
-            const auto xy=unpack(packed.x), zw=unpack(packed.y);
-            *reinterpret_cast<uint4 *>(&b(c,h*32u))=make_uint4(xy.x,xy.y,zw.x,zw.y);
-            const auto uv=unpack(packed.z), st=unpack(packed.w);
-            *reinterpret_cast<uint4 *>(&b(c,h*32u+8u))=make_uint4(uv.x,uv.y,st.x,st.y);
-            const auto xy1=unpack(packed.x>>4u), zw1=unpack(packed.y>>4u);
-            *reinterpret_cast<uint4 *>(&b(c,h*32u+16u))=make_uint4(xy1.x,xy1.y,zw1.x,zw1.y);
-            const auto uv1=unpack(packed.z>>4u), st1=unpack(packed.w>>4u);
-            *reinterpret_cast<uint4 *>(&b(c,h*32u+24u))=make_uint4(uv1.x,uv1.y,st1.x,st1.y);
+            const auto packed = s.packed[h][c];
+            const auto x = table.unpack8(packed.x), y = table.unpack8(packed.y);
+            *reinterpret_cast<uint4 *>(&b(c,h*32u)) = make_uint4(x.x,x.y,y.x,y.y);
+            *reinterpret_cast<uint4 *>(&b(c,h*32u+16u)) = make_uint4(x.z,x.w,y.z,y.w);
+            const auto z = table.unpack8(packed.z), w = table.unpack8(packed.w);
+            *reinterpret_cast<uint4 *>(&b(c,h*32u+8u)) = make_uint4(z.x,z.y,w.x,w.y);
+            *reinterpret_cast<uint4 *>(&b(c,h*32u+24u)) = make_uint4(z.z,z.w,w.z,w.w);
         }
         asm volatile("cp.async.wait_group 1;" :::"memory"); // A(k) complete, packed(k+1) may remain in flight.
         // The WGMMA operand reader uses the async proxy for generic B stores.

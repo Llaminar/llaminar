@@ -24,7 +24,6 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUWorkspace.h"
 #include "models/deepseek4/DeepSeekV4OutputSplitPlan.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"
-#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #ifdef HAVE_CUDA
@@ -2737,7 +2736,9 @@ size_t WorkspaceMemoryEstimator::estimate(
         const auto *hardware = geometry.runtime_device_policy_available
             ? &cudaHardwareMetadata().at(geometry.device.ordinal) : nullptr;
         // Both scorer modes use the same persistent layout; only CTA-local scratch differs.
-        (void)deepseek4::resolveCountedIndexerArithmetic(true, deepseek4::kDeepSeekV4HopperSplitCompiled,
+        (void)deepseek4::resolveCountedIndexerArithmetic(
+            deepseek4::prefillIndexerArithmetic(geometry.deepseek_v4_resolved_routed_prefill_arithmetic),
+            true, deepseek4::kDeepSeekV4HopperSplitCompiled,
             hardware != nullptr, hardware ? hardware->sm_major : 0, hardware ? hardware->sm_minor : 0);
     }
     const auto dsv4AliasedPlane = [](WorkspaceDescriptor descriptor) {
@@ -2789,12 +2790,6 @@ size_t WorkspaceMemoryEstimator::estimate(
                 const auto w=layerWeights(layer);
                 const bool splitWo=deepseek4::usesOutputSplitBank(sourceType(w.output_a), sourceType(w.output_b), outputMember);
                 hasSplitWo |= splitWo;
-                if (m.csa_layers && deepseek4::countedSparseRecipe(deepseek4::requestedCountedSparseRecipe(),
-                    splitWo,4)==deepseek4::CountedSparseRecipe::HopperR4K64 &&
-                    !deepseek4::r4K64Geometry(checkedWorkspaceDimension(rows,"DeepSeek-V4 R4 K64 rows"),
-                        local.head_count,m.head_dim,m.rope_dim,m.window,m.index_topk,local.group_count,
-                        checkedWorkspaceDimension(groupWidth,"DeepSeek-V4 R4 K64 group")))
-                    throw std::invalid_argument("DeepSeek-V4 R4 K64 quote requires the original M4096/32x512/Hopper stripe geometry");
             }
             if (hasSplitWo) dsv4_launch_scratch.buffers.push_back(dsv4AliasedPlane({deepseek4::kPrefillOutputSplitBank, split,
                 deepseek4::kSplitOutputAlignment, true}));

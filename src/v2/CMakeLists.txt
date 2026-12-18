@@ -2720,7 +2720,6 @@ if(HAVE_CUDA)
     if(_dsv4_hopper_toolchain)
         add_library(cuda_deepseek4_hopper_output OBJECT
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
-            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4IndexerFP8.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4GroupedBF16Post.cu)
@@ -2744,7 +2743,6 @@ if(HAVE_CUDA)
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu)
 
         add_library(cuda_deepseek4_hopper_shared_fp8 OBJECT
-            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillSharedFP8Hopper.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4DecodeSharedFP8Hopper.cu)
         set_target_properties(cuda_deepseek4_hopper_shared_fp8 PROPERTIES
             CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "90a-real"
@@ -2783,8 +2781,7 @@ if(HAVE_CUDA)
             # no runtime knob. The same build fact is visible to prefix lookup.
             set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
-            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
-                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu APPEND PROPERTY
+            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu APPEND PROPERTY
                 COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
             set(LLAMINAR_DSV4_DECODED_SPARSE_RN_BF16_COMPILED ON)
         endif()

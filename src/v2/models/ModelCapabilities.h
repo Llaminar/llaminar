@@ -87,13 +87,6 @@ enum class ModelMemoryGeometry : std::uint8_t
     DeepSeekV4, ///< DeepSeekV4MemoryGeometry: compact KV records and model-owned banks.
 };
 
-/** @brief Process-fixed diagnostic arithmetic switches a model honours. */
-enum class ModelDiagnosticArithmetic : std::uint8_t
-{
-    None,       ///< No model-specific diagnostic arithmetic.
-    DeepSeekV4, ///< LLAMINAR_DSV4_* switches (config/DeepSeekV4FastArithmeticAdmission.h).
-};
-
 /** @brief Architecture-specific CUDA objects a model needs in this binary. */
 enum class ModelCUDABuildRequirement : std::uint8_t
 {
@@ -138,8 +131,6 @@ struct ModelCapabilities
     ModelBackendSupport prompt_images{false, false, false};
     /** @brief Admission diagnostic for `--mmproj` on a continuation backend without image support. */
     std::string_view prompt_images_message = "--mmproj is implemented for DeepSeek-V4 vision checkpoints only";
-    /** @brief Diagnostic arithmetic switches honoured by this model. */
-    ModelDiagnosticArithmetic diagnostic_arithmetic = ModelDiagnosticArithmetic::None;
 
     /**
      * @return Whether this binary may run the model on a CUDA device of
@@ -198,7 +189,6 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         caps.prompt_images = {.cpu = true, .cuda = true, .rocm = false};
         caps.prompt_images_message = "DeepSeek V4: image prompts (--mmproj) are implemented on CPU and CUDA "
                                      "continuations only";
-        caps.diagnostic_arithmetic = ModelDiagnosticArithmetic::DeepSeekV4;
         return caps;
     }
     return {};

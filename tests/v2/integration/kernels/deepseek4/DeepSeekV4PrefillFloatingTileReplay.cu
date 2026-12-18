@@ -2,7 +2,8 @@
  * @file DeepSeekV4PrefillFloatingTileReplay.cu
  * @brief Replay the production resident floating tile with logical tiles independent of the CTA index.
  *
- * The fixture submits the real production tile body from a three-CTA resident
+ * The fixture submits the real production tile body (the warp-column tile for
+ * every native encoding and the position-major FP32 tile) from a three-CTA resident
  * grid, so every CTA reuses its staging scratch across several logical tiles
  * and partial row, column and K tails. A device-side selector sizes the grid
  * from the live row count and disables the work node on an empty replay.
@@ -50,7 +51,7 @@ namespace
     }
 
     /** @brief Recycle one production scratch across all live logical floating tiles of this CTA. */
-    template<fp::NativeWeight Format>
+    template<fp::NativeWeight Format, PrefillFloatingTileForm Form>
     __global__ __launch_bounds__(wave::kResidentProjectionThreads) void residentFloatingTileKernel(
         const __grid_constant__ PrefillFloatingTileReplayBinding b)
     {
@@ -68,16 +69,27 @@ namespace
         {
             const unsigned firstRow = work / cols * wave::kResidentFloatingRows;
             const unsigned remaining = rows - firstRow;
-            wave::publishResidentFloatingTile<Format>(projection,
-                [&](unsigned r, unsigned k) { return b.input[static_cast<std::size_t>(r) * b.reduction + k]; },
-                b.reduction, firstRow, remaining < wave::kResidentFloatingRows ? remaining : wave::kResidentFloatingRows,
-                work % cols * wave::kResidentFloatingColumns, scratch.floating);
+            const unsigned liveRows = remaining < wave::kResidentFloatingRows ? remaining : wave::kResidentFloatingRows;
+            const unsigned firstColumn = work % cols * wave::kResidentFloatingColumns;
+            if constexpr (Form != PrefillFloatingTileForm::WarpColumn)
+            {
+                static_assert(Format == fp::NativeWeight::FP32);
+                constexpr wave::position_major::Delivery policy{
+                    .passRows = Form == PrefillFloatingTileForm::PositionMajor4x2 ? 4u : 8u,
+                    .lookahead = Form == PrefillFloatingTileForm::PositionMajor8x1 ? 1u : 2u};
+                wave::position_major::publishTile<cuda::FullBlockPhase, policy>(static_cast<const float *>(b.weights),
+                    b.output, b.columns, b.input, b.reduction, firstRow, liveRows, firstColumn, scratch.positionMajor);
+            }
+            else
+                wave::publishResidentFloatingTile<Format>(projection,
+                    [&](unsigned r, unsigned k) { return b.input[static_cast<std::size_t>(r) * b.reduction + k]; },
+                    b.reduction, firstRow, liveRows, firstColumn, scratch.floating);
             if (threadIdx.x == 0u) atomicAdd(b.completed, 1u);
         }
     }
 
     /** @brief Record the deferred owner/control pair without any host read of live rows. */
-    template<fp::NativeWeight Format>
+    template<fp::NativeWeight Format, PrefillFloatingTileForm Form>
     cudaError_t record(cudaStream_t stream, PrefillFloatingTileReplayBinding b)
     {
         cudaGraphDeviceNode_t unbound{};
@@ -88,7 +100,7 @@ namespace
         control.kernelParams = controllerArgs;
         void *workArgs[]{&b};
         cudaKernelNodeParams work{};
-        work.func = reinterpret_cast<void *>(residentFloatingTileKernel<Format>);
+        work.func = reinterpret_cast<void *>(residentFloatingTileKernel<Format, Form>);
         work.gridDim = dim3(1);
         work.blockDim = dim3(wave::kResidentProjectionThreads);
         work.kernelParams = workArgs;
@@ -101,11 +113,24 @@ cudaError_t recordResidentPrefillFloatingTileReplay(cudaStream_t stream, Prefill
 {
 #if CUDART_VERSION >= 13000
     if (!valid(stream, b)) return cudaErrorInvalidValue;
+    if (b.form != PrefillFloatingTileForm::WarpColumn && b.encoding != PrefillFloatingTileEncoding::FP32)
+        return cudaErrorInvalidValue;
+    switch (b.form)
+    {
+        case PrefillFloatingTileForm::WarpColumn: break;
+        case PrefillFloatingTileForm::PositionMajor8x2:
+            return record<fp::NativeWeight::FP32, PrefillFloatingTileForm::PositionMajor8x2>(stream, b);
+        case PrefillFloatingTileForm::PositionMajor8x1:
+            return record<fp::NativeWeight::FP32, PrefillFloatingTileForm::PositionMajor8x1>(stream, b);
+        case PrefillFloatingTileForm::PositionMajor4x2:
+            return record<fp::NativeWeight::FP32, PrefillFloatingTileForm::PositionMajor4x2>(stream, b);
+        default: return cudaErrorInvalidValue;
+    }
     switch (b.encoding)
     {
-        case PrefillFloatingTileEncoding::FP32: return record<fp::NativeWeight::FP32>(stream, b);
-        case PrefillFloatingTileEncoding::FP16: return record<fp::NativeWeight::FP16>(stream, b);
-        case PrefillFloatingTileEncoding::BF16: return record<fp::NativeWeight::BF16>(stream, b);
+        case PrefillFloatingTileEncoding::FP32: return record<fp::NativeWeight::FP32, PrefillFloatingTileForm::WarpColumn>(stream, b);
+        case PrefillFloatingTileEncoding::FP16: return record<fp::NativeWeight::FP16, PrefillFloatingTileForm::WarpColumn>(stream, b);
+        case PrefillFloatingTileEncoding::BF16: return record<fp::NativeWeight::BF16, PrefillFloatingTileForm::WarpColumn>(stream, b);
         default: return cudaErrorInvalidValue;
     }
 #else

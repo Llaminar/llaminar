@@ -19,7 +19,7 @@ struct alignas(1024) ResidentBank {
 };
 
 /** @brief Convert a query into CTA scratch before replacing its F32 image.
- * Only the key-major measurement branch owns this destructive transition.
+ * Only key-major tiling owns this destructive transition.
  */
 __device__ __forceinline__ void prepareKeyMajorQuery(const IndexerTopKArgs &args,
     unsigned row, ResidentBank &bank)
@@ -63,7 +63,7 @@ __device__ __forceinline__ void scoreGroup(const IndexerTopKArgs &args,
     for (unsigned key = 0; key < extent; key += kKeys) {
         for (unsigned i = tid; i < kKeys * 16; i += kThreads) {
             const unsigned k = i / 16;
-            stageSelectorKey(key + k < extent ? args.pool + std::size_t(key + k) * 68 : nullptr,
+            stageSelectorKey(key + k < extent ? args.pool + std::size_t(key + k) * kHopperIndexerFormat.entryBytes() : nullptr,
                              k, i % 16, bank.keys, bank.scales);
         }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");

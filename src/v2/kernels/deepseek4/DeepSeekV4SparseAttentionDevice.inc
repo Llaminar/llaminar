@@ -360,6 +360,17 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         rowRaw = publishedRaw + std::size_t(rawFirst - publishedRawFirst) * a.layout.rowBytes();
         if (a.access == CompressedAccess::Selected) rowSelected = a.selected + std::size_t(r) * a.topK;
         visibleCompressed = (pos + 1) / a.ratio;
+        // Both score validity and the t+2 gather consume the same selected
+        // IDs. Stage only live entries of a short list once per query CTA.
+        // Larger lists keep the same exact, directly addressed representation.
+        if (rowSelected && a.topK <= 512)
+        {
+            __shared__ std::int32_t directory[512];
+            for (int j = threadIdx.x; j < total - rawCount; j += kThreads)
+                directory[j] = rowSelected[j];
+            __syncthreads();
+            rowSelected = directory;
+        }
     }
     if constexpr (NativeLive)
     {
@@ -388,8 +399,13 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
             // CTA publishes the complete tile to its eight slice readers.
             if constexpr (predecoded) current += slot * bankBytes;
             else if (k0 & kAttentionKeyTile) current += bankBytes;
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
-            __syncthreads();
+            // In the three-bank ring the previous probability join already
+            // published this tile, except at the initial pipeline fill.
+            if (!predecoded || k0 == 0)
+            {
+                asm volatile("cp.async.wait_group 1;" ::: "memory");
+                __syncthreads();
+            }
         }
         // Key source of tile key (lane % 16): 0 none, 1 chunk FP32, 2 packed record.
         int kind = 0;
@@ -412,7 +428,11 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
         else if (kt < total)
         {
             int block = kt - rawCount;
-            if (a.access == CompressedAccess::Selected) block = a.selected[static_cast<std::size_t>(r) * a.topK + block];
+            if (a.access == CompressedAccess::Selected)
+            {
+                if constexpr (predecoded) block = rowSelected[block];
+                else block = a.selected[static_cast<std::size_t>(r) * a.topK + block];
+            }
             if (block >= 0)
             {
                 kind = 2;
@@ -589,7 +609,7 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
                 const int ahead = total - k0 > 2 * kAttentionKeyTile ? k0 + 2 * kAttentionKeyTile : total;
                 if constexpr (predecoded)
                 {
-                    // The loop's first CTA join retired the previous PV tile.
+                    // The score join above retired the previous PV tile.
                     // t+2 consumes that free slot, never the active QK/PV tile.
                     const unsigned freeSlot = slot == 0u ? kDecodedSparseTileBanks - 1u : slot - 1u;
                     stageDecodedSparseTile(reinterpret_cast<const std::uint8_t *>(a.decoded), rowRaw, rowSelected,
@@ -613,6 +633,9 @@ __device__ __forceinline__ void sparseAttentionBody(const AttentionArgs &a, Publ
             else probs.value[si][sj] = p;
             if (sj == 0) rowScale[si] = correction;
         }
+        // Publish t+1 together with P. Only t+2 can remain in flight;
+        // t stays readable through PV and until the next score join.
+        if constexpr (predecoded) asm volatile("cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
         // (4) O = O * correction + P V over this warp's slice.
         if (sliceActive)

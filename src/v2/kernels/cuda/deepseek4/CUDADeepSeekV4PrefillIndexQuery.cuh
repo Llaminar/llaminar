@@ -1,6 +1,6 @@
 /**
  * @file CUDADeepSeekV4PrefillIndexQuery.cuh
- * @brief Register-owned RoPE and Hadamard/FP4 finish for the counted index query.
+ * @brief Register-owned RoPE and Hadamard finish for the counted index query.
  *
  * Each warp owns one disjoint FP32 head from load through publication. The
  * ingress projection join precedes the loads. Neither compressor reads these
@@ -9,6 +9,7 @@
 #pragma once
 
 #include "kernels/deepseek4/DeepSeekV4Math.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 
 namespace llaminar2::deepseek4::cuda::counted_index_query
 {
@@ -20,8 +21,9 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
     /** @brief Match the original graph-owned index QAT binding on all packed index head widths. */
     [[nodiscard]] inline bool admits(const HeadNormRopeArgs &a) noexcept
     {
-        return !a.normalize && !a.gain && a.quant == ActivationQuant::HadamardFP4 &&
-            a.headDim <= kMaxHeadDim && PackedIndexerKeyFormat{a.headDim}.valid();
+        return !a.normalize && !a.gain &&
+            ((a.quant == ActivationQuant::HadamardE4M3 && a.headDim == 128) ||
+             (a.quant == ActivationQuant::HadamardFP4 && a.headDim <= kMaxHeadDim && PackedIndexerKeyFormat{a.headDim}.valid()));
     }
 
     /** @brief CTA work count for the live head wave, independent of capacity. */
@@ -48,7 +50,7 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
 
     /** @brief Finish one complete head; width specialization keeps every plane in registers. */
     template<unsigned Width>
-    __device__ __forceinline__ void publishHead(const HeadNormRopeArgs &a, unsigned task)
+    __device__ __forceinline__ void publishHead(const HeadNormRopeArgs &a, unsigned task, IndexerArithmetic mode)
     {
         constexpr unsigned planes = Width / kWarp;
         const unsigned lane = threadIdx.x % kWarp;
@@ -118,6 +120,14 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
         for (unsigned p = 0; p < planes; ++p)
         {
             const float rotated = qat::mulRn(value[p], hScale);
+            // Direct Q rounds exactly once in the FP8 scorer, not first to E2M1.
+            // No persistent record ever borrows this transient FP32 publication.
+            if constexpr (Width == 128)
+                if (mode == IndexerArithmetic::HopperDirectQuery)
+                {
+                    vec[p * kWarp + lane] = rotated;
+                    continue;
+                }
             const unsigned magnitude = qat::bitsOf(rotated) & 0x7fffffffu;
             // fmaxf(abs(x), max) ignores NaN. Positive IEEE magnitude bits
             // are ordered integers, so integer warp max is exact; its floor
@@ -130,22 +140,23 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
     }
 
     template<unsigned Width>
-    __device__ __forceinline__ void publishHeads(const HeadNormRopeArgs &a, unsigned heads)
+    __device__ __forceinline__ void publishHeads(const HeadNormRopeArgs &a, unsigned heads,
+        IndexerArithmetic mode = IndexerArithmetic::Exact)
     {
         const auto first = blockIdx.x * kWarpsPerCTA + threadIdx.x / kWarp;
         for (auto task = first; task < heads; task += gridDim.x * kWarpsPerCTA)
-            publishHead<Width>(a, task);
+            publishHead<Width>(a, task, mode);
     }
 
     /** @brief All admitted packed index widths; the shape is immutable across replay. */
-    __device__ __forceinline__ void publish(const HeadNormRopeArgs &a, unsigned heads)
+    __device__ __forceinline__ void publish(const HeadNormRopeArgs &a, unsigned heads, IndexerArithmetic mode)
     {
         if (!heads) return;
         switch (a.headDim)
         {
             case 32: return publishHeads<32>(a, heads);
             case 64: return publishHeads<64>(a, heads);
-            case 128: return publishHeads<128>(a, heads);
+            case 128: return publishHeads<128>(a, heads, mode);
             case 256: return publishHeads<256>(a, heads);
             case 512: return publishHeads<512>(a, heads);
         }

@@ -1,7 +1,7 @@
 #pragma once
 /** @file CUDADeepSeekV4SharedFP8Tile.cuh
  * @brief Two-slot FP8 TMA tile for a resident post CTA. All CTA threads
- * participate in barriers; the first Panels warpgroups own MMA arithmetic, one 64-column panel each,
+ * participate in barriers; the first two warpgroups own MMA arithmetic, one 64-column panel each,
  * all reading the same staged 64-row activation block.
  */
 #include <cute/tensor.hpp>
@@ -11,30 +11,22 @@
 
 namespace llaminar2::deepseek4::cuda::shared_fp8 {
 /**
- * @brief Two K128 slots, each one 64x128 activation block and @p Panels 64x128 weight blocks.
- *
- * A CTA tile is 64 rows x (64 * Panels) columns. Warpgroup p computes the 64x64 panel at column
- * col + 64p with exactly the single-panel GMMA, operand layout and per-K128 scale fold, so the panel
- * count changes only how many output columns share one staged activation block (activation tile traffic
- * falls by 1 / Panels), never the bytes published. One panel fits the fused post-attention program's
- * scratch budget; the grouped posts run three warpgroups and bind WideTileScratch.
+ * @brief Each K128 slot shares a 64x128 activation block across two 64x128 weight blocks.
+ * Warpgroup p computes the 64x64 panel at column col + 64p. Both panels use the same staged
+ * activation block, halving activation traffic without changing the per-K128 scale fold.
  */
-template<unsigned Panels>
-struct alignas(1024) TileScratchPanels {
-    static_assert(Panels >= 1);
-    static constexpr unsigned kPanels = Panels;
-    static constexpr unsigned kStageBytes = 8192u * (1u + Panels);
+struct alignas(1024) WideTileScratch {
+    static constexpr unsigned kPanels = 2;
+    static constexpr unsigned kStageBytes = 8192u * (1u + kPanels);
     unsigned char staging[2][kStageBytes]; ///< TMA owns the raw E4M3 bytes; no shared constructors.
     uint64_t ready[2];
 };
-using TileScratch = TileScratchPanels<1>;
-using WideTileScratch = TileScratchPanels<2>;
 /** @brief Two TMA slots overlap the next K128 transfer with the current FP8 MMA.
  * Each output CTA owns its FP32 fold, including the original per-K128 scales. */
-template<class Maps, unsigned Panels>
+template<class Maps>
 __device__ __forceinline__ void projectTile(const Maps &maps,
     const float *as, const unsigned char *ws, float *output, float *second, unsigned rows, unsigned n, unsigned k,
-    unsigned row, unsigned tileCol, TileScratchPanels<Panels> &scratch)
+    unsigned row, unsigned tileCol, WideTileScratch &scratch)
 {
     using namespace cute;
     using E = float_e4m3_t;
@@ -45,7 +37,8 @@ __device__ __forceinline__ void projectTile(const Maps &maps,
     auto &staging=scratch.staging;
     auto &ready=scratch.ready;
     const auto mma=make_tiled_mma(Op{});
-    constexpr unsigned stageBytes = TileScratchPanels<Panels>::kStageBytes;
+    constexpr unsigned Panels = WideTileScratch::kPanels;
+    constexpr unsigned stageBytes = WideTileScratch::kStageBytes;
     const bool ownsMma = threadIdx.x < 128 * Panels;
     const unsigned panel = ownsMma ? threadIdx.x / 128 : 0;
     const unsigned col = tileCol + 64 * panel; ///< This warpgroup's 64-column panel.

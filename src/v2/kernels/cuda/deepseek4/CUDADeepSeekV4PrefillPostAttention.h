@@ -81,9 +81,6 @@ namespace llaminar2::deepseek4::cuda
         MoEGroupedPlanDemand demand = MoEGroupedPlanDemand::None; ///< Existing device ledger, never a new counter bank.
     };
 
-    /** @brief Private diagnostic views; the prepared-weight store retains both allocations. */
-    using SharedPrefillFP8Planes = ::llaminar2::deepseek4::SharedFP8PreparedPlanes;
-
     /** @brief Original dense ordinary-prefill shared expert, without synthetic grouping or router weights. */
     struct DenseSharedPrefillBinding
     {
@@ -91,7 +88,7 @@ namespace llaminar2::deepseek4::cuda
         ExpertSwiGLUActivationPolicy activation;
         std::span<std::int8_t> codes; ///< Original dense workspace reused across these serialized roles.
         std::span<float> scales;
-        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> diagnosticFP8 = {};
+        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> preparedFP8 = {};
     };
 
     /** @brief The original local GPU ownership, independent of graph transport. */

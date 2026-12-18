@@ -86,17 +86,15 @@ __device__ __forceinline__ void publishRouted
     }
 }
 
-template<bool SharedFP8>
 __device__ __forceinline__ void executeGroupedBF16Post(
     const NativePrefillPostArguments &args, unsigned resident,
     std::uint16_t *rounded, const GroupedBF16PostViews &ws,
-    const shared_fp8::Wave *sharedFP8,
+    const shared_fp8::Wave &sharedFP8,
     Scratch &scratch, unsigned char *storage)
 {
     const auto rows=static_cast<unsigned>(args.rows.activeRows());
     const auto &a=args.compute;
     const auto &g=a.routed.packed;
-    const auto &shared=a.shared;
     const auto *owner=&a.ownership;
     if (!rows || !rounded || !ws.activation || !ws.middle ||
         a.prefix.arithmetic != kCountedPostInlineArithmetic ||
@@ -108,25 +106,18 @@ __device__ __forceinline__ void executeGroupedBF16Post(
         __trap();
     if (a.prefix.ffnMix.count!=1 || a.prefix.ffnMix.projections[0].kind!=wave::ResidentProjectionEncoding::F32)
         __trap();
-    if constexpr (!SharedFP8)
-    if (shared.gateUp.count!=2 || shared.down.count!=1 || !shared.gateUp.fixedKDouble || !shared.down.fixedKDouble ||
-        shared.gateUp.projections[0].kind!=wave::ResidentProjectionEncoding::BF16 ||
-        shared.gateUp.projections[1].kind!=wave::ResidentProjectionEncoding::BF16 ||
-        shared.down.projections[0].kind!=wave::ResidentProjectionEncoding::BF16)
-        __trap();
     auto &bank=*reinterpret_cast<grouped_bf16::Bank *>(storage);
     const auto grid=cooperative_groups::this_grid();
     static_assert(4 * sizeof(scored256::Stage) <= kGroupedBF16PostDynamicBytes);
     grouped_bf16_phases::prefix(a.prefix, rows, scratch, grid, rounded,
         reinterpret_cast<scored256::Stage *>(storage));
-    if constexpr (SharedFP8)
     {
         // Three resident warpgroups and the whole dynamic bank: two MMA panels share each activation block.
         static_assert(sizeof(shared_fp8::WideTileScratch) <= kGroupedBF16PostDynamicBytes &&
             kGroupedBF16PostThreads >= 128u * shared_fp8::WideTileScratch::kPanels);
         // The final shared Down grid join retires the codes/scales loan and
         // phase scratch before the routed phase can overwrite either bank.
-        shared_fp8::publish(*sharedFP8, rows,
+        shared_fp8::publish(sharedFP8, rows,
             *reinterpret_cast<shared_fp8::WideTileScratch *>(storage), grid);
     }
     expert::owner_body::resetResidentOwnerCountsLanes(*owner,rows);
@@ -153,18 +144,8 @@ __device__ __forceinline__ void executeGroupedBF16Post(
     grid.sync();
     publishRouted<false>(g,ws,bank,pairs,nullptr,nullptr,grouped);
     grid.sync();
-    if constexpr (!SharedFP8)
-        publishDenseSharedPrefill<tiles::ResidentBK64TileDomain::AllCodebooks, true, ::llaminar2::cuda::PrefixWarpPhase<256, 4>>(shared, rows, scratch.shared, grid);
     if (a.commit.topK!=Top || a.commit.trunk.hidden!=H) __trap();
     commitGrouped(a.commit,a.scatter.originalToGrouped,a.scatter.compactOutput,rows,grid);
-}
-static __global__ __launch_bounds__(grouped_bf16::kThreads) void groupedBF16Post(
-    const __grid_constant__ NativePrefillPostArguments args, unsigned resident,
-    std::uint16_t *rounded, const __grid_constant__ GroupedBF16PostViews ws)
-{
-    __shared__ Scratch scratch;
-    extern __shared__ __align__(1024) unsigned char storage[];
-    executeGroupedBF16Post<false>(args, resident, rounded, ws, nullptr, scratch, storage);
 }
 
 static __global__ __launch_bounds__(grouped_bf16::kThreads) void groupedBF16SharedFP8Post(
@@ -174,7 +155,7 @@ static __global__ __launch_bounds__(grouped_bf16::kThreads) void groupedBF16Shar
 {
     __shared__ Scratch scratch;
     extern __shared__ __align__(1024) unsigned char storage[];
-    executeGroupedBF16Post<true>(args, resident, rounded, ws, &fp8, scratch, storage);
+    executeGroupedBF16Post(args, resident, rounded, ws, fp8, scratch, storage);
 }
 
 const void *groupedBF16SharedFP8PostEntry()
@@ -183,11 +164,6 @@ const void *groupedBF16SharedFP8PostEntry()
 }
 
 static_assert(grouped_bf16::kThreads == kGroupedBF16PostThreads);
-
-const void *groupedBF16PostEntry()
-{
-    return reinterpret_cast<const void *>(groupedBF16Post);
-}
 
 #if CUDART_VERSION >= 13000
 /** @brief Select the grouped work grid without changing the original selectors. */

@@ -12,6 +12,7 @@
 #include "kernels/common/NativeCooperativeKernel.h"
 
 #include "CUDADeepSeekV4DecodeIngress.h"
+#include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/common/DeviceRowRange.h"
 
@@ -27,6 +28,7 @@ namespace llaminar2::deepseek4::cuda
         std::optional<HCWriteArgs> priorFFN; ///< Original reduced FFN publication at this ingress boundary.
         /// Original projection family selected by the graph owner from the admitted topology.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
+        IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Shared dense-TP shortlist contract.
         std::span<std::uint16_t> splitPlanes; ///< Exact retained PMA bank for the Hopper dense TP member.
     };
 

@@ -33,7 +33,7 @@
 #include "kernels/cuda/gemm/CUDAQuantisedGemmKernel.h"
 #include "kernels/cuda/moe/CUDAMoEBatchInvariantPolicy.h"
 #include "kernels/cuda/moe/CUDAMoEKernel.h"
-#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "config/DeepSeekV4FastArithmeticAdmission.h"
 #include "loaders/PreparedWeightStore.h"
 #include "transfer/TransferEngine.h"
 
@@ -912,7 +912,7 @@ namespace
                 h = (h ^ reinterpret_cast<std::uintptr_t>(ptr)) * 1099511628211ull;
             if (const auto fp8 = admittedSharedFP8Owner()) h = fp8->captureSignature(h);
             if (prefill() && !verifier())
-                h = mixPrefillHCMixerIdentity(h, startupPrefillHCMixerArithmetic());
+                h = mixPrefillHCMixerIdentity(h, prefillHCMixerArithmetic(prefill()->routedArithmetic));
             if (decodeRoutedFormat_) h = (h ^ static_cast<std::uint64_t>(*decodeRoutedFormat_)) * 1099511628211ull;
             h = (h ^ static_cast<std::uint64_t>(localAttention_.has_value())) * 1099511628211ull;
             if (postRoundedBytes_)
@@ -971,10 +971,11 @@ namespace
             const auto fp8 = owner(sharedProjections_[0]);
             requirePost(fp8 == owner(sharedProjections_[1]) && fp8 == owner(sharedProjections_[2]),
                 "DeepSeek-V4 shared FP8 capture requires one immutable triplet owner");
-            const bool admittedFP8 = deepseek4::resolveSharedArithmetic(device(), "deepseek4") ==
-                deepseek4::SharedArithmetic::HopperFP8K128V2;
-            requirePost(static_cast<bool>(fp8) == admittedFP8,
-                "DeepSeek-V4 shared FP8 prepared owner disagrees with participant admission");
+            // Decode shares the immutable prepared triplet. Only counted prefill
+            // also has a routed workspace decision to cross-check against it.
+            if (const auto *p = prefill())
+                requirePost(static_cast<bool>(fp8) == requiresGroupedRoutedPrefillWorkspace(p->routedArithmetic),
+                    "DeepSeek-V4 shared FP8 prepared owner disagrees with participant admission");
             return fp8;
         }
 

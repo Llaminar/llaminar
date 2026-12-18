@@ -51,7 +51,7 @@ namespace llaminar2::deepseek4::cuda
         DeviceMoEWeightFormat format;
         ExpertSwiGLUActivationPolicy activation;
         std::span<float> gateScratch, upScratch, output;
-        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> diagnosticFP8 = {};
+        std::shared_ptr<const ::llaminar2::deepseek4::SharedFP8PreparedOwner> preparedFP8 = {};
     };
 
     using DecodeSharedExpertBinding = std::variant<PackedDecodeSharedExpertBinding, FloatingDecodeSharedExpertBinding>;

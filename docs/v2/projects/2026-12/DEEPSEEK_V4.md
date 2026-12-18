@@ -53,7 +53,7 @@ Generic code reads these rules from one typed record, `src/v2/models/ModelCapabi
 (`modelCapabilitiesOf()`), never from the architecture name: attention-state owner, chat-template source,
 planning geometry, compute backends (the ROCm flag), pipeline support, the dense TP contract with FP32
 collectives, learned-MTP admission, DSpark pairing and the backends it is admitted on (none yet), the continuation backends with
-image prompts and the diagnostic arithmetic switches. The dense TP contract is backend-neutral: its FP32
+image prompts. The dense TP contract is backend-neutral: its FP32
 sums run on the participants' own collective (NCCL on CUDA, RCCL on ROCm). Enabling a backend for
 DeepSeek-V4 is a one-line flag change there once that backend is qualified (`compute.rocm` for the native
 ROCm lane, `prompt_images.rocm` for a ROCm vision tower, `dspark.*` after the main-GGUF DSpark redesign). Automatic
@@ -94,8 +94,11 @@ Official QAT (`inference/kernel.py`, `scale_fmt=ue8m0`) is implemented once for 
 
 - Window KV and main compressor output: nope channels pass through FP8 E4M3 in blocks of 64 with scale
   `2^ceil(log2(max(amax, 1e-4) · fl(1/448)))`; the RoPE channels are BF16.
-- Indexer query (after RoPE) and indexer compressor output: Hadamard (Sylvester order, scaled by d^-0.5),
+- Original indexer compressor output and queries (after RoPE): Hadamard (Sylvester order, scaled by d^-0.5),
   then FP4 E2M1 in blocks of 32 with scale `2^ceil(log2(max(amax, 6·2^-126) · fl(1/6)))`.
+  The [grouped Hopper TP family](DEEPSEEK_V4_PREFILL.md#cohort-admission) instead rounds Hadamard
+  queries and keys to BF16 before computing the E4M3 scale above over all 128 channels. Both prefill
+  and decode consume the same keys. Decode applies the query and key scales after four K32 MMA issues.
 - Rounding is round-to-nearest-even; the scale formulas match `fast_round_scale`.
 
 `HeadNormRope` applies the QAT as a post-operation, so `K_PROJ` holds exactly the stored window values.
@@ -106,20 +109,20 @@ Persistent banks are arena roots of packed records, laid out `[layer][sequence][
 |---|---|---|---|
 | Raw window ring | 584 B `fp8_ds_mla` (448 E4M3 + 64 BF16 + 7 UE8M0 + pad) | window (128) | 3.2 MB fixed |
 | Main compressed pool (CSA/HCA) | 584 B | ctx/4, ctx/128 | 21 × 146 + 20 × 4.56 B per token |
-| Indexer pool (CSA) | 68 B MXFP4 (64 B nibbles + 4 E8M0) | ctx/4 | 21 × 17 B per token |
+| Indexer pool (CSA) | 68 B MXFP4 (64 B nibbles + 4 E8M0) or 132 B Hopper (128 E4M3 + FP32 scale) | ctx/4 | 21 × 17 or 21 × 33 B per token |
 | Compressor KV/score state | FP32, as official | 2 × ratio | 22 MB fixed |
 | Indexer score scratch | FP32 | min(rows, 64 MiB / (4 · ctx/4)) | ≤ 64 MiB |
 
-Context-proportional state is 3,514 B/token (3.43 GiB at 1M context). vLLM uses 3.4–3.8 KB with an FP8 indexer;
-the MXFP4 indexer here is lossless under the FP4 QAT.
+Context-proportional state is about 3,514 B/token with MXFP4 keys or 3,850 B/token with E4M3 keys.
+With 1,048,576 positions, E4M3 adds 336 MiB per participant before prefix and workspace accounting.
 
 Each chunk reads its own window keys and compressor projections from scratch; earlier positions come from the
 ring and state, which are overwritten only after their readers. Blocks that straddle chunks are therefore
-exact for any chunking. The banks are zeroed and published once at setup. Lightning-indexer per-32-block FP4
+exact for any chunking. The banks are zeroed and published once at setup. In the original indexer, per-32-block FP4
 dot products are exact in FP32 and heads accumulate with FMA in a fixed order, so CPU and CUDA scores are
 bit-identical; the CUDA QAT, Hadamard, record and score arithmetic uses explicit non-FTZ `.rn` operations
 (the TU builds with `--use_fast_math --ftz=true`), so subnormal results such as FP4 0.5 at the E8M0 floor
-match the CPU. Norm, RoPE and softmax arithmetic is not part of this byte contract. GPU indexer scoring runs
+match the CPU. E4M3 indexer scoring, norm, RoPE and softmax are outside this byte contract. GPU indexer scoring runs
 in passes bounded by `kDeepSeekV4IndexerScoreBudgetBytes` (64 MiB) with an exact top-k (score descending,
 block id ascending). Decode rows use a split sparse-attention kernel (head groups × 4 key chunks plus a
 combine; only chunk 0 seeds the sink).

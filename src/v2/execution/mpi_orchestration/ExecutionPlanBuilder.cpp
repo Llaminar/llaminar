@@ -18,7 +18,6 @@
  */
 
 #include "ExecutionPlanBuilder.h"
-#include "config/DeepSeekV4FastArithmeticAdmission.h"
 #include "planning/RankHardwareOwnership.h"
 #include "../moe/MoERoutedExpertPlacementPlan.h"
 #include "../../utils/Logger.h"
@@ -556,18 +555,6 @@ namespace llaminar2
                 });
             }))
             throw std::invalid_argument(std::string(caps.cuda_build_message));
-
-        if (caps.diagnostic_arithmetic == ModelDiagnosticArithmetic::DeepSeekV4)
-        {
-            using deepseek4::FastArithmeticTopology;
-            const bool includes_cpu = any_device([](const GlobalDeviceAddress &device) {
-                return device.device_type == DeviceType::CPU;
-            });
-            deepseek4::requireFastArithmeticTopology(includes_cpu
-                ? FastArithmeticTopology::IncludesCPU : FastArithmeticTopology::GPUOnly);
-            deepseek4::requireFastIndexerTopology(std::any_of(plans.begin(), plans.end(),
-                [](const auto &plan) { return plan.usesLocalTP(); }));
-        }
 
         // Declared ngram source/cache roles may be outside compute domains,
         // including opposite-vendor storage-only GPUs. Authenticate their

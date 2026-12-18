@@ -1948,7 +1948,8 @@ namespace llaminar2
         std::vector<std::pair<std::string, const NativeQuantisedFormatInfo *>> weight_formats;
         weight_formats.reserve(gemm_weights.size());
         std::map<int, deepseek4::SharedFP8TripletJobs> sharedFP8Jobs;
-        if (deepseek4::resolveSharedArithmetic(target_device, loader_.architecture()) ==
+        if (deepseek4::resolveSharedArithmetic(target_device, loader_.architecture(),
+                deepseek_v4_family_.load(std::memory_order_acquire)) ==
             deepseek4::SharedArithmetic::HopperFP8K128V2)
         {
             for (std::size_t i = 0; i < gemm_weights.size(); ++i)
