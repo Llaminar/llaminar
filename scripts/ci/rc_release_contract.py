@@ -4,12 +4,19 @@
 """Pure schema, tag grammar, lane definitions, and certificate verification for RC QFN releases.
 
 Tagging a protected ``master`` commit with an RC tag (``YYYY-MM-DD.N-rc.M`` or
-``vX.Y.Z-rc.M``) triggers parallel QFN certification on the self-hosted Xeon
-runner (``4xmi50`` on NUMA 1 in parallel with ``2x3090`` on NUMA 0) against the
-exact already-published immutable GHCR runtime image. Once both lanes pass all
-three gates (KLD report, benchmark, and 10-phase OpenCode stress), the promoter
-tags the already-published AVX512, AVX2, and ARM64 Docker images, tags and
-publishes the full GitHub release, and untags the RC.
+``vX.Y.Z-rc.M``) triggers QFN certification on the self-hosted Xeon runner
+against the exact already-published immutable GHCR runtime image:
+
+- NUMA 1 ROCm group (``rocm-numa1``, sequential to avoid MI50 overlap):
+  ``4xmi50`` (ROCm TP=4, ``UD-Q4_K_XL``) followed by ``8xmi50`` (ROCm PP 4+4,
+  ``Q8_0``, 256K context, ``FP16`` KV)
+- NUMA 0 CUDA group (``cuda-numa0``, concurrent in parallel with NUMA 1):
+  ``2x3090`` (CUDA TP=2, ``UD-IQ1_M``)
+
+Once all lanes pass all three gates (KLD report, benchmark, and 10-phase
+OpenCode stress), the promoter tags the already-published AVX512, AVX2, and
+ARM64 Docker images, tags and publishes the full GitHub release, and untags
+the RC.
 """
 from __future__ import annotations
 
@@ -20,7 +27,7 @@ import math
 from pathlib import Path
 import re
 import statistics
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from production_artifacts import digest, positive
 
@@ -248,7 +255,7 @@ REGISTRY_REF_RE = re.compile(r"^ghcr\.io/[^@\s]+@sha256:[0-9a-f]{64}$")
 
 @dataclass(frozen=True)
 class RCLaneSpec:
-    """Typed hardware and model declaration for one parallel Xeon RC lane."""
+    """Typed hardware and model declaration for one Xeon RC certification lane."""
 
     lane_id: str
     display_name: str
@@ -263,12 +270,29 @@ class RCLaneSpec:
     serving_args: tuple[str, ...]
     benchmark_context: int
     kld_plan_args: tuple[str, ...]
+    strategy: str = "tp"
+    execution_group: str = ""
+    pipeline_domains: tuple[tuple[str, int], ...] = ()
+    pipeline_layers: int | None = None
+    require_full_context: bool = False
 
     def device_counts_dict(self) -> dict[str, int]:
         return dict(self.device_counts)
 
     def coding_configuration(self, model_path: Path) -> dict[str, Any]:
         """Build the canonical CodingCell configuration contract for this lane."""
+        planning: dict[str, Any] = {
+            "mode": "auto",
+            "strategy": self.strategy,
+            "device_counts": self.device_counts_dict(),
+            "mpi_ranks": 1,
+        }
+        if self.pipeline_domains:
+            planning["pipeline_domains"] = [
+                {"backend": backend, "devices": devices}
+                for backend, devices in self.pipeline_domains
+            ]
+            planning["pipeline_layers"] = self.pipeline_layers
         return {
             "id": f"rc_qfn_{self.lane_id}",
             "model": str(model_path),
@@ -282,12 +306,7 @@ class RCLaneSpec:
                 "context_length": self.benchmark_context,
                 "readiness_timeout_seconds": 1800,
                 "cell_timeout_seconds": {"AVX512": 7200, "AVX2": 7200},
-                "planning": {
-                    "mode": "auto",
-                    "strategy": "tp",
-                    "device_counts": self.device_counts_dict(),
-                    "mpi_ranks": 1,
-                },
+                "planning": planning,
             },
             "runtime": {
                 "generation": {
@@ -328,6 +347,46 @@ RC_QFN_LANES: tuple[RCLaneSpec, ...] = (
             "--ngram-storage", "ram",
             "--context-length", "4096",
         ),
+        strategy="tp",
+        execution_group="rocm-numa1",
+    ),
+    RCLaneSpec(
+        lane_id="8xmi50",
+        display_name="8xMI50 (ROCm PP 4+4) · QFN Q8_0 (256K FP16 KV)",
+        quant_name="Q8_0",
+        model_relpath="Qwen3.8-Flash-Next-GGUF/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
+        mtp_relpath="Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        backends="ROCm",
+        device_counts=(("rocm", 8),),
+        port=19082,
+        numa_cpus="28-55",
+        env=(("ROCR_VISIBLE_DEVICES", "1,2,3,4,6,7,8,9"),),
+        serving_args=(
+            "--only-backends", "rocm",
+            "--only-strategies", "pp",
+            "--auto-device-counts", "rocm=8",
+            "--auto-pipeline-stage-widths", "4,4",
+            "--kv-cache-precision", "fp16",
+            "--ngram-storage", "ram",
+        ),
+        benchmark_context=262144,
+        kld_plan_args=(
+            "--only-backends", "rocm",
+            "--only-strategies", "pp",
+            "--auto-device-counts", "rocm=8",
+            "--auto-pipeline-stage-widths", "4,4",
+            "--no-mtp",
+            "--no-prefix-cache",
+            "--activation-precision", "fp32",
+            "--kv-cache-precision", "fp16",
+            "--ngram-storage", "ram",
+            "--context-length", "4096",
+        ),
+        strategy="pp",
+        execution_group="rocm-numa1",
+        pipeline_domains=(("rocm", 4), ("rocm", 4)),
+        pipeline_layers=48,
+        require_full_context=True,
     ),
     RCLaneSpec(
         lane_id="2x3090",
@@ -359,10 +418,42 @@ RC_QFN_LANES: tuple[RCLaneSpec, ...] = (
             "--ngram-storage", "ram",
             "--context-length", "4096",
         ),
+        strategy="tp",
+        execution_group="cuda-numa0",
     ),
 )
 
 RC_LANE_IDS: tuple[str, ...] = tuple(lane.lane_id for lane in RC_QFN_LANES)
+RC_LANES_BY_ID: Mapping[str, RCLaneSpec] = {lane.lane_id: lane for lane in RC_QFN_LANES}
+# Historical two-lane RC QFN releases (e.g. 2026-12-15.1) remain archivable by
+# build_public_docs.py; current certifications strictly require all RC_LANE_IDS.
+RC_LEGACY_TWO_LANE_IDS: tuple[str, ...] = ("4xmi50", "2x3090")
+
+
+def rc_execution_groups(
+    lanes: Sequence[RCLaneSpec] = RC_QFN_LANES,
+) -> tuple[tuple[str, tuple[RCLaneSpec, ...]], ...]:
+    """Partition lanes into disjoint hardware execution groups preserving lane order.
+
+    Distinct execution groups run concurrently across disjoint NUMA nodes and GPU
+    vendors (``rocm-numa1`` in parallel with ``cuda-numa0``), while lanes sharing
+    accelerators within the same group (``4xmi50`` then ``8xmi50`` on NUMA 1)
+    execute strictly sequentially so MI50s 1..4 are never contended.
+    """
+    grouped: dict[str, list[RCLaneSpec]] = {}
+    for lane in lanes:
+        group = lane.execution_group or lane.lane_id
+        grouped.setdefault(group, []).append(lane)
+    return tuple((group, tuple(members)) for group, members in grouped.items())
+
+
+def archived_rc_lane_ids(asset_names: Iterable[str]) -> tuple[str, ...]:
+    """Resolve the exact sealed lane set for an archived RC release asset list."""
+    names = set(asset_names)
+    for candidate in (RC_LANE_IDS, RC_LEGACY_TWO_LANE_IDS):
+        if set(rc_release_asset_names(candidate)) <= names:
+            return candidate
+    raise ValueError("Archived RC release assets do not match a known sealed lane set")
 
 
 def is_rc_tag(tag: str) -> bool:
@@ -453,7 +544,7 @@ def validate_image_triad(triad: Mapping[str, Any], repository: str, revision: st
         seen_ids.add(entry["id"])
 
 
-def rc_release_asset_names() -> list[str]:
+def rc_release_asset_names(lane_ids: Sequence[str] = RC_LANE_IDS) -> list[str]:
     """Return the exact compact release asset inventory attached to a promoted RC release."""
     names = [
         "rc-certificate.json",
@@ -462,7 +553,7 @@ def rc_release_asset_names() -> list[str]:
         "benchmarks.svg",
         "test-run.json",
     ]
-    for lane_id in RC_LANE_IDS:
+    for lane_id in lane_ids:
         names.extend([
             f"kld-{lane_id}.json",
             f"kld-{lane_id}-rows.csv",
@@ -670,6 +761,16 @@ def validate_opencode_report(report: Mapping[str, Any], lane_id: str, revision: 
             or controller.get("observer_retired") is not True
             or controller.get("workload_returncode") != 0):
         raise ValueError(f"OpenCode controller lifecycle incomplete for {lane_id}")
+    lane = RC_LANES_BY_ID.get(lane_id)
+    if lane is not None and lane.require_full_context:
+        admission = controller.get("context_admission")
+        if (not isinstance(admission, Mapping)
+                or admission.get("context_tokens") != lane.benchmark_context
+                or admission.get("model_maximum_admitted") is not True):
+            raise ValueError(
+                f"OpenCode lane {lane_id} did not admit required full context "
+                f"{lane.benchmark_context}: {admission!r}"
+            )
 
 
 def validate_rc_certificate(
@@ -683,8 +784,9 @@ def validate_rc_certificate(
     expected_rc_tag: str | None = None,
     expected_release_tag: str | None = None,
     allow_legacy_v1_benchmark: bool = False,
+    allow_legacy_two_lane: bool = False,
 ) -> None:
-    """Revalidate the sealed RC certificate against its image triad and all 6 lane reports."""
+    """Revalidate the sealed RC certificate against its image triad and all lane reports."""
     if (certificate.get("schema") != RC_CERTIFICATE_SCHEMA
             or certificate.get("complete") is not True
             or certificate.get("passed") is not True
@@ -707,11 +809,23 @@ def validate_rc_certificate(
         raise ValueError("RC certificate image triad digest mismatch")
     avx512_id = triad["images"]["AVX512"]["id"]
     cert_lanes = certificate.get("lanes")
-    if not isinstance(cert_lanes, Mapping) or set(cert_lanes) != set(RC_LANE_IDS):
-        raise ValueError("RC certificate must cover both 4xmi50 and 2x3090 lanes")
-    if set(lanes) != set(RC_LANE_IDS):
-        raise ValueError("Provided lane reports do not cover both 4xmi50 and 2x3090")
-    for lane_id in RC_LANE_IDS:
+    allowed_lane_sets = [RC_LANE_IDS]
+    if allow_legacy_two_lane:
+        allowed_lane_sets.append(RC_LEGACY_TWO_LANE_IDS)
+    expected_lane_ids: tuple[str, ...] | None = None
+    if isinstance(cert_lanes, Mapping):
+        for candidate in allowed_lane_sets:
+            if set(cert_lanes) == set(candidate):
+                expected_lane_ids = candidate
+                break
+    if expected_lane_ids is None:
+        raise ValueError(
+            f"RC certificate must cover all required lanes {RC_LANE_IDS}; got "
+            f"{sorted(cert_lanes) if isinstance(cert_lanes, Mapping) else cert_lanes!r}"
+        )
+    if set(lanes) != set(expected_lane_ids):
+        raise ValueError(f"Provided lane reports do not cover required lanes {expected_lane_ids}")
+    for lane_id in expected_lane_ids:
         lane_reports = lanes[lane_id]
         validate_kld_report(lane_reports["kld"], lane_id, revision, avx512_id)
         validate_benchmark_report(
@@ -735,13 +849,16 @@ def render_rc_benchmarks_svg(
     benchmarks: Mapping[str, Mapping[str, Any]],
 ) -> str:
     """Render a clearly labelled deterministic SVG throughput chart across MTP Off and Dynamic MTP (Prose/Code)."""
+    selected_lanes = tuple(lane for lane in RC_QFN_LANES if lane.lane_id in benchmarks)
+    if not selected_lanes:
+        raise ValueError("Cannot render RC benchmark chart without lane data")
     width, row_height, header = 840, 138, 76
-    height = header + row_height * len(RC_QFN_LANES) + 28
-    parsed = {lane.lane_id: benchmark_summary_rates(benchmarks[lane.lane_id]) for lane in RC_QFN_LANES}
-    max_prefill = max(float(parsed[l.lane_id]["prefill"]) for l in RC_QFN_LANES)
+    height = header + row_height * len(selected_lanes) + 28
+    parsed = {lane.lane_id: benchmark_summary_rates(benchmarks[lane.lane_id]) for lane in selected_lanes}
+    max_prefill = max(float(parsed[l.lane_id]["prefill"]) for l in selected_lanes)
     decode_vals = [
         float(val)
-        for l in RC_QFN_LANES
+        for l in selected_lanes
         for key in ("decode_mtp_off", "decode_mtp_dynamic_prose", "decode_mtp_dynamic_code")
         for val in (parsed[l.lane_id][key],)
         if val is not None
@@ -758,7 +875,7 @@ def render_rc_benchmarks_svg(
         '256-tok decode · median of 3 runs</text>',
     ]
     bar_x, bar_max = 264, 340
-    for idx, lane in enumerate(RC_QFN_LANES):
+    for idx, lane in enumerate(selected_lanes):
         y = header + idx * row_height
         rates = parsed[lane.lane_id]
         lines.append(
@@ -825,7 +942,8 @@ def render_rc_release_notes(
         f"Promoted automatically from RC tag `{rc_tag}` after [certification run]({run_url}) "
         "passed **KLD accuracy**, **production benchmarks** (MTP Off + Dynamic MTP on realistic "
         "non-repetitive prose and C++20 code prompts), and **10-phase OpenCode stress** "
-        "in parallel across `4xMI50` (NUMA 1, ROCm TP=4) and `2xRTX 3090` (NUMA 0, CUDA TP=2).",
+        "across `4xMI50` (NUMA 1, ROCm TP=4), `8xMI50` (NUMA 1, ROCm PP 4+4, Q8_0 256K FP16 KV), "
+        "and `2xRTX 3090` (NUMA 0, CUDA TP=2).",
         "",
         "| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 10-Phase |",
         "|---|---|---:|---:|---:|---:|---|---|---:|---:|",
@@ -917,8 +1035,9 @@ def render_readme_latest_release(
         cert_link = f" ([certification run]({run_url}))" if run_url else ""
         lines.extend([
             "",
-            f"Certified in parallel on `llaminar-xeon`{cert_link} across `4xMI50` (ROCm TP=4) "
-            "and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD accuracy, production "
+            f"Certified on `llaminar-xeon`{cert_link} across `4xMI50` (ROCm TP=4), "
+            "`8xMI50` (ROCm PP 4+4, Q8_0 256K FP16 KV), and `2xRTX 3090` (CUDA TP=2) "
+            "for full-vocabulary PyTorch/HF KLD accuracy, production "
             "benchmarks (MTP Off + Dynamic MTP on realistic prose & C++20 code prompts), and "
             "10-phase OpenCode stress:",
             "",

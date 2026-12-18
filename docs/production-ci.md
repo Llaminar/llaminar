@@ -8,9 +8,10 @@ build-only AVX512, AVX2, and ARM64 runtime images (`master`, `master-avx2`,
 (`.github/workflows/release-certification.yml`) is triggered automatically by
 pushing an RC tag (`YYYY-MM-DD.N-rc.M` or `vX.Y.Z-rc.M`) on a protected `master`
 commit. It qualifies the already-published immutable GHCR `AVX512` runtime image
-in parallel across `4xMI50` (`UD-Q4_K_XL`, ROCm TP=4) and `2xRTX 3090`
-(`UD-IQ1_M`, CUDA TP=2) on `llaminar-xeon` for full-vocabulary PyTorch/HF
-KLD panels, production benchmarks, and 5-phase OpenCode stress, then tags all
+on `llaminar-xeon` across NUMA 1 ROCm (`4xMI50` `UD-Q4_K_XL` TP=4 followed by
+`8xMI50` `Q8_0` PP 4+4 at 256K context with `FP16` KV) in parallel with NUMA 0
+CUDA (`2xRTX 3090` `UD-IQ1_M` TP=2) for full-vocabulary PyTorch/HF KLD panels,
+production benchmarks, and 10-phase OpenCode stress, then tags all
 three vetted GHCR images (`<tag>`, `<tag>-avx2`, `<tag>-arm64`), publishes the
 full GitHub release (`<tag>`), deploys public docs, and untags the RC.
 
@@ -575,8 +576,8 @@ untouched for manual retirement, but no live runner consumes it.
 flowchart TD
     D[Protected master commit + published AVX512/AVX2/ARM64 triad] --> RC[Push RC tag: YYYY-MM-DD.N-rc.M or vX.Y.Z-rc.M]
     RC --> S[Admit protected master commit & wait for CI image publication]
-    S --> C[Parallel Xeon certification: 4xMI50 UD-Q4_K_XL || 2xRTX 3090 UD-IQ1_M]
-    C --> G1[Per-lane: PyTorch/HF KLD + Benchmark + 5-phase OpenCode]
+    S --> C[Parallel Xeon certification: 4xMI50 UD-Q4_K_XL + 8xMI50 PP 4+4 Q8_0 256K FP16 KV || 2xRTX 3090 UD-IQ1_M]
+    C --> G1[Per-lane: PyTorch/HF KLD + Benchmark + 10-phase OpenCode]
     G1 --> P[Promote vetted AVX512/AVX2/ARM64 GHCR tags, publish full release, untag RC]
     P --> DOC[Publish public release documentation and certificates]
 ```
@@ -601,11 +602,14 @@ Pushing an RC tag triggers `.github/workflows/release-certification.yml`
 2. **Parallel QFN Xeon certification (`certify`)** runs `run_rc_qfn_certification.py certify`
    on `llaminar-xeon` (serialized via `llaminar-xeon-gpu-gate`) against the
    exact immutable `AVX512` GHCR digest while authenticating all three published
-   image manifests (`images.json`). Two parallel worker threads exercise disjoint
-   hardware simultaneously:
-   - **`4xmi50` (NUMA 1, ROCm TP=4, `ROCR_VISIBLE_DEVICES=1,2,3,4`, port 19080)**:
+   image manifests (`images.json`). Two parallel execution groups exercise
+   disjoint NUMA nodes and GPU vendors simultaneously (while ROCm lanes sharing
+   MI50s 1..4 execute sequentially inside `rocm-numa1`):
+   - **`4xmi50` (`rocm-numa1`, NUMA 1, ROCm TP=4, `ROCR_VISIBLE_DEVICES=1,2,3,4`, port 19080)**:
      `Qwen3.8-Flash-Next-UD-Q4_K_XL` (+ shared Q8_0 MTP predictor)
-   - **`2x3090` (NUMA 0, CUDA TP=2, port 19081)**:
+   - **`8xmi50` (`rocm-numa1`, NUMA 1, ROCm PP 4+4, `ROCR_VISIBLE_DEVICES=1,2,3,4,6,7,8,9`, port 19082)**:
+     `Qwen3.8-Flash-Next-Q8_0` (+ shared Q8_0 MTP predictor, 256K context, `--kv-cache-precision fp16`)
+   - **`2x3090` (`cuda-numa0`, NUMA 0, CUDA TP=2, port 19081)**:
      `Qwen3.8-Flash-Next-UD-IQ1_M` (+ shared Q8_0 MTP predictor, `--kv-cache-precision q8_1`)
    Each lane runs three gates sequentially on its dedicated GPUs:
    - Full-vocabulary FP64 **KLD report** against independent CPU/FP32 PyTorch/HF
@@ -614,16 +618,16 @@ Pushing an RC tag triggers `.github/workflows/release-certification.yml`
      `/usr/local/bin/llaminar_model_kld_canary` binary inside the published runtime
      image, including byte-identical request-reset proof.
    - Production **Benchmark** (`llaminar2 benchmark`).
-   - **5-phase OpenCode stress** (`opencode_cell_runtime.run_app()`) inside an
+   - **10-phase OpenCode stress** (`opencode_cell_runtime.run_app()`) inside an
      isolated `suite-driver` container.
-   Only when both lanes pass all three gates is `rc-certificate.json` sealed.
+   Only when all three lanes pass all three gates is `rc-certificate.json` sealed.
 3. **Auto-promotion & RC untagging (`promote`)** runs `promote_rc_release.py`
    on `ubuntu-24.04`: it cryptographically revalidates `rc-certificate.json`,
-   `release-source.json`, `images.json`, all six lane reports, and KLD CSV SHA-256s;
+   `release-source.json`, `images.json`, all nine lane reports, and KLD CSV SHA-256s;
    aliases all three vetted GHCR images (`<tag>`, `<tag>-avx2`, `<tag>-arm64`)
    without rebuilding (`docker buildx imagetools create --prefer-index=false`);
    creates and publishes the full GitHub release + final git tag (`<tag>`) with
-   all 15 proof assets attached; and deletes `refs/tags/<rc_tag>` only after the
+   all 20 proof assets attached; and deletes `refs/tags/<rc_tag>` only after the
    full release and image tags are live.
 4. **Documentation (`documentation`)** runs `docs.yml` (`build_public_docs.py`)
    to publish the release archive and certificates to GitHub Pages.

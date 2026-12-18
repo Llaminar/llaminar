@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 ## @file run_rc_qfn_certification.py
-# @brief Run parallel QFN 4xMI50 and 2xRTX 3090 KLD, benchmark, and OpenCode certification for an RC tag.
-"""Run parallel QFN 4xMI50 and 2xRTX 3090 KLD, benchmark, and OpenCode certification for an RC tag.
+# @brief Run Xeon QFN 4xMI50, 8xMI50 PP(4,4) Q8_0 256K FP16 KV, and 2xRTX 3090 KLD, benchmark, and OpenCode certification for an RC tag.
+"""Run Xeon QFN 4xMI50, 8xMI50 PP(4,4), and 2xRTX 3090 KLD, benchmark, and OpenCode certification for an RC tag.
 
 Executes inside a single self-hosted Xeon runner job (``llaminar-xeon``)
 against the exact already-published immutable GHCR ``AVX512`` runtime image
 for the tagged protected ``master`` commit, while authenticating the matching
 ``AVX2`` and ``ARM64`` GHCR runtime images for zero-rebuild promotion:
 
-- Lane ``4xmi50`` (NUMA 1, ROCm TP=4, ``ROCR_VISIBLE_DEVICES=1,2,3,4``, port 19080):
-  ``Qwen3.8-Flash-Next-UD-Q4_K_XL`` (+ shared Q8_0 MTP predictor for serving/benchmarks)
-- Lane ``2x3090`` (NUMA 0, CUDA TP=2, port 19081):
-  ``Qwen3.8-Flash-Next-UD-IQ1_M`` (+ shared Q8_0 MTP predictor, ``--kv-cache-precision q8_1``)
+- Execution group ``rocm-numa1`` (NUMA 1, sequential so MI50s 1..4 never contend):
+  - Lane ``4xmi50`` (ROCm TP=4, ``ROCR_VISIBLE_DEVICES=1,2,3,4``, port 19080):
+    ``Qwen3.8-Flash-Next-UD-Q4_K_XL`` (+ shared Q8_0 MTP predictor for serving/benchmarks)
+  - Lane ``8xmi50`` (ROCm PP 4+4, ``ROCR_VISIBLE_DEVICES=1,2,3,4,6,7,8,9``, port 19082):
+    ``Qwen3.8-Flash-Next-Q8_0`` (+ shared Q8_0 MTP predictor, 256K context, ``--kv-cache-precision fp16``)
+- Execution group ``cuda-numa0`` (NUMA 0, concurrent in parallel with ``rocm-numa1``):
+  - Lane ``2x3090`` (CUDA TP=2, port 19081):
+    ``Qwen3.8-Flash-Next-UD-IQ1_M`` (+ shared Q8_0 MTP predictor, ``--kv-cache-precision q8_1``)
 
-Both hardware lanes run concurrently in separate threads using strictly disjoint
-GPU passthrough, ports, driver containers, and output directories. Each lane runs:
+Disjoint hardware execution groups run concurrently in separate threads using
+disjoint GPU passthrough, ports, driver containers, and output directories;
+lanes sharing MI50 GPUs run strictly sequentially inside ``rocm-numa1``. Each lane runs:
 1. Full-vocabulary FP64 KLD report against independent CPU/FP32 PyTorch/HF
    frozen-history references via ``/usr/local/bin/llaminar_model_kld_canary``
    inside the immutable published runtime image (with byte-identical reset proof).
@@ -290,7 +295,7 @@ def run_lane_kld(
         (kld_dir, str(kld_dir), False),
     ])
 
-    # 1. Derive the exact production auto-planned TP config for this lane on its own NUMA node.
+    # 1. Derive the exact production auto-planned config for this lane on its own NUMA node.
     cpuset_args = [f"--cpuset-cpus={lane.numa_cpus}"]
     plan_file = kld_dir / "kld-plan.json"
     _run_logged(
@@ -321,7 +326,7 @@ def run_lane_kld(
 
     # 3. Assemble schema-2 KLD workload bound to exact source/reference metadata.
     topology = {
-        "id": f"rc-{lane.lane_id}-tp",
+        "id": f"rc-{lane.lane_id}-{lane.strategy}",
         "backend": lane.backends.lower(),
         "canonical_cell": f"rc_qfn_{lane.lane_id}",
         "expected_config": described["config"],
@@ -754,6 +759,16 @@ def execute_opencode_lane_inner(args: argparse.Namespace) -> int:
         report["passed"] = bool(controller.get("passed"))
         if controller.get("errors"):
             report["errors"].extend(controller["errors"])
+        if lane.require_full_context:
+            admission = controller.get("context_admission") or {}
+            if (admission.get("context_tokens") != lane.benchmark_context
+                    or admission.get("model_maximum_admitted") is not True):
+                report["errors"].append(
+                    f"Required full context {lane.benchmark_context} was not admitted "
+                    f"(observed={admission.get('context_tokens')!r}, "
+                    f"model_maximum_admitted={admission.get('model_maximum_admitted')!r})"
+                )
+                report["passed"] = False
     except BaseException as exc:
         report["errors"].append(repr(exc))
         raise
@@ -825,8 +840,43 @@ def run_one_lane(
     return {"kld": kld, "benchmark": bench, "opencode": oc, "elapsed_seconds": elapsed}
 
 
+def execute_lane_groups(
+    groups: tuple[tuple[str, tuple[contract.RCLaneSpec, ...]], ...],
+    lane_runner,
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """Run disjoint hardware execution groups in parallel and shared-GPU lanes sequentially."""
+    lane_results: dict[str, dict] = {}
+    errors: dict[str, str] = {}
+
+    def _run_group(group_name: str, group_lanes: tuple[contract.RCLaneSpec, ...]) -> tuple[dict[str, dict], dict[str, str]]:
+        group_results: dict[str, dict] = {}
+        group_errors: dict[str, str] = {}
+        for lane in group_lanes:
+            try:
+                group_results[lane.lane_id] = lane_runner(lane)
+            except Exception as exc:
+                group_errors[lane.lane_id] = repr(exc)
+                print(
+                    f"[rc-cert][{group_name}][{lane.lane_id}] FAILED: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return group_results, group_errors
+
+    with ThreadPoolExecutor(max_workers=len(groups)) as pool:
+        futures = {
+            pool.submit(_run_group, group_name, group_lanes): group_name
+            for group_name, group_lanes in groups
+        }
+        for future in as_completed(futures):
+            group_results, group_errors = future.result()
+            lane_results.update(group_results)
+            errors.update(group_errors)
+    return lane_results, errors
+
+
 def execute_certify(args: argparse.Namespace) -> int:
-    """Coordinate parallel 4xMI50 || 2xRTX 3090 RC certification and seal the certificate."""
+    """Coordinate Xeon RC certification (rocm-numa1: 4xMI50 -> 8xMI50 || cuda-numa0: 2xRTX 3090) and seal certificate."""
     release_tag = contract.parse_rc_tag(args.rc_tag)
     output = args.output.resolve()
     if output.exists():
@@ -850,32 +900,24 @@ def execute_certify(args: argparse.Namespace) -> int:
     driver_image = build_driver_for_runtime(avx512, output)
     pytorch_image = ensure_pytorch_reference_image(output)
 
-    # Execute 4xMI50 (NUMA 1, ROCm) and 2xRTX 3090 (NUMA 0, CUDA) IN PARALLEL!
-    lane_results: dict[str, dict] = {}
-    errors: dict[str, str] = {}
+    # Execute disjoint hardware groups IN PARALLEL (rocm-numa1: 4xmi50 -> 8xmi50 || cuda-numa0: 2x3090).
     started = time.time()
-    with ThreadPoolExecutor(max_workers=len(contract.RC_QFN_LANES)) as pool:
-        futures = {
-            pool.submit(
-                run_one_lane,
-                lane,
-                runtime_image=runtime_image,
-                driver_image=driver_image,
-                pytorch_image=pytorch_image,
-                revision=args.revision,
-                models_root=args.models.resolve(strict=True),
-                ref_cache_root=args.reference_cache.resolve(),
-                output=output,
-            ): lane
-            for lane in contract.RC_QFN_LANES
-        }
-        for future in as_completed(futures):
-            lane = futures[future]
-            try:
-                lane_results[lane.lane_id] = future.result()
-            except Exception as exc:
-                errors[lane.lane_id] = repr(exc)
-                print(f"[rc-cert][{lane.lane_id}] FAILED: {exc}", file=sys.stderr, flush=True)
+    models_root = args.models.resolve(strict=True)
+    ref_cache_root = args.reference_cache.resolve()
+    groups = contract.rc_execution_groups()
+    lane_results, errors = execute_lane_groups(
+        groups,
+        lambda lane: run_one_lane(
+            lane,
+            runtime_image=runtime_image,
+            driver_image=driver_image,
+            pytorch_image=pytorch_image,
+            revision=args.revision,
+            models_root=models_root,
+            ref_cache_root=ref_cache_root,
+            output=output,
+        ),
+    )
 
     if errors:
         write_json(output / "rc-failures.json", {"rc_tag": args.rc_tag, "errors": errors})
@@ -952,7 +994,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    cert = sub.add_parser("certify", help="run parallel 4xMI50 || 2xRTX 3090 RC certification")
+    cert = sub.add_parser("certify", help="run Xeon RC certification (rocm-numa1: 4xMI50 -> 8xMI50 || cuda-numa0: 2xRTX 3090)")
     cert.add_argument("--repository", required=True)
     cert.add_argument("--revision", required=True)
     cert.add_argument("--rc-tag", required=True)

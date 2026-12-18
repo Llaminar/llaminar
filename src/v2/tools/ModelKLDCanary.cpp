@@ -272,7 +272,8 @@ json authenticateQFN(const accuracy::QFNObserverRequest &request, IOrchestration
         }
     }
     else if (surface == accuracy::QFNObservationSurface::CPUTailPipeline ||
-             surface == accuracy::QFNObservationSurface::FixedNativePipeline)
+             surface == accuracy::QFNObservationSurface::FixedNativePipeline ||
+             surface == accuracy::QFNObservationSurface::HomogeneousLocalPP)
     {
         requireQFN(owner->pipeline_prepared_plan && owner->pipeline_prepared_plan->admission() &&
                    owner->pipeline_prepared_plan->admission()->physicalAdmission() &&
@@ -447,7 +448,8 @@ json requireQFNPath(IOrchestrationRunner &runner, const json &observation,
     };
     for (const auto &address : runner.executionPlan().local_tp_devices) add(address);
     for (const auto &address : runner.executionPlan().local_pp_devices) add(address);
-    if (surface==accuracy::QFNObservationSurface::FixedNativePipeline)
+    if (surface == accuracy::QFNObservationSurface::FixedNativePipeline ||
+        surface == accuracy::QFNObservationSurface::HomogeneousLocalPP)
         for (const auto& stage:runner.executionPlan().local_pp_stage_tp_info)
             for (const auto& member:stage.devices) add(member);
     add(runner.executionPlan().primary_device);

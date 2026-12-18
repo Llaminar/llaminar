@@ -91,7 +91,8 @@ def download_assets(repository: str, metadata: dict, destination: Path) -> None:
     """Download the publisher's exact named public assets, without wildcards."""
     attached = [asset["name"] for asset in metadata["assets"]]
     if "rc-certificate.json" in attached:
-        names = rc_contract.rc_release_asset_names()
+        lane_ids = rc_contract.archived_rc_lane_ids(attached)
+        names = rc_contract.rc_release_asset_names(lane_ids)
     elif "release-certificate.json" in attached:
         names = release.release_asset_names(legacy_rc=False)
     elif "release-candidate.json" in attached:
@@ -285,12 +286,14 @@ def release_navigation(prefix: str) -> list[dict[str, str]]:
 
 
 def load_rc_qfn_evidence(repository: str, metadata: dict, assets: Path) -> PublishedEvidence:
-    """Authenticate an archived parallel-Xeon QFN RC-promoted release."""
+    """Authenticate an archived Xeon QFN RC-promoted release (current 3-lane or legacy 2-lane)."""
     certificate = read_json(assets / "rc-certificate.json")
     source = read_json(assets / "release-source.json")
     triad = read_json(assets / "images.json")
+    attached = [asset["name"] for asset in metadata["assets"]]
+    lane_ids = rc_contract.archived_rc_lane_ids(attached)
     lanes = {}
-    for lane_id in rc_contract.RC_LANE_IDS:
+    for lane_id in lane_ids:
         lanes[lane_id] = {
             "kld": read_json(assets / f"kld-{lane_id}.json"),
             "benchmark": read_json(assets / f"benchmark-{lane_id}.json"),
@@ -310,31 +313,34 @@ def load_rc_qfn_evidence(repository: str, metadata: dict, assets: Path) -> Publi
         lanes=lanes,
         expected_release_tag=metadata["tag_name"],
         allow_legacy_v1_benchmark=True,
+        allow_legacy_two_lane=True,
     )
     chart = ET.parse(assets / "benchmarks.svg").getroot()
     if chart.tag != "{http://www.w3.org/2000/svg}svg":
         raise ValueError("release chart is not SVG")
-    manifest = {"cells": [{"case": f"rc_qfn_{lane_id}"} for lane_id in rc_contract.RC_LANE_IDS]}
+    manifest = {"cells": [{"case": f"rc_qfn_{lane_id}"} for lane_id in lane_ids]}
     return PublishedEvidence(
         metadata=metadata,
         assets=assets,
         pair=triad,
         manifest=manifest,
         e2e={},
-        benchmarks={lane_id: lanes[lane_id]["benchmark"] for lane_id in rc_contract.RC_LANE_IDS},
+        benchmarks={lane_id: lanes[lane_id]["benchmark"] for lane_id in lane_ids},
         result=certificate,
-        rc_qfn={"certificate": certificate, "source": source, "triad": triad, "lanes": lanes},
+        rc_qfn={"certificate": certificate, "source": source, "triad": triad, "lanes": lanes, "lane_ids": lane_ids},
     )
 
 
 def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> None:
-    """Render archived parallel-Xeon QFN KLD, benchmark, and OpenCode certification."""
+    """Render archived Xeon QFN KLD, benchmark, and OpenCode certification."""
     destination.mkdir(parents=True)
     shutil.copytree(evidence.assets, destination / "assets")
     tag = evidence.tag
     data = evidence.rc_qfn
     assert data is not None
     cert, triad, lanes = data["certificate"], data["triad"], data["lanes"]
+    certified_lanes = tuple(lane for lane in rc_contract.RC_QFN_LANES if lane.lane_id in lanes)
+    lane_summary = ", ".join(f"`{lane.display_name}`" for lane in certified_lanes)
     repository = cert["repository"]
     source = cert["source_revision"]
     base = f"https://github.com/{repository}"
@@ -342,9 +348,9 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
     summary = [
         f"# Llaminar {tag}", "",
         f"Published {evidence.metadata['published_at'][:10]}. [GitHub release]({base}/releases/tag/{tag}).", "",
-        "## Certified parallel QFN results", "",
-        f"Promoted from RC `{cert['rc_tag']}` after both parallel Xeon hardware lanes "
-        "(`4xMI50` ROCm TP=4 and `2xRTX 3090` CUDA TP=2) passed full-vocabulary PyTorch/HF KLD panels, "
+        "## Certified QFN results", "",
+        f"Promoted from RC `{cert['rc_tag']}` after all {len(certified_lanes)} Xeon hardware lanes "
+        f"({lane_summary}) passed full-vocabulary PyTorch/HF KLD panels, "
         "production benchmarks, and 10-phase OpenCode stress.", "",
         "- [Release notes](release-notes.md)",
         "- [KLD & OpenCode test evidence](e2e.md)",
@@ -365,7 +371,7 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
         "| Lane | Quant | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 10-Phase |",
         "|---|---|---|---|---|---|",
     ]
-    for lane in rc_contract.RC_QFN_LANES:
+    for lane in certified_lanes:
         kld = lanes[lane.lane_id]["kld"]
         pf, dec = kld["summary"]["prefill"], kld["summary"]["decode"]
         tests.append(
@@ -375,7 +381,7 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
             "| Byte-identical | Passed |"
         )
     tests.append("")
-    for lane in rc_contract.RC_QFN_LANES:
+    for lane in certified_lanes:
         lid = lane.lane_id
         tests.append(
             f"- **{table_text(lane.display_name)}**: "
@@ -390,7 +396,7 @@ def render_rc_qfn_release(evidence: PublishedEvidence, destination: Path) -> Non
         "| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | Report |",
         "|---|---|---:|---:|---:|---:|---|",
     ]
-    for lane in rc_contract.RC_QFN_LANES:
+    for lane in certified_lanes:
         lid = lane.lane_id
         rates = rc_contract.benchmark_summary_rates(lanes[lid]["benchmark"])
         def _fmt(v: float | None) -> str:
