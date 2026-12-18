@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include <algorithm>
 #include <array>
@@ -3016,14 +3017,60 @@ namespace llaminar2
     }
 }
 
+namespace
+{
+    /**
+     * @brief Parent-side environment inherited by re-executed death-test children.
+     *
+     * The FP8 indexer request is process-fixed: DebugEnv reads it once and the
+     * arithmetic selectors keep function-local statics. Earlier tests in this
+     * binary have already constructed DebugEnv, so a forked ("fast") child
+     * inherits the parent's resolved value and a setenv inside the child cannot
+     * change it. These children therefore run in the "threadsafe" style, which
+     * re-executes the binary with the environment selected here before the
+     * child starts. The destructor restores the parent's value on every exit
+     * path, including fatal assertions.
+     */
+    class ScopedChildEnvironment final
+    {
+    public:
+        explicit ScopedChildEnvironment(const char *name) : name_(name)
+        {
+            if (const char *value = std::getenv(name_))
+                previous_ = value;
+            GTEST_FLAG_SET(death_test_style, "threadsafe");
+        }
+        ~ScopedChildEnvironment() { select(previous_ ? previous_->c_str() : nullptr); }
+        ScopedChildEnvironment(const ScopedChildEnvironment &) = delete;
+        ScopedChildEnvironment &operator=(const ScopedChildEnvironment &) = delete;
+
+        /** @brief Set, or with nullptr remove, the value the next child starts with. */
+        void select(const char *value) const
+        {
+            if (value)
+                setenv(name_, value, 1);
+            else
+                unsetenv(name_);
+        }
+
+    private:
+        const char *name_;
+        std::optional<std::string> previous_;
+    };
+
+    constexpr const char *kFP8IndexerRequest = "LLAMINAR_DSV4_FP8_INDEXER";
+    /** @brief Test-only handoff of the parent's archive root to its re-executed children. */
+    constexpr const char *kIndexerArchiveRoot = "LLAMINAR_TEST_DSV4_INDEXER_ARCHIVE_ROOT";
+}
+
 TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionCaptureSeparatesArithmetic)
 {
     using Grid = deepseek4::cuda::DenseTPPrefillGridControl;
+    const ScopedChildEnvironment request(kFP8IndexerRequest);
     for (const bool fp8 : {false, true})
     {
+        request.select(fp8 ? "1" : nullptr);
         ASSERT_EXIT(([&] {
-            if (fp8) setenv("LLAMINAR_DSV4_FP8_INDEXER", "1", 1);
-            else unsetenv("LLAMINAR_DSV4_FP8_INDEXER");
             // Only pointer identity is read: no device work or host mirror.
             std::int32_t count = 0, position = 0;
             const auto rows = DeviceRowRange::deviceCounted(1, &count);
@@ -3039,52 +3086,62 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionCaptureSeparates
 
 TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionPrefixRejectsCrossArithmetic)
 {
-    const auto directory = tempDir();
+    // A re-executed child runs this body again. It must open the parent's
+    // archive, so the FP8 child probes the block the exact child published
+    // rather than an empty archive that would miss trivially.
+    const char *inherited_root = std::getenv(kIndexerArchiveRoot);
+    const bool child = inherited_root != nullptr;
+    const auto directory = child ? std::filesystem::path(inherited_root) : tempDir();
+    const ScopedChildEnvironment root(kIndexerArchiveRoot);
+    root.select(directory.c_str());
     const auto archive = archivePath(directory);
     const auto layout = makeLayout();
     const auto capacity = 4 * layout.totalBytes();
-    // Fork before resolving the process-wide diagnostic option. Each child
-    // owns a separate initialization of the same production graph hook.
-    for (const bool fp8 : {false, true})
+    // Each child owns a separate initialization of the same process-wide
+    // diagnostic option and production graph hook.
     {
-        ASSERT_EXIT(([&] {
-            if (fp8) setenv("LLAMINAR_DSV4_FP8_INDEXER", "1", 1);
-            else unsetenv("LLAMINAR_DSV4_FP8_INDEXER");
-            GraphConfig config;
-            config.default_device = DeviceId::cuda(0);
-            DeepSeekV4GraphConfigBuilder::populateFromDirectory(test::deepSeekV4MetadataFixture(), config);
-            config.max_seq_len = 512;
-            config.max_activation_rows = 64;
-            config.max_request_count = 1;
-            config.deepseek4_head_mix_arithmetic = PrefillProjectionArithmetic::MInvariantDecodeOperands;
-            DeepSeekV4Graph graph(config);
-            PrefixFingerprintMaterial material;
-            static_cast<const IGraphBuilder &>(graph).appendPrefixCacheFingerprintMaterial(material);
-            const auto fingerprint = buildPrefixCacheFingerprint(std::move(material), true,
-                PrefixCacheMoEPolicy::PlacementFingerprint);
-            const auto key = makePrefixCacheKey(fingerprint.key, 0, 0, 0, {1, 2});
-            auto authority = makeArchiveAuthority();
-            std::string error;
-            auto disk = DiskPrefixStorageBackend::openShared(archive, capacity, kModelArtifactIdentity, authority, &error);
-            if (!disk || fingerprint.bypass) std::exit(2);
-            if (fp8)
-            {
-                if (disk->captureLookupSource(key, layout, &error).has_value() ||
-                    disk->beginHydration(key, layout, &error).has_value()) std::exit(3);
-            }
-            else
-            {
-                RamPrefixStorageBackend ram(capacity);
-                auto source = ram.allocate(key, layout);
-                if (!source.valid() || !disk->writeBlock(source, nullptr, nullptr, &error) ||
-                    !disk->captureLookupSource(key, layout, &error).has_value()) std::exit(4);
-                if (!ram.release(source)) std::exit(5);
-            }
-            disk.reset();
-            std::exit(0);
-        }()), ::testing::ExitedWithCode(0), "");
+        const ScopedChildEnvironment request(kFP8IndexerRequest);
+        for (const bool fp8 : {false, true})
+        {
+            request.select(fp8 ? "1" : nullptr);
+            ASSERT_EXIT(([&] {
+                GraphConfig config;
+                config.default_device = DeviceId::cuda(0);
+                DeepSeekV4GraphConfigBuilder::populateFromDirectory(test::deepSeekV4MetadataFixture(), config);
+                config.max_seq_len = 512;
+                config.max_activation_rows = 64;
+                config.max_request_count = 1;
+                config.deepseek4_head_mix_arithmetic = PrefillProjectionArithmetic::MInvariantDecodeOperands;
+                DeepSeekV4Graph graph(config);
+                PrefixFingerprintMaterial material;
+                static_cast<const IGraphBuilder &>(graph).appendPrefixCacheFingerprintMaterial(material);
+                const auto fingerprint = buildPrefixCacheFingerprint(std::move(material), true,
+                    PrefixCacheMoEPolicy::PlacementFingerprint);
+                const auto key = makePrefixCacheKey(fingerprint.key, 0, 0, 0, {1, 2});
+                auto authority = makeArchiveAuthority();
+                std::string error;
+                auto disk = DiskPrefixStorageBackend::openShared(archive, capacity, kModelArtifactIdentity, authority, &error);
+                if (!disk || fingerprint.bypass) std::exit(2);
+                if (fp8)
+                {
+                    if (disk->captureLookupSource(key, layout, &error).has_value() ||
+                        disk->beginHydration(key, layout, &error).has_value()) std::exit(3);
+                }
+                else
+                {
+                    RamPrefixStorageBackend ram(capacity);
+                    auto source = ram.allocate(key, layout);
+                    if (!source.valid() || !disk->writeBlock(source, nullptr, nullptr, &error) ||
+                        !disk->captureLookupSource(key, layout, &error).has_value()) std::exit(4);
+                    if (!ram.release(source)) std::exit(5);
+                }
+                disk.reset();
+                std::exit(0);
+            }()), ::testing::ExitedWithCode(0), "");
+        }
     }
-    std::filesystem::remove_all(directory);
+    if (!child)
+        std::filesystem::remove_all(directory);
 }
 #endif
 
