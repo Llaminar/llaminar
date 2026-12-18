@@ -1349,15 +1349,19 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 90)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentNativeAttentionRoleReplay)
-    foreach(depth IN ITEMS 256K 1M Shape)
-        add_v2_test(V2_Integration_CUDA_DeepSeekV4PartitionedIndexer${depth}Replay
-            COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-                --gtest_filter=DeepSeekV4CUDAKernels.PartitionedIndexer${depth}Replay
-            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression;ByteExact"
-            ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
-            MPI_PROCS 1 NO_MODELS TIMEOUT 90)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PartitionedIndexer${depth}Replay)
-    endforeach()
+    # The counted Hopper prefill roster exists only in a decoded-sparse sm_90
+    # image and runs only on an sm_90 ordinal; the scheduler owns that skip.
+    if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
+        foreach(depth IN ITEMS 256K 1M Shape)
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4PartitionedIndexer${depth}Replay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.PartitionedIndexer${depth}Replay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression;ByteExact;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 90)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PartitionedIndexer${depth}Replay)
+        endforeach()
+    endif()
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedSparseAttentionTileReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.CountedSparseAttentionTileReplay
@@ -1369,7 +1373,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedHopperTPDecodedKVReplay
             COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                 --gtest_filter=DeepSeekV4CUDAKernels.CountedHopperTPDecodedKVReplay
-            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;ByteExact;Regression"
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;ByteExact;Regression;NativeISA-sm_90;LocalHostOrdinal0"
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
             CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedHopperTPDecodedKVReplay)
@@ -1414,7 +1418,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedPairedSharedReplay
             COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                 --gtest_filter=DeepSeekV4CUDAKernels.CountedPairedSharedReplay
-            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;Regression"
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;Regression;NativeISA-sm_90;LocalHostOrdinal0"
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
             CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedInlinePostReplay
@@ -1543,13 +1547,15 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PackedPrefillRoutedChunkReplay)
-    add_v2_test(V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay
-        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-            --gtest_filter=DeepSeekV4CUDAKernels.JoinedPrefillGridReplay
-        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression"
-        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
-        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay)
+    if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay
+            COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                --gtest_filter=DeepSeekV4CUDAKernels.JoinedPrefillGridReplay
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+            ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+            CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 60)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay)
+    endif()
     add_v2_test(V2_Integration_CUDA_DeepSeekV4PackedPrefillRouterTileReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.PackedPrefillRouterTileReplay
