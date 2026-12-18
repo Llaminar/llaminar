@@ -279,10 +279,19 @@ jobs:
             --cpu-isa "$CPU_ISA" \
             --image "ghcr.io/${GITHUB_REPOSITORY,,}:pr-${PR_NUMBER}" \
             --output "$RUNNER_TEMP/llaminar-pr-stage-$CPU_ISA"
+      - name: Diagnose runner disk before the BuildKit ccache export
+        if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          docker system df
+          docker buildx du --verbose | tail -5 || true
       - name: Export the BuildKit compiler cache mount
         id: export-ccache
         if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
         continue-on-error: true
+        timeout-minutes: 15
         shell: bash
         env:
           CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
