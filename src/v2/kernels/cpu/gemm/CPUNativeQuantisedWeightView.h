@@ -461,20 +461,29 @@ namespace llaminar2::cpu::native_quantised
         [[nodiscard]] const std::uint16_t *admittedMins(int chunk, int block) const noexcept
         { return reinterpret_cast<const std::uint16_t *>(admittedUnit(chunk, block) + data_stride + 128); }
 
-        /** @return Primary words under an admitted compile-time per-block encoding. */
-        template <CPUNativeQuantisedEncoding Physical, bool WithMinimum>
+        /**
+         * @brief Primary words under an admitted compile-time per-block encoding.
+         * @tparam PayloadCodebook A codebook with this program's prepared payload width: the program's
+         *         dispatcher fixes it at compile time (only the NibbleLUT Q2_0 payload is half width), so the
+         *         scale offset is a constant of the program. Reading the view's runtime codebook_id here kept
+         *         the offset live across every tile's K walk (NEON stack-traffic gate).
+         * @return Sixty-four primary half words.
+         */
+        template <CPUNativeQuantisedEncoding Physical, bool WithMinimum, int PayloadCodebook>
         [[nodiscard]] const std::uint16_t *admittedPerBlockPrimary(int chunk, int block) const noexcept
         {
             static_assert(Physical != CPUNativeQuantisedEncoding::SignedInt8SingleScale || !WithMinimum);
+            static_assert(Physical != CPUNativeQuantisedEncoding::CompactMultiScale,
+                          "compact payload widths are per codebook: use the coded plane accessors");
             const int offset = Physical == CPUNativeQuantisedEncoding::SignedInt8SingleScale
-                ? interleaved_block_stride - 128 : preparedDataStride(Physical, codebook_id);
+                ? interleaved_block_stride - 128 : int(preparedDataStride(Physical, PayloadCodebook));
             return reinterpret_cast<const std::uint16_t *>(admittedUnit(chunk, block) + offset);
         }
 
-        /** @return Secondary words under an admitted compile-time per-block encoding. */
-        template <CPUNativeQuantisedEncoding Physical>
+        /** @return Secondary words under an admitted compile-time per-block encoding (see admittedPerBlockPrimary). */
+        template <CPUNativeQuantisedEncoding Physical, int PayloadCodebook>
         [[nodiscard]] const std::uint16_t *admittedPerBlockSecondary(int chunk, int block) const noexcept
-        { return admittedPerBlockPrimary<Physical, true>(chunk, block) + 64; }
+        { return admittedPerBlockPrimary<Physical, true, PayloadCodebook>(chunk, block) + 64; }
 
         /** @brief Borrow one 16-column/four-byte interleaving group.
          * @param chunk Physical output chunk.
