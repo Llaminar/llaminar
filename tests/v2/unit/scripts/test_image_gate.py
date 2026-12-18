@@ -297,7 +297,51 @@ class ImageGateTests(unittest.TestCase):
         job = workflow["jobs"]["arm64"]
         self.assertIn(job["name"], ruleset.MASTER_REQUIRED_CHECKS)
         self.assertEqual(job["runs-on"], "ubuntu-24.04-arm")
-        self.assertEqual(job["if"], "${{ !github.event.pull_request.draft }}")
+        self.assertEqual(job["needs"], ["build-test-runner", "host-shards"])
+        for name, entry in workflow["jobs"].items():
+            with self.subTest(job=name):
+                self.assertIn("github.event_name == 'pull_request'", entry["if"])
+                self.assertIn("github.base_ref == 'master'", entry["if"])
+                self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", entry["if"])
+                self.assertIn("!github.event.pull_request.draft", entry["if"])
+
+    def test_arm64_pr_uses_the_x86_pr_layout_and_drivers(self):
+        """NEON runs the x86 PR jobs and drivers on ubuntu-24.04-arm; only the shard set and inventory differ."""
+        arm = yaml.load((ROOT / ".github/workflows/pr-arm64.yml").read_text(), Loader=yaml.BaseLoader)
+        x86 = yaml.load((ROOT / ".github/workflows/pr-tests.yml").read_text(), Loader=yaml.BaseLoader)
+        master = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+        jobs = arm["jobs"]
+        self.assertEqual(arm["permissions"], x86["permissions"])
+        self.assertEqual(list(jobs), ["toolchain", "compile-shards", "build-test-runner", "host-shards", "arm64"])
+        self.assertTrue(all(job["runs-on"] == "ubuntu-24.04-arm" for job in jobs.values()))
+        self.assertEqual(jobs["compile-shards"]["needs"], x86["jobs"]["compile-shards"]["needs"])
+        self.assertEqual(jobs["build-test-runner"]["needs"], x86["jobs"]["build-test-runner"]["needs"])
+        self.assertEqual(jobs["host-shards"]["needs"], x86["jobs"]["avx2-host-shards"]["needs"])
+        self.assertEqual(jobs["host-shards"]["strategy"]["matrix"]["shard"],
+                         x86["jobs"]["avx2-host-shards"]["strategy"]["matrix"]["shard"])
+        # No ROCm on ARM64: master's ARM64 publication shard set.
+        self.assertEqual(jobs["compile-shards"]["strategy"]["matrix"]["shard"],
+                         master["jobs"]["master-arm64-shards"]["strategy"]["matrix"]["shard"])
+
+        def runs(job: str, marker: str) -> str:
+            return next(step["run"] for step in jobs[job]["steps"] if marker in step.get("run", ""))
+        shard = runs("compile-shards", "run_compile_shard.py")
+        for flag in ("--platform linux/arm64", "--cuda-archs 121", "--enable-rocm OFF",
+                     "--build-type Integration+Release", "--cmake-targets v2_arm64_pr_gate"):
+            self.assertIn(flag, shard)
+        self.assertIn('--expected "cuda:2,cpp:2"', runs("build-test-runner", "merge_ccache_shards.py"))
+        self.assertIn("--stage-test-runner", runs("build-test-runner", "run_image_gate.py"))
+        host = runs("host-shards", "run_image_gate.py")
+        for flag in ("--cpu-isa NEON", "--test-staged-image", "--pr-scope host", "--pr-gpus none", "--shard-count 4"):
+            self.assertIn(flag, host)
+        aggregate = runs("arm64", "run_image_gate.py")
+        for flag in ("--cpu-isa NEON", "--aggregate-pr-shards", "--expected-host-shards 4", "--pr-gpus none"):
+            self.assertIn(flag, aggregate)
+        # The ARM-only register proofs stay one step of the test-runner job, as before.
+        proof_steps = [step for job in jobs.values() for step in job["steps"]
+                       if "arm_envelope_checks.py" in step.get("run", "")]
+        self.assertEqual(len(proof_steps), 1)
+        self.assertIn(proof_steps[0], jobs["build-test-runner"]["steps"])
 
     def test_arm64_pr_driver_runs_only_scoped_unit_and_host_tests(self):
         """Execute real CTest with unrelated cases around the selected indices."""
@@ -398,6 +442,40 @@ class ImageGateTests(unittest.TestCase):
         with patch.object(gate.Path, "read_text", return_value=""), \
              self.assertRaisesRegex(ValueError, "explicit x86 CPU flags"):
             gate.require_host_cpu_isa("AVX2")
+
+    def test_neon_cpu_admission_requires_native_advanced_simd(self):
+        """ARM64 exposes Features rows; every visible CPU must list asimd on an AArch64 host."""
+        rows = "Features\t: fp asimd evtstrm aes\nFeatures\t: fp asimd evtstrm aes\n"
+        with patch.object(gate.platform, "machine", return_value="aarch64"), \
+             patch.object(gate.Path, "read_text", return_value=rows):
+            gate.require_host_cpu_isa("NEON")
+        for machine, text, message in (("x86_64", rows, "native AArch64"),
+                                       ("aarch64", rows + "Features\t: fp\n", "Advanced SIMD"),
+                                       ("aarch64", "", "Advanced SIMD")):
+            with self.subTest(machine=machine, text=text), \
+                 patch.object(gate.platform, "machine", return_value=machine), \
+                 patch.object(gate.Path, "read_text", return_value=text), \
+                 self.assertRaisesRegex(ValueError, message):
+                gate.require_host_cpu_isa("NEON")
+
+    def test_neon_only_stages_tests_and_aggregates_the_arm64_pr_runner(self):
+        """NEON is a PR test-runner ISA; build-only, publication and the local full run stay x86."""
+        with tempfile.TemporaryDirectory() as temporary:
+            out = str(Path(temporary) / "out")
+            for extra in ([], ["--build-only"], ["--build-only", "--stage", "--image", "x:y"]):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    gate.parse_arguments(["--output", out, "--cpu-isa", "NEON", *extra])
+            with self.assertRaises(SystemExit):
+                gate.parse_arguments(["--output", out, "--build-only", "--publish", "--image", "x:y",
+                                      "--cpu-isa", "AVX512", "--cpu-isa", "NEON"])
+            args = gate.parse_arguments(["--output", out, "--stage-test-runner", "--image", "x:pr-1",
+                                         "--cpu-isa", "NEON"])
+            self.assertEqual(args.cpu_isas, ["NEON"])
+            self.assertIs(args.pr_gpus, gate.PRGPUCoverage.NONE)
+        self.assertEqual(gate.runtime_tag("x:pr-1-staging", "NEON"), "x:pr-1-staging-arm64")
+        self.assertEqual(gate.pr_test_inventory("NEON"), gate.TestRunnerInventory.ARM64_PR)
+        self.assertEqual(gate.pr_test_inventory("AVX2"), gate.TestRunnerInventory.MODEL_FREE)
+        self.assertEqual(gate.SHIPPING_ISAS, ("AVX512", "AVX2"))
 
     def test_unsupported_pr_isa_fails_before_docker_build(self):
         """A size label cannot authorize expensive compilation for an unusable VM."""
@@ -1058,6 +1136,82 @@ esac
             self.assertEqual(receipt["variants"]["AVX512"]["staged_ref"],
                              f"ghcr.io/llaminar/llaminar@{manifest}")
             self.assertEqual(receipt["variants"]["AVX512"]["test_runner_image"], img_id)
+
+    def test_stage_test_runner_builds_the_arm64_pr_inventory_for_neon(self):
+        """The ARM64 PR stages its arm64-pr test-runner through the same driver."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        manifest = "sha256:" + "4" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "stage"
+            with patch.object(gate, "source_identity", return_value=source), \
+                 patch.object(gate, "build", return_value={"test-runner": {"id": "sha256:" + "3" * 64}}) as build, \
+                 patch.object(gate, "require_image") as admit, \
+                 patch.object(gate, "require_host_cpu_isa") as cpu, \
+                 patch.object(gate, "stage_runtime", return_value=manifest):
+                self.assertEqual(gate.main(["--stage-test-runner", "--cpu-isa", "NEON",
+                                            "--image", "ghcr.io/llaminar/llaminar:pr-106",
+                                            "--output", str(output)]), 0)
+            cpu.assert_not_called()
+            self.assertEqual(build.call_args.kwargs["test_inventory"], gate.TestRunnerInventory.ARM64_PR)
+            self.assertEqual(admit.call_args.kwargs["test_inventory"], gate.TestRunnerInventory.ARM64_PR)
+            variant = json.loads((output / "image-gate.json").read_text())["variants"]["NEON"]
+            self.assertEqual(variant["test_runner_inventory"], "arm64-pr")
+            self.assertEqual(variant["staged_ref"], f"ghcr.io/llaminar/llaminar@{manifest}")
+
+    def test_arm64_test_runner_runs_the_arm64_scope_and_rejects_gpu_scope(self):
+        """The image's inventory label selects run_pr_tests --arm64 and its report scope."""
+        neon = {"test-runner": {"id": "test-runner-neon",
+                                "labels": {"org.llaminar.test_runner_inventory": "arm64-pr"}}}
+        report = {**pr_report(), "scope": pr_runner.ARM64_REPORT_SCOPE}
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+
+            def run(command, log):
+                self.assertEqual(command[-1], "--arm64")
+                gate.write_json(directory / "pr-tests/pr-tests.json", report)
+
+            with patch.object(gate.docker_paths, "device_args", return_value=[]), \
+                 patch.object(gate.docker_paths, "mounts", return_value=[]), \
+                 patch.object(gate, "run", side_effect=run), patch.object(gate.subprocess, "run"):
+                self.assertEqual(gate._run_pr_scope(neon, directory, pr_runner.PRTestScope.HOST), report)
+
+            def x86_scope(command, log):
+                gate.write_json(directory / "pr-tests/pr-tests.json", pr_report())
+
+            with patch.object(gate.docker_paths, "device_args", return_value=[]), \
+                 patch.object(gate.docker_paths, "mounts", return_value=[]), \
+                 patch.object(gate, "run", side_effect=x86_scope), patch.object(gate.subprocess, "run"), \
+                 self.assertRaisesRegex(ValueError, "incomplete or unsuccessful"):
+                gate._run_pr_scope(neon, directory, pr_runner.PRTestScope.HOST)
+            with self.assertRaisesRegex(ValueError, "only the Unit \\+ host scope"):
+                gate._run_pr_scope(neon, directory, pr_runner.PRTestScope.GPU)
+
+    def test_aggregate_neon_shards_requires_the_arm64_report_scope(self):
+        """ARM64 host shards aggregate like AVX2 host shards, under their own report scope."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        for scope, accepted in ((pr_runner.ARM64_REPORT_SCOPE, True), ("unit-and-host", False)):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as temporary:
+                shards = Path(temporary) / "shards"
+                for idx in range(2):
+                    sdir = shards / f"host-shard-{idx}"
+                    gate.write_json(sdir / "image-gate.json", {
+                        "schema": 1, "source": source, "complete": True, "published": False,
+                        "variants": {"NEON": {"test_runner_image": "sha256:" + "5" * 64}}})
+                    gate.write_json(sdir / "neon/pr-tests/pr-tests.json", {
+                        "schema": 1, "scope": scope, "complete": True, "return_code": 0,
+                        "shard": {"index": idx, "count": 2}, "total_inventory": {"unit": 2, "host": 2},
+                        "lanes": {lane: {"complete": True, "return_code": 0, "tests": [f"V2_{lane}_{idx}"],
+                                         "test_count": 1} for lane in ("unit", "host")}})
+                args = ["--cpu-isa", "NEON", "--pr-gpus", "none", "--aggregate-pr-shards", str(shards),
+                        "--expected-host-shards", "2", "--output", str(Path(temporary) / "out")]
+                with patch.object(gate, "source_identity", return_value=source):
+                    if accepted:
+                        self.assertEqual(gate.main(args), 0)
+                        variant = json.loads((Path(temporary) / "out/image-gate.json").read_text())["variants"]["NEON"]
+                        self.assertEqual(variant["test_runner_inventory"], "arm64-pr")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "did not complete cleanly"):
+                            gate.main(args)
 
     def test_aggregate_pr_shards_proves_completeness_and_rejects_defects(self):
         """Aggregator proves exact disjoint union across host shards + GPU preflight."""

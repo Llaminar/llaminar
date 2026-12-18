@@ -43,31 +43,25 @@ triggers the required checks through `ready_for_review`. PR-triggered Copilot
 setup uses the same draft policy.
 GitHub can still show a skipped workflow entry for a draft event; no PR job runs.
 
-The `ARM64 build and Unit + host` check builds the shared Dockerfile
-`test-runner` and `runtime` targets on GitHub's standard `ubuntu-24.04-arm`
-runner for ready PRs into `master`. Both images enable baseline NEON and
-CUDA for GB10 (`sm_121`). The `arm64-pr` test inventory builds Integration
-executables and seals them in the test-runner alongside the Release runtime
-closure. CMake derives the `ARM64PR` scope from the ARM and NEON
-registrations in Unit and production preflight. These cover NEON arithmetic
-and code generation, native grouped projections and GDN, quantized KV and
-sparse attention, and Linux OpenMP/MPI placement and loader behavior. The
-shared PR driver verifies the installed receipt, runs both subsets without
-GPU devices or models, and retains JUnit logs. The check also starts the
-sibling Release application with `--help`.
-The ARM PR exports compact diagnostics from the original Integration build
-attempt before enforcing its status at the shared builder boundary. Failed
-attempts cannot produce runtime or test-runner images. Other inventories retain
-ordinary build-failure cache semantics. BuildKit progress records distinguish
-cached attempts by their retained nonce. The workflow exposes GitHub's runtime
-cache credentials to subsequent build steps through
-`crazy-max/ghaction-github-runtime`; these credentials are not build arguments
-or evidence artifacts.
+The `ARM64 build and Unit + host` check runs the x86 PR layout and drivers on
+GitHub's standard `ubuntu-24.04-arm` runners for ready PRs into `master`: a NEON
+toolchain job, four Integration+Release compile shards (`cuda:2`, `cpp:2`; ARM64
+has no ROCm), a test-runner job that merges the shard compiler caches and stages
+a digest-pinned `arm64-pr` test-runner to GHCR through `run_image_gate.py`, four
+disjoint Unit + host shards pulling that image, and the aggregator that proves
+their exact disjoint union and reports the required check. The image enables
+baseline NEON and CUDA for GB10 (`sm_121`). CMake derives the `ARM64PR` scope
+from the ARM and NEON registrations in Unit and production preflight. These
+cover NEON arithmetic and code generation, native grouped projections and GDN,
+quantized KV and sparse attention, and Linux OpenMP/MPI placement and loader
+behavior. The shared PR driver verifies the installed receipt, runs both subsets
+without GPU devices or models, and retains JUnit logs.
 Optional-ISA register proofs cover DotProd and I8MM in Release and Integration
-inside one cached BuildKit operation, exporting evidence directly without
-loading another test image. Failed proofs still export diagnostics, but their
-recorded exit status fails the job; cache hits are reused evidence, not fresh
-compiler execution. These probes do not replace the canonical NEON gates.
+inside one cached BuildKit operation of the test-runner job, exporting evidence
+directly without loading another test image. Failed proofs still export
+diagnostics, but their recorded exit status fails the job; cache hits are reused
+evidence, not fresh compiler execution. These probes do not replace the
+canonical NEON gates.
 See [GitHub's standard ARM64 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 
 The ARM host scope generates deterministic QFN fixture weights for bounded
