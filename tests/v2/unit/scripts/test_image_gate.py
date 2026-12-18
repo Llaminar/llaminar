@@ -1127,6 +1127,69 @@ esac
                         with self.assertRaises(ValueError):
                             gate.main(args)
 
+    def test_aggregate_pr_shards_matches_staged_ref_across_docker_image_stores(self):
+        """Cloud graphdriver (config digest) and self-hosted containerd (manifest digest) agree via staged_ref."""
+        source = {"revision": "a" * 40, "tree": "tree", "dirty": False}
+        config_id = "sha256:" + "5" * 64
+        manifest_digest = "sha256:" + "a" * 64
+        staged_ref = f"ghcr.io/llaminar/llaminar@{manifest_digest}"
+        other_staged_ref = "ghcr.io/llaminar/llaminar@sha256:" + "b" * 64
+        for defect in (None, "gpu-staged-ref-mismatch", "gpu-missing-staged-ref", "host-staged-ref-mismatch"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                shards = root / "shards"
+                for idx in range(2):
+                    sdir = shards / f"host-shard-{idx}"
+                    gate.write_json(sdir / "image-gate.json", {
+                        "schema": 1, "source": source, "complete": True, "published": False,
+                        "variants": {"AVX2": {
+                            "staged_ref": other_staged_ref if (defect == "host-staged-ref-mismatch" and idx == 1) else staged_ref,
+                            "test_runner_image": config_id,
+                        }},
+                    })
+                    gate.write_json(sdir / "avx2/pr-tests/pr-tests.json", {
+                        "schema": 1, "scope": "unit-and-host", "complete": True, "return_code": 0,
+                        "shard": {"index": idx, "count": 2},
+                        "total_inventory": {"unit": 2, "host": 2},
+                        "lanes": {
+                            "unit": {"complete": True, "return_code": 0, "tests": [f"V2_Unit_{idx}"], "test_count": 1},
+                            "host": {"complete": True, "return_code": 0, "tests": [f"V2_Host_{idx}"], "test_count": 1},
+                        },
+                    })
+                gpu_variant = {"test_runner_image": manifest_digest}
+                if defect == "gpu-staged-ref-mismatch":
+                    gpu_variant["staged_ref"] = other_staged_ref
+                elif defect != "gpu-missing-staged-ref":
+                    gpu_variant["staged_ref"] = staged_ref
+                gdir = shards / "gpu"
+                gate.write_json(gdir / "image-gate.json", {
+                    "schema": 1, "source": source, "complete": True, "published": False,
+                    "variants": {"AVX2": gpu_variant},
+                })
+                selected = ["V2_Host_0", "V2_Host_1", "V2_CUDA_0", "V2_ROCm_0", "V2_Exc_0"]
+                gate.write_json(gdir / "avx2/pr-tests/gpu/pr-tests.json", {
+                    "schema": 1, "scope": "hardware-preflight", "complete": True, "return_code": 0,
+                    "qualification": {"schema": 1, "registered": selected, "selected": selected,
+                                      "requirements": {}, "hardware": None, "unqualified": {}},
+                    "lanes": {
+                        "cuda": {"complete": True, "return_code": 0, "tests": ["V2_CUDA_0"], "test_count": 1},
+                        "rocm": {"complete": True, "return_code": 0, "tests": ["V2_ROCm_0"], "test_count": 1},
+                        "exclusive": {"complete": True, "return_code": 0, "tests": ["V2_Exc_0"], "test_count": 1},
+                    },
+                })
+                out = root / "out"
+                with patch.object(gate, "source_identity", return_value=source):
+                    args = ["--cpu-isa", "AVX2", "--pr-gpus", "CUDA+ROCm",
+                            "--aggregate-pr-shards", str(shards),
+                            "--expected-host-shards", "2", "--output", str(out)]
+                    if defect is None:
+                        self.assertEqual(gate.main(args), 0)
+                        rec = json.loads((out / "image-gate.json").read_text())
+                        self.assertEqual(rec["variants"]["AVX2"]["staged_ref"], staged_ref)
+                    else:
+                        with self.assertRaises(ValueError):
+                            gate.main(args)
+
     def test_auto_merge_waits_for_protected_pr_gate(self):
         """Only trusted, non-draft PRs arm native auto-merge; no PR code runs."""
         workflow = yaml.load((ROOT / ".github/workflows/auto-merge.yml").read_text(),
