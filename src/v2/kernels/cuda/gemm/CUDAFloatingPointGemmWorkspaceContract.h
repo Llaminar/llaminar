@@ -38,33 +38,28 @@ namespace llaminar2::cuda::floating_gemm_workspace
         return result;
     }
 
-    /**
-     * @return Complete wrapper plus BLAS scratch for FP32, FP16 or BF16 weights.
-     * @param rows Active/family row envelope; zero omits only mapped output scratch.
-     * @param columns Output width of one projection; zero omits mapped scratch.
-     * @throws std::overflow_error if the mapped-output extent cannot be represented.
-     */
+    /** @return Complete pointer-bank and BLAS scratch for device-owned projection outputs. */
     inline WorkspaceRequirements projectionRequirements(size_t rows, size_t columns)
     {
         auto result = blasRequirements();
         for (auto name : {GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS,
                          GemmWorkspaceBuffers::CUDA_FP32_BATCH_B_PTRS, GemmWorkspaceBuffers::CUDA_FP32_BATCH_C_PTRS})
             result.buffers.push_back({name, floating_gemm_abi::kMaxBatchedProjections * sizeof(void *), 256, true});
-        if (rows && columns)
-        {
-            constexpr size_t bytes_per_column = floating_gemm_abi::kMaxBatchedProjections * sizeof(float);
-            if (rows > std::numeric_limits<size_t>::max() / bytes_per_column / columns)
-                throw std::overflow_error("CUDA floating projection redirect extent overflow");
-            result.buffers.push_back({GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT,
-                rows * columns * bytes_per_column, 256, true});
-        }
+        (void)rows; (void)columns;
         return result;
+    }
+
+    /** @brief Reject external host-mapped CUDA graph outputs during workspace declaration. */
+    inline void requireAdmittedProjectionOutput(bool host_mapped)
+    {
+        if (host_mapped)
+            throw std::invalid_argument("CUDA floating projection cannot admit a host-mapped output without a physical memory redirect declaration");
     }
 
     /**
      * @brief Add explicit-operand scratch: the fixed-K chain bank and, for half, the half-A bank.
      * @param rows Complete retained row envelope, not the allocation capacity.
-     * @param columns Output width used by the existing redirect declaration.
+     * @param columns Output geometry retained by the common backend interface.
      * @param k Prepared activation reduction width.
      * @param operand Immutable arithmetic; Native adds nothing, FP32 the chain bank,
      *        FP16RNE the chain bank and the half-A bank.

@@ -1232,11 +1232,12 @@ TEST_F(Test__MoEExpertDispatchStage, CapturedTicketTPHistoryHasOneOriginalPublis
                 running.push_back(std::async(std::launch::async, [&, i] { return stages[i]->execute(nullptr); }));
             if (rows == 0)
             {
-                // Empty routing tickets remain invalid under the original
-                // protocol; rejection cannot publish demand or replace output.
-                for (auto &result : running) EXPECT_FALSE(result.get());
+                // An authenticated empty ticket (nonzero residency epoch) is
+                // live work of zero rows: every participant completes it,
+                // no demand is published and the output carries zero rows.
+                for (auto &result : running) EXPECT_TRUE(result.get());
                 EXPECT_EQ(histogram.windowTokenCount(), 0);
-                for (const auto &output : outputs) EXPECT_EQ(output.logical_seq_len, 3);
+                for (const auto &output : outputs) EXPECT_EQ(output.logical_seq_len, 0);
                 continue;
             }
             for (auto &result : running) ASSERT_TRUE(result.get());

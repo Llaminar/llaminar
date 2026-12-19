@@ -165,6 +165,7 @@ namespace llaminar2
             return source->metadata();
         });
         resolveMTPStartupPolicy(shared, metadata.memoryProfile());
+        resolveModelCollectiveStartupPolicy(shared, metadata.memoryProfile());
         phase("model_read_and_metadata");
         const AutomaticPlanningPreparation context(shared, inventory, mpi, metadata,
             *workload, source ? &*source : nullptr);

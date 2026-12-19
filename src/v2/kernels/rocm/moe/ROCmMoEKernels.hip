@@ -2725,7 +2725,7 @@ void rocm_grouped_floating_swiglu_down_decode_kernel(
     int d_model,
     int intermediate,
     int num_experts,
-    llaminar2::DeviceMoEWeightFormat format)
+    llaminar2::DeviceMoEWeightFormat format, float swiglu_limit)
 {
     __shared__ float sums[kFloatingMoEThreads];
     const int n = static_cast<int>(blockIdx.x);
@@ -2760,7 +2760,7 @@ void rocm_grouped_floating_swiglu_down_decode_kernel(
                 const float up = up_rows[route][k];
                 const float swiglu =
                     llaminar2::rocm::decode_equivalent::swigluValue(
-                        gate, up);
+                        gate, up, swiglu_limit);
                 sum = fmaf(
                     swiglu,
                     rocm_load_floating_moe_weight(
@@ -2827,7 +2827,7 @@ void rocm_grouped_floating_gate_up_swiglu_prefill_kernel(
     int intermediate,
     int d_model,
     int num_experts,
-    llaminar2::DeviceMoEWeightFormat format)
+    llaminar2::DeviceMoEWeightFormat format, float swiglu_limit)
 {
     namespace warp = llaminar2::device_moe_floating_warp;
     const int lane = threadIdx.x % warp::width;
@@ -2875,7 +2875,7 @@ void rocm_grouped_floating_gate_up_swiglu_prefill_kernel(
     if (lane == 0)
     {
         const size_t index = static_cast<size_t>(grouped_slot) * intermediate + n;
-        grouped_swiglu[index] = ready ? llaminar2::rocm::decode_equivalent::swigluValue(gate_sum, up_sum) : 0.0f;
+        grouped_swiglu[index] = ready ? llaminar2::rocm::decode_equivalent::swigluValue(gate_sum, up_sum, swiglu_limit) : 0.0f;
     }
 }
 
@@ -4411,7 +4411,8 @@ __attribute__((visibility("default"))) bool rocmMoE_grouped_swiglu_down_floating
     int num_experts,
     llaminar2::DeviceMoEWeightFormat format,
     int device_idx,
-    void *stream)
+    void *stream,
+        float swiglu_limit)
 {
     if (!gate_rows || !up_rows || !down_descs || !expert_ids ||
         (!route_weights && (output || !canonical_routes)) || (!output && !canonical_routes) ||
@@ -4443,7 +4444,7 @@ __attribute__((visibility("default"))) bool rocmMoE_grouped_swiglu_down_floating
         d_model,
         intermediate,
         num_experts,
-        format);
+        format, swiglu_limit);
 
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess)
@@ -4483,7 +4484,8 @@ __attribute__((visibility("default"))) bool rocmMoE_grouped_floating_prefill_pip
     llaminar2::DeviceMoEWeightFormat format,
     int device_idx,
     void *stream,
-    const llaminar2::MoEPrefillProjectionExecution &execution)
+    const llaminar2::MoEPrefillProjectionExecution &execution,
+        float swiglu_limit)
 {
     const bool raw_cohort =
         execution.routeWeighting() == llaminar2::MoEExpertRouteWeighting::CompletedCohort;
@@ -4527,7 +4529,7 @@ __attribute__((visibility("default"))) bool rocmMoE_grouped_floating_prefill_pip
             intermediate,
             d_model,
             num_experts,
-            format);
+            format, swiglu_limit);
         hipError_t err = hipGetLastError();
         if (err != hipSuccess)
         {

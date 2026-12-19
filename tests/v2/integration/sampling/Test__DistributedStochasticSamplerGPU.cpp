@@ -68,6 +68,36 @@ namespace
             throw std::runtime_error(msg);
     }
 
+    /**
+     * @brief Launch the distributed full-support sampler on @p device's backend.
+     * @details Only the compiled backend's launcher is referenced, so a build
+     * with CUDA or ROCm alone links; a device of an uncompiled backend throws.
+     */
+    bool launchFullSupport(DeviceId device, const DistributedFullSupportSampleParams &params)
+    {
+#ifdef HAVE_CUDA
+        if (device.is_cuda()) return launchCUDADistributedFullSupportSampleF32(params);
+#endif
+#ifdef HAVE_ROCM
+        if (device.is_rocm()) return launchROCmDistributedFullSupportSampleF32(params);
+#endif
+        (void)params;
+        throw std::logic_error("distributed full-support sampler: backend not compiled for this device");
+    }
+
+    /** @brief Launch the distributed stochastic MTP rejection on @p device's backend (see launchFullSupport). */
+    bool launchMTPReject(DeviceId device, const DistributedStochasticMTPRejectParams &params)
+    {
+#ifdef HAVE_CUDA
+        if (device.is_cuda()) return launchCUDADistributedStochasticMTPRejectF32(params);
+#endif
+#ifdef HAVE_ROCM
+        if (device.is_rocm()) return launchROCmDistributedStochasticMTPRejectF32(params);
+#endif
+        (void)params;
+        throw std::logic_error("distributed MTP rejection: backend not compiled for this device");
+    }
+
     std::uint32_t f32Bits(float v) noexcept
     {
         std::uint32_t b = 0u;
@@ -437,10 +467,7 @@ namespace
                                         {
                                             ScopedBackendGraphCapture rec(gpu, *fs_cap, "dist_full_support", nullptr);
                                             require(rec.begin(), "begin full-support capture");
-                                            if (device.is_cuda())
-                                                require(launchCUDADistributedFullSupportSampleF32(fs_p), "launch CUDA full-support");
-                                            else
-                                                require(launchROCmDistributedFullSupportSampleF32(fs_p), "launch ROCm full-support");
+                                            require(launchFullSupport(device, fs_p), "launch full-support");
                                             rec.finish();
                                         }
                                         require(fs_cap->instantiate(), "instantiate full-support graph");
@@ -547,10 +574,7 @@ namespace
                                     {
                                         ScopedBackendGraphCapture rec(gpu, *rej_cap, "dist_mtp_reject", nullptr);
                                         require(rec.begin(), "begin reject capture");
-                                        if (device.is_cuda())
-                                            require(launchCUDADistributedStochasticMTPRejectF32(rej_p), "launch CUDA reject");
-                                        else
-                                            require(launchROCmDistributedStochasticMTPRejectF32(rej_p), "launch ROCm reject");
+                                        require(launchMTPReject(device, rej_p), "launch reject");
                                         rec.finish();
                                     }
                                     require(rej_cap->instantiate(), "instantiate reject graph");
@@ -752,10 +776,7 @@ namespace
                                     fs_bench.device_ordinal = ordinal;
                                     fs_bench.stream = stream;
                                     const double h5_full_support_us = timeCaptured([&]() {
-                                        if (device.is_cuda())
-                                            require(launchCUDADistributedFullSupportSampleF32(fs_bench), "fs bench");
-                                        else
-                                            require(launchROCmDistributedFullSupportSampleF32(fs_bench), "fs bench");
+                                        require(launchFullSupport(device, fs_bench), "fs bench");
                                     }, live_m);
 
                                     DistributedStochasticMTPRejectParams rej_bench{};
@@ -777,10 +798,7 @@ namespace
                                     rej_bench.device_ordinal = ordinal;
                                     rej_bench.stream = stream;
                                     const double h5_reject_us = timeCaptured([&]() {
-                                        if (device.is_cuda())
-                                            require(launchCUDADistributedStochasticMTPRejectF32(rej_bench), "rej bench");
-                                        else
-                                            require(launchROCmDistributedStochasticMTPRejectF32(rej_bench), "rej bench");
+                                        require(launchMTPReject(device, rej_bench), "rej bench");
                                     }, live_m);
 
                                     if (participant == 0)

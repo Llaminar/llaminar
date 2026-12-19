@@ -15,7 +15,7 @@
 namespace llaminar2 {
     class IMPIContext;
     /** @brief Distinct real consumers sharing one construction protocol. */
-    enum class MoEOverlaySharedBackingKind : std::uint64_t { ActivationRows=1, DeviceControllerFabric=2, PlanningHostDevice=3, PipelineActivation=4 };
+    enum class MoEOverlaySharedBackingKind : std::uint64_t { DeviceControllerFabric=2, PlanningHostDevice=3, PipelineActivation=4, SealedActivationRows=5 };
     /** @brief Immutable existing namespace/epoch facts naming one startup transaction. */
     struct MoEOverlaySharedBackingEpoch final {
         MoEOverlaySharedBackingKind kind;
@@ -46,7 +46,7 @@ namespace llaminar2 {
         };
     }
     /**
-     * @brief Create/open only after Created/Failed, exact ACK and Commit/Abort complete.
+     * @brief Create rank-local sealed memory, or publish an inter-rank file through exact ACK and Commit/Abort.
      * @param context Existing selected startup namespace; requests use its actual MPI interface.
      * @param epoch Complete immutable channel/fabric epoch, never a mutable execution decision.
      * @param creator Original designated source/leader in context rank coordinates.

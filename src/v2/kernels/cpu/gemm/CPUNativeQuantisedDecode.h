@@ -18,6 +18,7 @@
 
 #include "tensors/BlockStructures.h"
 #include "CPUNativeQuantisedEncoding.h"
+#include "CPUNativeQuantisedTileConfig.h" // NibbleDecodeKind, nibbleDecodeKind
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include "tensors/NEONBlockDecode.h"
 #else

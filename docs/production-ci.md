@@ -79,6 +79,10 @@ the NVIDIA Container Toolkit. GPU execution requires a separate hardware
 qualification. The pinned ROCm SDK remains on the x86-64 images.
 
 GitHub-hosted `ubuntu-24.04` runners fan out `Integration+Release` object
+compilation across parallel shards (`cuda:4, rocm:3, cpp:8`) for both `AVX2`
+and `AVX512` and assemble/stage digest-pinned `model-free` `test-runner` images
+to GHCR (with zero local compilation on any test runner). From those staged
+images, four parallel `ubuntu-24.04` runners execute disjoint shards of the
 compilation across parallel shards (`cuda:4, rocm:3, cpp:8`) for `AVX2`
 and assemble/stage a digest-pinned `model-free` `test-runner` image
 to GHCR (with zero local compilation on any test runner). From that staged

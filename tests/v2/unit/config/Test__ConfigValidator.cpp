@@ -873,3 +873,28 @@ TEST(Test__ConfigValidator, NgramHostAdaptiveRamSsdTypedPolicyIsBoundedAndExplic
         EXPECT_TRUE(std::any_of(errors.begin(),errors.end(),[](const auto &e){return e.rule_id=="ngram-storage-policy";}))<<mutation;
     }
 }
+
+/** @test --image is accepted for single-shot chat and rejected where no mode consumes it. */
+TEST(Test__ConfigValidator, ImageRequiresSingleShotChat)
+{
+    const auto validator = ConfigValidator::createStandard();
+    const auto rejected = [&](const OrchestrationConfig &c) {
+        const auto errors = validator.validate(c);
+        return std::any_of(errors.begin(), errors.end(),
+                           [](const auto &e) { return e.rule_id == "image-single-shot-chat-only"; });
+    };
+    OrchestrationConfig c;
+    EXPECT_FALSE(rejected(c));
+    c.image_paths = {"image.png"};
+    EXPECT_TRUE(rejected(c)) << "completion mode does not consume images";
+    c.single_shot_chat = true;
+    EXPECT_FALSE(rejected(c));
+    c.chat_mode = true;
+    EXPECT_TRUE(rejected(c)) << "interactive chat takes precedence over single-shot";
+    c.chat_mode = false;
+    c.serve_mode = true;
+    EXPECT_TRUE(rejected(c));
+    c.serve_mode = false;
+    c.benchmark_mode = true;
+    EXPECT_TRUE(rejected(c));
+}

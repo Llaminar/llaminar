@@ -343,10 +343,12 @@ TEST(Test__MoEOverlayNodeLocalRankBatchTransport,
         std::rethrow_exception(source_error);
     if (target_error)
         std::rethrow_exception(target_error);
-    EXPECT_EQ(source_context->isend_call_count(),3u);
-    EXPECT_EQ(source_context->irecv_call_count(),1u);
-    EXPECT_EQ(target_context->isend_call_count(),1u);
-    EXPECT_EQ(target_context->irecv_call_count(),3u);
+    // Declaration, live label, socket capability and commit go out;
+    // the authenticated recipient PID and ACK return. No payload uses MPI.
+    EXPECT_EQ(source_context->isend_call_count(),4u);
+    EXPECT_EQ(source_context->irecv_call_count(),2u);
+    EXPECT_EQ(target_context->isend_call_count(),2u);
+    EXPECT_EQ(target_context->irecv_call_count(),4u);
     source_context->reset_call_counts();
     target_context->reset_call_counts();
     ASSERT_EQ(source->kind(),
@@ -686,10 +688,10 @@ TEST(Test__MoEOverlayNodeLocalRankBatchTransport,
         std::rethrow_exception(source_error);
     if (target_error)
         std::rethrow_exception(target_error);
-    EXPECT_EQ(source_context->isend_call_count(),3u);
-    EXPECT_EQ(source_context->irecv_call_count(),1u);
-    EXPECT_EQ(target_context->isend_call_count(),1u);
-    EXPECT_EQ(target_context->irecv_call_count(),3u);
+    EXPECT_EQ(source_context->isend_call_count(),4u);
+    EXPECT_EQ(source_context->irecv_call_count(),2u);
+    EXPECT_EQ(target_context->isend_call_count(),2u);
+    EXPECT_EQ(target_context->irecv_call_count(),4u);
     source_context->reset_call_counts();
     target_context->reset_call_counts();
     auto *const source_channel = dynamic_cast<

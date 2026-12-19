@@ -39,8 +39,22 @@ namespace llaminar2::cuda_moe_packet
 
 }
 
+namespace llaminar2 { struct MoEOverlayHostedDispatchPackLaunch; }
+
 extern "C"
 {
+    /**
+     * @brief Record exactly the original hosted ticket's live outbound work.
+     * @param launch Capture-bound ticket, placement and bounded scratch.
+     * @param device_ordinal Exact GPU owning the prepared epochs and stream.
+     * @param stream Explicit original publisher's native stream.
+     * @return False for an invalid binding or rejected native submission. A bulk caller
+     *         publishes the original timeline after the entire ordered range.
+     */
+    bool cudaMoEOverlayPackHostedDispatchTicket(
+        const llaminar2::MoEOverlayHostedDispatchPackLaunch *launch,
+        int device_ordinal, void *stream);
+
     /** @brief Enqueue deterministic continuation dispatch compaction. */
     bool cudaMoEOverlayActivationPackDispatch(
         const llaminar2::MoEOverlayActivationDispatchPackLaunch *launch,

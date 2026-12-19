@@ -23,6 +23,8 @@
  */
 
 #include "Qwen35MoEGraphInternal.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek4/DeepSeekV4RouterDeclaration.h"
 
 namespace llaminar2
 {
@@ -1577,6 +1579,63 @@ namespace llaminar2
         return arena;
     }
 
+    std::optional<MoEOverlayHostedDispatchTopology>
+    Qwen35MoEGraph::hostedDispatchFamilyTopology(DeviceId device) const
+    {
+        // Family part: every condition that is evaluable BEFORE any
+        // forward input exists (config/plan/MPI rank+world/DebugEnv). This is
+        // the SAME predicate the fingerprint resolver consumes; the forward
+        // gate (input presence + OrdinaryResidentRequest::admits) is added
+        // only by hostedDispatchTopologyForForward below. hostedTopology can
+        // throw for an inconsistent placement; reachable here before any
+        // forward exists, but the same config reaches it at graph
+        // construction of the family's own admitted forward, so it is a
+        // config-time fatal either way.
+        if (!config_.deepseek_v4 || !device.is_cuda() ||
+            !config_.moe.routed_expert_plan || !config_.moe.overlay_mpi_ctx)
+            return std::nullopt;
+        const auto request = deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp);
+        if (!request) return std::nullopt;
+        auto topology = request->hostedTopology(*config_.moe.routed_expert_plan, config_.moe.overlay_mpi_ctx->rank(),
+            config_.moe.overlay_mpi_ctx->world_size(), debugEnv().moe_expert_overlay.dense_transfer ? MoEExpertTransferMode::DenseFullSequence
+                                                       : MoEExpertTransferMode::SparseTokenRows);
+        if (topology && topology->source != device) return std::nullopt;
+        return topology;
+    }
+
+    std::optional<MoEOverlayHostedDispatchTopology>
+    Qwen35MoEGraph::hostedDispatchTopologyForForward(DeviceId device) const
+    {
+        // Forward part: keep the original evaluation order - the
+        // construction-only input and admits() still precede hostedTopology.
+        // The plan/ctx null checks now run inside the family function AFTER
+        // admits(): pure pointer checks with no side effects or throws, so the
+        // boolean and the observable order (hostedTopology last) are unchanged.
+        if (!config_.deepseek_v4 || !device.is_cuda() || !forward_input_construction_)
+            return std::nullopt;
+        const auto request = deepseek4::OrdinaryResidentRequest::from(config_.max_request_count, config_.mtp);
+        if (!request || !request->admits(modelForwardInput())) return std::nullopt;
+        return hostedDispatchFamilyTopology(device); // idempotent config-only re-check.
+    }
+
+    std::shared_ptr<const MoEOverlayHostedDispatchArena>
+    Qwen35MoEGraph::hostedDispatchArenaForContinuation(const MoEOverlayHostedDispatchTopology &topology,
+        const MoEExpertOwnerMap &owners)
+    {
+        const auto authority = prepared_weight_store_ ? prepared_weight_store_->physicalMemoryAuthority() : nullptr;
+        if (!authority || authority->worldRank() != topology.world_rank || !authority->contains(topology.source))
+            throw std::logic_error("Original hosted dispatch owner lost its certified physical-memory authority");
+        const auto geometry = MoEOverlayHostedDispatchArenaGeometry{
+            config_.pp_layer_offset, config_.n_layers, overlaySparseProtocolRowCapacity(config_, topology.source),
+            static_cast<std::uint32_t>(topology.cpu_members.size())};
+        if (!moe_hosted_dispatch_arena_)
+            moe_hosted_dispatch_arena_ = std::make_shared<const MoEOverlayHostedDispatchArena>(
+                topology, geometry, owners, static_cast<std::uint32_t>(config_.moe.num_experts), authority);
+        if (moe_hosted_dispatch_arena_->geometry() != geometry || moe_hosted_dispatch_arena_->operands().device() != topology.source)
+            throw std::logic_error("Hosted dispatch graph attempted to borrow a foreign directory geometry");
+        return moe_hosted_dispatch_arena_;
+    }
+
     std::shared_ptr<MoEOverlayCollectiveWorkspace>
     Qwen35MoEGraph::overlayProtocolWorkspaceForParticipant(
         DeviceId graph_device,
@@ -2620,9 +2679,9 @@ namespace llaminar2
         ComputeGraph graph;
         if (!config_.flash_next)
             graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
-        std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> residual_read;
+        std::optional<ResidualBlockRead> residual_read;
         std::string norm;
-        if (config_.flash_next)
+        if (config_.usesResidualTrunk())
         {
             residual_read.emplace(addBranchBlockRead(graph, prefix, buffers, layer_idx, rows, device,
                 ResidualBlock::FeedForward, predictor));
@@ -2678,10 +2737,15 @@ namespace llaminar2
         route.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
         route.output_indices_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_INDICES);
         route.output_weights_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS);
+        if (config_.deepseek_v4)
+            deepseek4::bindRouterDeclaration(route, *config_.deepseek_v4, layer_idx, layer, modelForwardInput(),
+                !deepseek4::graphAdmitsPromptImages(config_));
         const auto router = prefix + "moe_routing";
         graph.addNode(router, ComputeStageFactory::createMoERouting(route), device);
         graph.addDependency(router, norm);
         MoEIntermediateShardPipelineParams local;
+        if (config_.deepseek_v4)
+            local.swiglu_activation = config_.deepseek_v4->layer(layer_idx).routedSwiGLU;
         local.family = declaration->family(); local.runtime = runtime; local.kernel_owner = owner;
         local.rows = rows; local.top_k = effective_top_k; local.phase = phase;
         local.row_mode = grouped ? MoEIntermediateShardRowMode::Grouped : MoEIntermediateShardRowMode::Decode;
@@ -2707,6 +2771,11 @@ namespace llaminar2
         local.route_partials = {buffers.get(buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)),
             buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)};
         local.output = {buffers.get(buffers.idFor(BufferId::MOE_COMBINED_OUTPUT)), buffers.idFor(BufferId::MOE_COMBINED_OUTPUT)};
+        // DeepSeek has a shared SwiGLU FFN, but no additional learned sigmoid.
+        if (config_.deepseek_v4 && !config_.moe.shared_expert_gate)
+            local.ungated_shared_fold = MoEIntermediateShardUngatedSharedFold{
+                {buffers.get(buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT)), buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT)},
+                {buffers.attn_proj, buffers.idFor(BufferId::ATTN_PROJ)}};
         const auto routed = appendMoEIntermediateShardPipeline(graph, local, source);
         // Descriptor export has finished. No executable graph retains this
         // initial reader: the invocation acquires the device epoch itself.
@@ -2721,6 +2790,8 @@ namespace llaminar2
         const auto *shared_up = original_shared.optionalLayerForDevice(layer_idx, "ffn_up_shexp.weight", device);
         const auto *shared_down = original_shared.optionalLayerForDevice(layer_idx, "ffn_down_shexp.weight", device);
         SharedExpertFFNStage::Params shared;
+        if (config_.deepseek_v4)
+            shared.swiglu_activation = config_.deepseek_v4->layer(layer_idx).sharedSwiGLU;
         shared.device_id = device; shared.input = buffers.normalized;
         shared.gate_w = legacyTensor(shared_gate);
         shared.up_w = legacyTensor(shared_up);
@@ -2789,9 +2860,9 @@ namespace llaminar2
         const auto shared_node = prefix + "shared_expert_ffn";
         graph.addNode(shared_node, ComputeStageFactory::createSharedExpertFFN(shared), device);
         graph.addDependency(shared_node, norm);
-        // Routed and shared stages borrow the admitted gate/up scratch in
-        // sequence unless the scratchless ROCm dual-Q8 concurrent side-lane path is active.
-        if (!rocm_concurrent_dual_q8_shared)
+        // The ungated finalizer puts the shared producer between routed
+        // compute and fold. Gated programs retain their original ordering.
+        if (!local.ungated_shared_fold && !rocm_concurrent_dual_q8_shared)
             graph.addDependency(shared_node, routed.producer);
         MoEIntermediateShardFFNFinalization finish;
         const bool has_retained_m1_sources = config_.flash_next &&
@@ -2981,7 +3052,7 @@ namespace llaminar2
         ComputeGraph graph;
         if (!config_.flash_next)
             graph.setComputeNodeBudgetMode(GraphComputeNodeBudgetMode::LegacyFragmentedModelCeiling1024);
-        std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> residual_read;
+        std::optional<ResidualBlockRead> residual_read;
         std::string norm_node;
         if (config_.flash_next)
         {

@@ -154,51 +154,46 @@ namespace llaminar2
         /** @brief Mathematical compact subsection; physical allocation ownership stays shared. */
         enum class AuxiliaryPart { MainBlocks, MTPBlocks, MainEndpoint, MTPEndpoint };
         /** @brief Resolve only the live subsection, keeping row-only reads independent of endpoint sizes. */
-        std::pair<size_t, size_t> auxiliaryRange(const PrefixPayloadLayout &layout, AuxiliaryPart part, int layer)
+        std::pair<size_t, size_t> auxiliaryRange(const PrefixPayloadLayout &layout, AuxiliaryPart part)
         {
             (void)layout.modelAuxiliaryBytes();
-            const auto main_blocks = layout.main_auxiliary.blockBytes(layout.fa_layers);
-            const auto mtp_blocks = layout.mtp_auxiliary.blockBytes(layout.mtp_layers);
-            if (part == AuxiliaryPart::MainBlocks || part == AuxiliaryPart::MTPBlocks)
-            {
-                const bool main = part == AuxiliaryPart::MainBlocks;
-                const int layers = main ? layout.fa_layers : layout.mtp_layers;
-                const auto stride = main ? layout.main_auxiliary.bytes_per_attention_layer
-                                         : layout.mtp_auxiliary.bytes_per_attention_layer;
-                if (layer < 0 || layer >= layers) throw std::out_of_range("prefix auxiliary FA ordinal is not owned");
-                return {(main ? 0 : main_blocks) + static_cast<size_t>(layer) * stride, stride};
-            }
+            const auto main_blocks = layout.main_auxiliary.blockBytes();
+            const auto mtp_blocks = layout.mtp_auxiliary.blockBytes();
+            if (part == AuxiliaryPart::MainBlocks)
+                return {0, main_blocks};
+            if (part == AuxiliaryPart::MTPBlocks)
+                return {main_blocks, mtp_blocks};
             if (part == AuxiliaryPart::MainEndpoint)
                 return {main_blocks + mtp_blocks, layout.main_auxiliary.endpointBytes()};
             return {main_blocks + mtp_blocks + layout.main_auxiliary.endpointBytes(), layout.mtp_auxiliary.endpointBytes()};
         }
         /** @brief Project an exact live range; absent storage/empty sections remain null views. */
-        const uint8_t *auxiliarySubview(const void *base, const PrefixPayloadLayout &layout, AuxiliaryPart part, int layer = 0)
+        const uint8_t *auxiliarySubview(const void *base, const PrefixPayloadLayout &layout, AuxiliaryPart part)
         {
-            const auto [offset, bytes] = auxiliaryRange(layout, part, layer);
+            const auto [offset, bytes] = auxiliaryRange(layout, part);
             return base && bytes ? static_cast<const uint8_t *>(base) + offset : nullptr;
         }
     }
 
-    const uint8_t *PrefixBlockHandle::mainAuxiliaryBlockData(int local_fa) const
-    { return auxiliarySubview(model_auxiliary_payload, layout, AuxiliaryPart::MainBlocks, local_fa); }
-    uint8_t *PrefixBlockHandle::mainAuxiliaryBlockData(int local_fa)
-    { return const_cast<uint8_t *>(static_cast<const PrefixBlockHandle &>(*this).mainAuxiliaryBlockData(local_fa)); }
+    const uint8_t *PrefixBlockHandle::mainAuxiliaryBlockData() const
+    { return auxiliarySubview(model_auxiliary_payload, layout, AuxiliaryPart::MainBlocks); }
+    uint8_t *PrefixBlockHandle::mainAuxiliaryBlockData()
+    { return const_cast<uint8_t *>(static_cast<const PrefixBlockHandle &>(*this).mainAuxiliaryBlockData()); }
 
-    const uint8_t *PrefixBlockHandle::deviceMainAuxiliaryBlockData(int local_fa) const
-    { return auxiliarySubview(deviceModelAuxiliaryData(), layout, AuxiliaryPart::MainBlocks, local_fa); }
-    uint8_t *PrefixBlockHandle::deviceMainAuxiliaryBlockData(int local_fa)
-    { return const_cast<uint8_t *>(static_cast<const PrefixBlockHandle &>(*this).deviceMainAuxiliaryBlockData(local_fa)); }
+    const uint8_t *PrefixBlockHandle::deviceMainAuxiliaryBlockData() const
+    { return auxiliarySubview(deviceModelAuxiliaryData(), layout, AuxiliaryPart::MainBlocks); }
+    uint8_t *PrefixBlockHandle::deviceMainAuxiliaryBlockData()
+    { return const_cast<uint8_t *>(static_cast<const PrefixBlockHandle &>(*this).deviceMainAuxiliaryBlockData()); }
 
-    const uint8_t *PrefixBlockHandle::mtpAuxiliaryBlockData(int local_fa) const
-    { return auxiliarySubview(model_auxiliary_payload, layout, AuxiliaryPart::MTPBlocks, local_fa); }
-    uint8_t *PrefixBlockHandle::mtpAuxiliaryBlockData(int local_fa)
-    { return const_cast<uint8_t *>(static_cast<const PrefixBlockHandle &>(*this).mtpAuxiliaryBlockData(local_fa)); }
+    const uint8_t *PrefixBlockHandle::mtpAuxiliaryBlockData() const
+    { return auxiliarySubview(model_auxiliary_payload, layout, AuxiliaryPart::MTPBlocks); }
+    uint8_t *PrefixBlockHandle::mtpAuxiliaryBlockData()
+    { return const_cast<uint8_t *>(static_cast<const PrefixBlockHandle &>(*this).mtpAuxiliaryBlockData()); }
 
-    const uint8_t *PrefixBlockHandle::deviceMTPAuxiliaryBlockData(int local_fa) const
-    { return auxiliarySubview(deviceModelAuxiliaryData(), layout, AuxiliaryPart::MTPBlocks, local_fa); }
-    uint8_t *PrefixBlockHandle::deviceMTPAuxiliaryBlockData(int local_fa)
-    { return const_cast<uint8_t *>(static_cast<const PrefixBlockHandle &>(*this).deviceMTPAuxiliaryBlockData(local_fa)); }
+    const uint8_t *PrefixBlockHandle::deviceMTPAuxiliaryBlockData() const
+    { return auxiliarySubview(deviceModelAuxiliaryData(), layout, AuxiliaryPart::MTPBlocks); }
+    uint8_t *PrefixBlockHandle::deviceMTPAuxiliaryBlockData()
+    { return const_cast<uint8_t *>(static_cast<const PrefixBlockHandle &>(*this).deviceMTPAuxiliaryBlockData()); }
 
     const uint8_t *PrefixBlockHandle::mainAuxiliaryEndpointData() const
     { return auxiliarySubview(model_auxiliary_payload, layout, AuxiliaryPart::MainEndpoint); }

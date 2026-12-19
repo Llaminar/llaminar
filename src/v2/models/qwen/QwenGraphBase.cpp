@@ -16,6 +16,8 @@
 
 #include "QwenGraphBase.h"
 #include "../TerminalInputWeights.h"
+#include "../deepseek4/DeepSeekV4Config.h"
+#include "../deepseek4/DeepSeekV4BufferLayout.h"
 #include "../../execution/prefix_cache/ResidualRowGeometry.h"
 #include "../../utils/Logger.h"
 #include "../../utils/PerfStatsCollector.h"
@@ -344,7 +346,10 @@ namespace llaminar2
             return (device.is_cpu() || device.is_cuda() || device.is_rocm()) &&
                    layout.compute_all_positions &&
                    layout.seq_len > 1 &&
-                   config.usesMTPGroupedDecodeEquivalentRows();
+                   // DSpark's admitted exact target owns this arithmetic even
+                   // when it borrows an ordinary target with MTP disabled.
+                   (config.usesMTPGroupedDecodeEquivalentRows() ||
+                    (device.is_cuda() && config.deepseek_v4_verifier));
         }
 
         /**
@@ -699,7 +704,7 @@ namespace llaminar2
         case FinalNormSource::ModelOutputNorm:
             // The QFN terminal mixer validates and binds its complete norm/down/up
             // chain in addBranchHeadRead; it never consumes an ordinary RMS gain.
-            if (!config_.flash_next)
+            if (!config_.usesResidualTrunk())
                 policy.norm_gamma = modelFinalNorm();
             break;
         case FinalNormSource::MTPSidecarNorm:
@@ -1732,6 +1737,68 @@ namespace llaminar2
         return scratch_row;
     }
 
+    QwenGraphBase::TerminalHeadInput QwenGraphBase::addTerminalHeadInputToGraph(
+        ComputeGraph &graph, const ForwardInput &input, const std::string &upstream, DeviceId device)
+    {
+        // Hybrid Q16's live residual is the source; the terminal view is FP32
+        // and must retain the actual producer even when row selection aliases it.
+        TensorBase *source = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
+            ? buffers_.layer_buffers.residual : buffers_.current_hidden;
+        const BufferId source_id = source == buffers_.layer_buffers.residual
+            ? BufferId::RESIDUAL : BufferId::HIDDEN_STATE;
+        TensorBase *const normalized = buffers_.layer_buffers.normalized;
+        const int rows = input.batch_size * input.seq_len;
+        if (config_.deepseek_v4 && device.is_cuda() && input.batch_size == 1 &&
+            input.execution_phase == ForwardExecutionPhase::Prefill &&
+            !config_.compute_all_position_logits && !config_.grouped_mtp_verifier &&
+            !config_.live_mtp_request_batch_condition && rows > 1 && input.bucket_seq_len == rows)
+        {
+            // Every attention reader has retired at the final trunk producer.
+            // Reinterpret only the leading contiguous words of the retired Q
+            // scratch, not the live residual trunk or normalized output.
+            // When native lowering contracts attention with its raw publication,
+            // the region keeps the raw-store terminal's name; that node then owns
+            // the final attention read.
+            const auto last_prefix = "layer" + std::to_string(config_.pp_layer_offset + config_.n_layers - 1) + "_";
+            const auto last_attention = graph.getNode(last_prefix + "attention") ? last_prefix + "attention"
+                                                                                 : last_prefix + "raw_store";
+            if (!graph.getNode(last_attention) || !graph.hasPath(last_attention, upstream))
+                throw std::invalid_argument("DeepSeek-V4 terminal trunk borrow requires the final attention reader to retire before the trunk producer");
+            using Borrow = DeepSeekV4TerminalTrunkBorrow;
+            auto *const trunk_row = buffers_.layer_buffers.get(Borrow::owner);
+            auto *const head_row = buffers_.layer_buffers.get(BufferId::LM_HEAD_INPUT_ROW);
+            const auto trunk_width = Borrow::words(config_.deepseek_v4->hcMult(), config_.d_model);
+            if (!trunk_row || !head_row || !input.sequence_lengths_device)
+                throw std::invalid_argument("DeepSeek-V4 terminal HC requires retired query scratch, a compact head row and device request length");
+            if (!Borrow::fits(trunk_width, trunk_row->rows(), trunk_row->cols()))
+                throw std::invalid_argument("DeepSeek-V4 terminal trunk exceeds retired query scratch");
+            HiddenStateRowSelectStage::Params selection;
+            selection.input = source;
+            selection.output = trunk_row;
+            selection.seq_len = rows;
+            selection.d_model = trunk_width;
+            selection.selected_row_idx = 0;
+            selection.device_id = device;
+            selection.input_buffer_id = source_id;
+            selection.output_buffer_id = Borrow::owner;
+            selection.output_layout = HiddenStateRowSelectStage::Params::OutputLayout::BorrowedWordPrefix;
+            selection.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::DeviceResidentRequestLength;
+            selection.request_sequence_length_device = input.sequence_lengths_device;
+            graph.addNode("hc_head_trunk_select", ComputeStageFactory::createHiddenStateRowSelect(selection), device);
+            graph.addDependency("hc_head_trunk_select", upstream);
+            auto producer = addDeepSeekV4HeadRead(graph, trunk_row, head_row, "hc_head_trunk_select", 1,
+                device, Borrow::owner, TerminalTrunkRows::SelectedRow);
+            return {.rows = head_row, .producer = std::move(producer)};
+        }
+        const auto norm = addFinalNormToGraph(graph, source, normalized, upstream, rows, device,
+                                              source_id, input.sequence_lengths_device);
+        std::string producer = norm;
+        TensorBase *const selected = maybeAddLMHeadRowSelect(graph, norm, normalized, rows,
+            input.real_seq_len, input.bucket_seq_len, device, producer,
+            input.sequence_lengths_device, input.seq_len);
+        return {.rows = selected, .producer = std::move(producer)};
+    }
+
     // =============================================================================
     // GraphConfig Helper Methods
     // =============================================================================
@@ -1864,8 +1931,12 @@ namespace llaminar2
 
         // Merge: attention -> FFN
         std::string attn_last = attn_graph.terminalNode();
+        const std::string ffn_last = ffn_graph.terminalNode().empty() ? attn_last : ffn_graph.terminalNode();
         attn_graph.merge(std::move(ffn_graph), attn_last);
-        postLayerComposition(attn_graph, {ctx.layer_idx, ctx.device, {}, attn_last});
+        // Keep the original attention completion as a role, not the public
+        // terminal of a now-composed layer. Lowerers preserve the FFN identity.
+        attn_graph.setTerminalNode(ffn_last);
+        postLayerComposition(attn_graph, {ctx.layer_idx, ctx.device, {}, attn_last, ffn_last});
 
         return attn_graph;
     }
@@ -2293,7 +2364,7 @@ namespace llaminar2
                   << "batch_size=" << input.batch_size
                   << ", seq_len=" << input.seq_len);
 
-        if (!modelEmbeddingTable() || (!config_.flash_next && !modelFinalNorm()) || !modelLMHead())
+        if (!modelEmbeddingTable() || (!config_.usesResidualTrunk() && !modelFinalNorm()) || !modelLMHead())
         {
             LOG_ERROR("[QwenGraphBase] Weights not set! Call setWeights() first.");
             throw std::runtime_error("QwenStandardGraph weights not initialized");
@@ -2646,32 +2717,26 @@ namespace llaminar2
 
             // Merge FFN graph, connecting to attention terminal (or trimmed 1-row write)
             graph.merge(std::move(ffn_graph), ffn_boundary);
-            postLayerComposition(graph, {layer, device, prev_node, ffn_boundary});
+            postLayerComposition(graph, {layer, device, prev_node, ffn_boundary, ffn_last});
 
             // Use the determined FFN terminal as the prev node for next layer
             prev_node = ffn_last;
             setup_timing.end(3, category_started);
         }
 
-        // -------------------------------------------------------------------------
-        // Stage 3: Final RMSNorm
-        // -------------------------------------------------------------------------
-        // IMPORTANT:
-        // - In HybridQ16, the live activation stream is Q16_1 in buffers_.layer_buffers.residual.
-        // - Our Q16_1 RMSNorm kernel is Q16_1 input -> FP32 output.
-        // Therefore final_norm must:
-        //   1) read from the correct activation stream (residual for HybridQ16)
-        //   2) write out-of-place into the FP32 normalized buffer
-        TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
-                                           ? buffers_.layer_buffers.residual
-                                           : buffers_.current_hidden;
-        const BufferId final_norm_input_id =
-            (final_norm_input == buffers_.layer_buffers.residual)
-                ? BufferId::RESIDUAL
-                : BufferId::HIDDEN_STATE;
-
+        // A trimmed terminal layer already reduced its FFN to the one live row.
+        // Normalize only that row; every other terminal uses the shared helper.
+        TensorBase *lm_head_input = nullptr;
+        std::string lm_head_dependency;
         if (terminal_layer_trimmed)
         {
+            TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
+                                               ? buffers_.layer_buffers.residual
+                                               : buffers_.current_hidden;
+            const BufferId final_norm_input_id =
+                (final_norm_input == buffers_.layer_buffers.residual)
+                    ? BufferId::RESIDUAL
+                    : BufferId::HIDDEN_STATE;
             ForwardInput trimmed_input = input;
             trimmed_input.seq_len = 1;
             trimmed_input.real_seq_len = 1;
@@ -2696,34 +2761,15 @@ namespace llaminar2
                 device,
                 final_norm_input_id,
                 /*sequence_lengths_device=*/nullptr);
+            lm_head_input = buffers_.layer_buffers.normalized;
+            lm_head_dependency = prev_node;
         }
         else
         {
-            prev_node = addFinalNormToGraph(
-                graph,
-                final_norm_input,
-                buffers_.layer_buffers.normalized,
-                prev_node,
-                total_tokens,
-                device,
-                final_norm_input_id,
-                input.sequence_lengths_device);
+            auto head = addTerminalHeadInputToGraph(graph, input, prev_node, device);
+            lm_head_input = head.rows;
+            lm_head_dependency = std::move(head.producer);
         }
-
-        std::string lm_head_dependency = prev_node;
-        TensorBase *lm_head_input = terminal_layer_trimmed
-                                        ? buffers_.layer_buffers.normalized
-                                        : maybeAddLMHeadRowSelect(
-                                              graph,
-                                              prev_node,
-                                              buffers_.layer_buffers.normalized,
-                                              total_tokens,
-                                              input.real_seq_len,
-                                              input.bucket_seq_len,
-                                              device,
-                                              lm_head_dependency,
-                                              input.sequence_lengths_device,
-                                              input.seq_len);
 
         // -------------------------------------------------------------------------
         // Stage 4: LM Head (with optional Column-Parallel + AllGather)
@@ -3001,7 +3047,7 @@ namespace llaminar2
             LOG_ERROR("[QwenGraphBase] Embedding weights required but not set");
             throw std::runtime_error("QwenStandardGraph embedding weights not initialized");
         }
-        if (has_lm_head && ((!config_.flash_next && !modelFinalNorm()) || !modelLMHead()))
+        if (has_lm_head && ((!config_.usesResidualTrunk() && !modelFinalNorm()) || !modelLMHead()))
         {
             LOG_ERROR("[QwenGraphBase] LM head weights required but not set");
             throw std::runtime_error("QwenStandardGraph LM head weights not initialized");
@@ -3175,7 +3221,7 @@ namespace llaminar2
 
             // Merge FFN graph, connecting to attention terminal
             graph.merge(std::move(ffn_graph), attn_last);
-            postLayerComposition(graph, {layer, device, prev_node, attn_last});
+            postLayerComposition(graph, {layer, device, prev_node, attn_last, ffn_last});
 
             // Use the determined FFN terminal as the prev node for next layer
             prev_node = ffn_last;
@@ -3186,37 +3232,7 @@ namespace llaminar2
         // -------------------------------------------------------------------------
         if (has_lm_head)
         {
-            // Final RMSNorm
-            TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
-                                               ? buffers_.layer_buffers.residual
-                                               : buffers_.current_hidden;
-            const BufferId final_norm_input_id =
-                (final_norm_input == buffers_.layer_buffers.residual)
-                    ? BufferId::RESIDUAL
-                    : BufferId::HIDDEN_STATE;
-
-            prev_node = addFinalNormToGraph(
-                graph,
-                final_norm_input,
-                buffers_.layer_buffers.normalized,
-                prev_node,
-                total_tokens,
-                device,
-                final_norm_input_id,
-                input.sequence_lengths_device);
-
-            std::string lm_head_dependency = prev_node;
-            TensorBase *lm_head_input = maybeAddLMHeadRowSelect(
-                graph,
-                prev_node,
-                buffers_.layer_buffers.normalized,
-                total_tokens,
-                input.real_seq_len,
-                input.bucket_seq_len,
-                device,
-                lm_head_dependency,
-                input.sequence_lengths_device,
-                input.seq_len);
+            const auto [lm_head_input, lm_head_dependency] = addTerminalHeadInputToGraph(graph, input, prev_node, device);
 
             // LM Head (with optional Column-Parallel + AllGather)
             bool use_column_parallel =
@@ -3673,7 +3689,7 @@ namespace llaminar2
 
                 // Merge FFN graph
                 graph.merge(std::move(ffn_graph), attn_last);
-                postLayerComposition(graph, {layer, stage_device, prev_node, attn_last});
+                postLayerComposition(graph, {layer, stage_device, prev_node, attn_last, ffn_last});
 
                 prev_node = ffn_last;
             }
@@ -3739,43 +3755,14 @@ namespace llaminar2
             // -----------------------------------------------------------------
             if (pp_stage.has_lm_head)
             {
-                if ((!config_.flash_next && !modelFinalNorm()) || !modelLMHead())
+                if ((!config_.usesResidualTrunk() && !modelFinalNorm()) || !modelLMHead())
                 {
                     LOG_ERROR("[QwenGraphBase] LM head weights required but not set");
                     throw std::runtime_error("LM head weights not initialized for unified PP graph");
                 }
 
-                // Final RMSNorm
-                TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)
-                                                   ? buffers_.layer_buffers.residual
-                                                   : buffers_.current_hidden;
-                const BufferId final_norm_input_id =
-                    (final_norm_input == buffers_.layer_buffers.residual)
-                        ? BufferId::RESIDUAL
-                        : BufferId::HIDDEN_STATE;
-
-                prev_node = addFinalNormToGraph(
-                    graph,
-                    final_norm_input,
-                    buffers_.layer_buffers.normalized,
-                    prev_node,
-                    total_tokens,
-                    stage_device,
-                    final_norm_input_id,
-                    input.sequence_lengths_device);
-
-                std::string lm_head_dependency = prev_node;
-                TensorBase *lm_head_input = maybeAddLMHeadRowSelect(
-                    graph,
-                    prev_node,
-                    buffers_.layer_buffers.normalized,
-                    total_tokens,
-                    input.real_seq_len,
-                    input.bucket_seq_len,
-                    stage_device,
-                    lm_head_dependency,
-                    input.sequence_lengths_device,
-                    input.seq_len);
+                const auto [lm_head_input, lm_head_dependency] = addTerminalHeadInputToGraph(
+                    graph, input, prev_node, stage_device);
 
                 // LM Head
                 bool use_column_parallel = useColumnParallelLMHeadForGraph(buffers_.logits_local);
@@ -4090,7 +4077,7 @@ namespace llaminar2
 
         TensorBase *head_rows = hidden_states;
         BufferId head_rows_id = BufferId::HIDDEN_STATE;
-        if (config_.flash_next)
+        if (config_.usesResidualTrunk())
         {
             head_rows = buffers_.layer_buffers.normalized;
             head_rows_id = BufferId::NORMALIZED;
@@ -4563,10 +4550,10 @@ namespace llaminar2
 
         // Model-level weights
         tensors.model_weights["embedding_table"] = modelEmbeddingTable();
-        tensors.model_weights["final_norm"] = config_.flash_next ? nullptr : modelFinalNorm();
+        tensors.model_weights["final_norm"] = config_.usesResidualTrunk() ? nullptr : modelFinalNorm();
         tensors.model_weights["lm_head"] = modelLMHead();
         tensors.model_weight_bindings["embedding_table"] = modelEmbeddingBinding();
-        tensors.model_weight_bindings["final_norm"] = config_.flash_next ? nullptr : modelFinalNormBinding();
+        tensors.model_weight_bindings["final_norm"] = config_.usesResidualTrunk() ? nullptr : modelFinalNormBinding();
         tensors.model_weight_bindings["lm_head"] = modelLMHeadBinding();
 
         // Layer weight accessor
@@ -4874,7 +4861,7 @@ namespace llaminar2
         BufferId input_buffer_id,
         const int32_t *sequence_lengths_device)
     {
-        if (config_.flash_next)
+        if (config_.usesResidualTrunk())
             return addBranchHeadRead(graph, hidden, normalized_out, prev_node,
                                      n_tokens, device, input_buffer_id);
         RMSNormStage::Params norm_params;
@@ -5177,7 +5164,7 @@ namespace llaminar2
         return {local_n_heads, local_n_kv_heads};
     }
 
-    std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> QwenGraphBase::addPreAttentionNorm(
+    std::optional<ResidualBlockRead> QwenGraphBase::addPreAttentionNorm(
         ComputeGraph &graph,
         const std::string &prefix,
         ActivationBuffers &buffers,
@@ -5190,7 +5177,7 @@ namespace llaminar2
     {
         if (workload != GraphLayerWorkload::MainDecoder && workload != GraphLayerWorkload::MTPDepth)
             throw std::invalid_argument("Pre-attention norm requires an explicit main or MTP workload");
-        if (config_.flash_next)
+        if (config_.usesResidualTrunk())
         {
             if (mtp_kv_cache_only_graph_active_)
             {

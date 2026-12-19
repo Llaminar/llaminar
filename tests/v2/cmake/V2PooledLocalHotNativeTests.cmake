@@ -47,6 +47,11 @@ if(HAVE_CUDA OR HAVE_ROCM)
                     if(_case STREQUAL "AllFormatsC0" OR _case STREQUAL "AllFormatsPositive" OR _case STREQUAL "PrefillNextWindowCount")
                         set(_local_hot_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
                         set(_local_hot_filter FormatGroups/LocalHotFormatReplay.${_backend}_${_case}/*)
+                    elseif(_case STREQUAL "LargeRadixScan" OR _case STREQUAL "LargeFutureAdoption" OR
+                           _case STREQUAL "SmallProbeBoundary" OR _case STREQUAL "SmallProbeBoundaryC0")
+                        # One 5 GiB representative-format reservation per process.
+                        set(_local_hot_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
+                        set(_local_hot_filter Representatives/LocalHotLargeReplay.${_backend}_${_case}/*)
                     endif()
                     add_v2_test(V2_Integration_${_backend}_PooledLocalHotNative_${_case}
                         COMMAND ${_local_hot_launcher} $<TARGET_FILE:${_v2_pooled_local_hot_native_target}>

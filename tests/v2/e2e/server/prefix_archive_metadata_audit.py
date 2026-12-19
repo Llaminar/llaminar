@@ -1,4 +1,4 @@
-"""Authenticate retired format-5 cache storage using metadata only.
+"""Authenticate retired format-6 cache storage using metadata only.
 
 The journal describes exact immutable file generations. This independent audit
 replays only journal metadata and stats payload files; it never opens, hashes,
@@ -19,7 +19,7 @@ import time
 # Current DiskPrefixStorageBackend wire contract. The native-writer regression
 # qualifies this parser against real current output, so future writer changes
 # cannot be blessed by an independently authored fixture alone.
-ARCHIVE_VERSION = 5
+ARCHIVE_VERSION = 6
 SECTION_NAMES = ('kv', 'hybrid', 'mtp', 'terminal_hidden', 'terminal_logits',
                  'model_auxiliary', 'model_runtime_state')
 

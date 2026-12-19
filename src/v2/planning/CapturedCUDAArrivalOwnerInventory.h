@@ -24,6 +24,8 @@ namespace llaminar2
         Prefill,
         PrefixRehydration,
         PrefixDecode,
+        SerialDecode, ///< Ordinary history-bearing serial forward.
+        ResidentOrdinaryForward, ///< Distinct native owner with the resident condition-token input.
         RestoredPrefixBridge,
         MaintenanceCopy,
         StandaloneCadence,

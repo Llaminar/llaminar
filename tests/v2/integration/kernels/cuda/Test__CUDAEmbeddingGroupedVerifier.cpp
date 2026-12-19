@@ -21,6 +21,7 @@
 #include "transfer/TransferEngine.h"
 #include "kernels/common/NativeEmbeddingLayout.h"
 #include "kernels/cuda/ops/CUDAEmbeddingKernelT.h"
+#include "kernels/cuda/ops/CUDADSparkDraftInput.h"
 #include "tensors/Tensors.h"
 #include "tensors/TensorSlice.h"
 #include "utils/DebugEnv.h"
@@ -412,6 +413,119 @@ TEST_F(Test__CUDAEmbeddingGroupedVerifier,
     {
         SCOPED_TRACE(format.label);
         runFormat(format, seed++, stream.get());
+    }
+}
+
+/**
+ * @brief Each original source format publishes the exact draft input with one captured CUDA compute node.
+ * @details The retained graph must reread the actual predecessor/history on a
+ * large-to-small-to-large frontier sequence. Compare the gather byte-for-byte
+ * with the same prepared table's original production embedding and verify the
+ * HC repeats, arena guards and integer token/position publications separately.
+ */
+TEST_F(Test__CUDAEmbeddingGroupedVerifier, DraftInputSourceContract)
+{
+    using namespace deepseek4;
+    ScopedCudaStream stream;
+    ASSERT_TRUE(stream.create());
+    const DeviceId device = DeviceId::cuda(0);
+    constexpr int vocab = 17, hidden = 256, rows = 5, hc = 4, limit = 128, noise = 13;
+    uint32_t seed = 11520;
+    for (const auto &format : embeddingVerifierFormats())
+    {
+        SCOPED_TRACE(format.label);
+        auto table = format.create({vocab, hidden}, seed++);
+        ASSERT_NE(table, nullptr);
+        std::shared_ptr<PreparedEmbeddingHandle> prepared;
+        if (format.prepared_native_quantized)
+        {
+            const auto layout = NativeEmbeddingLayout::forSource(table->native_type(), vocab, hidden);
+            auto staging = TransferEngine::instance().allocatePinnedHostBuffer(layout.byte_size, device);
+            prepared = KernelFactory::prepareEmbeddingHandleLocal(table.get(), hidden, device, staging.get(), 0, vocab);
+            ASSERT_NE(prepared, nullptr);
+            ASSERT_NE(prepared->weights, nullptr);
+        }
+        else
+            ASSERT_TRUE(table->ensureOnDevice(device, stream.get()));
+
+        CudaAllocation words, gathered, expanded;
+        ASSERT_TRUE(words.allocate((2 + 2 * rows) * sizeof(int)));
+        ASSERT_TRUE(gathered.allocate((rows * hidden + 1) * sizeof(float)));
+        ASSERT_TRUE(expanded.allocate((rows * hc * hidden + 1) * sizeof(float)));
+        auto *const control = static_cast<int *>(words.get());
+        auto *const embedding = static_cast<float *>(gathered.get());
+        auto *const trunk = static_cast<float *>(expanded.get());
+        const auto *const weights = prepared ? prepared->weights.get() : nullptr;
+        CUDADSparkDraftInput binding{
+            .inputs = {.blockRows = rows, .contextLimit = limit, .vocab = vocab, .noiseToken = noise,
+                       .committedFrontier = control, .anchor = control + 1, .positions = control + 2,
+                       .tokens = control + 2 + rows},
+            .hidden = hidden, .hc = hc, .embeddingSource = weights ? weights->device_data : table->gpu_data_ptr(),
+            .sourceType = table->native_type(), .packedLayout = weights ? weights->layout : NativeEmbeddingLayout{},
+            .tables = weights ? weights->iq_tables : NativeEmbeddingIQTables{}, .embedding = embedding, .trunk = trunk};
+        EXPECT_THROW(runCUDADSparkDraftInput(binding, nullptr), std::invalid_argument);
+        auto conflicting = binding;
+        conflicting.inputs.tokens = conflicting.inputs.positions;
+        EXPECT_THROW(runCUDADSparkDraftInput(conflicting, stream.get()), std::invalid_argument);
+
+        CUDAEmbeddingKernelT original(0);
+        original.setGPUStream(stream.get());
+        original.setVocabRange(0, vocab);
+        original.setPreparedEmbeddingHandle(prepared.get());
+        DeviceWorkspaceManager workspace(device, 4096);
+        ASSERT_TRUE(workspace.allocate(original.getWorkspaceRequirements(rows, vocab, hidden)));
+        original.bindWorkspace(&workspace);
+        original.setDynamicDeviceTokenIds(binding.inputs.tokens, rows);
+        FP32Tensor originalOutput({rows, hidden}, device);
+        TransferEngine::allocateDeviceStorage(&originalOutput, device);
+
+        CapturedEmbeddingGraph capture;
+        ASSERT_EQ(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal), cudaSuccess);
+        runCUDADSparkDraftInput(binding, stream.get());
+        ASSERT_EQ(cudaStreamEndCapture(stream.get(), &capture.graph), cudaSuccess);
+        std::size_t nodes = 0;
+        ASSERT_EQ(cudaGraphGetNodes(capture.graph, nullptr, &nodes), cudaSuccess);
+        ASSERT_EQ(nodes, 1u);
+        cudaGraphNode_t node{};
+        ASSERT_EQ(cudaGraphGetNodes(capture.graph, &node, &nodes), cudaSuccess);
+        cudaKernelNodeParams launch{};
+        ASSERT_EQ(cudaGraphKernelNodeGetParams(node, &launch), cudaSuccess);
+        EXPECT_EQ(launch.gridDim.x, static_cast<unsigned>(rows));
+        EXPECT_EQ(launch.blockDim.x, static_cast<unsigned>(hidden));
+        ASSERT_EQ(cudaGraphInstantiate(&capture.executable, capture.graph, nullptr, nullptr, 0), cudaSuccess);
+
+        for (const std::array<int, 2> seedState : {std::array{limit - rows, 16}, std::array{3, 5}, std::array{limit - rows, 16}})
+        {
+            std::array<int, 2 + 2 * rows> seenWords{};
+            std::vector<float> gatheredValues(rows * hidden + 1), expandedValues(rows * hc * hidden + 1);
+            std::vector<float> ordinary(rows * hidden);
+            const float guard = -321.0f;
+            ASSERT_EQ(cudaMemcpyAsync(control, seedState.data(), sizeof(seedState), cudaMemcpyHostToDevice, stream.get()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(embedding + ordinary.size(), &guard, sizeof(guard), cudaMemcpyHostToDevice, stream.get()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(trunk + ordinary.size() * hc, &guard, sizeof(guard), cudaMemcpyHostToDevice, stream.get()), cudaSuccess);
+            ASSERT_EQ(cudaGraphLaunch(capture.executable, stream.get()), cudaSuccess);
+            ASSERT_TRUE(original.apply_tensor(table.get(), nullptr, rows, hidden, &originalOutput, nullptr, 0));
+            ASSERT_EQ(cudaMemcpyAsync(seenWords.data(), control, sizeof(seenWords), cudaMemcpyDeviceToHost, stream.get()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(gatheredValues.data(), embedding, gatheredValues.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.get()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(expandedValues.data(), trunk, expandedValues.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.get()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(ordinary.data(), originalOutput.gpu_data_ptr(), ordinary.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.get()), cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
+
+            EXPECT_EQ(seenWords[0], seedState[0]);
+            EXPECT_EQ(seenWords[1], seedState[1]);
+            for (int row = 0; row < rows; ++row)
+            {
+                EXPECT_EQ(seenWords[2 + row], seedState[0] + row);
+                EXPECT_EQ(seenWords[2 + rows + row], row == 0 ? seedState[1] : noise);
+                for (int repeat = 0; repeat < hc; ++repeat)
+                    EXPECT_EQ(std::memcmp(&expandedValues[(row * hc + repeat) * hidden], &ordinary[row * hidden],
+                                         hidden * sizeof(float)), 0);
+            }
+            EXPECT_EQ(gatheredValues.back(), guard);
+            EXPECT_EQ(expandedValues.back(), guard);
+            gatheredValues.pop_back();
+            expectByteExact(gatheredValues, ordinary, "draft input gather");
+        }
     }
 }
 

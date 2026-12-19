@@ -47,6 +47,17 @@ CONTRACT_OFF = '-ffp-contract=off'
 # one instantiated symbol (mangled within x86_panel's anonymous namespace).
 PREFILL_FUNCTIONS = ('orderedPanel', 'stripeOrdered', 'run', 'pooledChunk')
 PREFILL_SCOPE = '9x86_panel12_GLOBAL__N_1'
+
+
+def prefill_function_symbol(symbol, name):
+    """Whether @p symbol is a template instance of the anonymous-namespace function @p name.
+
+    GCC 14 mangles these as ``...12_GLOBAL__N_1<len><name>I``; GCC 15 adds the
+    Itanium internal-linkage marker ``L`` before the source name. Both name the
+    same function, so either spelling counts.
+    """
+    unscoped = f'{len(name)}{name}I'
+    return f'{PREFILL_SCOPE}{unscoped}' in symbol or f'{PREFILL_SCOPE}L{unscoped}' in symbol
 INSTRUCTION_ADDRESS = re.compile(r'^\s*[0-9a-f]+:\s*')
 BRANCH_TARGET = re.compile(r'\b[0-9a-f]+ <')
 
@@ -162,7 +173,7 @@ def compile_attribution(directory, commands, prefill_source, objdump, workdir):
                                                                   objdump, directory, obj)
                 evidence.append(full)
         prefill = bodies['prefill', 'canonical']
-        functions = {name: sum(f'{PREFILL_SCOPE}{len(name)}{name}I' in symbol for symbol in prefill)
+        functions = {name: sum(prefill_function_symbol(symbol, name) for symbol in prefill)
                      for name in PREFILL_FUNCTIONS}
         control = bodies['control', 'canonical']
         attribution[envelope] = dict(

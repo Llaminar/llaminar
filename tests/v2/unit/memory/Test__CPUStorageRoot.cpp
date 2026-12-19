@@ -11,6 +11,10 @@
 #include "tensors/TensorSlice.h"
 #include <gtest/gtest.h>
 #include <array>
+#include <cinttypes>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
 using namespace llaminar2;
 namespace
 {
@@ -187,7 +191,59 @@ TEST(CPUStorageRoot, GeometryUsesOneAllocatorForHeapAndDedicatedPages)
         const CPUStorageRoot<uint8_t> pages(count,owner,cpu1,CPUStoragePlacement::onNode(0));
         EXPECT_EQ(heap.physicalBytes(),AlignedVector<uint8_t>::requiredAllocationBytes(count));
         EXPECT_EQ(pages.physicalBytes(),AlignedVector<uint8_t>::requiredAllocationBytes(count,
+            AlignedVector<uint8_t>::ALIGNMENT,AlignedVector<uint8_t>::StorageKind::ExactNodePageMapping));
+        EXPECT_EQ(pages.physicalBytes(),AlignedVector<uint8_t>::requiredAllocationBytes(count,
             AlignedVector<uint8_t>::ALIGNMENT,AlignedVector<uint8_t>::StorageKind::AnonymousPageMapping));
     }
     EXPECT_THROW(CPUStoragePlacement::onNode(-1),std::invalid_argument);
 }
+
+#ifdef __linux__
+/** @brief Check the real VMA advice and locality without consuming high-order pages to induce pressure. */
+TEST(CPUStorageRoot, ExactNodeBasePagePlacementReplay)
+{
+    auto &allocator = NUMAAllocator::instance();
+    const int node = allocator.getNUMANodeForAddress(&allocator);
+    if (!allocator.isNUMAAvailable() || node < 0 || !std::ifstream("/proc/self/smaps"))
+        GTEST_SKIP() << "Linux VMA and exact NUMA page observation required";
+    for (const size_t bytes : {4'456'448u, 21'233'664u})
+    {
+        SCOPED_TRACE(bytes);
+        const CPUStorageRoot<uint8_t> root(bytes, owner, cpu1, CPUStoragePlacement::onNode(node),
+                                           CPUStorageInitialization::Uninitialized);
+        auto memory = authority(root.physicalBytes());
+        {
+            auto storage = root.allocate(memory);
+            EXPECT_EQ(storage.storageKind(), AlignedVector<uint8_t>::StorageKind::ExactNodePageMapping);
+            EXPECT_EQ(live(memory), storage.allocationBytes());
+            const auto payload = reinterpret_cast<std::uintptr_t>(storage.data());
+            std::ifstream smaps("/proc/self/smaps");
+            bool in_root = false, found_base_page_policy = false;
+            for (std::string line; std::getline(smaps, line); )
+            {
+                std::uintptr_t begin = 0, end = 0;
+                if (std::sscanf(line.c_str(), "%" SCNxPTR "-%" SCNxPTR, &begin, &end) == 2)
+                {
+                    if (in_root) break;
+                    if (!(in_root = (begin <= payload && payload < end))) continue;
+                    EXPECT_EQ(begin, payload);
+                    EXPECT_EQ(end - payload, storage.allocationBytes());
+                }
+                else if (in_root && line.starts_with("VmFlags:"))
+                {
+                    std::istringstream flags(line.substr(8));
+                    for (std::string flag; flags >> flag; )
+                    {
+                        found_base_page_policy |= flag == "nh";
+                        EXPECT_NE(flag, "hg");
+                    }
+                }
+            }
+            EXPECT_TRUE(found_base_page_policy) << "exact-node root must reject THP from its first fault";
+            EXPECT_EQ(allocator.getNUMANodeForAddress(storage.data()), node);
+            EXPECT_EQ(allocator.getNUMANodeForAddress(storage.data() + bytes - 1), node);
+        }
+        EXPECT_EQ(live(memory), 0u);
+    }
+}
+#endif

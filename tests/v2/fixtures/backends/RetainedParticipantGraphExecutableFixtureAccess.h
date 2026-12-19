@@ -38,6 +38,36 @@ struct RetainedParticipantGraphExecutableFixtureAccess final {
 #endif
     /** @return Actual original capture; no replacement graph or kernel program is introduced. */
     static IGPUGraphCapture& capture(const std::shared_ptr<RetainedParticipantGraphExecutable>& owner){return owner->capture();}
+    /** @brief Count original native compute nodes after recording and before instantiation. */
+    [[nodiscard]] static std::size_t recordedComputeNodeCount(
+        const std::shared_ptr<RetainedParticipantGraphExecutable>& owner)
+    {
+        if (!owner) throw std::invalid_argument("Compute-node observation requires the original graph owner");
+        owner->requireRecordingAuthority();
+        if (owner->phase_ != RetainedParticipantGraphExecutable::Phase::Recorded ||
+            !owner->capture_ || owner->capture_->executionStream() != owner->stream_)
+            throw std::logic_error("Compute-node observation requires the exact recorded definition");
+        return owner->capture_->computeNodeCount();
+    }
+    /**
+     * @brief Observe realized device-update sites without disclosing a native capture or launch handle.
+     * @tparam NativeCapture Backend whose executable retains the actual mutable update sites.
+     * @param owner Same original admitted owner, on its worker after successful instantiation.
+     * @return Actual lowered sites, not earlier graph definitions or a reservation estimate.
+     */
+    template<class NativeCapture>
+    [[nodiscard]] static std::size_t loweredLiveLaunchSiteCount(
+        const std::shared_ptr<RetainedParticipantGraphExecutable>& owner)
+    {
+        if (!owner) throw std::invalid_argument("Live-launch observation requires the original graph owner");
+        owner->requireRecordingAuthority();
+        if (owner->phase_ != RetainedParticipantGraphExecutable::Phase::Ready ||
+            !owner->capture_ || !owner->capture_->hasExecutable() || owner->capture_->executionStream() != owner->stream_)
+            throw std::logic_error("Live-launch observation requires the original ready executable");
+        const auto *const native = dynamic_cast<const NativeCapture *>(owner->capture_.get());
+        if (!native) throw std::logic_error("Live-launch observation named a foreign native backend type");
+        return native->loweredLiveLaunchSiteCount();
+    }
     /** @brief Seal the actual original General recording without creating an executable. */
     static void sealSharedChild(const std::shared_ptr<RetainedParticipantGraphExecutable>& child)
     { child->sealSharedChildDefinition(); }

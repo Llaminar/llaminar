@@ -7,6 +7,7 @@
  */
 
 #include "TensorClasses.h"
+#include "SIMDHelpers.h"
 #include "../utils/OpenMPUtils.h"
 #include "VnniPackContext.h"
 #include "../kernels/KernelFactory.h"

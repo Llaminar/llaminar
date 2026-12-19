@@ -52,7 +52,7 @@ namespace llaminar2
     {
         RuntimeExpertHistogramDrainProgress progress =
             RuntimeExpertHistogramDrainProgress::Pending;
-        std::string error;
+        std::string error{};
 
         /** @return A pending result with no diagnostic allocation. */
         [[nodiscard]] static RuntimeExpertHistogramDrainResult pending()

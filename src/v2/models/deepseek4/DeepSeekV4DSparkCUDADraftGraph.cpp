@@ -1,0 +1,144 @@
+/**
+ * @file DeepSeekV4DSparkCUDADraftGraph.cpp
+ * @brief Compose exact ingress, per-layer waves and the original vocabulary head.
+ *
+ * Dependency edges serialize reuse of the attention and FFN roots. No stage
+ * advances the committed frontier or observes the draft proposal on the host.
+ */
+#include "DeepSeekV4DSparkCUDADraftGraph.h"
+#include "DeepSeekV4DSparkCUDABlockAttention.h"
+#include "DeepSeekV4DSparkCUDADraftIngress.h"
+#include "DeepSeekV4DSparkCUDADraftPost.h"
+#include "DeepSeekV4DSparkCUDAMarkovStage.h"
+#include "DeepSeekV4DSparkCUDAQKVWave.h"
+#include "DeepSeekV4DSparkPreparedSidecar.h"
+#include "backends/NativeContextPreparation.h"
+#include "execution/compute_stages/stages/GEMMStage.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.h"
+#include "execution/local_execution/graph/ComputeGraph.h"
+#include "memory/BufferArena.h"
+#include "transfer/TransferEngine.h"
+#include <limits>
+#include <stdexcept>
+
+namespace llaminar2::deepseek4
+{
+namespace
+{
+using B = BufferId;
+using G = DSparkGlobalWeight;
+using Ops = DeepSeekV4PrimitiveStage;
+
+/** @brief Reject foreign operands before creating any retained stage. */
+void verify(bool ok, const char *why)
+{
+    if (!ok) throw std::invalid_argument(std::string("DeepSeek-V4 CUDA draft graph: ") + why);
+}
+
+/** @brief Retain the exact fixed native vocabulary GEMM and its original packed handle. */
+class DraftVocabularyStage final : public GEMMStage
+{
+public:
+    /** @brief Pin the prepared sidecar and the target tensor owning the bound vocabulary reference. */
+    DraftVocabularyStage(Params p, std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+        std::shared_ptr<TensorBase> originalHead)
+        : GEMMStage(std::move(p)), owner_(std::move(owner)), head_(std::move(originalHead)) {}
+    /** @return Scratch for the exact physical draft bound, regardless of parent phase hints. */
+    WorkspaceRequirements getWorkspaceRequirements(int, int, int) const override
+    {
+        const auto &p = getParams();
+        return GEMMStage::getWorkspaceRequirements(p.m, p.n, p.k);
+    }
+private:
+    const std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner_;
+    const std::shared_ptr<TensorBase> head_;
+};
+} // namespace
+
+std::vector<GraphArenaStorageEntry> DSparkCUDADraftGraph::declareActivations(
+    const DeepSeekV4DSparkManifest &m, DeviceId device, int supportStride)
+{
+    verify(device.is_valid() && device.is_cuda(), "requires an admitted CUDA participant");
+    std::vector<GraphArenaStorageEntry> entries;
+    const auto include = [&](const auto &part) { entries.insert(entries.end(), part.begin(), part.end()); };
+    include(DSparkCUDADraftIngress::declareOutputs(m, device));
+    include(DSparkCUDAQKVWave::declareActivations(m, device));
+    include(DSparkCUDABlockAttention::declareActivations(m, device));
+    include(DSparkCUDADraftPost::declareActivations(m, device));
+    include(DSparkCUDAMarkovStage::declareActivations(m, device, supportStride));
+    return entries;
+}
+
+ComputeGraph DSparkCUDADraftGraph::buildGreedy(std::shared_ptr<const DeepSeekV4DSparkPreparedSidecar> owner,
+    const FrozenModelWeightSet &target, BufferArena &arena, const IKVCache &cache)
+{
+    verify(owner && owner->device().is_cuda() && arena.isAllocated(), "missing materialized original CUDA pair");
+    const auto device = owner->device();
+    const auto native = owner->target_->nativeContextPreparation();
+    verify(native && arena.usesPhysicalMemoryAuthority(*native->memory()), "foreign PMA");
+    const auto &m = owner->manifest();
+    const auto &g = m.block();
+    const auto stride = arena.getCols(B::DSPARK_SUPPORT);
+    verify(stride > 0 && stride <= static_cast<std::size_t>(g.vocab), "invalid support stride");
+    for (const auto &[id, desc] : declareActivations(m, device, static_cast<int>(stride)))
+    {
+        const auto t = arena.getSharedTensor(id);
+        verify(t && t->shape() == desc.shape && t->size_bytes() == desc.sizeBytes() &&
+            t->native_type() == (desc.tensor_type == BufferTensorType::INT32 ? TensorType::INT32 : TensorType::FP32),
+            "graph activation does not match the admitted declaration");
+        TransferEngine::instance().requireGPUActivationRoot(*t, *native->memory(), device);
+    }
+    auto &store = *owner->target_store_;
+    target.validateForGraph();
+    const auto &source = m.global(G::TargetOutput).tensor;
+    const auto *head = target.optionalLayerForDevice(-1, source.name, device);
+    verify(target.physicalMemoryOwner() == PhysicalMemoryOwner::PrimaryModelWeights &&
+        target.strategy().model_id == store.modelId() && head && head->tensor && head->tensor_owner &&
+        head->tensor == head->tensor_owner.get() && head->immutable && head->identity.model_id == store.modelId() &&
+        head->identity.role == WeightRole::LMHead && head->tensor->shape() == source.dimensions &&
+        head->tensor->native_type() == ggufToTensorType(source.type) && head->prepared &&
+        head->prepared->binding_id == head->binding_id && head->prepared->device == device && store.gemmKernel(*head->prepared),
+        "missing original prepared target vocabulary projection");
+
+    ComputeGraph graph;
+    std::string previous;
+    const auto append = [&](const std::string &name, std::unique_ptr<IComputeStage> stage) {
+        graph.addNode(name, std::move(stage), device);
+        if (!previous.empty()) graph.addDependency(name, previous);
+        previous = name;
+    };
+    append("dspark.draft.ingress", DSparkCUDADraftIngress::makeStage(owner, target, arena, cache));
+    for (std::size_t layer = 0; layer < m.stages(); ++layer)
+    {
+        const auto prefix = "dspark.draft." + std::to_string(layer);
+        append(prefix + ".qkv", DSparkCUDAQKVWave::makeStage(owner, arena, layer));
+        append(prefix + ".attention", DSparkCUDABlockAttention::makeStage(owner, arena, layer));
+        append(prefix + ".post", DSparkCUDADraftPost::makeStage(owner, arena, layer));
+    }
+    const auto f = [&](B id) { return Qwen4ExpFloatBinding(*arena.getSharedTensor(id), id); };
+    const auto w = [&](G role) -> TensorBase & { return *owner->global(role).tensor; };
+    const auto gain = [&](G role) { return Qwen4ExpImmutableWeightBinding(w(role)); };
+    const int rows = m.blockSize(), hidden = m.hidden();
+    const auto trunk = f(B::DSPARK_TRUNK);
+    // The head uses only HC logits. Give it the exact whole-width view of the
+    // first M*HC cells, separate from the per-layer, wider mixer publication.
+    const auto mixes = f(B::DSPARK_HEAD_MIX);
+    append("dspark.head.mix", std::make_unique<Ops>(Ops::Params{
+        .device_id = device, .rows = {rows, std::nullopt},
+        .operation = Ops::GroupedProjection{1, g.hc, g.hcWidth, DeepSeekV4NativeWeightBinding(w(G::HCHeadFn)), trunk, mixes}}));
+    const auto norm = f(B::DSPARK_NORMALIZED);
+    append("dspark.head.norm", std::make_unique<Ops>(Ops::Params{
+        .device_id = device, .rows = {rows, std::nullopt},
+        .operation = Ops::HCRead{.hc = g.hc, .hidden = hidden, .head = true, .normEps = m.normEps(), .hcEps = g.hcEps,
+            .outputEps = m.normEps(), .sinkhornIters = g.sinkhornIterations, .trunk = trunk, .mixes = mixes,
+            .scale = gain(G::HCHeadScale), .base = gain(G::HCHeadBase), .gain = gain(G::OutputNorm),
+            .mixed = f(B::DSPARK_HEAD_RAW), .output = norm, .post = std::nullopt, .comb = std::nullopt}}));
+    append("dspark.head.target_lm", std::make_unique<DraftVocabularyStage>(GEMMStage::Params{
+        .device_id = device, .A = norm.tensor, .B = head->tensor, .C = f(B::DSPARK_LOGITS).tensor,
+        .m = rows, .n = g.vocab, .k = hidden, .a_buffer_id = B::DSPARK_NORMALIZED, .c_buffer_id = B::DSPARK_LOGITS,
+        .prepared_ref = head->prepared, .prepared_store = &store}, owner, head->tensor_owner));
+    append("dspark.head.markov", DSparkCUDAMarkovStage::makeGreedy(owner, arena));
+    graph.setTerminalNode(previous);
+    return graph;
+}
+} // namespace llaminar2::deepseek4

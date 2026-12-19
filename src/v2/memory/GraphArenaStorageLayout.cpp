@@ -40,7 +40,11 @@ GraphArenaStorageLayout GraphArenaStorageLayout::resolve(const GraphSchema &sche
             // All native attention programs use tiled softmax. These declared
             // legacy scratch roles have no consumer and are never allocated.
             if (id == BufferId::ATTN_SCORES_WORKSPACE || id == BufferId::ATTN_CONTEXT_WORKSPACE) continue;
-            append(id, descriptor);
+            auto root = descriptor;
+            if (root.device.is_gpu())
+                if (const auto policy = resolver.gpu_root_storage.find(id); policy != resolver.gpu_root_storage.end())
+                    root.storage = policy->second;
+            append(id, std::move(root));
         }
     };
     append_schema(BufferAllocator::resolveLayerBuffers(schema, resolver));

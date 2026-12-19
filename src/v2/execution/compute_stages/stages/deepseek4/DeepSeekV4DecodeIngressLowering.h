@@ -1,0 +1,114 @@
+/**
+ * @file DeepSeekV4DecodeIngressLowering.h
+ * @brief Declarative pre-attention contraction of original DeepSeek-V4 decode and prefill graphs.
+ *
+ * Names the original local HC/projection/head transforms and optional
+ * prefill compact state roles. Sparse attention and CSA score/shortlist
+ * remain separate consumers of the original bank and query frontier.
+ */
+#pragma once
+
+#include "DeepSeekV4ExactDecodeRow.h"
+#include "execution/local_execution/graph/GraphComposer.h"
+#include "kernels/common/DeviceRowRange.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
+
+#include <memory>
+#include <variant>
+
+namespace llaminar2::deepseek4
+{
+    namespace cuda { class DenseTPPrefillGridControl; }
+    /** @brief The exact retained prefill chunk authority for the local arithmetic region. */
+    struct ExactPrefillIngressRows
+    {
+        DeviceId device;
+        DeviceRowRange rows;
+        const std::int32_t *positions;
+        std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid; ///< Present only in the declared dense TP layer.
+        /// Ingress arithmetic selected by the graph owner from the admitted boundary family.
+        PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
+        CountedRoutedArithmetic routedArithmetic = CountedRoutedArithmetic::ExactQ8;
+        CountedSparseRecipe sparseRecipe = CountedSparseRecipe::Original; ///< Sealed layer recipe, not inferred from available kernels.
+        int modelLayer = -1; ///< Absolute model layer for native binding diagnostics.
+        /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
+        [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
+            DeviceId device, const Qwen4ExpStageRows &stage, const std::int32_t *positions);
+    };
+
+    /** @brief Original position bank and exact width owned by a retained verifier child. */
+    struct ExactVerifierIngressRows
+    {
+        int width; ///< Fixed live extent of this retained child.
+        Qwen4ExpNativeIntInput positions; ///< Exact original positional operand and owner.
+    };
+
+    /** @brief Distinct live authorities for one common set of original graph roles. */
+    using AttentionIngressRows = std::variant<ExactDecodeRow, ExactPrefillIngressRows>;
+
+    /** @brief Original compact bank publishers; decode has one pool-and-carry stage. */
+    struct CompactStateRegion
+    {
+        GraphNodeRef pool;
+        GraphNodeRef carry;
+    };
+
+    /** @brief The two projection producers and optional ordered compact state for one original compressor. */
+    struct DecodeCompressorRegion
+    {
+        GraphNodeRef kv;
+        GraphNodeRef score;
+        std::optional<CompactStateRegion> publication;
+    };
+
+    /** @brief Original CSA-only pre-attention producers and their indexer compressor. */
+    struct DecodeIndexerRegion
+    {
+        DecodeCompressorRegion compressor;
+        GraphNodeRef weights;
+        GraphNodeRef query;
+        GraphNodeRef queryFinish;
+    };
+
+    /** @brief Typed original roles for the window/HCA/CSA local compute region. */
+    struct DecodeIngressRegion
+    {
+        GraphNodeRef normalized;
+        GraphNodeRef queryA;
+        GraphNodeRef queryBottleneck;
+        GraphNodeRef queryB;
+        GraphNodeRef queryFinish;
+        GraphNodeRef rawKV;
+        GraphNodeRef rawFinish;
+        std::optional<DecodeCompressorRegion> compressor;
+        std::optional<DecodeIndexerRegion> indexer;
+    };
+
+    /**
+     * @brief Replace the original local pre-attention arithmetic with its one-grid CUDA body.
+     * @param graph Original cold participant-local attention graph, with all consumers already declared.
+     * @param rows Original ordinary decode position or prefill-prefix owner.
+     * @param region Exact original local projection and head roles.
+     * @throws std::invalid_argument If the graph contains a wrong stage, operand or external edge.
+     */
+    void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, DecodeIngressRegion region);
+
+    /** @brief Quote Hopper dense TP ingress from the non-executable maximum prefill declaration.
+     * Its existing permanent request-length owner is authenticated structurally;
+     * no count value is read and no executable chunk is constructed.
+     */
+    void declareCountedAttentionIngressWorkspace(ComputeGraph &graph, const ForwardInput &declaration,
+        GraphNodeRef normalized, GraphNodeRef queryA, GraphNodeRef queryBottleneck, GraphNodeRef queryB,
+        const HopperIngressPlan::Formats &formats);
+
+    /** @brief Contract the verifier projections only, leaving pending-bank writers independent. */
+    void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region);
+
+    /** @brief Fold an adjacent completed FFN's original HC publication into the next native ingress. */
+    void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress);
+
+    /** @brief Carry the ingress-owned dense TP grid identity across the explicit output sum. */
+    [[nodiscard]] std::shared_ptr<cuda::DenseTPPrefillGridControl> requireDensePrefillLayerGrid(
+        ComputeGraph &graph, const GraphNodeRef &ingress, const ExactPrefillIngressRows &rows);
+} // namespace llaminar2::deepseek4

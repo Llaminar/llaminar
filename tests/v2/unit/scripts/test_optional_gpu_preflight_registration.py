@@ -400,7 +400,7 @@ include("{SOURCE}/tests/v2/cmake/V2TestTargetSelection.cmake")
             self.assertTrue(expected)
             self.assertEqual({test['name'] for test in inventories[selection]}, expected)
         self.assertEqual(inventories[False, False], [])
-        self.assertEqual(len(tests), 29)
+        self.assertEqual(len(tests), 31)
         filters = set()
         local_mixed = []
         return_cases = []
@@ -430,7 +430,11 @@ include("{SOURCE}/tests/v2/cmake/V2TestTargetSelection.cmake")
                 return_cases.append(test)
                 self.assertIn('Devices1', labels)
                 self.assertIn('/MoEOverlayReturnValidation.', exact[0])
-            elif 'TicketAckRace_' in test['name']:
+            elif 'TicketAckRace_' in test['name'] or test['name'] in {
+                    # Single-device CUDA replays of the hosted dispatch and
+                    # counted canonical return bodies (DeepSeek-V4 PR #84).
+                    'V2_Integration_CUDARetainedHostedDispatchLivePayloadReplay',
+                    'V2_Integration_CUDACountedCanonicalReturnReplay'}:
                 self.assertIn('Devices1', labels)
             else:
                 self.assertIn('Devices2', labels)

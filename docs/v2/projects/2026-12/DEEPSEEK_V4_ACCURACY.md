@@ -1,0 +1,138 @@
+# DeepSeek-V4 accuracy evidence
+
+Current state of numerical and answer-quality evidence for DeepSeek-V4. Procedures and commands are in
+`.agents/llaminar-testing/references/accuracy-panels.md` (section "DeepSeek-V4 frozen-history paired panel").
+Arithmetic members are described in [`DEEPSEEK_V4_PREFILL.md`](DEEPSEEK_V4_PREFILL.md).
+
+## Status
+
+- **Release KLD panel:** DeepSeek-V4 is not yet a model of `scripts/ci/release_accuracy_panels.py` (it needs
+  a model entry, a reference family and a native full-stage parity cell). No release certification exists.
+- **Paired frozen-history panel:** the published default arithmetic is the control arm. Every measured fast
+  diagnostic profile fails at least one TP2 check (results below); the hosted topology was not collected for
+  the current profiles.
+- **Answer quality against vLLM:** not established. No authenticated production confidence producer and no
+  independently graded, blinded answer panel exist yet.
+
+## Frozen-history paired panel
+
+A paired diagnostic between a control build and a candidate build, both scored against one CPU/FP32
+exact-GGUF PyTorch reference. It changes no release acceptance.
+
+| Path | Content |
+|---|---|
+| `scripts/ci/deepseek4_frozen_panel.py` | `collect` (reference bank; `--execution incremental-cached` or `layer-major` and `--threads` are required), `score` (one topology), `gate` (paired policy over the required topologies), `diagnose` |
+| `python/reference/deepseek4.py` | PyTorch reference with streamed weights, cached text histories and layer-major `frozen_text_logits` |
+| `src/v2/tools/ModelKLDCanary.cpp` | native observer for a `llaminar.deepseek4-frozen-history.v1` workload |
+| `scripts/ci/deepseek4_fixed_k_paired_gate.json` | gate policy (SHA-256 `d95a488d8a8327a1bc21bb0152cb29f4c1d6caaa8e60bc4b92273e78cec5f344`) |
+| `scripts/ci/full_vocabulary_metrics.py` | shared FP64 metrics, including `top_five_mass_displacement` (displaced and entering reference mass) |
+| `tests/v2/fixtures/deepseek4_frozen_panel/` | scored metrics of nine retained verdicts (no logits, prompts, weights or paths) |
+| `tests/v2/unit/scripts/test_deepseek4_frozen_panel.py` | verdict replay and rejection tests: `V2_Unit_DeepSeek4FrozenPanelReplay`, `V2_Integration_DeepSeek4FrozenPanelReplay` (ProductionTestPreflight) |
+| `tests/v2/integration/tools/test_model_kld_canary_deepseek4_rejection.py` | observer rejection paths: `V2_Integration_ModelKLDCanaryDeepSeek4Rejection` |
+
+Not in the repository: the history descriptor (its prompt IDs come from a serving tape whose
+redistribution is not established), the host driver scripts, the logit banks and the model. There is no
+synthetic DeepSeek-V4 GGUF for tests; the unit test drives `collect` against a stand-in model.
+
+**Workload.** Descriptor `workload.json` SHA-256 `2371b998749c35060b1bfd1676a7b005e3c63edc993054344b8a19bb4970cd56`:
+three histories (`archive-a15`, `archive-b33`, `needle-127`: 15, 33 and 127 prompt tokens with 2, 2 and 3 decode
+rows), 10 scored rows, vocabulary 129,280. Model `DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL`, five splits,
+Hugging Face revision `87ce15810931a270f165e5e50439cd446f6b4ba5`.
+
+**Checks.** Per topology: row KL increase ≤ 0.025 and TV increase ≤ 0.03 on each of the 10 rows; per group of
+`(context_group, phase, decode_offset)`, for individual and pooled decode offsets, mean KL increase ≤ 0.005,
+mean top-5 overlap decrease ≤ 0.10 and top-1 agreement decrease ≤ 0.34 — 47 checks. The gate requires
+`cuda-tp2` and `cuda-hosted-cpu-experts` (94 checks). Missing offsets, including the pooled decode offset, are
+rejected.
+
+**Observer.** Requires the exact model file, one local rank, MTP off, prefix cache disabled and a fresh output
+directory. After the run it resets and re-observes every history and requires byte-equal logits; the score
+rejects missing, extra, misaligned, altered or aliased reset banks and receipts without per-history reset
+rows. A rejected request neither creates the output directory nor replaces a receipt.
+
+**Reference bank.** CPU, FP32, PyTorch `2.11.0+cu128`, 4 threads, layer-major execution; banks
+`350dc6c39718…` (`archive-a15`), `d0e215a9f8b3…` (`archive-b33`), `00c45f0f31d5…` (`needle-127`); receipt
+SHA-256 `10329460…3be311`. The receipt records `reference_execution: incremental_cached`, but the bank was
+produced layer-major; a correction file stands beside the immutable receipt on the measuring host.
+
+- Layer-major re-collection with PyTorch 2.15 (CPU) and 4 threads reproduced all three banks byte for byte.
+- Incremental-cached collection reproduces `archive-a15` exactly (387,840/387,840 words) but not the other
+  two: with PyTorch 2.15 and 8 threads, `archive-b33` differs in 387,839 of 387,840 words and its `decode:1`
+  reference top-1 changes from 260 to 270. Execution order is part of the reference identity; absolute KL
+  against a bank collected another way is not comparable, while paired deltas against one bank remain valid.
+- The reference pins the model splits by path, inode and timestamps, and correctly refuses moved files;
+  content is verified with the retained split manifests.
+
+**Reproducibility.** The published scorer and gate rebuilt all 18 retained score receipts and nine verdicts
+byte for byte from the raw banks. Single-threaded BLAS changes gated values by at most 1.1e-15 and no verdict.
+
+### Results
+
+Paired against the default arithmetic on TP2 (2 × H100 NVL):
+
+| Candidate | TP2 checks failed | Failing checks |
+|---|---:|---|
+| FP8 indexer, shared FP8, grouped BF16, BF16 HC mixer (diagnostic profile) | 2/47 | `compressor-boundary` decode offsets 1 and 2: top-5 overlap 1.0 → 0.8 (decrease 0.20) |
+| Same, HC mixer off | 3/47 | `archive-b33:decode:0` TV +0.0326; the two top-5 checks above |
+| Mixer profile plus R4 K64 | 7/47 | `archive-a15:decode:0` KL +0.0323, TV +0.0382; two top-5 losses; group mean KL short/decode/0 +0.0177, short/decode/pooled +0.0099, short/prefill +0.0051 |
+| Grouped FP8 routed prefill, mixer off | 1/47 | needle decode 2 top-5 (winner unchanged, displaced reference mass 2.2e-7) |
+| Grouped FP8 routed prefill, BF16 mixer | 6/47 | short-history KL/TV, including `archive-a15:decode:0` KL +0.0351, TV +0.0440 |
+
+All arms reproduced their reset banks byte for byte, and all arms keep the reference top-1 on every row except
+`archive-b33:decode:1`, where the native arms and the reference disagree throughout.
+
+The nine retained verdicts in the fixture (2026-12-06, control `f924bd935`, both topologies, 94 checks) record
+the FP64 counted-arithmetic steps: shared expert (`adb825d29`) and query (`be959e9d6`) passed 94/94 when
+limited to device-only topologies; FP64 ingress-normalized (83/94), router (87/94), full ingress (89/94),
+query on all topologies (91/94), shared on all topologies (93/94), shared Down (92/94) and shared Gate/Up
+(91/94) failed. Earlier BF16 variants failed: single-term 85/94, three-term 88/94 (all failures on hosted
+rows), compensated K64 85/94.
+
+### Known weaknesses
+
+- Three prompts and 10 scored rows per topology; many group checks rest on one prompt. No long prefill is
+  scored.
+- A group that loses one top-5 token on one of two prompts has a decrease of exactly the limit (0.1, evaluated
+  as 0.09999999999999998), which passes; eighteen retained checks sit there.
+- Near-tie rows decide verdicts: FP64, which is more precise than the control, fails for the router and
+  normalized ingress through route and token flips. One control row already scores KL 0.155 on TP2 (0.021
+  hosted), and two accepted configurations differ on it by more than the row limit.
+- Scores depend on the BLAS build in the last bits.
+
+## Larger reference instrument (host-local, provisional)
+
+240 sealed histories (24–4,096 tokens), complete-vocabulary FP32 logits, one prefill and two decode rows each,
+scored in FP64 against an independent CPU PyTorch reference with a paired bootstrap over histories. Margins
+(prefill 0.00421, decode 0.02504 nats) were registered before any candidate capture and are provisional. At
+the 32-reference-history threshold (24–130 tokens), the three-term BF16 dense builds and the single-term
+no-flush build were equivalent to the control within those margins. The reference differs from itself with
+CPU thread count by a similar amount (4 vs 8 threads: KL 0.0060/0.0024), so this is not a release or
+long-context certification. One reference history takes over 20 minutes on four CPU threads.
+
+## Answer quality against vLLM
+
+vLLM is a practical comparator, not an infallible oracle. On 8 × 256 teacher-forced rows with vLLM top-20
+logprobs (no full vLLM logits), equal-history top-1 agreement was vLLM against itself 95.19% (95% CI
+90.86–98.63) and the BF16 mixer profile against vLLM 95.27% (91.49–98.45); the difference (+0.08 pp,
+−3.61 to +3.23) shows neither superiority nor equivalence. Detecting a 5% regression in graded answers needs
+about 59 independent prompts, a 1% regression about 299. The required evaluation keeps full-logit teacher
+forcing separate from paired generated answers, captures the effective admission, stop and sampler
+provenance of both engines, and predeclares calibration and held-out prompts, sample sizes, margins and
+graders.
+
+## Reference-pack exposure
+
+`release_accuracy_panels.reference_implementation` hashes every `python/**/*.py` file and other inputs into the
+key of every release reference pack. This branch changes `python/reference/deepseek4.py`,
+`deepseek4_dspark.py`, `deepseek4_vision.py`, `loaders/dequantize.py` and `loaders/gguf_parser.py`, so every
+Qwen3.8 and QFN reference pack key changes when it merges and those packs regenerate at the next panel run
+(estimated at most one hour per model on 32 physical cores). As of 2026-12-06 no release reference key had been
+published and the PCAI host held no pack; the certification runner's persistent cache was not checked.
+
+## Host-local evidence
+
+On the PCAI host: `~/ds-perf-findings/prefill-lane/panel-preservation/` (650 MB, read-only; `MANIFEST.sha256`
+of 659 files, SHA-256 `40c7537b8c9b0b9b291b0f90366756b53783e613fecd058d61a790a149792c73`) holds the collector
+source bundle, descriptor, policy, driver scripts, reference receipt and banks, the control and nine variant
+receipts, and the reproduction outputs. Later panel receipts are under `day1211/d96/` and
+`day1214/*/kld01/` in the same lane.

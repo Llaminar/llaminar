@@ -49,6 +49,10 @@ public:
             p.rows != 1 || p.phase != MoEOverlayServicePhaseHint::Decode ||
             binding_->format != DeviceMoEWeightFormat::NativeQuantised)
             throw std::invalid_argument("CUDA retained QFN requires original native mapped M1 graph operands");
+        // The retained suffix evaluates plain SwiGLU after the Qwen4Exp
+        // low-rank HC mixer; a clamped expert must run on an owner that applies it.
+        if (p.swiglu_activation.clampsOperands())
+            throw std::invalid_argument("CUDA retained QFN implements no SwiGLU operand limit");
         routed_ = CUDARetainedRoutedContract{
             .device = binding_->device(),
             .layer = binding_->layer,
@@ -84,6 +88,8 @@ public:
             (compute.expert_intermediate % 32) != 0 ||
             compute.input != router_.input)
             throw std::invalid_argument("CUDA retained QFN Apportioned requires original native runtime-table M1 operands");
+        if (compute.swiglu_activation.clampsOperands())
+            throw std::invalid_argument("CUDA retained QFN implements no SwiGLU operand limit");
         const auto route_pub = compute.canonical_route_arithmetic ==
                 MoECanonicalRouteArithmeticPolicy::PreweightedContributionThenOrderedAdd
             ? cuda::moe::RetainedM1RoutePublication::Preweighted

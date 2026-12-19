@@ -9,6 +9,20 @@
  * Legacy diagnostics accept one CUDA or ROCm device. The versioned QFN request
  * additionally authenticates supported CPU, CPU-tail and LocalTP runner owners.
  * Both use the production host-logit consumer without arithmetic interposition.
+ * A DeepSeek-V4 frozen-history descriptor (llaminar.deepseek4-frozen-history.v1)
+ * selects a diagnostic paired-panel observer: one local rank, MTP off, prefix
+ * cache disabled, a fresh output directory and a byte-equal reset replay of
+ * every authored history. The first case keeps its legacy replay position and
+ * record; per-history reset records are published for the panel's consumption
+ * (missing or corrupt rows are rejected when the evidence is used). It shares
+ * the forced-trajectory row observer with QFN and
+ * leaves the QFN request, its phases and its failure publication unchanged.
+ * A chunk-invariance descriptor (llaminar.deepseek4-chunk-invariance.v1)
+ * encodes one >4096-token frozen prompt with the production tokenizer, records
+ * one full-vocabulary bank through the same row observer and verifies the
+ * actual submitted prefill replay geometry (device-owned (width, live) chunk
+ * words) against the production retained-family planner. Nothing runs it by
+ * default and it grants no release eligibility.
  * Dynamic CPU joint request reset compares a distinct late baseline and replay under one
  * original checked placement scope; Static retains its early/late byte oracle.
  * The ordinary numerical histories and actual movement remain unchanged.
@@ -25,6 +39,8 @@
 #include "ModelKLDQFNOwner.h"
 #include "execution/runner/RankInitializationLifecycle.h"
 #include "loaders/ModelContext.h"
+#include "loaders/ModelLoader.h"
+#include "planning/GraphSnapshotMemoryCapacity.h"
 #include "loaders/PreparedWeightStore.h"
 #include "loaders/ExpertGemmRegistry.h"
 #include "execution/moe/ExpertShardSourceSelection.h"
@@ -33,10 +49,16 @@
 #include "execution/moe/MoEOverlayCapacityResolver.h"
 #include "execution/moe/MoEPipelinePreparedPlan.h"
 #include "execution/local_execution/graph/IGraphExecutor.h"
+#include "execution/local_execution/engine/PrefillBucketUtils.h"
+#include "utils/PrefillGraphBucketDefaults.h"
 #include "utils/Sha256.h"
 #include <array>
+#include <charconv>
+#include <cctype>
+#include <functional>
 #include <map>
 #include <set>
+#include <span>
 #include "utils/MPIBootstrap.h"
 #include "utils/PerfStatsCollector.h"
 #include "utils/DebugEnv.h"
@@ -54,6 +76,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+#include "models/ModelCapabilities.h"
 
 using namespace llaminar2;
 using json = nlohmann::json;
@@ -330,7 +353,7 @@ json authenticateQFN(const accuracy::QFNObserverRequest &request, IOrchestration
  * @param vocabulary Actual admitted model vocabulary.
  * @return Metadata only; no row or numerical success is fabricated by this projection.
  */
-json qfnRow(const json &history, int offset, int vocabulary)
+json frozenLogitRow(const json &history, int offset, int vocabulary)
 {
     const auto id = history.at("id").get<std::string>();
     return {{"history_id", id}, {"context_group", history.at("context_group")},
@@ -342,6 +365,148 @@ json qfnRow(const json &history, int offset, int vocabulary)
         {"vocabulary", vocabulary}};
 }
 
+/** @brief Parse a positive row count tag, rejecting malformed diagnostic text. */
+int positivePrefillRows(const std::string &text)
+{
+    int rows = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), rows);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || rows <= 0)
+        throw std::runtime_error("Malformed prefill row count: " + text);
+    return rows;
+}
+
+/**
+ * @brief Verify observed prefill replay geometry against the production retained-family planner.
+ * @param records Passive forward_graph records from the actual observation.
+ * @param prompt_len Original prompt length in actual token IDs.
+ * @param requested_max Explicit requested chunk cap from the authored policy.
+ * @param primary_device Exact continuation device expected to own the replay.
+ * @param history_id Frozen history identity for receipt coordinates.
+ * @return Verified per-chunk geometry and the actual admitted ladder (honest limit).
+ * @throws std::invalid_argument For missing, extra, changed or non-native replay evidence.
+ */
+json verifyChunkGeometry(const std::vector<PerfStatRecord> &records, int prompt_len, int requested_max,
+                         const std::string &primary_device, const std::string &history_id)
+{
+    using accuracy::requireQFN;
+    constexpr std::size_t words_per_chunk = 3;
+    const auto is_gpu = [](const std::string &device) {
+        return device.starts_with("CUDA:") || device.starts_with("ROCm:");
+    };
+    std::set<int> widths;
+    std::map<std::string, std::vector<const PerfStatRecord *>> replays, captures;
+    for (const auto &record : records)
+    {
+        if (record.domain != "forward_graph" || record.name != "prefill_graph_phase" ||
+            record.phase != "prefill" || !is_gpu(record.device))
+            continue;
+        const auto phase = record.tags.find("capture_phase");
+        const auto width = record.tags.find("bucket_seq_len");
+        if (phase == record.tags.end() || width == record.tags.end())
+            continue;
+        const int bucket = positivePrefillRows(width->second);
+        if (phase->second == "replay")
+        {
+            widths.insert(bucket);
+            replays[record.device].push_back(&record);
+        }
+        else
+        {
+            captures[record.device].push_back(&record);
+        }
+    }
+    requireQFN(!widths.empty(), "Chunk invariance lost its native continuation chunk evidence");
+    requireQFN(replays.contains(primary_device),
+               "Chunk invariance primary continuation did not replay native prefill");
+    const std::vector<int> ladder(widths.begin(), widths.end());
+    const auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(ladder, 0, prompt_len);
+    const auto schedule = planPrefillChunkSchedule(policy);
+    requireQFN(schedule.ok, ("Chunk invariance cannot plan the observed ladder: " +
+                             schedule.error).c_str());
+    // Group expected words by the production (width, live) pair: a padded tail
+    // reuses the same captured bucket with fewer live rows, so each record is
+    // keyed by both and slices the same by-width word list in replay order.
+    using WidthLive = std::pair<int, int>;
+    std::map<WidthLive, std::vector<std::uint64_t>> by_width_live;
+    for (const auto &chunk : schedule.chunks)
+    {
+        auto &words = by_width_live[{chunk.bucket_seq_len, chunk.real_count}];
+        words.insert(words.end(), {static_cast<std::uint64_t>(chunk.chunk_index),
+            static_cast<std::uint64_t>(chunk.token_offset),
+            static_cast<std::uint64_t>(chunk.token_offset + chunk.real_count)});
+    }
+    json devices = json::array();
+    for (const auto &[device, device_replays] : replays)
+    {
+        std::set<int> seen;
+        for (const auto *record : device_replays)
+        {
+            const auto live = record->tags.find("real_token_count");
+            const auto width = record->tags.find("bucket_seq_len");
+            requireQFN(record->kind == PerfStatRecord::Kind::Counter && record->count > 0 &&
+                       record->value == static_cast<double>(record->count) &&
+                       live != record->tags.end() && width != record->tags.end() &&
+                       record->sequence_minimum_words.size() == words_per_chunk,
+                       "Chunk invariance replay changed its original native span schema");
+            const int rows = positivePrefillRows(width->second);
+            const int live_rows = positivePrefillRows(live->second);
+            const auto expected = by_width_live.find({rows, live_rows});
+            requireQFN(expected != by_width_live.end(),
+                       "Chunk invariance replay emitted an unplanned (width, live) chunk");
+            const auto &words = expected->second;
+            const auto first_index = record->sequence_minimum_words.front();
+            std::size_t offset = 0;
+            while (offset < words.size() && words[offset] < first_index)
+                offset += words_per_chunk;
+            requireQFN(offset < words.size() && words[offset] == first_index &&
+                       record->count <= (words.size() - offset) / words_per_chunk,
+                       "Chunk invariance replay changed its original native chunk range");
+            const auto span = std::span<const std::uint64_t>(words).subspan(
+                offset, static_cast<std::size_t>(record->count) * words_per_chunk);
+            requireQFN(PerfStatsCollector::matchesCounterSequence(*record, span, words_per_chunk),
+                       "Chunk invariance replay changed its original live chunk order or offsets");
+            for (std::size_t step = 0; step < span.size(); step += words_per_chunk)
+                requireQFN(seen.insert(static_cast<int>(span[step])).second,
+                           "Chunk invariance replay repeated an original native chunk");
+        }
+        requireQFN(seen.size() == schedule.chunks.size(),
+                   "Chunk invariance is missing an original participant's chunk replay");
+        devices.push_back(device);
+    }
+    // Every replayed width must have its own captured native graph. Warmup may
+    // additionally capture other admitted widths; those are kept as evidence but
+    // do not change the required per-width captures.
+    std::map<int, std::size_t> captures_by_width;
+    for (const auto &[device, device_captures] : captures)
+    {
+        (void)device;
+        for (const auto *record : device_captures)
+        {
+            const auto width = record->tags.find("bucket_seq_len");
+            requireQFN(width != record->tags.end() &&
+                       record->kind == PerfStatRecord::Kind::Counter && record->count > 0,
+                       "Chunk invariance capture lost its original bucket width");
+            if (widths.contains(positivePrefillRows(width->second)))
+                captures_by_width[positivePrefillRows(width->second)] += record->count;
+        }
+    }
+    for (const int width : widths)
+        requireQFN(captures_by_width[width] > 0,
+                   ("Chunk invariance replay has no captured graph for bucket width " +
+                       std::to_string(width)).c_str());
+    json chunks = json::array();
+    for (const auto &chunk : schedule.chunks)
+        chunks.push_back({{"chunk_index", chunk.chunk_index}, {"token_offset", chunk.token_offset},
+            {"logical_rows", chunk.real_count}, {"physical_rows", chunk.bucket_seq_len}});
+    const int actual_max = ladder.back();
+    return {{"schema", "llaminar.model-kld-chunk-geometry.v1"}, {"history_id", history_id},
+        {"primary_device", primary_device}, {"requested_max_bucket", requested_max},
+        {"actual_max_bucket", actual_max}, {"fully_admitted", actual_max == requested_max},
+        {"ladder", ladder}, {"logical_rows", prompt_len}, {"chunks", std::move(chunks)},
+        {"native_devices", std::move(devices)}, {"native_replay_required", true},
+        {"native_replay_observed", true}, {"geometry_verified", true}};
+}
+
 /**
  * @brief Observe one frozen history with the same admitted production runner.
  * @param runner Original ready runner, never re-created between histories.
@@ -350,7 +515,9 @@ json qfnRow(const json &history, int offset, int vocabulary)
  * @return Closed full-vocabulary file and exact source-owned row metadata.
  * @throws std::runtime_error For failed publication, changed commit semantics or incomplete output.
  */
-json observeQFNHistory(IOrchestrationRunner &runner, const json &history, const std::filesystem::path &output)
+json observeFrozenHistory(IOrchestrationRunner &runner, const json &history, const std::filesystem::path &output,
+    bool observeQFN = false,
+    std::function<void(IOrchestrationRunner &, json &)> after_prefill = {})
 {
     const auto prompt = history.at("prompt_ids").get<std::vector<int32_t>>();
     const auto continuation = history.at("continuation_ids").get<std::vector<int32_t>>();
@@ -361,28 +528,38 @@ json observeQFNHistory(IOrchestrationRunner &runner, const json &history, const 
     json rows = json::array();
     const auto prefill_begin = std::chrono::steady_clock::now();
     {
-        accuracy::ScopedQFNObservationPhase phase(ExecutionPhase::PREFILL);
-        if (!runner.prefill(prompt)) throw std::runtime_error("QFN prefill failed: "+runner.lastError());
+        std::optional<accuracy::ScopedQFNObservationPhase> phase;
+        if (observeQFN) phase.emplace(ExecutionPhase::PREFILL);
+        if (!runner.prefill(prompt)) throw std::runtime_error("Frozen-history prefill failed: "+runner.lastError());
     }
     const auto prefill_observation=saveLogits(runner,logits,prompt.size(),prefill_begin);
-    rows.push_back(qfnRow(history,-1,runner.vocabSize()));
+    rows.push_back(frozenLogitRow(history,-1,runner.vocabSize()));
     json phase_timings=json::array({{{"row_id",rows.back().at("row_id")},{"phase","prefill"},
         {"original_input_tokens",prompt.size()},
         {"host_wall_ns",prefill_observation.at("diagnostic_host_phase_ns")}}});
+    json boundary_rows = json::array();
+    if (after_prefill)
+    {
+        // The snapshot map holds the last prefill publication. Capture the
+        // declared boundary values here, before a forced decode forward can
+        // replace the final-bucket values with one-row decode publications.
+        after_prefill(runner, boundary_rows);
+    }
     for (std::size_t i=0;i<continuation.size();++i)
     {
         const auto decode_begin = std::chrono::steady_clock::now();
         const auto forced = [&] {
-            accuracy::ScopedQFNObservationPhase phase(ExecutionPhase::DECODE);
+            std::optional<accuracy::ScopedQFNObservationPhase> phase;
+            if (observeQFN) phase.emplace(ExecutionPhase::DECODE);
             return runner.forceDecodeToken(continuation[i]);
         }();
         if (!forced.success() || forced.tokens.size()!=1 || forced.tokens[0]!=continuation[i] ||
             forced.returned_token_commit!=ReturnedTokenCommitState::Pending)
-            throw std::runtime_error("QFN original Pending teacher transaction failed: "+forced.error);
+            throw std::runtime_error("Frozen-history Pending teacher transaction failed: "+forced.error);
         if (i>0)
         {
             const auto observation=saveLogits(runner,logits,prompt.size()+i,decode_begin);
-            rows.push_back(qfnRow(history,int(i-1),runner.vocabSize()));
+            rows.push_back(frozenLogitRow(history,int(i-1),runner.vocabSize()));
             phase_timings.push_back({{"row_id",rows.back().at("row_id")},{"phase","decode"},
                 {"original_input_tokens",1},{"host_wall_ns",observation.at("diagnostic_host_phase_ns")}});
         }
@@ -390,17 +567,20 @@ json observeQFNHistory(IOrchestrationRunner &runner, const json &history, const 
     logits.close();
     if (!logits || rows.size()!=history.at("decode_rows").get<std::size_t>()+1 ||
         std::filesystem::file_size(path)!=rows.size()*std::size_t(runner.vocabSize())*sizeof(float))
-        throw std::runtime_error("QFN observation inventory/output is incomplete");
+        throw std::runtime_error("Frozen-history observation inventory/output is incomplete");
     // The first Pending teacher only stages a token; it is deliberately not
     // labeled as a completed decode. Every timed row uses the existing host
     // logits join, including its diagnostic D2H, without another native probe.
-    return {{"history_id",name},{"logits_file",path.string()},{"rows",rows},
+    json result_value = {{"history_id",name},{"logits_file",path.string()},{"rows",rows},
         {"diagnostic_phase_timings",{{"clock","steady_clock"},{"unit","nanoseconds"},
             {"scope","original_runner_call_through_existing_host_logits_join"},
             {"includes_diagnostic_full_vocabulary_d2h",true},
             {"includes_reset_validation_or_file_io",false},
             {"lookup_stall_timing",false},{"release_throughput_qualified",false},
             {"phases",std::move(phase_timings)}}}};
+    if (after_prefill)
+        result_value["boundary_snapshots"] = std::move(boundary_rows);
+    return result_value;
 }
 
 /**
@@ -595,7 +775,8 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
             requireQFN(prepared.succeeded(),"QFN original discovery artifact initialization failed");
         }
         auto startup=original_process_session
-            ? RuntimeInitPhase().executeInSession(config,engine_argc,engine_argv,*original_process_session)
+            ? RuntimeInitPhase().executeInSession(config,engine_argc,engine_argv,
+                *original_process_session, RuntimeInitPhase::RunnerPreInitialize{})
             : RuntimeInitPhase().execute(config,engine_argc,engine_argv);
         if(observed_pipeline && !std::holds_alternative<AppContext>(startup)) {
             // Selection admitted no model on this original rank. Retain its
@@ -661,7 +842,7 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
         std::uint64_t expected_prefill_rows=0;
         for(const auto &history:request.corpus().at("histories"))
         {
-            result["cases"].push_back(observeQFNHistory(runner,history,output));
+            result["cases"].push_back(observeFrozenHistory(runner,history,output,true));
             expected_publications+=history.at("decode_rows").get<std::uint64_t>();
             expected_prefill_rows+=history.at("prompt_ids").size();
         }
@@ -682,8 +863,8 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
             requireQFN(std::filesystem::create_directory(baseline_output),
                        "QFN reset baseline requires a fresh independent artifact owner");
             const auto scope = runner.withMoEOverlayInferencePlacementScope([&] {
-                baseline = observeQFNHistory(runner, original_history, baseline_output);
-                result["reset_case"] = observeQFNHistory(runner, replay, output);
+                baseline = observeFrozenHistory(runner, original_history, baseline_output, true);
+                result["reset_case"] = observeFrozenHistory(runner, replay, output, true);
             });
             requireQFN(scope.placement_epoch > 0 && scope.next_sequence_id > scope.first_sequence_id &&
                        scope.next_sequence_id - scope.first_sequence_id >= 2,
@@ -702,7 +883,7 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
             // Static retains the original early/late exact-byte contract.
             for(const auto &value:result["cases"])
                 if(value.at("history_id")==reset.at("history_id")) { baseline=value; break; }
-            result["reset_case"]=observeQFNHistory(runner,replay,output);
+            result["reset_case"]=observeFrozenHistory(runner,replay,output,true);
         }
         expected_publications+=replay.at("decode_rows").get<std::uint64_t>();
         expected_prefill_rows+=replay.at("prompt_ids").size();
@@ -786,6 +967,502 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
 }
 
 
+/** @brief Observe exact DeepSeek-V4 histories on one admitted local rank (including hosted CPU experts). */
+int runDeepSeekV4Observer(const json &workload, const std::filesystem::path &output,
+                         int &engineArgc, char **&engineArgv, int argc, char **argv)
+{
+    auto config = OrchestrationConfigParser{}.parseArgs(engineArgc, engineArgv);
+    const auto model = std::filesystem::path(workload.at("model").get<std::string>());
+    if (!std::filesystem::equivalent(model, config.model_path) || config.mpi_procs < 0 || config.mpi_procs > 1 ||
+        !config.hostfile.empty() || config.execution_rank_selection || retainsMTPGraphCapacity(config.mtp) ||
+        config.prefix_cache.enabled)
+        throw std::invalid_argument("DeepSeek-V4 panel requires its exact source, one local rank, MTP off and prefix disabled");
+    const auto &histories = workload.at("cases");
+    if (!histories.is_array() || histories.size() < 3 || histories.size() > 32)
+        throw std::invalid_argument("DeepSeek-V4 panel requires distinct frozen histories");
+    const int vocabulary = workload.at("vocabulary").get<int>();
+    std::set<std::string> names;
+    std::set<std::vector<int>> prompts;
+    for (const auto &history : histories)
+    {
+        const auto id = history.at("id").get<std::string>();
+        const auto prompt = history.at("prompt_ids").get<std::vector<int>>();
+        const auto teachers = history.at("continuation_ids").get<std::vector<int>>();
+        const auto depth = history.at("decode_rows").get<std::size_t>();
+        if (id.empty() || id.starts_with('.') || id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos ||
+            !names.insert(id).second || prompt.empty() || !prompts.insert(prompt).second || !depth || depth > 256 ||
+            teachers.size() != depth + 1 || history.at("context_group").get<std::string>().empty())
+            throw std::invalid_argument("Invalid DeepSeek-V4 frozen history coordinates or teacher extent");
+        for (const auto *sequence : {&prompt, &teachers})
+            for (const int token : *sequence)
+                if (token < 0 || token >= vocabulary) throw std::invalid_argument("DeepSeek-V4 teacher outside vocabulary");
+    }
+    const auto bootstrap = MPIBootstrapPhase{}.execute(config, argc, argv, MPIBootstrapArgumentPolicy::PreserveOriginalArguments);
+    if (bootstrap.action == BootstrapResult::Action::EXIT) return bootstrap.exit_code;
+    if (!std::filesystem::create_directories(output)) throw std::invalid_argument("DeepSeek-V4 observation requires fresh output");
+    auto startup = RuntimeInitPhase().execute(config, engineArgc, engineArgv);
+    if (!std::holds_alternative<AppContext>(startup)) throw std::runtime_error("DeepSeek-V4 runtime did not admit its model");
+    auto context = std::move(std::get<AppContext>(startup));
+    if (!context.runner || !context.mpi_ctx || context.mpi_ctx->world_size() != 1 ||
+        context.runner->architecture() != kDeepSeekV4Architecture || context.runner->vocabSize() != vocabulary)
+        throw std::runtime_error("DeepSeek-V4 observer lost its one-rank full-vocabulary authority");
+    auto &runner = *context.runner;
+    runner.setSkipLogitsGatherDecode(false);
+    runner.setSkipLogitsGatherPrefill(false);
+    if (!runner.prepareForInference()) throw std::runtime_error("DeepSeek-V4 production preparation failed");
+    json result = {{"schema", "llaminar.deepseek4-frozen-observation.v1"},
+        {"cases", json::array()}, {"actual_config", json::parse(serializeOrchestrationConfig(runner.config()))}};
+    accuracy::observeQFNWithFinalOwner(context.runner, [&](const ModelContextReuseContract &owner) {
+        if (owner.context->architecture() != kDeepSeekV4Architecture || !std::filesystem::equivalent(model, owner.context->path()))
+            throw std::runtime_error("DeepSeek-V4 prepared source changed");
+        result["actual_rank_plan"] = runner.executionPlan().toString();
+        result["prepared_rank_plan"] = owner.prepared_weight_plan.toString();
+        result["prefix_restore_enabled"] = runner.config().prefix_cache.enabled;
+        if (const auto &placement = owner.prepared_routed_weight_plan; placement && placement->enabled)
+        {
+            auto &tiers = result["loaded_expert_tiers"] = json::array();
+            for (std::size_t i = 0; i < placement->routed_tiers.size(); ++i)
+            {
+                const auto &tier = placement->routed_tiers[i];
+                json participants = json::array(), layers = json::array();
+                for (const auto &domain : placement->domains)
+                    if (domain.name == tier.domain)
+                        for (const auto &device : domain.participants) participants.push_back(device.toString());
+                for (const auto &layer : placement->placements)
+                    layers.push_back({{"layer", layer.layer}, {"owned_experts",
+                        std::count(layer.routed_expert_tier.begin(), layer.routed_expert_tier.end(), static_cast<int>(i))}});
+                if (participants.empty() || layers.empty()) throw std::runtime_error("DeepSeek-V4 lost its loaded expert tier");
+                tiers.push_back({{"name", tier.name}, {"domain", tier.domain}, {"participants", std::move(participants)},
+                    {"resolved_live_experts", tier.resolved_live_experts_per_layer}, {"prepared_layers", std::move(layers)}});
+            }
+        }
+        for (const auto &history : histories) result["cases"].push_back(observeFrozenHistory(runner, history, output));
+        // Complete reset evidence: every authored history is re-observed after the
+        // original set and byte-compared, not only the first one. The first history
+        // keeps its legacy replay position and its legacy record (see
+        // reset_case below); the per-history records cover every case so an
+        // external scorer can fail on a missing or corrupt reset row of any
+        // history, and the contract below rejects an incomplete set before
+        // publication.
+        const auto replayDirectory = output / "reset";
+        if (!std::filesystem::create_directory(replayDirectory)) throw std::runtime_error("Cannot create reset artifact directory");
+        json reset_cases = json::array();
+        for (const auto &history : histories)
+        {
+            const auto &original = result["cases"].at(reset_cases.size());
+            const auto id = history.at("id").get<std::string>();
+            const auto replay = observeFrozenHistory(runner, history, replayDirectory);
+            if (!qfnResetBytesEqual(original.at("logits_file").get<std::string>(),
+                                    replay.at("logits_file").get<std::string>()))
+                throw std::runtime_error("DeepSeek-V4 reset changed original full-vocabulary bytes for history " + id);
+            json record = replay;
+            record["byte_equal"] = true;
+            reset_cases.push_back(std::move(record));
+        }
+        result["reset_cases"] = std::move(reset_cases);
+        accuracy::requireDeepSeekV4ResetEvidence(result.at("cases"), result.at("reset_cases"));
+        // Legacy first-case record stays the raw observation (no byte_equal flag).
+        result["reset_case"] = [&] {
+            json value = result.at("reset_cases").front();
+            value.erase("byte_equal");
+            return value;
+        }();
+    });
+    if (!PerfStatsCollector::flushFromEnv()) throw std::runtime_error("Cannot publish DeepSeek-V4 production path counters");
+    result["complete"] = true;
+    result["native_retired"] = true;
+    result["reset_byte_equal"] = true;
+    publish(output / "logits.json", result);
+    return 0;
+}
+
+
+/**
+ * @brief Read one requested graph-stable snapshot and publish its raw words.
+ *
+ * The snapshot callback has already published a host-visible FP32 view for the
+ * requested semantic key (logical-row projected). This helper copies the full
+ * value, records exact layout, and writes the raw words to the output boundary
+ * namespace for later cross-arm byte comparison. It never re-enters the graph
+ * or re-executes anything.
+ *
+ * @param key Requested semantic snapshot key.
+ * @param info Captured publication view; empty means the key was not captured.
+ * @param output Arm artifact root; raw words are written under boundary/.
+ * @return JSON description with rows/cols and raw-word artifact path, or a
+ *         precise absence record.
+ * @throws std::runtime_error For malformed captured data.
+ */
+json captureBoundarySnapshot(const std::string &key, const SnapshotInfo &info,
+                             const std::filesystem::path &output,
+                             int boundary_logical_row)
+{
+    const auto layout = [&]() -> json
+    {
+        return {{"rows", info.rows}, {"cols", info.cols}, {"size", info.size},
+            {"integer", info.isInteger()}, {"publication", static_cast<int>(info.publication)},
+            {"semantic_axis", static_cast<int>(info.semantic_axis)},
+            {"data", info.data != nullptr}};
+    };
+    if (!info)
+        return {{"key", key}, {"present", false}, {"reason", "not_captured"},
+            {"requested_logical_row", boundary_logical_row}};
+    /*
+     * An unexpected captured layout is recorded as precise absence evidence,
+     * never as an observed row and never as a fabricated run. The verifier
+     * will report this key as unresolved/missing instead of comparing bytes
+     * whose coordinates are unknown.
+     */
+    if (info.isInteger() || !info.data || info.size == 0 ||
+        info.rows == 0 || info.cols == 0)
+        return {{"key", key}, {"present", false}, {"reason", "unsupported_layout"},
+            {"requested_logical_row", boundary_logical_row},
+            {"layout", layout()}};
+    const std::size_t words = info.rows * info.cols;
+    if (words != info.size)
+        return {{"key", key}, {"present", false}, {"reason", "changed_size"},
+            {"requested_logical_row", boundary_logical_row},
+            {"expected_words", words}, {"layout", layout()}};
+    const auto safe = [](std::string_view value) {
+        std::string result;
+        for (const char c : value)
+            result += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+        return result;
+    };
+    const std::string leaf = "boundary-" + safe(key) + ".f32";
+    const auto directory = output / "boundary";
+    // create_directories returns false when the directory already exists;
+    // only genuine creation failures or a non-directory occupant are fatal.
+    std::error_code boundary_ec;
+    std::filesystem::create_directories(directory, boundary_ec);
+    if (boundary_ec || !std::filesystem::is_directory(directory))
+        throw std::runtime_error("Chunk-invariance boundary artifact directory cannot be created");
+    const auto path = directory / leaf;
+    const auto bytes = std::span<const std::byte>(
+        reinterpret_cast<const std::byte *>(info.data), words * sizeof(float));
+    {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char *>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+        if (!stream) throw std::runtime_error("Cannot write boundary snapshot artifact: " + key);
+    }
+    json intervals = json::array();
+    for (const auto &range : info.row_ownership.intervals)
+        intervals.push_back({{"begin", range.begin}, {"count", range.count}});
+    /*
+     * The captured view carries the logical (real) row count in its 2D shape;
+     * the requested boundary row is the terminal live row, i.e. the final
+     * entry of the per-sequence contiguous prefix. Record the frozen authored
+     * provenance too, when present, so the verifier can prove which physical
+     * rows produced the words without re-querying any live stage.
+     */
+    json authored = nullptr;
+    if (info.authored_token_rows)
+        authored = {{"physical_rows", info.authored_token_rows->physicalRows},
+            {"repeats_per_row", info.authored_token_rows->repeatsPerRow},
+            {"slice_first_row", info.authored_token_rows->sliceFirstRow},
+            {"requests", [&]() {
+                json values = json::array();
+                for (const auto &request : info.authored_token_rows->requests)
+                    values.push_back({{"prefix_rows", request.prefixRows},
+                        {"live_rows", request.liveRows},
+                        {"row_offset", request.rowOffset},
+                        {"row_capacity", request.rowCapacity},
+                        {"payload_row_offset", request.payloadRowOffset},
+                        {"first_required_logical_row", request.firstRequiredLogicalRow}});
+                return values;
+            }()}};
+    return {{"key", key}, {"present", true},
+        {"requested_logical_row", boundary_logical_row},
+        {"rows", info.rows}, {"cols", info.cols}, {"words", words},
+        {"bytes", bytes.size()},
+        {"byte_sha256", *sha256BytesHex(std::string_view(
+            reinterpret_cast<const char *>(bytes.data()), bytes.size()))},
+        {"artifact", std::filesystem::path("boundary") / leaf},
+        {"owned_intervals", intervals},
+        {"authored_token_rows", authored}};
+}
+
+/**
+ * @brief Resolve an exact per-accelerator snapshot capacity from model metadata.
+ * @param model Parsed DeepSeek-V4 GGUF metadata.
+ * @param max_bucket_rows Largest physical bucket that may be captured.
+ * @param keys Requested semantic snapshot keys.
+ * @return Bounded capacity envelope for the parity graph-stable arena.
+ *
+ * The envelope charges each requested key by its worst-case per-row words
+ * (hidden or vocabulary for terminal rows) times the largest retained bucket
+ * width, with a low-overhead safety multiplier and a fixed arena slot margin.
+ * It is deliberately conservative but not open-ended: a request that wants a
+ * huge per-row surface must declare it explicitly instead of growing silently.
+ */
+GraphSnapshotMemoryCapacity boundarySnapshotCapacity(const GGUFModel &model, int max_bucket_rows,
+                                                     const std::vector<std::string> &keys)
+{
+    /*
+     * DSV4's block-activation width is the hyper-connection expansion: the
+     * GGUF embedding_length is the narrow pre-attention width, while every
+     * layer read/write and the head read operate on hc * embedding_length
+     * columns (hyper_connection.count from the model metadata).
+     */
+    const std::size_t hidden = model.embedding_length ? model.embedding_length : 1;
+    std::size_t hc = 1;
+    if (const auto found = model.metadata.find("deepseek4.hyper_connection.count");
+        found != model.metadata.end())
+        hc = std::max<std::size_t>(1, found->second.asUInt32());
+    const std::size_t block_width = hc * hidden;
+    const std::size_t head_dim = model.key_length ? model.key_length
+        : (model.head_count ? model.embedding_length / model.head_count : hidden);
+    const std::size_t attention_words = model.head_count * head_dim;
+    const std::size_t vocabulary = model.vocab_size ? model.vocab_size : 1;
+    const std::size_t rows = static_cast<std::size_t>(std::max(1, max_bucket_rows));
+    std::size_t total = 0;
+    for (const auto &key : keys)
+    {
+        // LM_HEAD is a terminal single-row value; charging it at the full
+        // bucket width would over-reserve arena bytes for a one-row bank.
+        if (key == "LM_HEAD" || key.find("_LM_HEAD") != std::string::npos)
+        {
+            total += vocabulary * sizeof(float);
+            continue;
+        }
+        // Block writes (GR_WRITE/ATTENTION_RESIDUAL/FFN_RESIDUAL) are hc-wide;
+        // attention context is heads x head_dim; everything else is one hidden
+        // row of the terminal/branch read.
+        const std::size_t per_row =
+            key.find("RESIDUAL") != std::string::npos ||
+            key.find("GR_WRITE") != std::string::npos ||
+            key.find("MIXES") != std::string::npos
+                ? std::max(block_width, attention_words)
+                : key.find("ATTENTION_CONTEXT") != std::string::npos
+                    ? std::max(attention_words, block_width)
+                    : block_width;
+        total += rows * per_row * sizeof(float);
+    }
+    // Per-accelerator capacity includes the decode graph's one-row banks and a
+    // modest slot/metadata margin; shared-reuse arenas take the largest family
+    // member, so charging the full ladder once is a safe upper bound.
+    total = total + rows * block_width * sizeof(float) + 4 * 1024 * 1024;
+    return GraphSnapshotMemoryCapacity{.per_accelerator_bytes = total};
+}
+
+/**
+ * @brief Observe one >4096-token frozen prompt through the production runner.
+ * @param workload Chunk-invariance descriptor with an explicit chunk cap.
+ * @param output Exclusive fresh output directory.
+ * @return Complete geometry-verified bank receipt.
+ * @throws std::runtime_error For admission, tokenizer, replay or geometry failure.
+ */
+json runChunkInvarianceObserver(const json &workload, const std::filesystem::path &output,
+                                int &engineArgc, char **&engineArgv, int argc, char **argv)
+{
+    auto config = OrchestrationConfigParser{}.parseArgs(engineArgc, engineArgv);
+    const auto model = std::filesystem::path(workload.at("model").get<std::string>());
+    if (!std::filesystem::equivalent(model, config.model_path) || config.mpi_procs < 0 || config.mpi_procs > 1 ||
+        !config.hostfile.empty() || config.execution_rank_selection || retainsMTPGraphCapacity(config.mtp) ||
+        config.prefix_cache.enabled)
+        throw std::invalid_argument("Chunk invariance requires its exact source, one local rank, MTP off and prefix disabled");
+    const int vocabulary = workload.at("vocabulary").get<int>();
+    const int requested_max = workload.at("prefill_max_bucket_size").get<int>();
+    const int requested_segment = workload.at("overlay_segment_rows").get<int>();
+    if (!config.prefill_max_bucket_size || *config.prefill_max_bucket_size != requested_max)
+        throw std::invalid_argument("Chunk invariance requires an explicit matching --prefill-max-bucket-size");
+    if (requested_segment > requested_max)
+        throw std::invalid_argument("Chunk invariance segment rows may not exceed the requested bucket cap");
+    if (config.moe_routed_prefill.overlay_segment_rows != requested_segment)
+        throw std::invalid_argument("Chunk invariance requires an explicit matching --moe-overlay-prefill-segment-rows");
+    /*
+     * Optional declared boundary snapshot set (diagnostic-only, default off).
+     * Keys are semantic snapshot keys produced by the retained participant
+     * replay; each one is captured through the production graph-stable
+     * snapshot machinery, so no new graph/path is introduced.
+     */
+    const bool boundary_requested = workload.contains("boundary_snapshots");
+    std::vector<std::string> boundary_keys;
+    int boundary_logical_row = -1;
+    if (boundary_requested)
+    {
+        const auto &boundary = workload.at("boundary_snapshots");
+        if (!boundary.is_object() || !boundary.contains("keys") || !boundary.contains("logical_row"))
+            throw std::invalid_argument("Chunk-invariance boundary_snapshots requires keys and logical_row");
+        for (const auto &key : boundary.at("keys"))
+        {
+            if (!key.is_string() || key.get<std::string>().empty())
+                throw std::invalid_argument("Chunk-invariance boundary key must be a non-empty semantic name");
+            boundary_keys.push_back(key.get<std::string>());
+        }
+        if (boundary_keys.empty() || boundary_keys.size() > 32)
+            throw std::invalid_argument("Chunk-invariance boundary set must be bounded to 1..32 keys");
+        boundary_logical_row = boundary.at("logical_row").get<int>();
+        if (boundary_logical_row < 0)
+            throw std::invalid_argument("Chunk-invariance boundary logical row must be non-negative");
+    }
+    /*
+     * The requested boundary keys may name layer-relative checkpoints with
+     * {first}/{mid}/{last} placeholders. They are resolved against the model's
+     * own GGUF block_count, never a hard-coded layer count, so the declared
+     * checkpoints track the admitted model geometry.
+     */
+    std::shared_ptr<ModelLoader> boundary_loader;
+    if (boundary_requested)
+    {
+        boundary_loader = std::make_shared<ModelLoader>();
+        if (!boundary_loader->loadModel(model.string()))
+            throw std::runtime_error("Chunk-invariance boundary request cannot read the model GGUF header");
+        const GGUFModel *native = boundary_loader->ggufDirectory();
+        const int layers = native && native->block_count > 0
+            ? static_cast<int>(native->block_count) : 0;
+        if (layers <= 0)
+            throw std::runtime_error("Chunk-invariance boundary request cannot resolve model layer count");
+        auto resolve_layer = [&](std::string_view token) -> std::string
+        {
+            if (token == "{first}") return "0";
+            if (token == "{mid}") return std::to_string(layers / 2);
+            if (token == "{last}") return std::to_string(layers - 1);
+            return std::string(token);
+        };
+        std::vector<std::string> resolved;
+        for (const auto &key : boundary_keys)
+        {
+            std::string result;
+            std::size_t cursor = 0;
+            while (cursor < key.size())
+            {
+                const auto open = key.find('{', cursor);
+                if (open == std::string::npos)
+                {
+                    result.append(key, cursor, std::string::npos);
+                    break;
+                }
+                result.append(key, cursor, open - cursor);
+                const auto close = key.find('}', open);
+                if (close == std::string::npos)
+                    throw std::invalid_argument("Chunk-invariance boundary key has an unclosed placeholder: " + key);
+                result += resolve_layer(std::string_view(key).substr(open, close - open + 1));
+                cursor = close + 1;
+            }
+            resolved.push_back(std::move(result));
+        }
+        boundary_keys = std::move(resolved);
+        for (const auto &key : boundary_keys)
+            if (key.find('{') != std::string::npos && key.find('}') != std::string::npos)
+                throw std::invalid_argument("Chunk-invariance boundary key used an unknown placeholder: " + key);
+    }
+    const auto &case_value = workload.at("case");
+    const auto id = case_value.at("id").get<std::string>();
+    const auto depth = case_value.at("decode_rows").get<std::size_t>();
+    if (id.empty() || id.starts_with('.') ||
+        id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos ||
+        !depth || depth > 64 || case_value.at("context_group").get<std::string>().empty() ||
+        case_value.at("prompt_text").get<std::string>().empty() ||
+        case_value.at("continue_text").get<std::string>().empty())
+        throw std::invalid_argument("Invalid chunk-invariance case coordinates");
+    const auto bootstrap = MPIBootstrapPhase{}.execute(config, argc, argv, MPIBootstrapArgumentPolicy::PreserveOriginalArguments);
+    if (bootstrap.action == BootstrapResult::Action::EXIT) return bootstrap.exit_code;
+    if (!std::filesystem::create_directories(output)) throw std::invalid_argument("Chunk invariance requires fresh output");
+    /*
+     * When boundary snapshots are requested, declare the graph-stable snapshot
+     * topology before runner initialization, exactly like the existing parity
+     * path. The capacity envelope is derived from the model's own GGUF header
+     * metadata (no tensor payload is read) and the admitted ladder bound, so
+     * the requested boundary keys never silently grow the arena.
+     */
+    GraphSnapshotMemoryCapacity boundary_capacity;
+    if (boundary_requested)
+    {
+        const int ladder_rows = std::min(config.max_seq_len,
+            config.moe_routed_prefill.overlay_segment_rows);
+        boundary_capacity = boundarySnapshotCapacity(*boundary_loader->ggufDirectory(),
+            ladder_rows, boundary_keys);
+    }
+    auto startup = RuntimeInitPhase().execute(config, engineArgc, engineArgv,
+        boundary_requested
+            ? RuntimeInitPhase::RunnerPreInitialize([&](IOrchestrationRunner &runner)
+              {
+                  if (!runner.setSnapshotMemoryCapacity(boundary_capacity))
+                      throw std::runtime_error("Chunk invariance could not declare boundary snapshot capacity: " +
+                          runner.lastError());
+                  runner.setSnapshotCaptureFilter(boundary_keys);
+                  runner.enableSnapshotCapture();
+              })
+            : RuntimeInitPhase::RunnerPreInitialize{});
+    if (!std::holds_alternative<AppContext>(startup)) throw std::runtime_error("Chunk invariance runtime did not admit its model");
+    auto context = std::move(std::get<AppContext>(startup));
+    if (!context.runner || !context.mpi_ctx || context.mpi_ctx->world_size() != 1 ||
+        context.runner->architecture() != kDeepSeekV4Architecture || context.runner->vocabSize() != vocabulary ||
+        !context.tokenizer)
+        throw std::runtime_error("Chunk invariance lost its one-rank full-vocabulary tokenizer authority");
+    auto &runner = *context.runner;
+    runner.setSkipLogitsGatherDecode(false);
+    runner.setSkipLogitsGatherPrefill(false);
+    if (!runner.prepareForInference()) throw std::runtime_error("Chunk invariance production preparation failed");
+    // Production tokenizer: exactly the encoding used by the ordinary oneshot path.
+    const auto prompt = context.tokenizer->encode(case_value.at("prompt_text").get<std::string>(), false, false);
+    if (prompt.size() <= 4096)
+        throw std::invalid_argument("Chunk invariance requires an actual prompt longer than 4096 tokens: got " +
+            std::to_string(prompt.size()));
+    const auto continue_ids = context.tokenizer->encode(case_value.at("continue_text").get<std::string>(), false, false);
+    if (continue_ids.size() <= depth)
+        throw std::invalid_argument("Chunk invariance continuation text is shorter than the teacher extent");
+    std::vector<int> teachers(continue_ids.begin(), continue_ids.begin() + static_cast<std::ptrdiff_t>(depth + 1));
+    for (const int token : prompt)
+        if (token < 0 || token >= vocabulary) throw std::invalid_argument("Chunk invariance prompt outside vocabulary");
+    for (const int token : teachers)
+        if (token < 0 || token >= vocabulary) throw std::invalid_argument("Chunk invariance teacher outside vocabulary");
+    const json history = {{"id", id}, {"context_group", case_value.at("context_group")},
+        {"prompt_ids", prompt}, {"continuation_ids", teachers}, {"decode_rows", depth}};
+    json result = {{"schema", "llaminar.deepseek4-chunk-invariance-observation.v1"},
+        {"requested_max_bucket", requested_max},
+        {"requested_overlay_segment_rows", requested_segment},
+        {"admitted_overlay_segment_rows", config.moe_routed_prefill.overlay_segment_rows},
+        {"prompt_ids", prompt}, {"prompt_ids_sha256", accuracy::qfnMetadataDigest(json(prompt))},
+        {"continuation_ids", teachers},
+        {"actual_config", json::parse(serializeOrchestrationConfig(runner.config()))}};
+    json observation;
+    // The runner retires inside the final-owner callback: capture all
+    // runner-owned coordinates and the passive evidence before it returns.
+    std::string primary_device;
+    std::vector<PerfStatRecord> records;
+    accuracy::observeQFNWithFinalOwner(context.runner, [&](const ModelContextReuseContract &owner) {
+        if (owner.context->architecture() != kDeepSeekV4Architecture || !std::filesystem::equivalent(model, owner.context->path()))
+            throw std::runtime_error("Chunk invariance prepared source changed");
+        result["actual_rank_plan"] = runner.executionPlan().toString();
+        result["prepared_rank_plan"] = owner.prepared_weight_plan.toString();
+        primary_device = runner.executionPlan().primary_device.toLocalDeviceId().toString();
+        observation = observeFrozenHistory(runner, history, output, false,
+            boundary_requested
+                ? std::function<void(IOrchestrationRunner &, json &)>(
+                      [&](IOrchestrationRunner &active, json &boundary_rows)
+                      {
+                          for (const auto &key : boundary_keys)
+                          {
+                              const auto info = active.getSnapshotWithShape(key);
+                              boundary_rows.push_back(captureBoundarySnapshot(
+                                  key, info, output, boundary_logical_row));
+                          }
+                      })
+                : std::function<void(IOrchestrationRunner &, json &)>{});
+        records = PerfStatsCollector::snapshot({"forward_graph"});
+    });
+    const auto geometry = verifyChunkGeometry(records, static_cast<int>(prompt.size()), requested_max,
+        primary_device, id);
+    result["case"] = observation;
+    result["chunk_geometry"] = geometry;
+    if (boundary_requested)
+    {
+        result["boundary_request"] = {{"schema", "llaminar.deepseek4-chunk-boundary-request.v1"},
+            {"logical_row", boundary_logical_row},
+            {"keys", boundary_keys},
+            {"declared_keys", workload.at("boundary_snapshots").at("keys")},
+            {"capacity_bytes", boundary_capacity.per_accelerator_bytes}};
+    }
+    if (!PerfStatsCollector::flushFromEnv()) throw std::runtime_error("Cannot publish chunk-invariance path counters");
+    result["complete"] = true;
+    result["native_retired"] = true;
+    publish(output / "logits.json", result);
+    return result;
+}
+
 /** @brief Execute the exact production runner with fixed token histories. */
 int main(int argc, char **argv)
 {
@@ -794,6 +1471,11 @@ int main(int argc, char **argv)
     llaminar2::GPUDeviceProcessLifetime gpu_lifetime;
     json result={{"complete",false},{"passed",false},{"diagnostic_only",true},{"cases",json::array()}};
     std::filesystem::path output;
+    // The QFN observer keeps its original failure publication. The DeepSeek-V4
+    // observer owns a fresh directory: a rejected request must neither create
+    // that directory nor replace a receipt that another run already published.
+    enum class FailureReceipt { Publish, OnlyIntoExistingUnpublishedDirectory };
+    auto failure_receipt = FailureReceipt::Publish;
     try
     {
         if (argc >= 4 && std::string_view(argv[1]) == "--describe-config" && std::string_view(argv[2]) == "--")
@@ -831,6 +1513,17 @@ int main(int argc, char **argv)
         catch (...) { std::filesystem::create_directories(output); throw; }
         if (workload.value("schema", std::string{}) == "llaminar.model-kld-workload.v2")
             return runQFNObserver(workload, output, engine_argc, engine_argv_pointer, argc, argv);
+        if (workload.value("schema", std::string{}) == "llaminar.deepseek4-frozen-history.v1")
+        {
+            failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
+            return runDeepSeekV4Observer(workload, output, engine_argc, engine_argv_pointer, argc, argv);
+        }
+        if (workload.value("schema", std::string{}) == "llaminar.deepseek4-chunk-invariance.v1")
+        {
+            failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
+            runChunkInvarianceObserver(workload, output, engine_argc, engine_argv_pointer, argc, argv);
+            return 0;
+        }
         std::filesystem::create_directories(output);
         throw std::invalid_argument("Legacy v1 KLD canary is retired; require schema llaminar.model-kld-workload.v2");
     }
@@ -840,6 +1533,8 @@ int main(int argc, char **argv)
         std::cerr << error.what() << '\n';
     }
     result["complete"]=true;
-    if (!output.empty()) publish(output/"logits.json",result);
+    if (!output.empty() && (failure_receipt == FailureReceipt::Publish ||
+            (std::filesystem::is_directory(output) && !std::filesystem::exists(output/"logits.json"))))
+        publish(output/"logits.json",result);
     return result["passed"].get<bool>() ? 0 : 1;
 }

@@ -16,11 +16,13 @@
  */
 
 #include "app/ServerDiscoveryMembership.h"
+#include "PromptImageEncoderFactory.h"
 #include "app/RuntimeInitPhase.h"
 #include "app/MPIBootstrapPhase.h"
 #include "app/ChatTemplateResolver.h"
 #include "backends/BackendManager.h"
 #include "backends/ComputeBackend.h"
+#include "backends/HostMemoryCapacity.h"
 #include "backends/InventoryPrinter.h"
 #include "config/OrchestrationConfigParser.h"
 #include "execution/runner/IOrchestrationRunnerFactory.h"
@@ -270,8 +272,24 @@ namespace llaminar2
         // production inference cannot own.
         if (execution_rank)
         {
-            initCPUBackend(resolveCPUBackendNUMANode(
-                config, *execution_rank, execution_size, numa));
+            const int backend_node = resolveCPUBackendNUMANode(
+                config, *execution_rank, execution_size, numa);
+            // The rank itself will bind and allocate on this node, so the
+            // rank observes its own process restriction (a launcher's set
+            // does not speak for a rank on another host) and rejects before
+            // any weight is mapped or tensor allocated. Only exact
+            // NUMA-bound endpoints are tested: the aggregate backend (-1,
+            // nothing bound) is never restricted, an unknown set keeps
+            // today's behaviour, and a disallowed node that is merely
+            // visible never rejects a topology that uses only allowed nodes.
+            if (backend_node >= 0)
+            {
+                const std::string restriction = memoryNodeRestrictionReason(
+                    observeProcessAllowedMemoryNodes(), backend_node);
+                if (!restriction.empty())
+                    throw std::runtime_error(restriction);
+            }
+            initCPUBackend(backend_node);
         }
         else
         {
@@ -306,20 +324,22 @@ namespace llaminar2
     }
 
     RuntimeInitResult RuntimeInitPhase::execute(OrchestrationConfig &config,
-                                                int &argc, char **&argv)
+                                                int &argc, char **&argv,
+                                                RunnerPreInitialize pre_initialize)
     {
-        return executeWithLifetime(config,argc,argv,MPIProcessSession::initialize(argc,argv));
+        return executeWithLifetime(config,argc,argv,MPIProcessSession::initialize(argc,argv),
+            std::move(pre_initialize));
     }
 
     RuntimeInitResult RuntimeInitPhase::executeInSession(OrchestrationConfig& config,int& argc,char**& argv,
-        const MPIProcessSession& original)
+        const MPIProcessSession& original, RunnerPreInitialize pre_initialize)
     {
         if (!original.ownsMPI()) throw std::invalid_argument("Runtime initialization requires its original owned MPI process session");
-        return executeWithLifetime(config,argc,argv,MPIProcessSession{});
+        return executeWithLifetime(config,argc,argv,MPIProcessSession{},std::move(pre_initialize));
     }
 
     RuntimeInitResult RuntimeInitPhase::executeWithLifetime(OrchestrationConfig& config,int& argc,char**& argv,
-        MPIProcessSession session)
+        MPIProcessSession session, RunnerPreInitialize pre_initialize)
     {
         // The parameter owns finalization for ordinary entry. Borrowed entry
         // leaves it empty while its caller retains the sole canonical owner.
@@ -427,7 +447,14 @@ namespace llaminar2
             {
                 auto factory = createOrchestrationRunnerFactory(mpi_ctx);
                 runner = factory->createFromOrchestrationConfig(config);
-                return runner != nullptr;
+                if (!runner)
+                    return false;
+                // Diagnostic boundary: declare snapshot topology before the
+                // runner admits graphics families. Ordinary frontends leave
+                // the callback empty and never enter this branch.
+                if (pre_initialize)
+                    pre_initialize(*runner);
+                return true;
             });
             if (config.dry_run)
                 return runDryRunPreflight(*runner, mpi_ctx->rank(), std::cout)
@@ -443,6 +470,7 @@ namespace llaminar2
 
             OrchestrationConfig ready_config;
             std::shared_ptr<ITokenizer> tokenizer;
+            std::shared_ptr<const multimodal::IPromptImageEncoder> image_encoder;
             phase("prepare_frontend_context", [&]
             {
                 config = runner->config();
@@ -452,6 +480,20 @@ namespace llaminar2
                 tokenizer = runner->tokenizer();
                 if (!tokenizer) throw std::runtime_error("Runner did not publish a tokenizer");
                 ChatTemplateResolver::resolve(config.chat_template_override, tokenizer, mpi_ctx->rank());
+                if (!config.image_paths.empty() && config.mmproj_path.empty())
+                    throw std::invalid_argument("--image requires --mmproj");
+                // The tower runs on the continuation device (CUDA: device
+                // tower in its admitted VisionDeviceTower line; CPU: host
+                // tower). Multi-rank placements reject image requests at
+                // prefill admission.
+                image_encoder = createPromptImageEncoder(config.mmproj_path, config.model_path, *mpi_ctx,
+                                                         runner->primaryDeviceId(), runner->physicalMemoryAuthority());
+                if (image_encoder)
+                {
+                    const auto ids = tokenizer->encode(image_encoder->placeholderText(), false);
+                    if (ids.size() != 1 || ids.front() != image_encoder->placeholderToken())
+                        throw std::invalid_argument("the tokenizer does not map the image placeholder to its token");
+                }
                 return true;
             });
 
@@ -465,7 +507,8 @@ namespace llaminar2
                 .config = std::move(ready_config),
                 .mpi_ctx = std::move(mpi_ctx),
                 .runner = std::move(runner),
-                .tokenizer = std::move(tokenizer)};
+                .tokenizer = std::move(tokenizer),
+                .image_encoder = std::move(image_encoder)};
         }
         catch (const std::exception &error)
         {

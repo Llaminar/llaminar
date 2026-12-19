@@ -22,6 +22,14 @@ enum class PrefixAuxiliaryLane { Main, ShiftedMTP };
  */
 void exportPrefixAuxiliaryState(const IKVCache &cache,int sequence,PrefixAuxiliaryLane lane,
     PrefixBlockHandle &handle,void *stream);
+/** @brief Submit the main auxiliary section for the current harvest block.
+ * @param cache Canonical participant cache, bound to sequence zero.
+ * @param ram Original pinned payload lease.
+ * @param hot Optional device-hot lease for the same key and layout.
+ * @param stream Explicit producer stream. Readiness remains the caller's responsibility.
+ */
+void exportHarvestMainAuxiliaryState(const IKVCache &cache, PrefixBlockHandle &ram, PrefixBlockHandle *hot,
+                                     void *stream);
 /** @brief Import compact archive bytes before publishing the restored canonical frontier.
  * @param cache Canonical cache retaining the model auxiliary state owner.
  * @param sequence Exact admitted request slot.

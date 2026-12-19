@@ -126,6 +126,9 @@ namespace llaminar2
         FinitePass, ///< Visit the currently published inbox once and return.
     };
 
+    /** @brief Exact permanent CTA extent of the CUDA service paired with a retained inference graph. */
+    inline constexpr unsigned kMappedTransferCapturedServiceBlocks = 1u;
+
     /**
      * @brief Device-only claimant and generation ledger for one bounded inbox.
      *

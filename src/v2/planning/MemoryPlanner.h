@@ -20,6 +20,7 @@
 #include "backends/NativeOrderingEventBudgetProjection.h"
 #include "backends/CPUExecutionGeometry.h"
 #include "planning/MemoryPlan.h"
+#include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include "planning/ModelMemoryProfile.h"
 #include "planning/GraphSnapshotMemoryCapacity.h"
@@ -53,6 +54,7 @@
 namespace llaminar2
 {
 class PlanningTensorIndex;
+namespace deepseek4 { class DSparkCPUColdExecutionRequirements; class DeepSeekV4DSparkCUDAColdRequirements; }
 class IMPIContext;
 struct MoERoutedExpertPlacementPlan;
 
@@ -154,6 +156,8 @@ enum class RoutedExpertCompactBufferLifetime
     PerLayerGraphOwned,
     /** One graph-stable packet is shared by each serial local participant. */
     SerialFamilyPerParticipant,
+    /** Native intermediate-shard graph has no separate compact endpoint packet. */
+    NoCompactEndpoint,
 };
 
 /**
@@ -182,6 +186,14 @@ struct CapturedServingGraphMemoryInventory
     MTPGraphOwnerPlan mtp_graph_owners{MTPRuntimeConfig{}, MTPVerifierGraphFamily::BoundedBuckets, MTPGenerationParentRole::Controller};
     /** Present only when the complete ordinary request program is retained. */
     std::optional<OrdinaryGenerationGraphPlan> ordinary_generation;
+
+    /** @brief Original singleton CUDA layer roster naming the resident mutable-work family. */
+    struct ResidentDeepSeekCUDA
+    {
+        std::size_t layers; ///< Complete admitted main model, not carried MTP layers.
+        std::size_t selected_layers; ///< CSA subset with its independently sized shortlist.
+    };
+    std::optional<ResidentDeepSeekCUDA> resident_deepseek_cuda;
 
     /** @return true when this declaration names at least one executable. */
     [[nodiscard]] bool enabled() const noexcept
@@ -251,6 +263,10 @@ struct DevicePlanConfig
 {
     /** Pure original source index; never a physical capacity, quota or live weight authority. */
     std::shared_ptr<const PlanningTensorIndex> source_tensor_index;
+    /** One original CPU paired source, activation and serial workspace declaration. */
+    std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
+    /** One original CUDA paired source, activation and serial workspace declaration. */
+    std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda;
     /** Immutable event-program certificate source; production selects installed rows lazily.
      * Recorded bounds can only originate from the named closed replay fixture.
      * This is a BOM input, never a mutable catalog, allocation balance or mode flag.
@@ -561,6 +577,12 @@ struct DevicePlanConfig
     /** Exact ownership contract for compact routed-expert activation packets. */
     RoutedExpertCompactBufferLifetime routed_expert_compact_buffer_lifetime =
         RoutedExpertCompactBufferLifetime::PerLayerGraphOwned;
+
+    /** Routed projection arithmetic selected by the original graph decision. */
+    deepseek4::CountedRoutedArithmetic deepseek_v4_resolved_routed_prefill_arithmetic =
+        deepseek4::CountedRoutedArithmetic::ExactQ8;
+    RoutedProjectionWorkspaceOwnership routed_projection_workspace =
+        RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
 
     /** Native graph family whose opaque driver storage must be admitted. */
     CapturedServingGraphMemoryInventory captured_serving_graphs;

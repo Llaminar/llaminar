@@ -374,6 +374,12 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # controller, then copy only the populated transaction trace. This one
         # additional terminal wait never belongs to generation or dispatch.
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorSampling.cpp", "DeviceGraphOrchestrator::observeMTPDepthTransactionTraceTerminal", "backend_event", 1),
+        # DeepSeek-V4 CUDA DSpark: the one terminal host boundary per decode
+        # window, after the device-controlled WHILE parent retired. The first
+        # wait reads the fixed controller row and anchor; only an authenticated
+        # retirement admits the second, which reads exactly the new response
+        # interval [first, last). Nothing inside the window waits on the host.
+        ("src/v2/models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp", "DeepSeekV4DSparkCUDAGeneration::observeTerminal", "worker_stream", 2),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp", "DeviceGraphOrchestrator::forwardMTPBatchAndSampleGreedy", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp", "DeviceGraphOrchestrator::forwardMTPBatchFromLastDraftAndSampleGreedy", "backend_sync_compute", 1),
         ("src/v2/execution/local_execution/orchestrators/DeviceGraphOrchestratorInternal.h", "sampleGreedyCandidateFromTensor", "backend_sync_compute", 2),
@@ -390,6 +396,10 @@ ALLOWANCES: tuple[Allowance, ...] = (
         # One cold exact setup stream retires native frame initialization before
         # its addresses enter captured broadcasts. Replay/reset cannot enter create.
         ("src/v2/collective/DeviceCountedAllGather.cpp", "DeviceCountedAllGather::create", "worker_stream", 1),
+        # Startup-only weight upload of the DeepSeek-V4 device vision tower:
+        # each bounded host staging region retires before it is reused. Request
+        # encoding (encodeIntoBank) orders by events and never synchronizes.
+        ("src/v2/kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu", "DeepSeekV4DeviceVisionTower::create", "worker_stream", 1),
         # Sole cold metadata publication event, completed before raw sequence
         # pointers reach independent streams; never a reset/append/capture wait.
         ("src/v2/kernels/KVCacheMetadataInitialization.h", "completeColdKVMetadataInitialization", "backend_event", 1),

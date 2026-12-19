@@ -68,10 +68,15 @@ def run(args,mode,ranks):
         if len(observations)!=ranks:raise AssertionError("Missing actual participant terminal observations")
         participants=2 if mode=="subset" else ranks
         sent=sum(row["sent_bytes"] for row in observations);received=sum(row["received_bytes"] for row in observations)
-        expected_bytes=(152+len("moe-startup-probe")+2*88)*(participants-1)
+        endpoint_bytes=32 if mode.startswith("sealed_") else 0
+        expected_bytes=(152+len("moe-startup-probe")+2*88+endpoint_bytes)*(participants-1)
         if sent!=expected_bytes or received!=expected_bytes:raise AssertionError(f"Wrong actual live startup byte extent {sent}/{received}/{expected_bytes}")
-        if mode in {"creator_failure","wrong_size","wrong_inode"}:
+        if mode in {"creator_failure","wrong_size","wrong_inode","sealed_wrong_peer"}:
             if any(row["returned"] or row["mapped"] or not row["failed"] for row in observations):raise AssertionError("Rejected startup exposed a committed file/mapping")
+        if mode == "sealed_wrong_peer" and not any("MPI-authenticated peer" in row["error"] for row in observations):
+            raise AssertionError("Wrong peer did not reach native socket authentication")
+        if mode == "sealed_large" and not all(row["shared_pages"] and row["extent"] == 80 * 1024 * 1024 for row in observations):
+            raise AssertionError("Original anonymous handle did not materialize identical full shared pages")
     for descriptor in handles:
         observer=select.poll();observer.register(descriptor,select.POLLIN)
         if not observer.poll(0):raise AssertionError("Original participant remained live after owner cleanup")
@@ -86,6 +91,7 @@ def run(args,mode,ranks):
 def main():
     parser=argparse.ArgumentParser();parser.add_argument("--helper",type=Path,required=True);parser.add_argument("--probe",type=Path,required=True)
     parser.add_argument("--mpirun",type=Path,required=True);parser.add_argument("--evidence",type=Path)
+    parser.add_argument("--sealed-only", action="store_true", help="exercise only the original anonymous activation descriptor protocol")
     args=parser.parse_args()
     args.session_bases = []
     if args.evidence is None:
@@ -121,8 +127,9 @@ def transaction(args):
     args.evidence.mkdir(parents=True,exist_ok=False)
     assets=[args.helper,args.probe,args.helper.parent/"llaminar_mpi_components/mca_schizo_llaminar.so"]
     before={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in assets}
-    cases=[("success",2),("success",4),("subset",4),("creator_failure",2),("wrong_size",2),("wrong_inode",2),
-           ("late_ack",2),("malformed",2),("partial",2),("peer_exit",2)]
+    cases=([("sealed_large",2),("sealed_wrong_peer",2)] if args.sealed_only else
+           [("success",2),("success",4),("subset",4),("creator_failure",2),("wrong_size",2),("wrong_inode",2),
+            ("late_ack",2),("malformed",2),("partial",2),("peer_exit",2)])
     results=[run(args,mode,ranks) for mode,ranks in cases]
     if before!={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in assets}:raise AssertionError("Native assets changed during transaction")
     (args.evidence/"result.json").write_text(json.dumps({"assets":before,"cases":results,"assets_unchanged":True},indent=2)+"\n")

@@ -1,0 +1,89 @@
+/**
+ * @file DeepSeekV4DSparkCUDAColdRequirements.h
+ * @brief Quote one CUDA DSpark participant's paired weights, activation roots and serial workspace.
+ *
+ * This cold declaration owns no physical allocation, live frontier or second admission
+ * ledger. The factory uses the same objects to materialize the original paired CUDA
+ * graph family after the rank's complete BOM is admitted.
+ */
+#pragma once
+
+#include "DeepSeekV4DSparkWeightPlan.h"
+#include "DeepSeekV4VerifierWorkspace.h"
+#include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "memory/GraphArenaStorageLayout.h"
+#include <memory>
+#include <vector>
+
+namespace llaminar2
+{
+class PlanningModelMetadata;
+class MemoryPlanner;
+struct DevicePlanConfig;
+class DeepSeekV4Config;
+struct ModelMemoryProfile;
+
+namespace deepseek4
+{
+/** @brief Independent cold envelopes for original draft q and request target p. */
+struct DSparkCUDACompactEnvelope
+{
+    int proposalSupport; ///< Authored fixed draft support capacity, never borrowed from p.
+    int targetSupport;   ///< Largest request top-k the target sampler may admit.
+};
+
+/** @brief Immutable root of the original paired CUDA continuation declaration. */
+class DeepSeekV4DSparkCUDAColdRequirements final
+{
+public:
+    /**
+     * @brief Declare a complete CUDA pair before its physical certificate is built.
+     * @param loader Original active, authenticated target and draft source owner.
+     * @param target Immutable planning index of the unchanged original target.
+     * @param participant Exact rank/CUDA allocator that will execute both roles.
+     * @param contextLimit Original admitted context including prefill and continuation.
+     * @param targetRows Largest retained exact verifier alternative, including its initial condition.
+     * @param compact Separate immutable draft and target support capacities.
+     */
+    [[nodiscard]] static std::shared_ptr<const DeepSeekV4DSparkCUDAColdRequirements> declare(ModelLoader &loader,
+        const PlanningModelMetadata &target, PhysicalMemoryAllocatorIdentity participant,
+        int contextLimit, int targetRows, DSparkCUDACompactEnvelope compact);
+
+    /** @return Frozen allocator identity, including original MPI rank. */
+    [[nodiscard]] auto participant() const noexcept { return participant_; }
+    /** @return The same distinct source preparation used by the CUDA graph family. */
+    [[nodiscard]] const auto &weights() const noexcept { return weights_; }
+    /** @return Exact paired graph/typed-control roots, used by admission and arena registration. */
+    [[nodiscard]] const auto &activationEntries() const noexcept { return activations_; }
+    /** @return Exact additive bytes of the admitted CUDA activation roots, not a live reservation. */
+    [[nodiscard]] std::size_t activationBytes() const noexcept { return activation_bytes_; }
+    /** @return Exact serial workspace family shared by the draft, verifier and context stages. */
+    [[nodiscard]] const auto &workspace() const noexcept { return workspace_; }
+    /** @return Original admitted target context, never the draft's larger positional extent. */
+    [[nodiscard]] int contextLimit() const noexcept { return context_limit_; }
+    /** @return Exact verifier workspace layout used by the CUDA exact target family. */
+    [[nodiscard]] const auto &verifierWorkspace() const noexcept { return verifier_; }
+
+private:
+    friend class ::llaminar2::MemoryPlanner;
+    /** @brief Require the same original serial continuation and full context before a quote. */
+    void requireOriginal(const ModelMemoryProfile &profile, const DevicePlanConfig &input) const;
+    /** @brief Include the original native draft and its serial setup peak in the rank certificate. */
+    [[nodiscard]] PhysicalMemoryPlanBuilder extendColdPlan(const PhysicalMemoryPlan &admittedGraphBOM) const;
+
+    /** @brief Store declarations authenticated against the original loader and rank-local allocator. */
+    DeepSeekV4DSparkCUDAColdRequirements(PhysicalMemoryAllocatorIdentity participant,
+        DSparkPairedWeightRequirements weights, std::vector<GraphArenaStorageEntry> activations,
+        std::size_t activationBytes, llaminar2::SerialWorkspaceFamilyPlan workspace,
+        DeepSeekV4VerifierWorkspace verifier, int contextLimit);
+
+    const PhysicalMemoryAllocatorIdentity participant_;
+    const DSparkPairedWeightRequirements weights_;
+    const std::vector<GraphArenaStorageEntry> activations_;
+    const std::size_t activation_bytes_;
+    const llaminar2::SerialWorkspaceFamilyPlan workspace_;
+    const DeepSeekV4VerifierWorkspace verifier_;
+    const int context_limit_;
+};
+} // namespace deepseek4
+} // namespace llaminar2

@@ -235,10 +235,12 @@ namespace llaminar2
         config.max_seq_len = runtime.max_seq_len;
         config.resident_graph_rows = runtime.resident_graph_rows;
         config.attention_participants = runtime.attention_participants;
+        config.retained_local_tp_assignment = runtime.retained_local_tp_assignment;
         config.cpu_serial_expert_storage = runtime.cpu_serial_expert_storage;
         config.ordinary_terminal_projection = runtime.ordinary_terminal_projection;
         config.batch_size = runtime.batch_size;
         config.activation_precision = runtime.activation_precision;
+        config.deepseek_v4_routed_prefill_arithmetic = runtime.deepseek_v4_routed_prefill_arithmetic;
         config.kv_cache_precision = runtime.kv_cache_precision;
         config.tp_allreduce_precision_override =
             runtime.tp_allreduce_precision_override;

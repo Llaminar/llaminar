@@ -17,11 +17,13 @@
 #include <map>
 
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #include "execution/local_execution/device/AlignedWorkspaceSlices.h"
 #include "execution/moe/MoERuntimePointerWorkspaceOwners.h"
 #include "backends/BackendManager.h"
 #include "backends/NativeAllocationCaptureLease.h"
 #include "kernels/common/DeviceResidentRouterGateCache.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
 #include "utils/DebugEnv.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -1767,4 +1769,285 @@ TEST(Test__CapturedNativeAllocation, SameAddressReuseHasDistinctIdentity) {
     EXPECT_FALSE(stale.sameStorage(fresh));
     EXPECT_THROW(NativeAllocationCaptureLease::requireUnborrowed(original),std::logic_error);
     EXPECT_THROW(NativeAllocationCaptureLease::requireUnborrowed(successor),std::logic_error);
+}
+
+// ============================================================================
+// Typed launch-scratch alias region (rule 15, proven-disjoint intervals)
+// ============================================================================
+
+namespace
+{
+    /** @brief Complete DSV4 counted-prefill plane alias set, same names as production. */
+    std::vector<std::string> dsv4LaunchScratchAliases()
+    {
+        return {"moe_prefill_gate", "dsv4_prefill_ingress_split_bf16", "dsv4.prefill.decoded_kv",
+                "dsv4_prefill_output_split_bf16", "dsv4_prefill_post_rounded_bf16"};
+    }
+
+    WorkspaceDescriptor dsv4Plane(const char *name, size_t bytes)
+    {
+        WorkspaceDescriptor descriptor{name, bytes, 256, true, WorkspaceExecutionRegime::PrefillOnly};
+        descriptor.alias_with = dsv4LaunchScratchAliases();
+        return descriptor;
+    }
+}
+
+/**
+ * @brief A proven-disjoint launch-scratch region is priced at its largest member.
+ *
+ * Mirrors the DeepSeek-V4 counted prefill planes at C=1,048,576, M=4096: the
+ * FP32 MoE gate anchor (402,653,184 B) plus the four chunk-local planes
+ * (ingress split 135,266,304; decoded KV 272,760,832; Wo split 134,217,728;
+ * post rounded 33,554,432) live in four separate counted launches on one exact
+ * capture stream. The requirements accounting and the family planner must both
+ * charge 402,653,184 B, not the 978,452,480 B sum, and the decode participant
+ * (which keeps the common gate alive) must still fit beside the prefill
+ * interval in one family block.
+ */
+TEST_F(
+    Test__DeviceWorkspaceManager,
+    LaunchScratchRegionOverlaysPlanesOnGateAnchor)
+{
+    constexpr size_t kGate = 402653184u, kIngress = 135266304u, kWo = 134217728u,
+        kRounded = 33554432u, kDecoded = 272760832u;
+    WorkspaceRequirements prefill;
+    prefill.buffers.push_back({"moe_prefill_gate", kGate, 256, true});
+    prefill.buffers.push_back(dsv4Plane("dsv4_prefill_ingress_split_bf16", kIngress));
+    prefill.buffers.push_back(dsv4Plane("dsv4.prefill.decoded_kv", kDecoded));
+    prefill.buffers.push_back(dsv4Plane("dsv4_prefill_output_split_bf16", kWo));
+    prefill.buffers.push_back(dsv4Plane("dsv4_prefill_post_rounded_bf16", kRounded));
+    WorkspaceRequirements decode;
+    decode.buffers.push_back({"moe_prefill_gate", kGate, 256, true});
+    decode.buffers.push_back({"decode_extra", 65536, 256, true});
+
+    // Admission accounting prices the alias component once, at the largest member.
+    EXPECT_EQ(prefill.named_bytes_with_alignment(), kGate)
+        << "Four planes plus gate must collapse to the gate interval, not the sum";
+
+    const SerialWorkspaceFamilyPlan plan =
+        DeviceWorkspaceManager::planSerialFamily({prefill, decode});
+    ASSERT_TRUE(plan.valid()) << plan.error;
+    ASSERT_EQ(plan.total_bytes, kGate + 65536u)
+        << "Prefill planes reuse the gate interval; decode needs the gate plus its own bank";
+
+    const auto *gate = plan.find("moe_prefill_gate");
+    const auto *ingress = plan.find("dsv4_prefill_ingress_split_bf16");
+    const auto *decoded = plan.find("dsv4.prefill.decoded_kv");
+    const auto *wo = plan.find("dsv4_prefill_output_split_bf16");
+    const auto *rounded = plan.find("dsv4_prefill_post_rounded_bf16");
+    const auto *decode_extra = plan.find("decode_extra");
+    ASSERT_NE(gate, nullptr);
+    ASSERT_NE(ingress, nullptr);
+    ASSERT_NE(decoded, nullptr);
+    ASSERT_NE(wo, nullptr);
+    ASSERT_NE(rounded, nullptr);
+    ASSERT_NE(decode_extra, nullptr);
+    EXPECT_EQ(ingress->offset, gate->offset);
+    EXPECT_EQ(decoded->offset, gate->offset);
+    EXPECT_EQ(wo->offset, gate->offset);
+    EXPECT_EQ(rounded->offset, gate->offset);
+    EXPECT_FALSE(gate->offset < decode_extra->offset + decode_extra->descriptor.size_bytes &&
+                 decode_extra->offset < gate->offset + kGate)
+        << "The common gate name must not overlap the decode-only bank";
+
+    DeviceWorkspaceManager manager(device, plan.total_bytes);
+    ASSERT_TRUE(manager.allocateSerialFamily(plan));
+    EXPECT_EQ(manager.primaryBlockSize(), kGate + 65536u);
+    EXPECT_TRUE(manager.bindSerialParticipant(prefill));
+    EXPECT_TRUE(manager.bindSerialParticipant(decode));
+    EXPECT_EQ(manager.getBuffer("dsv4.prefill.decoded_kv"),
+              manager.getBuffer("moe_prefill_gate"));
+}
+
+/** @test The grouped post needs both canonical banks, with no additional physical bytes. */
+TEST_F(Test__DeviceWorkspaceManager, GroupedPostMiddleReusesOnlyCanonicalUp)
+{
+    using namespace llaminar2::deepseek4;
+    for (const std::size_t decodedBytes : {12'779'520u, 272'760'832u}) // C33024, C1048576
+    for (const std::size_t intermediate : {768u, 1024u, 1280u}) // unequal original intervals, and hot TP2
+    {
+        constexpr int rows = 4096;
+        constexpr std::size_t width = 4096, slots = rows * 6u;
+        SCOPED_TRACE(decodedBytes);
+        SCOPED_TRACE(intermediate);
+        WorkspaceRequirements main;
+        main.buffers = {{kPrefillGateAnchor, slots * width * sizeof(float), 256, true},
+            {MoEWorkspaceBuffers::PREFILL_UP, slots * intermediate * sizeof(float), 256, true},
+            dsv4Plane("dsv4_prefill_ingress_split_bf16", 135'266'304u),
+            dsv4Plane("dsv4.prefill.decoded_kv", decodedBytes),
+            dsv4Plane("dsv4_prefill_output_split_bf16", 134'217'728u),
+            dsv4Plane(kPrefillPostRoundedBank, countedPrefillPostRoundedBytes(rows, width))};
+        WorkspaceRequirements floating;
+        // Floating decode consumes both original planes; neither is allowed to
+        // alias the other when this member runs first or last in the roster.
+        floating.buffers = {{kPrefillGateAnchor, 6u * intermediate * sizeof(float), 256, true},
+            {MoEWorkspaceBuffers::PREFILL_UP, 6u * intermediate * sizeof(float), 256, true}};
+        const auto base = DeviceWorkspaceManager::planSerialFamily({main, floating});
+        ASSERT_TRUE(base.valid()) << base.error;
+        auto activation = dsv4Plane(kPrefillRoutedActivationBank, countedPrefillRoutedBytes(rows, 6, width));
+        WorkspaceDescriptor middle{kPrefillRoutedMiddleBank, countedPrefillRoutedBytes(rows, 6, intermediate),
+            256, true, WorkspaceExecutionRegime::PrefillOnly};
+        describeGroupedPostScratchLifetime(activation);
+        describeGroupedPostScratchLifetime(middle);
+        main.buffers.push_back(std::move(activation));
+        main.buffers.push_back(std::move(middle));
+        for (const auto &roster : {std::vector{main, floating}, std::vector{floating, main}})
+        {
+            const auto plan = DeviceWorkspaceManager::planSerialFamily(roster);
+            ASSERT_TRUE(plan.valid()) << plan.error;
+            ASSERT_EQ(plan.total_bytes, base.total_bytes);
+            const auto *const a = plan.find(kPrefillRoutedActivationBank);
+            const auto *const m = plan.find(kPrefillRoutedMiddleBank);
+            const auto *const gate = plan.find(kPrefillGateAnchor);
+            const auto *const up = plan.find(MoEWorkspaceBuffers::PREFILL_UP);
+            ASSERT_TRUE(a && m && gate && up);
+            EXPECT_EQ(a->offset, gate->offset);
+            EXPECT_EQ(m->offset, up->offset);
+            EXPECT_GE(up->descriptor.size_bytes, m->descriptor.size_bytes);
+            const auto disjoint = [](const auto &lhs, const auto &rhs) {
+                return lhs.offset + lhs.descriptor.size_bytes <= rhs.offset ||
+                       rhs.offset + rhs.descriptor.size_bytes <= lhs.offset;
+            };
+            EXPECT_TRUE(disjoint(*a, *m));    // GateUp reads input and writes middle.
+            EXPECT_TRUE(disjoint(*gate, *m)); // Down reads middle and writes Gate.
+        }
+    }
+}
+
+/**
+ * @brief Simultaneous region members are summed, never aliased with each other.
+ *
+ * The grouped BF16 activation and middle coexist during WGMMA. The middle
+ * and gate coexist during Down. The maximum simultaneous set is gate plus
+ * middle, so the region must hold 452,984,832 B.
+ */
+TEST_F(
+    Test__DeviceWorkspaceManager,
+    SimultaneousRegionMembersAreSummedNotAliased)
+{
+    constexpr size_t kGate = 402653184u, kActivation = 201326592u, kMiddle = 50331648u;
+    WorkspaceRequirements prefill;
+    WorkspaceDescriptor gate{"moe_prefill_gate", kGate, 256, true};
+    gate.simultaneous_with = {"dsv4_prefill_routed_middle_bf16"};
+    prefill.buffers.push_back(gate);
+    prefill.buffers.push_back(dsv4Plane("dsv4_prefill_ingress_split_bf16", 135266304u));
+    prefill.buffers.push_back(dsv4Plane("dsv4.prefill.decoded_kv", 272760832u));
+    prefill.buffers.push_back(dsv4Plane("dsv4_prefill_output_split_bf16", 134217728u));
+    prefill.buffers.push_back(dsv4Plane("dsv4_prefill_post_rounded_bf16", 33554432u));
+    auto activation = dsv4Plane("dsv4_prefill_routed_activation_bf16", kActivation);
+    activation.simultaneous_with.push_back("dsv4_prefill_routed_middle_bf16");
+    auto middle = dsv4Plane("dsv4_prefill_routed_middle_bf16", kMiddle);
+    middle.simultaneous_with.push_back("dsv4_prefill_routed_activation_bf16");
+    // The compact-Down/gate is written while Down still reads middle (ds-10).
+    middle.simultaneous_with.push_back("moe_prefill_gate");
+    prefill.buffers.push_back(activation);
+    prefill.buffers.push_back(middle);
+
+    const SerialWorkspaceFamilyPlan plan =
+        DeviceWorkspaceManager::planSerialFamily({prefill});
+    ASSERT_TRUE(plan.valid()) << plan.error;
+    ASSERT_EQ(plan.total_bytes, kGate + kMiddle)
+        << "Middle coexists with the gate during Down: 452,984,832 B, not the gate alone";
+
+    const auto *act = plan.find("dsv4_prefill_routed_activation_bf16");
+    const auto *mid = plan.find("dsv4_prefill_routed_middle_bf16");
+    const auto *gate_plan = plan.find("moe_prefill_gate");
+    ASSERT_NE(act, nullptr);
+    ASSERT_NE(mid, nullptr);
+    ASSERT_NE(gate_plan, nullptr);
+    EXPECT_TRUE(act->offset + kActivation <= mid->offset ||
+                mid->offset + kMiddle <= act->offset)
+        << "Simultaneous members must not overlap inside the region";
+    EXPECT_TRUE(mid->offset + kMiddle <= gate_plan->offset ||
+                gate_plan->offset + kGate <= mid->offset)
+        << "Middle and the gate (compact-Down) are live together during Down";
+}
+
+/** @test An alias chain is not permission for its endpoints to share bytes. */
+TEST_F(Test__DeviceWorkspaceManager, AliasChainQuoteKeepsUnrelatedEndpointsSeparate)
+{
+    WorkspaceRequirements requirement;
+    requirement.buffers = {{"a", 256, 256, true}, {"b", 256, 256, true}, {"c", 256, 256, true}};
+    requirement.buffers[0].alias_with = {"b"};
+    requirement.buffers[1].alias_with = {"c"};
+    const auto plan = DeviceWorkspaceManager::planSerialFamily({requirement});
+    ASSERT_TRUE(plan.valid()) << plan.error;
+    EXPECT_EQ(plan.total_bytes, 512u);
+    EXPECT_EQ(requirement.named_bytes_with_alignment(), plan.total_bytes);
+    EXPECT_NE(plan.find("a")->offset, plan.find("c")->offset);
+}
+
+/** @test An odd coexistence cycle needs more contiguous storage than its largest clique. */
+TEST_F(Test__DeviceWorkspaceManager, OddCoexistenceCycleQuoteMatchesLayout)
+{
+    const std::vector<std::string> names{"a", "b", "c", "d", "e"};
+    WorkspaceRequirements requirement;
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        WorkspaceDescriptor member{names[i], 256, 256, true};
+        member.alias_with = names;
+        member.simultaneous_with = {names[(i + 1) % names.size()], names[(i + 4) % names.size()]};
+        requirement.buffers.push_back(std::move(member));
+    }
+    const auto plan = DeviceWorkspaceManager::planSerialFamily({requirement});
+    ASSERT_TRUE(plan.valid()) << plan.error;
+    EXPECT_EQ(plan.total_bytes, 768u);
+    EXPECT_EQ(requirement.named_bytes_with_alignment(), plan.total_bytes);
+}
+
+/** @test Same nominal scratch shape, relocated by coexistence, changes the stage identity. */
+TEST_F(Test__DeviceWorkspaceManager, DeepSeekV4ScratchPlacementChangesCaptureIdentity)
+{
+    WorkspaceRequirements serial;
+    serial.buffers.push_back({"moe_prefill_gate", 512, 256, true});
+    serial.buffers.push_back(dsv4Plane("dsv4_prefill_output_split_bf16", 256));
+    auto concurrent = serial;
+    concurrent.buffers[0].simultaneous_with = {concurrent.buffers[1].name};
+    concurrent.buffers[1].simultaneous_with = {concurrent.buffers[0].name};
+    const auto original = DeviceWorkspaceManager::planSerialFamily({serial});
+    const auto relocated = DeviceWorkspaceManager::planSerialFamily({concurrent});
+    ASSERT_TRUE(original.valid()) << original.error;
+    ASSERT_TRUE(relocated.valid()) << relocated.error;
+    const auto &name = serial.buffers[1].name;
+    const auto *old_slot = original.find(name);
+    const auto *new_slot = relocated.find(name);
+    ASSERT_NE(old_slot, nullptr);
+    ASSERT_NE(new_slot, nullptr);
+    ASSERT_EQ(old_slot->descriptor.size_bytes, new_slot->descriptor.size_bytes);
+    ASSERT_NE(old_slot->offset, new_slot->offset);
+    alignas(256) std::byte slab[768]{};
+    using llaminar2::deepseek4::mixPrefillScratchAddress;
+    EXPECT_NE(mixPrefillScratchAddress(42, slab + old_slot->offset),
+              mixPrefillScratchAddress(42, slab + new_slot->offset));
+}
+
+/**
+ * @brief Unsymmetric simultaneity fails the family plan; a partial alias set is legal.
+ */
+TEST_F(
+    Test__DeviceWorkspaceManager,
+    AsymmetricSimultaneityFailsTheFamilyPlan)
+{
+    WorkspaceRequirements prefill;
+    prefill.buffers.push_back({"moe_prefill_gate", 4096, 256, true});
+    auto a = dsv4Plane("plane_a", 1024);
+    a.simultaneous_with.push_back("plane_b");
+    prefill.buffers.push_back(a);
+    prefill.buffers.push_back(dsv4Plane("plane_b", 512));
+
+    const SerialWorkspaceFamilyPlan plan =
+        DeviceWorkspaceManager::planSerialFamily({prefill});
+    ASSERT_FALSE(plan.valid());
+    EXPECT_NE(plan.error.find("symmetric"), std::string::npos) << plan.error;
+
+    // A family that selects part of the region (e.g. another architecture)
+    // keeps the declared member; missing alias targets are no-op edges.
+    WorkspaceRequirements partial;
+    partial.buffers.push_back({"moe_prefill_gate", 4096, 256, true});
+    partial.buffers.push_back(dsv4Plane("dsv4_prefill_post_rounded_bf16", 512));
+    const SerialWorkspaceFamilyPlan partial_plan =
+        DeviceWorkspaceManager::planSerialFamily({partial});
+    ASSERT_TRUE(partial_plan.valid()) << partial_plan.error;
+    EXPECT_EQ(partial_plan.total_bytes, 4096u)
+        << "The selected plane overlays the present gate anchor";
 }

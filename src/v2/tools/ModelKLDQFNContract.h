@@ -1080,4 +1080,36 @@ private:
     nlohmann::json corpus_;
     nlohmann::json topology_;
 };
+
+/**
+ * @brief Require complete per-history reset evidence for a DeepSeek-V4 observation.
+ * @param cases Original per-history observation records, in authored order.
+ * @param reset_cases Replayed per-history reset records, in the same order.
+ * @throws std::invalid_argument For missing, extra, misaligned or not byte-equal reset rows.
+ *
+ * The frozen observer replayed only its first history in the past, so a later
+ * history could silently skip the reset proof. Every authored history must now
+ * carry its own reset record: same history order, identical row coordinates
+ * and the published ``byte_equal`` flag. The byte comparison itself is
+ * performed by the observer before the record is attached, and by the panel
+ * when it consumes the evidence file; this contract proves completeness.
+ */
+inline void requireDeepSeekV4ResetEvidence(const nlohmann::json &cases, const nlohmann::json &reset_cases)
+{
+    requireQFN(reset_cases.is_array(),
+               "DeepSeek-V4 reset evidence is missing its per-history reset rows");
+    requireQFN(cases.is_array() && reset_cases.size() == cases.size(),
+               "DeepSeek-V4 reset evidence row count differs from the authored histories");
+    for (std::size_t index = 0; index < cases.size(); ++index)
+    {
+        const auto &record = reset_cases.at(index);
+        requireQFN(record.is_object() && record.contains("history_id") && record.contains("rows") &&
+                       record.at("history_id").get<std::string>() ==
+                           cases.at(index).at("history_id").get<std::string>(),
+                   "DeepSeek-V4 reset evidence history order differs");
+        requireQFN(record.value("byte_equal", false) == true &&
+                       record.at("rows") == cases.at(index).at("rows"),
+                   "DeepSeek-V4 reset evidence rows changed or are not byte-equal");
+    }
+}
 } // namespace llaminar2::accuracy

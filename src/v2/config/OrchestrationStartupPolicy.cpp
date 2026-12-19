@@ -11,6 +11,8 @@
 #include "OrchestrationConfig.h"
 #include "execution/mtp/MTPWeightManifest.h"
 #include "planning/ModelMemoryProfile.h"
+#include "models/GraphTypes.h"
+#include "models/ModelCapabilities.h"
 #include "utils/DebugEnv.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include <cstdlib>
@@ -51,6 +53,17 @@ namespace llaminar2
         }
         config.mtp_activation_policy = config.mtp.enabled
             ? MTPActivationPolicy::Enabled : MTPActivationPolicy::Disabled;
+    }
+
+    void resolveModelCollectiveStartupPolicy(OrchestrationConfig &config, const ModelMemoryProfile &model)
+    {
+        if (!modelCapabilitiesOf(model.architecture).requiresFP32DenseCollectives())
+            return;
+        const auto precision = GraphConfig::normalizeAllreducePrecisionOverride(config.tp_allreduce_precision_override);
+        if (!precision.empty() && precision != "fp32")
+            throw std::invalid_argument("DeepSeek V4: dense TP collectives are FP32; --tp-allreduce-precision " +
+                config.tp_allreduce_precision_override + " is not admitted");
+        config.tp_allreduce_precision_override = "fp32";
     }
 
     void publishOrchestrationStartupPolicy(const OrchestrationConfig &config)

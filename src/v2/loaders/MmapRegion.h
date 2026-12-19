@@ -22,6 +22,7 @@
  */
 
 #include "utils/HostPageSize.h"
+#include "../backends/HostMemoryCapacity.h"
 #include "../utils/DebugEnv.h"
 #include "../utils/Logger.h"
 #include <algorithm>
@@ -556,11 +557,18 @@ namespace llaminar2
                 debugEnv().runtime_debug.allow_numa_bind_fallback;
             auto handle_requested_numa_bind_failure = [&](const std::string &reason) -> bool
             {
+                // Two separate facts: the parsed allowed-node observation and
+                // the syscall result in `reason`. No cause is inferred from
+                // errno alone; EPERM may indicate a seccomp/container policy
+                // but by itself does not establish one.
+                const std::string allowed =
+                    describeAllowedMemoryNodes(observeProcessAllowedMemoryNodes());
                 if (allow_numa_bind_fallback)
                 {
                     LOG_WARN("[MmapRegion] NUMA bind requested for " << file_path
                                                                       << " on node " << numa_node
                                                                       << " but " << reason
+                                                                      << "; the memory nodes this process may allocate on are " << allowed
                                                                       << "; continuing only because LLAMINAR_ALLOW_NUMA_BIND_FALLBACK=1");
                     return true;
                 }
@@ -568,9 +576,10 @@ namespace llaminar2
                 LOG_ERROR("[MmapRegion] NUMA bind requested for " << file_path
                                                                   << " on node " << numa_node
                                                                   << " but " << reason
+                                                                  << "; the memory nodes this process may allocate on are " << allowed
                                                                   << "; refusing to continue with unbound model pages. "
-                                                                  << "In Docker, run with --security-opt seccomp=unconfined "
-                                                                  << "so mbind/set_mempolicy/get_mempolicy are allowed. "
+                                                                  << "The syscall result above is reported without inferring its cause; "
+                                                                  << "EPERM may indicate a seccomp or container policy, but that is only one possibility. "
                                                                   << "Set LLAMINAR_ALLOW_NUMA_BIND_FALLBACK=1 only to explicitly accept degraded CPU NUMA placement.");
                 ::munmap(base, file_size);
                 ::close(fd);

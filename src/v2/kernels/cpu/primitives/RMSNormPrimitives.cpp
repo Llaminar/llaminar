@@ -701,6 +701,16 @@ namespace llaminar2::primitives
         const auto bank = rmsnorm_operands::FloatingBorrow<float>::bind(src, gamma, dst, 1, cols, epsilon);
         if (bank.empty())
             return;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (use_native_rmsnorm(RMSNormExecOptions{}))
+        {
+            // The native one-row tile of rmsnorm_fused_vectorized(): the same
+            // FP64 summary, inverse and publication as the ordinary RMSNorm
+            // stage, executed by the calling thread without a worksharing region.
+            native_floating_tile<neon_rmsnorm::Storage::FP32, 1>(bank, 0, neon_rmsnorm::Accumulation::FP64);
+            return;
+        }
+#endif
         const auto publicationISA = activeISALevel();
         const auto application = bank.gamma().empty()
             ? fp32_row_application<FP32Gamma::Identity>(publicationISA)

@@ -8,6 +8,7 @@
  * remain distinct physical consumers of one logical source tensor.
  */
 #include "loaders/GPUPreparedWeightPoolLayout.h"
+#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/PreparedWeightPhysicalUses.h"
 #include "planning/ModelMemoryProfile.h"
@@ -22,11 +23,14 @@
 #include "tensors/NativeQuantisedScalePlane.h"
 #include "loaders/PreparedWeightRepresentationContract.h"
 #include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 #include "tensors/BlockStructures.h"
 #include "tensors/NativeQuantisedFormatInfo.h"
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -442,6 +446,7 @@ namespace llaminar2
         CPUStoragePlacement native_source_placement,const PlanningWeightSourcePolicy &source_policy)
     {
         if(source_policy.source_tensor_index)source_policy.source_tensor_index->requireProfile(profile);
+        const auto shared_arithmetic = deepseek4::resolveSharedArithmetic(device, profile.architecture);
         const auto sourceRole=[&](const TensorSizeInfo &tensor) {
             if(source_policy.source_tensor_index)
                 if(const auto role=source_policy.source_tensor_index->roleForOriginal(tensor))return *role;
@@ -485,6 +490,10 @@ namespace llaminar2
         const bool owns_terminal = weightScopeOwnsTerminal(components);
 
         WeightEstimate est;
+        // DEBUG-only per-family (native, device) byte breakdown of this estimate.
+        std::unique_ptr<std::map<std::string, std::pair<size_t, size_t>>> debug_families;
+        if (Logger::getInstance().shouldLog(LogLevel::VERBOSITY_DEBUG))
+            debug_families = std::make_unique<std::map<std::string, std::pair<size_t, size_t>>>();
         const WeightShardGeometryResolver geometry_resolver(
             profile, device, shard_index, total_shards, tensor_parallel_assignment);
         // A sealed canonical head proves presence without rescanning the source.
@@ -552,8 +561,8 @@ namespace llaminar2
             const size_t selected_elements = geometry.elements();
             if (selected_elements == 0)
                 return;
-            const size_t native = selectedElementBytes(
-                t.native_bytes, selected_elements, t.elements);
+            const size_t native = geometry.nativeWindow() ? geometry.nativeWindow()->nativeBytes()
+                : selectedElementBytes(t.native_bytes, selected_elements, t.elements);
 
             if (count_native)
                 est.native_bytes += native;
@@ -564,7 +573,21 @@ namespace llaminar2
                 PreparedWeightRepresentationContract::resolve(
                     role, std::string_view(t.quant_type), t.name, profile.architecture,
                     source_policy.gdn_projection_arithmetic, source_policy.moe_router_arithmetic);
-            if (device.is_cpu())
+            const auto fp8Role = shared_arithmetic == deepseek4::SharedArithmetic::HopperFP8K128V2
+                ? deepseek4::sharedFP8MatrixRole(role) : std::nullopt;
+            if (fp8Role)
+            {
+                using G = deepseek4::SharedFP8Geometry;
+                const auto &matrix = geometry.matrix();
+                if (tensorTypeFromName(t.quant_type) != TensorType::BF16 || !matrix || matrix->instances != 1 ||
+                    !deepseek4::sharedFP8MatrixShape(*fp8Role, matrix->rows, matrix->columns))
+                    throw std::invalid_argument("DeepSeek-V4 shared FP8 requires an exact local BF16 triplet geometry: tensor=" +
+                        t.name + " type=" + t.quant_type + " shard=" + std::to_string(shard_index) + "/" +
+                        std::to_string(total_shards) + " resolved=" + (matrix ? std::to_string(matrix->instances) + "x" +
+                        std::to_string(matrix->rows) + "x" + std::to_string(matrix->columns) : "no matrix"));
+                device_size = alignUp(G::ownerPayloadBytes(*fp8Role), kWeightPoolAlignment);
+            }
+            else if (device.is_cpu())
             {
                 const auto type = tensorTypeFromName(t.quant_type);
                 if (!type) throw std::invalid_argument("CPU final weight estimate has unknown original source format: " + t.quant_type);
@@ -611,6 +634,15 @@ namespace llaminar2
                     if (isEmbeddingTensor(t.name)) est.prepared_embedding_bytes+=device_size;
                 }
             }
+            else if (device.is_gpu() && role == WeightRole::DeepSeekV4HashTable)
+            {
+                // The router reads the original integer rows, not a prepared
+                // GEMM matrix. Full replicated views have no nativeWindow.
+                if (tensorTypeFromName(t.quant_type) != TensorType::INT32 ||
+                    prepared_representation != ModelPreparedWeightRepresentation::SourceNative)
+                    throw std::invalid_argument("DeepSeek-V4 routed hash table requires original I32 storage");
+                device_size = native;
+            }
             else if (prepared_representation != ModelPreparedWeightRepresentation::SourceNative)
             {
                 /*
@@ -653,9 +685,19 @@ namespace llaminar2
                 }
                 else
                 {
-                    if (const auto *format =
-                            native_quantised_formats::forQuantType(t.quant_type);
-                        format && t.K > 0)
+                    if (geometry.nativeWindow() && (!geometry.matrix() || isDeepSeekV4NativeOperandRole(role)))
+                    {
+                        // Sinks and wo_a use independent exact native device views.
+                        device_size = native;
+                    }
+                    else if (geometry.nativeWindow() && !isQuantizedFormat(t.quant_type))
+                    {
+                        // Floating GEMM still occupies one aligned region in
+                        // the existing prepared GPU pool.
+                        device_size = alignUp(native, kWeightPoolAlignment);
+                    }
+                    else if (const auto *format = native_quantised_formats::forQuantType(t.quant_type);
+                             format && t.K > 0)
                     {
                         // Packing is a function of N and K, not merely N*K.
                         // In particular an input shard keeps every output row;
@@ -669,13 +711,12 @@ namespace llaminar2
                         // store superblock-coded metadata (same predicate as the pool).
                         const bool coded = gpuPreparedSuperblockCoded(
                             *format, GPUPreparedWeightPoolLayout::SourceNative, device);
-                        // The shard geometry carries no source column origin:
-                        // unequal TP assignments are only 32-aligned, so a
-                        // superblock-wide slice may still start mid-superblock.
-                        // Any column subset is therefore priced at the worst
-                        // superblock phase (at most one extra word per row).
+                        // A native-window shard is whole-source-block aligned.
+                        // The generic TP shape does not authenticate its column
+                        // origin, so other column subsets keep their existing
+                        // worst-phase policy.
                         device_size = exactGpuPackedMatrixBytes(rows, columns, *format, coded,
-                                                                columns == static_cast<size_t>(t.K));
+                            geometry.nativeWindow().has_value() || columns == static_cast<size_t>(t.K));
                     }
                     else
                     {
@@ -711,6 +752,17 @@ namespace llaminar2
             if (isLMHeadTensor(t.name))
                 est.lm_head_bytes += device_size;
             est.device_bytes += device_size;
+            if (debug_families)
+            {
+                // Collapse "blk.N." so one row summarizes a tensor family per format.
+                std::string family = t.name;
+                if (family.rfind("blk.", 0) == 0)
+                    if (const auto dot = family.find('.', 4); dot != std::string::npos)
+                        family = "blk.N" + family.substr(dot);
+                auto &row = (*debug_families)[family + " " + t.quant_type];
+                row.first += native;
+                row.second += device_size;
+            }
         };
 
         const auto addTensor=[&](const TensorSizeInfo &t) {
@@ -751,6 +803,10 @@ namespace llaminar2
                 [&](size_t index){addTensor(profile.tensors[index]);});
         } else for(const auto &tensor:profile.tensors)addTensor(tensor);
 
+        if (debug_families)
+            for (const auto &[family, bytes] : *debug_families)
+                LOG_DEBUG("[WeightMemoryEstimator] device=" << device.to_string() << " family=" << family
+                          << " native_bytes=" << bytes.first << " device_bytes=" << bytes.second);
         return est;
     }
 

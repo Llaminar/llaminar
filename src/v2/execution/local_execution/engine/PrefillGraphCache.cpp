@@ -9,6 +9,7 @@
 #include "backends/cuda/CUDAGraphCapture.h"
 #endif
 #include "../../../utils/Logger.h"
+#include <map>
 
 #include <chrono>
 #include <exception>
@@ -516,6 +517,25 @@ namespace llaminar2
                     pending_capture->backendName(),
                     "PrefillGraphCache::captureAndInstantiate");
             }
+            catch (const GPUGraphComputeNodeBudgetExceededError &)
+            {
+                reset_entry_on_capture_failure();
+                if (Logger::getInstance().shouldLog(LogLevel::VERBOSITY_DEBUG))
+                {
+                    // The native graph is closed but never instantiated or launched.
+                    std::vector<GPUGraphKernelNodeInfo> nodes;
+                    std::string error;
+                    if (pending_capture->inspectKernelNodes(nodes, &error))
+                    {
+                        std::map<std::string, std::size_t> census;
+                        for (const auto &node : nodes) ++census[node.name];
+                        for (const auto &[name, count] : census)
+                            LOG_DEBUG("[RejectedPrefillKernel] device=" << key.device_id.toString() << " count=" << count << " " << name);
+                    }
+                    else LOG_DEBUG("[RejectedPrefillKernel] " << error);
+                }
+                throw;
+            }
             catch (...)
             {
                 reset_entry_on_capture_failure();
@@ -561,7 +581,8 @@ namespace llaminar2
 
         LOG_INFO("[PrefillGraphCache] Captured prefill graph: seq_len=" << key.seq_len
                                                                         << ", nodes=" << entry.node_count
-                                                                        << ", device=" << key.device_id.toString());
+                                                                        << ", device=" << key.device_id.toString()
+                                                                        << ", compute_nodes=" << entry.capture->computeNodeCount());
 
         return true;
     }

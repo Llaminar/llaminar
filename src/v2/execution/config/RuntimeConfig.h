@@ -18,6 +18,7 @@
 #pragma once
 
 #include "collective/RankOrderedNativeResources.h"
+#include "config/DeepSeekV4RoutedPrefillArithmetic.h"
 
 #include "../../backends/ComputeBackend.h"
 #include "../../utils/CPUFeatures.h"
@@ -55,6 +56,7 @@ namespace llaminar2
     class RetainedHostServiceDeclarations;
 
     class NativeContextPreparation;
+    class TensorParallelConfig;
     struct CPUSerialExpertStorageAdmission;
     class ResolvedImmutableRowTablePlacement;
 
@@ -2212,6 +2214,8 @@ namespace llaminar2
         /// Immutable projection copied directly from admitted attention device inputs.
         std::shared_ptr<const std::vector<qwen4exp::QwenSparseAttentionParticipantProgram>>
             attention_participants;
+        /// Canonical rank-local dense assignment sealed from the source and admitted domain before the BOM.
+        std::shared_ptr<const TensorParallelConfig> retained_local_tp_assignment;
         /// Maximum sequence length (buffer allocation sizing)
         int max_seq_len = 4096;
 
@@ -2258,6 +2262,8 @@ namespace llaminar2
 
         /// Optional native GPU TP sum precision; empty selects global FP16.
         std::string tp_allreduce_precision_override;
+        /// Resolved member published from the selected memory admission, never an authored request.
+        deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
         /// Routed MoE expert execution mode.
         RoutedExpertComputePolicy routed_expert_compute_policy = RoutedExpertComputePolicy::Apportioned;

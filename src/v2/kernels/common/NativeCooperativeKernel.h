@@ -19,6 +19,9 @@ enum class NativeResidentLaunchPolicy { Cooperative, Ordinary };
 enum class NativeCooperativeBackend { CUDA, ROCm };
 template<NativeCooperativeBackend> class NativeCooperativeKernelBoundary;
 
+/** @brief Physical resident policy, checked against the exact compiled occupancy. */
+enum class NativeCooperativeOccupancy : std::uint8_t { AnyResident, OneBlockPerProcessor };
+
 /** @brief Declarative processor reservation for co-resident background services. */
 struct NativeCoResidencyReservation
 {

@@ -1,0 +1,11 @@
+{
+  "schema": "llaminar.deepseek4.fixed-k-paired-gate.v1",
+  "scope": "paired change in full-vocabulary metrics against the exact-GGUF CPU/FP32 reference; not absolute model calibration",
+  "required_topologies": ["cuda-tp2", "cuda-hosted-cpu-experts"],
+  "maximum_group_mean_kl_increase_nats": 0.005,
+  "maximum_row_kl_increase_nats": 0.025,
+  "maximum_row_total_variation_increase": 0.03,
+  "maximum_group_mean_top5_overlap_decrease": 0.1,
+  "maximum_group_mean_top1_agreement_decrease": 0.34,
+  "require_native_reset_byte_equality": true
+}

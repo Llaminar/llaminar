@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "config/TPPPValidator.h"
+#include "models/ModelCapabilities.h"
 #include "OriginalPipelineStageDomain.h"
 #include "planning/ResolvedRankOrchestration.h"
 #include "execution/global_pp/GlobalPPRankPlanBuilder.h"
@@ -37,6 +38,12 @@ namespace llaminar2
             result.addError("Global stage TP validation requires the exact original rank and sealed local stages");
             return result;
         }
+        // Stage configs are projected without the parent's pipeline stages, so
+        // the per-stage TPPPValidator below cannot see the split. A model
+        // without a pipeline-stage graph declares it in its capability record.
+        if (const auto caps = modelCapabilitiesOf(model.architecture());
+            !caps.pipeline_parallel && resolved.globalPipeline()->stages.size() > 1)
+            result.addError(std::string(caps.pipeline_parallel_message));
         const auto actions = GlobalPPRankPlanBuilder::build(*resolved.globalPipeline(), original_rank);
         const auto local = actions.executeStages();
         if (local.size() != resolved.pipelineStages().size())

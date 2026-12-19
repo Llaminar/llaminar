@@ -25,6 +25,7 @@
 #include "../../utils/ObservedExpertDemandFixture.h"
 #include "utils/DebugEnv.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -625,6 +626,80 @@ TEST_F(MoERoutingStageTest, CPUVerifierTwoRowsMatchSplitDecodeRoutes)
         std::memcmp(multi_weights->data(), split_weights->data(), route_bytes),
         0)
         << "grouped router weights must match serial M=1 bytes";
+}
+
+/** @test The original CPU scored router publishes byte-exact hash, biased, and image routes at every live row. */
+TEST_F(MoERoutingStageTest, CPUScoredVerifierRowsMatchOrdinaryDecodeBytes)
+{
+    constexpr int rows = 5, hidden = 512, experts = 16, topK = 4, vocab = 64;
+    auto input = TestTensorFactory::createFP32Random({rows, hidden}, -0.5f, 0.5f, 1720);
+    auto gate = TestTensorFactory::createFP32Random({experts, hidden}, -0.25f, 0.25f, 1721);
+    auto bias = TestTensorFactory::createFP32Random({experts, 1}, -0.125f, 0.125f, 1722);
+    auto imageBias = TestTensorFactory::createFP32Random({experts, 1}, -0.25f, 0.25f, 1723);
+    INT32Tensor hash({vocab, topK});
+    for (int id = 0; id < vocab; ++id)
+        for (int route = 0; route < topK; ++route)
+            hash.mutable_typed_data()[id * topK + route] = (id * 3 + route) % experts;
+    const std::array<std::int32_t, rows> tokens{11, 6, vocab, 4, 17};
+    FP32Tensor ids({rows, topK}), weights({rows, topK});
+    FP32Tensor singleton({1, hidden}), singletonIds({1, topK}), singletonWeights({1, topK});
+    constexpr float guard = -431.f;
+    for (const bool hashRouting : {true, false})
+    {
+        const auto paramsFor = [&](TensorBase &hiddenRows, TensorBase &outIds, TensorBase &outWeights,
+                                    int live, const std::int32_t *positions, bool verifier) {
+            MoERoutingStage::Params p;
+            p.device_id = DeviceId::cpu();
+            p.input = &hiddenRows;
+            p.gate_weights = gate.get();
+            p.output_indices = &outIds;
+            p.output_weights = &outWeights;
+            p.seq_len = live;
+            p.d_model = hidden;
+            p.num_experts = experts;
+            p.top_k = topK;
+            p.norm_topk_prob = true;
+            p.layer_idx = 0;
+            p.scoring_function = MoERouterScoringPolicy::Function::SqrtSoftplus;
+            p.scoring_route_scale = 1.5f;
+            p.scoring_token_ids = positions;
+            p.scoring_hash_table = hashRouting ? &hash : nullptr;
+            p.scoring_selection_bias = hashRouting ? nullptr : bias.get();
+            p.scoring_image_bias = imageBias.get();
+            p.scoring_image_sentinel_base = vocab;
+            p.scoring_image_sentinel_count = 1;
+            p.force_decode_equivalent_verifier_prefill = verifier;
+            admitCPUStandaloneRouterForTest(p);
+            return p;
+        };
+        for (const int live : {rows, 3, 1, 4, rows})
+        {
+            SCOPED_TRACE(::testing::Message() << "hash=" << hashRouting << " rows=" << live);
+            std::fill_n(ids.mutable_data(), rows * topK, guard);
+            std::fill_n(weights.mutable_data(), rows * topK, guard);
+            MoERoutingStage grouped(paramsFor(*input, ids, weights, live, tokens.data(), true));
+            ASSERT_TRUE(grouped.execute(cpu_ctx_.get()));
+            for (int row = 0; row < live; ++row)
+            {
+                std::copy_n(input->data() + row * hidden, hidden, singleton.mutable_data());
+                MoERoutingStage scalar(paramsFor(singleton, singletonIds, singletonWeights, 1, tokens.data() + row, false));
+                ASSERT_TRUE(scalar.execute(cpu_ctx_.get()));
+                EXPECT_EQ(std::memcmp(ids.data() + row * topK, singletonIds.data(), topK * sizeof(float)), 0);
+                EXPECT_EQ(std::memcmp(weights.data() + row * topK, singletonWeights.data(), topK * sizeof(float)), 0);
+                EXPECT_NEAR(std::accumulate(singletonWeights.data(), singletonWeights.data() + topK, 0.f), 1.5f, 1e-6f);
+            }
+            for (int col = live * topK; col < rows * topK; ++col)
+            {
+                EXPECT_EQ(ids.data()[col], guard);
+                EXPECT_EQ(weights.data()[col], guard);
+            }
+        }
+        std::int32_t live = rows;
+        auto unsupported = paramsFor(*input, ids, weights, rows, tokens.data(), true);
+        unsupported.active_row_count_device = &live;
+        MoERoutingStage counted(unsupported);
+        EXPECT_FALSE(counted.execute(cpu_ctx_.get()));
+    }
 }
 
 TEST_F(MoERoutingStageTest, CPUDecodeEquivalentVerifierFlagSplitsRows)

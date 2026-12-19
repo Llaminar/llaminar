@@ -4526,14 +4526,21 @@ void rocm_moe_finalize_canonical_publication_kernel(
 __global__ void rocm_moe_swiglu_kernel(
     float *__restrict__ gate,
     const float *__restrict__ up,
-    int count)
+    int count, float swiglu_limit)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
 
     const float g = gate[idx];
     gate[idx] =
-        llaminar2::rocm::decode_equivalent::swigluValue(g, up[idx]);
+        llaminar2::rocm::decode_equivalent::swigluValue(g, up[idx], swiglu_limit);
+}
+
+__global__ void rocm_moe_clamp_swiglu_operands_kernel(float *gate, float *up, int count, float limit)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count)
+        llaminar2::device_swiglu_contract::clampOperands(gate[idx], up[idx], limit);
 }
 
 // =========================================================================
@@ -6576,10 +6583,23 @@ bool rocmMoE_finalize_canonical_publication(
     return true;
 }
 
+bool hipMoE_clamp_swiglu_operands(float *gate, float *up, int count,
+                                int device_idx, void *stream, float limit)
+{
+    if (!gate || !up || count <= 0 || !stream)
+        return false;
+    llaminar2::HipDeviceGuard::setDevice(device_idx);
+    constexpr int threads = 256;
+    hipLaunchKernelGGL(rocm_moe_clamp_swiglu_operands_kernel,
+        dim3((count - 1) / threads + 1), dim3(threads), 0, static_cast<hipStream_t>(stream),
+        gate, up, count, limit);
+    return hipGetLastError() == hipSuccess;
+}
+
 bool hipMoE_swiglu(
     float *gate, const float *up,
     int count,
-    int device_idx, void *stream)
+    int device_idx, void *stream, float swiglu_limit)
 {
     llaminar2::HipDeviceGuard::setDevice(device_idx);
     (void)hipGetLastError();
@@ -6590,7 +6610,7 @@ bool hipMoE_swiglu(
 
     hipLaunchKernelGGL(rocm_moe_swiglu_kernel,
         dim3(blocks), dim3(threads), 0, static_cast<hipStream_t>(stream),
-        gate, up, count);
+        gate, up, count, swiglu_limit);
 
     hipError_t err = hipGetLastError();
     if (err != hipSuccess)
@@ -6635,6 +6655,13 @@ namespace llaminar2::rocm
     /** @brief Share installed router arithmetic while assigning each live row once. */
     bool routeOwnedRows(const MoERouterOwnedRowsLaunch &launch, void *stream)
     {
+        // sqrt(softplus) routing serves only DeepSeek-V4, which has no ROCm
+        // implementation; reject it rather than route with softmax.
+        if (launch.scored.enabled)
+        {
+            fprintf(stderr, "[ROCmMoE] DeepSeek V4: ROCm unimplemented (scored owned-row routing)\n");
+            return false;
+        }
         if (!stream || stream == hipStreamLegacy || stream == hipStreamPerThread ||
             !launch.valid() || launch.experts > kDeviceMoEMaxExperts || launch.top_k > kDeviceMoEMaxTopK)
             return false;

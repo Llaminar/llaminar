@@ -29,6 +29,7 @@
  */
 
 #pragma once
+#include "execution/PromptEmbeddingStaging.h"
 #include "execution/mtp/OrdinaryForwardRetention.h"
 #include "execution/mtp/HostedDeviceGenerationFragment.h"
 #include "kernels/common/DeviceMTPPromptSuffixMath.h"
@@ -109,6 +110,18 @@
 
 namespace llaminar2
 {
+    class DecodeStepBudget;
+    namespace deepseek4 {
+        class DSparkCPUColdExecutionRequirements;
+        class DSparkCPUGeneration;
+        struct DSparkCPUGenerationRequest;
+        struct DSparkCPUWindowResult;
+        enum class DSparkCPUForcedOutput;
+        class DeepSeekV4DSparkCUDAColdRequirements;
+        class DeepSeekV4DSparkCUDAGeneration;
+        struct DSparkCUDAGenerationRequest;
+        struct DSparkCUDAWindowResult;
+    }
     class PipelineForwardGraphEdges;
     class PipelineMaintenanceAdmission;
     struct PipelinePublicationTransport;
@@ -817,6 +830,10 @@ namespace llaminar2
              */
             std::shared_ptr<PhysicalMemoryAuthority>
                 physical_memory_authority;
+            /** Original paired cold BOM; absent unless this factory owns both CPU sources. */
+            std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
+            /** Original paired CUDA cold BOM; absent unless this factory owns the CUDA pair. */
+            std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda;
         };
 
         // =========================================================================
@@ -1340,6 +1357,31 @@ namespace llaminar2
             int batch_size = 1,
             TensorBase *pipeline_hidden_input = nullptr,
             std::shared_ptr<const Qwen4ExpFixedHeadPipelinePort> fixed_head_port = {});
+
+        /** @brief Seal the already admitted paired CPU arena, prepared sidecar and serial workspace at startup. */
+        void prepareDSparkCPUProgram();
+        /** @return Whether the entire paired program and its original shared workspace are ready. */
+        [[nodiscard]] bool hasPreparedDSparkCPUProgram() const noexcept;
+        /** @return Whether the program borrows the current request's immutable stop and sample policy. */
+        [[nodiscard]] bool hasAdmittedDSparkCPURequest() const noexcept;
+        /** @brief Bind the current request after its original prefill has retired. */
+        void admitDSparkCPURequest(deepseek4::DSparkCPUGenerationRequest request);
+        /** @brief Retire a bounded window on the original CPU executor and canonical host frontier. */
+        [[nodiscard]] deepseek4::DSparkCPUWindowResult decodeDSparkCPUWindow(DecodeStepBudget budget);
+        /** @brief Publish an authored token through the paired CPU program, not the ordinary sampler. */
+        [[nodiscard]] deepseek4::DSparkCPUForcedOutput forceDSparkCPUWindowToken(int token);
+        /** @brief Seal the already admitted paired CUDA arena, prepared sidecar and serial workspace at startup. */
+        void prepareDSparkCUDAProgram();
+        /** @brief Capture the paired parent once the native serving family sealed its serial workspace. */
+        void captureDSparkCUDAProgram();
+        /** @return Whether the entire paired CUDA program and its original shared workspace are ready. */
+        [[nodiscard]] bool hasPreparedDSparkCUDAProgram() const noexcept;
+        /** @return Whether the program borrows the current request's immutable stop and sample policy. */
+        [[nodiscard]] bool hasAdmittedDSparkCUDARequest() const noexcept;
+        /** @brief Bind the current request after its original prefill has retired. */
+        void admitDSparkCUDARequest(deepseek4::DSparkCUDAGenerationRequest request);
+        /** @brief Retire a bounded window on the original CUDA executor and canonical device frontier. */
+        [[nodiscard]] deepseek4::DSparkCUDAWindowResult decodeDSparkCUDAWindow(DecodeStepBudget budget);
 
         /**
          * @brief Prepare CPU MoE expert slabs used only by MTP/nextn sidecars.
@@ -2430,6 +2472,13 @@ namespace llaminar2
          */
         bool initializePromptRepetitionHistory(
             std::span<const int32_t> unique_tokens, int request_index = 0) override;
+
+        /**
+         * @brief Stage the next request's prompt-embedding rows (multimodal), or clear them.
+         * @details CPU writes the host bank now; GPU uploads at the next prefill
+         * request-input admission on its admission stream.
+         */
+        bool stagePromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows) override;
 
         bool configureMTPRequestPenaltyPolicy(
             const MTPRequestPenaltyPolicy &policy) override;
@@ -3649,6 +3698,8 @@ namespace llaminar2
                         state_.device_id.toString());
                 }
             }
+            resetDSparkCPURequest();
+            resetDSparkCUDARequest();
             const char *reset_reason = request.reason ? request.reason : "request-boundary";
             const bool preserve_replay_safe_graphs = request.preserve_replay_safe_graphs;
             void *const reset_stream =
@@ -6797,6 +6848,12 @@ namespace llaminar2
 
         /// Graph builder (declarative layer)
         std::shared_ptr<IGraphBuilder> graph_builder_;
+        /// Request-to-request prompt-embedding map and rows; the GPU H2D source until replaced.
+        PromptEmbeddingStaging prompt_embedding_staging_;
+        /** @brief Upload staged prompt-embedding rows and map on the request-admission stream. */
+        bool admitPromptEmbeddingRowsOnDevice(IBackend &backend, void *stream);
+        /** @return Dense TP communicator this member owes a rooted prompt-image leg, or null. */
+        [[nodiscard]] ILocalTPContext *owedPromptEmbeddingPeerCollective() const;
 
         /// Graph executor
         DeviceGraphExecutor executor_;
@@ -9731,6 +9788,22 @@ namespace llaminar2
 
         /** Rank-bound allocation authority shared by every local owner. */
         std::shared_ptr<PhysicalMemoryAuthority> physical_memory_authority_;
+        std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu_cold_; ///< Quoted by this exact runner's rank plan.
+        std::unique_ptr<deepseek4::DSparkCPUGeneration> dspark_cpu_program_; ///< Retires before the ordinary graph, workspace and arena.
+        std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda_cold_; ///< Quoted by this exact runner's rank plan.
+        std::unique_ptr<deepseek4::DeepSeekV4DSparkCUDAGeneration> dspark_cuda_program_; ///< Retires before the ordinary graph, workspace and arena.
+        /** @brief Reset only paired request data on the original controller timeline. */
+        void resetDSparkCUDARequest() noexcept;
+        /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */
+        void retireDSparkCUDAProgram() noexcept;
+        /** @return The sealed continuation with one live CUDA request position and stable workspace. */
+        deepseek4::DeepSeekV4DSparkCUDAGeneration &requireDSparkCUDAContinuation() const;
+        /** @brief Reset only paired request data on the original controller timeline. */
+        void resetDSparkCPURequest() noexcept;
+        /** @brief Destroy exact paired borrowers before replacing or releasing model storage. */
+        void retireDSparkCPUProgram() noexcept;
+        /** @return The sealed continuation with one live CPU request position and stable workspace. */
+        deepseek4::DSparkCPUGeneration &requireDSparkCPUContinuation() const;
 
         /**
          * @brief Typed boundary between production admission and unit fixtures.
@@ -9941,7 +10014,6 @@ namespace llaminar2
         void *stochastic_draft_token_ids_dev_ = nullptr;  ///< INT32 [draft_rows, 256]
         void *stochastic_draft_probs_dev_ = nullptr;      ///< FP32 [draft_rows, 256]
         void *stochastic_processed_logits_dev_ = nullptr; ///< FP32 staging [target_rows, vocab]
-        void *stochastic_inverse_rejection_samples_dev_ = nullptr; ///< FP32 [draft_rows, vocab]
         void *stochastic_target_sample_tokens_dev_ = nullptr; ///< INT32 [1, stochastic_target_row_capacity_]
         void *stochastic_draft_sample_tokens_dev_ = nullptr; ///< INT32 [1, stochastic_draft_row_capacity_]
         void *stochastic_draft_sample_probs_dev_ = nullptr; ///< FP32 [1, stochastic_draft_row_capacity_], p(sampled draft token)

@@ -28,6 +28,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #include "kernels/cpu/moe/CPUCanonicalShardRouteRecords.h"
+#include "models/deepseek4/DeepSeekV4PrefillWirePolicy.h"
 #include "transfer/TransferEngine.h"
 #include "../../../utils/QuantizedVerifierFormats.h"
 #include "../../../utils/CPUProjectionTestWorkspace.h"
@@ -397,12 +398,16 @@ void runSparseExpertTicketParity(DeviceId device)
     }
 }
 
-/** @brief Replay MainPrefill per-token FixedPoint32Adaptive16 CPU canonical ticket
- *         publication (both 1xCPU unsharded and odd-degree 3xCPU sharded) through
- *         captured CUDA/ROCm ticket consumption for narrow int16, wide int32,
- *         zero-sentinel duplicate routes, empty replay, and both int32-bit and FP32 outputs.
+/**
+ * @brief Replay the captured return with fixed-point and exact weighted FP32 payloads.
+ * @param device Original continuation participant.
+ * @param wire MainPrefill publication contract selected by the model.
+ * @details Fixed-point preserves its original single/joint CPU and wide/narrow
+ * coverage. Exact FP32 must preserve each matching slot separately, even with
+ * two different CPU experts selected in one token; an empty replay writes none.
  */
-void runPrefillFixedPointCanonicalTicketReplay(DeviceId device)
+void runPrefillCanonicalTicketReplay(DeviceId device,
+    MoEOverlayActivationPrefillWirePolicy wire = MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16)
 {
     if (!hasCPUBackend()) initCPUBackend(-1);
     auto *backend = getBackendFor(device);
@@ -441,8 +446,9 @@ void runPrefillFixedPointCanonicalTicketReplay(DeviceId device)
     auto contrib_region = contrib_arena->allocate(kCapacity * kWidth * sizeof(float), 64u);
     auto ticket = std::make_shared<MoEOverlayCanonicalRouteReturnTicketStorage>();
     ticket->bindFixedCapacity(0, kCapacity, kWidth, device, 1u, contrib_region, metadata_arena);
-    ticket->enablePrefillFixedPoint();
-    ASSERT_TRUE(ticket->prefillFixedPointEnabled());
+    const bool fixed_point = wire == MoEOverlayActivationPrefillWirePolicy::FixedPoint32Adaptive16;
+    if (fixed_point) ticket->enablePrefillFixedPoint();
+    ASSERT_EQ(ticket->prefillFixedPointEnabled(), fixed_point);
 
     // 3 tokens active:
     //   tok 0 (slots 0, 2): narrow int16 sum fits in [-32768, 32767]
@@ -506,8 +512,18 @@ void runPrefillFixedPointCanonicalTicketReplay(DeviceId device)
     TransferEngine::requireDeviceInput(result.get(), device, stream);
     auto &context = GPUDeviceContextPool::instance().getContext(device);
 
+    std::vector<float> expected_fp32(kCapacity * kWidth, 0.0f);
+    for (size_t entry = 0; entry < orig_slots.size(); ++entry)
+        for (int col = 0; col < kWidth; ++col)
+            expected_fp32[orig_slots[entry] * kWidth + col] = single_source[comp_slots[entry] * kWidth + col] * weights[entry];
+    // Maintain a negative control: the historical CPU pre-fold has no
+    // payload at the second slot of token 0, yet that exact term is nonzero.
+    ASSERT_NE(expected_fp32[2 * kWidth], 0.0f);
+    ASSERT_EQ(expected_i32[2 * kWidth], 0);
+    ASSERT_NE(expected_fp32[0] * kScale, static_cast<float>(quantize(expected_fp32[0])));
     for (uint32_t out_int32_bits : {1u, 0u})
     {
+        if (!fixed_point && out_int32_bits) continue;
         MoEOverlayCanonicalRouteTicketConsumeLaunch launch{
             .control = ticket->controlDeviceAlias(),
             .original_route_slots = ticket->originalRouteSlotsDeviceAlias(),
@@ -519,7 +535,7 @@ void runPrefillFixedPointCanonicalTicketReplay(DeviceId device)
             .output_fixed_point_int32_bits = out_int32_bits};
         auto graph = context.createGraphCapture(stream);
         ASSERT_NE(graph, nullptr);
-        ScopedBackendGraphCapture capture(context, *graph, "CPU fixed-point prefill ticket replay");
+        ScopedBackendGraphCapture capture(context, *graph, "CPU canonical prefill ticket replay");
         ASSERT_TRUE(capture.begin());
         ASSERT_TRUE(kernel->consumeMoEOverlayCanonicalRouteTicket(
             MoEKernelLaunchContext{.stream = stream}, launch));
@@ -527,7 +543,8 @@ void runPrefillFixedPointCanonicalTicketReplay(DeviceId device)
         ASSERT_TRUE(graph->instantiate());
 
         // Replay 0: 3xCPU sharded combine + publish; Replay 1: 1xCPU unsharded publish; Replay 2: empty 0-entry replay.
-        for (int mode = 0; mode < 3; ++mode)
+        // Exact per-slot prefill uses the original whole CPU expert owner.
+        for (int mode = fixed_point ? 0 : 1; mode < 3; ++mode)
         {
             const uint64_t epoch = static_cast<uint64_t>(out_int32_bits * 10u + mode + 1u);
             const size_t live_entries = (mode == 2) ? 0u : orig_slots.size();
@@ -593,7 +610,8 @@ void runPrefillFixedPointCanonicalTicketReplay(DeviceId device)
                 }
                 else
                 {
-                    const float exp_f = static_cast<float>(exp_q) * kInvScale;
+                    const float exp_f = fixed_point ? static_cast<float>(exp_q) * kInvScale
+                                                    : (live_entries ? expected_fp32[i] : 0.0f);
                     ASSERT_EQ(std::memcmp(result->data() + i, &exp_f, sizeof(float)), 0)
                         << "mode=" << mode << " idx=" << i
                         << " got=" << result->data()[i] << " exp=" << exp_f;
@@ -613,7 +631,13 @@ TEST(Test__CrossTierExpertArithmeticParity, CPUCanonicalSparseEndpointAllFormats
 /** @brief MainPrefill FixedPoint32Adaptive16 CPU canonical ticket replay on CUDA. */
 TEST(Test__CrossTierExpertArithmeticParity, CPUPrefillFixedPointCanonicalTicketReplayCUDA)
 {
-    runPrefillFixedPointCanonicalTicketReplay(DeviceId::cuda(0));
+    runPrefillCanonicalTicketReplay(DeviceId::cuda(0));
+}
+/** @test A DeepSeek-V4 CPU prefill route must not round or combine before the GPU's ordered fold. */
+TEST(Test__CrossTierExpertArithmeticParity, DeepSeekV4PrefillExactCanonicalTicketReplayCUDA)
+{
+    ASSERT_EQ(deepseek4::kPrefillReturnWire, MoEOverlayActivationPrefillWirePolicy::FP32Canonical);
+    runPrefillCanonicalTicketReplay(DeviceId::cuda(0), deepseek4::kPrefillReturnWire);
 }
 #endif
 #ifdef HAVE_ROCM
@@ -625,7 +649,7 @@ TEST(Test__CrossTierExpertArithmeticParity, CPUCanonicalSparseEndpointAllFormats
 /** @brief MainPrefill FixedPoint32Adaptive16 CPU canonical ticket replay on ROCm. */
 TEST(Test__CrossTierExpertArithmeticParity, CPUPrefillFixedPointCanonicalTicketReplayROCm)
 {
-    runPrefillFixedPointCanonicalTicketReplay(DeviceId::rocm(0));
+    runPrefillCanonicalTicketReplay(DeviceId::rocm(0));
 }
 #endif
 } // namespace llaminar2::test

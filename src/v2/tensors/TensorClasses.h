@@ -1154,6 +1154,7 @@ namespace llaminar2
         virtual void publishGraphOwnedDeviceWriteState(DeviceId device)
         {
             std::lock_guard<std::mutex> lock(coherence_mutex_);
+            requireMutableRawStorage_();
             if (!device.is_gpu())
             {
                 throw std::invalid_argument(
@@ -1209,6 +1210,7 @@ namespace llaminar2
         virtual void publishCompletedDeviceWriteState(DeviceId device)
         {
             std::lock_guard<std::mutex> lock(coherence_mutex_);
+            requireMutableRawStorage_();
             if (!device.is_gpu())
             {
                 throw std::invalid_argument(
@@ -2065,6 +2067,16 @@ namespace llaminar2
                        CompletionEventProtection::DeviceValueAndHostSource;
         }
 
+        /** @brief Require an unsealed allocation before mutable publication or rebinding. */
+        void requireMutableRawStorage_() const;
+        /** @brief Original immutable raw GPU weight and the PMA lease for its actual allocation. */
+        struct AccountedRawGPUWeight;
+        std::shared_ptr<const AccountedRawGPUWeight> accounted_raw_gpu_weight_;
+        /** @brief Non-migrating mutable device activation and its exact original PMA claim. */
+        struct AccountedGPUActivation;
+        std::shared_ptr<AccountedGPUActivation> accounted_gpu_activation_;
+        /** @brief Claim the original arena bytes before allocating; caller holds coherence_mutex_. */
+        void *allocateAccountedGPUActivation(IBackend &backend, DeviceId device, std::size_t bytes);
         std::optional<DeviceId> gpu_device_;      // Which GPU device (nullopt = not on GPU)
         void *device_completion_event_ = nullptr; // Exact event for completion_event_protection_.
         std::optional<DeviceId> event_device_;    // Device where device_completion_event_ was created.
@@ -2577,6 +2589,7 @@ namespace llaminar2
 
     private:
         friend class FP32StorageReshape; ///< Construct shape metadata without another allocation.
+        friend class TransferEngine; ///< Only a cold native source can construct an accounted device root.
         /** Tag selecting shape-only construction before mapped allocation. */
         struct MappedStorageConstructionTag final
         {
@@ -3471,6 +3484,7 @@ namespace llaminar2
         struct DeviceOnlyStorageTag final {};
         /** @brief Source-owned PMA root factory alone supplies this checked GPU-only constructor. */
         INT32Tensor(const std::vector<size_t> &shape, DeviceId device, DeviceOnlyStorageTag);
+        friend class TransferEngine; ///< Cold source-owned native root materialization only.
         bool device_only_ = false; ///< Root has no native host bytes or diagnostic dequantized mirror.
 
         std::vector<size_t> shape_;
