@@ -401,11 +401,12 @@ namespace
         ResidentExpertPrefillWorkspace prepareResident(DeviceWorkspaceManager &workspace, void *stream) override
         {
             if (!device().is_cuda() || route_authority != RouteAuthority::OriginalRouter ||
-                local_result == LocalResult::RouteSlots || !params.ungated_shared_fold ||
+                (local_result == LocalResult::RouteSlots ? !params.route_partials.tensor : !params.ungated_shared_fold) ||
                 params.phase != MoEOverlayServicePhaseHint::Prefill || !params.live_rows ||
                 params.demand != MoEGroupedPlanDemand::None)
                 throw std::invalid_argument("DeepSeek-V4 resident prefill requires the original counted CUDA F-shard source");
-            prepare(&workspace, stream, stageOutputDemand().without(FullNativeHCFFNOutputRole::RouteContributions));
+            prepare(&workspace, stream, local_result == LocalResult::RouteSlots ? stageOutputDemand() :
+                stageOutputDemand().without(FullNativeHCFFNOutputRole::RouteContributions));
             auto *kernel = dynamic_cast<CUDAMoEKernel *>(params.kernel_owner->kernel.get());
             if (!kernel) throw std::logic_error("CUDA resident F-shard lost its original kernel owner");
             kernel->setExpertSwiGLUActivationPolicy(params.swiglu_activation);
@@ -900,6 +901,16 @@ std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAUngatedShardSource(cons
 {
     const auto *stage = dynamic_cast<const Stage *>(&fold);
     if (!stage || stage->phase() != Phase::Fold || !stage->device().is_cuda() || !stage->binding()->params.ungated_shared_fold)
+        return {};
+    return stage->binding();
+}
+
+std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAMappedShardSource(const IComputeStage &compute)
+{
+    const auto *stage = dynamic_cast<const Stage *>(&compute);
+    if (!stage || stage->phase() != Phase::Compute || !stage->device().is_cuda() ||
+        stage->binding()->local_result != LocalResult::RouteSlots ||
+        stage->binding()->route_authority != RouteAuthority::OriginalRouter || stage->binding()->params.ungated_shared_fold)
         return {};
     return stage->binding();
 }
@@ -3615,14 +3626,20 @@ bool lowerCUDAIntermediateShardHCFFNImpl(
     return true;
 }
 
+enum class ReturnRegion { DeviceTimeline, TicketCohort };
+
 bool lowerCUDAMappedOverlayReturnFoldGateImpl(
-    ComputeGraph &graph, const std::string &layer_prefix)
+    ComputeGraph &graph, const std::string &layer_prefix, ReturnRegion region = ReturnRegion::DeviceTimeline)
 {
+    const bool cohort = region == ReturnRegion::TicketCohort;
     auto reject = [&](const char *reason) -> bool {
+        if (cohort)
+            throw std::logic_error(layer_prefix + "mapped cohort return contraction failed: " + reason);
         LOG_DEBUG("[lowerCUDAMappedOverlayReturnFoldGate] reject prefix=" << layer_prefix << " reason=" << reason);
         return false;
     };
-    if (requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
+    if (cohort ? !ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()) :
+        requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
         return reject("heterogeneous_ticket_envelope");
 
     auto parseLayerIdx = [](const std::string &prefix) -> int {
@@ -3648,6 +3665,7 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
     if (!ordered_node || !ordered_node->device.is_cuda() || !ordered_stage ||
         ordered_stage->params().reduction_role != MoECanonicalRouteReductionRole::RootOwner)
     {
+        if (cohort) return reject("missing_cohort_root");
         const std::string bcast_name = layer_prefix + "moe_overlay_combined_broadcast";
         const std::string gate_name = layer_prefix + "shared_expert_gate";
         const auto *b_node = graph.getNode(bcast_name);
@@ -3715,7 +3733,15 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
         return true;
     }
 
-    const auto &rr = ordered_stage->params();
+    // Copy before contraction: the old reduction stage is destroyed at replacement.
+    const auto rr = ordered_stage->params();
+    if (cohort && (!rr.node_local_route_exchange || !rr.output || rr.gated_shared_residual ||
+        rr.node_local_route_ownership != MoENodeLocalRouteOwnership::ContinuationCohort ||
+        rr.external_route_source != MoEExternalCanonicalRouteSource::RootCanonicalRouteBank ||
+        rr.node_local_route_precision != MoENodeLocalRoutePayloadPrecision::FP32 ||
+        rr.node_local_sparse_phase != MoENodeLocalSparsePhase::Complete ||
+        !rr.runtime_route_weights.weights || rr.node_local_shared_expert_output))
+        return reject("expected_complete_raw_cohort");
     if (rr.canonical_route_layout != MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots ||
         !rr.canonical_route_contributions || rr.seq_len <= 0 || rr.top_k <= 0 || rr.d_model <= 0)
         return reject("ordered_reduce_not_root_dense");
@@ -3836,6 +3862,13 @@ bool lowerCUDAMappedOverlayReturnFoldGateImpl(
             gate_name = candidate_gate;
         }
     }
+
+    // The local CPU ticket ingress remains an outside dependency. Only the
+    // remote return materialization and the ordered peer reduction share a
+    // cooperative transfer launch, after the original host-service boundary.
+    if (cohort && (!absorbed_return || absorbed_return->lanes.empty() || !stage_sparse_name.empty() ||
+        peeked_gate_stage || absorbed_return->model_layer_index != parseLayerIdx(layer_prefix)))
+        return reject("expected_ungated_post_ticket_return");
 
     if (rr.node_local_shared_expert_output != nullptr &&
         (!gate_stage || rr.node_local_shared_expert_output != gate_stage->declaration().shared_output))
@@ -4286,6 +4319,16 @@ bool lowerCUDARetainedGroupedVerifierHCFFN(ComputeGraph &graph, const std::strin
     return lowerCUDAIntermediateShardHCFFNImpl(graph, previous_write_node, /*prefill=*/false);
 #else
     (void)graph; (void)previous_write_node; return false;
+#endif
+}
+
+void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix)
+{
+#ifdef HAVE_CUDA
+    (void)lowerCUDAMappedOverlayReturnFoldGateImpl(graph, layer_prefix, ReturnRegion::TicketCohort);
+#else
+    (void)graph; (void)layer_prefix;
+    throw std::logic_error("CUDA ticket cohort return requires the CUDA backend");
 #endif
 }
 

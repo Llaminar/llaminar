@@ -793,6 +793,8 @@ namespace llaminar2
             // Other declared expert policies do not acquire a dense assignment;
             // topology admission rejects them instead of reinterpreting them.
             const auto bound = deepseek4::DenseCUDADomain::bind(*overlay, *profile.deepseek_v4);
+            if (bound.mappedService() && !hasIdenticalNativeMixedTierCuts(*overlay, profile))
+                throw std::invalid_argument("DeepSeek-V4 mapped CPU and CUDA experts must retain identical source-aligned Down cuts");
             if (rank_plan.runtime.batch_size != 1 ||
                 retainsMTPGraphCapacity(rank_plan.runtime.mtp) || config.tp_allreduce_precision_override != "fp32")
                 throw std::invalid_argument("DeepSeek-V4 dense TP requires one ordinary request, FP32 collectives, and no predictor");

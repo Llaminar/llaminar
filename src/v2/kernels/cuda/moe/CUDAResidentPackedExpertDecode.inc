@@ -108,14 +108,14 @@ __device__ void executeResidentExpertDecodeDownTile(
     requireResidentExpertDecodeTile(down, inputCodes, inputScales, firstColumn);
     if (!output || (publication != ResidentExpertDecodeDownPublication::PreweightedRoute &&
                     publication != ResidentExpertDecodeDownPublication::PreweightedOrderedGroupedRoute &&
-                    publication != ResidentExpertDecodeDownPublication::UnweightedShared &&
+                    publication != ResidentExpertDecodeDownPublication::UnweightedPartial &&
                     publication != ResidentExpertDecodeDownPublication::PreweightedTile))
         __trap();
     constexpr int parts = CUDAMoEBatchInvariantPolicy::down_k_partitions;
     const auto lane = threadIdx.x & 31u;
     const auto warp = static_cast<int>(threadIdx.x >> 5u);
     const int column = firstColumn + static_cast<int>(lane);
-    const bool preweighted = publication != ResidentExpertDecodeDownPublication::UnweightedShared;
+    const bool preweighted = publication != ResidentExpertDecodeDownPublication::UnweightedPartial;
     float value = 0.0f;
     // In the narrow preweighted case the existing serial entry publishes
     // one ordered K32 sum. The broader and unweighted cases preserve every

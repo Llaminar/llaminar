@@ -156,7 +156,12 @@ namespace llaminar2::deepseek4::cuda::post_attention
         else
         {
             static_assert(TopKCapacity <= prefill_fold::kLanes);
-            commitCompactPrefillFFN(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput, rows, grid);
+            // The mapped reducer joins F shards before weighting and owns
+            // the returned CPU slots. Do not execute a second local fold.
+            if (a.ownership.ownership == expert::ResidentWholeExpertOwnership::MappedIntermediateShard)
+                scatterNativeLocalRoutes(a.scatter, rows, grid);
+            else
+                commitCompactPrefillFFN(a.commit, a.scatter.originalToGrouped, a.scatter.compactOutput, rows, grid);
         }
     }
     /** @brief Exact arguments for the counted resident layer and its optional original CPU service. */

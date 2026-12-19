@@ -9,6 +9,7 @@
  * identity and the ordered reset before sealing the family for request reuse.
  */
 #include "DeviceGraphOrchestrator.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 #include "MTPGraphPolicyScopes.h"
 #include "PipelineForwardGraphEdges.h"
@@ -408,9 +409,11 @@ namespace llaminar2
             return false;
         }
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        if (placement && placement->fixedHeadPipeline() &&
+        const bool mapped = graph_builder_ && graph_builder_->config().deepseek_v4 &&
+            deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get());
+        if ((mapped || (placement && placement->fixedHeadPipeline())) &&
             normalized_buckets != exactPrefillGraphWidths(normalized_buckets.back()))
-            throw std::invalid_argument("Fixed PLE pipeline serving family omitted a retained exact prefill width");
+            throw std::invalid_argument("Serving family omitted a required exact prefill width");
         if (!serving_graph_family_plan_)
             serving_graph_family_plan_ = plan;
         if (pp_stage_config_.has_value() &&

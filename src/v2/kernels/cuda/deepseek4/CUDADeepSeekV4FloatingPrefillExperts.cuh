@@ -89,7 +89,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const auto v = projectWarp<false>(down, {}, col, a.format, [&](int k) { return input[k]; }).first;
             if (owner)
             {
-                const auto term = device_fp32_contract::multiply(a.weights[slot], v);
+                const auto term = a.weights ? device_fp32_contract::multiply(a.weights[slot], v) : v;
                 // Canonical single-route scalar (even when it stays compact);
                 // the later row fold sums these in original router order.
                 a.output[item] = device_fp32_contract::add(0.0f, term);

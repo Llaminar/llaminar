@@ -46,6 +46,10 @@ namespace llaminar2
         const auto &overlay_plan = ctx.overlay_plan;
         const RoutedExpertLayerPlacement *const overlay_placement = ctx.overlay_placement;
         const bool mapped_intermediate_shards = ctx.mapped_intermediate_shards;
+        // A mapped DeepSeek post publishes both the original route planes
+        // and the unweighted CUDA fragments. Packet transfers are consumers
+        // of that one grid, never prerequisites of its internal shared math.
+        const bool mapped_deepseek = mapped_intermediate_shards && config_.deepseek_v4 && device.is_cuda();
         const auto mapped_shard_phase = ctx.mapped_shard_phase;
         const bool mapped_shard_grouped = ctx.mapped_shard_grouped;
         const bool mapped_cuda_retained_m1 = ctx.mapped_cuda_retained_m1;
@@ -242,7 +246,7 @@ namespace llaminar2
                         prefix + "moe_overlay_inbound_capture";
                     // The CUDA program retires this original local wave.
                     // Its participant uses only the typed ticket-unit cutpoints.
-                    if (!mapped_cuda_retained_m1)
+                    if (!mapped_cuda_retained_m1 && !mapped_deepseek)
                         graph.setGraphCaptureWaveContract(
                             prefix + "moe_routing",
                             GraphCaptureWaveContract{
@@ -460,7 +464,7 @@ namespace llaminar2
                             captured_local_expert_compute_node,
                             prefix + "moe_routing");
                     }
-                    if (!mapped_cuda_retained_m1)
+                    if (!mapped_cuda_retained_m1 && !mapped_deepseek)
                         graph.setGraphCaptureWaveContract(
                             captured_local_expert_compute_node,
                             GraphCaptureWaveContract{
@@ -697,7 +701,7 @@ namespace llaminar2
                              * must never wait for host parsing: it consumes the
                              * already-published device bytes directly.
                              */
-                            if (mapped_cuda_retained_m1)
+                            if (mapped_cuda_retained_m1 || mapped_deepseek)
                             {
                                 if (dispatch_ticket_publish_name.empty())
                                     throw std::logic_error("GPU mapped retained QFN requires the original device ticket publisher");
@@ -741,7 +745,7 @@ namespace llaminar2
                             }
                         }
                     }
-                    if (ordinary_prefill_graph && has_shared_expert_branch &&
+                    if (!mapped_deepseek && ordinary_prefill_graph && has_shared_expert_branch &&
                         planned_shared_device == device &&
                         requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
                         !dispatch_ticket_publish_name.empty() &&
@@ -990,7 +994,7 @@ namespace llaminar2
                                 "Qwen35 MoE captured overlay continuation has no workload-correct final device route-weight publication");
                         }
                     }
-                    else if (!mapped_cuda_retained_m1 && mapped_activation_topology &&
+                    else if (!mapped_cuda_retained_m1 && !mapped_deepseek && mapped_activation_topology &&
                              !sparse_graph_contract
                                   .ownsDispatchAuthority())
                     {
@@ -3375,7 +3379,7 @@ namespace llaminar2
                             "Qwen35 MoE mapped activation parent produced no dispatch stage");
                     }
                     const auto &cpu_packet = mapped_activation_dispatch_nodes.back();
-                    if (mapped_cuda_retained_m1)
+                    if (mapped_cuda_retained_m1 || mapped_deepseek)
                     {
                         // Keep complete retirement at the ticket unit boundary.
                         // Native capture consumes the earlier router export for this packet.
@@ -3384,12 +3388,12 @@ namespace llaminar2
                     }
                     else
                         graph.addDependency(captured_local_expert_compute_node, cpu_packet);
-                    if ((mapped_decode_shared_overlap ||
+                    if (!mapped_deepseek && (mapped_decode_shared_overlap ||
                          (total_tokens > 1 && !shared_prefill_cpu_input_fork &&
                           requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))) &&
                         planned_shared_device == device)
                         shared_decode_cpu_packet = cpu_packet;
-                    if (total_tokens > 1 && planned_shared_device == device &&
+                    if (!mapped_deepseek && total_tokens > 1 && planned_shared_device == device &&
                         !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
                         shared_prefill_mapped_dispatch = cpu_packet;
 
@@ -4163,7 +4167,7 @@ namespace llaminar2
                         std::move(ordered_reduce_capture_wave));
                     if (has_cpu_ticket_boundary)
                     {
-                        if ((mapped_decode_shared_overlap ||
+                        if (!mapped_deepseek && (mapped_decode_shared_overlap ||
                              (total_tokens > 1 && !shared_prefill_cpu_input_fork)) &&
                             planned_shared_device == device)
                             shared_decode_ticket_cutpoint = captured_continuation_terminal;
@@ -4745,6 +4749,11 @@ namespace llaminar2
 
             SharedExpertFFNStage::Params shared_params;
             shared_params.device_id = shared_device;
+            if (ctx.mapped_intermediate_shards && config_.deepseek_v4 && device.is_cuda())
+            {
+                shared_params.output_role = SharedExpertOutputRole::ParticipantLocalPartial;
+                shared_params.phase = ctx.mapped_shard_phase;
+            }
             shared_params.swiglu_activation = config_.deepseek_v4
                 ? config_.deepseek_v4->layer(layer_idx).sharedSwiGLU : ExpertSwiGLUActivationPolicy{};
             shared_params.input = buffers.normalized;
@@ -4923,7 +4932,7 @@ namespace llaminar2
                  shared_params.force_decode_equivalent_verifier_prefill ||
                  canonical_publication_lowering.usesRankBanks());
             bool shared_ffn_serialized_after_ffn_terminal = false;
-            if (main_verifier_rows && !mapped_cuda_retained_m1 &&
+            if (main_verifier_rows && !mapped_cuda_retained_m1 && !(ctx.mapped_intermediate_shards && config_.deepseek_v4) &&
                 !shared_verifier_owns_branch_local_math &&
                 !ffn_terminal.empty())
             {

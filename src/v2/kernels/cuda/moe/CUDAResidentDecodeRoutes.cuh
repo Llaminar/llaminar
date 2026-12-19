@@ -22,7 +22,7 @@ namespace llaminar2
     namespace cuda::moe
     {
         /** @brief Exact consumer policy declared independently of the current expert owners. */
-        enum class ResidentDecodePeer : std::uint8_t { DeviceOnly, ColocatedCPU };
+        enum class ResidentDecodePeer : std::uint8_t { DeviceOnly, ColocatedCPU, MappedShard };
         /** @brief Original placement and FP32 selected top-k owner for one exact ordinary decode row. */
         struct ResidentDecodeRoutes
         {

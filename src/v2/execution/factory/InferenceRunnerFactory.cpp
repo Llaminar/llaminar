@@ -28,6 +28,8 @@
 #include "InferenceRunnerFactory.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4MappedShardDomain.h"
+#include "models/deepseek4/DeepSeekV4Config.h"
 #include "GraphWeightBindingPreparation.h"
 #include "GraphExpertSourceAdmission.h"
 #include "ImmutableRowTableParticipantRole.h"
@@ -2703,6 +2705,20 @@ namespace llaminar2
     /** @brief Existing cold owner either reuses prepared slicing or declares it before first materialization. */
     enum class TPAssignmentConstruction { RetainedWeightOwner, InitialDeclarationBeforeMaterialization };
 
+    /** @brief Classify the original main-model owner, not the number of routed services.
+     * A mapped CPU tier supplies only F-shard fragments. It cannot change which
+     * rank owns the full CUDA layer interval or the prepared head assignment.
+     */
+    [[nodiscard]] static TensorParallelMainPlacement mainTPPlacement(
+        const GraphConfig &graph, const MoERoutedExpertPlacementPlan *plan)
+    {
+        if (!plan || plan->domains.size() == 1) return TensorParallelMainPlacement::FullMainRankLocal;
+        if (graph.deepseek_v4 && graph.pp_layer_offset == 0 && graph.n_layers == graph.deepseek_v4->layers() &&
+            deepseek4::MappedShardDomain::bind(*plan))
+            return TensorParallelMainPlacement::FullMainRankLocal;
+        return TensorParallelMainPlacement::OtherDeclared;
+    }
+
     /**
      * @brief Apply LOCAL TP head/FFN/vocab assignment based on device weights
      *
@@ -3457,8 +3473,7 @@ namespace llaminar2
         }
         else if (!applyTPAssignment(graph_config, local_tp_ctx, tp_device_idx,
                                     tp_config, mpi_ctx, weights_sharded,
-                                    !config.moe_routed_expert_plan || config.moe_routed_expert_plan->domains.size()==1
-                                        ?TensorParallelMainPlacement::FullMainRankLocal:TensorParallelMainPlacement::OtherDeclared,
+                                    mainTPPlacement(graph_config, config.moe_routed_expert_plan.get()),
                                     *model_ctx))
         {
             return nullptr;
@@ -4421,8 +4436,7 @@ namespace llaminar2
         {
             if (!applyLocalTPAssignment(graph_config, local_tp_ctx, tp_device_idx,prepared_assignment.get(),
                     TPAssignmentConstruction::InitialDeclarationBeforeMaterialization,
-                    !config.moe_routed_expert_plan || config.moe_routed_expert_plan->domains.size()==1
-                        ?TensorParallelMainPlacement::FullMainRankLocal:TensorParallelMainPlacement::OtherDeclared,
+                    mainTPPlacement(graph_config, config.moe_routed_expert_plan.get()),
                     *model_ctx))
             {
                 return nullptr;

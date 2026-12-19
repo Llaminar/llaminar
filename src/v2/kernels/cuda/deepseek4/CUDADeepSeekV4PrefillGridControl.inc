@@ -238,8 +238,14 @@ void DenseTPPrefillGridControl::bind(const PackedPrefillPostAttentionProgram &p,
         p.impl_->program.admission.generation() != generation || p.impl_->program.selectorThreads != 1u ||
         hasGroupedRoutedPost(p.impl_->program.routedPost) != requiresGroupedRoutedPrefillWorkspace(impl_->family) ||
         p.impl_->program.args.compute.prefix.producer != post::AttentionHCProducer::Reduced ||
-        p.impl_->program.args.compute.ownership.ownership != ::llaminar2::cuda::moe::ResidentWholeExpertOwnership::LocalIntermediateShard)
-        throw std::invalid_argument("DeepSeek-V4 grid roster requires device-only post-attention following the original sum");
+        !::llaminar2::cuda::moe::residentShard(p.impl_->program.args.compute.ownership.ownership))
+        throw std::invalid_argument("DeepSeek-V4 grid roster requires a CUDA F-shard post following the original sum");
+    // The local program publishes either a folded FFN bank or raw cohort
+    // slots. A mapped CPU return is a separate graph edge, not a local fold.
+    const auto &a = p.impl_->program.args.compute;
+    const bool mapped = a.ownership.ownership == ::llaminar2::cuda::moe::ResidentWholeExpertOwnership::MappedIntermediateShard;
+    if (mapped != (a.scatter.canonical != nullptr) || (mapped && (a.commit.combined || a.commit.routed)))
+        throw std::invalid_argument("DeepSeek-V4 grid roster has a conflicting mapped route-slot publisher");
     impl_->attach(impl_->post, p.impl_, p.impl_->program.args.rows, stream, generation);
 }
 

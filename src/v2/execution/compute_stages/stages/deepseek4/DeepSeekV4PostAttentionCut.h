@@ -40,6 +40,7 @@ namespace llaminar2::deepseek4
         const MoEExpertComputeStage *routed = nullptr;
         std::shared_ptr<ICUDAMoEResidentShardSource> shard;
         const TPAllreduceStage *ffnSum = nullptr;
+        const MoECanonicalRouteReduceStage *mappedReduction = nullptr; ///< Borrowed external consumer of raw slots.
         const SharedExpertFFNStage *shared = nullptr;
         const MoECanonicalRouteReduceStage *fold = nullptr;
         const ResidualAddStage *combine = nullptr;
@@ -163,10 +164,40 @@ namespace llaminar2::deepseek4
             if (!out.attentionWrite || !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||
                 !out.sum || !out.ffnSum || out.sum == out.ffnSum || out.sum->device() != device || out.ffnSum->device() != device ||
                 attention->device != device || !graph.hasDependency(frontiers.attentionWrite.name(), frontiers.projectionSum.name()) ||
-                !graph.hasDependency(frontiers.ffnWrite.name(), frontiers.ffnSum.name()) || ffn_inputs.size() != 1)
+                (!frontiers.mapped && (!graph.hasDependency(frontiers.ffnWrite.name(), frontiers.ffnSum.name()) || ffn_inputs.size() != 1)))
                 throw std::invalid_argument("DeepSeek-V4 F-shard post requires original ordered attention and FFN sum boundaries");
-            out.terminal = composer.ref(ffn_inputs.front().producer);
-            out.shard = originalCUDAUngatedShardSource(*graph.getNode(out.terminal.name())->stage);
+            if (frontiers.mapped)
+            {
+                // The raw slots and shared partial leave through separate graph
+                // collectives. Neither the CPU ticket nor its return is local math.
+                const auto &m = *frontiers.mapped;
+                for (const auto *ref : {&m.fragments, &m.shared, &m.reduction, &m.combine})
+                    composer.requireMember(*ref, "DeepSeek-V4 mapped FFN");
+                out.terminal = m.fragments;
+                out.shard = originalCUDAMappedShardSource(*graph.getNode(m.fragments.name())->stage);
+                out.mappedReduction = dynamic_cast<const MoECanonicalRouteReduceStage *>(graph.getNode(m.reduction.name())->stage.get());
+                const auto *combine = dynamic_cast<const ResidualAddStage *>(graph.getNode(m.combine.name())->stage.get());
+                if (!out.shard || !out.mappedReduction || !combine || out.mappedReduction->device() != device ||
+                    combine->device() != device || !graph.hasDependency(frontiers.ffnSum.name(), m.shared.name()) ||
+                    !graph.hasDependency(m.combine.name(), frontiers.ffnSum.name()) ||
+                    !graph.hasDependency(frontiers.ffnWrite.name(), m.combine.name()))
+                    throw std::invalid_argument("DeepSeek-V4 mapped FFN lost its external reduction or shared branch");
+                const auto &r = out.mappedReduction->params();
+                const auto &source = out.shard->declaration();
+                const auto &add = combine->declaration();
+                if (!r.node_local_route_exchange || r.node_local_route_ownership != MoENodeLocalRouteOwnership::ContinuationCohort ||
+                    r.canonical_route_layout != MoECanonicalRoutePublicationLayout::DenseOriginalRouteSlots ||
+                    r.canonical_route_contributions != source.route_partials.tensor || !r.canonical_route_contributions ||
+                    r.canonical_route_contributions_buffer_id != source.route_partials.id || r.seq_len != source.rows ||
+                    r.top_k != source.top_k || r.output != add.residual || add.input != out.ffnSum->params().tensor ||
+                    add.output != std::get<Prim::HCWrite>(ffn->getParams().operation).block.tensor)
+                    throw std::invalid_argument("DeepSeek-V4 mapped FFN must reduce the original unweighted cohort slots");
+            }
+            else
+            {
+                out.terminal = composer.ref(ffn_inputs.front().producer);
+                out.shard = originalCUDAUngatedShardSource(*graph.getNode(out.terminal.name())->stage);
+            }
             if (!out.shard)
                 throw std::invalid_argument("DeepSeek-V4 F-shard sum lost its original ungated local source");
         }
@@ -175,6 +206,8 @@ namespace llaminar2::deepseek4
                 {frontiers.grouped, frontiers.projection, frontiers.projectionSum, frontiers.attentionWrite});
         std::unordered_set<std::string> visited{frontiers.attentionWrite.name(), out.terminal.name()};
         std::vector<std::string> wave{out.terminal.name()};
+        if (frontiers.mapped && visited.insert(frontiers.mapped->shared.name()).second)
+            wave.push_back(frontiers.mapped->shared.name());
         for (std::size_t n = 0; n < wave.size(); ++n)
             for (const auto &edge : graph.dependencyEdges(wave[n]))
                 if (visited.insert(edge.producer).second) wave.push_back(edge.producer);
@@ -188,7 +221,7 @@ namespace llaminar2::deepseek4
         }
         const auto &order = graph.getExecutionOrder();
         GraphNodeRef dispatch, acquire, cut;
-        bool shard_compute = false;
+        bool shard_compute = out.mappedReduction != nullptr;
         for (const auto &name : order)
         {
             if (!visited.contains(name)) continue;
@@ -202,7 +235,9 @@ namespace llaminar2::deepseek4
             {
                 if (cut || n->heterogeneous_ticket_unit_contract->disposition != GraphHeterogeneousTicketUnitDisposition::BeforeManualBoundary)
                     throw std::invalid_argument("DeepSeek-V4 native post has incompatible original CPU service cuts");
-                cut = ref;
+                if (out.mappedReduction && ref != out.terminal)
+                    throw std::invalid_argument("DeepSeek-V4 mapped compute may retain only its original terminal cutpoint");
+                if (!out.mappedReduction) cut = ref;
             }
             if (ref == frontiers.grouped || ref == frontiers.projection || ref == frontiers.attentionWrite || ref == out.terminal)
                 continue;

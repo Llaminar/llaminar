@@ -3012,8 +3012,9 @@ __device__ void detail::publishResidentDecodeRoutePlanLanes(const ResidentDecode
     if (!routes.ids || !routes.weights || !runtime_route_assignment_ledger_ok(runtime, routes.topK) ||
         (routes.ownership != RoutedExpertRowExecutionPolicy::FullyReplicatedLocal &&
          routes.ownership != RoutedExpertRowExecutionPolicy::ParticipantAssigned && !sharded) ||
-        (sharded && (routes.peer != ResidentDecodePeer::DeviceOnly || routes.publishHistogram)) ||
-        (routes.peer != ResidentDecodePeer::DeviceOnly && routes.peer != ResidentDecodePeer::ColocatedCPU)) __trap();
+        (sharded && (routes.peer == ResidentDecodePeer::ColocatedCPU || routes.publishHistogram)) ||
+        (routes.peer != ResidentDecodePeer::DeviceOnly && routes.peer != ResidentDecodePeer::ColocatedCPU &&
+            !(sharded && routes.peer == ResidentDecodePeer::MappedShard))) __trap();
     const auto &bank = runtime_placement_banks(runtime)[index];
     const auto value = routes.ids[slot];
     if (!(value >= 0.f && value < static_cast<float>(routes.experts))) __trap();
@@ -3024,13 +3025,14 @@ __device__ void detail::publishResidentDecodeRoutePlanLanes(const ResidentDecode
     if (sharded)
     {
         const auto row = runtime_intermediate_shard_row(runtime, bank, id);
-        if (row.disposition != MoEIntermediateShardRowDisposition::Local) __trap();
+        if (row.disposition != MoEIntermediateShardRowDisposition::Local &&
+            !(routes.peer == ResidentDecodePeer::MappedShard && row.disposition == MoEIntermediateShardRowDisposition::Remote)) __trap();
         assigned = row.participant;
     }
     else assigned = routes.ownership == RoutedExpertRowExecutionPolicy::FullyReplicatedLocal
         ? participant : runtime_expert_owner(bank, id);
     const bool local = assigned == participant;
-    if ((!local && (routes.peer != ResidentDecodePeer::ColocatedCPU || assigned != -1)) ||
+    if ((!local && (routes.peer == ResidentDecodePeer::DeviceOnly || assigned != -1)) ||
         (routes.ownership == RoutedExpertRowExecutionPolicy::ParticipantAssigned &&
          runtime_multi_resident_expert_count(bank) != 0u)) __trap();
     if (local)
@@ -3113,7 +3115,7 @@ __device__ void detail::resetResidentOwnerCountsLanes(const ResidentOwnerGroupin
     if (!runtime || !rows || !a.ids || !a.weights || !a.originalToGrouped || !a.gate || !a.up || !a.down ||
         a.experts <= 0 || a.experts > kDeviceMoEMaxExperts || a.topK <= 0 || a.topK > kMaxTopK ||
         runtime->participant_id >= kDeviceMoEMaxParticipants ||
-        runtime->intermediate_shard.enabled() != (a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard) ||
+        runtime->intermediate_shard.enabled() != residentShard(a.ownership) ||
         rows > static_cast<unsigned>(INT32_MAX) / static_cast<unsigned>(a.topK) ||
         rows > runtime->prefill_route_capacity / static_cast<unsigned>(a.topK) ||
         !runtime->route_expert_ids || !runtime->route_weights || !runtime->route_participant_ids ||
@@ -3139,7 +3141,7 @@ __device__ void detail::countResidentOwnerRoutesLanes(const ResidentOwnerGroupin
     const auto execution = runtime_execution_bank(runtime);
     if (execution > 1u) __trap();
     const auto &bank = runtime_placement_banks(runtime)[execution];
-    const bool sharded = a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard;
+    const bool sharded = residentShard(a.ownership);
     const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
     const auto stride = gridDim.x * blockDim.x;
     const auto lane = threadIdx.x & 31u;
@@ -3179,7 +3181,8 @@ __device__ void detail::countResidentOwnerRoutesLanes(const ResidentOwnerGroupin
             // A CPU expert's original descriptor has no owner in the homogeneous
             // CUDA domain. Its complete cross-domain owner is the epoch-bound
             // outbound ticket, not an invented GPU participant.
-            if (owner < -1 || (owner == -1 && a.ownership != ResidentWholeExpertOwnership::AcquiredRuntimeOwnerWithHostedMembers) ||
+            if (owner < -1 || (owner == -1 && a.ownership != ResidentWholeExpertOwnership::AcquiredRuntimeOwnerWithHostedMembers &&
+                    a.ownership != ResidentWholeExpertOwnership::MappedIntermediateShard) ||
                 (owner >= 0 && static_cast<unsigned>(owner) >= runtime->participant_count)) __trap();
             const bool local = owner == participant;
             if (local && !prefill_static_local_runtime_ready(runtime, e, a.experts, projections)) __trap();
@@ -3213,7 +3216,7 @@ __device__ __forceinline__ void publishCountedResidentDescriptors(const Resident
     const DeviceMoEPlacementBankView &bank, unsigned expert, unsigned localBit)
 {
     const auto &desc = bank.experts[expert];
-    const bool sharded = a.ownership == ResidentWholeExpertOwnership::LocalIntermediateShard;
+    const bool sharded = residentShard(a.ownership);
     const auto projections = sharded ? DeviceMoEProjectionSet::IntermediateShard : DeviceMoEProjectionSet::CompleteExpert;
     // F-shard membership was authenticated by the original closed-family
     // selector. Unlike a complete-expert replica, it has no resident bit.

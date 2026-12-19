@@ -63,6 +63,7 @@
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #endif
 #include "../../execution/compute_stages/ComputeStageFactory.h"
+#include "../../execution/compute_stages/stages/MoEIntermediateShardPipeline.h"
 #include "../../execution/local_execution/graph/GraphResolver.h"
 #include "../../execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "../../memory/BufferArena.h"
@@ -1373,9 +1374,16 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
         if (declaration && input.execution_phase != ForwardExecutionPhase::Prefill) return;
         const auto prefix = "layer" + std::to_string(layer.layer) + "_";
         const GraphComposer composer(graph);
-        const deepseek4::PostAttentionFrontier frontiers{
+        const bool mapped = config_.moe.routed_expert_plan &&
+            deepseek4::MappedShardDomain::bind(*config_.moe.routed_expert_plan).has_value();
+        deepseek4::PostAttentionFrontier frontiers{
             .attentionWrite = composer.ref(layer.attention_terminal), .ffnWrite = composer.ref(layer.ffn_terminal),
-            .projectionSum = composer.ref(prefix + "wo_b_sum"), .ffnSum = composer.ref(prefix + "local_ffn/ffn_sum")};
+            .projectionSum = composer.ref(prefix + "wo_b_sum"),
+            .ffnSum = composer.ref(prefix + (mapped ? "shared_expert_allreduce" : "local_ffn/ffn_sum"))};
+        if (mapped)
+            frontiers.mapped = deepseek4::PostAttentionFrontier::Mapped{
+                composer.ref(prefix + "mapped_routed/local_fragment_compute"), composer.ref(prefix + "shared_expert_ffn"),
+                composer.ref(prefix + "moe_overlay_continuation_routes_ordered_reduce"), composer.ref(prefix + "moe_combine")};
         if (declaration)
         {
             deepseek4::declareCountedRoundedPostWorkspace(graph, input, frontiers, countedRoutedArithmetic());
@@ -1412,6 +1420,10 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
         deepseek4::lowerPackedPostAttention(graph, prefill ? deepseek4::AttentionIngressRows{*prefill}
                                                          : deepseek4::AttentionIngressRows{*decode},
             frontiers, deepseek4::PostAttentionBoundary::LocalIntermediateShard);
+        // Validate and contract the original raw fragment producer first. The
+        // authority alone imports mapped returns; peers retain their publication.
+        if (mapped && ownsHeterogeneousTicketBoundary(graph.nativeCaptureEnvelope()))
+            lowerCUDATicketCohortReturn(graph, prefix);
         return;
     }
     const bool hosted = hostedDispatchTopologyForForward(layer.device).has_value();

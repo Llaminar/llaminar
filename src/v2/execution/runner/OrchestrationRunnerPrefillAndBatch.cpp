@@ -4,6 +4,8 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "models/ModelCapabilities.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
@@ -163,7 +165,9 @@ namespace llaminar2
             // not 384+384. This changes neither row authority nor KV extent.
             auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
                 buckets, runner_->get_position(), token_count,
-                plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline()
+                (plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline()) ||
+                (model_ctx_ && model_ctx_->architecture() == kDeepSeekV4Architecture &&
+                 deepseek4::requiresExactMappedWidths(config_.moe_routed_expert_plan.get()))
                     ? PrefillChunkWidthPolicy::ExactRetained : PrefillChunkWidthPolicy::RetainedPadding);
             // Model-declared atomic spans (image blocks) of this request.
             policy.atomic_spans = prompt_atomic_spans_;

@@ -98,8 +98,9 @@ protected:
      * @param packedFormat Original deterministic packed fixture format name.
      * @param intermediate Actual expert width, selecting the original narrow or split-K Down equation.
      * @param allFloatingRoles Also exercise all original packed/floating shared and routed combinations.
+     * @param topK Original router slots per row; the roster always holds one more expert.
      */
-    void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles);
+    void replayPackedDecodePost(const char *packedFormat, int intermediate, bool allFloatingRoles, int topK = 2);
 
     /** @brief Prepared MXFP4 routed shape, including adjacent generic geometries. */
     /** @brief Routed MXFP4 replay shape; edgeExponents forces E8M0 bytes outside the exact power-of-two fold domain. */

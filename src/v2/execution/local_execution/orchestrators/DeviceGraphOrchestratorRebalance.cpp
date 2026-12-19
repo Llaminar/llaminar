@@ -3,6 +3,7 @@
  * @brief DeviceGraphOrchestrator method shard (13852..17630).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/CoreAttentionActivationLayout.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
@@ -531,7 +532,9 @@ namespace llaminar2
     std::optional<std::size_t> DeviceGraphOrchestrator::retainedExactPrefillCacheEntries() const
     {
         const auto placement = graph_builder_ ? graph_builder_->config().ngram_table_placement : nullptr;
-        if (!placement || !placement->fixedHeadPipeline() || !serving_graph_family_plan_)
+        const bool mapped = graph_builder_ && graph_builder_->config().deepseek_v4 &&
+            deepseek4::requiresExactMappedWidths(graph_builder_->config().moe.routed_expert_plan.get());
+        if ((!mapped && (!placement || !placement->fixedHeadPipeline())) || !serving_graph_family_plan_)
             return std::nullopt;
         return serving_graph_family_plan_->prefill_bucket_rows.size() + kExpertOverlayPrefillGraphIdentityReserve;
     }

@@ -1921,9 +1921,11 @@ verifiers, use the original 68-byte MXFP4 keys.
 Graph capture and prefix identities distinguish the arithmetic families.
 See [prefill measurements](docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md)
 and [accuracy limits](docs/v2/projects/2026-12/DEEPSEEK_V4_ACCURACY.md).
-The Dec 18 build measured 3.897 s median cold 32K engine prefill on two H100
-NVLs with both row limits at 12,288. It missed all three blinded vLLM answer
-thresholds. Sequential 32K prefill medians remained above four seconds.
+On two H100 NVLs, median cold 32K engine prefill measured 2.004 s with both
+row limits at 16,384 and 256-token prefix blocks. The 1,152-answer panel met
+the predeclared non-inferiority margin against vLLM. Neither result transfers
+to the [mixed CUDA TP and CPU expert configuration](docs/v2/projects/2026-12/DEEPSEEK_V4.md).
+Both configurations use ordinary decode; DeepSeek-V4 speculative serving is not admitted.
 
 Production GPU inference uses retained captured graphs, including compatible
 NCCL/RCCL collectives. Request reset publishes new execution state without

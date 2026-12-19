@@ -92,7 +92,11 @@ namespace llaminar2::deepseek4::cuda
     };
 
     /** @brief The original local GPU ownership, independent of graph transport. */
-    enum class NativePrefillLocalOwnership : std::uint8_t { CompleteReplica, AcquiredRuntimeOwner, LocalIntermediateShard };
+    enum class NativePrefillLocalOwnership : std::uint8_t
+    {
+        CompleteReplica, AcquiredRuntimeOwner, LocalIntermediateShard,
+        MappedIntermediateShard, ///< Raw F partials in original route slots, weighted only by the cohort reducer.
+    };
 
     /** @brief Device-only execution of this local expert region. */
     struct DeviceOnlyPostAttention final

@@ -21,7 +21,13 @@ namespace llaminar2::deepseek4
     {
         GraphNodeRef grouped, projection, attentionWrite, ffnWrite;
         GraphNodeRef projectionSum; ///< Explicit rank-local FP32 sum; never contracted into a compute stage.
-        GraphNodeRef ffnSum; ///< Present only for the distributed local-F cut, where HC write consumes this sum.
+        GraphNodeRef ffnSum; ///< Dense TP: local FFN sum or the mapped shared-partial sum.
+        /** @brief Original external reduction edges. None of these collectives enter local compute. */
+        struct Mapped
+        {
+            GraphNodeRef fragments, shared, reduction, combine;
+        };
+        std::optional<Mapped> mapped;
     };
 
     /** @brief One manifested layer's observation in the original PMA-backed target arena. */

@@ -11,7 +11,15 @@ Arithmetic members are described in [`DEEPSEEK_V4_PREFILL.md`](DEEPSEEK_V4_PREFI
 - **Paired frozen-history panel:** Dec 17 and 18 automatic families passed 94/94 against `14befeff9`.
   Each reproduced the control's logits with one CUDA and one hosted CPU participant, including reset.
   This is static assignment, not two CPUs plus two GPUs or dynamic migration.
-- **Answer quality:** neither family matched the better vLLM pass.
+- **Dec 19 CUDA TP2:** Release core `c00ec1f2bbb3…` reproduced all 1,152 unstripped responses
+  of the selected build on uncached 32K prompts (SHA-256 `60277c52e14e…`). No regrading. Greedy,
+  thinking off, seed 42, limit 64, EOS stop. Exact answers: 469 vs vLLM 475/467/477. The paired
+  difference vs the three-pass mean was −0.347 pp; one-sided 95% lower bound −1.389 pp, above the
+  predeclared −2 pp margin (40,000 question resamples, seed 20261218). This is non-inferiority on
+  this panel, not superiority. The Dec 18 control failed the same margin (460, lower bound −2.141 pp).
+- **Mixed CUDA TP2 + two CPU shards:** a separate coordinated observer using the same Release core
+  and static placement matched the prior mixed build on 10 short and 9 long full-vocabulary FP32 rows,
+  byte-for-byte including reset. This does not transfer the TP2 answer result to mixed service.
 
 ## Frozen-history paired panel
 
@@ -187,12 +195,8 @@ graders.
 
 ## Reference-pack exposure
 
-`release_accuracy_panels.reference_implementation` hashes every `python/**/*.py` file and other inputs into the
-key of every release reference pack. This branch changes `python/reference/deepseek4.py`,
-`deepseek4_dspark.py`, `deepseek4_vision.py`, `loaders/dequantize.py` and `loaders/gguf_parser.py`, so every
-Qwen3.8 and QFN reference pack key changes when it merges and those packs regenerate at the next panel run
-(estimated at most one hour per model on 32 physical cores). As of 2026-12-06 no release reference key had been
-published and the PCAI host held no pack; the certification runner's persistent cache was not checked.
+`release_accuracy_panels.reference_implementation` hashes every `python/**/*.py` file. Changes to
+DeepSeek-V4 reference code therefore invalidate Qwen3.8 and QFN reference pack keys too.
 
 ## Host-local evidence
 

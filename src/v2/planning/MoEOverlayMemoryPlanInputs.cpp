@@ -19,6 +19,7 @@
 #include "utils/DebugEnv.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "models/qwen/LayerGraphIdentity.h"
 #include "config/BackendSelector.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
@@ -539,7 +540,9 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
         throw std::invalid_argument("ExpertOverlay memory graph family differs from retained MTP/request capacity");
     if (request.prefill.bucket_rows.empty())
         throw std::invalid_argument("ExpertOverlay memory inputs require an explicit prefill graph bucket inventory");
-    if (!request.prefill.exact_fixed_pipeline_widths &&
+    const bool exact_widths = request.prefill.exact_fixed_pipeline_widths ||
+        (request.model.deepseek_v4 && deepseek4::requiresExactMappedWidths(overlay));
+    if (!exact_widths &&
         request.prefill.maximum_cached_buckets <= static_cast<int>(kExpertOverlayPrefillGraphIdentityReserve))
         throw std::invalid_argument("ExpertOverlay prefill graph cache cannot retain its runtime identities and one bucket");
 
@@ -547,11 +550,11 @@ MoEOverlayMemoryPlanInputs buildMoEOverlayMemoryPlanInputs(
         resident_prefill_rows, plan.runtime.moe_routed_prefill.overlay_segment_rows);
     const std::vector<int> configured_buckets(
         request.prefill.bucket_rows.begin(), request.prefill.bucket_rows.end());
-    const auto retained_buckets = request.prefill.exact_fixed_pipeline_widths
+    const auto retained_buckets = exact_widths
         ? exactPrefillGraphWidths(segment_rows)
         : retainedRawPrefillGraphBucketLadder(configured_buckets, segment_rows, request.prefill.minimum_sequence_rows,
             static_cast<std::size_t>(request.prefill.maximum_cached_buckets) - kExpertOverlayPrefillGraphIdentityReserve);
-    if (request.prefill.exact_fixed_pipeline_widths)
+    if (exact_widths)
         (void)exactPrefillGraphCacheEntries(segment_rows, request.prefill.maximum_cached_buckets_explicit
             ? std::optional{request.prefill.maximum_cached_buckets} : std::nullopt);
     if (retained_buckets.empty())

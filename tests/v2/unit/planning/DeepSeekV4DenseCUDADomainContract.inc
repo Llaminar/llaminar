@@ -7,7 +7,12 @@
  * fixture does not establish a fixed-width cohort requirement.
  */
 #include "models/deepseek4/DeepSeekV4DenseCUDADomain.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
+#include "execution/compute_stages/stages/deepseek4/DeepSeekV4PostRouterLineage.h"
+#include "execution/local_execution/engine/PrefillBucketUtils.h"
+#include "memory/CPUSerialExpertStorageLayout.h"
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4RouterDeclaration.h"
 #include "../models/deepseek4/DeepSeekV4MetadataFixture.h"
 
@@ -87,6 +92,88 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDADomainRejectsForeignPhysicalAndExpert
     check([](auto &domain) { domain.routed_compute_policy = RoutedExpertComputePolicy::Replicated; });
     check([](auto &domain) { domain.routed_compute_policy = RoutedExpertComputePolicy::GateUpOwnedDownColumns; });
     check([](auto &domain) { domain.weights = {1.f, 2.f, 1.f}; });
+}
+
+/** @test CPU service has its own sharded packet; it never becomes a dense member or a colocated ticket. */
+TEST(DeepSeekV4TopologyAdmission, MappedShardServiceRetainsBothOriginalDomains)
+{
+    const auto model = deepSeekV4Metadata();
+    const auto &geometry = *model.memoryProfile().deepseek_v4;
+    auto plan = denseDeepSeekPlacement(2);
+    EXPECT_FALSE(deepseek4::requiresExactMappedWidths(nullptr));
+    EXPECT_FALSE(deepseek4::requiresExactMappedWidths(&plan));
+    plan.topology = RoutedExpertPlacementTopology::TieredOverlay;
+    plan.authority_execution = MoEOverlayAuthorityExecutionKind::HostResident;
+    plan.routed_tiers.emplace_back().domain = "capacity";
+    auto &service = plan.domains.emplace_back();
+    service.name = "capacity";
+    service.scope = ExecutionDomainScope::NODE_LOCAL;
+    service.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+    service.participants = {GlobalDeviceAddress::cpu(7, "node"), GlobalDeviceAddress::cpu(8, "node")};
+    service.world_ranks = {3, 4};
+    std::swap(plan.domains.front(), plan.domains.back());
+    const auto bound = deepseek4::DenseCUDADomain::bind(plan, geometry);
+    EXPECT_EQ(&bound.domain(), &plan.domains.back());
+    EXPECT_EQ(bound.mappedService(), &plan.domains.front());
+    ASSERT_TRUE(deepseek4::requiresExactMappedWidths(&plan));
+    // Never exchange stale original route slots from an earlier large call.
+    for (const int width : {63, 512, 4096})
+    {
+        const auto family = exactPrefillGraphWidths(width);
+        for (const int rows : {32768, 0, 1, 257, 3, 4095, 65, 4097, 17})
+        {
+            auto policy = PrefillChunkSchedulerPolicy::forRetainedBucketFamily(
+                family, 15, rows, PrefillChunkWidthPolicy::ExactRetained);
+            const auto schedule = planPrefillChunkSchedule(policy);
+            ASSERT_TRUE(schedule.ok) << schedule.error;
+            EXPECT_FALSE(devicePrefillCursorScheduleMismatch(schedule, policy));
+            int cursor = 15;
+            for (const auto &chunk : schedule.chunks)
+            {
+                EXPECT_EQ(chunk.token_offset, cursor);
+                EXPECT_EQ(chunk.real_count, chunk.bucket_seq_len);
+                cursor += chunk.real_count;
+            }
+            EXPECT_EQ(cursor, rows + 15);
+            policy.bucket_sizes.erase(policy.bucket_sizes.begin());
+            EXPECT_FALSE(planPrefillChunkSchedule(policy).ok);
+        }
+    }
+    const auto ordinary = deepseek4::OrdinaryResidentRequest::from(1, MTPRuntimeConfig{});
+    ASSERT_TRUE(ordinary);
+    for (int rank : {3, 4})
+        EXPECT_FALSE(ordinary->hostedTopology(plan, rank, 5, MoEExpertTransferMode::SparseTokenRows));
+    EXPECT_THROW((void)ordinary->hostedTopology(plan, 3, 4, MoEExpertTransferMode::SparseTokenRows), std::invalid_argument);
+    EXPECT_THROW((void)ordinary->hostedTopology(plan, 3, 5, MoEExpertTransferMode::DenseFullSequence), std::invalid_argument);
+    const auto reject = [&](auto mutate) {
+        auto invalid = plan;
+        mutate(invalid.domains.front());
+        EXPECT_THROW((void)deepseek4::DenseCUDADomain::bind(invalid, geometry), std::invalid_argument);
+    };
+    reject([](auto &cpu) { cpu.participants.pop_back(); cpu.world_ranks.pop_back(); });
+    reject([](auto &cpu) { cpu.participants.back() = cpu.participants.front(); });
+    reject([](auto &cpu) { cpu.participants.back() = GlobalDeviceAddress::cpu(8, "foreign"); });
+    reject([](auto &cpu) { cpu.world_ranks.back() = -1; });
+    reject([](auto &cpu) { cpu.scope = ExecutionDomainScope::RANK_LOCAL; });
+    reject([](auto &cpu) { cpu.routed_compute_policy = RoutedExpertComputePolicy::Apportioned; });
+}
+
+/** @test The original CPU serial envelope must authenticate every published tail, including an odd common maximum. */
+TEST(DeepSeekV4TopologyAdmission, MappedCPUEnvelopeOwnsExactRetainedWidths)
+{
+    const auto inventory = exactPrefillGraphWidths(4096);
+    for (const auto family : {CPUSerialExpertFamilyPolicy::PublishedSchedule, CPUSerialExpertFamilyPolicy::LocalPowerOfTwo})
+    {
+        const CPUSerialExpertStorageEnvelope cpu(DeviceId::cpu(), 4096, 1, 4096, 6, inventory, 1,
+            inventory.size(), true, family, 1024, 256);
+        for (const int width : {4096, 4095, 65, 17, 3, 1})
+        {
+            auto retained = exactPrefillGraphWidths(width);
+            EXPECT_LE(cpu.project(width, 1, retained)->physicalBytes(), cpu.admitted()->physicalBytes());
+            retained.erase(retained.begin());
+            EXPECT_THROW((void)cpu.project(width, 1, retained), std::invalid_argument);
+        }
+    }
 }
 
 /** @test The production capability gate accepts native full-depth TP with FP32 collectives, with or without --mmproj. */
@@ -201,6 +288,53 @@ TEST(DeepSeekV4TopologyAdmission, DenseCUDARankPlanSealsImagePublicationOnlyFrom
         EXPECT_THROW((void)ResolvedRankOrchestration::resolve(parse(arguments), text, cluster, builder, 0),
                      std::invalid_argument);
     }
+}
+
+/** @test A 307-row request ends in a counted M1 publication, not a serial decode or verifier replay. */
+TEST(DeepSeekV4TopologyAdmission, MappedPostRouterRequiresOriginalPhaseAndRowMode)
+{
+    using Phase = MoEOverlayServicePhaseHint;
+    using Mode = MoEIntermediateShardRowMode;
+    using deepseek4::matchesMappedPostRouter;
+    MoEIntermediateShardPipelineParams shard{};
+    MoERoutingStage::Params router{};
+    for (const int width : {256, 32, 16, 2, 1})
+    {
+        SCOPED_TRACE(width);
+        router.seq_len = shard.rows = width;
+        shard.phase = Phase::Prefill;
+        shard.row_mode = Mode::Grouped;
+        router.force_grouped_verifier_prefill_for_decode = width == 1;
+        ASSERT_TRUE(matchesMappedPostRouter(Phase::Prefill, width, shard, router));
+        EXPECT_FALSE(matchesMappedPostRouter(Phase::Decode, width, shard, router));
+        router.force_decode_equivalent_verifier_prefill = true;
+        EXPECT_FALSE(matchesMappedPostRouter(Phase::Prefill, width, shard, router));
+        router.force_decode_equivalent_verifier_prefill = false;
+        router.force_grouped_verifier_prefill_for_decode = width != 1;
+        EXPECT_FALSE(matchesMappedPostRouter(Phase::Prefill, width, shard, router));
+        shard.row_mode = Mode::Decode;
+        EXPECT_FALSE(matchesMappedPostRouter(Phase::Prefill, width, shard, router));
+    }
+    router.seq_len = shard.rows = 1;
+    router.force_grouped_verifier_prefill_for_decode = false;
+    shard.row_mode = Mode::Decode;
+    shard.phase = Phase::Decode;
+    ASSERT_TRUE(matchesMappedPostRouter(Phase::Decode, 1, shard, router));
+    EXPECT_FALSE(matchesMappedPostRouter(Phase::Prefill, 1, shard, router));
+    router.force_grouped_verifier_prefill_for_decode = true;
+    EXPECT_FALSE(matchesMappedPostRouter(Phase::Decode, 1, shard, router));
+    router.force_grouped_verifier_prefill_for_decode = false;
+    shard.row_mode = Mode::Grouped;
+    EXPECT_FALSE(matchesMappedPostRouter(Phase::Decode, 1, shard, router));
+    shard.phase = Phase::GroupedVerifier;
+    EXPECT_FALSE(matchesMappedPostRouter(Phase::GroupedVerifier, 1, shard, router));
+    shard.phase = Phase::Prefill;
+    router.force_grouped_verifier_prefill_for_decode = true;
+    shard.rows = 2;
+    EXPECT_FALSE(matchesMappedPostRouter(Phase::Prefill, 1, shard, router));
+    shard.rows = 1;
+    router.seq_len = 2;
+    EXPECT_FALSE(matchesMappedPostRouter(Phase::Prefill, 1, shard, router));
 }
 
 /** @test F-fragment and complete-expert routers bind the very same original score/hash policy. */

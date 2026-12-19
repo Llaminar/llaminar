@@ -20,6 +20,7 @@
 #ifdef HAVE_CUDA
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.h"
 #include "DeepSeekV4PostAttentionCut.h"
+#include "DeepSeekV4PostRouterLineage.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
 #include "DeepSeekV4ResidentPostWorkspace.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -620,7 +621,7 @@ namespace
               read_(std::get<Primitive::HCRead>(cut.ffnRead->getParams().operation)),
               terminal_(std::get<Primitive::HCWrite>(cut.ffnWrite->getParams().operation)),
               mix_(originalPlainPostProjection(cut.mix->getParams(), extent())),
-              router_(cut.router->declaration()), shard_(cut.shard),
+              router_(cut.router->declaration()), shard_(cut.shard), mapped_(cut.mappedReduction != nullptr),
               expert_(cut.routed ? cut.routed->declaration() : MoEExpertComputeStage::Params{}),
               decodeRoutedFormat_((prefill() || verifier()) ? std::nullopt : std::optional{shard_ ? shard_->weightFormat() : originalPostRoutedFormat(expert_)}),
               shared_(cut.shared ? std::optional{cut.shared->declaration()} : std::nullopt),
@@ -640,9 +641,17 @@ namespace
                 router_.device_id == device && router_.input == read_.output.tensor && router_.seq_len == e.rows &&
                 router_.active_row_count_device == e.liveRows && router_.d_model == read_.hidden,
                 "DeepSeek-V4 hosted post lost the original HC/router tensor and live-row lineage");
+            const bool groupedVerifier = verifier() && e.rows > 1;
+            if (mapped_)
+                requirePost(shard_ && !verifier() && matchesMappedPostRouter(
+                    prefill() ? MoEOverlayServicePhaseHint::Prefill : MoEOverlayServicePhaseHint::Decode,
+                    e.rows, shard_->declaration(), router_),
+                    "DeepSeek-V4 mapped post requires the original phase, row mode and grouped router publication");
+            else
+                requirePost(router_.force_decode_equivalent_verifier_prefill == groupedVerifier &&
+                    router_.force_grouped_verifier_prefill_for_decode == groupedVerifier,
+                    "DeepSeek-V4 local post requires the original verifier router mode");
             requirePost(router_.scoring_function == MoERouterScoringPolicy::Function::SqrtSoftplus && router_.norm_topk_prob &&
-                router_.force_decode_equivalent_verifier_prefill == (verifier() && e.rows > 1) &&
-                router_.force_grouped_verifier_prefill_for_decode == (verifier() && e.rows > 1) &&
                 !router_.device_rebalance_route_apply && !router_.owned_rows,
                 "DeepSeek-V4 hosted post requires the original ordinary sqrt-softplus router");
             // Static hosted serving also publishes a complete placement bank:
@@ -671,12 +680,16 @@ namespace
                 requirePost(originalRows && !hosted_ &&
                     p.hidden.tensor == router_.input && p.routing_indices.tensor == router_.output_indices &&
                     p.routing_weights.tensor == router_.output_weights && p.runtime == router_.moe_runtime_table &&
-                    p.rows == e.rows && p.top_k == router_.top_k && p.ungated_shared_fold &&
-                    p.ungated_shared_fold->combined.tensor == terminal_.block.tensor &&
+                    p.rows == e.rows && p.top_k == router_.top_k &&
+                    (mapped_ ? (!p.ungated_shared_fold && shared_ && p.route_partials.tensor &&
+                        cut.mappedReduction->params().route_participant_id == attn.sideband_device_index &&
+                        (!prefill() || !prefill()->bf16Trunk)) :
+                        (p.ungated_shared_fold && p.ungated_shared_fold->combined.tensor == terminal_.block.tensor)) &&
                     attn.tp_ctx == ffn.tp_ctx && attn.sideband_device_index == ffn.sideband_device_index &&
                     originalSum(attn, attention_.block, prefill() && prefill()->bf16AttentionBlock
                         ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor) &&
-                    originalSum(ffn, terminal_.block, prefill() && prefill()->bf16Trunk && !prefill()->terminalTrunk
+                    originalSum(ffn, mapped_ ? Qwen4ExpFloatBinding{*shared_->output, shared_->output_buffer_id} : terminal_.block,
+                        prefill() && prefill()->bf16Trunk && !prefill()->terminalTrunk
                         ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor),
                     "DeepSeek-V4 resident F shard requires both original counted sum payloads");
             }
@@ -714,7 +727,8 @@ namespace
                     shared_->force_grouped_verifier_prefill_for_decode == (verifier() && e.rows > 1),
                     "DeepSeek-V4 post requires the original shared expert and publication scope");
                 if (shard_)
-                    requirePost(shard_->declaration().ungated_shared_fold->shared.tensor == shared_->output,
+                    requirePost(mapped_ ? cut.ffnSum->params().tensor == shared_->output :
+                            shard_->declaration().ungated_shared_fold->shared.tensor == shared_->output,
                         "DeepSeek-V4 resident F shard lost its original shared partial");
                 else
                 {
@@ -785,7 +799,7 @@ namespace
             if (shard_)
             {
                 const auto &route = shard_->declaration().route_partials;
-                if (route.tensor)
+                if (route.tensor && !mapped_)
                     std::erase_if(contract_.outputs, [&](const auto &output) { return output.id == route.id; });
             }
             else if (prefill() || verifier()) preparation_ = std::make_unique<MoEExpertComputeStage>(expert_);
@@ -823,7 +837,12 @@ namespace
             append("ffn_normalized", read_.output, read_.hidden);
             append("ffn_route_ids", {*router_.output_indices, router_.output_indices_buffer_id}, router_.top_k);
             append("ffn_route_weights", {*router_.output_weights, router_.output_weights_buffer_id}, router_.top_k);
-            append(shard_ ? "ffn_local_partial" : "ffn_output", terminal_.block, terminal_.hidden);
+            if (mapped_)
+            {
+                append("ffn_raw_fragments", mappedSlots(), static_cast<std::size_t>(router_.top_k) * read_.hidden);
+                append("ffn_shared_partial", {*shared_->output, shared_->output_buffer_id}, read_.hidden);
+            }
+            else append(shard_ ? "ffn_local_partial" : "ffn_output", terminal_.block, terminal_.hidden);
             if (!shard_) append("output", terminal_.output, static_cast<std::size_t>(terminal_.hc) * terminal_.hidden);
             return out;
         }
@@ -915,6 +934,7 @@ namespace
             if (program_) verify(recordingStream_);
             std::uint64_t h = 14695981039346656037ull;
             for (const auto sig : signatures_) h = (h ^ sig) * 1099511628211ull;
+            if (mapped_) h = (h ^ 0x4d41505045444631ull) * 1099511628211ull; // MAPPEDF1: canonical raw fragments
             for (const void *ptr : {static_cast<const void *>(router_.input), static_cast<const void *>(extent().liveRows),
                 static_cast<const void *>(routedRuntime()),
                 hosted_ ? static_cast<const void *>(hosted_->dispatch.ticket_storage.get()) : nullptr,
@@ -996,6 +1016,11 @@ namespace
         }
 
         /** @return The original ordered routed result; never the canonical route scratch. */
+        Qwen4ExpFloatBinding mappedSlots() const
+        {
+            const auto &slots = shard_->declaration().route_partials;
+            return {dynamic_cast<TensorBase &>(*slots.tensor), slots.id};
+        }
         TensorBase *routedTensor() const noexcept
         {
             if (shard_) return dynamic_cast<TensorBase *>(shard_->declaration().output.tensor);
@@ -1135,6 +1160,7 @@ namespace
         PreparedPostProjection mix_;
         const MoERoutingStage::Params router_;
         const std::shared_ptr<ICUDAMoEResidentShardSource> shard_;
+        const bool mapped_; ///< External shared sum and route-slot fold, never a local combined publication.
         const MoEExpertComputeStage::Params expert_;
         const std::optional<DeviceMoEWeightFormat> decodeRoutedFormat_; ///< Original immutable compute format, not a live residency mirror.
         const std::optional<SharedExpertFFNStage::Params> shared_;
@@ -1210,15 +1236,20 @@ namespace
             .logits = scratch<float>(MoEWorkspaceBuffers::ROUTE_LOGITS, m * router_.num_experts),
             .ids = {f32({*router_.output_indices, router_.output_indices_buffer_id}, routeCells, true), routeCells},
             .weights = {f32({*router_.output_weights, router_.output_weights_buffer_id}, routeCells, true), routeCells}};
-        const auto canonical = hosted_ ? std::span{f32({*hosted_->fold.canonical_route_contributions,
-            hosted_->fold.canonical_route_contributions_buffer_id}, routeCells * width, true), routeCells * width} : std::span<float>{};
-        const auto routed = std::span{f32({*routedTensor(), routedBuffer()}, m * width, true), m * width};
-        const auto combined = std::span{f32(terminal_.block, m * width, true), m * width};
+        const auto canonical = [&]() -> std::span<float> {
+            if (mapped_) return {f32(mappedSlots(), routeCells * width, true), routeCells * width};
+            if (!hosted_) return {};
+            return {f32({*hosted_->fold.canonical_route_contributions,
+                hosted_->fold.canonical_route_contributions_buffer_id}, routeCells * width, true), routeCells * width};
+        }();
+        const auto routed = mapped_ ? std::span<float>{} : std::span{f32({*routedTensor(), routedBuffer()}, m * width, true), m * width};
+        const auto combined = mapped_ ? std::span<float>{} : std::span{f32(terminal_.block, m * width, true), m * width};
         backend::PrefillPostAttentionBoundary endpoints = hosted_
             ? backend::PrefillPostAttentionBoundary{backend::ColocatedCPUPostAttention{
                 outbound_->boundNativeHostedDispatch(), canonicalIn_->boundCanonicalRouteTicket()}}
-            : backend::PrefillPostAttentionBoundary{backend::DeviceOnlyPostAttention{shard_
-                ? backend::NativePrefillLocalOwnership::LocalIntermediateShard
+            : backend::PrefillPostAttentionBoundary{backend::DeviceOnlyPostAttention{mapped_
+                ? backend::NativePrefillLocalOwnership::MappedIntermediateShard
+                : shard_ ? backend::NativePrefillLocalOwnership::LocalIntermediateShard
                 : backend::NativePrefillLocalOwnership::CompleteReplica}};
         auto *const table = dynamic_cast<DeviceMoERuntimeTable *>(routedRuntime());
         const auto layer = shard_ ? shard_->layerIndex() : expert_.layer_idx;

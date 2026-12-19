@@ -41,7 +41,7 @@ builds tiny random checkpoints that carry every structural feature, and
 | One CPU participant (`--device cpu:0`) | Supported. |
 | One CUDA participant (`--device cuda:N`) | Supported. On H100 (capability 9.0) the binary must contain the sm_90a members (sm_90 target, CUDA >= 13, CUTLASS >= 3.6); otherwise admission rejects the device: `DeepSeek V4: compute capability 9.0 needs the sm_90a Hopper prefill members, which this binary lacks; …`. The official Docker image currently builds with Ubuntu's packaged CUTLASS (3.1.0), so it omits the members and refuses DeepSeek-V4 on H100 until [#96](https://github.com/Llaminar/llaminar/issues/96) lands; source builds with CUTLASS >= 3.6 and CUDA 13 are unaffected. |
 | ExpertOverlay: one dense continuation (CPU or CUDA) plus routed-expert tiers on GPUs and/or CPU, static or dynamic residency | Supported. Expert-only tiers may span any number of participants, for example two NUMA endpoints. |
-| Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts are tensor-sharded across the same members. A CPU expert tier beside the TP continuation is rejected (one domain only). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
+| Dense tensor parallelism | Rank-local NCCL TP over the complete original CUDA continuation only. Requires one request, FP32 collectives (declared by the model and set automatically; any other explicit `--tp-allreduce-precision` is rejected), no predictor, captured decode graphs and device-counted prefill buckets. Routed experts can be tensor-sharded on these GPUs alone or distributed between this cohort and an aligned, same-host CPU expert tier (below). `--mmproj` is admitted; the tower is owned by the first member and image rows are broadcast from it. CPU dense TP is not implemented. |
 | Pipeline parallelism (authored, local or cross-rank) | Rejected: `DeepSeek V4: pipeline parallelism unimplemented; …`. |
 | ROCm | Rejected at plan admission, before weights load, for every compute role including a ROCm expert tier beside a CUDA or CPU continuation: `DeepSeek V4: ROCm unimplemented`. Automatic planning never proposes a ROCm endpoint. The graph, kernel factory, primitive stage, vision tower and ROCm router keep their own guards. ROCm supports the MXFP4 tensor type itself; the DeepSeek-V4 kernels and scored routing are missing. |
 | `--mtp` (learned MTP) | Rejected: `DeepSeek V4: learned MTP (--mtp) is not supported`. |
@@ -69,10 +69,31 @@ llaminar2 serve -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf -
   --moe-continuation-dense-policy tensor-parallel --moe-residency-maintenance off
 ```
 
+Two CUDA participants with two CPU expert shards (tested text configuration):
+
+```bash
+llaminar2 serve -m DeepSeek-V4-Flash-Vision-Exp-UD-Q8_K_XL-00001-of-00005.gguf \
+  -c 33024 --threads 32 --no-mtp --no-prefix-cache --tp-allreduce-precision fp32 \
+  --prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096 \
+  --expert-tier 'main=cuda:0,cuda:1;priority=0;scope=rank_local;backend=nccl;expert_compute=tensor-sharded;max-experts-per-layer=192' \
+  --expert-tier 'capacity=cpu:0,cpu:1;priority=10;scope=node_local;expert_compute=tensor-sharded' \
+  --moe-continuation-dense-policy tensor-parallel --moe-routed-expert-residency rebalanced \
+  --moe-residency-maintenance dynamic --moe-residency-maintenance-window 64 \
+  --moe-residency-maintenance-max-window 64
+```
+
+Use `--moe-residency-maintenance off` for the static control. The CUDA group retains all dense layers,
+attention and the shared expert. Each CPU shard needs a distinct observed NUMA endpoint on the same host.
+Cohorts must have equal width and identical source-aligned Down cuts. Only whole routed experts move.
+The original route slots identify the contributions: sum raw CUDA fragments in participant order before
+applying the route weight once; CPU returns are already weighted. The cooperative return kernel combines
+ticket handling, ordered folding and gating without changing the 1,024-compute-node limit. The mapped
+path retains exact prefill widths, including a one-row tail distinct from serial decode.
+
 Automatic planning proposes single-continuation placements only; dense TP must be authored as above.
 
-The topology contract is `src/v2/models/deepseek4/DeepSeekV4TopologySupport.h` and
-`DeepSeekV4DenseCUDADomain.h`; `TPPPValidator` applies it to the canonical ExpertOverlay membership (a MoE
+The topology contract is `src/v2/models/deepseek4/DeepSeekV4TopologySupport.h`,
+`DeepSeekV4DenseCUDADomain.h` and `DeepSeekV4MappedShardDomain.h`; `TPPPValidator` applies it to the canonical ExpertOverlay membership (a MoE
 request is canonicalized into a single-domain overlay before TP/PP validation, which retires the scalar TP
 selectors), and automatic planning never proposes a rejected placement. Expert-only tiers are exempt from
 the dense head-divisibility rule. Activations are FP32, as for every model.
@@ -255,7 +276,12 @@ Request used for those cells: `stream:false`, `temperature:0`, `seed:42`, `enabl
 > with why the sky is blue, why clouds look white, and how a rainbow forms. For each entry, explain the
 > physical cause in plain English. Start immediately at entry 1; do not add a preamble.
 
-The two-H100 TP2 lane is covered in the prefill and accuracy notes.
+The two-H100 TP2 lane is covered in the prefill and accuracy notes. On Dec 19, the mixed command
+above and its static control each served 32,768 → 307 → 32,768 → 307 uncached prompt tokens. All eight
+responses returned the expected six IDs. Both CPU shards served all 43 layers. Static 32K prefills took
+23.62/23.44 s; dynamic 23.11/20.97 s. Dynamic maintenance committed 17 waves (96 promotions and 96
+demotions, 2,566,914,048 B of migration payload). This is a correctness and movement check, **not**
+a controlled estimate of net savings or a comparison to GPU-only throughput.
 
 ### DSpark tiny pair
 

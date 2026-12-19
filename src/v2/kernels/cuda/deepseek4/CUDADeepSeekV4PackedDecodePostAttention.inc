@@ -54,7 +54,7 @@ namespace
         cuda_detail::HCReadScratch hc;
         float routerWarpSums[32];
         pa::ScoredPostAttentionScratch<1024, 16, kThreads> routing;
-        rank_experts::ResidentExpertDecodeScratch experts;
+        pa::PackedDecodeScratch experts;
         pa::FloatingSharedGateScratch floatingSharedGate;
         pa::HostedTicketScratch<kThreads> ticket;
     };
@@ -104,10 +104,11 @@ namespace
 
     /** @brief One participant-local compute owner; CPU progress never waits for this kernel's completion. */
     template<Program Output, bool Hosted, bool FloatingRoutes,
-        pa::AttentionHCProducer Producer = pa::AttentionHCProducer::LocalProjection>
+        pa::AttentionHCProducer Producer = pa::AttentionHCProducer::LocalProjection, bool Mapped = false>
     __global__ __launch_bounds__(kThreads) void packedDecodePostAttentionKernel(
         const __grid_constant__ PackedDecodePostArguments a)
     {
+        static_assert(!Mapped || (!Hosted && Producer == pa::AttentionHCProducer::Reduced));
         __shared__ PackedDecodePostScratch scratch;
         const auto grid = cooperative_groups::this_grid();
         if constexpr (Producer == pa::AttentionHCProducer::LocalProjection)
@@ -136,7 +137,7 @@ namespace
         pa::publishPackedDecodeExperts<false, true, pa::DecodeHiddenPublication::SharedGateFrontier>(
             a.experts, a.terminal, scratch.experts, grid);
 #else
-        if constexpr (!Hosted && !FloatingRoutes)
+        if constexpr (!Hosted && !Mapped && !FloatingRoutes)
         {
             if (a.sharedFloating.output)
             {
@@ -153,11 +154,11 @@ namespace
         {
             if (a.sharedFloating.output)
                 pa::publishFloatingDecodeShared(a.sharedFloating, a.read.output, scratch.floatingSharedGate, grid);
-            pa::publishPackedDecodeExperts<Hosted, !FloatingRoutes>(a.experts, a.terminal, scratch.experts, grid);
+            pa::publishPackedDecodeExperts<Hosted || Mapped, !FloatingRoutes>(a.experts, a.terminal, scratch.experts, grid);
         }
 #endif
         if constexpr (FloatingRoutes)
-            pa::publishFloatingDecodeRouted<Hosted>(a.experts, a.routedFloating, a.terminal, grid);
+            pa::publishFloatingDecodeRouted<Hosted || Mapped>(a.experts, a.routedFloating, a.terminal, grid);
         if constexpr (Hosted)
         {
             pa::materializeHostedTicket(a.ticket.inbound, scratch.ticket, grid);
@@ -281,12 +282,22 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         routedFloating = {floating.gateScratch.data(), floating.upScratch.data(), floating.intermediate,
             floating.activation.operandLimit()};
     }
-    if (std::holds_alternative<ColocatedCPUPostAttention>(b.boundary))
-        requirePostSpan(b.canonical, static_cast<std::size_t>(topK) * width, "hosted decode canonical contribution bank");
+    const auto *local = std::get_if<DeviceOnlyPostAttention>(&b.boundary);
+    const bool mapped = local && local->ownership == NativePrefillLocalOwnership::MappedIntermediateShard;
+    if (mapped || std::holds_alternative<ColocatedCPUPostAttention>(b.boundary))
+        requirePostSpan(b.canonical, static_cast<std::size_t>(topK) * width, "decode canonical contribution bank");
     else if (b.canonical.data() || !b.canonical.empty())
         throw std::invalid_argument("DeepSeek-V4 local decode folds CTA-local Down stripes without a canonical mirror");
-    requirePostSpan(b.routed, width, "decode ordered routed result");
-    requirePostSpan(b.combined, width, "decode combined result");
+    if (mapped)
+    {
+        if (!sharded || b.routed.data() || b.combined.data())
+            throw std::invalid_argument("DeepSeek-V4 mapped decode requires raw shard slots without a local fold");
+    }
+    else
+    {
+        requirePostSpan(b.routed, width, "decode ordered routed result");
+        requirePostSpan(b.combined, width, "decode combined result");
+    }
     const auto mix = native_projection::prepareDecodeProjection(device, b.ffnMix.weights, b.ffnMix.columns,
         h.hc * width, b.ffnMix.output);
     if (mix.packed())
@@ -363,7 +374,8 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     else
     {
         const auto actual = std::get<DeviceOnlyPostAttention>(b.boundary).ownership;
-        const auto expected = sharded ? NativePrefillLocalOwnership::LocalIntermediateShard
+        const auto expected = mapped ? NativePrefillLocalOwnership::MappedIntermediateShard
+            : sharded ? NativePrefillLocalOwnership::LocalIntermediateShard
             : ownership == Owner::FullyReplicatedLocal ? NativePrefillLocalOwnership::CompleteReplica
                                                       : NativePrefillLocalOwnership::AcquiredRuntimeOwner;
         if (actual != expected)
@@ -377,7 +389,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
             b.router.tokenIDs, b.router.imageBias, b.router.imageBase, b.router.imageCount}, b.router.routeScale,
             b.router.logits.data(), b.router.ids.data(), b.router.weights.data()},
         .experts = {{b.runtime, b.router.ids.data(), b.router.weights.data(), experts, topK, ownership,
-            hosted ? Peer::ColocatedCPU : Peer::DeviceOnly, b.demand == DecodeDemandPublication::OriginalDeviceLedger, format},
+            mapped ? Peer::MappedShard : hosted ? Peer::ColocatedCPU : Peer::DeviceOnly, b.demand == DecodeDemandPublication::OriginalDeviceLedger, format},
             h.output, width, b.hiddenCodes.data(), b.hiddenScales.data(), routedPacked, b.canonical.data(), shared},
         .routedFloating = routedFloating, .sharedFloating = sharedFloating, .sharedFP8 = sharedFP8,
         .terminal = {b.canonical.data(), topK, b.routed.data(), sharedFloating.output ? sharedFloating.output : shared.output,
@@ -385,6 +397,9 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
         .ticket = ticket,
     };
     const auto entry = [&]<bool FloatingRoutes>() -> const void * {
+        if (mapped)
+            return reinterpret_cast<const void *>(packedDecodePostAttentionKernel<Program::F32, false, FloatingRoutes,
+                pa::AttentionHCProducer::Reduced, true>);
         if (reduced)
             return reinterpret_cast<const void *>(packedDecodePostAttentionKernel<Program::F32, false, FloatingRoutes,
                 pa::AttentionHCProducer::Reduced>);
@@ -395,7 +410,7 @@ PackedDecodePostAttentionProgram PackedDecodePostAttentionProgram::prepare(Devic
     {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
         const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
-        if (!reduced || hosted || routedFloating.gate || !routedPacked.codes ||
+        if (!reduced || hosted || mapped || routedFloating.gate || !routedPacked.codes ||
             hardware.sm_major != 9 || hardware.sm_minor != 0)
             throw std::invalid_argument("DeepSeek-V4 shared FP8 decode requires reduced-HC Hopper with local packed routes");
         const auto swigluCells = static_cast<std::size_t>(routedPacked.intermediate) * topK;

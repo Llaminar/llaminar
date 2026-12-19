@@ -212,9 +212,30 @@ namespace llaminar2::deepseek4::cuda::post_attention
     }
 
     /**
+     * @brief CTA-exclusive expert scratch of the resident M1 post-attention grid.
+     *
+     * `tile` is the ordinary resident Gate/Up and Down tile scratch. `partitions`
+     * is the K1024 Down panel: one bank per original router slot of a panel,
+     * each holding the sixteen ordered two-packet partition partials of the
+     * CTA's sixteen adjacent output columns. Staging a whole panel lets every
+     * half-warp produce its partition for all panel routes before one CTA
+     * join, instead of two joins per route. The owning union already reserves
+     * a larger routing scratch, so the panel does not grow the kernel's static
+     * shared memory.
+     */
+    struct PackedDecodeScratch
+    {
+        /** @brief Router slots staged per CTA join; DeepSeek-V4's whole top-k in one panel. */
+        static constexpr unsigned kPanelRoutes = 6;
+        static constexpr unsigned kPartitions = 16, kColumns = 16;
+        expert::ResidentExpertDecodeScratch tile;
+        float partitions[kPanelRoutes][kPartitions][kColumns];
+    };
+
+    /**
      * @brief Execute just the actual decode GPU experts in the resident post-attention grid.
      * @param a Original acquired routing ledger, scratch, input and destinations.
-     * @param scratch CTA-exclusive ordered partials; reused only after all previous readers join.
+     * @param bank CTA-exclusive ordered partials; reused only after all previous readers join.
      * @param grid Caller already joined the original local-only decode route plan.
      * @details Outbound dispatch is allowed to be in-flight. The local program
      * has no CPU completion dependency until the separate return/fold phase.
@@ -224,9 +245,10 @@ namespace llaminar2::deepseek4::cuda::post_attention
     template<bool Hosted, bool PackedRoutes = true,
         DecodeHiddenPublication Hidden = DecodeHiddenPublication::PackAndJoin>
     __device__ __forceinline__ void publishPackedDecodeExperts(const PackedDecodeExperts &a,
-        const PreweightedFFNCommit &commit, expert::ResidentExpertDecodeScratch &scratch,
+        const PreweightedFFNCommit &commit, PackedDecodeScratch &bank,
         cooperative_groups::grid_group grid)
     {
+        auto &scratch = bank.tile;
         const auto mask = PackedRoutes ? expert::residentDecodeLocalSlots(a.routes) : 0u;
         const auto locals = static_cast<unsigned>(__popc(mask));
         const bool shared = a.shared.output != nullptr;
@@ -342,73 +364,107 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 const auto *const down = expert::residentDecodeLocalProjection(a.routes, slot, expert::ResidentDecodeProjection::Down);
                 if (down->n != a.width || down->k != a.routed.intermediate) __trap();
                 expert::publishResidentPackedExpertDecodeDownTile(*down, a.routed.codes + offset, a.routed.scales + offset / 32u,
-                    column, expert::ResidentExpertDecodeDownPublication::PreweightedRoute, a.routes.weights[slot],
+                    column, a.routes.peer == expert::ResidentDecodePeer::MappedShard
+                        ? expert::ResidentExpertDecodeDownPublication::UnweightedPartial
+                        : expert::ResidentExpertDecodeDownPublication::PreweightedRoute, a.routes.weights[slot],
                     a.canonical + static_cast<std::size_t>(slot) * a.width, scratch);
             }
             else
             {
                 if (a.shared.down.n != a.width || a.shared.down.k != a.shared.rows.intermediate) __trap();
                 expert::publishResidentPackedExpertDecodeDownTile(a.shared.down, a.shared.rows.codes, a.shared.rows.scales,
-                    column, expert::ResidentExpertDecodeDownPublication::UnweightedShared, 0.f, a.shared.output, scratch);
+                    column, expert::ResidentExpertDecodeDownPublication::UnweightedPartial, 0.f, a.shared.output, scratch);
             }
         }
-        grid.sync();
+        // Only Down tiles published above have cross-CTA readers. A layer
+        // whose shared expert is produced elsewhere and whose routes fold
+        // CTA-locally has nothing to rendezvous on here: its Gate/Up codes
+        // were already joined by the grid barrier preceding the Down phase.
+        if (allDownWork) grid.sync();
         if constexpr (!Hosted && PackedRoutes)
         {
             if (a.routed.intermediate == 1024)
             {
-            for (auto stripe = blockIdx.x; stripe < static_cast<unsigned>(a.width / 16); stripe += gridDim.x) {
-                const unsigned tid = threadIdx.x;
-                const unsigned part = tid / 16u, lane = tid % 16u;
-                const unsigned col = stripe * 16u + lane;
-                float total = 0.f;
-                for (int slot = 0; slot < a.routes.topK; ++slot) {
-                    const auto offset = static_cast<std::size_t>(slot) * a.routed.intermediate;
-                    const auto *down = expert::residentDecodeLocalProjection(a.routes, slot, expert::ResidentDecodeProjection::Down);
-                    if (down->n != a.width || down->k != a.routed.intermediate) __trap();
-                    // K1024 retains sixteen ordered two-packet partials. Each half-warp
-                    // owns one partition across 16 adjacent columns; reuse the native plane.
-                    if (!native_quantised_desc_shape_ok_dynamic(*down, down->n, down->k)) __trap();
-                    if (down->codebook_id == kNativeQuantisedMXFP4Codebook) {
-                        constexpr auto mx = kNativeQuantisedMXFP4Codebook;
-                        const unsigned k0 = 2u * part;
-                        const auto *payload = reinterpret_cast<const int4 *>(down->payload) + k0 * down->n + col;
-                        const auto load = [](const int4 *p) {
-                            int4 v;
-                            asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-                            return v;
-                        };
-                        const int4 first = load(payload), second = load(payload + down->n);
-                        const auto metadata = native_quantised_scale::metadataPlanes(*down);
-                        const auto contribution = [&](const int4 &v, unsigned k) {
-                            int groups[8];
-                            decode_moe_native_quantised_packet<mx, NativeMoEDotOrder::PartitionPartial>(
-                                reinterpret_cast<const uint8_t *>(&v), groups);
-                            return moe_native_quantised_block_contribution_rn<mx>(
-                                reinterpret_cast<const int *>(a.routed.codes + offset + k * 32u), groups,
-                                nullptr, metadata, native_quantised_scale::blockMajorAddress(metadata, k, col, down->n),
-                                a.routed.scales[offset / 32u + k]);
-                        };
-                        const float f = __fadd_rn(0.f, contribution(first, k0));
-                        scratch.first[tid / 32u][tid % 32u] = __fadd_rn(f, contribution(second, k0 + 1u));
-                    } else {
-                        scratch.first[tid / 32u][tid % 32u] =
-                            native_quantised_dot_desc_range_dynamic<NativeMoEDotOrder::PartitionPartial>(
-                                *down, col, a.routed.codes + offset, a.routed.scales + offset / 32u,
-                                down->n, down->k, 2u * part, 2u * part + 2u);
+                // Arithmetic is unchanged: per route and column, sixteen
+                // increasing two-packet partials are accumulated in partition
+                // order, weighted exactly once, and the weighted routes are
+                // added in original router-slot order. Only the CTA join
+                // cadence differs: one panel of routes shares two joins.
+                constexpr unsigned kPanel = PackedDecodeScratch::kPanelRoutes;
+                static_assert(PackedDecodeScratch::kPartitions * PackedDecodeScratch::kColumns == expert::kResidentExpertDecodeThreads);
+                static_assert(kPanel <= PackedDecodeScratch::kPartitions &&
+                    kPanel * PackedDecodeScratch::kColumns <= sizeof(scratch.first) / sizeof(float));
+                for (auto stripe = blockIdx.x; stripe < static_cast<unsigned>(a.width / 16); stripe += gridDim.x)
+                {
+                    const unsigned tid = threadIdx.x;
+                    const unsigned part = tid / 16u, lane = tid % 16u;
+                    const unsigned col = stripe * 16u + lane;
+                    float total = 0.f;
+                    for (int base = 0; base < a.routes.topK; base += static_cast<int>(kPanel))
+                    {
+                        const unsigned live = min(kPanel, static_cast<unsigned>(a.routes.topK - base));
+#pragma unroll 1
+                        for (unsigned local = 0; local < live; ++local)
+                        {
+                            const int slot = base + static_cast<int>(local);
+                            const auto offset = static_cast<std::size_t>(slot) * a.routed.intermediate;
+                            const auto *down = expert::residentDecodeLocalProjection(a.routes, slot, expert::ResidentDecodeProjection::Down);
+                            if (down->n != a.width || down->k != a.routed.intermediate) __trap();
+                            // K1024 retains sixteen ordered two-packet partials. Each half-warp
+                            // owns one partition across 16 adjacent columns; reuse the native plane.
+                            // Its partial stays in this route's bank until the panel join.
+                            if (!native_quantised_desc_shape_ok_dynamic(*down, down->n, down->k)) __trap();
+                            if (down->codebook_id == kNativeQuantisedMXFP4Codebook) {
+                                constexpr auto mx = kNativeQuantisedMXFP4Codebook;
+                                const unsigned k0 = 2u * part;
+                                const auto *payload = reinterpret_cast<const int4 *>(down->payload) + k0 * down->n + col;
+                                const auto load = [](const int4 *p) {
+                                    int4 v;
+                                    asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+                                    return v;
+                                };
+                                const int4 first = load(payload), second = load(payload + down->n);
+                                const auto metadata = native_quantised_scale::metadataPlanes(*down);
+                                const auto contribution = [&](const int4 &v, unsigned k) {
+                                    int groups[8];
+                                    decode_moe_native_quantised_packet<mx, NativeMoEDotOrder::PartitionPartial>(
+                                        reinterpret_cast<const uint8_t *>(&v), groups);
+                                    return moe_native_quantised_block_contribution_rn<mx>(
+                                        reinterpret_cast<const int *>(a.routed.codes + offset + k * 32u), groups,
+                                        nullptr, metadata, native_quantised_scale::blockMajorAddress(metadata, k, col, down->n),
+                                        a.routed.scales[offset / 32u + k]);
+                                };
+                                const float f = __fadd_rn(0.f, contribution(first, k0));
+                                bank.partitions[local][part][lane] = __fadd_rn(f, contribution(second, k0 + 1u));
+                            } else {
+                                bank.partitions[local][part][lane] =
+                                    native_quantised_dot_desc_range_dynamic<NativeMoEDotOrder::PartitionPartial>(
+                                        *down, col, a.routed.codes + offset, a.routed.scales + offset / 32u,
+                                        down->n, down->k, 2u * part, 2u * part + 2u);
+                            }
+                        }
+                        __syncthreads();
+                        // Half-warp `r` folds panel route `r`: the original
+                        // partition order, then the single route weight.
+                        if (part < live)
+                        {
+                            float row = 0.f;
+#pragma unroll
+                            for (unsigned k = 0; k < PackedDecodeScratch::kPartitions; ++k)
+                                row = moe_accumulate_rn(row, bank.partitions[part][k][lane]);
+                            scratch.first[part / 2u][(part % 2u) * 16u + lane] =
+                                moe_weight_route_rn(a.routes.weights[base + static_cast<int>(part)], row);
+                        }
+                        // Retires every partition reader before a following
+                        // panel may overwrite the banks, and publishes the
+                        // weighted routes to the column owner.
+                        __syncthreads();
+                        if (!part)
+                            for (unsigned r = 0; r < live; ++r)
+                                total = device_fp32_contract::add(total, scratch.first[r / 2u][(r % 2u) * 16u + lane]);
                     }
-                    __syncthreads();
-                    if (tid < 16u) {
-                        float row = 0.f;
-    #pragma unroll
-                        for (unsigned k = 0; k < 16; ++k)
-                            row = moe_accumulate_rn(row, scratch.first[k / 2u][(k % 2u) * 16u + lane]);
-                        total = device_fp32_contract::add(total, moe_weight_route_rn(a.routes.weights[slot], row));
-                    }
-                    __syncthreads();
+                    if (!part) commitFoldedFFNColumn(commit, 0u, col, col, total);
                 }
-                if (tid < 16u) commitFoldedFFNColumn(commit, 0u, col, col, total);
-            }
                 grid.sync();
                 return;
             }
@@ -501,6 +557,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
             const auto dot = projectWarp<false>(down, {}, static_cast<int>(column), format, [&](int k) {
                 return device_swiglu_contract::swigluValue(rows.gate[offset + k], rows.up[offset + k], rows.operandLimit);
             }).first;
+            if constexpr (Hosted)
+                if (a.routes.peer == expert::ResidentDecodePeer::MappedShard) return dot;
             return device_fp32_contract::multiply(a.routes.weights[slot], dot);
         };
         if constexpr (Hosted)

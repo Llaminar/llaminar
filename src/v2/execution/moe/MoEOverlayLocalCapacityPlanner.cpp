@@ -35,6 +35,7 @@
 #include "MoEOverlayActivationBatchResources.h"
 #include "transfer/TransferEngine.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 #include "MoEOverlayPhysicalLaneDemand.h"
 #include "ExpertTierGpuPeerTransferLane.h"
 #include "DeviceMoEOverlayEpochArena.h"
@@ -888,8 +889,17 @@ namespace llaminar2
                 if(device.is_cpu() && config.serial_routed_expert_participant_count>0)
                 {
                     const auto &capture=debugEnv().execution;
-                    if(capture.prefill_graph_max_cached_buckets<=int(kExpertOverlayPrefillGraphIdentityReserve))
+                    const bool exact = profile.deepseek_v4 && deepseek4::requiresExactMappedWidths(&overlay_plan);
+                    if(!exact && capture.prefill_graph_max_cached_buckets<=int(kExpertOverlayPrefillGraphIdentityReserve))
                         throw std::invalid_argument("CPU serial admission has no retained prefill identity budget");
+                    // Project the CUDA exchange's actual width inventory, not
+                    // the padded default ladder. Restriction to a smaller common
+                    // capacity retains every power of two and that exact maximum.
+                    const auto inventory = exact ? exactPrefillGraphWidths(overlay_segment_rows) : capture.prefill_graph_bucket_sizes;
+                    const auto limit = exact ? exactPrefillGraphCacheEntries(overlay_segment_rows,
+                        capture.prefill_graph_max_cached_buckets_explicit
+                            ? std::optional{capture.prefill_graph_max_cached_buckets} : std::nullopt)
+                        : static_cast<std::size_t>(capture.prefill_graph_max_cached_buckets);
                     auto admission=std::make_shared<CPUSerialExpertStorageAdmission>();
                     admission->allocator={rank_plan.rank,device};
                     for(const auto &endpoint:bound)
@@ -914,9 +924,9 @@ namespace llaminar2
                     const int local_intermediate=joint_routes?joint_routes->intermediate():profile.expert_feed_forward_length;
                     admission->envelope=std::make_shared<const CPUSerialExpertStorageEnvelope>(device,
                         overlay_segment_rows,config.mtp_enabled?config.mtp_target_query_rows:1,
-                        profile.d_model,profile.expert_used_count,capture.prefill_graph_bucket_sizes,
-                        capture.prefill_graph_min_seq,
-                        size_t(capture.prefill_graph_max_cached_buckets)-kExpertOverlayPrefillGraphIdentityReserve,
+                        profile.d_model,profile.expert_used_count,inventory,
+                        exact ? 1 : capture.prefill_graph_min_seq,
+                        limit-kExpertOverlayPrefillGraphIdentityReserve,
                         canonical_routes,
                         continuation_shards.empty()?CPUSerialExpertFamilyPolicy::PublishedSchedule:
                             CPUSerialExpertFamilyPolicy::LocalPowerOfTwo,

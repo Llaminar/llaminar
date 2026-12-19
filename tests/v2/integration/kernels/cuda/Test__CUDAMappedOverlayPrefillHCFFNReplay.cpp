@@ -631,8 +631,9 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         MoENodeLocalRoutePayloadPrecision precision;
         bool has_shared_gate;
         bool fuse_peer_shared_reduce;
+        bool cohort = false;
     };
-    const std::array<R2Case, 9> cases = {{
+    const std::array<R2Case, 12> cases = {{
         {"M1_Peer1_FP32_SharedGate",                 1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
         {"M1_Peer1_FP32_FusedPeerSharedGate",        1,  1,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  true},
         {"M8_Peer1_FP32_SharedGate",                 8,  8,  1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  false},
@@ -642,6 +643,9 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         {"M64_Live13_Peer1_FP32_FusedPeerShared",    64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FP32,                   true,  true},
         {"M64_Live13_Peer1_Fixed16_Gate",            64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  false},
         {"M64_Live13_Peer1_Fixed16_FusedPeerShared", 64, 13, 1u, MoENodeLocalRoutePayloadPrecision::FixedPoint32Adaptive16, true,  true},
+        {"M1_RawCohort", 1, 1, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
+        {"M2_RawCohort", 2, 2, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
+        {"M257_RawCohort", 257, 257, 1u, MoENodeLocalRoutePayloadPrecision::FP32, false, false, true},
     }};
 
     std::uint64_t next_gen = 9501u;
@@ -674,6 +678,12 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                     h_parts[sl] = -1;
             }
         }
+
+        // Raw GPU fragments share each local slot. External slots already
+        // contain a weighted CPU return: a second multiply must be visible.
+        std::vector<float> h_weights(total_slots);
+        for (std::uint32_t slot = 0; slot < total_slots; ++slot)
+            h_weights[slot] = 0.125f * static_cast<float>(1u + slot % 5u);
 
         // Exact dyadic FP32 values for local/remote/peer slots + shared_output.
         std::vector<float> h_root_slots(static_cast<std::size_t>(total_slots) * kH, 0.0f);
@@ -710,7 +720,12 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                     float v = (static_cast<int>(h & 0x7Fu) - 64) * 0.015625f;
                     if (make_wide && c == 0)
                         v = 10.5f; // 10.5 * 4096 = 43008 > 32767 -> forces 32-bit wide lane!
-                    if (part == 0)
+                    if (tc.cohort && part >= 0)
+                    {
+                        h_root_slots[base + c] = v;
+                        h_peer_fp32[base + c] = 0.25f - 0.5f * v;
+                    }
+                    else if (part == 0)
                     {
                         h_root_slots[base + c] = v;
                     }
@@ -731,7 +746,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                         h_peer_fp32[base + c] = v;
                     }
                 }
-                if (part == 1)
+                if (part == 1 || (tc.cohort && part == 0))
                 {
                     if (fixed_pt)
                     {
@@ -797,7 +812,9 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                         const std::uint32_t sl = static_cast<std::uint32_t>(r * kTopK + k);
                         const std::size_t base = static_cast<std::size_t>(sl) * kH;
                         const std::int32_t part = h_parts[sl];
-                        const float contrib = (part == 1) ? h_peer_fp32[base + c] : h_root_slots[base + c];
+                        const float contrib = tc.cohort && part >= 0
+                            ? (h_root_slots[base + c] + h_peer_fp32[base + c]) * h_weights[sl]
+                            : (part == 1) ? h_peer_fp32[base + c] : h_root_slots[base + c];
                         acc = acc + contrib;
                     }
                     routed_val = acc;
@@ -855,8 +872,8 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         MoENodeLocalRoutePeerDeviceBinding h_peer{};
         h_peer.control = d_peer_ctrl.ptr;
         h_peer.slot_epochs = d_slot_epochs.ptr;
-        // Exercise non-P2P staging path (mapped != staged) for FixedPoint & FP32 coverage!
-        h_peer.route_payload = d_peer_staged.ptr;
+        // Match direct peer reads on the mapped cohort and retain staged coverage otherwise.
+        h_peer.route_payload = tc.cohort ? d_peer_mapped.ptr : d_peer_staged.ptr;
         h_peer.mapped_route_payload = d_peer_mapped.ptr;
         h_peer.producer_participant = 1;
         h_peer.route_capacity = total_slots;
@@ -885,6 +902,14 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
         inv.route_consume.d_model = static_cast<std::uint32_t>(kH);
         inv.route_consume.ownership = MoENodeLocalRouteOwnership::ExclusiveParticipant;
         inv.route_consume.payload_precision = tc.precision;
+        DeviceArray<float> d_weights(total_slots);
+        if (tc.cohort)
+        {
+            d_weights.upload(h_weights, s.stream);
+            inv.route_consume.ownership = MoENodeLocalRouteOwnership::ContinuationCohort;
+            inv.route_consume.cohort_route_weights = d_weights.ptr;
+            inv.route_consume.cohort_route_capacity = total_slots;
+        }
         inv.has_shared_gate = tc.has_shared_gate;
         inv.fuse_peer_shared_reduce = tc.fuse_peer_shared_reduce;
         if (tc.has_shared_gate)
@@ -917,7 +942,7 @@ TEST(Test__CUDAMappedOverlayPrefillHCFFNReplay, Region2ReturnFoldGateZeroUlpAndF
                 d_peer_ctrl.uploadOne(h_ctrl, s.stream);
                 for (std::uint32_t sl = 0u; sl < total_slots; ++sl)
                 {
-                    if (h_parts[sl] == 1)
+                    if (h_parts[sl] == 1 || (tc.cohort && h_parts[sl] == 0))
                     {
                         const std::uint64_t wide_bit = h_slot_epochs[sl] & (std::uint64_t{1} << 63u);
                         h_slot_epochs[sl] = wide_bit | epoch;

@@ -106,6 +106,8 @@ namespace llaminar2
 
     /** @brief Return only the source of the authentic original local F fold, never a lookalike stage. */
     [[nodiscard]] std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAUngatedShardSource(const IComputeStage &fold);
+    /** @brief Borrow the original unweighted slot producer for an external cohort reducer. */
+    [[nodiscard]] std::shared_ptr<ICUDAMoEResidentShardSource> originalCUDAMappedShardSource(const IComputeStage &compute);
     /** @brief Match the other original stage to the same sealed source. */
     [[nodiscard]] bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute,
         const ICUDAMoEResidentShardSource &source);
@@ -391,4 +393,10 @@ namespace llaminar2
      * @return True when the closed Region-2 return+fold+gate region was lowered.
      */
     bool lowerCUDAMappedOverlayReturnFoldGate(ComputeGraph& graph, const std::string& layer_prefix);
+
+    /** @brief Contract the authority's mapped return and FP32 peer fold after its CPU ticket.
+     * All rows must be real. Preserves the manual service, local ticket ingress,
+     * explicit shared allreduce and external broadcast; rejects incomplete regions.
+     */
+    void lowerCUDATicketCohortReturn(ComputeGraph &graph, const std::string &layer_prefix);
 }

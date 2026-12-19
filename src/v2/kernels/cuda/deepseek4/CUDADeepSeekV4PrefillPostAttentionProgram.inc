@@ -32,7 +32,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         const auto &prefix = a.prefix;
         const auto &routes = prefix.routes;
         const auto width = prefix.ffnRead.hidden;
-        const bool sharded = a.ownership.ownership == expert::ResidentWholeExpertOwnership::LocalIntermediateShard;
+        const bool sharded = expert::residentShard(a.ownership.ownership);
+        const bool mapped = a.ownership.ownership == expert::ResidentWholeExpertOwnership::MappedIntermediateShard;
         const auto matchesExtent = [&](const RowExtent &e) { return e.rows == capacity && e.liveRows == owner.count; };
         if (!device.is_cuda() || capacity <= 0 || (exact ? owner.count != nullptr : owner.count == nullptr) || owner.first_physical_row != 0 ||
             owner.repeats_per_row != 1 || owner.count_capacity != capacity || !matchesExtent(prefix.attention.trunk.extent) ||
@@ -52,7 +53,9 @@ namespace llaminar2::deepseek4::cuda::post_attention
             a.commit.topK != a.scatter.topK || a.commit.trunk.hidden != width || a.scatter.width != width ||
             a.scatter.originalToGrouped != a.ownership.originalToGrouped ||
             !a.scatter.compactOutput || a.scatter.canonical != a.commit.canonicalRoutes ||
-            (hosted != (a.scatter.canonical != nullptr)) || !a.commit.routed || !a.commit.combined ||
+            ((hosted || mapped) != (a.scatter.canonical != nullptr)) ||
+            (mapped ? (a.commit.routed || a.commit.combined || requiresGroupedRoutedPrefillWorkspace(arithmetic))
+                    : (!a.commit.routed || !a.commit.combined)) ||
             (sharded ? (hosted || !a.commit.shared || a.commit.trunk.output || a.commit.trunk.block ||
                             a.commit.trunk.trunk || a.commit.trunk.post || a.commit.trunk.comb ||
                             a.ownership.demand != MoEGroupedPlanDemand::None)
@@ -79,7 +82,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
                 f.width != width || f.intermediate <= 0 || !f.swiglu || f.swiglu == f.output ||
                 f.output != a.scatter.compactOutput || f.hidden != prefix.ffnRead.output ||
                 f.counts != a.ownership.counts || f.offsets != a.ownership.offsets || f.slots != a.ownership.slots ||
-                f.ids != a.ownership.ids || f.weights != a.ownership.groupedWeights ||
+                f.ids != a.ownership.ids || f.weights != (mapped ? nullptr : a.ownership.groupedWeights) ||
                 !f.gate || !f.up || !f.down || f.gate != a.ownership.gate || f.up != a.ownership.up || f.down != a.ownership.down)
                 throw std::invalid_argument("DeepSeek-V4 prefill lost the original floating expert and slot geometry");
         }
@@ -87,7 +90,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         {
             const auto &g = a.routed.packed;
             if (a.ownership.format != DeviceMoEWeightFormat::NativeQuantised || !a.hiddenCodes || !a.hiddenScales ||
-                !checkExpert(g, slots, routes.selection.experts) || !g.down.weights ||
+                !checkExpert(g, slots, routes.selection.experts) || g.down.weights != (mapped ? nullptr : a.ownership.groupedWeights) ||
                 g.down.output != a.scatter.compactOutput || g.gateUp.gate != a.ownership.gate ||
                 g.gateUp.up != a.ownership.up || g.down.down != a.ownership.down)
                 throw std::invalid_argument("DeepSeek-V4 prefill lost the original packed expert and slot geometry");
@@ -381,7 +384,7 @@ namespace llaminar2::deepseek4::cuda
          * @param counts, offsets Original expert-indexed data, with exactly `experts` descriptors addressable.
          * @param source Original token view (routed slots or shared token coordinates).
          * @param gate, up, down Original participant-local expert descriptor tables.
-         * @param weights Existing original compact route weights, null only for unweighted shared.
+         * @param weights Existing original compact route weights, null for unweighted shared or a mapped raw F partial.
          * @param hiddenCodes, hiddenScales Admitted original per-token activation bank.
          * @param slots, experts, hidden Exact immutable slot/descriptor axes and original hidden width.
          */
@@ -699,12 +702,20 @@ namespace llaminar2::deepseek4::cuda
             requirePostSpan(p.output, extent, "resident compact Down rows");
             return p.output.data();
         }, projection);
-        if (std::holds_alternative<ColocatedCPUPostAttention>(b.boundary))
-            requirePostSpan(b.routed.canonical, routeElements, "hosted canonical preweighted route bank");
+        const auto *local = std::get_if<DeviceOnlyPostAttention>(&b.boundary);
+        const bool mapped = local && local->ownership == NativePrefillLocalOwnership::MappedIntermediateShard;
+        if (mapped || std::holds_alternative<ColocatedCPUPostAttention>(b.boundary))
+            requirePostSpan(b.routed.canonical, routeElements, "original canonical route bank");
         else if (b.routed.canonical.data() || !b.routed.canonical.empty())
             throw std::invalid_argument("DeepSeek-V4 local prefill folds the original compact Down rows without a canonical mirror");
-        requirePostSpan(b.routed.routed, hiddenElements, "ordered routed result");
-        requirePostSpan(b.combined, hiddenElements, "shared-combined FFN result");
+        if (!mapped)
+        {
+            requirePostSpan(b.routed.routed, hiddenElements, "ordered routed result");
+            requirePostSpan(b.combined, hiddenElements, "shared-combined FFN result");
+        }
+        // Router factors remain in the runtime table. Only the canonical
+        // reducer may weight a sum of completed F fragments.
+        const auto *weights = mapped ? nullptr : b.routed.groupedWeights.data();
         if (b.ffnMix.columns != (2 + b.ffnRead.hc) * b.ffnRead.hc || b.routed.canonical.data() == compact)
             throw std::invalid_argument("DeepSeek-V4 prefill post-attention requires distinct canonical/compact banks and exact HC lanes");
 
@@ -756,7 +767,7 @@ namespace llaminar2::deepseek4::cuda
             hiddenScales = p->hiddenScales.data();
             routed = {.packed = bindPackedExperts(*p, b.routed.expertCounts.data(),
                 b.routed.expertOffsets.data(), MoEGroupedSourceRows::routeIndices(b.routed.groupedSlots.data(), rows, topK),
-                p->gate.data(), p->up.data(), p->down.data(), b.routed.groupedWeights.data(),
+                p->gate.data(), p->up.data(), p->down.data(), weights,
                 hiddenCodes, hiddenScales, slots, experts, width)};
         }
         else
@@ -767,7 +778,7 @@ namespace llaminar2::deepseek4::cuda
             requirePostSpan(fp.swiglu, static_cast<std::size_t>(slots) * fp.intermediate, "floating grouped SwiGLU");
             format = fp.format;
             routed = {.floating = {b.routed.expertCounts.data(), b.routed.expertOffsets.data(), b.routed.groupedSlots.data(),
-                b.router.ids.data(), b.routed.groupedWeights.data(), b.ffnRead.output,
+                b.router.ids.data(), weights, b.ffnRead.output,
                 fp.gate.data(), fp.up.data(), fp.down.data(), fp.swiglu.data(), compact,
                 format, experts, topK, width, fp.intermediate, fp.activation.operandLimit()}};
         }
@@ -812,6 +823,9 @@ namespace llaminar2::deepseek4::cuda
                 break;
             case NativePrefillLocalOwnership::AcquiredRuntimeOwner:
                 ownership = moe::ResidentWholeExpertOwnership::AcquiredRuntimeOwner;
+                break;
+            case NativePrefillLocalOwnership::MappedIntermediateShard:
+                ownership = moe::ResidentWholeExpertOwnership::MappedIntermediateShard;
                 break;
             case NativePrefillLocalOwnership::LocalIntermediateShard:
                 ownership = moe::ResidentWholeExpertOwnership::LocalIntermediateShard;

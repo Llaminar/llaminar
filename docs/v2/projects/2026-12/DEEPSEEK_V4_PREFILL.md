@@ -12,19 +12,26 @@ weights or clocks: vLLM uses safetensors and measures scheduled request to first
 
 ## Measured status
 
-### Dec 19: CUDA TP2 Release candidate `f51feee03236…`
+### Dec 19: CUDA TP2 Release core `c00ec1f2bbb3…`
 
 | Engine | Cold prefill (s) | Median (s) |
 |---|---|---:|
 | vLLM, three one-token requests | 2.108121 / 2.027074 / 2.032868 | 2.032868 |
-| Llaminar, six output IDs | 2.000301 / 2.012901 / 2.009097 | 2.009097 |
+| Llaminar, six output IDs | 1.991927 / 1.997595 / 2.003905 / 2.008481 / 2.004427 / 2.003114 | 2.003509 |
 
-**23.77 ms below vLLM's median for prefill only.** Same prompt IDs, first token, 256-token blocks and
-zero restored tokens. Native: two 16,384-row chunks, 128 archive inserts/card, no stage timing. Each
-fresh process ran between two Dec 18 controls (12,288 rows, default 64-token blocks); maximum control
-drift 0.402%. Native median TTFT fell from 4.040 to 2.150 s; six-token decode **rose** from 113.398 to
-115.116 ms. Admission rose 369,179,648 B/card to 98,804,104,720 B, leaving 593,297,904 B. This includes
-897,635,840 B of query planes; the arena drops six roots now internal to the resident owners.
+**29.36 ms below vLLM's median for prefill only.** Same IDs, first token, 256-token blocks and zero
+restored tokens. Native: two 16,384-row chunks, no MTP, profiling or stage timing. Exclusive CPU/GPU
+window, all six orders of three builds, fresh server per sample. Medians:
+
+| Native build | Prefill (s) | TTFT (s) | Six-ID decode (ms) | Restored step (ms) |
+|---|---:|---:|---:|---:|
+| Dec 18 control, 12,288 rows / 64-token blocks | 3.892013 | 4.032716 | 113.476 | 19.856 |
+| Mapped tiers, before Down panel | 2.003475 | 2.143170 | 114.965 | 19.880 |
+| Mapped tiers and Down panel | 2.003509 | 2.143512 | 114.721 | 19.805 |
+
+Restored step = (median six-ID decode − median two-ID decode) / 4 after full prefix hits. This is
+not a sustained long-generation rate. Cold decode still costs 1.25 ms more than the Dec 18 control.
+Admission is 98,804,104,720 B/card including 897,635,840 B of query planes, leaving 593,297,904 B.
 
 **The timed Release binary reproduced all 1,152 unstripped responses byte-for-byte** at 16,384 rows
 and 256-token blocks. The separate key-free run verified each cold 32K prompt echo and the complete
@@ -35,19 +42,9 @@ specified margin, not superiority. Neither the speed nor the answer result cover
 
 ### Dec 18: E4M3 indexer keys and queries
 
-Release core `640b3ba6f0c0…`, same deployment and A/X/A protocol as Dec 17 below. No arithmetic
-switches. All 32 CUDA replays and 94 paired numerical checks passed. **All three answer gates failed.**
-
-| A | X | A |
-|---:|---:|---:|
-| 3.998048 | 3.890150 | 4.002103 |
-| 4.005536 | 3.897084 | 4.015060 |
-| 4.008439 | 3.903177 | 4.008305 |
-
-**Cold median 3.897 s**, 2.70% below the faster control per bracket (median). TTFT 4.036 s, decode
-0.113 s. Separate 4,096-row screen 4.251 s. Admission margin fell to 962,477,552 B/card. Sequential
-answer-set prefill medians were 4.117, 4.117 and 4.095 s. Full 32K text restore and a 22-token
-extension of that frontier reproduced independent cold completion IDs. Neither counts as cold timing.
+Release core `640b3ba6f0c0…`, same deployment and A/X/A protocol as Dec 17 below. All 32 CUDA replays
+and 94 paired numerical checks passed. **All three answer gates failed.** Cold median 3.897 s; TTFT
+4.036 s, decode 0.113 s. Full 32K restore and a 22-token extension reproduced cold completion IDs.
 
 ### Dec 17: automatic Hopper TP arithmetic
 
@@ -155,12 +152,16 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits
 
-Prefill uses the project's two persistent cooperative megakernels per layer (pre-attention and
-post-attention with routed experts inside) around explicit attention/KV and collective stages; a per-op
-prefill split is not pursued. A separately instrumented Dec 19 build recorded 43 ordered pre/post
-pairs per card for each of two prefills and five decodes. Prefill used 264×256 then 132×384; decode used 528×256
-then 132×256. This counts owner grids, not graph nodes or all launches. The grouped post needs 200,704 B
-dynamic shared memory per CTA. No kernel may spill or use local memory.
+Prefill and decode use two persistent cooperative megakernels per layer, before attention and after
+the attention sum. Attention/KV, TP output projection and collectives still have explicit launches.
+A separate instrumented build **before** the Down change recorded 43 ordered pairs per GPU per chunk
+and decode step: 301 pairs on TP2, 1,978 on each mixed run (static and dynamic). These are actual
+owner grids, not graph nodes or total launches. The grouped post needs 200,704 B dynamic shared
+memory per CTA. No kernel may spill or use local memory.
+
+For device-local K1024 Down, the decode post stages six routes per pair of CTA barriers, retaining
+16 ordered FP32 partials per column. It skips a grid join only when there are no separate Down tiles.
+The CUDA panel replay exercises top-k 2/6/7/13, including partial and repeated panels.
 
 Cards are capped at 400 W. Attribution uses events and isolated changes, not hardware counters.
 
@@ -200,7 +201,6 @@ indexer passed 42/47; grouped BF16 alone passed 45/47. These combinations are no
 
 ## Open work
 
-- Investigate the decode increase. Verify mixed CPU/GPU inference and measure it separately.
-- Expert movement between tiers has not shown payback in the prefill lane.
-- Hosted (CUDA + CPU expert tier) prefill: CPU expert service dominates; admission counted clean model file
-  cache as unavailable memory.
+- Measure compute, HBM and communication ceilings for both phases. vLLM timing is not a hardware roofline.
+- Recheck dynamic vs static service including migration and retirement costs on the final optimized build.
+  See the [mixed example and correctness results](DEEPSEEK_V4.md).

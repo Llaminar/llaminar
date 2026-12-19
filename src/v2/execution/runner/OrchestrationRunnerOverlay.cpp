@@ -4,6 +4,8 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "models/ModelCapabilities.h"
+#include "models/deepseek4/DeepSeekV4MappedWidths.h"
 
 namespace llaminar2
 {
@@ -4088,7 +4090,9 @@ namespace llaminar2
         {
             const int configured_cache_entries =
                 debugEnv().execution.prefill_graph_max_cached_buckets;
-            const bool exact = plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline();
+            const bool exact = (plan_.runtime.ngram_table_placement && plan_.runtime.ngram_table_placement->fixedHeadPipeline()) ||
+                (model_ctx_ && model_ctx_->architecture() == kDeepSeekV4Architecture &&
+                 deepseek4::requiresExactMappedWidths(config_.moe_routed_expert_plan.get()));
             if (!exact && configured_cache_entries <=
                 static_cast<int>(
                     kExpertOverlayPrefillGraphIdentityReserve))
