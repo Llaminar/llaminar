@@ -9,7 +9,8 @@ else
 fi
 
 scan_root="${repo_root}/src"
-debug_env_file="src/v2/utils/DebugEnv.h"
+debug_env_header="src/v2/utils/DebugEnv.h"
+debug_env_source="src/v2/utils/DebugEnv.cpp"
 pattern='(^|[^[:alnum:]_])(std::)?getenv[[:space:]]*\('
 mpi_schema_file="src/v2/utils/MPISessionEnvironment.h"
 # MPI setup mutates its process environment before each native exec. Its tiny
@@ -55,7 +56,7 @@ is_allowed_file()
 {
     local rel_path="$1"
 
-    if [[ "${rel_path}" == "${debug_env_file}" ]]; then
+    if [[ "${rel_path}" == "${debug_env_header}" || "${rel_path}" == "${debug_env_source}" ]]; then
         return 0
     fi
 
