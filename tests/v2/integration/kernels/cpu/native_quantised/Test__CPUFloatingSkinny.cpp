@@ -4,13 +4,16 @@
  *
  * The suite crosses the historical N=128 dispatch boundary, odd row tails,
  * odd thread counts, contiguous/transposed weights and alpha/beta epilogues.
- * All floating weight formats keep FP32 activations. Outputs are compared as
+ * Verifier projections keep FP32 activations; the layout replay separately
+ * checks homogeneous BF16 prefill with FP32 output. Outputs are compared as
  * bytes, including signed zero: a numerically harmless extra +0 is not an
  * equivalent MTP publication program. No model or accelerator is required.
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -61,6 +64,105 @@ namespace
                 with_previous ? &previous : nullptr, with_bias ? &bias : nullptr);
             ASSERT_EQ(std::memcmp(&actual, &expected, sizeof(float)), 0)
                 << "sample=" << sample << " bias=" << with_bias << " beta=" << beta;
+        }
+    }
+
+    /**
+     * @test A single selected K coordinate must recover the corresponding weight row.
+     * Plain [K,N] and [N,K] storage are not the interleaved pairs consumed by
+     * BF16 dot-product tiles. Distinct integral weights expose a misplaced pair
+     * without any tolerance or dependence on the engine's reduction order.
+     */
+    TEST(CPUFloatingPrefill, BF16PreservesBothLogicalWeightLayouts)
+    {
+        constexpr int k = 64;
+        ThreadBudget budget(3);
+        // The skinny contract is available on every CPU. oneDNN also owns
+        // homogeneous prefill on backends with a BF16 matmul primitive; e.g.,
+        // an AVX2-only library reports dnnl_unimplemented for that operation.
+        using dt = dnnl::memory::data_type;
+        using tag = dnnl::memory::format_tag;
+        const bool librarySupportsBF16 = [] {
+            try
+            {
+                const dnnl::matmul::primitive_desc probe(gemm::onednn_engine(),
+                    dnnl::memory::desc({16, k}, dt::bf16, tag::ab),
+                    dnnl::memory::desc({k, 32}, dt::bf16, tag::ab),
+                    dnnl::memory::desc({16, 32}, dt::f32, tag::ab));
+                return true;
+            }
+            catch (const dnnl::error &error)
+            {
+                if (error.status != dnnl_unimplemented) throw;
+                return false;
+            }
+        }();
+        for (const auto [m, n] : std::array<std::pair<int, int>, 2>{{{16, 32}, {17, 33}}})
+        for (bool transposed : {false, true})
+        {
+            SCOPED_TRACE(::testing::Message() << "M=" << m << " N=" << n << " transposed=" << transposed);
+            std::vector<uint16_t> a(m * k, 0), b(k * n);
+            const auto weight = [](int inner, int col) {
+                return static_cast<float>((3 * inner + 11 * col) % 127 - 63);
+            };
+            for (int inner = 0; inner < k; ++inner)
+                for (int col = 0; col < n; ++col)
+                    b[transposed ? col * k + inner : inner * n + col] = simd::fp32_to_bf16(weight(inner, col));
+            // Sweep both members of every pair, including the K32 tile seam.
+            for (int start = 0; start < k; start += m)
+            {
+                std::fill(a.begin(), a.end(), 0);
+                for (int row = 0; row < m; ++row)
+                    a[row * k + (start + row) % k] = simd::fp32_to_bf16(1.0f);
+                const auto check = [&](auto matmul) {
+                    std::vector<float> output(m * n, 9182.5f);
+                    ASSERT_TRUE(matmul(a.data(), b.data(), output.data(), m, n, k, transposed, 1.0f, 0.0f));
+                    for (int row = 0; row < m; ++row)
+                        for (int col = 0; col < n; ++col)
+                            ASSERT_EQ(output[row * n + col], weight((start + row) % k, col))
+                                << "start=" << start << " row=" << row << " col=" << col;
+                };
+                check(gemm::run_bf16_skinny_matmul);
+                if (librarySupportsBF16) check(gemm::run_onednn_bf16_matmul);
+            }
+        }
+    }
+
+    /**
+     * @test Check a serving-depth FP32 dot against an independent serial FMA
+     * oracle, not another call through the same GEMM implementation. Keep the
+     * wide-column schedule and a partial row tile while bounding test cost.
+     */
+    TEST(CPUFloatingPrefill, LongReductionMatchesSerialFmaAcrossTeams)
+    {
+        constexpr int m = 17, n = 129, k = 4096;
+        constexpr float alpha = 1.5f, beta = -0.25f;
+        std::mt19937 random(0xc0ffee);
+        std::uniform_real_distribution<float> distribution(-2.0f, 2.0f);
+        std::vector<float> a(m * k), b(n * k), previous(m * n), expected(m * n);
+        for (auto *values : {&a, &b, &previous})
+            for (float &value : *values) value = distribution(random);
+        for (bool transposed : {false, true})
+        {
+            for (int row = 0; row < m; ++row)
+                for (int col = 0; col < n; ++col)
+                {
+                    float dot = 0.0f;
+                    for (int inner = 0; inner < k; ++inner)
+                        dot = std::fma(a[row * k + inner], b[transposed ? col * k + inner : inner * n + col], dot);
+                    // The scaled dot must round before the previous-output FMA.
+                    volatile float product = alpha * dot;
+                    expected[row * n + col] = std::fma(beta, previous[row * n + col], product);
+                }
+            for (int threads : {1, 3, 8})
+            {
+                ThreadBudget budget(threads);
+                auto actual = previous;
+                ASSERT_TRUE(gemm::run_fp32_skinny_matmul(a.data(), b.data(), actual.data(),
+                    m, n, k, transposed, alpha, beta));
+                ASSERT_EQ(std::memcmp(actual.data(), expected.data(), expected.size() * sizeof(float)), 0)
+                    << "threads=" << threads << " transposed=" << transposed;
+            }
         }
     }
 
