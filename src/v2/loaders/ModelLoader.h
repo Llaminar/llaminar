@@ -50,6 +50,7 @@ namespace llaminar2
     class TensorBase;
     class IMPIContext;
     class Qwen4ExpSidecarManifest;
+    class NemoChonkSidecarManifest;
 
     // =============================================================================
     // GGUF TYPE DEFINITIONS
@@ -386,6 +387,8 @@ namespace llaminar2
 
         /** @return Authenticated predictor policies/native source manifest, or nullptr. */
         const Qwen4ExpSidecarManifest *predictorManifest() const noexcept override;
+        /** @return Authenticated NemoChonk MTP sidecar manifest, or nullptr. */
+        const NemoChonkSidecarManifest *nemoChonkPredictorManifest() const noexcept override;
 
 
         /**
@@ -693,6 +696,7 @@ namespace llaminar2
         std::unordered_map<std::string, GGUFTensorInfo> repacked_q4_0_tensor_infos_;
         std::unique_ptr<ModelLoader> predictor_loader_;
         std::unique_ptr<Qwen4ExpSidecarManifest> predictor_manifest_;
+        std::unique_ptr<NemoChonkSidecarManifest> nemochonk_predictor_manifest_;
 
         /** @brief Transcode a loaded Q8_0 tensor into a genuine Q4_0Tensor for Track 77 Lever C. */
         std::shared_ptr<TensorBase> maybeRepackQ8ToQ4_0(

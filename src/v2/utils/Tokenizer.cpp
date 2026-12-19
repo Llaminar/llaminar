@@ -63,7 +63,9 @@ namespace llaminar2
         const auto pre = metadata.find("tokenizer.ggml.pre");
         if (pre == metadata.end() || pre->second.type != GGUFValueType::STRING)
             throw std::invalid_argument("Missing STRING tokenizer.ggml.pre; token boundaries cannot be inferred");
-        pre_tokenizer_ = std::make_unique<TextPreTokenizer>(parseTextPreTokenizerProfile(pre->second.asString()));
+        const auto pre_profile = parseTextPreTokenizerProfile(pre->second.asString());
+        pre_tokenizer_ = std::make_unique<TextPreTokenizer>(pre_profile);
+        ignore_merges_ = (pre_profile == TextPreTokenizerProfile::TekkenNum3);
 
         // Extract vocabulary tokens
         auto tokens_it = metadata.find("tokenizer.ggml.tokens");
@@ -612,6 +614,24 @@ namespace llaminar2
         if (text.empty())
         {
             return {};
+        }
+
+        // Tekken/Tiktoken-style vocabularies emit whole pre-tokenized words directly
+        // when the exact byte-encoded string exists in vocab_map_, matching llama.cpp's
+        // ignore_merges policy.
+        if (ignore_merges_)
+        {
+            std::string encoded;
+            encoded.reserve(text.size() * 2);
+            for (unsigned char c : text)
+            {
+                encoded += byte_encoder_[c];
+            }
+            auto whole_it = vocab_map_.find(encoded);
+            if (whole_it != vocab_map_.end())
+            {
+                return {whole_it->second};
+            }
         }
 
         // Convert text to initial token sequence (one token per byte)
