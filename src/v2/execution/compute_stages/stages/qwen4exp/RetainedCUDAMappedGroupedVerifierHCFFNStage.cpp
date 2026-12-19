@@ -312,6 +312,12 @@ namespace
                        ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                        : CollectiveGraphCaptureAuthority::RuntimeBackend;
         }
+        StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+        {
+            return decl_.dispatch.has_value()
+                       ? StageOwnedActivationPacketRole::Dispatch
+                       : StageOwnedActivationPacketRole::None;
+        }
 
         StageBufferContract bufferContract() const override
         {

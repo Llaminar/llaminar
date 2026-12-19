@@ -387,6 +387,11 @@ namespace llaminar2
         {
             return CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
         }
+        /** @return Stage-owned mapped activation dispatch packet authority. */
+        StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+        {
+            return StageOwnedActivationPacketRole::Dispatch;
+        }
         /** @return Stable batch-stage diagnostic name. */
         std::string name() const override;
         /** @return Whether CUDA/ROCm provides the batch kernel. */
@@ -696,6 +701,11 @@ namespace llaminar2
         CollectiveGraphCaptureAuthority collectiveGraphCaptureAuthority() const noexcept override
         {
             return CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer;
+        }
+        /** @return Stage-owned mapped activation return packet authority. */
+        StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+        {
+            return StageOwnedActivationPacketRole::Return;
         }
         /** @return Stable batch-stage diagnostic name. */
         std::string name() const override;
