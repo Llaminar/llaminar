@@ -1563,4 +1563,216 @@ namespace llaminar2::nemochonk::test
 #endif
     }
 
+    /**
+     * @brief Wave 4 focused decode regression: verifies BOTH Q8_0 and FP32 `ssm_alpha`/`ssm_beta[0..2]`
+     *        decode paths and proves exact 0-ULP serial (`4 x M=1`) == grouped (`M=4` RT=4) equivalence
+     *        plus CPU reference parity with NaN-poisoned scratch.
+     */
+    TEST(NemoChonkMegakernelReplay, GDP_Decode_SSMAlphaBeta_M1vsM4_0ULP_Parity)
+    {
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
+        constexpr int M = 4;
+        constexpr int H = 256;
+        constexpr int hl = 6;
+        constexpr int dk = 128;
+        constexpr int dv = 64;
+        constexpr int q_dim = hl * dk;
+        constexpr int v_dim = hl * dv;
+        constexpr int local_ch = q_dim + 3 * (q_dim + v_dim);
+
+        std::mt19937 rng(4242);
+        auto makeFp32 = [](const float *p, int r, int c) {
+            MatrixDesc d{};
+            d.encoding = MatrixEncoding::FP32;
+            d.rows = r;
+            d.cols = c;
+            d.floating_data = p;
+            return d;
+        };
+        auto embed = randVec(M * H, rng, 0.35f);
+        auto hc_read = randVec(3, rng, 0.4f);
+        auto attn_norm = randVec(H, rng, 0.5f);
+        auto ssm_a = randVec(hl, rng, 0.5f);
+        for (float &x : ssm_a) x = -std::fabs(x) - 0.1f;
+        auto ssm_dt = randVec(hl, rng, 0.2f);
+        auto ssm_norm = randVec(v_dim, rng, 0.5f);
+        auto conv_q = randVec(q_dim * 4, rng, 0.25f);
+        std::vector<float> conv_k[3], conv_v[3];
+        for (int p = 0; p < 3; ++p)
+        {
+            conv_k[p] = randVec(q_dim * 4, rng, 0.25f);
+            conv_v[p] = randVec(v_dim * 4, rng, 0.25f);
+        }
+        auto init_conv = randVec(3 * local_ch, rng, 0.2f);
+        auto init_ssm = randVec(hl * dk * dv, rng, 0.15f);
+
+        auto wq = makeRandomQ8_0(q_dim, H, rng);
+        auto wg = makeRandomQ8_0(v_dim, H, rng);
+        auto wo = makeRandomQ8_0(H, v_dim, rng);
+        QuantisedMatrixHost wk[3], wv[3];
+        for (int p = 0; p < 3; ++p)
+        {
+            wk[p] = makeRandomQ8_0(q_dim, H, rng);
+            wv[p] = makeRandomQ8_0(v_dim, H, rng);
+        }
+        auto w_alpha_q8 = makeRandomQ8_0(hl, H, rng);
+        QuantisedMatrixHost w_beta_q8[3];
+        for (int p = 0; p < 3; ++p)
+            w_beta_q8[p] = makeRandomQ8_0(hl, H, rng);
+        auto w_alpha_f32 = randVec(hl * H, rng, 0.1f);
+        std::vector<float> w_beta_f32[3];
+        for (int p = 0; p < 3; ++p)
+            w_beta_f32[p] = randVec(hl * H, rng, 0.1f);
+
+        GpuStream stream;
+        GpuBuf d_embed(embed.size() * 4); d_embed.upload(embed);
+        GpuBuf d_streams(M * 3 * H * 4);
+        GpuBuf d_out(M * H * 4);
+        GpuBuf d_hc_read(hc_read.size() * 4); d_hc_read.upload(hc_read);
+        GpuBuf d_attn_norm(attn_norm.size() * 4); d_attn_norm.upload(attn_norm);
+        GpuBuf d_ssm_a(ssm_a.size() * 4); d_ssm_a.upload(ssm_a);
+        GpuBuf d_ssm_dt(ssm_dt.size() * 4); d_ssm_dt.upload(ssm_dt);
+        GpuBuf d_ssm_norm(ssm_norm.size() * 4); d_ssm_norm.upload(ssm_norm);
+        GpuBuf d_conv_q(conv_q.size() * 4); d_conv_q.upload(conv_q);
+        GpuBuf d_wq_p(wq.payload.size()); d_wq_p.upload(wq.payload);
+        GpuBuf d_wq_s(wq.scales_bytes.size()); d_wq_s.upload(wq.scales_bytes);
+        GpuBuf d_wg_p(wg.payload.size()); d_wg_p.upload(wg.payload);
+        GpuBuf d_wg_s(wg.scales_bytes.size()); d_wg_s.upload(wg.scales_bytes);
+        GpuBuf d_wo_p(wo.payload.size()); d_wo_p.upload(wo.payload);
+        GpuBuf d_wo_s(wo.scales_bytes.size()); d_wo_s.upload(wo.scales_bytes);
+        GpuBuf d_wa_p(w_alpha_q8.payload.size()); d_wa_p.upload(w_alpha_q8.payload);
+        GpuBuf d_wa_s(w_alpha_q8.scales_bytes.size()); d_wa_s.upload(w_alpha_q8.scales_bytes);
+        GpuBuf d_wa_f32(w_alpha_f32.size() * 4); d_wa_f32.upload(w_alpha_f32);
+        GpuBuf d_conv_k[3], d_conv_v[3], d_wk_p[3], d_wk_s[3], d_wv_p[3], d_wv_s[3], d_wb_p[3], d_wb_s[3], d_wb_f32[3];
+        for (int p = 0; p < 3; ++p)
+        {
+            d_conv_k[p] = GpuBuf(conv_k[p].size() * 4); d_conv_k[p].upload(conv_k[p]);
+            d_conv_v[p] = GpuBuf(conv_v[p].size() * 4); d_conv_v[p].upload(conv_v[p]);
+            d_wk_p[p] = GpuBuf(wk[p].payload.size()); d_wk_p[p].upload(wk[p].payload);
+            d_wk_s[p] = GpuBuf(wk[p].scales_bytes.size()); d_wk_s[p].upload(wk[p].scales_bytes);
+            d_wv_p[p] = GpuBuf(wv[p].payload.size()); d_wv_p[p].upload(wv[p].payload);
+            d_wv_s[p] = GpuBuf(wv[p].scales_bytes.size()); d_wv_s[p].upload(wv[p].scales_bytes);
+            d_wb_p[p] = GpuBuf(w_beta_q8[p].payload.size()); d_wb_p[p].upload(w_beta_q8[p].payload);
+            d_wb_s[p] = GpuBuf(w_beta_q8[p].scales_bytes.size()); d_wb_s[p].upload(w_beta_q8[p].scales_bytes);
+            d_wb_f32[p] = GpuBuf(w_beta_f32[p].size() * 4); d_wb_f32[p].upload(w_beta_f32[p]);
+        }
+        GpuBuf d_conv_state(init_conv.size() * 4);
+        GpuBuf d_ssm_state(init_ssm.size() * 4);
+        const std::size_t sbytes = gdpScratchBytes(M, H, hl, dk, dv);
+        GpuBuf d_scratch(sbytes);
+        GpuBuf d_grid_barrier(16 * sizeof(std::uint32_t));
+        d_grid_barrier.upload(std::vector<std::uint32_t>(16, 0u));
+
+        for (bool use_q8_ab : {true, false})
+        {
+            const std::string tag = use_q8_ab ? "Q8_0_ab" : "FP32_ab";
+            // 1. CPU reference
+            std::vector<float> cpu_streams(M * 3 * H, 0.0f), cpu_out(M * H, 0.0f);
+            std::vector<float> cpu_conv = init_conv, cpu_ssm = init_ssm;
+            GDPMegakernelInvocation cpu_inv{};
+            cpu_inv.prev_epilogue.kind = PrevEpilogueKind::InitWideResFromEmbed;
+            cpu_inv.prev_epilogue.prev_ar_buf = embed.data();
+            cpu_inv.streams = cpu_streams.data();
+            cpu_inv.mixer_out = cpu_out.data();
+            cpu_inv.hc_attn_read = hc_read.data();
+            cpu_inv.attn_norm_w = attn_norm.data();
+            cpu_inv.wq = wq.makeDesc(wq.payload.data(), wq.scales_bytes.data());
+            cpu_inv.wg = wg.makeDesc(wg.payload.data(), wg.scales_bytes.data());
+            cpu_inv.wo = wo.makeDesc(wo.payload.data(), wo.scales_bytes.data());
+            cpu_inv.ssm_alpha = use_q8_ab ? w_alpha_q8.makeDesc(w_alpha_q8.payload.data(), w_alpha_q8.scales_bytes.data())
+                                          : makeFp32(w_alpha_f32.data(), hl, H);
+            cpu_inv.conv_q_w = conv_q.data();
+            for (int p = 0; p < 3; ++p)
+            {
+                cpu_inv.wk[p] = wk[p].makeDesc(wk[p].payload.data(), wk[p].scales_bytes.data());
+                cpu_inv.wv[p] = wv[p].makeDesc(wv[p].payload.data(), wv[p].scales_bytes.data());
+                cpu_inv.ssm_beta[p] = use_q8_ab ? w_beta_q8[p].makeDesc(w_beta_q8[p].payload.data(), w_beta_q8[p].scales_bytes.data())
+                                                : makeFp32(w_beta_f32[p].data(), hl, H);
+                cpu_inv.conv_k_w[p] = conv_k[p].data();
+                cpu_inv.conv_v_w[p] = conv_v[p].data();
+            }
+            cpu_inv.ssm_a = ssm_a.data();
+            cpu_inv.ssm_dt_bias = ssm_dt.data();
+            cpu_inv.ssm_norm_w = ssm_norm.data();
+            cpu_inv.conv_state = cpu_conv.data();
+            cpu_inv.ssm_state = cpu_ssm.data();
+            cpu_inv.d_model = H; cpu_inv.h_local = hl; cpu_inv.d_k = dk; cpu_inv.d_v = dv;
+            cpu_inv.max_rows = M; cpu_inv.rms_eps = 1e-5f; cpu_inv.decay_min = -4.0f;
+            cpu::nemochonk::executeGDP(cpu_inv);
+
+            // 2. GPU M=4 grouped decode (exercises RT=4 weight reuse + ssm_alpha/beta decode!)
+            d_conv_state.upload(init_conv);
+            d_ssm_state.upload(init_ssm);
+            d_scratch.poisonNaN();
+            GDPMegakernelInvocation gpu_inv = cpu_inv;
+            gpu_inv.prev_epilogue.prev_ar_buf = d_embed.as<const float>();
+            gpu_inv.streams = d_streams.as<float>();
+            gpu_inv.mixer_out = d_out.as<float>();
+            gpu_inv.hc_attn_read = d_hc_read.as<const float>();
+            gpu_inv.attn_norm_w = d_attn_norm.as<const float>();
+            gpu_inv.wq = wq.makeDesc(d_wq_p.ptr, d_wq_s.ptr);
+            gpu_inv.wg = wg.makeDesc(d_wg_p.ptr, d_wg_s.ptr);
+            gpu_inv.wo = wo.makeDesc(d_wo_p.ptr, d_wo_s.ptr);
+            gpu_inv.ssm_alpha = use_q8_ab ? w_alpha_q8.makeDesc(d_wa_p.ptr, d_wa_s.ptr)
+                                          : makeFp32(d_wa_f32.as<const float>(), hl, H);
+            gpu_inv.conv_q_w = d_conv_q.as<const float>();
+            for (int p = 0; p < 3; ++p)
+            {
+                gpu_inv.wk[p] = wk[p].makeDesc(d_wk_p[p].ptr, d_wk_s[p].ptr);
+                gpu_inv.wv[p] = wv[p].makeDesc(d_wv_p[p].ptr, d_wv_s[p].ptr);
+                gpu_inv.ssm_beta[p] = use_q8_ab ? w_beta_q8[p].makeDesc(d_wb_p[p].ptr, d_wb_s[p].ptr)
+                                                : makeFp32(d_wb_f32[p].as<const float>(), hl, H);
+                gpu_inv.conv_k_w[p] = d_conv_k[p].as<const float>();
+                gpu_inv.conv_v_w[p] = d_conv_v[p].as<const float>();
+            }
+            gpu_inv.ssm_a = d_ssm_a.as<const float>();
+            gpu_inv.ssm_dt_bias = d_ssm_dt.as<const float>();
+            gpu_inv.ssm_norm_w = d_ssm_norm.as<const float>();
+            gpu_inv.conv_state = d_conv_state.as<float>();
+            gpu_inv.ssm_state = d_ssm_state.as<float>();
+            gpu_inv.scratch = d_scratch.ptr;
+            gpu_inv.scratch_bytes = sbytes;
+            gpu_inv.grid_barrier = d_grid_barrier.as<std::uint32_t>();
+
+#ifdef HAVE_CUDA
+            cuda::nemochonk::launchNemoChonkGDP(gpu_inv, stream.s);
+#else
+            rocm::nemochonk::launchNemoChonkGDP(gpu_inv, stream.s);
+#endif
+            stream.sync();
+            auto grouped_out = d_out.download<float>(M * H);
+            auto grouped_ssm = d_ssm_state.download<float>(init_ssm.size());
+            auto grouped_conv = d_conv_state.download<float>(init_conv.size());
+            EXPECT_LT(maxAbsDiff(cpu_out, grouped_out), 2e-2f) << tag;
+            EXPECT_LT(maxAbsDiff(cpu_ssm, grouped_ssm), 2e-2f) << tag;
+            EXPECT_LT(maxAbsDiff(cpu_conv, grouped_conv), 2e-2f) << tag;
+
+            // 3. GPU 4 x M=1 serial decode — MUST be 0-ULP bitwise identical to M=4 grouped!
+            d_conv_state.upload(init_conv);
+            d_ssm_state.upload(init_ssm);
+            for (int t = 0; t < M; ++t)
+            {
+                d_scratch.poisonNaN();
+                GDPMegakernelInvocation s_inv = gpu_inv;
+                s_inv.max_rows = 1;
+                s_inv.prev_epilogue.prev_ar_buf = d_embed.as<const float>() + static_cast<std::size_t>(t) * H;
+                s_inv.streams = d_streams.as<float>() + static_cast<std::size_t>(t) * 3 * H;
+                s_inv.mixer_out = d_out.as<float>() + static_cast<std::size_t>(t) * H;
+#ifdef HAVE_CUDA
+                cuda::nemochonk::launchNemoChonkGDP(s_inv, stream.s);
+#else
+                rocm::nemochonk::launchNemoChonkGDP(s_inv, stream.s);
+#endif
+                stream.sync();
+            }
+            const std::string l_out = "GDP M=4 vs 4xM=1 mixer_out (" + tag + ")";
+            const std::string l_ssm = "GDP M=4 vs 4xM=1 ssm_state (" + tag + ")";
+            const std::string l_conv = "GDP M=4 vs 4xM=1 conv_state (" + tag + ")";
+            expectBitwiseEqual(grouped_out, d_out.download<float>(M * H), l_out.c_str());
+            expectBitwiseEqual(grouped_ssm, d_ssm_state.download<float>(init_ssm.size()), l_ssm.c_str());
+            expectBitwiseEqual(grouped_conv, d_conv_state.download<float>(init_conv.size()), l_conv.c_str());
+        }
+#endif
+    }
+
 } // namespace llaminar2::nemochonk::test

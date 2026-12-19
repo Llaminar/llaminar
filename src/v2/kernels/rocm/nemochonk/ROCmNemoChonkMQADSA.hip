@@ -81,7 +81,7 @@ namespace llaminar2::rocm::nemochonk
                 {
                     const bool defer_wr = (!inv.is_mtp_plain_residual &&
                                            inv.prev_epilogue.kind == PrevEpilogueKind::MoELatentUpWideResWrite);
-                    cooperativePrevEpilogue<kPrefill, kFastOnly>(
+                    cooperativePrevEpilogue<kPrefill, kFastOnly, kFastOnly && !kPrefill>(
                         grid, iq_tables, inv.prev_epilogue, inv.streams, M, H, 768, scratch, s_reduce, s_gemm, par_ss, defer_wr);
                     if (inv.is_mtp_plain_residual)
                     {
@@ -152,7 +152,11 @@ namespace llaminar2::rocm::nemochonk
                     *s_all_q8 = all_q8 ? 1 : 0;
                 }
                 __syncthreads();
-                if (*s_all_q8 != 0)
+                if constexpr (kFastOnly)
+                {
+                    cooperativeMatmulBatchQ8Decode(q8_codes_ptr(), q8_scales_ptr(), s_projs, 4, M);
+                }
+                else if (*s_all_q8 != 0)
                 {
                     cooperativeMatmulBatchQ8Decode(q8_codes_ptr(), q8_scales_ptr(), s_projs, 4, M);
                 }
@@ -170,7 +174,7 @@ namespace llaminar2::rocm::nemochonk
                         case 2: mw = inv.wv; dst = V_ptr(); stride = hd; break;
                         default: mw = inv.idx_k; dst = idx_k_raw_ptr(); stride = inv.idx_dim; break;
                         }
-                        cooperativeMatmul<false, false, kFastOnly>(iq_tables, cur_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), mw, dst, M, stride, 1.0f, nullptr);
+                        cooperativeMatmul<false, false, false>(iq_tables, cur_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), mw, dst, M, stride, 1.0f, nullptr);
                     }
                 }
                 if (use_sparse)
@@ -249,7 +253,7 @@ namespace llaminar2::rocm::nemochonk
             {
                 cooperativeQuantizeRowsQ8(idx_q_ln_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), M, H);
                 grid.sync();
-                cooperativeMatmul<false, kPrefill, kFastOnly>(iq_tables, idx_q_ln_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), inv.idx_q_b, idx_q_ptr(), M, inv.idx_heads * inv.idx_dim, 1.0f, s_gemm);
+                cooperativeMatmul<false, kPrefill, kFastOnly, kFastOnly && !kPrefill>(iq_tables, idx_q_ln_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), inv.idx_q_b, idx_q_ptr(), M, inv.idx_heads * inv.idx_dim, 1.0f, s_gemm);
                 grid.sync();
 
                 const int global_subwarp = gtid >> 5;
@@ -359,7 +363,7 @@ namespace llaminar2::rocm::nemochonk
 
             if constexpr (!kPrefill)
             {
-                constexpr int kSplits = 16;
+                constexpr int kSplits = 32;
                 constexpr float kLog2E = 1.44269504088896340736f;
                 // Place split-KV partials right after q8_sums in scratch (sized in mqaDsaScratchBytes for M <= 16)
                 float *split_buf = reinterpret_cast<float *>(
@@ -412,8 +416,17 @@ namespace llaminar2::rocm::nemochonk
                         for (int i = i_beg; i < i_end; ++i)
                         {
                             const int ik = sel ? sel[i] : i;
-                            s_kv_k[tid_m] = inv.kv_k_cache[static_cast<size_t>(ik) * hd + tid_m];
-                            s_kv_v[tid_m] = inv.kv_v_cache[static_cast<size_t>(ik) * hd + tid_m];
+                            if (tid_m < 64)
+                            {
+                                reinterpret_cast<float4 *>(s_kv_k)[tid_m] =
+                                    reinterpret_cast<const float4 *>(inv.kv_k_cache + static_cast<size_t>(ik) * hd)[tid_m];
+                            }
+                            else if (tid_m < 128)
+                            {
+                                const int j = tid_m - 64;
+                                reinterpret_cast<float4 *>(s_kv_v)[j] =
+                                    reinterpret_cast<const float4 *>(inv.kv_v_cache + static_cast<size_t>(ik) * hd)[j];
+                            }
                             __syncthreads();
                             if (valid_h)
                             {
@@ -627,7 +640,7 @@ namespace llaminar2::rocm::nemochonk
 
             cooperativeQuantizeRowsQ8(attn_out_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), M, q_dim);
             grid.sync();
-            cooperativeMatmul<false, kPrefill, kFastOnly>(iq_tables, attn_out_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), inv.wo, inv.mixer_out, M, H, 1.0f, s_gemm);
+            cooperativeMatmul<false, kPrefill, kFastOnly, kFastOnly && !kPrefill>(iq_tables, attn_out_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), inv.wo, inv.mixer_out, M, H, 1.0f, s_gemm);
             if (inv.device_cached_tokens_mut && blockIdx.x == 0 && threadIdx.x == 0)
             {
                 const int prev = *inv.device_cached_tokens_mut;
@@ -638,7 +651,7 @@ namespace llaminar2::rocm::nemochonk
             }
         }
 
-        __global__ __launch_bounds__(kMQAThreads, 2)
+        __global__ __launch_bounds__(kMQAThreads, 3)
         void rocmNemoChonkMQADSADecodeFastKernel(MQADSAMegakernelInvocation inv)
         {
             __shared__ float s_reduce[16];
@@ -674,16 +687,19 @@ namespace llaminar2::rocm::nemochonk
             runNemoChonkMQADSABody<true, false>(inv, iq_tables, s_reduce, &s_gemm, nullptr, nullptr);
         }
 
-        bool isFastMQAInvocation(const MQADSAMegakernelInvocation &inv) noexcept
+        bool isFastMQAInvocation(const MQADSAMegakernelInvocation &inv, bool use_prefill) noexcept
         {
-            return isFastQ8MXFP4Matrix(inv.wq) && isFastQ8MXFP4Matrix(inv.wk) &&
-                   isFastQ8MXFP4Matrix(inv.wv) && isFastQ8MXFP4Matrix(inv.wo) &&
-                   isFastQ8MXFP4Matrix(inv.idx_q_b) && isFastQ8MXFP4Matrix(inv.idx_k) &&
+            const auto checkMain = [&](const MatrixDesc &m) noexcept {
+                return use_prefill ? isFastQ8MXFP4Matrix(m) : isStrictQ8Matrix(m);
+            };
+            return checkMain(inv.wq) && checkMain(inv.wk) &&
+                   checkMain(inv.wv) && checkMain(inv.wo) &&
+                   checkMain(inv.idx_q_b) && checkMain(inv.idx_k) &&
                    isFastQ8MXFP4Matrix(inv.idx_proj) &&
                    (inv.prev_epilogue.kind != PrevEpilogueKind::MoELatentUpWideResWrite &&
                     inv.prev_epilogue.kind != PrevEpilogueKind::MTPPlainResidualMoELatentUp
                         ? true
-                        : isFastQ8MXFP4Matrix(inv.prev_epilogue.latent_up));
+                        : checkMain(inv.prev_epilogue.latent_up));
         }
     } // namespace
 
@@ -696,7 +712,7 @@ namespace llaminar2::rocm::nemochonk
         int cu_count = 0;
         (void)hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device);
         const bool use_prefill = (inv.max_rows >= 16);
-        const bool use_fast = isFastMQAInvocation(inv);
+        const bool use_fast = isFastMQAInvocation(inv, use_prefill);
         const void *fn = use_fast
             ? (use_prefill ? reinterpret_cast<const void *>(rocmNemoChonkMQADSAPrefillFastKernel)
                            : reinterpret_cast<const void *>(rocmNemoChonkMQADSADecodeFastKernel))

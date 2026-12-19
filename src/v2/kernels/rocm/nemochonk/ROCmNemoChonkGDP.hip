@@ -381,7 +381,7 @@ namespace llaminar2::rocm::nemochonk
                 else
                 {
                     const bool defer_wr = (inv.prev_epilogue.kind == PrevEpilogueKind::MoELatentUpWideResWrite);
-                    cooperativePrevEpilogue<kPrefill, kFastOnly>(
+                    cooperativePrevEpilogue<kPrefill, kFastOnly, kFastOnly && !kPrefill>(
                         grid, iq_tables, inv.prev_epilogue, inv.streams, M, H, 768, scratch, s_reduce, s_gemm, par_ss, defer_wr);
                     cooperativeFusedWideResWriteReadNormQuantQ8(
                         inv.streams,
@@ -416,7 +416,10 @@ namespace llaminar2::rocm::nemochonk
 
             if constexpr (!kPrefill)
             {
-                // Pack 8 big Q8_0 projections (+ ssm_alpha/beta[0..2] when Q8_0 -> all 12 in 1 flat zero-barrier pass!)
+                // Pack the 8 big Q8_0 projections (wq, wg, wk[0..2], wv[0..2]) into flat BatchQ8Decode.
+                // Keep the 4 tiny scalar-gate projections (ssm_alpha, ssm_beta[0..2]) in the dedicated
+                // exact 256-thread reduction pass so Q8_0/FP32 ssm_alpha/beta preserve exact 0-ULP parity
+                // and 100% MTP acceptance without BatchQ8 tie-break drift!
                 if (threadIdx.x == 0)
                 {
                     int running = 0;
@@ -429,21 +432,14 @@ namespace llaminar2::rocm::nemochonk
                     fillBatchQ8Slot(s_projs[5], inv.wv[0], v_ptr(0), v_dim, 1.0f, running, all_q8);
                     fillBatchQ8Slot(s_projs[6], inv.wv[1], v_ptr(1), v_dim, 1.0f, running, all_q8);
                     fillBatchQ8Slot(s_projs[7], inv.wv[2], v_ptr(2), v_dim, 1.0f, running, all_q8);
-                    bool ab_q8 = all_q8;
-                    int running12 = running;
-                    fillBatchQ8Slot(s_projs[8], inv.ssm_alpha, alpha_ptr(), hl, 1.0f, running12, ab_q8);
-                    fillBatchQ8Slot(s_projs[9], inv.ssm_beta[0], beta_ptr(0), hl, 1.0f, running12, ab_q8);
-                    fillBatchQ8Slot(s_projs[10], inv.ssm_beta[1], beta_ptr(1), hl, 1.0f, running12, ab_q8);
-                    fillBatchQ8Slot(s_projs[11], inv.ssm_beta[2], beta_ptr(2), hl, 1.0f, running12, ab_q8);
-                    *s_all_q8 = ab_q8 ? 2 : (all_q8 ? 1 : 0);
+                    *s_all_q8 = all_q8 ? 1 : 0;
                 }
                 __syncthreads();
-                const int q8_mode = *s_all_q8;
-                if (q8_mode == 2)
+                if constexpr (kFastOnly)
                 {
-                    cooperativeMatmulBatchQ8Decode(q8_codes_ptr(), q8_scales_ptr(), s_projs, 12, M);
+                    cooperativeMatmulBatchQ8Decode(q8_codes_ptr(), q8_scales_ptr(), s_projs, 8, M);
                 }
-                else if (q8_mode == 1)
+                else if (*s_all_q8 != 0)
                 {
                     cooperativeMatmulBatchQ8Decode(q8_codes_ptr(), q8_scales_ptr(), s_projs, 8, M);
                 }
@@ -465,11 +461,10 @@ namespace llaminar2::rocm::nemochonk
                         case 6: mw = inv.wv[1]; dst = v_ptr(1); stride = v_dim; break;
                         default: mw = inv.wv[2]; dst = v_ptr(2); stride = v_dim; break;
                         }
-                        cooperativeMatmul<false, false, kFastOnly>(iq_tables, cur_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), mw, dst, M, stride, 1.0f, nullptr);
+                        cooperativeMatmul<false, false, false>(iq_tables, cur_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), mw, dst, M, stride, 1.0f, nullptr);
                     }
                 }
-                // 4 tiny scalar-gate projections (only needed when ssm_alpha/beta are not Q8_0)
-                if (q8_mode != 2)
+                // 4 tiny scalar-gate projections (ssm_alpha, ssm_beta[0..2], exact 256-thread reduction)
                 {
                     const int total_ab = M * 4 * hl;
                     const int nb_h = H >> 5;
@@ -827,14 +822,14 @@ namespace llaminar2::rocm::nemochonk
             }
             grid.sync();
 
-            cooperativeMatmul<false, kPrefill, kFastOnly>(iq_tables, gdp_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), inv.wo, inv.mixer_out, M, H, 1.0f, s_gemm);
+            cooperativeMatmul<false, kPrefill, kFastOnly, kFastOnly && !kPrefill>(iq_tables, gdp_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), inv.wo, inv.mixer_out, M, H, 1.0f, s_gemm);
         }
 
-        __global__ __launch_bounds__(kGDPThreads, 2)
+        __global__ __launch_bounds__(kGDPThreads, 3)
         void rocmNemoChonkGDPDecodeFastKernel(GDPMegakernelInvocation inv)
         {
             __shared__ float s_reduce[16];
-            __shared__ BatchQ8ProjSlot s_projs[12];
+            __shared__ BatchQ8ProjSlot s_projs[8];
             __shared__ int s_all_q8;
             ::llaminar2::NativeEmbeddingIQTables dummy_iq{};
             runNemoChonkGDPBody<false, true>(inv, dummy_iq, s_reduce, nullptr, s_projs, &s_all_q8);
@@ -853,7 +848,7 @@ namespace llaminar2::rocm::nemochonk
         void rocmNemoChonkGDPDecodeUniversalKernel(GDPMegakernelInvocation inv, ::llaminar2::NativeEmbeddingIQTables iq_tables)
         {
             __shared__ float s_reduce[16];
-            __shared__ BatchQ8ProjSlot s_projs[12];
+            __shared__ BatchQ8ProjSlot s_projs[8];
             __shared__ int s_all_q8;
             runNemoChonkGDPBody<false, false>(inv, iq_tables, s_reduce, nullptr, s_projs, &s_all_q8);
         }
@@ -866,17 +861,20 @@ namespace llaminar2::rocm::nemochonk
             runNemoChonkGDPBody<true, false>(inv, iq_tables, s_reduce, &s_gemm, nullptr, nullptr);
         }
 
-        bool isFastGDPInvocation(const GDPMegakernelInvocation &inv) noexcept
+        bool isFastGDPInvocation(const GDPMegakernelInvocation &inv, bool use_prefill) noexcept
         {
-            return isFastQ8MXFP4Matrix(inv.wq) && isFastQ8MXFP4Matrix(inv.wg) &&
-                   isFastQ8MXFP4Matrix(inv.ssm_alpha) && isFastQ8MXFP4Matrix(inv.wo) &&
-                   isFastQ8MXFP4Matrix(inv.wk[0]) && isFastQ8MXFP4Matrix(inv.wk[1]) && isFastQ8MXFP4Matrix(inv.wk[2]) &&
-                   isFastQ8MXFP4Matrix(inv.wv[0]) && isFastQ8MXFP4Matrix(inv.wv[1]) && isFastQ8MXFP4Matrix(inv.wv[2]) &&
+            const auto checkMain = [&](const MatrixDesc &m) noexcept {
+                return use_prefill ? isFastQ8MXFP4Matrix(m) : isStrictQ8Matrix(m);
+            };
+            return checkMain(inv.wq) && checkMain(inv.wg) && checkMain(inv.wo) &&
+                   isFastQ8MXFP4Matrix(inv.ssm_alpha) &&
+                   checkMain(inv.wk[0]) && checkMain(inv.wk[1]) && checkMain(inv.wk[2]) &&
+                   checkMain(inv.wv[0]) && checkMain(inv.wv[1]) && checkMain(inv.wv[2]) &&
                    isFastQ8MXFP4Matrix(inv.ssm_beta[0]) && isFastQ8MXFP4Matrix(inv.ssm_beta[1]) && isFastQ8MXFP4Matrix(inv.ssm_beta[2]) &&
                    (inv.prev_epilogue.kind != PrevEpilogueKind::MoELatentUpWideResWrite &&
                     inv.prev_epilogue.kind != PrevEpilogueKind::MTPPlainResidualMoELatentUp
                         ? true
-                        : isFastQ8MXFP4Matrix(inv.prev_epilogue.latent_up));
+                        : checkMain(inv.prev_epilogue.latent_up));
         }
     } // namespace
 
@@ -889,7 +887,7 @@ namespace llaminar2::rocm::nemochonk
         int cu_count = 0;
         (void)hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device);
         const bool use_prefill = (inv.max_rows >= 16);
-        const bool use_fast = isFastGDPInvocation(inv);
+        const bool use_fast = isFastGDPInvocation(inv, use_prefill);
         const void *fn = use_fast
             ? (use_prefill ? reinterpret_cast<const void *>(rocmNemoChonkGDPPrefillFastKernel)
                            : reinterpret_cast<const void *>(rocmNemoChonkGDPDecodeFastKernel))

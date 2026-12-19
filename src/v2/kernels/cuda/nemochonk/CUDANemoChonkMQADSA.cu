@@ -650,7 +650,7 @@ namespace llaminar2::cuda::nemochonk
             }
         }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ >= 1200)
         __global__ __launch_bounds__(kMQAThreads, 2)
 #else
         __global__ __launch_bounds__(kMQAThreads, 3)

@@ -223,13 +223,15 @@ namespace llaminar2::rocm::nemochonk
             int K,
             int D,
             int F_exp,
-            float relu_clamp)
+            float relu_clamp,
+            int wave_id_override = -1,
+            int total_waves_override = 0)
         {
             constexpr int TILE_COLS = 16;
             const int tid = static_cast<int>(threadIdx.x);
             const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
-            const int wave_id = gtid >> 6;
-            const int total_waves = (static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 6;
+            const int wave_id = (wave_id_override >= 0) ? wave_id_override : (gtid >> 6);
+            const int total_waves = (total_waves_override > 0) ? total_waves_override : ((static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 6);
             const int lane = tid & 63;
             const int q = lane >> 4;        // 0..3 K-split
             const int in_q = lane & 15;     // 0..15
@@ -272,6 +274,9 @@ namespace llaminar2::rocm::nemochonk
                             std::uint8_t sc_cur = sc8[init_lin];
                             for (int kb = q; kb < nb_d; kb += 4)
                             {
+                                // Load VMEM activation scale BEFORE next-iter NT HBM2 prefetch (keeps vmcnt non-blocking, +0 extra VGPRs!)
+                                const int ablk = m * nb_d + kb;
+                                const float a_sc = q8_scales[ablk];
                                 const int kb_nxt = kb + 4;
                                 uint4 raw_nxt{};
                                 std::uint8_t sc_nxt = 0u;
@@ -288,9 +293,8 @@ namespace llaminar2::rocm::nemochonk
                                 const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc_cur);
                                 int32_t w[8];
                                 fast_gemm_detail::fastMXFP4Decode16B(raw_cur, w);
-                                const int ablk = m * nb_d + kb;
-                                const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u);
-                                const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u + 16u);
+                                const uint4 a0 = fast_gemm_detail::loadSAddrU4(q8_codes, static_cast<std::uint32_t>(ablk) * 32u);
+                                const uint4 a1 = fast_gemm_detail::loadSAddrU4(q8_codes, static_cast<std::uint32_t>(ablk) * 32u + 16u);
                                 int32_t dot = 0;
                                 dot = ::llaminar2::rocm_integer_contract::signedDot4(w[0], static_cast<int32_t>(a0.x), dot);
                                 dot = ::llaminar2::rocm_integer_contract::signedDot4(w[1], static_cast<int32_t>(a0.y), dot);
@@ -301,7 +305,7 @@ namespace llaminar2::rocm::nemochonk
                                 dot = ::llaminar2::rocm_integer_contract::signedDot4(w[6], static_cast<int32_t>(a1.z), dot);
                                 dot = ::llaminar2::rocm_integer_contract::signedDot4(w[7], static_cast<int32_t>(a1.w), dot);
                                 const float contrib = ::llaminar2::device_fp32_contract::multiply(
-                                    ::llaminar2::device_fp32_contract::multiply(w_scale, q8_scales[ablk]),
+                                    ::llaminar2::device_fp32_contract::multiply(w_scale, a_sc),
                                     static_cast<float>(dot));
                                 acc = ::llaminar2::device_fp32_contract::add(acc, contrib);
                                 raw_cur = raw_nxt;
@@ -478,6 +482,9 @@ namespace llaminar2::rocm::nemochonk
                             std::uint8_t sc_cur = sc8[init_lin];
                             for (int kb = q8; kb < nb_f; kb += 8)
                             {
+                                // Load VMEM activation scale BEFORE next-iter NT HBM2 prefetch (keeps vmcnt non-blocking, +0 extra VGPRs!)
+                                const int ablk = slot_idx * nb_f + kb;
+                                const float a_sc = q8_scales[ablk];
                                 const int kb_nxt = kb + 8;
                                 uint4 raw_nxt{};
                                 std::uint8_t sc_nxt = 0u;
@@ -494,9 +501,8 @@ namespace llaminar2::rocm::nemochonk
                                 const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc_cur);
                                 int32_t w[8];
                                 fast_gemm_detail::fastMXFP4Decode16B(raw_cur, w);
-                                const int ablk = slot_idx * nb_f + kb;
-                                const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u);
-                                const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u + 16u);
+                                const uint4 a0 = fast_gemm_detail::loadSAddrU4(q8_codes, static_cast<std::uint32_t>(ablk) * 32u);
+                                const uint4 a1 = fast_gemm_detail::loadSAddrU4(q8_codes, static_cast<std::uint32_t>(ablk) * 32u + 16u);
                                 int32_t dot = 0;
                                 dot = ::llaminar2::rocm_integer_contract::signedDot4(w[0], static_cast<int32_t>(a0.x), dot);
                                 dot = ::llaminar2::rocm_integer_contract::signedDot4(w[1], static_cast<int32_t>(a0.y), dot);
@@ -507,7 +513,7 @@ namespace llaminar2::rocm::nemochonk
                                 dot = ::llaminar2::rocm_integer_contract::signedDot4(w[6], static_cast<int32_t>(a1.z), dot);
                                 dot = ::llaminar2::rocm_integer_contract::signedDot4(w[7], static_cast<int32_t>(a1.w), dot);
                                 const float contrib = ::llaminar2::device_fp32_contract::multiply(
-                                    ::llaminar2::device_fp32_contract::multiply(w_scale, q8_scales[ablk]),
+                                    ::llaminar2::device_fp32_contract::multiply(w_scale, a_sc),
                                     static_cast<float>(dot));
                                 acc = ::llaminar2::device_fp32_contract::add(acc, contrib);
                                 raw_cur = raw_nxt;
@@ -1482,7 +1488,7 @@ namespace llaminar2::rocm::nemochonk
                         cooperativeQuantizeRowsQ8(cur, q8_codes, q8_scales, q8_sums, M, H);
                         grid.sync();
                     }
-                    cooperativeMatmul<false, kPrefill, kFastOnly>(iq_tables, cur, q8_codes, q8_scales, q8_sums,
+                    cooperativeMatmul<false, kPrefill, kFastOnly, kFastOnly && !kPrefill>(iq_tables, cur, q8_codes, q8_scales, q8_sums,
                                                        inv.dense_up, dense_hidden, M, F_dense, 1.0f, s_gemm);
                     grid.sync();
                     if (inv.dense_down.encoding == MatrixEncoding::NativeQuantised)
@@ -1496,7 +1502,7 @@ namespace llaminar2::rocm::nemochonk
                             dense_hidden[i] = clampedReluSqr(dense_hidden[i], inv.relu_clamp);
                     }
                     grid.sync();
-                    cooperativeMatmul<false, kPrefill, kFastOnly>(iq_tables, dense_hidden, q8_codes, q8_scales, q8_sums,
+                    cooperativeMatmul<false, kPrefill, kFastOnly, kFastOnly && !kPrefill>(iq_tables, dense_hidden, q8_codes, q8_scales, q8_sums,
                                                        inv.dense_down, inv.output_buf, M, H, 1.0f, s_gemm);
                     return;
                 }
@@ -1564,13 +1570,33 @@ namespace llaminar2::rocm::nemochonk
                 cooperativeQuantizeRowsQ8(sc_in, q8_sc_codes, q8_sc_scales, q8_sc_sums, M, H);
                 grid.sync();
 
-                // Phase 2: shared_up + latent_down + router_w back-to-back -> 1 grid.sync!
-                cooperativeMatmul<false, false, kFastOnly>(iq_tables, cur, q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(),
-                                                           inv.shared_up, sh_hidden_ptr(), M, F_sh, 1.0f, nullptr);
-                cooperativeMatmul<false, false, kFastOnly>(iq_tables, sc_in, q8_sc_codes, q8_sc_scales, q8_sc_sums,
-                                                           inv.latent_down, latent_ptr(), M, D, 1.0f, nullptr);
-                cooperativeMatmul<false, false, kFastOnly>(iq_tables, sc_in, nullptr, nullptr, nullptr,
-                                                           inv.router_w, router_logits_ptr(), M, E, 1.0f, nullptr);
+                // Phase 2: Concurrent wave-partitioned shared_up + latent_down + router_w -> 1 grid.sync!
+                // On 240 CTAs (960 resident waves): waves 0..511 run router_w (512 cols) CONCURRENTLY while
+                // waves 512..959 (448 waves) run shared_up (512 tiles) + latent_down (384 tiles) = 896 tiles (2.00/wave)!
+                const int total_waves_moe = gstride >> 6;
+                const int wave_id_moe = gtid >> 6;
+                const bool conc_p2 = kFastOnly && (total_waves_moe >= 640) &&
+                                     (inv.router_w.encoding == MatrixEncoding::FP32) && (E == 512) && ((H & 3) == 0);
+                if (!conc_p2 || wave_id_moe < 512)
+                {
+                    cooperativeMatmul<false, false, kFastOnly, false>(
+                        iq_tables, sc_in, nullptr, nullptr, nullptr,
+                        inv.router_w, router_logits_ptr(), M, E, 1.0f, nullptr,
+                        conc_p2 ? wave_id_moe : -1, conc_p2 ? 512 : 0);
+                }
+                if (!conc_p2 || wave_id_moe >= 512)
+                {
+                    const int w_q8 = conc_p2 ? (wave_id_moe - 512) : -1;
+                    const int nw_q8 = conc_p2 ? (total_waves_moe - 512) : 0;
+                    cooperativeMatmul<false, false, kFastOnly, kFastOnly>(
+                        iq_tables, cur, q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(),
+                        inv.shared_up, sh_hidden_ptr(), M, F_sh, 1.0f, nullptr,
+                        w_q8, nw_q8);
+                    cooperativeMatmul<false, false, kFastOnly, kFastOnly>(
+                        iq_tables, sc_in, q8_sc_codes, q8_sc_scales, q8_sc_sums,
+                        inv.latent_down, latent_ptr(), M, D, 1.0f, nullptr,
+                        w_q8, nw_q8);
+                }
                 grid.sync();
 
                 // Phase 3: RouterTopK + fused relu_sqr QuantQ8(sh_hidden -> slot 0) + QuantQ8(latent -> slot 1) -> 1 grid.sync!
@@ -1588,12 +1614,27 @@ namespace llaminar2::rocm::nemochonk
                 cooperativeQuantizeRowsQ8(latent_ptr(), q8_sc_codes, q8_sc_scales, q8_sc_sums, M, D);
                 grid.sync();
 
-                // Phase 4: shared_down (slot 0) + routed_up (slots 1..K)
-                cooperativeMatmul<false, false, kFastOnly>(iq_tables, sh_hidden_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(),
-                                                           inv.shared_down, inv.output_buf, M, out_stride, 1.0f, nullptr);
-                cooperativeRoutedUp<kFastOnly>(iq_tables, inv.routed_up_exps, topk_ids_ptr(), latent_ptr(),
-                                               q8_sc_codes, q8_sc_scales, q8_sc_sums,
-                                               routed_hidden_ptr(), M, K, D, F_exp, inv.relu_clamp);
+                // Phase 4: Concurrent wave-partitioned shared_down (slot 0) + routed_up (slots 1..K)!
+                // On 960 waves: M==1 assigns 320 waves to shared_down (384 tiles) + 640 waves to routed_up (640 tiles = 1 pass!);
+                // M>1 assigns 128 waves to shared_down + 832 waves to routed_up (~3 balanced passes each at M=4!).
+                const bool conc_p4 = kFastOnly && (total_waves_moe >= 640);
+                const int sh_waves = (M == 1) ? 320 : 128;
+                if (!conc_p4 || wave_id_moe < sh_waves)
+                {
+                    cooperativeMatmul<false, false, kFastOnly, kFastOnly>(
+                        iq_tables, sh_hidden_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(),
+                        inv.shared_down, inv.output_buf, M, out_stride, 1.0f, nullptr,
+                        conc_p4 ? wave_id_moe : -1, conc_p4 ? sh_waves : 0);
+                }
+                if (!conc_p4 || wave_id_moe >= sh_waves)
+                {
+                    cooperativeRoutedUp<kFastOnly>(
+                        iq_tables, inv.routed_up_exps, topk_ids_ptr(), latent_ptr(),
+                        q8_sc_codes, q8_sc_scales, q8_sc_sums,
+                        routed_hidden_ptr(), M, K, D, F_exp, inv.relu_clamp,
+                        conc_p4 ? (wave_id_moe - sh_waves) : -1,
+                        conc_p4 ? (total_waves_moe - sh_waves) : 0);
+                }
                 grid.sync();
 
                 // Phase 5: quantize active routed_hidden -> Q8 (only active M*K slots!)
@@ -1754,7 +1795,7 @@ namespace llaminar2::rocm::nemochonk
             runNemoChonkFFNMoEBody<false, true, 1>(inv, dummy_iq, s_reduce, nullptr);
         }
 
-        __global__ __launch_bounds__(kFFNThreads, 3)
+        __global__ __launch_bounds__(kFFNThreads, 4)
         void rocmNemoChonkMoEDecodeFastKernel(FFNMoEMegakernelInvocation inv)
         {
             __shared__ float s_reduce[16];
@@ -1803,15 +1844,18 @@ namespace llaminar2::rocm::nemochonk
             runNemoChonkFFNMoEBody<true, false, 2>(inv, iq_tables, s_reduce, &s_gemm);
         }
 
-        bool isFastFFNInvocation(const FFNMoEMegakernelInvocation &inv) noexcept
+        bool isFastFFNInvocation(const FFNMoEMegakernelInvocation &inv, bool use_prefill) noexcept
         {
+            const auto checkDense = [&](const MatrixDesc &m) noexcept {
+                return use_prefill ? isFastQ8MXFP4Matrix(m) : isStrictQ8Matrix(m);
+            };
             if (!inv.is_moe)
-                return isFastQ8MXFP4Matrix(inv.dense_up) && isFastQ8MXFP4Matrix(inv.dense_down);
+                return checkDense(inv.dense_up) && checkDense(inv.dense_down);
             return inv.routed_fast_q8_mxfp4 &&
                    isFastQ8MXFP4Matrix(inv.router_w) &&
-                   isFastQ8MXFP4Matrix(inv.latent_down) &&
-                   isFastQ8MXFP4Matrix(inv.shared_up) &&
-                   isFastQ8MXFP4Matrix(inv.shared_down);
+                   checkDense(inv.latent_down) &&
+                   checkDense(inv.shared_up) &&
+                   checkDense(inv.shared_down);
         }
     } // namespace
 
@@ -1824,7 +1868,7 @@ namespace llaminar2::rocm::nemochonk
         int cu_count = 0;
         (void)hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device);
         const bool use_prefill = (inv.max_rows >= 16);
-        const bool use_fast = isFastFFNInvocation(inv);
+        const bool use_fast = isFastFFNInvocation(inv, use_prefill);
         const void *fn = use_fast
             ? (inv.is_moe
                    ? (use_prefill ? reinterpret_cast<const void *>(rocmNemoChonkMoEPrefillFastKernel)
