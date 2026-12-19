@@ -31,6 +31,7 @@
 #include "v2/kernels/cpu/primitives/SoftmaxPrimitives_New.h"
 #include "v2/tensors/BlockStructures.h"
 #include "v2/tensors/FP16Utils.h"
+#include <iostream>
 
 using namespace llaminar2::primitives;
 using namespace llaminar2;

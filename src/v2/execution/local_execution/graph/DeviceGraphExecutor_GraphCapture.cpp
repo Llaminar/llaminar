@@ -53,6 +53,7 @@
 
 #include "PreparedFollowerCaptureTerminals.h"
 #include "memory/CPUStorageRoot.h"
+#include "utils/DebugEnv.h"
 namespace llaminar2
 {
     namespace {

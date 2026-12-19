@@ -24,6 +24,7 @@
 #include "tensors/Tensors.h"
 #include "backends/ComputeBackend.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
+#include <iostream>
 
 using namespace llaminar2;
 

@@ -3,6 +3,7 @@
  * @brief CUDA MoE grouped NativeQuantised prefill kernels, resource inspection, and prefill pipeline launcher.
  */
 #include "CUDAMoENativeQuantisedDecodeHelpers.cuh"
+#include "utils/DebugEnv.h"
 
 namespace
 {

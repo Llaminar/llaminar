@@ -32,6 +32,7 @@
 #include "kernels/cpu/turboquant/TurboQuantQuantizeKV.h"
 #include "tensors/Tensors.h"
 #include "utils/MPIContext.h"
+#include <iostream>
 
 using namespace llaminar2;
 

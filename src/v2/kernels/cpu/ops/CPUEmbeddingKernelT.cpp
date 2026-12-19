@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 #include <type_traits>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

@@ -3,6 +3,10 @@
  * @brief WeightManager cache, decode shards, proportional slicing, device-aware access, and preparation.
  */
 #include "WeightManagerInternal.h"
+#include <fstream>
+#include <chrono>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

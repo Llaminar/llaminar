@@ -524,7 +524,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                         if constexpr (Codebook == 5)
                             base[strip] = L::half(L::template superblockWords<5>(header, pass + strip * 16));
                         else
-                            base[strip] = Packed::template iq4xsBases<16>(header, pass + strip * 16);
+                            base[strip] = iq4xsBases<16>(header, pass + strip * 16);
                     }
                     const std::uint8_t *unit = first_unit;
                     for (int k = kb; k < superblock_end; ++k, unit += block_stride)
@@ -553,13 +553,13 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                 const coded_metadata::Q4KBaseFactors<F> q4k{
                                     base[strip], L::half(L::template superblockWords<5>(block_header, column) >> 16)};
                                 const auto factors = coded_metadata::reconstruct<5, Ops>(
-                                    Packed::template q4kCodes<16>(planes, column), q4k);
+                                    q4kCodes<16>(planes, column), q4k);
                                 scale0 = factors.primary;
                                 scale1 = factors.secondary;
                             }
                             else
                                 scale0 = coded_metadata::sourceScaleFactors<kNativeQuantisedIQ4XSSourceScaleCodebook, Ops>(
-                                    Packed::template iq4xsCodes<16>(planes, column), base[strip]).primary;
+                                    iq4xsCodes<16>(planes, column), base[strip]).primary;
     #pragma GCC unroll 4
                             for (std::size_t row = 0; row < Rows; ++row)
                             {

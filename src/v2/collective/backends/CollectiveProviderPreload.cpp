@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include "utils/DebugEnv.h"
 
 namespace llaminar2
 {

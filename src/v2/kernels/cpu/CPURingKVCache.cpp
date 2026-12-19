@@ -48,6 +48,7 @@ namespace llaminar2
 {
 
 #include "CPURingKVCacheAnchored.inl"
+#include "utils/Logger.h"
 
     namespace
     {

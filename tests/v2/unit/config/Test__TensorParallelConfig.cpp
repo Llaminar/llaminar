@@ -11,6 +11,7 @@
 #include "config/GDNHeadAssignment.h"
 #include "kernels/attention/AttentionHeadMapping.h"
 #include <algorithm>
+#include <iostream>
 
 namespace llaminar2
 {

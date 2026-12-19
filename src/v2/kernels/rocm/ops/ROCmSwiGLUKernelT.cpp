@@ -22,6 +22,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <string>
+#include "utils/Logger.h"
 
 // =========================================================================
 // Extern "C" declarations for HIP kernel wrappers

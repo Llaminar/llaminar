@@ -25,6 +25,7 @@
 #include <atomic>
 #include <barrier>
 #include <stdexcept>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

@@ -20,6 +20,7 @@
 #include <numeric>
 #include <iomanip>
 #include <omp.h>
+#include <iostream>
 
 using namespace llaminar2;
 

@@ -3,6 +3,8 @@
  * @brief DeviceGraphOrchestrator method shard (13852..17630).
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

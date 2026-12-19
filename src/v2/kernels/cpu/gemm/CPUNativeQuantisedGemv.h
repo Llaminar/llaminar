@@ -1,3 +1,4 @@
+#include "CPUNativeQuantisedPackedWeightsSIMD.h"
 /**
  * @file CPUNativeQuantisedGemv.h
  * @brief Architecture-dispatched CPU projections over canonical interleaved weights.
@@ -1513,7 +1514,7 @@ namespace llaminar2::cpu::native_quantised
         const CPUNativeQuantisedPackedWeights &packed, int chunk, int block, int column)
     {
         if (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded)
-            return packed.loadQ4KCodedFactors<16>(chunk, block, column);
+            return loadQ4KCodedFactors<16>(packed, chunk, block, column);
         if (packed.scaleEncoding() == CPUNativeQuantisedScaleEncoding::E8M0)
         {
             const auto e = _mm_loadu_si128(reinterpret_cast<const __m128i *>(
@@ -1521,7 +1522,7 @@ namespace llaminar2::cpu::native_quantised
             const auto biased = _mm_subs_epu8(e, _mm_set1_epi8(1));
             return {.primary = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(biased), 23))};
         }
-        return {.primary = packed.loadScales512(chunk, block, column),
+        return {.primary = loadScales512(packed, chunk, block, column),
                 .secondary = packed.is_asymmetric ? _mm512_cvtph_ps(_mm256_load_si256(
                     reinterpret_cast<const __m256i *>(packed.chunkMins(chunk, block) + column))) : _mm512_setzero_ps()};
     }
@@ -2852,10 +2853,10 @@ namespace llaminar2::cpu::native_quantised
             int_acc2 = _mm512_sub_epi32(int_acc2, q8WeightBias512(a_blk));
             int_acc3 = _mm512_sub_epi32(int_acc3, q8WeightBias512(a_blk));
             const uint16_t *b_scales = packed.chunkScales(chunk, kb);
-            const __m512 scale0 = packed.loadScales512(b_scales);
-            const __m512 scale1 = packed.loadScales512(b_scales + 16);
-            const __m512 scale2 = packed.loadScales512(b_scales + 32);
-            const __m512 scale3 = packed.loadScales512(b_scales + 48);
+            const __m512 scale0 = loadScales512(packed, b_scales);
+            const __m512 scale1 = loadScales512(packed, b_scales + 16);
+            const __m512 scale2 = loadScales512(packed, b_scales + 32);
+            const __m512 scale3 = loadScales512(packed, b_scales + 48);
 
             // Asymmetric correction: acc += a_scale * sum_qs * b_min[n]
             // mins are FP16; load via F16C convert to FP32
@@ -3804,7 +3805,7 @@ namespace llaminar2::cpu::native_quantised
             }
             const __m512i c0 = _mm512_sub_epi32(ia0, q8WeightBias512(a0));
             const __m512i c1 = _mm512_sub_epi32(ia1, q8WeightBias512(a1));
-            const __m512 w_scale = packed.loadScales512(packed.chunkScales(chunk, kb) + col_offset);
+            const __m512 w_scale = loadScales512(packed, packed.chunkScales(chunk, kb) + col_offset);
             fp0 = accumulateSingleScaleBlockAVX512(fp0, c0, w_scale,
                 nativeQuantisedFP16ScaleToFP32(a0.d), packed.numerical_policy);
             fp1 = accumulateSingleScaleBlockAVX512(fp1, c1, w_scale,
@@ -3842,7 +3843,7 @@ namespace llaminar2::cpu::native_quantised
                 ia = dotSignedQ8Weights512(ia, _mm512_set1_epi32(nativeActivationWord(a, group * 4)), w);
             }
             const __m512i c = _mm512_sub_epi32(ia, q8WeightBias512(a));
-            const __m512 w_scale = packed.loadScales512(packed.chunkScales(chunk, kb) + col_offset);
+            const __m512 w_scale = loadScales512(packed, packed.chunkScales(chunk, kb) + col_offset);
             fp = accumulateSingleScaleBlockAVX512(fp, c, w_scale,
                 nativeQuantisedFP16ScaleToFP32(a.d), packed.numerical_policy);
         }
@@ -3967,10 +3968,10 @@ namespace llaminar2::cpu::native_quantised
 
             // Scale (shared b_scales loads)
             const uint16_t *b_scales = packed.chunkScales(chunk, kb);
-            __m512 bs0 = packed.loadScales512(b_scales);
-            __m512 bs1 = packed.loadScales512(b_scales + 16);
-            __m512 bs2 = packed.loadScales512(b_scales + 32);
-            __m512 bs3 = packed.loadScales512(b_scales + 48);
+            __m512 bs0 = loadScales512(packed, b_scales);
+            __m512 bs1 = loadScales512(packed, b_scales + 16);
+            __m512 bs2 = loadScales512(packed, b_scales + 32);
+            __m512 bs3 = loadScales512(packed, b_scales + 48);
 
             // Admission binds signed Q8 to its symmetric catalogued source, so
             // there is no minimum plane (as in the 1-, 3- and 4-row kernels).
@@ -4078,8 +4079,8 @@ namespace llaminar2::cpu::native_quantised
                     dot1_1 = _mm512_sub_epi32(dot1_1, q8WeightBias512(activation1));
                     const uint16_t *scales =
                         packed.chunkScales(chunk, kb) + zbase * 16;
-                    const __m512 scale0 = packed.loadScales512(scales);
-                    const __m512 scale1 = packed.loadScales512(scales + 16);
+                    const __m512 scale0 = loadScales512(packed, scales);
+                    const __m512 scale1 = loadScales512(packed, scales + 16);
                     const float activation_scale0 =
                         nativeQuantisedFP16ScaleToFP32(activation0.d);
                     const float activation_scale1 =
@@ -4639,9 +4640,9 @@ namespace llaminar2::cpu::native_quantised
                 ia2_1 = _mm512_sub_epi32(ia2_1, q8WeightBias512(a2));
                 const uint16_t *scale_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
                 const __m512 bscale0 =
-                    packed.loadScales512(scale_ptr);
+                    loadScales512(packed, scale_ptr);
                 const __m512 bscale1 =
-                    packed.loadScales512(scale_ptr + 16);
+                    loadScales512(packed, scale_ptr + 16);
                 const float a0_scale = nativeQuantisedFP16ScaleToFP32(a0.d);
                 const float a1_scale = nativeQuantisedFP16ScaleToFP32(a1.d);
                 const float a2_scale = nativeQuantisedFP16ScaleToFP32(a2.d);
@@ -4971,9 +4972,9 @@ namespace llaminar2::cpu::native_quantised
                 ia3_1 = _mm512_sub_epi32(ia3_1, q8WeightBias512(a3));
                 const uint16_t *scale_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
                 const __m512 bscale0 =
-                    packed.loadScales512(scale_ptr);
+                    loadScales512(packed, scale_ptr);
                 const __m512 bscale1 =
-                    packed.loadScales512(scale_ptr + 16);
+                    loadScales512(packed, scale_ptr + 16);
 
                 const float a0_scale = nativeQuantisedFP16ScaleToFP32(a0.d);
                 const float a1_scale = nativeQuantisedFP16ScaleToFP32(a1.d);

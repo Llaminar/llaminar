@@ -14,6 +14,7 @@
 #include <random>
 #include <chrono>
 #include <cstring>
+#include <iostream>
 
 using namespace llaminar2;
 

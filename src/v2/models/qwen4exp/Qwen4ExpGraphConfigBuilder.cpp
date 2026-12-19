@@ -13,6 +13,7 @@
 #include "../qwen35moe/Qwen35MoEGraphConfigBuilder.h"
 #include "../../interfaces/IModelContext.h"
 #include <stdexcept>
+#include "utils/DebugEnv.h"
 
 namespace llaminar2
 {

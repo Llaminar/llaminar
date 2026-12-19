@@ -38,6 +38,7 @@
 #include "../../utils/CPUProjectionTestWorkspace.h"
 #include "v2/kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #include "v2/kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test;

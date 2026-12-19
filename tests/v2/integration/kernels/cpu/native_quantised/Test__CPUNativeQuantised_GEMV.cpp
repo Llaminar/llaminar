@@ -60,6 +60,7 @@
 #include "utils/VerifierRowTestInventory.h"
 #include "utils/CPUProjectionTestWorkspace.h"
 #include "utils/NativeQuantisedPreparedByteFixture.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::cpu::native_quantised;

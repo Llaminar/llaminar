@@ -12,6 +12,7 @@
 #include <atomic>
 #include <future>
 #include <gtest/gtest.h>
+#include <chrono>
 namespace
 {
 using namespace llaminar2::test::recorded_head;

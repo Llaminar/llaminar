@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "kernels/cpu/rotation/ActivationRotation.h"
+#include "utils/Logger.h"
 
 using namespace llaminar2;
 

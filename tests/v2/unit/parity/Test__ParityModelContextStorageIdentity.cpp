@@ -12,6 +12,8 @@
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
 #include <unistd.h>
+#include <fstream>
+#include <filesystem>
 
 namespace llaminar2::test::parity
 {

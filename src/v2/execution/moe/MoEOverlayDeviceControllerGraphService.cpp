@@ -62,6 +62,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2
 {

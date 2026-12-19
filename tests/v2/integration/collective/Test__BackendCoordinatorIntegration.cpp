@@ -52,6 +52,7 @@ using namespace llaminar2;
 #ifdef HAVE_CUDA
 
 #include <cuda_runtime.h>
+#include <iostream>
 
 namespace gpu_helper_cuda
 {

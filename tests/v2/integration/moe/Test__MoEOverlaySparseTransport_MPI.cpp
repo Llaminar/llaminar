@@ -36,6 +36,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <chrono>
 
 namespace llaminar2::test
 {

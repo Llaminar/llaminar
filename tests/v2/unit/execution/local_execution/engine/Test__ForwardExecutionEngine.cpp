@@ -47,6 +47,7 @@
 #include "planning/CapturedGraphMemoryEstimator.h"
 #include "planning/PhysicalMemoryAuthority.h"
 #include <cuda_runtime.h>
+#include <chrono>
 #endif
 
 using namespace llaminar2;

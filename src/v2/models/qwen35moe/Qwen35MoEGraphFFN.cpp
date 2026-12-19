@@ -4,6 +4,8 @@
  */
 
 #include "Qwen35MoEGraphInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

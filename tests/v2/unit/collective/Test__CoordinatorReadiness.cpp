@@ -33,6 +33,7 @@
 #include <thread>
 #include <vector>
 #include <pthread.h>
+#include "utils/Logger.h"
 
 #define HAVE_NCCL 1
 #define HAVE_RCCL 1

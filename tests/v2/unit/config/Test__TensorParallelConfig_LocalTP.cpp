@@ -18,6 +18,7 @@
 #include <cmath>
 #include <atomic>
 #include <memory>
+#include <iostream>
 
 namespace llaminar2
 {

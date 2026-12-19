@@ -50,6 +50,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2::test::parity
 {

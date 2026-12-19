@@ -3,6 +3,7 @@
  * @brief MoEExpertComputeStage prefill, decode-equivalent verifier, and LLEP routing execution.
  */
 #include "MoEExpertComputeStageInternal.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

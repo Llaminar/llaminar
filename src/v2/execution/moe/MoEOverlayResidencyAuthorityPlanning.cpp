@@ -4,6 +4,8 @@
  */
 #include "MoEOverlayResidencyAuthorityInternal.h"
 #include "MoEOverlayAsyncContentionPolicy.h"
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

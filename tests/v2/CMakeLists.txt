@@ -8,6 +8,9 @@
 
 # Note: enable_testing() is called in parent CMakeLists.txt (src/v2/CMakeLists.txt)
 
+# Ensure even standalone core-free unit tests resolve out-of-line Logger and DebugEnv.
+link_libraries(llaminar2_base_utils)
+
 # The profiling annotations belong only to test/tuning executables. Use the
 # package's imported target so missing headers/libraries fail during configure,
 # rather than handing Ninja an unchecked SDK filename. A serving-only Release

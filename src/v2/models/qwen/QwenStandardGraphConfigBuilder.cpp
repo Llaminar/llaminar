@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

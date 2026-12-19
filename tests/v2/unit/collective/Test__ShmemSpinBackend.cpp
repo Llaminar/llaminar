@@ -54,6 +54,7 @@
 #include "collective/GlobalTPContext.h"
 #include "execution/moe/MoEOverlayJointRouteTarget.h"
 #include "execution/moe/MoEOverlaySharedDispatchSelection.h"
+#include <iostream>
 
 /** @brief Hardware RNE float->half conversion used as the independent FP16 reference. */
 static inline uint16_t testFloatToHalfRNE(float value)

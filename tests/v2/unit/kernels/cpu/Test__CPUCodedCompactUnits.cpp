@@ -67,6 +67,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "utils/CPUFeatures.h"
 
 namespace llaminar2::test
 {

@@ -40,6 +40,7 @@
 #include <system_error>
 #include <tuple>
 #include <utility>
+#include <chrono>
 
 namespace llaminar2
 {

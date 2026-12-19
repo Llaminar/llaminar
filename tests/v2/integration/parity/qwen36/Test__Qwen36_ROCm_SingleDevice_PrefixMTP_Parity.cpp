@@ -35,6 +35,7 @@ namespace
 #define QWEN36_DENSE_PREFIX_MTP_SUITE Qwen36ROCmSingleDevicePrefixMTPParity
 #define QWEN36_DENSE_PREFIX_MTP_CASE rocmSingleDeviceCase
 #include "Qwen36DenseSingleDevicePrefixMTPParityTests.inc"
+#include <iostream>
 
 int main(int argc, char **argv)
 {

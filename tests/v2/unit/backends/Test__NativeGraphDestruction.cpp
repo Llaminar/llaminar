@@ -69,6 +69,7 @@ struct CUDAGraphCapture:Common {
 };
 struct HIPGraphCapture:Common {void reset();};
 #include "NativeGraphDestructionBodies.inc"
+#include "utils/Logger.h"
 /** @brief True for captures whose production reset owns live-launch bookkeeping (CUDA). */
 template<class Capture>constexpr bool kOwnsLiveLaunches=requires(const Capture&c){
  c.deferred_launches_;c.lowered_live_launch_sites_;c.definition_consumed_;};

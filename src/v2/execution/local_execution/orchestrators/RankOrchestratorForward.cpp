@@ -3,6 +3,8 @@
  * @brief RankOrchestrator PP/TP forward and batch execution.
  */
 #include "RankOrchestratorInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

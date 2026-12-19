@@ -24,6 +24,8 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <chrono>
+#include "utils/Logger.h"
 namespace llaminar2::qwen4exp
 {
 bool ImmutableLookupExecutionBoundary::requiresSourceGroupAdmission()const noexcept

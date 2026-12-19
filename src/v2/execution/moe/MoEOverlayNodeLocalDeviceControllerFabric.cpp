@@ -41,6 +41,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2
 {

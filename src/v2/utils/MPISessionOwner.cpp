@@ -51,6 +51,7 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include <filesystem>
 extern char **environ;
 
 namespace llaminar2
