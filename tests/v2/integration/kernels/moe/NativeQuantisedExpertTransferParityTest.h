@@ -1004,6 +1004,18 @@ namespace llaminar2::test
                              " amplitude=" + std::to_string(input.amplitude) +
                              " pattern=" + std::to_string(static_cast<int>(input.pattern)));
                 auto hidden = makeHidden(rows, kDModel, format_index, input.pattern);
+                // The router Q8 hidden publication is keyed by the source
+                // address and stays valid across captures replayed in order.
+                // This fixture frees each input and allocates the next one on
+                // one kernel, so a same-sized hidden can reuse the address of
+                // a previous format's input. A capture without a router (the
+                // static clamped transaction) would then consume that input's
+                // stale Q8 rows. Production sources are stable arena buffers;
+                // give each fresh input its own publication, as a workspace
+                // rebind would.
+                ASSERT_TRUE(gpu_kernel->bindRouterQ8HiddenPublication(
+                    std::make_shared<MoERouterQ8HiddenPublication>(),
+                    MoERouterQ8PublicationAccess::ProducerAndConsumer));
                 // Scale exact shared inputs before either endpoint quantizes
                 // them. This adds no alternate numerical or transfer path.
                 for (size_t i = 0; i < hidden->numel(); ++i)
