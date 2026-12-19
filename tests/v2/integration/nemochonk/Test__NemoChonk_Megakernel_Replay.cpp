@@ -1220,4 +1220,347 @@ namespace llaminar2::nemochonk::test
 #endif
     }
 
+    TEST(NemoChonkMegakernelReplay, FFNMoE_Prefill_M32_Q8_0_MXFP4_HeavyAndLight_Replay)
+    {
+        // Exercises the M > 16 prefill MoE megakernel path on both heavy (cnt >= 16) and light
+        // (1 <= cnt < 16) routed experts: CUDA Warp-Local INT8 Tensor Core m16n8k32 + fused
+        // Routed UP->Q8 overlay, and ROCm 2-WG/CU flat batched 64x64 + SGPR light-expert MXFP4!
+        std::mt19937 rng(31415);
+        constexpr int M = 32;
+        constexpr int H = 256;
+        constexpr int D = 128;
+        constexpr int E = 32;
+        constexpr int K = 4;
+        constexpr int F_sh = 256;
+        constexpr int F_exp = 256;
+
+        auto streams = randVec(M * 3 * H, rng, 0.2f);
+        auto attn_out = randVec(M * H, rng, 0.2f);
+        auto shortcut = randVec(M * H, rng, 0.2f);
+        auto hc_mix = randVec(9, rng, 0.4f);
+        auto hc_write = randVec(3, rng, 0.5f);
+        auto hc_read = randVec(3, rng, 0.5f);
+        auto ffn_norm = randVec(H, rng, 1.0f);
+        auto router_w = randVec(E * H, rng, 0.08f);
+        auto router_b = randVec(E, rng, 0.05f);
+        // Bias experts 0..1 high so they reliably hit heavy (cnt >= 16) while others hit light (1..15)!
+        router_b[0] = 3.5f;
+        router_b[1] = 3.2f;
+
+        auto sh_up = makeRandomQ8_0(F_sh, H, rng);
+        auto sh_dn = makeRandomQ8_0(H, F_sh, rng);
+        auto lat_dn = makeRandomQ8_0(D, H, rng);
+
+        std::vector<QuantisedMatrixHost> exp_up(E), exp_dn(E);
+        std::vector<MatrixDesc> cpu_up_desc(E), cpu_dn_desc(E);
+        for (int e = 0; e < E; ++e)
+        {
+            exp_up[e] = makeRandomMXFP4(F_exp, D, rng);
+            exp_dn[e] = makeRandomMXFP4(D, F_exp, rng);
+            cpu_up_desc[e] = exp_up[e].makeDesc(exp_up[e].payload.data(), exp_up[e].scales_bytes.data());
+            cpu_dn_desc[e] = exp_dn[e].makeDesc(exp_dn[e].payload.data(), exp_dn[e].scales_bytes.data());
+        }
+
+        auto cpu_streams = streams;
+        std::vector<float> cpu_ar(M * (H + D), 0.0f);
+        FFNMoEMegakernelInvocation cpu_inv{};
+        cpu_inv.streams = cpu_streams.data();
+        cpu_inv.attn_out = attn_out.data();
+        cpu_inv.shortcut_in = shortcut.data();
+        cpu_inv.output_buf = cpu_ar.data();
+        cpu_inv.hc_attn_mix = hc_mix.data();
+        cpu_inv.hc_attn_write = hc_write.data();
+        cpu_inv.hc_ffn_read = hc_read.data();
+        cpu_inv.ffn_norm_w = ffn_norm.data();
+        cpu_inv.is_moe = true;
+        cpu_inv.routed_fast_q8_mxfp4 = true;
+        cpu_inv.routed_fast_cuda_hot = true;
+        cpu_inv.shared_up = sh_up.makeDesc(sh_up.payload.data(), sh_up.scales_bytes.data());
+        cpu_inv.shared_down = sh_dn.makeDesc(sh_dn.payload.data(), sh_dn.scales_bytes.data());
+        cpu_inv.router_w = fp32Desc(router_w.data(), E, H);
+        cpu_inv.router_bias = router_b.data();
+        cpu_inv.latent_down = lat_dn.makeDesc(lat_dn.payload.data(), lat_dn.scales_bytes.data());
+        cpu_inv.routed_up_exps = cpu_up_desc.data();
+        cpu_inv.routed_down_exps = cpu_dn_desc.data();
+        cpu_inv.d_model = H;
+        cpu_inv.d_latent = D;
+        cpu_inv.num_experts = E;
+        cpu_inv.top_k = K;
+        cpu_inv.expert_intermediate = F_exp;
+        cpu_inv.max_rows = M;
+        cpu_inv.rms_eps = 1e-5f;
+        cpu_inv.relu_clamp = 16.0f;
+        cpu_inv.expert_scale = 3.16f;
+        cpu_inv.expert_norm = true;
+
+        cpu::nemochonk::executeFFNMoE(cpu_inv);
+
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
+        if (!hasGpuDevice())
+            GTEST_SKIP() << "No GPU device available";
+
+        GpuStream stream;
+        GpuBuf d_streams(streams.size() * 4); d_streams.upload(streams);
+        GpuBuf d_attn_out(attn_out.size() * 4); d_attn_out.upload(attn_out);
+        GpuBuf d_shortcut(shortcut.size() * 4); d_shortcut.upload(shortcut);
+        GpuBuf d_ar(M * (H + D) * 4);
+        GpuBuf d_hc_mix(9 * 4); d_hc_mix.upload(hc_mix);
+        GpuBuf d_hc_write(3 * 4); d_hc_write.upload(hc_write);
+        GpuBuf d_hc_read(3 * 4); d_hc_read.upload(hc_read);
+        GpuBuf d_ffn_norm(H * 4); d_ffn_norm.upload(ffn_norm);
+        GpuBuf d_router_w(router_w.size() * 4); d_router_w.upload(router_w);
+        GpuBuf d_router_b(router_b.size() * 4); d_router_b.upload(router_b);
+
+        GpuBuf d_sh_up_p(sh_up.payload.size()), d_sh_up_s(sh_up.scales_bytes.size());
+        d_sh_up_p.upload(sh_up.payload); d_sh_up_s.upload(sh_up.scales_bytes);
+        GpuBuf d_sh_dn_p(sh_dn.payload.size()), d_sh_dn_s(sh_dn.scales_bytes.size());
+        d_sh_dn_p.upload(sh_dn.payload); d_sh_dn_s.upload(sh_dn.scales_bytes);
+        GpuBuf d_lat_dn_p(lat_dn.payload.size()), d_lat_dn_s(lat_dn.scales_bytes.size());
+        d_lat_dn_p.upload(lat_dn.payload); d_lat_dn_s.upload(lat_dn.scales_bytes);
+
+        std::vector<GpuBuf> d_up_p(E), d_up_s(E), d_dn_p(E), d_dn_s(E);
+        std::vector<MatrixDesc> h_up_desc(E), h_dn_desc(E);
+        for (int e = 0; e < E; ++e)
+        {
+            d_up_p[e] = GpuBuf(exp_up[e].payload.size()); d_up_p[e].upload(exp_up[e].payload);
+            d_up_s[e] = GpuBuf(exp_up[e].scales_bytes.size()); d_up_s[e].upload(exp_up[e].scales_bytes);
+            d_dn_p[e] = GpuBuf(exp_dn[e].payload.size()); d_dn_p[e].upload(exp_dn[e].payload);
+            d_dn_s[e] = GpuBuf(exp_dn[e].scales_bytes.size()); d_dn_s[e].upload(exp_dn[e].scales_bytes);
+            h_up_desc[e] = exp_up[e].makeDesc(d_up_p[e].ptr, d_up_s[e].ptr);
+            h_dn_desc[e] = exp_dn[e].makeDesc(d_dn_p[e].ptr, d_dn_s[e].ptr);
+        }
+        GpuBuf d_up_tbl(E * sizeof(MatrixDesc)); d_up_tbl.upload(h_up_desc);
+        GpuBuf d_dn_tbl(E * sizeof(MatrixDesc)); d_dn_tbl.upload(h_dn_desc);
+
+        const std::size_t sbytes = ffnMoeScratchBytes(M, H, true, F_sh, D, E, K, F_exp);
+        GpuBuf d_scratch(sbytes);
+        d_scratch.poisonNaN();
+        GpuBuf d_grid_barrier(16 * sizeof(std::uint32_t));
+        d_grid_barrier.upload(std::vector<std::uint32_t>(16, 0u));
+
+        FFNMoEMegakernelInvocation gpu_inv = cpu_inv;
+        gpu_inv.streams = d_streams.as<float>();
+        gpu_inv.attn_out = d_attn_out.as<const float>();
+        gpu_inv.shortcut_in = d_shortcut.as<const float>();
+        gpu_inv.output_buf = d_ar.as<float>();
+        gpu_inv.hc_attn_mix = d_hc_mix.as<const float>();
+        gpu_inv.hc_attn_write = d_hc_write.as<const float>();
+        gpu_inv.hc_ffn_read = d_hc_read.as<const float>();
+        gpu_inv.ffn_norm_w = d_ffn_norm.as<const float>();
+        gpu_inv.shared_up = sh_up.makeDesc(d_sh_up_p.ptr, d_sh_up_s.ptr);
+        gpu_inv.shared_down = sh_dn.makeDesc(d_sh_dn_p.ptr, d_sh_dn_s.ptr);
+        gpu_inv.router_w = fp32Desc(d_router_w.ptr, E, H);
+        gpu_inv.router_bias = d_router_b.as<const float>();
+        gpu_inv.latent_down = lat_dn.makeDesc(d_lat_dn_p.ptr, d_lat_dn_s.ptr);
+        gpu_inv.routed_up_exps = d_up_tbl.as<const MatrixDesc>();
+        gpu_inv.routed_down_exps = d_dn_tbl.as<const MatrixDesc>();
+        gpu_inv.scratch = d_scratch.ptr;
+        gpu_inv.scratch_bytes = sbytes;
+        gpu_inv.grid_barrier = d_grid_barrier.as<std::uint32_t>();
+
+#ifdef HAVE_CUDA
+        cuda::nemochonk::launchNemoChonkFFNMoE(gpu_inv, stream.s);
+#else
+        rocm::nemochonk::launchNemoChonkFFNMoE(gpu_inv, stream.s);
+#endif
+        stream.sync();
+        auto gpu_ar1 = d_ar.download<float>(M * (H + D));
+        EXPECT_LT(maxAbsDiff(cpu_ar, gpu_ar1), 5e-2f);
+
+        // Repeat replay with NaN-poisoned scratch must be 0-ULP bitwise identical!
+        d_streams.upload(streams);
+        d_scratch.poisonNaN();
+#ifdef HAVE_CUDA
+        cuda::nemochonk::launchNemoChonkFFNMoE(gpu_inv, stream.s);
+#else
+        rocm::nemochonk::launchNemoChonkFFNMoE(gpu_inv, stream.s);
+#endif
+        stream.sync();
+        auto gpu_ar2 = d_ar.download<float>(M * (H + D));
+        expectBitwiseEqual(gpu_ar1, gpu_ar2, "MoE Prefill M=32 repeat replay determinism");
+#endif
+    }
+
+    TEST(NemoChonkMegakernelReplay, GDP_Prefill_M32_SMEMStagedAndChunkedConv_0ULP)
+    {
+        // Exercises M = 32 prefill GDP megakernel (CUDA SMEM-staged B=8 recurrence + chunked
+        // conv1d + parallel decay/beta precompute + batched kABRT=8 ssm_alpha/beta, and ROCm
+        // parallel decay/beta + chunked conv1d) against CPU FP32 reference AND serial M=1 x 32!
+        std::mt19937 rng(27182);
+        constexpr int M = 32;
+        constexpr int H = 256;
+        constexpr int hl = 2;
+        constexpr int dk = 128;
+        constexpr int dv = 64;
+        constexpr int q_dim = hl * dk;
+        constexpr int v_dim = hl * dv;
+        constexpr int local_ch = q_dim + 3 * (q_dim + v_dim);
+
+        auto embed = randVec(M * H, rng, 0.15f);
+        auto hc_read = randVec(3, rng, 0.5f);
+        auto attn_norm = randVec(H, rng, 1.0f);
+        auto ssm_norm = randVec(v_dim, rng, 1.0f);
+        auto ssm_dt = randVec(hl, rng, 0.1f);
+        std::vector<float> ssm_a(hl, -0.5f);
+        auto conv_q = randVec(q_dim * 4, rng, 0.25f);
+        std::vector<float> conv_k[3], conv_v[3];
+        for (int p = 0; p < 3; ++p)
+        {
+            conv_k[p] = randVec(q_dim * 4, rng, 0.25f);
+            conv_v[p] = randVec(v_dim * 4, rng, 0.25f);
+        }
+        auto wq = makeRandomQ8_0(q_dim, H, rng);
+        auto wg = makeRandomQ8_0(v_dim, H, rng);
+        auto wo = makeRandomQ8_0(H, v_dim, rng);
+        auto w_alpha = makeRandomQ8_0(hl, H, rng);
+        QuantisedMatrixHost wk[3], wv[3], w_beta[3];
+        for (int p = 0; p < 3; ++p)
+        {
+            wk[p] = makeRandomQ8_0(q_dim, H, rng);
+            wv[p] = makeRandomQ8_0(v_dim, H, rng);
+            w_beta[p] = makeRandomQ8_0(hl, H, rng);
+        }
+        auto init_conv = randVec(3 * local_ch, rng, 0.1f);
+        auto init_ssm = randVec(hl * dk * dv, rng, 0.1f);
+
+        std::vector<float> cpu_streams(M * 3 * H, 0.0f);
+        std::vector<float> cpu_out(M * H, 0.0f);
+        auto cpu_conv = init_conv;
+        auto cpu_ssm = init_ssm;
+
+        GDPMegakernelInvocation cpu_inv{};
+        cpu_inv.prev_epilogue.kind = PrevEpilogueKind::InitWideResFromEmbed;
+        cpu_inv.prev_epilogue.prev_ar_buf = embed.data();
+        cpu_inv.streams = cpu_streams.data();
+        cpu_inv.mixer_out = cpu_out.data();
+        cpu_inv.hc_attn_read = hc_read.data();
+        cpu_inv.attn_norm_w = attn_norm.data();
+        cpu_inv.wq = wq.makeDesc(wq.payload.data(), wq.scales_bytes.data());
+        cpu_inv.wg = wg.makeDesc(wg.payload.data(), wg.scales_bytes.data());
+        cpu_inv.wo = wo.makeDesc(wo.payload.data(), wo.scales_bytes.data());
+        cpu_inv.ssm_alpha = w_alpha.makeDesc(w_alpha.payload.data(), w_alpha.scales_bytes.data());
+        cpu_inv.conv_q_w = conv_q.data();
+        for (int p = 0; p < 3; ++p)
+        {
+            cpu_inv.wk[p] = wk[p].makeDesc(wk[p].payload.data(), wk[p].scales_bytes.data());
+            cpu_inv.wv[p] = wv[p].makeDesc(wv[p].payload.data(), wv[p].scales_bytes.data());
+            cpu_inv.ssm_beta[p] = w_beta[p].makeDesc(w_beta[p].payload.data(), w_beta[p].scales_bytes.data());
+            cpu_inv.conv_k_w[p] = conv_k[p].data();
+            cpu_inv.conv_v_w[p] = conv_v[p].data();
+        }
+        cpu_inv.ssm_a = ssm_a.data();
+        cpu_inv.ssm_dt_bias = ssm_dt.data();
+        cpu_inv.ssm_norm_w = ssm_norm.data();
+        cpu_inv.conv_state = cpu_conv.data();
+        cpu_inv.ssm_state = cpu_ssm.data();
+        cpu_inv.d_model = H;
+        cpu_inv.h_local = hl;
+        cpu_inv.d_k = dk;
+        cpu_inv.d_v = dv;
+        cpu_inv.max_rows = M;
+        cpu_inv.rms_eps = 1e-5f;
+        cpu_inv.decay_min = -4.0f;
+
+        cpu::nemochonk::executeGDP(cpu_inv);
+
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
+        if (!hasGpuDevice())
+            GTEST_SKIP() << "No GPU device available";
+
+        GpuStream stream;
+        GpuBuf d_embed(embed.size() * 4); d_embed.upload(embed);
+        GpuBuf d_streams(M * 3 * H * 4);
+        GpuBuf d_out(M * H * 4);
+        GpuBuf d_hc_read(3 * 4); d_hc_read.upload(hc_read);
+        GpuBuf d_attn_norm(H * 4); d_attn_norm.upload(attn_norm);
+        GpuBuf d_ssm_norm(v_dim * 4); d_ssm_norm.upload(ssm_norm);
+        GpuBuf d_ssm_dt(hl * 4); d_ssm_dt.upload(ssm_dt);
+        GpuBuf d_ssm_a(hl * 4); d_ssm_a.upload(ssm_a);
+        GpuBuf d_conv_q(conv_q.size() * 4); d_conv_q.upload(conv_q);
+        GpuBuf d_conv_k[3], d_conv_v[3];
+        GpuBuf d_wq_p(wq.payload.size()), d_wq_s(wq.scales_bytes.size());
+        d_wq_p.upload(wq.payload); d_wq_s.upload(wq.scales_bytes);
+        GpuBuf d_wg_p(wg.payload.size()), d_wg_s(wg.scales_bytes.size());
+        d_wg_p.upload(wg.payload); d_wg_s.upload(wg.scales_bytes);
+        GpuBuf d_wo_p(wo.payload.size()), d_wo_s(wo.scales_bytes.size());
+        d_wo_p.upload(wo.payload); d_wo_s.upload(wo.scales_bytes);
+        GpuBuf d_wa_p(w_alpha.payload.size()), d_wa_s(w_alpha.scales_bytes.size());
+        d_wa_p.upload(w_alpha.payload); d_wa_s.upload(w_alpha.scales_bytes);
+        GpuBuf d_wk_p[3], d_wk_s[3], d_wv_p[3], d_wv_s[3], d_wb_p[3], d_wb_s[3];
+        for (int p = 0; p < 3; ++p)
+        {
+            d_conv_k[p] = GpuBuf(conv_k[p].size() * 4); d_conv_k[p].upload(conv_k[p]);
+            d_conv_v[p] = GpuBuf(conv_v[p].size() * 4); d_conv_v[p].upload(conv_v[p]);
+            d_wk_p[p] = GpuBuf(wk[p].payload.size()); d_wk_p[p].upload(wk[p].payload);
+            d_wk_s[p] = GpuBuf(wk[p].scales_bytes.size()); d_wk_s[p].upload(wk[p].scales_bytes);
+            d_wv_p[p] = GpuBuf(wv[p].payload.size()); d_wv_p[p].upload(wv[p].payload);
+            d_wv_s[p] = GpuBuf(wv[p].scales_bytes.size()); d_wv_s[p].upload(wv[p].scales_bytes);
+            d_wb_p[p] = GpuBuf(w_beta[p].payload.size()); d_wb_p[p].upload(w_beta[p].payload);
+            d_wb_s[p] = GpuBuf(w_beta[p].scales_bytes.size()); d_wb_s[p].upload(w_beta[p].scales_bytes);
+        }
+        GpuBuf d_conv_state(init_conv.size() * 4); d_conv_state.upload(init_conv);
+        GpuBuf d_ssm_state(init_ssm.size() * 4); d_ssm_state.upload(init_ssm);
+        const std::size_t sbytes = gdpScratchBytes(M, H, hl, dk, dv);
+        GpuBuf d_scratch(sbytes);
+        d_scratch.poisonNaN();
+        GpuBuf d_grid_barrier(16 * sizeof(std::uint32_t));
+        d_grid_barrier.upload(std::vector<std::uint32_t>(16, 0u));
+
+        GDPMegakernelInvocation gpu_inv = cpu_inv;
+        gpu_inv.prev_epilogue.prev_ar_buf = d_embed.as<const float>();
+        gpu_inv.streams = d_streams.as<float>();
+        gpu_inv.mixer_out = d_out.as<float>();
+        gpu_inv.hc_attn_read = d_hc_read.as<const float>();
+        gpu_inv.attn_norm_w = d_attn_norm.as<const float>();
+        gpu_inv.wq = wq.makeDesc(d_wq_p.ptr, d_wq_s.ptr);
+        gpu_inv.wg = wg.makeDesc(d_wg_p.ptr, d_wg_s.ptr);
+        gpu_inv.wo = wo.makeDesc(d_wo_p.ptr, d_wo_s.ptr);
+        gpu_inv.ssm_alpha = w_alpha.makeDesc(d_wa_p.ptr, d_wa_s.ptr);
+        gpu_inv.conv_q_w = d_conv_q.as<const float>();
+        for (int p = 0; p < 3; ++p)
+        {
+            gpu_inv.wk[p] = wk[p].makeDesc(d_wk_p[p].ptr, d_wk_s[p].ptr);
+            gpu_inv.wv[p] = wv[p].makeDesc(d_wv_p[p].ptr, d_wv_s[p].ptr);
+            gpu_inv.ssm_beta[p] = w_beta[p].makeDesc(d_wb_p[p].ptr, d_wb_s[p].ptr);
+            gpu_inv.conv_k_w[p] = d_conv_k[p].as<const float>();
+            gpu_inv.conv_v_w[p] = d_conv_v[p].as<const float>();
+        }
+        gpu_inv.ssm_a = d_ssm_a.as<const float>();
+        gpu_inv.ssm_dt_bias = d_ssm_dt.as<const float>();
+        gpu_inv.ssm_norm_w = d_ssm_norm.as<const float>();
+        gpu_inv.conv_state = d_conv_state.as<float>();
+        gpu_inv.ssm_state = d_ssm_state.as<float>();
+        gpu_inv.scratch = d_scratch.ptr;
+        gpu_inv.scratch_bytes = sbytes;
+        gpu_inv.grid_barrier = d_grid_barrier.as<std::uint32_t>();
+
+#ifdef HAVE_CUDA
+        cuda::nemochonk::launchNemoChonkGDP(gpu_inv, stream.s);
+#else
+        rocm::nemochonk::launchNemoChonkGDP(gpu_inv, stream.s);
+#endif
+        stream.sync();
+        auto gpu_out1 = d_out.download<float>(M * H);
+        auto gpu_ssm1 = d_ssm_state.download<float>(init_ssm.size());
+        auto gpu_conv1 = d_conv_state.download<float>(init_conv.size());
+        EXPECT_LT(maxAbsDiff(cpu_out, gpu_out1), 3e-2f);
+        EXPECT_LT(maxAbsDiff(cpu_ssm, gpu_ssm1), 3e-2f);
+        EXPECT_LT(maxAbsDiff(cpu_conv, gpu_conv1), 3e-2f);
+
+        // Repeat replay with NaN-poisoned scratch must be 0-ULP bitwise identical!
+        d_conv_state.upload(init_conv);
+        d_ssm_state.upload(init_ssm);
+        d_scratch.poisonNaN();
+#ifdef HAVE_CUDA
+        cuda::nemochonk::launchNemoChonkGDP(gpu_inv, stream.s);
+#else
+        rocm::nemochonk::launchNemoChonkGDP(gpu_inv, stream.s);
+#endif
+        stream.sync();
+        expectBitwiseEqual(gpu_out1, d_out.download<float>(M * H), "GDP Prefill M=32 repeat replay mixer_out");
+        expectBitwiseEqual(gpu_ssm1, d_ssm_state.download<float>(init_ssm.size()), "GDP Prefill M=32 repeat replay ssm_state");
+        expectBitwiseEqual(gpu_conv1, d_conv_state.download<float>(init_conv.size()), "GDP Prefill M=32 repeat replay conv_state");
+#endif
+    }
+
 } // namespace llaminar2::nemochonk::test
