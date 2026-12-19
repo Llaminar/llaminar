@@ -28,6 +28,7 @@ namespace llaminar2::deepseek4::cuda::split_output
         RawStoreArgs raw;
         Matrix stripe, full;
         std::uint16_t *planes;
+        bool bf16Sum = false; ///< publish the Wo-b partial as compact BF16 in the leading half of its bank.
     };
 
     /** @brief Complete local fused output operands from the exact original retained owners. */

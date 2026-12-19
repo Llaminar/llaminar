@@ -8,6 +8,7 @@
  * cooperative score/shortlist program to reuse the original score scratch.
  */
 #pragma once
+#include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/common/NativeCooperativeKernel.h"
 
@@ -54,6 +55,8 @@ namespace llaminar2::deepseek4::cuda
         std::shared_ptr<const split_output::FusedWoOutputCut> fusedWo; ///< Exact additional original obligations; never inferred from scratch shape.
         int admittedContext = 0; ///< Exact model context bound for fixed CSA scratch admission.
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Same immutable recipe as ingress.
+        IndexQueryImage queryImage = IndexQueryImage::FloatHeads; ///< Typed index operand at the graph edge.
+        SparseQueryImage sparseImage = SparseQueryImage::FloatHeads; ///< Typed main attention operand.
     };
 
     enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread };

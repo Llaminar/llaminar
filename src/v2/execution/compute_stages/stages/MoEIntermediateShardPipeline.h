@@ -23,6 +23,7 @@
 #include "TPAllreduceStage.h"
 #include <memory>
 #include <optional>
+#include "execution/moe/RoutedProjectionWorkspaceOwnership.h"
 #include <string>
 
 namespace llaminar2
@@ -173,7 +174,8 @@ namespace llaminar2
      */
     MoEIntermediateShardLocalPartial appendMoEIntermediateShardPipeline(
         ComputeGraph &graph, MoEIntermediateShardPipelineParams params,
-        const MoEOverlayParticipantLayerBank &source);
+        const MoEOverlayParticipantLayerBank &source,
+        RoutedProjectionWorkspaceOwnership ownership = RoutedProjectionWorkspaceOwnership::IncludesGenericProjections);
 
     /** @brief Raw original route-slot partials for the tier-aware reducer's single router multiply. */
     struct MoEIntermediateShardRouteSlots

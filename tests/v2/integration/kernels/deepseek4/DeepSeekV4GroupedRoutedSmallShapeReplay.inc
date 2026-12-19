@@ -29,7 +29,7 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
     using Projection = ll::cuda::FloatingDecodeProjection;
     using Matrix = ll::DeviceNativeQuantisedMatrixDesc;
     // The FP8 TMA backing requires full 64-row capacity tiles; live rows remain ragged.
-    constexpr int capacity = 128, hidden = 4096, localF = 1024, experts = 256, topK = 6;
+    constexpr int capacity = 256, hidden = 4096, localF = 1024, experts = 256, topK = 6;
     constexpr int hc = 4, mixWidth = (2 + hc) * hc, slots = capacity * topK;
     constexpr int partitions = ll::MoEProjectionNumericalContract::ordered_k_partitions;
     constexpr std::uint64_t generation = 109;
@@ -349,8 +349,9 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
         std::vector<int> routes(slots);
         if (transition)
         {
-            // Scatter alone saturates the captured admission bound, so the
-            // selector's actual grid for both 64 and 65 is admittedGrid.
+            // Four-column HC/fold work saturates the captured admission bound for both sides.
+            ASSERT_EQ(groupedPostLiveBlocks(64, admittedGrid), admittedGrid);
+            ASSERT_EQ(groupedPostLiveBlocks(65, admittedGrid), admittedGrid);
             auto tape = transition_tape::makeTape(admittedGrid);
             ASSERT_TRUE(tape.has_value()) << "No in-domain P,S,P fixture for stride " << admittedGrid;
             routes = std::move(*tape);
@@ -377,18 +378,35 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
         };
         const auto snapshot = [&](int n) {
             return std::array{bytes(ids, n * topK), bytes(weights, n * topK), bytes(inverse, n * topK),
-                bytes(normalized, n * hidden), bytes(routed, n * hidden), bytes(shared, n * hidden),
+                bytes(rounded, n * hidden), bytes(routed, n * hidden), bytes(shared, n * hidden),
                 bytes(combined, n * hidden)};
+        };
+        // The grouped owner publishes the once-rounded router input directly.
+        // Its FP32 predecessor is not live. Compare each BF16 word to the
+        // independently computed WMMA normalization, including ties to even.
+        const auto checkRounded = [&](int n, bool checkTail) {
+            const auto reference = download(wmmaNorm);
+            const auto actual = download(rounded);
+            for (int i = 0; i < n * hidden; ++i)
+            {
+                const auto bits = std::bit_cast<std::uint32_t>(reference[i]);
+                const auto expected = static_cast<std::uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+                if (!std::isfinite(reference[i]) || actual[i] != expected)
+                    FAIL() << "normalized cell " << i << ": " << actual[i] << " != " << expected;
+            }
+            if (checkTail)
+                ASSERT_TRUE(std::all_of(actual.begin() + n * hidden, actual.end(), [](auto v) { return v == 0xffffu; }));
         };
         if (profile == 0)
         {
             const std::array observed{&directParts, &wmmaParts, &directMix, &wmmaMix, &directPost, &wmmaPost,
                 &directComb, &wmmaComb, &directNorm, &wmmaNorm};
-            const std::array published{&mixes, &ffnPost, &ffnComb, &normalized};
+            const std::array published{&mixes, &ffnPost, &ffnComb};
             const auto collect = [&] {
                 std::vector<std::vector<std::byte>> payload;
                 for (const auto *buffer : observed) payload.push_back(bytes(*buffer, buffer->count));
                 for (const auto *buffer : published) payload.push_back(bytes(*buffer, buffer->count));
+                payload.push_back(bytes(rounded, rounded.count));
                 return payload;
             };
             const auto compare = [&](int n, bool checkTail) {
@@ -412,7 +430,8 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
                         }
                 }
                 {
-                    const std::array oracle{&wmmaMix, &wmmaPost, &wmmaComb, &wmmaNorm};
+                    ASSERT_NO_FATAL_FAILURE(checkRounded(n, checkTail));
+                    const std::array oracle{&wmmaMix, &wmmaPost, &wmmaComb};
                     for (unsigned i = 0; i < published.size(); ++i)
                     {
                         const auto live = extents[i+1];
@@ -433,6 +452,7 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
             {
                 for (auto *buffer : observed) ASSERT_NO_FATAL_FAILURE(poison(*buffer));
                 ASSERT_NO_FATAL_FAILURE(poison(trunk));
+                ASSERT_NO_FATAL_FAILURE(poison(rounded));
                 for (auto *buffer : published) ASSERT_NO_FATAL_FAILURE(poison(*buffer));
                 ASSERT_NO_FATAL_FAILURE(launch(n));
                 ASSERT_NO_FATAL_FAILURE(compare(n, true));
@@ -452,16 +472,19 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
         // Compare both sides of each transition to the independent WMMA leaf.
         const auto checkTransitionHC = [&](int n) {
             if (!transition) return;
-            const std::array published{&mixes, &ffnPost, &ffnComb, &normalized};
-            const std::array oracle{&wmmaMix, &wmmaPost, &wmmaComb, &wmmaNorm};
-            const std::array extents{n * mixWidth, n * hc, n * hc * hc, n * hidden};
+            ASSERT_NO_FATAL_FAILURE(checkRounded(n, false));
+            const std::array published{&mixes, &ffnPost, &ffnComb};
+            const std::array oracle{&wmmaMix, &wmmaPost, &wmmaComb};
+            const std::array extents{n * mixWidth, n * hc, n * hc * hc};
             for (std::size_t i = 0; i < published.size(); ++i)
                 ASSERT_EQ(bytes(*published[i], extents[i]), bytes(*oracle[i], extents[i]))
                     << "transition production HC bank " << i << " live rows " << n;
         };
         std::optional<decltype(snapshot(64))> transition64;
         std::vector<std::byte> compact64, middle64;
-        const auto sizes = transition ? std::vector<int>{64, 65} : std::vector<int>{1, 2, 7, 29, 63, 64, 65};
+        // A hot expert spans one, two, then three panels and finally spills
+        // into a second ticket. Check all four cases against the same directory.
+        const auto sizes = transition ? std::vector<int>{64, 65} : std::vector<int>{1, 2, 7, 29, 63, 64, 65, 128, 129, 192, 193};
         for (const int n : sizes)
         {
             SCOPED_TRACE(::testing::Message() << "M=" << n << " profile=" << profile);
@@ -476,7 +499,9 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
             ASSERT_NO_FATAL_FAILURE(checkTransitionHC(n));
             const auto actualIds = download(ids), actualRouted = download(routed), actualCombined = download(combined);
             const auto actualInverse = download(inverse);
-            const auto actualCompact = download(compact);
+            const auto image = download(compact);
+            std::vector<std::uint16_t> actualCompact(n * topK * hidden);
+            std::memcpy(actualCompact.data(), image.data(), actualCompact.size() * sizeof(std::uint16_t));
             const auto actualShared = download(shared);
             ASSERT_TRUE(std::any_of(actualShared.begin(), actualShared.begin() + n * hidden,
                     [](float value) { return std::isfinite(value) && value != 0.0f; }));
@@ -498,7 +523,6 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
             }
             const auto actualCounts = download(counts);
             ASSERT_TRUE(std::equal(actualCounts.begin(), actualCounts.end(), expectedCounts.begin()));
-            if (transition)
             {
                 const auto actualDirectory = download(directory);
                 const auto expectedDirectory = transition_tape::directory(expectedCounts);
@@ -507,8 +531,9 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
                 ASSERT_GE(actualDirectory.size(), first + expectedDirectory.size());
                 const std::span actualTiles{actualDirectory.data() + first, expectedDirectory.size()};
                 ASSERT_TRUE(std::equal(actualTiles.begin(), actualTiles.end(), expectedDirectory.begin()));
-                for (const auto width : transition_tape::stripes)
-                    ASSERT_EQ(transition_tape::alternates(actualTiles, expectedCounts, admittedGrid, width), n == 65);
+                if (transition)
+                    for (const auto width : transition_tape::stripes)
+                        ASSERT_EQ(transition_tape::alternates(actualTiles, expectedCounts, admittedGrid, width), n == 65);
                 if (n == 64)
                     ASSERT_LE(*std::max_element(actualCounts.begin(), actualCounts.end()), 64);
             }
@@ -526,7 +551,10 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
             {
                 float sum = 0.0f;
                 for (int k = 0; k < topK; ++k)
-                    sum += actualCompact[actualInverse[(i / hidden) * topK + k] * hidden + i % hidden];
+                {
+                    const auto word = actualCompact[actualInverse[(i / hidden) * topK + k] * hidden + i % hidden];
+                    sum += std::bit_cast<float>(std::uint32_t{word} << 16);
+                }
                 ASSERT_TRUE(std::isfinite(sum));
                 ASSERT_EQ(std::bit_cast<std::uint32_t>(actualRouted[i]), std::bit_cast<std::uint32_t>(sum));
                 ASSERT_TRUE(std::isfinite(actualShared[i]));
@@ -536,7 +564,7 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
             // Stable local ownership publishes exactly that many contiguous
             // grouped rows. Never snapshot the untouched capacity tail.
             const auto first = snapshot(n);
-            const auto firstCompact = transition ? bytes(compact, n * topK * hidden) : std::vector<std::byte>{};
+            const auto firstCompact = transition ? bytes(compact, n * topK * hidden / 2) : std::vector<std::byte>{};
             const auto firstMiddle = transition ? bytes(middle, n * topK * localF) : std::vector<std::byte>{};
             if (transition && n == 64)
             {
@@ -555,7 +583,7 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
                     ASSERT_NO_FATAL_FAILURE(checkTransitionHC(64));
                     ASSERT_TRUE(transition64.has_value());
                     ASSERT_EQ(snapshot(64), *transition64);
-                    ASSERT_EQ(bytes(compact, 64 * topK * hidden), compact64);
+                    ASSERT_EQ(bytes(compact, 64 * topK * hidden / 2), compact64);
                     ASSERT_EQ(bytes(middle, 64 * topK * localF), middle64);
                 }
                 ASSERT_NO_FATAL_FAILURE(launch(n));
@@ -563,7 +591,7 @@ TEST_F(DeepSeekV4CUDAKernels, GroupedCompensatedHCMixerAdmittedReplay)
                 ASSERT_TRUE(snapshot(n) == first) << "dirty replay " << repeat;
                 if (transition)
                 {
-                    ASSERT_EQ(bytes(compact, n * topK * hidden), firstCompact);
+                    ASSERT_EQ(bytes(compact, n * topK * hidden / 2), firstCompact);
                     ASSERT_EQ(bytes(middle, n * topK * localF), firstMiddle);
                 }
             }

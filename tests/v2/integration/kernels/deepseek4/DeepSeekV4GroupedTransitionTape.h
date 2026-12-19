@@ -11,7 +11,7 @@
 
 namespace llaminar2::test::grouped_transition
 {
-inline constexpr unsigned experts = 256, topK = 6, capacity = 128, pairRows = 128, wgRows = 64;
+inline constexpr unsigned experts = 256, topK = 6, capacity = 256, wgRows = 64, ticketRows = 3 * wgRows;
 inline constexpr unsigned singleRows = 64, pairedRows = 65;
 inline constexpr std::array<unsigned, 2> stripes{8, 16};
 
@@ -26,7 +26,7 @@ inline std::vector<std::uint32_t> directory(const std::array<int, experts> &coun
 {
     std::vector<std::uint32_t> result;
     for (unsigned e = 0; e < experts; ++e)
-        for (unsigned first = 0; first < static_cast<unsigned>(counts[e]); first += pairRows)
+        for (unsigned first = 0; first < static_cast<unsigned>(counts[e]); first += ticketRows)
             result.push_back(e | (first << moe_grouped_directory::kExpertBits));
     return result;
 }
@@ -39,7 +39,7 @@ inline bool alternates(std::span<const std::uint32_t> words, const std::array<in
     const auto live = [&](unsigned t) {
         const auto word = words[t / width];
         const auto first = word >> moe_grouped_directory::kExpertBits;
-        return std::min(pairRows, static_cast<unsigned>(counts.at(word & moe_grouped_directory::kExpertMask)) - first);
+        return std::min(ticketRows, static_cast<unsigned>(counts.at(word & moe_grouped_directory::kExpertMask)) - first);
     };
     const auto extent = words.size() * width;
     for (unsigned cta = 0; cta < grid; ++cta)
@@ -54,7 +54,7 @@ inline bool alternates(std::span<const std::uint32_t> words, const std::array<in
 
 inline constexpr unsigned hidden = 4096, threads = 384;
 inline constexpr unsigned minStride = stripes.back() / 2 + 1;
-inline constexpr unsigned maxStride = (singleRows * hidden + threads - 1) / threads;
+inline constexpr unsigned maxStride = (singleRows * hidden / 4 + threads - 1) / threads;
 
 /** @brief Exact common-tape domain within the 64-row saturated grid bound.
  * Two stripe boundaries need a ticket separation of at least width+1.
@@ -64,7 +64,7 @@ inline constexpr unsigned maxStride = (singleRows * hidden + threads - 1) / thre
  * words (390 assignments minus 3*64). Using four pins allows only 134
  * words but needs 2u+1. Both are impossible from u=67 onward. Off-resonance
  * and the remaining strides are constructively covered by makeTape's search.
- * Above maxStride scatter does not prove a common saturated grid.
+ * Above maxStride the four-column HC/fold lanes do not prove a common saturated grid.
  */
 inline constexpr bool supportsStride(unsigned grid) noexcept
 {

@@ -53,11 +53,13 @@ namespace llaminar2::deepseek4
      * @param graph Original participant DAG.
      * @param device Exact continuation participant.
      * @param frontiers Original projection, optional local native sum and HC write.
+     * @param payload Physical sum operand declared independently by the original Wo producer.
      * @return Typed graph-owned roles. No collective is contracted here.
      * @throws std::invalid_argument For mismatched operands, placement or dependency edges.
      */
     [[nodiscard]] inline OriginalAttentionProjectionCut originalAttentionProjectionCut(ComputeGraph &graph,
-        DeviceId device, const AttentionProjectionFrontier &frontiers)
+        DeviceId device, const AttentionProjectionFrontier &frontiers,
+        NativeRowPayload payload = NativeRowPayload::Tensor)
     {
         const GraphComposer composer(graph);
         for (const auto *ref : {&frontiers.grouped, &frontiers.projection, &frontiers.attentionWrite})
@@ -76,6 +78,9 @@ namespace llaminar2::deepseek4
         out.output = expected.template operator()<GEMMStage>(frontiers.projection);
         out.attentionWrite = expected.template operator()<Prim>(frontiers.attentionWrite);
         auto producer = frontiers.projection;
+        const bool packed = payload == NativeRowPayload::PackedBF16Sum;
+        if (packed && (!frontiers.sum || !frontiers.raw))
+            throw std::invalid_argument("DeepSeek-V4 packed Wo requires the fused raw publisher and its native sum");
         if (frontiers.sum)
         {
             composer.requireMember(frontiers.sum, "DeepSeek-V4 output sum");
@@ -86,10 +91,13 @@ namespace llaminar2::deepseek4
             if (!p.tp_ctx || !p.tp_ctx->isLocal() || p.tp_ctx->degree() <= 1 ||
                 p.tp_ctx->backend() != CollectiveBackendType::NCCL || p.tensor != b.C || !p.tensor ||
                 b.m <= 0 || b.n <= 0 || p.tensor->native_type() != TensorType::FP32 ||
-                p.count != static_cast<std::size_t>(b.m) * b.n || p.precision != "fp32" ||
+                p.count != static_cast<std::size_t>(b.m) * b.n || p.precision != (packed ? "bf16" : "fp32") ||
+                (p.live_rows ? p.live_rows->payload() != payload : packed) ||
+                (packed && (p.arithmetic_policy != TPAllreduceArithmeticPolicy::NativeCollective ||
+                    !p.live_rows->rows().countOwner() || p.live_rows->elementsPerRow() != static_cast<std::size_t>(b.n))) ||
                 p.tensor_buffer_id != b.c_buffer_id || !p.sidebands.empty() || !p.sideband_workspace_bindings.empty() ||
                 !graph.hasDependency(producer.name(), frontiers.projection.name()))
-                throw std::invalid_argument("DeepSeek-V4 post requires its exact rank-local FP32 output sum");
+                throw std::invalid_argument("DeepSeek-V4 post requires the exact rank-local Wo producer image and output sum");
         }
         if (!std::holds_alternative<Prim::GroupedProjection>(out.grouped->getParams().operation) ||
             !std::holds_alternative<Prim::HCWrite>(out.attentionWrite->getParams().operation) ||

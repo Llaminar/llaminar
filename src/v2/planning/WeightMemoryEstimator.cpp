@@ -9,6 +9,7 @@
  */
 #include "loaders/GPUPreparedWeightPoolLayout.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "kernels/deepseek4/DeepSeekV4QueryFP8Planes.h"
 #include "planning/WeightMemoryEstimator.h"
 #include "planning/PreparedWeightPhysicalUses.h"
 #include "planning/ModelMemoryProfile.h"
@@ -752,6 +753,20 @@ namespace llaminar2
             }
             if (isLMHeadTensor(t.name))
                 est.lm_head_bytes += device_size;
+            // Decode still consumes the original BF16 weight. The counted query
+            // wave additionally owns a packed plane in the same persistent pool.
+            // Price it only after physical aliases have been removed.
+            if (shared_arithmetic == deepseek4::SharedArithmetic::HopperFP8K128V2 &&
+                deepseek4::QueryFP8Identity::parse(t.name))
+            {
+                const auto &matrix = geometry.matrix();
+                if (!matrix || matrix->instances != 1 || tensorTypeFromName(t.quant_type) != TensorType::BF16)
+                    throw std::invalid_argument("DeepSeek-V4 FP8 query requires a local BF16 matrix: " + t.name);
+                const deepseek4::QueryFP8Layout layout(matrix->rows, matrix->columns);
+                if (selected_elements != layout.plane().codes || native != selected_elements * sizeof(std::uint16_t))
+                    throw std::invalid_argument("DeepSeek-V4 FP8 query lost its original BF16 extent: " + t.name);
+                device_size += alignUp(layout.plane().bytes(), kWeightPoolAlignment);
+            }
             est.device_bytes += device_size;
             if (debug_families)
             {

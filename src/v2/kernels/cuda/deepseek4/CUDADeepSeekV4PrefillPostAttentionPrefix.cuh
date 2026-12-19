@@ -20,6 +20,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
 {
     /** @brief Whether the participant owns the projection here or consumes a prior FP32 collective. */
     enum class AttentionHCProducer : std::uint8_t { LocalProjection, Reduced };
+    /** @brief stored form of the residual trunk around this owner's attention write. */
+    enum class PrefillHCTrunk : std::uint8_t { FP32, BF16, BF16ToFP32 };
 
     /** @brief The original weights and observations upstream of expert placement. */
     struct PrefillBF16PostAttentionPrefix
@@ -30,6 +32,8 @@ namespace llaminar2::deepseek4::cuda::post_attention
         // field, enclosing packet and following `resident` argument keep
         // their exact offsets for the original verifier and decode work.
         CountedPostArithmetic arithmetic = CountedPostArithmetic::Original;
+        PrefillHCTrunk hcTrunk = PrefillHCTrunk::FP32;
+        bool attentionBlock16 = false; ///< the reduced attention block is compact BF16.
         wave::ResidentDenseK32Bank mixBank;
         wave::ResidentProjectionWave<1u> ffnMix;
         HCReadArgs ffnRead;
@@ -97,6 +101,7 @@ namespace llaminar2::deepseek4::cuda::post_attention
         unsigned rows, PrefillBF16PostAttentionScratch<ExpertCapacity, TopKCapacity> &scratch,
         cooperative_groups::grid_group grid, inline_dense::Scratch *dense, std::uint16_t *plane)
     {
+        if (a.hcTrunk != PrefillHCTrunk::FP32) cuda_detail::invalidDeviceState(); // only the grouped BF16 owner
         if constexpr (Producer == AttentionHCProducer::LocalProjection)
             publishPrefillAttentionOutput<Domain>(a.attention, rows, scratch.attention, grid);
         else

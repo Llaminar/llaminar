@@ -74,6 +74,10 @@ namespace llaminar2
         const size_t bytes_; ///< Immutable logical output bytes, not a live memory ledger.
     };
 
+    /** @brief The most restrictive admitted consumer of each original MXFP4 block.
+     * Applies to the complete coalesced run and every bounded reader chunk. */
+    enum class MXFP4Operand : std::uint8_t { Native, ExactE4M3 };
+
     /// Describes a single weight to be uploaded and repacked on GPU.
     struct WeightJob
     {
@@ -127,6 +131,7 @@ namespace llaminar2
         std::shared_ptr<const WeightJobSource> bounded_source;
         /** Output-byte offset in bounded_source; complete-row chunking advances it. */
         size_t source_offset_bytes = 0;
+        MXFP4Operand mxfp4_operand = MXFP4Operand::Native;
 
         /**
          * @brief Authenticate one concrete source and its complete live range.
@@ -134,6 +139,9 @@ namespace llaminar2
          */
         void validateSource() const
         {
+            if (mxfp4_operand != MXFP4Operand::Native &&
+                (mxfp4_operand != MXFP4Operand::ExactE4M3 || format != RepackFormat::MXFP4))
+                throw std::invalid_argument("MXFP4 operand contract disagrees with source format: " + name);
             if (columns && (format == RepackFormat::RAW_FP || columns->columns() != K))
                 throw std::invalid_argument("Weight job column selection disagrees with native output geometry: " + name);
             if (!raw_bytes || static_cast<bool>(host_raw_data) == static_cast<bool>(bounded_source) ||

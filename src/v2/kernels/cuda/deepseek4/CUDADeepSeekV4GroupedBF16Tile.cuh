@@ -1,66 +1,66 @@
 /** @file CUDADeepSeekV4GroupedBF16Tile.cuh
- * @brief Private warp-specialized tile, called only inside the resident post CTA.
- * One producer shares decoded B across two independently owned positive M panels.
+ * @brief Resident routed E4M3 tile with BF16 intermediate and compact Down publication.
+ * Up to three M64 panels share each decoded K128 weight tile.
  */
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cute/tensor.hpp>
 #include <cute/atom/mma_traits_sm90_gmma.hpp>
 #include <cstdint>
+#include "kernels/common/DeviceSwiGLUNumericalContract.h"
+#include "tensors/MXFP4E4M3Operand.h"
 
 namespace llaminar2::grouped_bf16
 {
 using namespace cute;
-inline constexpr int kRows = 64, kStageK = 64, kWG = 128;
+inline constexpr int kRows = 64, kStageK = 128, kWG = 128;
 inline constexpr int kThreads=3*kWG;
 inline constexpr int kCols=256;
-using Element = bfloat16_t;
-using Atom = SM90::GMMA::Layout_K_SW64_Atom<Element>;
+inline constexpr int kPanels=3; ///< Live row panels per task.
+inline constexpr unsigned kParkBytes=64u*256u*4u;
+using Element = float_e4m3_t;
+inline constexpr unsigned kMinExponent = mxfp4::E4M3Operand::minExponent;
+inline constexpr unsigned kExponentSpan = mxfp4::E4M3Operand::maxExponent - kMinExponent + 1u;
+using Atom = SM90::GMMA::Layout_K_SW128_Atom<Element>; // a 128-byte K128 row is one TMA swizzle span
 using ALayout = decltype(tile_to_shape(Atom{},Shape<Int<kRows>,Int<kStageK>>{}));
 using BLayout = decltype(tile_to_shape(Atom{},Shape<Int<kCols>,Int<kStageK>>{}));
-using Wgmma = SM90::GMMA::MMA_64x256x16_F32BF16BF16_SS<SM90::GMMA::Major::K,SM90::GMMA::Major::K>;
+using Wgmma = SM90::GMMA::MMA_64x256x32_F32E4M3E4M3_SS_TN<>;
 
 struct alignas(1024) Stage
 {
-    std::uint16_t a[2][kRows*kStageK];
-    std::uint16_t b[kCols*kStageK];
-    union {
-        uint4 packed[2][kCols];
-        // Collaborative decode loads B directly, so the expired packed region
-        // is the exclusive lane-owned bank for eight exact FP32 C words.
-        float cDuringDecode[2][8][kWG];
-    };
-    std::uint8_t exponent[2][kCols];
+    std::uint8_t a[kPanels][kRows*kStageK];
+    std::uint8_t b[kCols*kStageK];
+    uint4 packed[4][kCols];
+    std::uint8_t exponent[4][kCols];
 };
-static_assert(sizeof(Stage)==58368);
+static_assert(sizeof(Stage)>=kRows*128*sizeof(float));
 struct Matrix { const std::uint8_t *packed, *exponent; };
 struct Panel
 {
     Matrix first, second;
     int groupRow, liveRows, column, n, k;
-    const std::uint16_t *input;
-    std::uint16_t *middle;
-    union { const float *weights; const int *originalSlots; };
-    union { float *output; unsigned liveSlots; };
+    const float *gateScales; ///< GateUp: one power-of-two scale per grouped input row.
+    std::uint16_t *middle; ///< Down reads K codes then a float scale at byte K of each BF16 slot.
+    const float *weights; ///< Down: router weights in stable grouped order.
+    float *output; ///< Down: compact BF16 result in the leading half of the FP32 allocation.
     float operandLimit;
 };
 inline constexpr int kRoutedStages=2;
 struct alignas(1024) Bank
 {
-    Stage stage[kRoutedStages];
-    std::uint64_t ready[2], release[2];
+    union { Stage stage[kRoutedStages]; std::uint8_t park[kPanels][kParkBytes]; }; ///< park: epilogue tiles, after the last reader
+    float rowScale[kPanels*kRows]; ///< This ticket's activation row scales (dead rows: 0).
+    std::uint64_t arrived[kRoutedStages]; ///< one transaction barrier per stage slot.
+    std::uint64_t source[5]; ///< First packed/exponent, second packed/exponent, activation map.
+    std::uint64_t packedArrived[kRoutedStages]; ///< packed weights and exponents of a stage slot.
 };
-static_assert(sizeof(Bank)>=kRoutedStages*sizeof(Stage) && sizeof(Bank)<=122880);
+static_assert(sizeof(Bank)>=kRoutedStages*sizeof(Stage) && sizeof(Bank)<=200704);
 
 __device__ __forceinline__ unsigned sharedAddress(const void *p)
 {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
-}
-__device__ __forceinline__ void copySector(void *dst,const void *src,bool live=true)
-{
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
-        "r"(sharedAddress(dst)),"l"(src),"r"(live?16:0) : "memory");
 }
 __device__ __forceinline__ void barrierInit(std::uint64_t &barrier,unsigned arrivals)
 {
@@ -69,10 +69,6 @@ __device__ __forceinline__ void barrierInit(std::uint64_t &barrier,unsigned arri
 __device__ __forceinline__ void barrierInvalidate(std::uint64_t &barrier)
 {
     asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(sharedAddress(&barrier)):"memory");
-}
-__device__ __forceinline__ void barrierArrive(std::uint64_t &barrier)
-{
-    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" ::"r"(sharedAddress(&barrier)):"memory");
 }
 __device__ __forceinline__ void barrierWait(std::uint64_t &barrier,unsigned parity)
 {
@@ -83,173 +79,256 @@ __device__ __forceinline__ void barrierWait(std::uint64_t &barrier,unsigned pari
             :"=r"(ready):"r"(address),"r"(parity):"memory");
     } while (!ready);
 }
-__device__ __forceinline__ void wgJoin(unsigned id,unsigned participants=128u)
-{
-    asm volatile("bar.sync %0, %1;" ::"r"(id),"r"(participants):"memory");
-}
 
-/** @brief Amortize the exponent over all 32 E2M1 values of a native block. */
+/** @brief Exact E2M1*2^(e-127) -> E4M3 with the common factor 2^(kMinExponent-122) removed. */
 struct ExponentByteTable
 {
-    std::uint32_t low0, low1, high0, high1;
-
+    std::uint32_t t0, t1;
     __device__ __forceinline__ explicit ExponentByteTable(unsigned exponent)
     {
-        const unsigned delta=exponent-2u, base=delta>>1u;
-        const bool odd=delta&1u;
-        low0=odd ? 0xc0800000u : 0x40008000u;
-        low1=odd ? 0xc0804000u : 0x4000c080u;
-        high0=(odd ? 0x01010100u : 0x01010000u)+base*0x01010100u;
-        high1=(odd ? 0x02020202u : 0x02020101u)+base*0x01010101u;
+        const unsigned d=exponent-kMinExponent;
+        t0=0x14100800u+d*0x08080800u;
+        t1=0x24201c18u+d*0x08080808u;
     }
-
-    /** @brief Decode four low and four high nibbles together, without repacking weights.
-     * The magnitude nibbles are already byte selectors. Attach the signs to
-     * the high bytes, then interleave even and odd results separately: x,y
-     * belong to this K quartet and z,w to its partner 16 positions later.
-     */
-    __device__ __forceinline__ uint4 unpack8(std::uint32_t x) const
+    /** @brief Four packed bytes: low nibbles are K, high nibbles K+16. */
+    __device__ __forceinline__ uint2 unpack8(std::uint32_t x) const
     {
-        const auto signs = x << 4u;
-        const auto select = x & 0x77777777u;
-        const auto lo = __byte_perm(low0, low1, select);
-        const auto hi = __byte_perm(high0, high1, select) | (__byte_perm(signs, x, 0x5140u) & 0x80808080u);
-        const auto lo2 = __byte_perm(low0, low1, select >> 16u);
-        const auto hi2 = __byte_perm(high0, high1, select >> 16u) | (__byte_perm(signs, x, 0x7362u) & 0x80808080u);
-        return make_uint4(__byte_perm(lo, hi, 0x6240u), __byte_perm(lo2, hi2, 0x6240u),
-                          __byte_perm(lo, hi, 0x7351u), __byte_perm(lo2, hi2, 0x7351u));
+        const auto select=x&0x77777777u;
+        const auto p01=__byte_perm(t0,t1,select), p23=__byte_perm(t0,t1,select>>16u);
+        return make_uint2(__byte_perm(p01,p23,0x6420u)|((x<<4u)&0x80808080u),
+                          __byte_perm(p01,p23,0x7531u)|(x&0x80808080u));
     }
 };
+inline constexpr float kWeightUnit = mxfp4::E4M3Operand::weightUnit; // 2^(kMinExponent-122)
+static_assert(kMinExponent==117u);
 
-template<bool GateUp>
-__device__ __forceinline__ void produce(Bank &bank,const Panel &p,unsigned active,unsigned lane)
+/** @brief Scale each Down fragment, then apply its route weight before BF16 rounding.
+ * CLayout_64x256 maps value i of lane l to row 16*(l/32)+(l%32)/4+8*((i>>1)&1),
+ * column 2*(l%4)+(i&1)+8*(i>>2). Each lane owns adjacent column pairs. */
+template<class Fragment>
+__device__ __forceinline__ void publishDown(Fragment &acc,const Panel &p,unsigned panel,
+    unsigned lane,void *scratch)
 {
-    constexpr int stripe=GateUp?kCols/2:kCols;
-    constexpr unsigned producers=kWG;
-    const int stages=p.k/kStageK;
-    // Packed bytes have producer-only lifetime. They can refill the other
-    // half while its *decoded* B/A are still live in a consumer WGMMA.
-    const auto prefetchPacked=[&](int k) {
-        if(k<stages)
-        {
-            auto &s=bank.stage[k&1u];
-            for(unsigned i=lane;i<2*kCols;i+=producers)
-            {
-                const unsigned h=i/kCols,c=i%kCols;
-                const auto *src=GateUp&&c>=stripe?p.second.packed:p.first.packed;
-                const auto block=std::size_t(2*k+h)*p.n+p.column+c%stripe;
-                copySector(&s.packed[h][c],src+16*block);
-            }
-            if(lane<2*kCols/16u)
-            {
-                const unsigned h=lane/(kCols/16u),c=(lane%(kCols/16u))*16u;
-                const auto *src=GateUp&&c>=stripe?p.second.exponent:p.first.exponent;
-                const auto block=std::size_t(2*k+h)*p.n+p.column+c%stripe;
-                copySector(&s.exponent[h][c],src+block);
-            }
-        }
-        // Empty final group lets wait_group 1 retire the final activation too.
-        asm volatile("cp.async.commit_group;" :::"memory");
-    };
-    // Each producer warp touches 32 rows across both panels. Keep one
-    // stable source token per lane and broadcast only for sector issue.
-    unsigned token=0u;
-    if constexpr (GateUp)
     {
-        const unsigned inWarp=lane%32u;
-        const unsigned relative=(inWarp/16u)*kRows+((inWarp%16u)/4u)*16u+
-            (lane/32u)*4u+inWarp%4u;
-        if (relative<static_cast<unsigned>(p.liveRows))
-        {
-            const int slot=p.originalSlots[p.groupRow+relative];
-            if (slot<0 || static_cast<unsigned>(slot)>=p.liveSlots) __trap();
-            token=static_cast<unsigned>(slot)/6u;
-        }
-    }
-    prefetchPacked(0);
-    const auto issue=[&](int k) {
-        const unsigned slot=k&1u;
-        if (k>=2) barrierWait(bank.release[slot],((k>>1)&1u)^1u);
-        auto &s=bank.stage[slot];
-        for (unsigned panel=0;panel<active;++panel)
-        {
-            auto a=make_tensor(make_smem_ptr(reinterpret_cast<Element *>(s.a[panel])),ALayout{});
-            for (unsigned i=lane;i<kRows*kStageK/8;i+=producers)
-            {
-                const unsigned row=i/8u,x=(i%8u)*8u;
-                const int relative=panel*kRows+row;
-                const bool live=relative<p.liveRows;
-                unsigned from=p.groupRow+(live?relative:0);
-                if constexpr (GateUp)
-                {
-                    // Inactive lane sources resolve to row zero. The same
-                    // producer warp owns all row offsets it broadcasts.
-                    from=__shfl_sync(0xffffffffu,token,panel*16u+row/16u*4u+row%4u);
-                }
-                const auto *src=p.input+std::size_t(from)*p.k+k*kStageK+x;
-                copySector(&a(row,x),src,live);
-            }
-        }
-        asm volatile("cp.async.commit_group;" :::"memory");
-    };
-#pragma unroll 1
-    for (int k=0;k<stages;++k)
-    {
-        const unsigned slot=k&1u;
-        auto &s=bank.stage[slot];
-        asm volatile("cp.async.wait_group 0;" :::"memory");
-        wgJoin(1,producers); // Other lanes wrote our exponents.
-        issue(k); // A only, with the original decoded-bank release predicate.
-        prefetchPacked(k+1);
-        auto b=make_tensor(make_smem_ptr(reinterpret_cast<Element *>(s.b)),BLayout{});
-#pragma unroll 1
-        for (unsigned i=lane;i<2*kCols;i+=producers)
-        {
-            const unsigned h=i/kCols,c=i%kCols;
-            const auto exponent=s.exponent[h][c];
-            if (exponent==1u || exponent>252u) __trap();
-            if (!exponent)
-            {
-                const auto zero=make_uint4(0,0,0,0);
+        const unsigned at=sharedAddress(scratch)-panel*kParkBytes+static_cast<unsigned>(__builtin_offsetof(Bank,rowScale))
+            +(panel*kRows+16u*(lane/32u)+(lane%32u)/4u)*4u;
 #pragma unroll
-                for(unsigned quad=0;quad<4;++quad) *reinterpret_cast<uint4 *>(&b(c,h*32u+quad*8u))=zero;
-                continue;
-            }
-            const ExponentByteTable table(exponent);
-            const auto packed = s.packed[h][c];
-            const auto x = table.unpack8(packed.x), y = table.unpack8(packed.y);
-            *reinterpret_cast<uint4 *>(&b(c,h*32u)) = make_uint4(x.x,x.y,y.x,y.y);
-            *reinterpret_cast<uint4 *>(&b(c,h*32u+16u)) = make_uint4(x.z,x.w,y.z,y.w);
-            const auto z = table.unpack8(packed.z), w = table.unpack8(packed.w);
-            *reinterpret_cast<uint4 *>(&b(c,h*32u+8u)) = make_uint4(z.x,z.y,w.x,w.y);
-            *reinterpret_cast<uint4 *>(&b(c,h*32u+24u)) = make_uint4(z.z,z.w,w.z,w.w);
+        for (int v=0;v<2;++v)
+        {
+            float unit;
+            asm volatile("ld.shared.f32 %0, [%1];" : "=f"(unit) : "r"(at+32u*unsigned(v)) : "memory");
+            unit=__fmul_rn(unit,kWeightUnit);
+#pragma unroll
+            for (int j=0;j<64;++j) { const int i=(j&1)+2*v+4*(j>>1); acc(i)=__fmul_rn(acc(i),unit); }
         }
-        asm volatile("cp.async.wait_group 1;" :::"memory"); // A(k) complete, packed(k+1) may remain in flight.
-        // The WGMMA operand reader uses the async proxy for generic B stores.
-        asm volatile("fence.proxy.async.shared::cta;" :::"memory");
-        wgJoin(1,producers);
-        if (!lane) barrierArrive(bank.ready[slot]);
     }
-    asm volatile("cp.async.wait_group 0;" :::"memory");
+    {
+        if (reinterpret_cast<std::uintptr_t>(p.output)&15u) __trap();
+#pragma unroll
+        for (int v=0;v<2;++v)
+        {
+            const int row=static_cast<int>(panel*kRows+16u*(lane/32u)+(lane%32u)/4u)+8*v;
+            if (row<p.liveRows)
+            {
+                const float w=p.weights[p.groupRow+row];
+                const std::size_t at=std::size_t(p.groupRow+row)*p.n+p.column+2u*(lane%4u);
+#pragma unroll
+                for (int j=0;j<32;++j)
+                {
+                    const int i=4*j+2*v; // 0..127
+                    {
+                        unsigned word; asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(word) : "f"(__fmul_rn(w,acc(i+1))),"f"(__fmul_rn(w,acc(i))));
+                        // RN BF16 compact rows [slot][n] in the first half of the same FP32-sized bank.
+                        *reinterpret_cast<unsigned *>(reinterpret_cast<std::uint16_t *>(p.output)+at+static_cast<unsigned>((i>>6)*128+8*((i&63)>>2)))=word;
+                    }
+                }
+            }
+        }
+    }
 }
 
-/** @brief FP32 C accumulator stays local and is written once after every K slot retires. */
-template<bool GateUp,class ThreadMma,class Fragment,class SwiGLU>
-__device__ __forceinline__ void publishFragment(const ThreadMma &thr,const Fragment &acc,const Panel &p,unsigned panel,SwiGLU swiglu)
+
+/** @brief The cross-backend SwiGLU contract (DeviceSwiGLUNumericalContract.h) for eight values in lockstep.
+ * Every value runs exactly the contract's operation sequence; only the instruction interleaving differs. */
+__device__ __forceinline__ void swigluContract8(float *g,float *u,float limit,float *out)
 {
-    const auto where=thr.partition_C(make_identity_tensor(Shape<Int<kRows>,Int<kCols>>{}));
+    using namespace llaminar2::device_fp32_contract;
+    constexpr int B=8;
+    float x[B],r[B],poly[B],e[B]; int n[B];
 #pragma unroll
-    for (int i=0;i<(GateUp?64:128);++i)
+    for (int j=0;j<B;++j) { llaminar2::device_swiglu_contract::clampOperands(g[j],u[j],limit); x[j]=g[j]>=0.0f?-g[j]:g[j]; }
+#pragma unroll
+    for (int j=0;j<B;++j) { const float scaled=multiply(x[j],0x1.715476p+0f); n[j]=static_cast<int>(add(scaled,scaled>=0.0f?0.5f:-0.5f)); }
+#pragma unroll
+    for (int j=0;j<B;++j) r[j]=fusedMultiplyAdd(-static_cast<float>(n[j]),0x1.62e400p-1f,x[j]);
+#pragma unroll
+    for (int j=0;j<B;++j) r[j]=fusedMultiplyAdd(-static_cast<float>(n[j]),0x1.7f7d1cp-20f,r[j]);
+#pragma unroll
+    for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(0x1.a01a02p-16f,r[j],0x1.a01a02p-13f);
+#pragma unroll
+    for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(poly[j],r[j],0x1.6c16c2p-10f);
+#pragma unroll
+    for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(poly[j],r[j],0x1.111112p-7f);
+#pragma unroll
+    for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(poly[j],r[j],0x1.555556p-5f);
+#pragma unroll
+    for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(poly[j],r[j],0x1.555556p-3f);
+#pragma unroll
+    for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(poly[j],r[j],0x1.000000p-1f);
+#pragma unroll
+    for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(poly[j],r[j],1.0f);
+#pragma unroll
+    for (int j=0;j<B;++j) poly[j]=fusedMultiplyAdd(poly[j],r[j],1.0f);
+#pragma unroll
+    for (int j=0;j<B;++j)
     {
-        const auto [r,c]=where(i);
-        const int row=panel*kRows+int(r);
-        if (row<p.liveRows)
+        const float value=multiply(poly[j],floatFromBits(static_cast<std::uint32_t>(n[j]+127)<<23u));
+        e[j]=x[j]!=x[j]?x[j]:(x[j]>=0.0f?1.0f:(x[j]<=-87.0f?0.0f:value));
+    }
+    float d[B],rc[B];
+#pragma unroll
+    for (int j=0;j<B;++j) { d[j]=add(1.0f,e[j]); rc[j]=0.75f; }
+#pragma unroll
+    for (int iteration=0;iteration<5;++iteration)
+    {
+        float correction[B];
+#pragma unroll
+        for (int j=0;j<B;++j) correction[j]=add(2.0f,-multiply(d[j],rc[j]));
+#pragma unroll
+        for (int j=0;j<B;++j) rc[j]=multiply(rc[j],correction[j]);
+    }
+#pragma unroll
+    for (int j=0;j<B;++j) out[j]=multiply(multiply(g[j],g[j]>=0.0f?rc[j]:multiply(e[j],rc[j])),u[j]);
+}
+
+/** @brief Consumers: scale the accumulator and park it as the FP32 tile [kRows][256] of this panel. */
+template<class Fragment>
+__device__ __forceinline__ void parkFragment(Fragment &acc,unsigned panel,unsigned lane,void *scratch)
+{
+    const unsigned row0=16u*(lane/32u)+(lane%32u)/4u;
+    {
+        const unsigned at=sharedAddress(scratch)-panel*kParkBytes+static_cast<unsigned>(__builtin_offsetof(Bank,rowScale))
+            +(panel*kRows+row0)*4u;
+#pragma unroll
+        for (int v=0;v<2;++v)
         {
-            const int group=p.groupRow+row;
-            const auto index=std::size_t(group)*p.n+p.column+int(c);
-            if constexpr(GateUp) p.middle[index]=__bfloat16_as_ushort(__float2bfloat16_rn(swiglu(acc(i),acc(i+64),p.operandLimit)));
-            else p.output[index]=__fmul_rn(p.weights[group],acc(i));
+            float unit;
+            asm volatile("ld.shared.f32 %0, [%1];" : "=f"(unit) : "r"(at+32u*unsigned(v)) : "memory");
+            unit=__fmul_rn(unit,kWeightUnit);
+#pragma unroll
+            for (int j=0;j<64;++j) { const int i=(j&1)+2*v+4*(j>>1); acc(i)=__fmul_rn(acc(i),unit); }
         }
+    }
+    const unsigned mine=sharedAddress(scratch)+4u*(row0*static_cast<unsigned>(kCols)+2u*(lane%4u));
+#pragma unroll
+    for (int i=0;i<128;i+=2)
+        asm volatile("st.shared.v2.f32 [%0], {%1,%2};" :: "r"(mine+4u*unsigned(((i>>1)&1)*8*kCols+8*(i>>2))),"f"(acc(i)),"f"(acc(i+1)) : "memory");
+}
+
+/** @brief Every warp: one (row, eight gate columns) at a time from the parked tiles to the BF16 middle plane. */
+__device__ __forceinline__ void publishSwiGLU(Bank &bank,const Panel &p,unsigned active)
+{
+    if (reinterpret_cast<std::uintptr_t>(p.middle)&15u) __trap();
+#pragma unroll 1
+    for (unsigned v=threadIdx.x;v<active*kRows*16u;v+=kThreads)
+    {
+        const unsigned panel=v/(kRows*16u),r=(v/16u)%kRows,c=(v%16u)*8u;
+        const int row=static_cast<int>(panel*kRows+r);
+        if (row>=p.liveRows) continue;
+        const float *const t=reinterpret_cast<const float *>(bank.park[panel])+r*kCols+c;
+        const float4 g0=*reinterpret_cast<const float4 *>(t),g1=*reinterpret_cast<const float4 *>(t+4);
+        const float4 u0=*reinterpret_cast<const float4 *>(t+128),u1=*reinterpret_cast<const float4 *>(t+132);
+        float g[8]={g0.x,g0.y,g0.z,g0.w,g1.x,g1.y,g1.z,g1.w},u[8]={u0.x,u0.y,u0.z,u0.w,u1.x,u1.y,u1.z,u1.w},out[8];
+        swigluContract8(g,u,p.operandLimit,out);
+        const auto pack=[](float lo,float hi) { unsigned word; asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(word) : "f"(hi),"f"(lo)); return word; };
+        *reinterpret_cast<uint4 *>(p.middle+std::size_t(p.groupRow+row)*p.n+p.column+c)=
+            make_uint4(pack(out[0],out[1]),pack(out[2],out[3]),pack(out[4],out[5]),pack(out[6],out[7]));
+    }
+}
+
+
+__device__ __forceinline__ std::uint64_t sourceWord(Bank &bank,unsigned i)
+{
+    std::uint64_t v;
+    asm volatile("ld.shared.u64 %0, [%1];" : "=l"(v) : "r"(sharedAddress(&bank.source[i])) : "memory");
+    return v;
+}
+template<bool GateUp>
+__device__ __forceinline__ void prefetchPacked(Bank &bank,const Panel &p,int k,int stages)
+{
+    constexpr int stripe=GateUp?kCols/2:kCols;
+    if (k>=stages) return;
+    auto &s=bank.stage[k&1];
+    {
+        const unsigned barrier=sharedAddress(&bank.packedArrived[k&1]);
+        // The arrival carries the whole expectation, so the phase cannot complete before every transaction has.
+        if (threadIdx.x==0u)
+            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(barrier),"r"(4u*kCols*17u) : "memory");
+        constexpr unsigned stripes=static_cast<unsigned>(kCols/stripe), count=8u*stripes;
+        const unsigned warp=threadIdx.x/32u,lane=threadIdx.x%32u,t=lane*12u+warp; // transaction t: warp t%12, lane t/12
+        if (lane<2u && t<count)
+        {
+            const unsigned h=t&3u,half=(t>>2u)%stripes,plane=t/(4u*stripes);
+            const unsigned c=half*static_cast<unsigned>(stripe);
+            const bool second=GateUp&&half;
+            const auto block=std::size_t(4*k+h)*p.n+p.column;
+            if (!plane)
+                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %3, [%2];"
+                    :: "r"(sharedAddress(&s.packed[h][c])),"l"(sourceWord(bank,second?2u:0u)+16u*block),"r"(barrier),"r"(stripe*16) : "memory");
+            else
+                asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %3, [%2];"
+                    :: "r"(sharedAddress(&s.exponent[h][c])),"l"(sourceWord(bank,second?3u:1u)+block),"r"(barrier),"r"(stripe) : "memory");
+        }
+    }
+}
+
+/** @brief One TMA transaction per live M64 panel, all charging one stage barrier. */
+__device__ __forceinline__ void issueActivations(Bank &bank,const Panel &p,int k,int stages,unsigned active)
+{
+    if (k>=stages) return;
+    auto &s=bank.stage[k&1];
+    // One thread, one box per live row panel: [kRows rows][kStageK columns] at (k*kStageK, groupRow+panel*kRows).
+    if (threadIdx.x==0u)
+    {
+        const unsigned barrier=sharedAddress(&bank.arrived[k&1]);
+        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(barrier),"r"(active*kRows*kStageK) : "memory");
+#pragma unroll
+        for (unsigned panel=0;panel<static_cast<unsigned>(kPanels);++panel)
+            if (panel<active)
+                asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%3, %4}], [%2];"
+                    :: "r"(sharedAddress(s.a[panel])),"l"(sourceWord(bank,4u)),"r"(barrier),
+                       "r"(k*kStageK),"r"(p.groupRow+static_cast<int>(panel*kRows)) : "memory");
+    }
+}
+
+/** @brief Expand this stage's packed MXFP4 bytes into the shared E4M3 B tile. */
+__device__ __forceinline__ void decodeStage(Stage &s)
+{
+    static_assert(kStageK==128 && sizeof(Element)==1);
+    const unsigned base=sharedAddress(s.b);
+#pragma unroll 1
+    for (unsigned i=threadIdx.x;i<4u*kCols;i+=kThreads)
+    {
+        const unsigned h=i/kCols,c=i%kCols;
+        const unsigned exponent=s.exponent[h][c];
+        // SW128: the 16-byte chunk index of a 128-byte row is xored with the row index & 7.
+        const unsigned row=base+c*128u,swizzle=c&7u,q=h*2u;
+        const auto put=[&](unsigned chunk,unsigned v0,unsigned v1,unsigned v2,unsigned v3) {
+            asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" :: "r"(row+((chunk^swizzle)<<4u)),"r"(v0),"r"(v1),"r"(v2),"r"(v3) : "memory");
+        };
+        if (exponent-kMinExponent>=kExponentSpan)
+        {
+            // Native repack retains any in-range E8M0 exponent on zero
+            // blocks. Only signed zero codes may bypass the exact window.
+            const auto v = s.packed[h][c];
+            if ((v.x | v.y | v.z | v.w) & 0x77777777u) __trap();
+            put(q,0u,0u,0u,0u); put(q+1u,0u,0u,0u,0u);
+            continue;
+        }
+        const ExponentByteTable table(exponent);
+        const auto packed=s.packed[h][c];
+        const auto x=table.unpack8(packed.x),y=table.unpack8(packed.y),z=table.unpack8(packed.z),w=table.unpack8(packed.w);
+        put(q,x.x,y.x,z.x,w.x); put(q+1u,x.y,y.y,z.y,w.y);
     }
 }
 
@@ -276,16 +355,8 @@ __device__ __forceinline__ void retireFour(Fragment &acc)
     warpgroup_fence_operand(acc);
 }
 
-template<class Mma,class ThreadMma,class Fragment>
-__device__ __forceinline__ void issueFour(const Mma &mma,const ThreadMma &thr,Fragment &acc,Stage &s,unsigned panel)
-{
-    commitFour(mma,thr,acc,s,panel);
-    retireFour(acc);
-}
-
-/** @brief The physical output owner holds FP32 C across every ascending K16. */
-template<bool GateUp,class SwiGLU>
-__device__ __forceinline__ void consume(Bank &bank,const Panel &p,unsigned panel,unsigned lane,SwiGLU swiglu)
+template<bool GateUp,bool Consumer>
+__device__ __forceinline__ void runStages(Bank &bank,const Panel &p,unsigned active,unsigned panel,unsigned lane,int stages)
 {
     const auto mma=make_tiled_mma(Wgmma{});
     const auto thr=mma.get_slice(lane);
@@ -293,51 +364,90 @@ __device__ __forceinline__ void consume(Bank &bank,const Panel &p,unsigned panel
     static_assert(size(acc)==128);
     clear(acc);
 #pragma unroll 1
-    for (int k=0;k<p.k/kStageK;++k)
+    for (int k=0;k<stages;++k)
     {
-        const unsigned slot=k&1u;
-        barrierWait(bank.ready[slot],(k>>1)&1u);
-        issueFour(mma,thr,acc,bank.stage[slot],panel);
-        wgJoin(panel+2u);
-        if (!lane) barrierArrive(bank.release[slot]);
+        auto &s=bank.stage[k&1];
+        barrierWait(bank.packedArrived[k&1],static_cast<unsigned>(k>>1)&1u); // every decoder: issued two stages ahead
+        decodeStage(s);
+        if constexpr (Consumer) { if (k) retireFour(acc); }
+        asm volatile("cp.async.wait_group 0;" :::"memory");
+        if (threadIdx.x==0u) barrierWait(bank.arrived[k&1],static_cast<unsigned>(k>>1)&1u);
+        asm volatile("fence.proxy.async.shared::cta;" :::"memory");
+        __syncthreads();
+        if constexpr (Consumer) commitFour(mma,thr,acc,s,panel);
+        issueActivations(bank,p,k+1,stages,active);
+        prefetchPacked<GateUp>(bank,p,k+2,stages);
+        asm volatile("cp.async.commit_group;" :::"memory");
     }
-    publishFragment<GateUp>(thr,acc,p,panel,swiglu);
+    if constexpr (Consumer) retireFour(acc);
+    asm volatile("cp.async.wait_group 0;" :::"memory");
+    __syncthreads(); // Every WGMMA reader of both stages has retired; the bank is epilogue scratch.
+    static_assert(sizeof(Stage)>=kRows*128*sizeof(float));
+    if constexpr (GateUp)
+    {
+        // Park, join, then every warp evaluates the contract eight outputs at a time.
+        if constexpr (Consumer) parkFragment(acc,panel,lane,bank.park[panel]);
+        __syncthreads();
+        publishSwiGLU(bank,p,active);
+    }
+    else if constexpr (Consumer) publishDown(acc,p,panel,lane,bank.park[panel]);
+    __syncthreads();
 }
 
-
-
-template<bool GateUp,class SwiGLU>
-__device__ __forceinline__ void project(Bank &bank,const Panel &p,SwiGLU swiglu)
+/** @brief One ticket. Stage k's WGMMA batch is in flight while every warp produces stage k+1.
+ * Slot ownership per iteration k (slot = k & 1):
+ *   decode B(k)        writes slot k; the batch in flight (k-1) reads the other slot.
+ *   join               B(k), A(k), packed(k+1) visible; batch k-1 retired by its owners before they arrive.
+ *   issue batch k      reads slot k.
+ *   request A(k+1)     writes slot k+1, whose last reader (batch k-1) retired before the join.
+ *   request packed(k+2) writes slot k's packed bytes, whose only reader (decode k) finished before the join. */
+template<bool GateUp>
+__device__ __forceinline__ void project(Bank &bank,const Panel &p)
 {
-    const unsigned active=p.liveRows>kRows?2:1, wg=threadIdx.x/kWG, lane=threadIdx.x%kWG;
+    const unsigned active=static_cast<unsigned>(p.liveRows+kRows-1)/kRows, wg=threadIdx.x/kWG, lane=threadIdx.x%kWG;
+    // Warpgroup w consumes panel (w+2)%3: panels 0 and 1 stay with warpgroups 1 and 2, the first warpgroup takes
+    // the third panel when it is live and is the free decoder otherwise. The panel stays a function of the thread
+    // index alone (no extra live register beside the 128-value accumulator).
+    const unsigned panel=(wg+2u)%3u;
+    const bool consumer=panel<active;
+    const int stages=p.k/kStageK;
+    if (threadIdx.x==0u && (p.liveRows<=0 || p.liveRows>kPanels*kRows || p.k<=0 || p.k%kStageK)) __trap();
     if (threadIdx.x==0u)
     {
-        if (p.liveRows<=0 || p.liveRows>2*kRows || p.k<=0 || p.k%kStageK) __trap();
-        for (unsigned slot=0;slot<2;++slot)
-        {
-            barrierInit(bank.ready[slot],1);
-            barrierInit(bank.release[slot],active);
-        }
+        bank.source[0]=reinterpret_cast<std::uint64_t>(p.first.packed);
+        bank.source[1]=reinterpret_cast<std::uint64_t>(p.first.exponent);
+        bank.source[2]=reinterpret_cast<std::uint64_t>(p.second.packed);
+        bank.source[3]=reinterpret_cast<std::uint64_t>(p.second.exponent);
+        // source[4] (the activation tensor map) is parked once per phase by the caller.
     }
-    __syncthreads();
-    if (wg==0u) produce<GateUp>(bank,p,active,lane);
-    else if (wg<=active) consume<GateUp>(bank,p,wg-1u,lane,swiglu);
-    // Producer has drained cp.async and each consumer has drained WGMMA,
-    // arrived at its last release, and retired the output epilogue.
-    __syncthreads();
-    if (threadIdx.x==0u)
+    if (threadIdx.x<static_cast<unsigned>(kPanels*kRows))
     {
-        // The last ready phase was observed by consumers. A release-only
-        // terminal phase needs no wait: all arrivals have returned, and no
-        // thread can arrive again before this object is destroyed/recreated.
-        // A slot that was initialized but never used is invalidated as well.
-        #pragma unroll
-        for (unsigned slot=0;slot<2;++slot)
+        float scale=0.0f;
+        if (static_cast<int>(threadIdx.x)<p.liveRows)
         {
-            barrierInvalidate(bank.ready[slot]);
-            barrierInvalidate(bank.release[slot]);
+            const std::size_t row=static_cast<std::size_t>(p.groupRow)+threadIdx.x;
+            if constexpr (GateUp) scale=p.gateScales[row];
+            else scale=*reinterpret_cast<const float *>(reinterpret_cast<const std::uint8_t *>(p.middle)+row*2u*p.k+p.k);
         }
+        bank.rowScale[threadIdx.x]=scale;
     }
-    __syncthreads(); // Publish destruction before reinit or any phase overlay.
+    if (threadIdx.x==0u) { barrierInit(bank.packedArrived[0],1); barrierInit(bank.packedArrived[1],1); asm volatile("fence.mbarrier_init.release.cluster;" :::"memory"); }
+    __syncthreads();
+    prefetchPacked<GateUp>(bank,p,0,stages);
+    prefetchPacked<GateUp>(bank,p,1,stages);
+    constexpr unsigned kArrivals=1u;
+    if (threadIdx.x==0u) { barrierInit(bank.arrived[0],kArrivals); barrierInit(bank.arrived[1],kArrivals); asm volatile("fence.mbarrier_init.release.cluster;" :::"memory"); }
+    __syncthreads(); // Row tokens.
+    issueActivations(bank,p,0,stages,active);
+    asm volatile("cp.async.commit_group;" :::"memory");
+    asm volatile("cp.async.wait_group 0;" :::"memory");
+    __syncthreads();
+    // Role-specialised loops: WGMMA must not sit on a divergent path (ptxas C7518 would serialise every batch).
+    if (consumer) runStages<GateUp,true>(bank,p,active,panel,lane,stages);
+    else runStages<GateUp,false>(bank,p,active,panel,lane,stages);
+    if (threadIdx.x==0u) { barrierInvalidate(bank.arrived[0]); barrierInvalidate(bank.arrived[1]); }
+    __syncthreads();
+    if (threadIdx.x==0u) { barrierInvalidate(bank.packedArrived[0]); barrierInvalidate(bank.packedArrived[1]); }
+    __syncthreads();
 }
-} // namespace llaminar2::grouped_bf16
+}

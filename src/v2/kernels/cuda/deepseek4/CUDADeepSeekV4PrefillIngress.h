@@ -12,6 +12,7 @@
 #include "kernels/common/NativeCooperativeKernel.h"
 
 #include "CUDADeepSeekV4DecodeIngress.h"
+#include "kernels/deepseek4/DeepSeekV4QueryFP8Planes.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "kernels/common/DeviceRowRange.h"
@@ -29,6 +30,9 @@ namespace llaminar2::deepseek4::cuda
         /// Original projection family selected by the graph owner from the admitted topology.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
         IndexerArithmetic indexerArithmetic = IndexerArithmetic::Exact; ///< Shared dense-TP shortlist contract.
+        bool fusedSparseQuery = false; ///< Main query consumer is the fused predecoded sparse owner (BF16 operand).
+        bool bf16Trunk = false; ///< forward-wide BF16 residual trunk.
+        QueryFP8Owners queryWeights{}; ///< Retained by the preparation stage, never passed to device code.
         std::span<std::uint16_t> splitPlanes; ///< Exact retained PMA bank for the Hopper dense TP member.
     };
 

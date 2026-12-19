@@ -104,6 +104,23 @@ namespace llaminar2
          */
         TPAllreduceParams validateAndNormalizeAllreduceRows(TPAllreduceParams params)
         {
+            if (params.live_rows && params.live_rows->payload() == NativeRowPayload::PackedBF16Sum)
+            {
+                // The participant is a communicator slot, not a physical ordinal. A valid
+                // slot on the wrong GPU would name a different producer's packed bank.
+                const auto *local = dynamic_cast<const ILocalTPContext *>(params.tp_ctx);
+                const int rank = params.sideband_device_index;
+                if (!params.device_id.is_cuda() || !local || local->backend() != CollectiveBackendType::NCCL ||
+                    local->degree() < 2 || rank < 0 || rank >= local->degree() ||
+                    local->deviceAt(rank).toLocalDeviceId() != params.device_id)
+                    throw std::invalid_argument("Packed BF16 sum requires the original CUDA communicator participant");
+                if (params.precision != "bf16" || params.arithmetic_policy != TPAllreduceArithmeticPolicy::NativeCollective ||
+                    !params.tensor || params.tensor->native_type() != TensorType::FP32 || !params.tensor_buffer_id ||
+                    params.live_rows->elementsPerRow() != params.tensor->cols() || params.count > params.tensor->numel() ||
+                    !params.live_rows->rows().countOwner() || params.request_rows || !params.sidebands.empty() ||
+                    !params.sideband_workspace_bindings.empty())
+                    throw std::invalid_argument("Packed BF16 sum requires a counted local CUDA bank and native arithmetic");
+            }
             if (params.live_rows && (params.count == 0 ||
                 params.live_rows->bankElements() != params.count ||
                 !params.device_id.is_gpu() || params.sideband_device_index < 0))
@@ -171,6 +188,8 @@ namespace llaminar2
             const TPAllreduceParams &params,
             size_t effective_count)
         {
+            if (params.live_rows && params.live_rows->payload() == NativeRowPayload::PackedBF16Sum)
+                return "bf16";
             const std::string requested_precision = requestedTransportPrecision(params);
             // Host TP has a native FP32 tensor contract and does not consume
             // the GPU transport selector. Its BOM must report the actual type.
@@ -217,6 +236,8 @@ namespace llaminar2
         {
             const std::string transport_precision =
                 effectiveTransportPrecision(params, effective_count);
+            if (params.live_rows && params.live_rows->payload() == NativeRowPayload::PackedBF16Sum)
+                return sizeof(std::uint16_t);
             if (transport_precision == "fp16" && params.tensor &&
                 params.tensor->native_type() == TensorType::FP32)
             {
@@ -465,6 +486,24 @@ namespace llaminar2
     // =========================================================================
     // IComputeStage Implementation
     // =========================================================================
+
+    std::uint64_t TPAllreduceStage::graphCaptureVariantSignature() const
+    {
+        if (!params_.live_rows || params_.live_rows->payload() == NativeRowPayload::Tensor) return 0;
+        const auto &rows = *params_.live_rows;
+        std::uint64_t h = 14695981039346656037ull;
+        const auto mix = [&](std::uint64_t word) { h = (h ^ word) * 1099511628211ull; };
+        mix(static_cast<unsigned>(rows.payload())); mix(static_cast<unsigned>(params_.arithmetic_policy));
+        mix(params_.device_id.ordinal); mix(params_.sideband_device_index); mix(params_.tp_ctx->degree());
+        mix(reinterpret_cast<std::uintptr_t>(params_.tp_ctx)); mix(reinterpret_cast<std::uintptr_t>(params_.tensor));
+        mix(reinterpret_cast<std::uintptr_t>(params_.tensor->gpu_data_ptr()));
+        mix(static_cast<unsigned>(*params_.tensor_buffer_id)); mix(params_.count); mix(rows.elementsPerRow());
+        const auto extent = rows.rows().captureIdentity();
+        mix(reinterpret_cast<std::uintptr_t>(extent.count)); mix(extent.count_capacity); mix(extent.first_physical_row);
+        mix(extent.physical_rows); mix(extent.repeats_per_row); mix(extent.schema_version);
+        mix(reinterpret_cast<std::uintptr_t>(rows.payloadReceipt()));
+        return h ? h : 1;
+    }
 
     bool TPAllreduceStage::execute(IDeviceContext *ctx)
     {

@@ -18108,8 +18108,16 @@ add_v2_test(V2_Integration_QFNOrdinaryTP4HeadDefaults
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_QFNOrdinaryTP4HeadDefaults)
 
 # Test: Prefix cache fingerprint key material
-add_executable(v2_test_prefix_cache_fingerprint unit/prefix_cache/Test__PrefixCacheFingerprint.cpp)
+add_executable(v2_test_prefix_cache_fingerprint
+    unit/prefix_cache/Test__PrefixCacheFingerprint.cpp
+    unit/kernels/deepseek4/Test__DeepSeekV4PrefillImages.cpp)
 target_link_libraries(v2_test_prefix_cache_fingerprint llaminar2_core GTest::gtest GTest::gtest_main)
+# The production packer, projection ABI and compact rank-strided IDs use no accelerator in this fixture.
+add_v2_test(V2_Integration_DeepSeekV4PrefillImageContract
+    COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint> --gtest_filter=DeepSeekV4PrefillImages.*
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;DeepSeekV4;Prefill;Contract;Regression"
+    MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 30)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4PrefillImageContract)
 add_v2_test(V2_Unit_PrefixCacheFingerprint
     COMMAND $<TARGET_FILE:v2_test_prefix_cache_fingerprint>
     LABELS "V2;Unit;PrefixCache;Fingerprint;MoE;MTP"
@@ -21615,7 +21623,9 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_TPLocalReduceOverl
 # tensor gather. Device-free admission and both captured backends join preflight.
 add_executable(v2_test_native_reduce_scatter_contract
     unit/collective/Test__NativeReduceScatterContract.cpp
-    unit/collective/Test__NativeCollectiveRows.cpp)
+    unit/collective/Test__NativeCollectiveRows.cpp
+    unit/collective/Test__PackedBF16Sum.cpp)
+target_include_directories(v2_test_native_reduce_scatter_contract PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(v2_test_native_reduce_scatter_contract PRIVATE
     llaminar2_core GTest::gtest_main)
 add_v2_test(V2_Unit_NativeReduceScatterContract
@@ -33098,7 +33108,7 @@ add_v2_test(V2_Unit_ActivationMemoryEstimator
 )
 add_v2_test(V2_Integration_DeepSeekV4NativeRouteArenaGeometry
     COMMAND $<TARGET_FILE:v2_test_activation_memory_estimator>
-        --gtest_filter=Test__ActivationMemoryEstimator.DeepSeekV4NativeRouteArenaUsesOriginalFragmentGeometry
+        --gtest_filter=Test__ActivationMemoryEstimator.DeepSeekV4NativeRouteArenaUsesOriginalFragmentGeometry:Test__ActivationMemoryEstimator.DeepSeekV4ResidentProjectionSchema*
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Planning;MemoryBudget;DeepSeekV4;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4NativeRouteArenaGeometry)

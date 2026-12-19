@@ -183,6 +183,8 @@ namespace llaminar2
 
         /** @return Immutable declaration for lossless graph-edge lowering. */
         const Params &params() const noexcept { return params_; }
+        /** @brief Seal the physical packed row image independently of the FP32 allocation. */
+        std::uint64_t graphCaptureVariantSignature() const override;
 
         /**
          * @brief Get stage type

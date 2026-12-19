@@ -10,6 +10,7 @@
 
 #include "DeepSeekV4DecodeIngressLowering.h"
 
+namespace llaminar2 { class ILocalTPContext; }
 namespace llaminar2::deepseek4
 {
     /** @brief Original per-layer consumer frontiers behind completed ingress. */
@@ -19,6 +20,8 @@ namespace llaminar2::deepseek4
         GraphNodeRef sparse, raw;
         enum class RawPublication { WithinAttention, WithinOutputProjection };
         RawPublication rawPublication = RawPublication::WithinAttention;
+        struct Stripe { ILocalTPContext *tp; int participant; Qwen4ExpIntBinding count; };
+        std::optional<Stripe> stripe = {};
     };
 
     /** @brief Quote the original dense TP sparse bank without inventing a live owner. */

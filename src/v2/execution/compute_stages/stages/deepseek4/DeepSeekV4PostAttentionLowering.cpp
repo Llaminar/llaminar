@@ -275,13 +275,15 @@ namespace
                 grouped_.groups > 0 && grouped_.rank > 0 && grouped_.groupWidth > 0 &&
                 static_cast<std::int64_t>(grouped_.groups) * grouped_.rank == b.k && output_ && (!sum || !sum->request_rows) &&
                 grouped_.input.tensor != grouped_.output.tensor && grouped_.input.tensor != output_ && b.A != output_,
-                "DeepSeek-V4 output partial must retain the exact disjoint local operands and FP32 sum");
+                "DeepSeek-V4 output partial must retain the exact disjoint local operands and native sum");
             if (prefill() && scope_ == Scope::CountedWhole)
                 requirePost(!prefill()->denseGrid && raw_, "DeepSeek-V4 whole output requires locally counted raw publication");
             else if (const auto *p = prefill())
                 requirePost(sum && sum->live_rows && sum->live_rows->rows().captureIdentity() == p->rows.captureIdentity() &&
-                    sum->live_rows->elementsPerRow() == static_cast<std::size_t>(b.n),
-                    "DeepSeek-V4 prefill output sum must consume the producer's exact live prefix");
+                    sum->live_rows->elementsPerRow() == static_cast<std::size_t>(b.n) &&
+                    sum->live_rows->payload() == (capture_ == Capture::Fused && p->bf16Trunk
+                        ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor),
+                    "DeepSeek-V4 prefill output sum must consume its producer's physical image and exact live prefix");
             else requirePost(sum ? !sum->live_rows : std::holds_alternative<int>(rows_) && !raw_,
                 "DeepSeek-V4 fixed output requires its original sum or an exact verifier width");
             if (capture_ == Capture::Fused)
@@ -444,7 +446,7 @@ namespace
                     using namespace backend::split_output;
                     const Arguments args{p->rows,*binding.raw,
                         {a.input,static_cast<const std::uint16_t *>(a.weight),a.output,unsigned(a.groups),unsigned(a.rank),unsigned(a.groupWidth)},
-                        {a.output,static_cast<const std::uint16_t *>(b->weights),output,1u,unsigned(prepared_.n),unsigned(prepared_.k)},binding.splitPlanes.data()};
+                        {a.output,static_cast<const std::uint16_t *>(b->weights),output,1u,unsigned(prepared_.n),unsigned(prepared_.k)},binding.splitPlanes.data(),p->bf16Trunk};
                     fusedCut_ = std::make_shared<const FusedWoOutputCut>(FusedWoOutputCut{args,layout,stripe});
                 }
                 else if (p)
@@ -511,6 +513,7 @@ namespace
                     if (lease.name && std::string(lease.name) == kPrefillOutputSplitBank)
                         h = mixPrefillScratchAddress(h, lease.lease ? lease.lease->data() : nullptr);
             }
+            if (const auto *p = prefill()) h = (h ^ p->bf16Trunk) * 1099511628211ull;
             if (fusedCut_) h = mixPrefillScratchAddress(h, fusedCut_->stripeActivation);
             if (const auto *p = prefill(); p && p->denseGrid && capture_ == Capture::Standalone)
                 h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Projection)) * 1099511628211ull;
@@ -650,12 +653,14 @@ namespace
                 const auto &p = shard_->declaration();
                 const auto &attn = cut.sum->params();
                 const auto &ffn = cut.ffnSum->params();
-                const auto originalSum = [&](const auto &sum, Qwen4ExpFloatBinding block) {
+                const auto originalSum = [&](const auto &sum, Qwen4ExpFloatBinding block, NativeRowPayload payload) {
+                    const bool packed = payload == NativeRowPayload::PackedBF16Sum;
                     return sum.tp_ctx && sum.tp_ctx->isLocal() && sum.tp_ctx->degree() > 1 &&
                         sum.tp_ctx->backend() == CollectiveBackendType::NCCL && sum.tensor == block.tensor &&
-                        !block.byteOffset && sum.tensor_buffer_id == block.buffer && sum.precision == "fp32" &&
+                        !block.byteOffset && sum.tensor_buffer_id == block.buffer && sum.precision == (packed ? "bf16" : "fp32") &&
+                        (!packed || sum.arithmetic_policy == TPAllreduceArithmeticPolicy::NativeCollective) &&
                         sum.count == static_cast<std::size_t>(e.rows) * read_.hidden && !sum.request_rows &&
-                        (prefill() ? (sum.live_rows && p.live_rows &&
+                        (prefill() ? (sum.live_rows && sum.live_rows->payload() == payload && p.live_rows &&
                             sum.live_rows->rows().captureIdentity() == p.live_rows->captureIdentity() &&
                             sum.live_rows->elementsPerRow() == static_cast<std::size_t>(read_.hidden)) : !sum.live_rows);
                 };
@@ -669,8 +674,11 @@ namespace
                     p.rows == e.rows && p.top_k == router_.top_k && p.ungated_shared_fold &&
                     p.ungated_shared_fold->combined.tensor == terminal_.block.tensor &&
                     attn.tp_ctx == ffn.tp_ctx && attn.sideband_device_index == ffn.sideband_device_index &&
-                    originalSum(attn, attention_.block) && originalSum(ffn, terminal_.block),
-                    "DeepSeek-V4 resident F shard requires original counted input and both explicit FP32 sums");
+                    originalSum(attn, attention_.block, prefill() && prefill()->bf16AttentionBlock
+                        ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor) &&
+                    originalSum(ffn, terminal_.block, prefill() && prefill()->bf16Trunk && !prefill()->terminalTrunk
+                        ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor),
+                    "DeepSeek-V4 resident F shard requires both original counted sum payloads");
             }
             else requirePost(expert_.input == router_.input && expert_.routing_indices == router_.output_indices &&
                 expert_.routing_weights == router_.output_weights && expert_.seq_len == e.rows &&
@@ -775,9 +783,11 @@ namespace
             // Needed by the original dense and grouped operators. Construct
             // no extra descriptor arrays, named scratch or private memory pool.
             if (shard_)
-                std::erase_if(contract_.outputs, [&](const auto &output) {
-                    return output.id == shard_->declaration().route_partials.id;
-                });
+            {
+                const auto &route = shard_->declaration().route_partials;
+                if (route.tensor)
+                    std::erase_if(contract_.outputs, [&](const auto &output) { return output.id == route.id; });
+            }
             else if (prefill() || verifier()) preparation_ = std::make_unique<MoEExpertComputeStage>(expert_);
             requirePost(!router_.decode_histogram,
                 "DeepSeek-V4 native CUDA post cannot replace a host router histogram publisher");
@@ -934,8 +944,14 @@ namespace
                     }
                 }
             }
-            if (const auto *p = prefill(); p && p->denseGrid)
-                h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Post)) * 1099511628211ull;
+            if (const auto *p = prefill())
+            {
+                h = (h ^ p->bf16Trunk) * 1099511628211ull;
+                h = (h ^ p->terminalTrunk) * 1099511628211ull;
+                h = (h ^ p->bf16AttentionBlock) * 1099511628211ull;
+                if (p->denseGrid)
+                    h = (h ^ p->denseGrid->captureSignature(backend::DenseTPPrefillGridControl::Role::Post)) * 1099511628211ull;
+            }
             if (tape_)
             {
                 const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
@@ -1325,7 +1341,9 @@ namespace
                 .shared = shared,
                 .combined = combined, .terminal = finalHC, .boundary = endpoints,
                 .dsparkTape = bindTape(), .verifierShared = exactShared, .groupedBF16 = groupedBF16,
-                .routedArithmetic = p ? p->routedArithmetic : CountedRoutedArithmetic::ExactQ8};
+                .routedArithmetic = p ? p->routedArithmetic : CountedRoutedArithmetic::ExactQ8,
+                .bf16AttentionBlock = p && p->bf16AttentionBlock,
+                .bf16Trunk = p && p->bf16Trunk, .terminalTrunk = p && p->terminalTrunk};
             if (verifier())
                 program_ = backend::PackedPrefillPostAttentionProgram::prepareExactVerifier(device(), binding, generation_);
             else if (postRoundedBytes_)
@@ -1511,7 +1529,8 @@ void lowerExactVerifierOutput(ComputeGraph &graph, DeviceId device, int width, G
 std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph &graph,
     const ExactPrefillIngressRows &rows, const AttentionProjectionFrontier &frontier)
 {
-    const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier);
+    const auto cut = originalAttentionProjectionCut(graph, rows.device, frontier,
+        rows.bf16Trunk ? NativeRowPayload::PackedBF16Sum : NativeRowPayload::Tensor);
     requirePost(cut.sum && cut.raw, "DeepSeek-V4 fused Wo requires exact rank-local partial and raw-ring roles");
     return std::make_unique<RetainedOutputProjection>(rows.device, AttentionIngressRows{rows}, cut,
         RetainedOutputProjection::Capture::Fused);

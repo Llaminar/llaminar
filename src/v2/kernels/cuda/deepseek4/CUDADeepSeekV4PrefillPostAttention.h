@@ -189,6 +189,8 @@ namespace llaminar2::deepseek4::cuda
         std::optional<GroupedVerifierSharedBinding> verifierShared; ///< Mutually exclusive with ordinary dense shared.
         std::optional<GroupedBF16PostBinding> groupedBF16; ///< Required by grouped BF16 only.
         CountedRoutedArithmetic routedArithmetic = kDefaultCountedRoutedArithmetic;
+        bool bf16AttentionBlock = false; ///< the reduced attention block is compact BF16.
+        bool bf16Trunk = false, terminalTrunk = false; ///< forward-wide BF16 trunk; the terminal layer restores FP32.
     };
 
     /** @brief Immutable loaded device-residency and graph capture identity for the packed post phase. */

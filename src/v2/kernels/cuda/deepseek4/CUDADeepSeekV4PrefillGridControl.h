@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include "kernels/deepseek4/DeepSeekV4IndexQueryImage.h"
 #include "backends/DeviceId.h"
 #include "kernels/common/DeviceRowRange.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
@@ -26,9 +27,14 @@ namespace llaminar2::deepseek4::cuda
     class DenseTPPrefillGridControl final
     {
     public:
-        enum class WoCut : std::uint8_t { ProjectionNode, FusedSparse };
+        enum class WoCut : std::uint8_t { ProjectionNode, FusedSparse, FusedTransposed };
+        /** @return Main query storage selected by the admitted sparse contraction. */
+        [[nodiscard]] SparseQueryImage sparseImage() const noexcept;
         DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows, const std::int32_t *positions, bool selected,
-            WoCut wo = WoCut::ProjectionNode, CountedRoutedArithmetic family = kDefaultCountedRoutedArithmetic);
+            WoCut wo = WoCut::ProjectionNode, CountedRoutedArithmetic family = kDefaultCountedRoutedArithmetic,
+            IndexQueryImage image = IndexQueryImage::FloatHeads);
+        /** @return Immutable ABI between the original ingress and the scorer. */
+        [[nodiscard]] IndexQueryImage queryImage() const noexcept;
         /** @return The single query arithmetic shared by ingress and attention. */
         [[nodiscard]] IndexerArithmetic indexerArithmetic() const noexcept;
         ~DenseTPPrefillGridControl();
@@ -45,6 +51,7 @@ namespace llaminar2::deepseek4::cuda
         void retire(Role) noexcept;
         /** @return Stable native topology and role, without hashing mutable bindings or live state. */
         [[nodiscard]] std::uint64_t captureSignature(Role) const noexcept;
+        void recordStripe(void *stream) const;
         void record(Role, void *stream, std::uint64_t generation) const;
 
     private:

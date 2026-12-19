@@ -5,12 +5,33 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 
 ## Target
 
-Cold, uncached 32,768-token prefill on two H100 NVL with TP2 in **≤ 4.000 s**, with answer quality at
-least that of the production vLLM deployment. The stretch comparator is 2.033 s: vLLM 0.34 prefill
-on the same cards and IDs, zero hits, three one-token requests (2.108 / 2.027 / 2.033 s). Its native
-safetensors checkpoint and timer boundaries differ from Llaminar's.
+Cold, uncached 32,768-token prefill on two H100 NVL with TP2 in **≤ 2.032868296 s**, with answer quality
+at least that of the vLLM deployment. Compare the same cards, IDs and 1,048,576 context, not identical
+weights or clocks: vLLM uses safetensors and measures scheduled request to first token; Llaminar uses
+`UD-Q8_K_XL` GGUF and measures engine prefill including prefix harvest. Neither includes tokenization.
 
 ## Measured status
+
+### Dec 19: CUDA TP2 Release candidate `f51feee03236…`
+
+| Engine | Cold prefill (s) | Median (s) |
+|---|---|---:|
+| vLLM, three one-token requests | 2.108121 / 2.027074 / 2.032868 | 2.032868 |
+| Llaminar, six output IDs | 2.000301 / 2.012901 / 2.009097 | 2.009097 |
+
+**23.77 ms below vLLM's median for prefill only.** Same prompt IDs, first token, 256-token blocks and
+zero restored tokens. Native: two 16,384-row chunks, 128 archive inserts/card, no stage timing. Each
+fresh process ran between two Dec 18 controls (12,288 rows, default 64-token blocks); maximum control
+drift 0.402%. Native median TTFT fell from 4.040 to 2.150 s; six-token decode **rose** from 113.398 to
+115.116 ms. Admission rose 369,179,648 B/card to 98,804,104,720 B, leaving 593,297,904 B. This includes
+897,635,840 B of query planes; the arena drops six roots now internal to the resident owners.
+
+**The timed Release binary reproduced all 1,152 unstripped responses byte-for-byte** at 16,384 rows
+and 256-token blocks. The separate key-free run verified each cold 32K prompt echo and the complete
+response digest `60277c52e14e…` against the blinded predecessor (12,288 rows, 64-token blocks).
+That gate scored 469 exact answers vs vLLM 475/467/477, difference −0.347 percentage points, paired
+one-sided 95% lower bound −1.389 above the −2.0 margin. This establishes non-inferiority within the
+specified margin, not superiority. Neither the speed nor the answer result covers mixed CPU/GPU service.
 
 ### Dec 18: E4M3 indexer keys and queries
 
@@ -52,37 +73,11 @@ Separate CUDA:0 event totals (ms): post 1,782, attention + Wo 1,054, GEMM 719, s
 Both engines store MXFP4 routed weights; activation widths differ (BF16 vs Humming FP8), as does
 Down output storage (FP32 vs BF16). This does not imply twice the total traffic.
 
-### Historical compensated HC, before direct queries
+### Earlier controls
 
-Dec 17, Release `df0162638480…`, same protocol, twice-rounded indexer. Cold runs 3.912819, 3.925999,
-3.911934 s (median saving 2.23%); median TTFT 4.058 s, decode 0.116 s. Screen at 4,096 rows 4.246 s.
-47/47 short TP2 checks; blinded answers failed (27/72 vs 31/72).
-
-### Historical 4,096-row comparisons (same GPUs, topology and model)
-
-| Configuration | 32K cold prefill | Build |
-|---|---:|---|
-| Original arithmetic | 7.20–7.25 s (three runs) | `b136fe90f` |
-| Diagnostic profile: FP8 indexer, shared FP8, grouped BF16 routed prefill, BF16 HC mixer | **4.367–4.384 s, median 4.372 s** (five runs) | `c39fafd07` (tip `8072d29a8` has identical `src/`) |
-| Same profile plus R4 K64 sparse attention | 4.343 s median of four (4.338–4.361 s) | `0fecf3e1e`, before HC quad and shared-panel publication |
-
-Both diagnostic profiles fail the paired numerical gate (2/47 and 7/47 TP2 checks); see the accuracy note.
-Those results do not describe the compensated profile.
-
-Per-stage attribution of the diagnostic profile (without K64) on CUDA:0 from captured-graph events,
-4,387.5 ms total, measured just before HC quad and shared-panel publication (which removed about 0.11 s):
-
-| Stage | ms |
-|---|---:|
-| Post-attention (router, routed and shared experts, fold) | 2,306.2 |
-| Attention and output (raw window 45.8, R4 763.2, R128 279.5) | 1,088.5 |
-| Remaining dense GEMM (ingress) | 740.0 |
-| TP reductions | 245.4 |
-| Other captured | 7.5 |
-| Outside the captured graphs | 108.4 |
-
-Event timing adds about 15 ms. Both ranks replay overlapping graphs (4,392 / 4,397 ms); stages are not an
-additive critical path. Halving every compute band would still leave about 2.43 s.
+At 4,096 rows `b136fe90f` took 7.20–7.25 s. `c39fafd07` and `0fecf3e1e` reached 4.372 and 4.343 s
+but failed the numerical gate. At 12,288 rows `df0162638480…` reached 3.913 s with compensated HC;
+47/47 short TP2 checks passed but blinded answers failed (27/72 vs 31/72).
 
 ## Arithmetic
 
@@ -100,7 +95,8 @@ split ingress, FP8 indexer, grouped BF16 post). Without them, admission refuses 
 9.0 devices (the Docker image until #96; see `DEEPSEEK_V4.md`). Non-Hopper devices keep the original FP32 members. An invalid binding
 fails admission; there is no runtime switch between forms.
 
-Roles on the default Hopper TP2 path (counted main prefill, local intermediate shard):
+Historical Dec 18 Hopper TP2 fields (counted main prefill, local intermediate shard). **Do not infer
+current physical operand widths from these names.** See the resident arithmetic changes below.
 
 | Prefix key field | Member | Arithmetic |
 |---|---|---|
@@ -117,8 +113,7 @@ Other families: standalone counted single-participant Hopper uses `counted-hoppe
 `original-fp32-colocated-cpu-family-v2`; the base-FFN prepared chain `prepared-general-family-v2`; the exact
 verifier `exact-verifier-native-triplet-family-v2`; non-Hopper `original-fp32-family-v2`. The router BF16
 member and split ingress/output members are not selected by standalone, hosted, base-FFN, tape, verifier,
-draft, decode, non-Hopper or no-CUTLASS families. TP banks at B4096: ingress 135,266,304 B/card, Wo
-134,217,728 B/card; both nodes use 80 KiB dynamic shared memory per CTA.
+draft, decode, non-Hopper or no-CUTLASS families.
 
 Known identity gaps: no builder field identifies a draft-only configuration, so draft lanes are covered only by
 the main-lane contract (draft rows are never archived); a mixed-SM TP roster is hashed, not rejected; weight
@@ -135,6 +130,23 @@ and all original source encodings in `DeepSeekV4GroupedRoutedSource.h`. The comp
 per K16, folding eight FP32 partials in order. Other placements use the original shared weights,
 exact-Q8 routed arithmetic and ordered mixer. There is no independent tuning override or retry.
 
+### Resident arithmetic changes
+
+The grouped family versions `deepseek4_prefill_routed_arithmetic` as a unit. The ordered roster now
+emits `counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-v2`
+for the grouped member. Exact-only rosters still omit that field. The loader retains original BF16 decode
+weights and separately charges K128-scaled E4M3 main and index query planes. Normalized BF16
+projections reuse a weight panel across two 64-row groups. Compressed attention with 32 local heads
+uses transposed BF16 queries. The interior residual and fused Wo/FFN sums use BF16; these are native
+counted SUMs of already packed values, not conversions of FP32 buffers. Embedding, terminal sums
+and decode retain the original precision.
+
+The routed post quantizes each token once, then uses a stable inverse permutation to fan it out to
+six experts. A ticket covers up to three 64-row tiles. MXFP4 blocks with nonzero magnitudes require
+E8M0 bytes 117–128 for exact expansion into scaled E4M3. Other consumers retain the native MXFP4
+contract. Down publishes BF16; the ordered FP32 fold reads those words. These changes are **not**
+byte-equivalent to the Dec 18 arithmetic.
+
 ## Chunk size
 
 Set `--prefill-max-bucket-size` and `--moe-overlay-prefill-segment-rows` together. Check both
@@ -145,26 +157,17 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 Prefill uses the project's two persistent cooperative megakernels per layer (pre-attention and
 post-attention with routed experts inside) around explicit attention/KV and collective stages; a per-op
-prefill split is not pursued. Limits as used: one 256-thread cooperative block per SM by default, ≤ 255
-registers, zero spills on every shipping target, static shared memory ≤ 49,152 B, dynamic shared memory up
-to 227 KB on `sm_90`. Two blocks per SM need ≤ 128 registers; sparse attention uses that on `sm_90` only.
-`src/v2/backends/GPUGraphComputeNodeBudget.h` limits each card and bucket to 376 recursive compute nodes;
-the TP2 4,096-row prefill uses 296.
+prefill split is not pursued. A separately instrumented Dec 19 build recorded 43 ordered pre/post
+pairs per card for each of two prefills and five decodes. Prefill used 264×256 then 132×384; decode used 528×256
+then 132×256. This counts owner grids, not graph nodes or all launches. The grouped post needs 200,704 B
+dynamic shared memory per CTA. No kernel may spill or use local memory.
 
-Hardware rates on these cards: BF16 about 440 TFLOP/s sustained under the 400 W cap (cuBLAS), INT8 tensor
-669–894 TOP/s, FP64 DMMA 59 TFLOP/s, memory 3.6 TB/s, NVLink 263 GB/s. Hardware performance counters are
-unavailable (`ERR_NVGPUCTRPERM`), so attribution is by events and knockouts. Tensor-issue lower bounds per
-GPU for 32K at measured rates (Dec 10, two operations per multiply-add): 2.0 s with one BF16 term on the
-1.15e14 dense multiply-adds, 1.8 s with one term in sparse attention too. These are bounds, not kernels.
-Both TP participants compute the replicated ingress roles and score all 64 indexer heads for every row
-(about 0.9 s per card at 32K on the Dec 10 build); row striping with an ID exchange could recover about half
-and needs a new collective.
+Cards are capped at 400 W. Attribution uses events and isolated changes, not hardware counters.
 
-Findings that shaped the current kernels: the matrix instructions were fast but badly fed — the measured
-gains came from staging, tiling, operand reuse and occupancy, not arithmetic changes. Measured dead ends:
-exponent-add scaling in the routed fold, removing or batching the sparse kernel's joins, block-wide KV
-gather, `ldmatrix` for QK and P operands, a compact key index, a dynamic shared-memory overlay for the Q
-terms, and an issue-ahead L1 hint of the next compressed key tile.
+For eligible ratio-4 layers the indexer partitions competitive queries in complete groups of 64 rows
+per rank. An explicit counted all-gather exchanges only the 512 selected IDs per assigned row through
+the expired query bank. Both ranks handle the ragged remainder locally. Include score, gather and fused
+sparse/Wo when comparing attention times; the sparse stage alone excludes the new graph boundary.
 
 ## Ordered FFN HC mixer delivery
 
@@ -187,19 +190,9 @@ depend on the choice. Per IMMA, Gate/Up drops from 28.4 to 24.4 instructions and
 Down 31.5 to ~24.5, zero spills. `PackedPrefillRoutedMXFP4ShapeReplay` adds an edge-exponent copy mixing
 both forms; passed on H100. This is not the grouped BF16 owner.
 
-## Private candidates (host-local, not published)
-
-Measured single-layer fixtures on one H100 (layer 20, TP0, 4,096 rows, whole post-attention megakernel);
-exact against their controls, not TP2 or end-to-end results, and not additive:
-
-- Packed MXFP4 GU and Down K1024 slabs, grouped FP8, HC mixer off: 6.442 → 5.793 ms (−10.1%).
-- Ordered FP32 HC mixer in position-major form, same arithmetic: native M64 owner 8.414 → 7.946 ms;
-  inside the packed slab owner 5.789 → 5.389 ms (−6.8%); production form above.
-- Grouped FP8 routed prefill on TP2 failed the paired gate (mixer off 1/47, mixer on 6/47); the `grouped-fp8`
-  member was removed.
-- A flattened original K16 sparse attention owner was exact but 3–6% slower on R128 layers; rejected.
-
 ## Historical controls
+
+An earlier `grouped-fp8` member failed the TP2 paired gate (mixer off 1/47, mixer on 6/47) and was removed.
 
 Earlier exact-owner changes through `175f087bc` regressed a repeated-token synthetic TP2 benchmark by
 1.07%. On `14befeff9`, the twice-rounded indexer alone passed 47/47; shared FP8 alone and with that
@@ -207,9 +200,7 @@ indexer passed 42/47; grouped BF16 alone passed 45/47. These combinations are no
 
 ## Open work
 
-- The 2.033 s stretch comparator remains faster. Profile post and attention before further changes.
-- Qualify any byte-changing step against both the paired gate and a cumulative accuracy budget for the tip,
-  and establish independently graded answer quality against vLLM.
+- Investigate the decode increase. Verify mixed CPU/GPU inference and measure it separately.
 - Expert movement between tiers has not shown payback in the prefill lane.
 - Hosted (CUDA + CPU expert tier) prefill: CPU expert service dominates; admission counted clean model file
   cache as unavailable memory.

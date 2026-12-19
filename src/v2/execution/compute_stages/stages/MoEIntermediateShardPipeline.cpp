@@ -151,7 +151,9 @@ namespace
     /** @brief Two sequential local phases sharing the original router's kernel/workspace. */
     enum class Phase { Compute, Fold };
     /** @brief Immutable publication owned by the participant-local pipeline. */
-    enum class LocalResult { FoldedPartial, RouteSlots };
+    // ResidentFold is a declaration-only edge. It cannot be prepared or
+    // enqueued as standalone stages; the original local post owner consumes it.
+    enum class LocalResult { FoldedPartial, RouteSlots, ResidentFold };
     /** @brief Distinct original route authorities; cold service cannot enter through a serving flag. */
     enum class RouteAuthority {OriginalRouter,OriginalRouterWithRebalance,PreparedService};
 
@@ -211,16 +213,24 @@ namespace
                 throw std::invalid_argument("Intermediate-shard hidden input requires the production TensorBase interface");
             requireBuffer(params.routing_indices, route_bytes);
             requireBuffer(params.routing_weights, route_bytes);
-            requireBuffer(params.route_partials, h_bytes * params.top_k);
-            if (local_result == LocalResult::FoldedPartial)
+            if (local_result == LocalResult::ResidentFold)
+            {
+                if (!device_id.is_cuda() || params.route_partials.tensor || !params.ungated_shared_fold ||
+                    route_authority != RouteAuthority::OriginalRouter || params.demand != MoEGroupedPlanDemand::None ||
+                    params.phase == MoEOverlayServicePhaseHint::GroupedVerifier)
+                    throw std::invalid_argument("Resident route fold requires the ordinary ungated native CUDA shard");
+            }
+            else requireBuffer(params.route_partials, h_bytes * params.top_k);
+            if (local_result != LocalResult::RouteSlots)
                 requireBuffer(params.output, h_bytes);
             else if (params.output.tensor || params.down_publication != MoEDownPublicationPolicy::Staged)
                 throw std::invalid_argument("Intermediate-shard route slots require a staged producer and no local fold output");
             const auto tensors = bindings();
-            for (std::size_t i = 0; i < tensors.size() && tensors[i].tensor; ++i)
+            for (std::size_t i = 0; i < tensors.size(); ++i)
                 for (std::size_t j = 0; j < i; ++j)
-                    if (tensors[i].tensor == tensors[j].tensor || tensors[i].id == tensors[j].id ||
-                        (tensors[i].tensor->gpu_data_ptr() && tensors[i].tensor->gpu_data_ptr() == tensors[j].tensor->gpu_data_ptr()))
+                    if (tensors[i].tensor && tensors[j].tensor &&
+                        (tensors[i].tensor == tensors[j].tensor || tensors[i].id == tensors[j].id ||
+                         (tensors[i].tensor->gpu_data_ptr() && tensors[i].tensor->gpu_data_ptr() == tensors[j].tensor->gpu_data_ptr())))
                         throw std::invalid_argument("Intermediate-shard graph requires distinct arena identities and storage");
 
             // Export original prepared descriptors while the caller's exact
@@ -391,7 +401,7 @@ namespace
         ResidentExpertPrefillWorkspace prepareResident(DeviceWorkspaceManager &workspace, void *stream) override
         {
             if (!device().is_cuda() || route_authority != RouteAuthority::OriginalRouter ||
-                local_result != LocalResult::FoldedPartial || !params.ungated_shared_fold ||
+                local_result == LocalResult::RouteSlots || !params.ungated_shared_fold ||
                 params.phase != MoEOverlayServicePhaseHint::Prefill || !params.live_rows ||
                 params.demand != MoEGroupedPlanDemand::None)
                 throw std::invalid_argument("DeepSeek-V4 resident prefill requires the original counted CUDA F-shard source");
@@ -577,6 +587,8 @@ namespace
             {
                 if((i==3&&!demand.contains(FullNativeHCFFNOutputRole::RouteContributions))||
                    (i==4&&!demand.contains(FullNativeHCFFNOutputRole::Routed)))continue;
+                if (!tensors[i].tensor)
+                    throw std::logic_error("Intermediate-shard requested a publication outside its storage contract");
                 addresses[i] = tensors[i].tensor->gpu_data_ptr();
                 if (!addresses[i])
                     throw std::logic_error("Intermediate-shard graph requires materialized arena buffer " +
@@ -654,6 +666,7 @@ namespace
         bool prepareGraphLaunch(IDeviceContext *ctx, void *stream) override
         {
             if (!ctx || ctx->deviceId() != binding_->device() || !stream) return false;
+            requireExecutable();
             binding_->prepare(workspace_, stream, binding_->stageOutputDemand());
             setGPUStream(stream);
             return true;
@@ -663,6 +676,7 @@ namespace
         /** @brief Enqueue real local kernels and publish the exact producer stream. */
         bool execute(IDeviceContext *ctx) override
         {
+            requireExecutable();
             if (!ctx || ctx->deviceId() != binding_->device() || !workspace_) return false;
             if (!binding_->prepared || binding_->prepared->workspace != workspace_ ||
                 binding_->prepared->workspace_id != workspace_->id())
@@ -714,7 +728,8 @@ namespace
             if (phase_ == Phase::Compute && binding_->directRoutedPublish())
                 contract.addOutput(binding_->params.output.id);
             if (ungated_) contract.addInput(ungated_->shared.id).addOutput(ungated_->combined.id);
-            return contract.addOutput(output().id);
+            if (output().tensor) contract.addOutput(output().id);
+            return contract;
         }
         /** @return External tensor shape/type declarations; no storage is allocated here. */
         StageBufferRequirements getBufferRequirements() const override
@@ -723,7 +738,8 @@ namespace
             std::size_t index = 0;
             for (const auto &input : inputs()) requirements.addInput("fragment_input_" + std::to_string(index++),
                 input.tensor->shape(), toBufferTensorType(input.tensor->native_type()));
-            requirements.addOutput("fragment_local_partial", output().tensor->shape(), BufferTensorType::FP32);
+            if (output().tensor)
+                requirements.addOutput("fragment_local_partial", output().tensor->shape(), BufferTensorType::FP32);
             if (ungated_)
             {
                 requirements.addInput("ungated_shared", ungated_->shared.tensor->shape(), BufferTensorType::FP32);
@@ -759,15 +775,24 @@ namespace
             info.addScalarInt("intermediate_shard_local_partial", 1);
             info.addScalarInt("first_intermediate_column", binding_->original.firstIntermediateColumn());
             info.addScalarInt("local_intermediate_columns", binding_->original.localIntermediateColumns());
-            info.addOutput(phase_ == Phase::Compute ? "local_route_partials" : "local_routed_partial", output().tensor,
+            if (output().tensor) info.addOutput(phase_ == Phase::Compute ? "local_route_partials" : "local_routed_partial", output().tensor,
                 binding_->params.rows * (phase_ == Phase::Compute ? binding_->params.top_k : 1), binding_->original.modelColumns());
             return info;
         }
     private:
-        /** @return Immutable input list, with no per-execution allocation. */
+        /** @brief A resident internal edge has no external route-slot ABI. */
+        void requireExecutable() const
+        {
+            if (binding_->local_result == LocalResult::ResidentFold)
+                throw std::logic_error("CUDA resident route fold escaped mandatory post-attention lowering");
+        }
+        /** @return Only physical inputs. An internal route edge retains its DAG ordering, not a tensor. */
         std::span<const MoEIntermediateShardTensorBinding> inputs() const
-        { return phase_ == Phase::Compute ? std::span<const MoEIntermediateShardTensorBinding>(compute_inputs_)
-                                         : std::span<const MoEIntermediateShardTensorBinding>(fold_inputs_); }
+        {
+            if (phase_ == Phase::Compute) return compute_inputs_;
+            if (binding_->local_result == LocalResult::ResidentFold) return {};
+            return fold_inputs_;
+        }
         /** @return Sole publication owned by this local phase. */
         MoEIntermediateShardTensorBinding output() const
         { return phase_ == Phase::Compute ? binding_->params.route_partials : binding_->params.output; }
@@ -887,9 +912,15 @@ bool isOriginalCUDAIntermediateShardCompute(const IComputeStage &compute, const 
 #endif
 
 MoEIntermediateShardLocalPartial appendMoEIntermediateShardPipeline(ComputeGraph &graph,
-    MoEIntermediateShardPipelineParams params, const MoEOverlayParticipantLayerBank &source)
+    MoEIntermediateShardPipelineParams params, const MoEOverlayParticipantLayerBank &source,
+    RoutedProjectionWorkspaceOwnership ownership)
 {
-    return appendLocalPhases(graph, bindOriginalRouter(graph, std::move(params), source));
+    if (ownership != RoutedProjectionWorkspaceOwnership::IncludesGenericProjections &&
+        ownership != RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard)
+        throw std::invalid_argument("Unknown intermediate-shard projection ownership");
+    const auto result = ownership == RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard
+        ? LocalResult::ResidentFold : LocalResult::FoldedPartial;
+    return appendLocalPhases(graph, bindOriginalRouter(graph, std::move(params), source, result));
 }
 
 MoEIntermediateShardRouteSlots appendMoEIntermediateShardRouteSlots(
@@ -1127,8 +1158,9 @@ MoEIntermediateShardFFNOutput finalizeMoEIntermediateShardFFN(ComputeGraph &grap
         MoEIntermediateShardTensorBinding{s.output, s.output_buffer_id}, finalization.local_combined};
     for (std::size_t i = 0; i < arenas.size(); ++i)
         for (std::size_t j = 0; j < i; ++j)
-            if (arenas[i].tensor == arenas[j].tensor || arenas[i].id == arenas[j].id ||
-                (arenas[i].tensor->gpu_data_ptr() && arenas[i].tensor->gpu_data_ptr() == arenas[j].tensor->gpu_data_ptr()))
+            if (arenas[i].tensor && arenas[j].tensor &&
+                (arenas[i].tensor == arenas[j].tensor || arenas[i].id == arenas[j].id ||
+                 (arenas[i].tensor->gpu_data_ptr() && arenas[i].tensor->gpu_data_ptr() == arenas[j].tensor->gpu_data_ptr())))
                 throw std::invalid_argument("Final FFN requires distinct original routed, shared and combined arena roles");
 
     if (shared_gate)

@@ -29,6 +29,7 @@
 namespace llaminar2::deepseek4::cuda_detail
 {
 #include "kernels/deepseek4/DeepSeekV4SparseAttentionDevice.inc"
+#include "CUDADeepSeekV4TransposedSparse.inc"
 }
 #undef DSV4_SHFL_XOR
 #undef DSV4_BACKEND_NAMESPACE

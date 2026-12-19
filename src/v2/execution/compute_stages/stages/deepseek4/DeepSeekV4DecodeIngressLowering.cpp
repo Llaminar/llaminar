@@ -409,9 +409,19 @@ namespace
             {
                 cuda::PrefillIngressBinding binding{p->rows, inv};
                 binding.queryArithmetic = p->queryArithmetic;
+                binding.fusedSparseQuery = p->denseGrid && p->denseGrid->sparseImage() == SparseQueryImage::TransposedBF16;
+                binding.bf16Trunk = p->bf16Trunk;
                 if (p->denseGrid && inv.indexer) binding.indexerArithmetic = p->denseGrid->indexerArithmetic();
                 if (const auto bytes = splitBankBytes())
                 {
+                    if (p->bf16Trunk)
+                    {
+                        require(HopperIngressPlan::resolve(ingressSources(decl_).formats()).kernel() == HopperIngressKernel::HotBF16,
+                            "DeepSeek-V4 grouped prefill requires the prepared BF16 projection roster");
+                        queryWeights_[0] = preparedQuery(decl_.queryB, QueryFP8Role::Main);
+                        if (decl_.indexer) queryWeights_[1] = preparedQuery(decl_.indexer->query, QueryFP8Role::Indexer);
+                        binding.queryWeights = queryWeights_;
+                    }
                     split_ = workspace_->retainBuffer(kPrefillIngressSplitBank, 0u, bytes);
                     binding.splitPlanes = {static_cast<std::uint16_t *>(split_->data()), bytes / sizeof(std::uint16_t)};
                 }
@@ -484,9 +494,18 @@ namespace
                 mix(reinterpret_cast<std::uintptr_t>(p->rows.countOwner()));
                 mix(p->rows.physicalRows());
                 mix(static_cast<unsigned>(p->queryArithmetic));
+                mix(p->bf16Trunk); // The dense grid signature below includes the sparse operand layout.
                 if (const auto bytes = splitBankBytes())
                 {
                     h = ingressSources(decl_).captureSignature(h, bytes);
+                    for (const auto &owner : queryWeights_)
+                        if (owner)
+                        {
+                            mix(static_cast<unsigned>(owner->identity.role));
+                            mix(owner->identity.layer); mix(owner->ordinal); mix(owner->layout.rows());
+                            mix(reinterpret_cast<std::uintptr_t>(owner->codes));
+                            mix(reinterpret_cast<std::uintptr_t>(owner->exponents()));
+                        }
                     // Workspace layout identity: an aliased split bank changes its
                     // physical offset with the family plan (rule 13).
                     if (split_) h = mixPrefillScratchAddress(h, split_->data());
@@ -532,7 +551,7 @@ namespace
         void invalidateKernelDynamicState() override
         {
             if (const auto *p = prefill(); p && p->denseGrid) p->denseGrid->retire(cuda::DenseTPPrefillGridControl::Role::Ingress);
-            program_.reset(); codes_.reset(); scales_.reset(); split_.reset(); stream_ = nullptr; workspace_id_ = 0u;
+            program_.reset(); queryWeights_ = {}; codes_.reset(); scales_.reset(); split_.reset(); stream_ = nullptr; workspace_id_ = 0u;
             for (auto &v : views_) v.lease.reset();
             for (auto &p : pools_) p.lease.reset();
             for (auto &w : weights_) w.lease.reset();
@@ -712,6 +731,16 @@ namespace
             return {extent(), h.heads, h.headDim, h.normalize, h.eps, h.gain ? weight(*h.gain) : nullptr,
                 h.rope, h.inverse, h.quant, h.positions ? positions() : nullptr, ptr(h.data)};
         }
+        /** @brief Reject a foreign prepared payload before committing a query map. */
+        std::shared_ptr<const QueryFP8PreparedOwner> preparedQuery(const Projection &p, QueryFP8Role role) const
+        {
+            const auto plane = p.prepared_store->queryFP8Lifetime(*p.prepared_ref);
+            const auto binding = p.prepared_store->binding(*p.prepared_ref);
+            require(plane && binding, "DeepSeek-V4 prefill lost the prepared query owner");
+            plane->requireBinding({binding->identity.layer,role}, device().ordinal, p.n, p.k);
+            return plane;
+        }
+
         /** @brief Authenticate retained address and workspace identity without queries or transfers. */
         void verify(void *stream) const
         {
@@ -721,6 +750,15 @@ namespace
             for (const auto &v : views_) transfer.requireCapturedDeviceStorage(*v.lease, *v.binding.tensor, device(), v.extent());
             for (const auto &p : pools_) transfer.requireCapturedDeviceStorage(*p.lease, *p.binding.tensor, device(), p.extent());
             for (const auto &w : weights_) transfer.requireCapturedDeviceStorage(*w.lease, *w.source, device(), w.source->size_bytes());
+            if (queryWeights_[0])
+            {
+                const auto same = [](const Projection &p, const auto &owner) {
+                    return p.prepared_store->queryFP8Lifetime(*p.prepared_ref) == owner;
+                };
+                require(same(decl_.queryB, queryWeights_[0]) &&
+                    (!decl_.indexer || same(decl_.indexer->query, queryWeights_[1])),
+                    "DeepSeek-V4 captured query owner changed");
+            }
             for (const auto &e : engines_)
                 require(e.engine && e.original->prepared_store->gemmKernel(*e.original->prepared_ref) == e.engine,
                     "DeepSeek-V4 ingress prepared source changed after graph admission");
@@ -739,6 +777,7 @@ namespace
         std::vector<PoolView> pools_;
         std::vector<Weight> weights_;
         std::vector<Engine> engines_;
+        QueryFP8Owners queryWeights_{};
         std::size_t pack_width_ = 0u;
         DeviceWorkspaceManager *workspace_ = nullptr;
         std::shared_ptr<const WorkspaceBufferLease> codes_, scales_, split_;

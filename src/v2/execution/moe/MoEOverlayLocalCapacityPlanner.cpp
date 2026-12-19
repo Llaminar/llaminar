@@ -1226,15 +1226,42 @@ namespace llaminar2
                         RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
                 };
                 const auto sourceEncodings = [&] {
+                    unsigned compressed = 0, indexed = 0;
                     for (int layer = 0; layer < profile.mainLayerCount(); ++layer)
+                    {
+                        const auto prefix = "blk." + std::to_string(layer) + ".";
+                        const auto find = [&](std::string_view suffix) {
+                            const auto name = prefix + std::string(suffix);
+                            return std::find_if(profile.tensors.begin(), profile.tensors.end(),
+                                [&](const auto &tensor) { return tensor.name == name; });
+                        };
                         for (const auto &[suffix, encoding] : deepseek4::groupedRoutedOriginalEncodings)
                         {
-                            const auto name = "blk." + std::to_string(layer) + "." + std::string(suffix);
-                            if (std::none_of(profile.tensors.begin(), profile.tensors.end(), [&](const auto &tensor) {
-                                    return tensor.name == name && tensor.quant_type == encoding;
-                                })) return false;
+                            const auto t = find(suffix);
+                            if (t == profile.tensors.end() || t->quant_type != encoding) return false;
                         }
-                    return true;
+                        // The planner has aggregate layer counts, not a layer policy.
+                        // Require whole role sets in the same layer and count them once.
+                        const auto complete = [&](const auto &roles, unsigned &count) {
+                            unsigned found = 0;
+                            for (const auto suffix : roles)
+                            {
+                                const auto t = find(suffix);
+                                if (t == profile.tensors.end()) continue;
+                                if (t->quant_type != "BF16") return false;
+                                ++found;
+                            }
+                            if (found) ++count;
+                            return !found || found == roles.size();
+                        };
+                        const auto prior = compressed;
+                        const auto priorIndex = indexed;
+                        if (!complete(deepseek4::groupedCompressorSources, compressed) ||
+                            !complete(deepseek4::groupedIndexerSources, indexed) ||
+                            (indexed != priorIndex && compressed == prior)) return false;
+                    }
+                    const auto &geometry = *profile.deepseek_v4;
+                    return indexed == geometry.csa_layers && compressed == geometry.csa_layers + geometry.hca_layers;
                 };
                 const auto supportsGrouped = [&](const DevicePlanConfig &cfg) {
                     const auto observed = std::find_if(inventory.gpus.begin(), inventory.gpus.end(), [&](const auto &gpu) {

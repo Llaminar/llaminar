@@ -22,7 +22,7 @@ void check(cudaError_t status, const char *op)
 }
 } // namespace
 
-HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<std::uint16_t> bank)
+HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<std::uint16_t> bank, const QueryFP8Owners &owners)
 {
     if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 split ingress cannot encode TMA descriptors during capture");
     const auto &mix=a.mix.projections[0];
@@ -60,10 +60,22 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
         const auto k=i==0 ? a.mix.reduction : i==1 ? a.normalized.reduction : a.query.reduction;
         set(maps.a[i],maps.activation,ingressPad(k,K),cap,M);
     }
+    if (hot && a.bf16Trunk)
+    {
+        require(a.mix.input && a.mix.reduction==16384u && reinterpret_cast<std::uintptr_t>(a.mix.input)%16u==0u,
+            "DeepSeek-V4 BF16 trunk requires the released HC geometry");
+        // Rows keep the FP32 pitch; rows past the physical extent are zero-filled by the descriptor.
+        const cuuint64_t dims[]{16384u,static_cast<cuuint64_t>(a.rows.physicalRows())}, strides[]{16384u*sizeof(float)};
+        const cuuint32_t box[]{K,M}, elements[]{1,1};
+        const auto status=encode(&maps.trunk,CU_TENSOR_MAP_DATA_TYPE_UINT16,2,const_cast<void *>(static_cast<const void *>(a.mix.input)),
+            dims,strides,box,elements,CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_128B,CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+        if (status!=CUDA_SUCCESS) throw std::invalid_argument("DeepSeek-V4 BF16 trunk has no TMA descriptor: "+std::to_string(status));
+    }
     if (mix.kind==Encoding::F32)
         set(maps.mixer,maps.mixerWeights,ingressPad(a.mix.reduction,K),
             ingressPad(mix.columns,kIngressMixTileN),kIngressMixTileN);
-    const auto waveMaps=[&](auto &dst,const auto &w)
+    const auto waveMaps=[&](auto &dst,const auto &w,bool norm)
     {
         for (unsigned i=0;i<w.count;++i)
         {
@@ -77,13 +89,43 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
             if (m.mapped)
             {
                 set(m.narrow,p.floating,w.reduction,p.columns,hopperIngressWidth(1u,p.columns));
-                set(m.wide,p.floating,w.reduction,p.columns,hopperIngressWidth(513u,p.columns));
+                const bool pair=hot && norm && w.reduction==4096u && p.columns%128u==0;
+                set(m.wide,p.floating,w.reduction,p.columns,pair?128u:hopperIngressWidth(513u,p.columns));
             }
         }
     };
-    waveMaps(maps.normalized,a.normalized);
-    waveMaps(maps.query,a.query);
-    if (hot)
+    waveMaps(maps.normalized,a.normalized,true);
+    if (!a.bf16Trunk) waveMaps(maps.query,a.query,false);
+    if (a.bf16Trunk)
+    {
+        // Only the prefill maps consume the packed codes. Decode keeps its original BF16 GEMM.
+        require(hot && a.query.count>=1u && a.query.count<=2u && a.query.reduction == 1024u &&
+                a.queryFinish.headDim == 512 && a.queryFinish.rope.ropeDim == 64 &&
+                a.queryOwner == QueryFinishOwner::CountedWarp &&
+                (a.query.count == 1u || (a.indexFinish.heads == 64 && a.indexFinish.headDim == 128 &&
+                    a.indexerArithmetic == IndexerArithmetic::HopperDirectQuery)),
+            "DeepSeek-V4 FP8 query wave requires the released bottleneck geometry");
+        const auto set8=[&](CUtensorMap &target,const void *base,std::uint64_t pitch,std::uint64_t height,unsigned boxRows)
+        {
+            const cuuint64_t dims[]{a.query.reduction,height}, strides[]{pitch};
+            const cuuint32_t box[]{K,boxRows}, elements[]{1,1};
+            const auto status=encode(&target,CU_TENSOR_MAP_DATA_TYPE_UINT8,2,const_cast<void *>(base),dims,strides,box,elements,
+                CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_64B,CU_TENSOR_MAP_L2_PROMOTION_L2_128B,CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            if (status!=CUDA_SUCCESS) throw std::invalid_argument("DeepSeek-V4 FP8 query descriptor: "+std::to_string(status));
+        };
+        set8(maps.queryCodes,maps.activation,2u*std::uint64_t(a.query.reduction),cap,64u);
+        for (unsigned i=0;i<a.query.count;++i)
+        {
+            const auto &p=a.query.projections[i];
+            const auto &owner = owners.at(i);
+            if (!owner || !owners.front()) throw std::invalid_argument("DeepSeek-V4 missing prepared query plane");
+            owner->requireBinding({owners.front()->identity.layer, i ? QueryFP8Role::Indexer : QueryFP8Role::Main},
+                                  owners.front()->ordinal, p.columns, a.query.reduction);
+            set8(maps.query8[i].map,owner->codes,a.query.reduction,p.columns,256u);
+            maps.query8[i].exponents=owner->exponents();
+        }
+    }
+    else if (hot)
         for (unsigned i=0;i<a.query.count;++i)
         {
             const auto &p=a.query.projections[i];
@@ -94,13 +136,16 @@ HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<s
     return maps;
 }
 
-const void *hopperIngressEntry(IngressMember member)
+const void *hopperIngressEntry(const PrefillIngressArgs &args)
 {
+    const auto member = args.member;
     if (isGraphCaptureActive()) throw std::logic_error("DeepSeek-V4 split ingress needs cold native admission");
     const auto *entry = [&]() -> const void * {
         switch (member)
         {
         case IngressMember::HopperBF16:
+            if (args.bf16Trunk)
+                return reinterpret_cast<const void *>(countedAttentionIngressHopperKernel<IngressMember::HopperBF16, HopperIngressMaps, true>);
             return reinterpret_cast<const void *>(countedAttentionIngressHopperKernel<IngressMember::HopperBF16>);
         case IngressMember::HopperGeneral:
             return hopperIngressGeneralEntry();

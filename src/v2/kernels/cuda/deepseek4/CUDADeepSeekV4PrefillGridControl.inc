@@ -7,9 +7,6 @@
  * intermediate written by a later layer phase or advance hosted tickets.
  */
 #include "CUDADeepSeekV4PrefillGridControl.h"
-#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-#include "CUDADeepSeekV4GroupedBF16PostSizing.cuh"
-#endif
 
 namespace llaminar2::deepseek4::cuda
 {
@@ -93,7 +90,7 @@ namespace
         setAttentionWork(sparse, sparsePrefillBlocks(a.attention, first, rows));
         if constexpr (!FusedWo)
             setAttentionWork(projection, post::nativePrefillProjectionBlocks(a.projection, a.projectionResident));
-        setAttentionWork(postNode, post::groupedBF16PostBlocks(a.postArgs, rows, a.postResident));
+        setAttentionWork(postNode, groupedPostLiveBlocks(rows, a.postResident));
     }
 
     __global__ void selectDenseGroupedPrefillWindowLayer(cudaGraphDeviceNode_t ingress, cudaGraphDeviceNode_t sparse,
@@ -146,6 +143,18 @@ struct DenseTPPrefillGridControl::Impl
     void *stream = nullptr;
     std::uint64_t generation = 0;
     CountedRoutedArithmetic family;
+    IndexQueryImage image;
+
+    /** @brief The two retained programs must meet at one physical query slot. */
+    void checkQueryEdge() const
+    {
+        if (wo == WoCut::FusedTransposed && (!ingress || !attention || !ingress->arguments.queryFinish.data ||
+            ingress->arguments.queryFinish.data != attention->attention.query))
+            throw std::invalid_argument("DeepSeek-V4 transposed attention lost its BF16 query producer");
+        if (selected && (!ingress || !attention || !attention->indexed || !ingress->arguments.indexFinish.data ||
+            ingress->arguments.indexFinish.data != attention->indexed->indexer.query))
+            throw std::invalid_argument("DeepSeek-V4 CSA score does not consume its ingress query image");
+    }
 
     template<class P>
     void attach(std::shared_ptr<const P> &slot, const std::shared_ptr<const P> &bound,
@@ -161,7 +170,7 @@ struct DenseTPPrefillGridControl::Impl
 };
 
 DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowRange rows,
-    const std::int32_t *positions, bool selected, WoCut wo, CountedRoutedArithmetic family)
+    const std::int32_t *positions, bool selected, WoCut wo, CountedRoutedArithmetic family, IndexQueryImage image)
     : impl_(std::make_unique<Impl>(Impl{.device = device, .rows = rows.captureIdentity(), .positions = positions,
           .selected = selected, .wo = wo, .group = std::make_shared<const CUDASharedDeferredKernelGroup>(
               CUDASharedDeferredKernelGroup{3u + static_cast<unsigned>(selected) + static_cast<unsigned>(wo == WoCut::ProjectionNode)})}))
@@ -169,7 +178,18 @@ DenseTPPrefillGridControl::DenseTPPrefillGridControl(DeviceId device, DeviceRowR
     if (!device.is_cuda() || !rows.countOwner() || !positions)
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster requires its original CUDA chunk publication");
     impl_->family = family;
+    if (wo == WoCut::FusedTransposed && family != CountedRoutedArithmetic::GroupedBF16)
+        throw std::invalid_argument("DeepSeek-V4 transposed sparse reader requires the grouped query producer");
+    validateIndexQueryImage(image, indexerArithmetic() == IndexerArithmetic::HopperDirectQuery);
+    impl_->image = image;
 }
+
+SparseQueryImage DenseTPPrefillGridControl::sparseImage() const noexcept
+{
+    return impl_->wo == WoCut::FusedTransposed ? SparseQueryImage::TransposedBF16 : SparseQueryImage::FloatHeads;
+}
+
+IndexQueryImage DenseTPPrefillGridControl::queryImage() const noexcept { return impl_->image; }
 
 IndexerArithmetic DenseTPPrefillGridControl::indexerArithmetic() const noexcept
 {
@@ -181,7 +201,11 @@ void DenseTPPrefillGridControl::bind(const PrefillIngressProgram &p, void *strea
 {
     if (!p.impl_ || p.impl_->native.device() != impl_->device || p.impl_->native.generation() != generation ||
         p.impl_->arguments.queryFinish.positions != impl_->positions ||
-        p.impl_->arguments.indexerArithmetic != indexerArithmetic())
+        p.impl_->arguments.indexerArithmetic != indexerArithmetic() ||
+        p.impl_->arguments.fusedSparseQuery != (sparseImage() == SparseQueryImage::TransposedBF16) ||
+        p.impl_->arguments.bf16Trunk != (impl_->family == CountedRoutedArithmetic::GroupedBF16) ||
+        indexQueryImage(indexerArithmetic() == IndexerArithmetic::HopperDirectQuery,
+            p.impl_->arguments.member == ingress::IngressMember::HopperBF16) != queryImage())
         throw std::invalid_argument("DeepSeek-V4 grid roster lost its original prefill ingress");
     impl_->attach(impl_->ingress, p.impl_, p.impl_->arguments.rows, stream, generation);
 }
@@ -190,8 +214,9 @@ void DenseTPPrefillGridControl::bind(const NativeAttentionProgram &p, void *stre
 {
     if (!p.impl_ || p.impl_->phase != NativeAttentionPhase::CountedTensorParallelPrefill ||
         p.impl_->rows.positions != impl_->positions || p.impl_->generation != generation ||
+        p.impl_->queryImage != queryImage() || p.impl_->sparseImage != sparseImage() ||
         !p.impl_->countedSparse || p.impl_->countedSparse->device() != impl_->device ||
-        p.impl_->fusedWo.has_value() != (impl_->wo == WoCut::FusedSparse) ||
+        p.impl_->fusedWo.has_value() != (impl_->wo != WoCut::ProjectionNode) ||
         p.impl_->indexed.has_value() != impl_->selected || p.impl_->cooperative.has_value() != impl_->selected ||
         (impl_->selected && (p.impl_->cooperative->device() != impl_->device ||
             p.impl_->indexed->arithmetic != indexerArithmetic())))
@@ -243,16 +268,35 @@ std::uint64_t DenseTPPrefillGridControl::captureSignature(Role role) const noexc
         (static_cast<unsigned>(impl_->wo) << 4u) | static_cast<unsigned>(role);
     // Direct Q changes both ends of this graph edge.
     return (role == Role::Attention || role == Role::Ingress) && impl_->selected
-        ? mixIndexerCaptureArithmetic(signature, indexerArithmetic()) : signature;
+        ? mixIndexQueryImage(mixIndexerCaptureArithmetic(signature, indexerArithmetic()), queryImage()) : signature;
+}
+
+void DenseTPPrefillGridControl::recordStripe(void *stream) const {
+#if CUDART_VERSION >= 13000
+    const auto &p=*impl_;
+    if (!stream || p.stream!=stream || !p.attention || !p.selected || !p.attention->indexed ||
+        !p.attention->indexed->indexer.stripeDegree || p.attention->indexed->arithmetic==IndexerArithmetic::Exact)
+        throw std::invalid_argument("Striped CSA requires the sealed native sparse roster");
+    p.checkQueryEdge();
+    auto indexer=p.attention->indexed->indexer;
+    unsigned resident=p.attention->cooperative->availableProcessors();
+    void *arguments[]{&indexer,&resident};
+    auto work=denseCooperativeWork(*p.attention->cooperative,arguments);
+    const auto status=appendCUDASharedDeferredKernelChain(static_cast<cudaStream_t>(stream),p.group,1,nullptr,0,{&work,1});
+    if(status!=cudaSuccess) throw std::runtime_error(std::string("Stripe recording: ")+cudaGetErrorString(status));
+#else
+    throw std::runtime_error("Striped CSA requires CUDA 13");
+#endif
 }
 
 void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t generation) const
 {
 #if CUDART_VERSION >= 13000
     const auto &p = *impl_;
-    const bool fused = p.wo == WoCut::FusedSparse;
+    const bool fused = p.wo != WoCut::ProjectionNode;
     if (!p.ingress || !p.attention || (!fused && !p.projection) || !p.post || stream != p.stream || generation != p.generation)
         throw std::invalid_argument("DeepSeek-V4 dense prefill grid roster was not completely sealed before recording");
+    p.checkQueryEdge();
     const auto native = static_cast<cudaStream_t>(stream);
     const auto roles = p.group->roles;
     cudaError_t status = cudaErrorInvalidValue;
@@ -280,7 +324,7 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             .gridDim = dim3(1), .blockDim = dim3(1), .kernelParams = controlArgs};
         status = p.ingress->withWork([&](const CUDACapturedKernelWork &work) {
             return appendCUDASharedDeferredKernelChain(native, p.group, 0, &control, roles + 1, {&work, 1});
-        });
+        },image.shortlist.indexer.stripeDegree,image.shortlist.indexer.stripeRank);
     }
     else if (role == Role::Attention)
     {
@@ -295,7 +339,9 @@ void DenseTPPrefillGridControl::record(Role role, void *stream, std::uint64_t ge
             .gridDim = dim3(1), .blockDim = dim3(sparseAdmission.threads()),
             .sharedMemBytes = static_cast<unsigned>(sparseAdmission.dynamicSharedBytes()), .kernelParams = workArgs},
             (fusedOperands || decoded) ? CUDACapturedKernelGrid::Cooperative : CUDACapturedKernelGrid::Ordinary};
-        if (p.selected)
+        if (p.selected && p.attention->indexed->indexer.stripeDegree)
+            status=appendCUDASharedDeferredKernelChain(native,p.group,2,nullptr,0,{&sparse,1});
+        else if (p.selected)
         {
             auto shortlist = *p.attention->indexed;
             unsigned resident = p.attention->cooperative->availableProcessors();

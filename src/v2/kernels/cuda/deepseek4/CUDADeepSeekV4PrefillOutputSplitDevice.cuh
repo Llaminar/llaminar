@@ -116,7 +116,7 @@ __device__ __forceinline__ void accumulate(WarpMma mma,WarpSlice thr,Element *ba
  * Each TMA stage is used by both warp groups before its next write. */
 template<bool Paired = false>
 __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element *storage,std::uint64_t *ready,
-    unsigned rows,unsigned cap)
+    unsigned rows,unsigned cap,std::uint16_t *plane=nullptr)
 {
     const unsigned wg = threadIdx.x/128u, lane = threadIdx.x%128u;
     const auto mma = make_tiled_mma(Mma{});
@@ -156,6 +156,19 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
             if (i+Slots<reduce)
                 issue<Paired>(maps,base,ready+slot,a,cap,group,row,col,(i+Slots)*K);
         }
+        if (plane)
+        {
+            // adjacent fragment values are one row's (even, odd) column pair, the pair producePlane rounds.
+            if (get<0>(loc(0))!=get<0>(loc(1)) || get<1>(loc(1))!=get<1>(loc(0))+1 || (get<1>(loc(0))&1)) cuda_detail::invalidDeviceState();
+#pragma unroll
+            for (unsigned e=0;e<decltype(size(loc))::value;e+=2)
+            {
+                const unsigned r=row+(Paired ? wg*M : 0)+get<0>(loc(e)), n=col+(Paired ? 0 : wg*128u)+get<1>(loc(e));
+                if (r<rows && n<a.columns)
+                    *reinterpret_cast<std::uint32_t *>(plane+(std::size_t(r)*a.groups+group)*a.columns+n)=pairRNE(c(e),c(e+1));
+            }
+        }
+        else
 #pragma unroll
         for (unsigned e=0;e<decltype(size(loc))::value;++e)
         {
@@ -177,10 +190,10 @@ __device__ __forceinline__ void project(const Matrix a,const Maps &maps,Element 
 /** @brief Select the exact task geometry using live rows, without changing
  * the tile count: doubling M and halving N preserves complete-grid work. */
 __device__ __forceinline__ void projectLive(Matrix a, const Maps &maps, Element *storage,
-                                           std::uint64_t *ready, unsigned rows, unsigned cap)
+                                           std::uint64_t *ready, unsigned rows, unsigned cap, std::uint16_t *plane=nullptr)
 {
     if (maps.pairedWeightBound && rows%(2*M)==0)
-        project<true>(a,maps,storage,ready,rows,cap);
+        project<true>(a,maps,storage,ready,rows,cap,plane);
     else
-        project(a,maps,storage,ready,rows,cap);
+        project(a,maps,storage,ready,rows,cap,plane);
 }

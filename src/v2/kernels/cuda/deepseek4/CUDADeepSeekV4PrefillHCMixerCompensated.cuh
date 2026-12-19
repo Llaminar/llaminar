@@ -36,7 +36,7 @@ namespace llaminar2::deepseek4::cuda::post_attention::mixer_compensated
      * final ordered fold, before HC read and the first router publication.
      */
     __device__ __forceinline__ void project(const wave::ResidentProjectionWave<1> &arg,
-        unsigned rows, float *parts, cooperative_groups::grid_group grid)
+        unsigned rows, float *parts, cooperative_groups::grid_group grid, bool bf16Rows = false)
     {
         constexpr unsigned k = 16384, n = 24, partitions = 8, kPart = k / partitions;
         const auto &p = arg.projections[0];
@@ -52,23 +52,59 @@ namespace llaminar2::deepseek4::cuda::post_attention::mixer_compensated
         {
             const unsigned first = work / partitions * 32u, part = work % partitions;
             float acc[2][3][4]{};
+            // one K16 step of operands in flight. request() only loads (the splits happen at use).
+            struct Step { float2 x[4][2]; unsigned x16[4][2]; float2 w[3][2]; };
+            const auto request = [&](unsigned base) {
+                Step s;
+#pragma unroll
+                for (unsigned r = 0; r < 4; ++r)
+                {
+                    const unsigned row = min(first + 8u * r + g, rows - 1u);
+#pragma unroll
+                    for (unsigned h = 0; h < 2; ++h)
+                        if (bf16Rows)
+                            s.x16[r][h] = *reinterpret_cast<const unsigned *>(reinterpret_cast<const std::uint16_t *>(arg.input) +
+                                std::size_t(row) * 2u * k + base + t + 8u * h);
+                        else s.x[r][h] = *reinterpret_cast<const float2 *>(arg.input + std::size_t(row) * k + base + t + 8u * h);
+                }
+#pragma unroll
+                for (unsigned col = 0; col < 3; ++col)
+#pragma unroll
+                    for (unsigned h = 0; h < 2; ++h)
+                        s.w[col][h] = *reinterpret_cast<const float2 *>(weights + std::size_t(8u * col + g) * k + base + t + 8u * h);
+                return s;
+            };
+            const auto splitValue = [](float2 v) {
+                const auto h = __floats2bfloat162_rn(v.x, v.y);
+                const auto f = __bfloat1622float2(h);
+                const auto l = __floats2bfloat162_rn(__fsub_rn(v.x, f.x), __fsub_rn(v.y, f.y));
+                const auto pack = [](__nv_bfloat162 x) {
+                    return __bfloat16_as_ushort(x.x) | (unsigned(__bfloat16_as_ushort(x.y)) << 16);
+                };
+                return Pair{pack(h), pack(l)};
+            };
+            Step next = request(part * kPart);
 #pragma unroll 1
             for (unsigned base = part * kPart; base < (part + 1u) * kPart; base += 16u)
             {
+                const Step now = next;
+                if (base + 16u < (part + 1u) * kPart) next = request(base + 16u);
                 Pair a[2][4];
 #pragma unroll
                 for (unsigned r = 0; r < 4; ++r)
                 {
                     const unsigned row = first + 8u * r + g;
-                    const auto *x = arg.input + std::size_t(min(row, rows - 1u)) * k + base + t;
-                    a[r / 2][r % 2] = row < rows ? split(x) : Pair{};
-                    a[r / 2][2 + r % 2] = row < rows ? split(x + 8) : Pair{};
+                    // a stored BF16 row is already the leading value; its residual is zero.
+                    const auto load = [&](unsigned h) {
+                        return bf16Rows ? Pair{now.x16[r][h], 0u} : splitValue(now.x[r][h]);
+                    };
+                    a[r / 2][r % 2] = row < rows ? load(0u) : Pair{};
+                    a[r / 2][2 + r % 2] = row < rows ? load(1u) : Pair{};
                 }
 #pragma unroll
                 for (unsigned col = 0; col < 3; ++col)
                 {
-                    const auto *w = weights + std::size_t(8u * col + g) * k + base + t;
-                    const auto b0 = split(w), b1 = split(w + 8);
+                    const auto b0 = splitValue(now.w[col][0]), b1 = splitValue(now.w[col][1]);
 #pragma unroll
                     for (unsigned r = 0; r < 2; ++r)
                     {
@@ -83,6 +119,7 @@ namespace llaminar2::deepseek4::cuda::post_attention::mixer_compensated
                         const auto &x = a[r];
                         mma(x[0].high, x[1].high, x[2].high, x[3].high, b0.high, b1.high);
                         mma(x[0].high, x[1].high, x[2].high, x[3].high, b0.residual, b1.residual);
+                        if (!bf16Rows)
                         mma(x[0].residual, x[1].residual, x[2].residual, x[3].residual, b0.high, b1.high);
                     }
                 }

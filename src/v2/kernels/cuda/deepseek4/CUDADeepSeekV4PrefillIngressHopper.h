@@ -6,6 +6,7 @@
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressWorkspace.h"
 #include "kernels/cuda/gemm/CUDANativeQuantisedResidentBK64.cuh"
 #include <cuda.h>
+#include "kernels/deepseek4/DeepSeekV4QueryFP8Planes.h"
 #include <cstdint>
 #include <span>
 
@@ -26,6 +27,12 @@ namespace llaminar2::deepseek4::cuda::ingress
             bool mapped = false;
         } normalized[7], query[2];
         CUtensorMap pairedQuery[2]{}; ///< N128 weight panel shared by two adjacent row tiles.
+        CUtensorMap trunk{}; ///< BF16 trunk rows at their FP32 row pitch, the mixer's A operand.
+        // E4M3 twins of the query wave. queryCodes reads the leading code bytes of the bottleneck rows in
+        // the activation bank (row pitch 2 * reduction bytes, exponents at byte `reduction`); query8 the prefill side
+        // copies of the weights with one biased exponent byte per 128 x 128 block.
+        CUtensorMap queryCodes{};
+        struct Weight8 { CUtensorMap map{}; const std::uint8_t *exponents = nullptr; } query8[2];
     };
 
     /** @brief The cold member borrows IQ tables from the primary CUDA image. */
@@ -46,8 +53,10 @@ namespace llaminar2::deepseek4::cuda::ingress
         return rows > 512u && rows % 128u == 0 && columns > 1024u && columns % 256u == 0 &&
             reduction != 0 && reduction % 128u == 0;
     }
-    inline constexpr unsigned kHopperIngressDynamicShared =
-        kIngressWideRingSlots * (kIngressTileRows + kIngressWideTileN) * kIngressTileK * sizeof(std::uint16_t);
+    // 40 KB E4M3 ring + 64 KB parked half head + 4 KB factor table (two CTAs per SM still fit).
+    inline constexpr unsigned kHopperIngressDynamicShared = 110592;
+    static_assert(kHopperIngressDynamicShared >=
+        kIngressWideRingSlots * (kIngressTileRows + kIngressWideTileN) * kIngressTileK * sizeof(std::uint16_t));
     // The device linker can drop extern-shared alignment in the RDC member.
     // Reserve room to align its actual physical start, not its ELF section.
     inline constexpr unsigned kHopperIngressSharedAlignment = 1024u;
@@ -63,9 +72,9 @@ namespace llaminar2::deepseek4::cuda::ingress
 
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
     /** @brief Bind original immutable operands and the retained PMA plane storage before native capture. */
-    HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<std::uint16_t> bank);
+    HopperIngressMaps bindHopperIngressMaps(const PrefillIngressArgs &a, std::span<std::uint16_t> bank, const QueryFP8Owners &owners);
     /** @brief The sm_90a handle; common native admission opts it into the exact dynamic shared envelope. */
-    const void *hopperIngressEntry(IngressMember member);
+    const void *hopperIngressEntry(const PrefillIngressArgs &args);
     /** @brief Internal host handle from the separately linked sm_90a general image. */
     const void *hopperIngressGeneralEntry();
 #endif

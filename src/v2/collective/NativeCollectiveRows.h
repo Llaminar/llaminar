@@ -27,6 +27,9 @@ namespace llaminar2
         ReduceScatter
     };
 
+    /** @brief Physical producer image. A packed sum is already BF16, not a request to cast FP32. */
+    enum class NativeRowPayload : std::uint8_t { Tensor, PackedBF16Sum };
+
     /**
      * @brief Checked element geometry without a mutable host count shadow.
      *
@@ -58,6 +61,17 @@ namespace llaminar2
                     static_cast<std::size_t>(rows.capacity()))
                 throw std::overflow_error("Native collective row bank overflows size_t");
         }
+
+        /** @brief Bind an already packed BF16 prefix, preserving the original count and receipt. */
+        [[nodiscard]] NativeCollectiveRows packedBF16Sum() const
+        {
+            if (!rows_.countOwner() || payload_ != NativeRowPayload::Tensor)
+                throw std::invalid_argument("Packed BF16 sum requires an original device-counted prefix");
+            auto packed = *this;
+            packed.payload_ = NativeRowPayload::PackedBF16Sum;
+            return packed;
+        }
+        [[nodiscard]] NativeRowPayload payload() const noexcept { return payload_; }
 
         /** @return Immutable borrowed geometry; its count is never read on the host. */
         [[nodiscard]] const DeviceRowRange &rows() const noexcept { return rows_; }
@@ -113,6 +127,7 @@ namespace llaminar2
         }
 
     private:
+        NativeRowPayload payload_ = NativeRowPayload::Tensor; ///< Identity, not a conversion policy.
         DeviceRowRange rows_; ///< Borrowed device authority, or exact fixed rows.
         std::size_t elements_per_row_; ///< Immutable native scalar geometry.
         unsigned long long *payload_receipt_ = nullptr; ///< Optional borrowed native-send observation storage, not execution state.

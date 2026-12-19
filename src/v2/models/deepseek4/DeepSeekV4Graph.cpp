@@ -27,6 +27,7 @@
  * orders disjoint tentative producers before it returns.
  */
 #include "DeepSeekV4Graph.h"
+#include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "execution/prefix_cache/PrefixCacheFingerprint.h"
 #include "loaders/DeepSeekV4SharedFP8WeightRole.h"
@@ -104,12 +105,29 @@ DeepSeekV4Graph::DeepSeekV4Graph(const GraphConfig &config, std::shared_ptr<IMPI
     }
 }
 
+#ifdef HAVE_CUDA
+namespace {
+/** @brief Narrow only a producer-owned physical image, never generic FP32 reductions. */
+void bindPackedSum(TPAllreduceStage &sum, const DeviceRowRange &rows)
+{
+    auto params = sum.params();
+    if (!params.live_rows || params.live_rows->rows().captureIdentity() != rows.captureIdentity() ||
+        params.precision != "fp32" || params.tensor_buffer_id != BufferId::ATTN_PROJ)
+        throw std::invalid_argument("DeepSeek-V4 resident sum lost its original counted projection bank");
+    params.live_rows = params.live_rows->packedBF16Sum();
+    params.precision = "bf16";
+    sum.setParams(params);
+}
+}
+#endif
+
 GraphSchema DeepSeekV4Graph::getSchema() const
 {
     auto schema = Qwen35MoEGraph::getSchema();
     schema.name = architectureName();
     applyDeepSeekV4BufferLayout(schema, deepseek4::graphPromptImageLayout(config_),
         coreAttentionActivationLayout(config_.attention_state_owner, config_.default_device));
+    bindDeepSeekV4ResidentRoots(schema, graphProjectionOwnership(config_));
     return schema;
 }
 
@@ -1018,10 +1036,33 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         w.output_a && w.output_a->tensor && w.output_b && w.output_b->tensor &&
         deepseek4::usesOutputSplitBank(w.output_a->tensor->native_type(), w.output_b->tensor->native_type(),
                                       deepseek4::DeepSeekV4PrefillMember::CountedHopperSplitOutput);
+    const auto ingressFormats = [&] {
+        deepseek4::HopperIngressPlan::Formats formats{};
+        visitDeepSeekV4HopperIngressSources(w, policy.ratio, [&](deepseek4::HopperIngressRole role, const WeightBinding *weight) {
+            if (!weight || !weight->tensor) throw std::invalid_argument("DeepSeek-V4 ingress quote lacks an original role weight");
+            formats[static_cast<std::size_t>(role)] = deepseek4::hopperIngressSourceEncoding(weight->tensor->native_type());
+        });
+        return formats;
+    };
     if (tp && prefill_rows)
+    {
+        const auto family = countedRoutedArithmetic();
+        const bool direct = policy.ratio == 4 &&
+            deepseek4::prefillIndexerArithmetic(family) == deepseek4::IndexerArithmetic::HopperDirectQuery;
+        const auto image = deepseek4::indexQueryImage(direct, direct &&
+            deepseek4::HopperIngressPlan::resolve(ingressFormats()).kernel() == deepseek4::HopperIngressKernel::HotBF16);
+        const auto sparse = deepseek4::sparseQueryImage(family == deepseek4::CountedRoutedArithmetic::GroupedBF16,
+            fusedWo && policy.ratio != 0, shard.head_count, hd, layout.kv.ropeDim);
+        const auto cut = !fusedWo ? GridControl::WoCut::ProjectionNode :
+            sparse == deepseek4::SparseQueryImage::TransposedBF16 ? GridControl::WoCut::FusedTransposed :
+            GridControl::WoCut::FusedSparse;
         prefill_rows->denseGrid = std::make_shared<GridControl>(device, prefill_rows->rows, prefill_rows->positions,
-            policy.ratio == 4, fusedWo ? GridControl::WoCut::FusedSparse : GridControl::WoCut::ProjectionNode,
-            countedRoutedArithmetic());
+            policy.ratio == 4, cut, family, image);
+    }
+    // The trunk policy is cohort-wide. Only the first ingress and terminal post cross its FP32 boundary.
+    if (prefill_rows)
+        prefill_rows->bf16Trunk = tp && !workspace_declaration &&
+            countedRoutedArithmetic() == deepseek4::CountedRoutedArithmetic::GroupedBF16;
     // The same boundary policy is used by retained admission and the
     // prefix identity resolver. Decode, verifier and draft never enter here.
     if (prefill_rows)
@@ -1032,11 +1073,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (deepseek4::kDeepSeekV4HopperSplitCompiled && workspace_declaration && tp &&
         modelForwardInput().execution_phase == ForwardExecutionPhase::Prefill)
     {
-        deepseek4::HopperIngressPlan::Formats formats{};
-        visitDeepSeekV4HopperIngressSources(w, policy.ratio, [&](deepseek4::HopperIngressRole role, const WeightBinding *weight) {
-            if (!weight || !weight->tensor) throw std::invalid_argument("DeepSeek-V4 ingress quote lacks an original role weight");
-            formats[static_cast<std::size_t>(role)] = deepseek4::hopperIngressSourceEncoding(weight->tensor->native_type());
-        });
+        const auto formats = ingressFormats();
         deepseek4::declareCountedAttentionIngressWorkspace(graph, modelForwardInput(), composer.ref(normalized),
             composer.ref(q_a), composer.ref(q_a_norm), composer.ref(q_b), formats);
     }
@@ -1175,6 +1212,10 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         attentionResult = prefix + "wo_b_sum";
         auto sum = createTPAllreduceStage(&tensor(BufferId::ATTN_PROJ), static_cast<std::size_t>(rows) * m.hidden(),
             device, layer_idx, true, attentionResult, buffers.idFor(BufferId::ATTN_PROJ), {}, "fp32");
+#ifdef HAVE_CUDA
+        if (fusedWo && prefill_rows && prefill_rows->bf16Trunk)
+            bindPackedSum(dynamic_cast<TPAllreduceStage &>(*sum), prefill_rows->rows);
+#endif
         GraphComposer tpComposer(graph);
         (void)tpComposer.add({.name = attentionResult, .stage = std::move(sum), .device = device,
             .data_deps = {tpComposer.ref(wo_b)}});
@@ -1214,7 +1255,11 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
              (tp || standalone_counted_output) ? deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection
-                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention},
+                                               : deepseek4::NativeAttentionRegion::RawPublication::WithinAttention,
+             fusedWo && shortlist && prefill_rows->denseGrid->sparseImage() == deepseek4::SparseQueryImage::TransposedBF16 &&
+             rows >= 8 * config_.tp_ctx->degree() && layout.indexer.fp8() && layout.csaPoolRows > 512 && layout.indexerScoreRows >= 8
+               ? std::optional{deepseek4::NativeAttentionRegion::Stripe{static_cast<ILocalTPContext *>(config_.tp_ctx),
+                     static_cast<int>(config_.local_rank),i32(BufferId::DSV4_ROUTE_IDS)}} : std::nullopt},
             fusedWo ? &tpProjection.value() : nullptr);
     // A non-executable declaration contributes the staging/collective geometry
     // before device row owners exist. It can never submit the primitive nodes.
@@ -1345,6 +1390,20 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
         if (prefill)
         {
             prefill->routedArithmetic = countedRoutedArithmetic();
+            prefill->bf16Trunk = prefill->routedArithmetic == deepseek4::CountedRoutedArithmetic::GroupedBF16;
+            prefill->terminalTrunk = layer.layer == config_.pp_layer_offset + config_.n_layers - 1;
+            if (prefill->bf16Trunk)
+            {
+                const auto sumStage = [&](const std::string &name) {
+                    const auto *node = graph.getNode(name);
+                    auto *stage = node ? dynamic_cast<TPAllreduceStage *>(node->stage.get()) : nullptr;
+                    if (!stage) throw std::logic_error("DeepSeek-V4 BF16 sums lost their collective stage " + name);
+                    return stage;
+                };
+                const auto &attentionRows = sumStage(prefix + "wo_b_sum")->params().live_rows;
+                prefill->bf16AttentionBlock = attentionRows && attentionRows->payload() == NativeRowPayload::PackedBF16Sum;
+                if (!prefill->terminalTrunk) bindPackedSum(*sumStage(prefix + "local_ffn/ffn_sum"), prefill->rows);
+            }
             prefill->denseGrid = deepseek4::requireDensePrefillLayerGrid(graph, composer.ref(prefix + "q_norm_rope"), *prefill);
         }
         if (layer.layer > config_.pp_layer_offset)

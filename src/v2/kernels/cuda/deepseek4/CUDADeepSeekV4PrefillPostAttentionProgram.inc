@@ -232,7 +232,32 @@ namespace llaminar2::deepseek4::cuda::post_attention
             a16 ? kGroupedBF16PostThreads : cuda_detail::kThreads, dynamicShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve,
             packedPrefill?NativeCooperativeOccupancy::OneBlockPerProcessor:NativeCooperativeOccupancy::AnyResident),
             args, exact ? nullptr : selector, hosted ? 32u : 1u, routedPost, rounded.data(),
-            grouped ? GroupedBF16PostViews{grouped->activation.data(), grouped->middle.data()} : GroupedBF16PostViews{}, std::move(fp8)};
+            grouped ? [&] {
+                // carve the FP8 planes out of the admitted routed banks and bind their TMA descriptors.
+                GroupedBF16PostViews v{grouped->activation.data(), grouped->middle.data()};
+                const std::size_t slots = grouped->activation.size() / 4096u;
+                if (!slots || grouped->activation.size() % 4096u || grouped->middle.size() != slots * 1024u ||
+                    reinterpret_cast<std::uintptr_t>(v.activation) % 16u || reinterpret_cast<std::uintptr_t>(v.middle) % 16u)
+                    throw std::invalid_argument("DeepSeek-V4 grouped E4M3 routed bank geometry");
+                v.grouped8 = reinterpret_cast<std::uint8_t *>(v.activation) + slots * 4096u;
+                v.scaleUp = reinterpret_cast<float *>(v.grouped8) - slots;
+                void *entry = nullptr; cudaDriverEntryPointQueryResult found{};
+                if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &entry, 12000, cudaEnableDefault, &found) != cudaSuccess ||
+                    !entry || found != cudaDriverEntryPointSuccess)
+                    throw std::runtime_error("DeepSeek-V4 grouped E4M3 routed requires the TMA encoder");
+                const auto encode = reinterpret_cast<decltype(&cuTensorMapEncodeTiled)>(entry);
+                const auto bind = [&](CUtensorMap &target, const void *base, cuuint64_t k, cuuint64_t stride) {
+                    const cuuint64_t dims[]{k, slots}, strides[]{stride};
+                    const cuuint32_t box[]{128, 64}, elements[]{1, 1}; // K128 stages
+                    if (encode(&target, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void *>(base), dims, strides, box, elements,
+                        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+                        throw std::invalid_argument("DeepSeek-V4 grouped E4M3 routed TMA descriptor rejected");
+                };
+                bind(v.mapUp, v.grouped8, 4096u, 4096u);
+                bind(v.mapDown, v.middle, 1024u, 2048u);
+                return v;
+            }() : GroupedBF16PostViews{}, std::move(fp8)};
 #else
         (void)device; (void)args; (void)role; (void)generation; (void)reserve; (void)exact; (void)rounded; (void)grouped; (void)arithmetic; (void)fp8;
         throw std::runtime_error("DeepSeek-V4 counted prefill post-attention requires CUDA 13 graph work nodes");
@@ -696,6 +721,9 @@ namespace llaminar2::deepseek4::cuda
         post::PrefillBF16PostAttentionPrefix prefix{
             .attention = bindAttention(),
             .producer = producer,
+            .hcTrunk = !b.bf16Trunk ? post::PrefillHCTrunk::FP32
+                : b.terminalTrunk ? post::PrefillHCTrunk::BF16ToFP32 : post::PrefillHCTrunk::BF16,
+            .attentionBlock16 = b.bf16AttentionBlock,
             .mixBank = {codes.data(), scales.data()},
             .ffnMix = {.input = b.ffnRead.trunk, .reduction = static_cast<unsigned>(b.ffnRead.hc * width)},
             .ffnRead = b.ffnRead,

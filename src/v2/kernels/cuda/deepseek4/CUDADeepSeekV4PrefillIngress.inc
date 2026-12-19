@@ -163,12 +163,14 @@ struct PrefillIngressProgram::Impl
 
 #if CUDART_VERSION >= 13000
     /** @brief Same work argument image for a stand-alone or dense TP grid selector. */
-    template<class Consumer> auto withWork(Consumer &&consume) const
+    template<class Consumer> auto withWork(Consumer &&consume, unsigned degree=0, unsigned rank=0) const
     {
         CUDACapturedKernelWork work{{.func = const_cast<void *>(native.function()), .gridDim = dim3(1),
             .blockDim = dim3(native.threads()), .sharedMemBytes = static_cast<unsigned>(native.dynamicSharedBytes())},
             CUDACapturedKernelGrid::Cooperative};
         auto args = arguments;
+        args.stripeDegree=degree;
+        args.stripeRank=rank;
         auto resident = residentGrid();
         return std::visit([&](auto operands) {
             if constexpr (std::is_same_v<decltype(operands), std::monostate>)
@@ -259,7 +261,9 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         // indexer is zero work, not a head with an unbound activation pointer.
         .indexFinish = {.heads = 0},
         .queryOwner = extent.count ? QueryFinishOwner::CountedWarp : QueryFinishOwner::FixedCTA,
-        .indexerArithmetic = inv.indexerArithmetic};
+        .indexerArithmetic = inv.indexerArithmetic,
+        .fusedSparseQuery = inv.fusedSparseQuery,
+        .bf16Trunk = inv.bf16Trunk};
     const auto bind = [&](auto &target, const DecodeProjectionOutput &p) {
         wave::bindResidentProjection(target, device, p.weights, p.output, p.columns, rows);
     };
@@ -398,7 +402,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
     if (a.member != IngressMember::Original)
     {
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
-        auto base = bindHopperIngressMaps(a, inv.splitPlanes);
+        auto base = bindHopperIngressMaps(a, inv.splitPlanes, inv.queryWeights);
         if (a.member == IngressMember::HopperGeneral)
         {
             const auto requiresIQ = [](const auto &roleWave) {
@@ -414,7 +418,7 @@ PrefillIngressProgram PrefillIngressProgram::seal(DeviceId device, const Prefill
         }
         else maps.emplace<HopperIngressMaps>(std::move(base));
         shared = a.member == IngressMember::HopperGeneral ? kHopperGeneralIngressDynamicShared : kHopperIngressDynamicShared;
-        entry = hopperIngressEntry(a.member);
+        entry = hopperIngressEntry(a);
 #else
         static_assert(!kDeepSeekV4HopperSplitCompiled);
         LLAMINAR_UNREACHABLE("Uncompiled Hopper split ingress was selected");

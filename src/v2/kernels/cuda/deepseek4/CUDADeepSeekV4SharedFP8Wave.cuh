@@ -9,43 +9,32 @@
 #include "kernels/deepseek4/DeepSeekV4SharedFP8Geometry.h"
 
 namespace llaminar2::deepseek4::cuda::shared_fp8 {
-/** @brief Reuse the activation bank only after every Gate/Up reader retires. */
+/** @brief Gate/Up tiles publish the Down operand themselves; the Gate plane carries its codes ([row][1024] bytes)
+ * and the Up plane its scales ([row][16] floats). */
 __device__ __forceinline__ void publish(const Wave &w, unsigned rows,
-    WideTileScratch &scratch, cooperative_groups::grid_group grid)
+    WideTileScratch &scratch, cooperative_groups::grid_group grid, bool packed = false)
 {
     using G = ::llaminar2::deepseek4::SharedFP8Geometry;
     if (!rows || rows > w.capacity) __trap();
     constexpr unsigned guColumns = 2 * G::intermediate;
-    constexpr unsigned tileWidth = G::tileColumns * WideTileScratch::kPanels; ///< One 64-column panel per MMA warpgroup.
-    static_assert(G::tileColumns == 64 && guColumns % tileWidth == 0 && G::hidden % tileWidth == 0);
+    constexpr unsigned tileWidth = WideTileScratch::kWidth, tileRows = WideTileScratch::kRows;
+    static_assert(guColumns % tileWidth == 0 && G::hidden % tileWidth == 0 && G::intermediate % 128u == 0);
     constexpr unsigned guTiles = guColumns / tileWidth;
     constexpr unsigned downTiles = G::hidden / tileWidth;
-    const unsigned rowTiles = rows / G::tileRows + unsigned(rows % G::tileRows != 0);
-    packActivations(w.input, w.codes, w.scales, rows, G::hidden);
-    // Publish each writer's generic stores to the TMA async proxy before the grid join.
-    asm volatile("fence.proxy.async.global;" ::: "memory");
-    grid.sync();
-    for (unsigned tile = blockIdx.x; tile < rowTiles * guTiles; tile += gridDim.x)
-        projectTile(w.gateUp, w.scales, w.gateUpWeightScales, w.gate, w.up,
-            rows, guColumns, G::hidden, tile / guTiles * G::tileRows,
-            tile % guTiles * tileWidth, scratch);
-    grid.sync();
-    const auto stride = std::size_t(gridDim.x) * blockDim.x;
-    for (auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < std::size_t(rows) * G::intermediate; i += stride)
+    const unsigned rowTiles = rows / tileRows + unsigned(rows % tileRows != 0);
+    if (!packed)
     {
-        const float g = w.limit > 0.f ? fminf(w.gate[i], w.limit) : w.gate[i];
-        const float u = w.limit > 0.f ? fminf(w.limit, fmaxf(-w.limit, w.up[i])) : w.up[i];
-        w.gate[i] = __bfloat162float(__float2bfloat16_rn((g / (1.f + expf(-g))) * u));
+        packActivations(w.input, w.codes, w.scales, rows, G::hidden);
+        // Publish each writer's generic stores to the TMA async proxy before the grid join.
+        asm volatile("fence.proxy.async.global;" ::: "memory");
+        grid.sync();
     }
-    grid.sync();
-    packActivations(w.gate, w.codes, w.scales, rows, G::intermediate);
+    for (unsigned tile = blockIdx.x; tile < rowTiles * guTiles; tile += gridDim.x)
+        projectTile<Role::GateUp>(w, rows, tile / guTiles * tileRows, tile % guTiles * tileWidth, scratch);
     asm volatile("fence.proxy.async.global;" ::: "memory");
     grid.sync();
     for (unsigned tile = blockIdx.x; tile < rowTiles * downTiles; tile += gridDim.x)
-        projectTile(w.down, w.scales, w.downWeightScales, w.output, nullptr,
-            rows, G::hidden, G::intermediate, tile / downTiles * G::tileRows,
-            tile % downTiles * tileWidth, scratch);
+        projectTile<Role::Down>(w, rows, tile / downTiles * tileRows, tile % downTiles * tileWidth, scratch);
     grid.sync();
 }
 }

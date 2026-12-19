@@ -231,7 +231,26 @@ namespace llaminar2::deepseek4
         return member == CountedRoutedPost::HopperGroupedBF16;
     }
     inline constexpr unsigned kGroupedBF16PostThreads = 384;
-    inline constexpr unsigned kGroupedBF16PostDynamicBytes = 122880;
+    inline constexpr unsigned kGroupedBF16PostDynamicBytes = 200704; // three row images for the shared expert
+
+    /** @brief Bound the resident grid by guaranteed work before the router has selected any experts.
+     * Each live H4096 row supplies 1024 four-column lanes in the interior HC write or terminal
+     * FP32 fold. Even a single row requires a full set of N256 shared Down tiles. All other
+     * phases stride over their live tasks, including the as-yet-unknown expert directory.
+     */
+    [[nodiscard]]
+#if defined(__CUDACC__)
+    __host__ __device__
+#endif
+    constexpr unsigned groupedPostLiveBlocks(unsigned rows, unsigned resident) noexcept
+    {
+        constexpr unsigned hidden = 4096, columnsPerCTA = 4 * kGroupedBF16PostThreads;
+        constexpr unsigned downTiles = hidden / 256;
+        if (!rows) return 0;
+        const auto quads = (std::uint64_t{rows} * hidden + columnsPerCTA - 1) / columnsPerCTA;
+        const auto useful = quads < downTiles ? downTiles : quads;
+        return useful < resident ? static_cast<unsigned>(useful) : resident;
+    }
 
     constexpr CountedRoutedPost deepSeekV4CountedRoutedPost(const DeepSeekV4PrefillFacts &f)
     {
@@ -409,7 +428,11 @@ namespace llaminar2::deepseek4
             switch (member)
             {
             case CountedRoutedPost::HopperGroupedBF16:
-                values.push_back("counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1");
+                // Admission selects this entire arithmetic cohort together. The original
+                // grouped-v1 used BF16 routed operands and FP32 residuals and reductions;
+                // its archived states are incompatible even at identical bucket sizes.
+                values.push_back("counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-"
+                                 "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-v2");
                 break;
             case CountedRoutedPost::HopperInlineExactQ8:
                 values.push_back("counted-hopper-tp-exact-q8-k32-routed-v1");

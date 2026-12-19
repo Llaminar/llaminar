@@ -35,6 +35,7 @@
  * python/reference/deepseek4.py (QAT on by default).
  */
 #pragma once
+#include "DeepSeekV4ShortlistStripe.cuh"
 
 #include "DeepSeekV4KVFormat.h"
 
@@ -270,7 +271,9 @@ struct IndexerTopKArgs
     const std::uint8_t *pool = nullptr;      ///< [poolRows, entryBytes] packed indexer keys.
     float *scores = nullptr;                 ///< [scoreRows, poolRows] GPU scratch; on CPU an optional
                                              ///< publication (requires scoreRows >= live rows).
-    std::int32_t *selected = nullptr;        ///< [rows, topK] selected block ids or -1.
+    std::int32_t *selected = nullptr;        ///< Compact send and local suffix for striped CSA.
+    unsigned stripeDegree = 0, stripeRank = 0;
+    std::int32_t *wireRows = nullptr;
 };
 
 /** @brief Threads per GPU indexer-score CTA; each thread scores one pool block per sweep. */
@@ -441,6 +444,8 @@ struct SparseAttentionArgs
      */
     const std::int32_t *tokens = nullptr;
     ImageSentinelIds imageIds;
+    unsigned stripeDegree = 0;
+    const std::int32_t *rankMajor = nullptr;
 };
 
 /**

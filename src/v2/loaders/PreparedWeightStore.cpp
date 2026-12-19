@@ -1,4 +1,5 @@
 #include "PreparedWeightStore.h"
+#include "kernels/deepseek4/DeepSeekV4QueryFP8Planes.h"
 #include "tensors/PreparedCPUWeightTensor.h"
 #include "execution/moe/ExpertShardSourceSelection.h"
 #include "loaders/PreparedWeightIdentityContract.h"
@@ -328,8 +329,18 @@ namespace llaminar2
         DeviceId device,
         std::shared_ptr<llaminar::v2::kernels::KernelFactory::PreparedGemmHandle> handle,
         std::optional<PhysicalMemoryOwner> memory_owner,
-        std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8)
+        std::shared_ptr<const deepseek4::SharedFP8PreparedOwner> sharedFP8,
+        std::shared_ptr<const deepseek4::QueryFP8PreparedOwner> queryFP8)
     {
+        if (queryFP8)
+        {
+            const auto role = deepseek4::QueryFP8Identity::parse(binding.identity.canonical_name);
+            if (!role || role->layer != binding.identity.layer || sharedFP8 || !device.is_cuda() || !memory_owner ||
+                !binding.immutable || !binding.tensor || binding.tensor->native_type() != TensorType::BF16 ||
+                !handle || !handle->prepared_weights || !handle->prepared_weights->kernel)
+                throw std::invalid_argument("Prepared query requires the original immutable CUDA BF16 GEMM");
+            queryFP8->requireBinding(*role, device.ordinal, binding.tensor->rows(), binding.tensor->cols());
+        }
         if (memory_owner && !isPersistentWeightOwner(*memory_owner))
             throw std::invalid_argument("Registered prepared GEMM requires an explicit persistent owner");
         if (sharedFP8 && (!device.is_cuda() || !memory_owner || !binding.immutable ||
@@ -353,7 +364,7 @@ namespace llaminar2
             stored.tensor->publishPreparedDeviceState();
 
         std::lock_guard<std::mutex> lock(mutex_);
-        publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), memory_owner, std::move(sharedFP8)});
+        publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), memory_owner, std::move(sharedFP8), std::move(queryFP8)});
         WeightLifecycleTrace::record(
             WeightLifecycleEventType::RegisterPrepared,
             binding.identity.canonical_name,
@@ -495,7 +506,8 @@ namespace llaminar2
             auto handle = selected->owned_handle;
             const auto owner = selected->memory_owner;
             auto sharedFP8 = selected->sharedFP8;
-            publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), owner, std::move(sharedFP8)});
+            auto queryFP8 = selected->queryFP8;
+            publishGemmEntry(keyFor(ref), Entry{std::move(stored), ref, std::move(handle), owner, std::move(sharedFP8), std::move(queryFP8)});
             return true;
         }
 
@@ -684,6 +696,15 @@ namespace llaminar2
         const auto found = entries_.find(keyFor(ref));
         if (found == entries_.end() || !samePreparedRef(found->second.ref, ref)) return {};
         return found->second.sharedFP8;
+    }
+
+    std::shared_ptr<const deepseek4::QueryFP8PreparedOwner>
+    PreparedWeightStore::queryFP8Lifetime(const PreparedWeightRef &ref) const
+    {
+        std::lock_guard lock(mutex_);
+        const auto found = entries_.find(keyFor(ref));
+        if (found == entries_.end() || !samePreparedRef(found->second.ref, ref)) return {};
+        return found->second.queryFP8;
     }
 
     std::shared_ptr<ITensorGemm> PreparedWeightStore::gemmKernelLifetime(const PreparedWeightRef& ref) const

@@ -9,7 +9,10 @@
  * outermost, then rows, then the row payload (FP32 elements or packed words).
  */
 #include "DeepSeekV4BufferLayout.h"
+#include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "DeepSeekV4Config.h"
+#include "execution/moe/MoEIntermediateShardStaticGraphAdmission.h"
+#include "memory/BufferArena.h"
 #include "DeepSeekV4TensorParallelGeometry.h"
 #include "DeepSeekV4ImagePreprocess.h"
 #include "../GraphTypes.h"
@@ -327,6 +330,45 @@ std::size_t deepSeekV4PersistentPoolBytes(const DeepSeekV4MemoryGeometry &g, int
     for (const auto &[key, value] : deepSeekV4Formulas(g, 1, contextTokens, g.heads, g.o_groups))
         if (key == "dsv4_comp_pool_words" || key == "dsv4_idx_pool_words") bytes = sum(bytes, product(value, 4));
     return bytes;
+}
+
+RoutedProjectionWorkspaceOwnership graphProjectionOwnership(const GraphConfig &config)
+{
+    const bool native = config.deepseek_v4 && config.default_device.is_cuda() &&
+        config.moe.routed_compute_policy == RoutedExpertComputePolicy::TensorSharded &&
+        config.tp_ctx && config.tp_ctx->isLocal() && config.tp_ctx->degree() > 1;
+    const auto path = selectGPUIntermediateShardGraphPath(config.moe.routed_expert_plan.get(),
+        config.default_device, native, bool(config.deepseek_v4), retainsMTPGraphCapacity(config.mtp));
+    const auto owner = routedProjectionWorkspaceOwnership(path);
+    if (owner == RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard &&
+        (config.attention_state_owner != AttentionStateOwner::ModelBanks || config.isHybridQ16() ||
+         !config.dense_tp_enabled || config.moe.shared_expert_gate))
+        throw std::invalid_argument("DeepSeek-V4 resident roots require the native HC trunk and ungated shared fold");
+    return owner;
+}
+
+void bindDeepSeekV4ResidentRoots(GraphSchema &schema, RoutedProjectionWorkspaceOwnership ownership)
+{
+    if (ownership == RoutedProjectionWorkspaceOwnership::IncludesGenericProjections) return;
+    if (ownership != RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard)
+        throw std::invalid_argument("DeepSeek-V4 unknown resident root policy");
+    // Reject a foreign inherited schema before mutation. The canonical route
+    // role is present in the generic F-shard schema but never leaves the
+    // resident post program. Its actual scratch is already in the MoE BOM.
+    const auto count = [&](BufferId id) {
+        return std::ranges::count_if(schema.layer_buffers, [id](const auto &spec) {
+            return BufferArena::bufferNameToId(spec.name) == id;
+        });
+    };
+    for (auto id : residentRetiredRoots)
+        if (count(id) != 1) throw std::invalid_argument("DeepSeek-V4 missing or duplicate inherited arena role");
+    for (auto id : {BufferId::MOE_COMBINED_OUTPUT, BufferId::MOE_SHARED_EXPERT_OUTPUT,
+                    BufferId::MOE_GATE_SCRATCH, BufferId::MOE_UP_SCRATCH})
+        if (count(id) != 1) throw std::invalid_argument("DeepSeek-V4 missing or duplicate resident FFN root");
+    std::erase_if(schema.layer_buffers, [](const auto &spec) {
+        const auto id = BufferArena::bufferNameToId(spec.name);
+        return std::ranges::find(residentRetiredRoots, id) != residentRetiredRoots.end();
+    });
 }
 
 void applyDeepSeekV4BufferLayout(GraphSchema &schema, DeepSeekV4PromptImageLayout images,

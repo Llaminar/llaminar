@@ -10,6 +10,8 @@
 
 #include "kernels/deepseek4/DeepSeekV4Math.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
+#include <cstddef>
+#include <type_traits>
 
 namespace llaminar2::deepseek4::cuda::counted_index_query
 {
@@ -49,15 +51,16 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
     }
 
     /** @brief Finish one complete head; width specialization keeps every plane in registers. */
-    template<unsigned Width>
-    __device__ __forceinline__ void publishHead(const HeadNormRopeArgs &a, unsigned task, IndexerArithmetic mode)
+    template<unsigned Width, class Direct = std::nullptr_t>
+    __device__ __forceinline__ void publishHead(const HeadNormRopeArgs &a, unsigned task, IndexerArithmetic mode,
+        const float *parked = nullptr, Direct direct = nullptr)
     {
         constexpr unsigned planes = Width / kWarp;
         const unsigned lane = threadIdx.x % kWarp;
         float *const vec = a.data + static_cast<std::size_t>(task) * Width;
         float value[planes];
 #pragma unroll
-        for (unsigned p = 0; p < planes; ++p) value[p] = vec[p * kWarp + lane];
+        for (unsigned p = 0; p < planes; ++p) value[p] = (parked ? parked : vec)[p * kWarp + lane]; // parked tile
 
         if (a.rope.ropeDim > 0)
         {
@@ -116,6 +119,15 @@ namespace llaminar2::deepseek4::cuda::counted_index_query
             }
         }
         const float hScale = qat::hadamardScale(Width);
+        if constexpr (!std::is_same_v<Direct, std::nullptr_t>)
+        {
+            // the caller converts the finished head (the direct-query values) to the scorer's operand image.
+            float finished[planes];
+#pragma unroll
+            for (unsigned p = 0; p < planes; ++p) finished[p] = qat::mulRn(value[p], hScale);
+            direct(finished);
+        }
+        else
 #pragma unroll
         for (unsigned p = 0; p < planes; ++p)
         {

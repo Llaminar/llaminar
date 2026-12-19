@@ -21,6 +21,7 @@
 #include "execution/moe/MoEIntermediateShardArenaGeometry.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 #include "models/qwen35moe/Qwen35MoESchema.h"
 #include "models/qwen/Qwen2Schema.h"
 #include "config/GDNHeadAssignment.h"
@@ -356,6 +357,7 @@ GraphArenaStorageLayout ActivationMemoryEstimator::declareSchemaStorage(
             deepSeekV4PromptImageLayout(profile.deepseek_v4->image_bank_rows != 0, geometry.total_shards,
                 promptEmbeddingPublication(geometry)),
             coreAttentionActivationLayout(AttentionStateOwner::ModelBanks, device));
+        bindDeepSeekV4ResidentRoots(schema, geometry.routed_projection_workspace);
         if (geometry.total_shards > 1)
         {
             const auto &assignment = geometry.shared_tp_assignment;

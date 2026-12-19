@@ -1541,7 +1541,8 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticIdentity)
     exact.routed_arithmetic = CountedRoutedArithmetic::ExactQ8;
     const auto ampere = cudaFact(8, 6, DSV4Boundary::LocalIntermediateShard, DSV4Row::CountedMainPrefill);
     const std::array tp{hopper, hopper}, exactTP{exact, exact}, mixed{hopper, ampere}, reverse{ampere, hopper};
-    constexpr std::string_view active = "counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1";
+    constexpr std::string_view active = "counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-"
+                                        "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-v2";
     constexpr std::string_view original = "original-routed-prefill-v1";
     constexpr std::string_view fieldName = "deepseek4_prefill_routed_arithmetic";
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
@@ -1568,6 +1569,10 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticIdentity)
     };
     EXPECT_NE(key(withGrouped), key(withExact));
     EXPECT_NE(key(withGrouped), key(missing));
+    PrefixFingerprintMaterial previous;
+    previous.runtime.push_back({std::string(fieldName), "counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1"});
+    EXPECT_NE(key(withGrouped), key(previous));
+    EXPECT_EQ(key(withExact), key(missing));
 #endif
     // A roster with no active counted Hopper group emits no routed field.
     const std::array absent{ampere, cudaFact(9, 1, hopper.boundary, hopper.row_authority),
@@ -1591,7 +1596,8 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillRoutedArithmeticGraphSideEmi
     auto grouped = hopper;
     grouped.routed_arithmetic = CountedRoutedArithmetic::GroupedBF16;
     const std::array tp{grouped, grouped};
-    constexpr std::string_view active = "counted-hopper-tp-mxfp4-grouped-bf16-wgmma-ordered-f32-v1";
+    constexpr std::string_view active = "counted-hopper-tp-q-e4m3-k128-sparse-bf16-hc-bf16-mxfp4-e4m3-down-bf16-"
+                                        "ordered-f32-fused-wo-interior-ffn-native-bf16-sum-terminal-fp32-v2";
     constexpr std::string_view fieldName = "deepseek4_prefill_routed_arithmetic";
     std::vector<PrefixFingerprintField> fields;
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
@@ -1654,10 +1660,11 @@ TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillArithmeticDoesNotTouchOtherF
 TEST(Test__PrefixCacheFingerprint, DeepSeekV4PrefillGroupedModelRequiresEveryRole)
 {
     using M = DeepSeekV4MemoryGeometry;
-    constexpr M flash{.hidden = 4096, .hc = 4, .index_heads = 64, .index_head_dim = 128,
-        .index_topk = 512, .experts = 256, .experts_used = 6, .csa_layers = 21};
+    constexpr M flash{.hidden = 4096, .hc = 4, .head_dim = 512, .q_rank = 1024, .index_heads = 64,
+        .index_head_dim = 128, .index_topk = 512, .experts = 256, .experts_used = 6, .csa_layers = 21, .rope_dim = 64};
     EXPECT_TRUE(deepseek4::groupedRoutedModelGeometry(flash));
-    for (auto member : {&M::hidden, &M::hc, &M::index_heads, &M::index_head_dim, &M::index_topk,
+    for (auto member : {&M::hidden, &M::hc, &M::head_dim, &M::q_rank, &M::rope_dim,
+                        &M::index_heads, &M::index_head_dim, &M::index_topk,
                         &M::experts, &M::experts_used})
     {
         auto incompatible = flash;

@@ -25,6 +25,7 @@
 #include "Qwen35MoEGraphInternal.h"
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4RouterDeclaration.h"
+#include "models/deepseek4/DeepSeekV4ResidentRoots.h"
 
 namespace llaminar2
 {
@@ -2768,15 +2769,17 @@ namespace llaminar2
         local.hidden = {buffers.normalized, buffers.idFor(BufferId::NORMALIZED)};
         local.routing_indices = {indices, buffers.idFor(BufferId::MOE_EXPERT_INDICES)};
         local.routing_weights = {weights, buffers.idFor(BufferId::MOE_EXPERT_WEIGHTS)};
-        local.route_partials = {buffers.get(buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)),
-            buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)};
+        const auto projection = graphProjectionOwnership(config_);
+        if (projection == RoutedProjectionWorkspaceOwnership::IncludesGenericProjections)
+            local.route_partials = {buffers.get(buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)),
+                buffers.idFor(BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS)};
         local.output = {buffers.get(buffers.idFor(BufferId::MOE_COMBINED_OUTPUT)), buffers.idFor(BufferId::MOE_COMBINED_OUTPUT)};
         // DeepSeek has a shared SwiGLU FFN, but no additional learned sigmoid.
         if (config_.deepseek_v4 && !config_.moe.shared_expert_gate)
             local.ungated_shared_fold = MoEIntermediateShardUngatedSharedFold{
                 {buffers.get(buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT)), buffers.idFor(BufferId::MOE_SHARED_EXPERT_OUTPUT)},
                 {buffers.attn_proj, buffers.idFor(BufferId::ATTN_PROJ)}};
-        const auto routed = appendMoEIntermediateShardPipeline(graph, local, source);
+        const auto routed = appendMoEIntermediateShardPipeline(graph, local, source, projection);
         // Descriptor export has finished. No executable graph retains this
         // initial reader: the invocation acquires the device epoch itself.
         initial = {};

@@ -15,6 +15,16 @@ if (mode == PackedPostReplay::JoinedGrid)
     const auto fp32 = [](const float *w, float *out, int columns, int reduction) {
         return backend::DecodeProjectionOutput{F{F::Encoding::FP32,w,columns,reduction},out,columns};
     };
+    // Although the arithmetic nodes are replaced, admission still requires a
+    // real CSA producer and the very same query slot on the score edge.
+    constexpr int indexWidth = indexHeads * indexDim, compactWidth = 2 * indexDim;
+    DeviceBuffer<float> indexQuery(capacity * indexWidth), indexWeights(capacity * indexHeads),
+        queryMatrix(16 * indexWidth), weightsMatrix(width * indexHeads),
+        compactMatrices(4 * width * compactWidth), compactOutputs(4 * capacity * compactWidth);
+    const auto compactProjection = [&](int role) {
+        return fp32(compactMatrices.data + role * width * compactWidth,
+                    compactOutputs.data + role * capacity * compactWidth, compactWidth, width);
+    };
     const backend::DecodeIngressBinding ingressBinding{
         .mixes=fp32(mixWeight.data,ingressMix.data,mixWidth,hc*width),
         .read={.extent=extent,.hc=hc,.hidden=width,.trunk=layerTrunk.data,.mixes=ingressMix.data,
@@ -26,13 +36,19 @@ if (mode == PackedPostReplay::JoinedGrid)
         .queryFinish={extent,1,rawFormat.headDim,true,1e-6f,nullptr,rope,false,ActivationQuant::None,rawPositions.data,qB.data},
         .rawKV=fp32(kvWeight.data,rawKV.data,rawFormat.headDim,width),
         .rawFinish={extent,1,rawFormat.headDim,true,1e-6f,rawGain.data,rope,false,
-            ActivationQuant::FP8NopeBF16Rope,rawPositions.data,rawKV.data}};
+            ActivationQuant::FP8NopeBF16Rope,rawPositions.data,rawKV.data},
+        .compressor=backend::DecodeCompressorInputs{compactProjection(0),compactProjection(1)},
+        .indexer=backend::DecodeIndexerInputs{
+            .compressor={compactProjection(2),compactProjection(3)},
+            .weights=fp32(weightsMatrix.data,indexWeights.data,indexHeads,width),
+            .query=fp32(queryMatrix.data,indexQuery.data,indexWidth,16),
+            .queryFinish={extent,indexHeads,indexDim,false,1e-6f,nullptr,rope,false,
+                ActivationQuant::HadamardFP4,rawPositions.data,indexQuery.data}}};
     const auto ingress = backend::PrefillIngressProgram::prepare(device,{rows,ingressBinding},generation,reserve);
     const PackedIndexerKeyFormat keyFormat{indexDim};
     DeviceBuffer<std::uint8_t> indexPool(std::size_t(poolRows)*keyFormat.entryBytes()),
         sparsePool(std::size_t(poolRows)*rawFormat.entryBytes());
-    DeviceBuffer<float> indexQuery(std::size_t(capacity)*indexHeads*indexDim), indexWeights(capacity*indexHeads),
-        score(std::size_t(slabRows)*poolRows), sinks(1), attentionOut(capacity*rawFormat.headDim);
+    DeviceBuffer<float> score(std::size_t(slabRows)*poolRows), sinks(1), attentionOut(capacity*rawFormat.headDim);
     DeviceBuffer<std::int32_t> shortlist(capacity*shortlistK);
     const PrefillDecodedKVLayout decodedLayout(rawFormat.headDim,poolRows,window,capacity);
     DeviceBuffer<std::uint16_t> decoded(decodedLayout.bytes()/sizeof(std::uint16_t));
@@ -55,9 +71,18 @@ if (mode == PackedPostReplay::JoinedGrid)
     backend::DenseTPPrefillGridControl joined(device,rows,rawPositions.data,true);
     using Role=backend::DenseTPPrefillGridControl::Role;
     joined.bind(ingress,stream_,generation);
-    joined.bind(nativeAttention,stream_,generation);
     joined.bind(partial,stream_,generation);
     joined.bind(joinedPost,stream_,generation);
+    {
+        DeviceBuffer<float> foreignQuery(capacity * indexWidth);
+        auto disconnected = attentionBinding;
+        disconnected.indexer->query = foreignQuery.data;
+        const auto foreign = backend::NativeAttentionProgram::prepare(device,disconnected,generation,reserve);
+        joined.bind(foreign,stream_,generation);
+        EXPECT_THROW(joined.record(Role::Ingress,stream_,generation), std::invalid_argument);
+        joined.retire(Role::Attention);
+    }
+    joined.bind(nativeAttention,stream_,generation);
     llaminar2::CUDAGraphCapture joinedGraph(stream_,ordinal);
     ASSERT_TRUE(joinedGraph.beginCapture());
     for(auto role:{Role::Ingress,Role::Attention,Role::Projection,Role::Post}) joined.record(role,stream_,generation);

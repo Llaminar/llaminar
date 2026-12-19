@@ -13,6 +13,8 @@
 #include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PrimitiveStage.h"
+#include "../NativeAllGatherStage.h"
+#include "collective/ILocalTPContext.h"
 #include "DeepSeekV4PrefillDecodedKVWorkspace.h"
 #include "DeepSeekV4ResidentPostBufferContract.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -48,6 +50,7 @@ namespace
         const std::int32_t *positions;
         cuda::NativeAttentionPhase phase;
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGrid;
+        std::optional<NativeAttentionRegion::Stripe> stripe = {};
 
         /** @return Fixed decode only when the original position publication admits an exact row. */
         static AttentionAuthority from(const AttentionIngressRows &original)
@@ -109,6 +112,49 @@ namespace
         std::shared_ptr<const CapturedDeviceStorageLease> lease;
     };
 
+    /** Rank-local score node: the grid roster is jointly sealed with the sparse reader before capture.
+     * The same sizing node that enables this kernel writes the wire count (including an empty prefix).
+     * The count has its own arena role, retired before the MoE owner uses its route slots. */
+    class LocalStripeScore final : public IComputeStage, public ICUDANativeArrivalCaptureStage {
+    public:
+        LocalStripeScore(AttentionAuthority rows, const Primitive &indexer)
+            : IComputeStage(rows.device), rows_(rows), i_(std::get<Primitive::IndexerTopK>(indexer.getParams().operation)),
+              contract_(indexer.bufferContract()) {
+            contract_.addOutput(rows_.stripe->count.buffer,"INT32");
+        }
+        ComputeStageType type() const override { return ComputeStageType::DEEPSEEK_V4_INDEXER_TOPK; }
+        bool supportsBackend(ComputeBackendType b) const override { return b==ComputeBackendType::GPU_CUDA; }
+        bool supportsPaddedPrefillRealLengthContract() const override { return true; }
+        bool supportsLazyPrefillGraphCapturePreflight() const override { return true; }
+        bool isGraphCapturable() const override { return true; }
+        bool allowsZeroOutput() const override { return true; }
+        StageBufferContract bufferContract() const override { return contract_; }
+        StageDumpInfo buildDumpInfoImpl() const override { return {}; }
+        std::size_t cudaLiveArrivalSites() const noexcept override { return 1; }
+        std::uint64_t graphCaptureVariantSignature() const override {
+            auto h=rows_.denseGrid->captureSignature(cuda::DenseTPPrefillGridControl::Role::Attention);
+            auto mix=[&](std::uint64_t v){ h=(h^v)*1099511628211ull; };
+            mix(rows_.stripe->participant);mix(rows_.stripe->tp->degree());
+            mix(reinterpret_cast<std::uintptr_t>(rows_.stripe->tp));
+            for(const auto *t:{i_.query.tensor,i_.weights.tensor,i_.pool.tensor,i_.scores->tensor,i_.selected.tensor,rows_.stripe->count.tensor})
+                mix(reinterpret_cast<std::uintptr_t>(t));
+            return h;
+        }
+        bool execute(IDeviceContext *ctx) override {
+            checkAttention(ctx && ctx->deviceId()==device() && isGraphCaptureActive(),"Striped indexer outside exact CUDA graph");
+            const auto exec=gpuExecution();
+            for(auto *t:{i_.query.tensor,i_.weights.tensor,i_.pool.tensor}) exec.requirePreparedInput(t);
+            for(auto *t:{i_.scores->tensor,i_.selected.tensor,rows_.stripe->count.tensor}) exec.requirePreparedOutput(t);
+            rows_.denseGrid->recordStripe(exec.nativeStream());
+            for(auto *t:{i_.scores->tensor,i_.selected.tensor,rows_.stripe->count.tensor}) exec.publish(t);
+            return true;
+        }
+    private:
+        AttentionAuthority rows_;
+        Primitive::IndexerTopK i_;
+        StageBufferContract contract_;
+    };
+
     /** @brief Named original participant-local attention and state publication, distinct from pre/post compute. */
     class RetainedNativeAttention final : public IComputeStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
@@ -132,7 +178,8 @@ namespace
             // Only tokens/positions/count come from native publisher storage.
             // Tensor operands and their original coherence contracts stay in the arena.
             GraphArenaDependencyTracker external;
-            for (const auto *stage : {indexer, &attention, rows_.publishesRaw() ? &raw : nullptr})
+            if (rows_.stripe) contract_.addInput(indexer_->query.buffer);
+            for (const auto *stage : {rows_.stripe ? nullptr : indexer, &attention, rows_.publishesRaw() ? &raw : nullptr})
             {
                 if (!stage) continue;
                 const auto source = stage->bufferContract();
@@ -182,7 +229,7 @@ namespace
         {
             const auto phase = rows_.counted() ? CUDAArrivalPhase::CountedPrefill : CUDAArrivalPhase::FixedDecodePosition;
             const auto attention = indexer_ ? CUDAArrivalAttention::Selected : CUDAArrivalAttention::WindowOrExhaustive;
-            return nativeAttentionCUDAArrivalSites(phase, attention) - (rows_.counted() && !rows_.publishesRaw() ? 1u : 0u);
+            return nativeAttentionCUDAArrivalSites(phase, attention) - (rows_.stripe ? 1u : 0u) - (rows_.counted() && !rows_.publishesRaw() ? 1u : 0u);
         }
         /** @return Compact state, empty rows and all-fit score skips may lawfully preserve zero scratch. */
         bool allowsZeroOutput() const override { return true; }
@@ -255,6 +302,14 @@ namespace
                 binding.indexer = IndexerTopKArgs{e, i->heads, i->format, i->ratio, i->topK, i->poolRows, i->scoreRows,
                     rows_.positions, view<float>(i->query), view<float>(i->weights), i->weightScale, view<std::uint8_t>(i->pool),
                     view<float>(*i->scores), view<std::int32_t>(i->selected)};
+                if(const auto &s=rows_.stripe) {
+                    auto &idx=*binding.indexer;
+                    idx.stripeDegree=static_cast<unsigned>(s->tp->degree());
+                    idx.stripeRank=static_cast<unsigned>(s->participant);
+                    idx.wireRows=view<std::int32_t>(s->count);
+                    binding.attention.stripeDegree=idx.stripeDegree;
+                    binding.attention.rankMajor=view<std::int32_t>(i->query);
+                }
             }
             generation_ = workspace_->id();
             if (decoded_)
@@ -270,7 +325,12 @@ namespace
                 checkAttention(fused_->prepareGraphLaunch(ctx,stream), "DeepSeek-V4 fused Wo cold preparation failed");
                 binding.fusedWo = fused_->fusedCut(stream);
             }
-            if (rows_.denseGrid) binding.indexerArithmetic = rows_.denseGrid->indexerArithmetic();
+            if (rows_.denseGrid)
+            {
+                binding.indexerArithmetic = rows_.denseGrid->indexerArithmetic();
+                binding.queryImage = rows_.denseGrid->queryImage();
+                binding.sparseImage = rows_.denseGrid->sparseImage();
+            }
             // Fixed decode identity must survive the transition from declaration to
             // prepared executable; matching a retained plan happens before prepare.
             const auto fixedIdentity = rows_.counted() ? std::nullopt
@@ -297,7 +357,10 @@ namespace
                 exec.requirePreparedInput(tensor);
             if (attention_.pool) exec.requirePreparedInput(attention_.pool->tensor);
             exec.requirePreparedInput(const_cast<TensorBase *>(attention_.sinks.tensor));
-            if (indexer_)
+            if (rows_.stripe) {
+                exec.requirePreparedInput(indexer_->query.tensor);
+                exec.requirePreparedInput(indexer_->selected.tensor);
+            } else if (indexer_)
             {
                 exec.requirePreparedInput(indexer_->query.tensor);
                 exec.requirePreparedInput(indexer_->weights.tensor);
@@ -311,7 +374,7 @@ namespace
             if (fused_) for (auto *root : fused_->fusedOutputRoots()) exec.requirePreparedOutput(root);
             if (rows_.denseGrid) rows_.denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Attention, exec.nativeStream(), generation_);
             else program_->record(exec.nativeStream(), generation_);
-            if (indexer_)
+            if (indexer_ && !rows_.stripe)
             {
                 exec.publish(indexer_->scores->tensor);
                 exec.publish(indexer_->selected.tensor);
@@ -359,6 +422,7 @@ namespace
             if (const auto &i = indexer_)
             {
                 if (i->format.fp8()) mix(i->format.entryBytes());
+                if(const auto &s=rows_.stripe) { pointer(s->tp);mix(s->tp->degree());mix(s->participant);operand(s->count); }
                 mix(i->heads); mix(i->format.headDim); mix(i->ratio); mix(i->topK); mix(i->poolRows); mix(i->scoreRows); mix(i->admittedContext); fp(i->weightScale);
                 operand(i->query); operand(i->weights); operand(i->pool); operand(*i->scores); operand(i->selected);
             }
@@ -465,6 +529,7 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
     const AttentionProjectionFrontier *fusedWo)
 {
     auto rows = AttentionAuthority::from(original);
+    rows.stripe=region.stripe;
     if (rows.denseGrid)
     {
         checkAttention(rows.counted() && region.rawPublication == NativeAttentionRegion::RawPublication::WithinOutputProjection,
@@ -497,7 +562,7 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
         (!region.indexer || graph.hasDependency(region.sparse.name(), region.indexer->name())),
         "DeepSeek-V4 prefill attention must preserve shortlist, attention, then raw-ring ordering");
     std::vector<GraphNodeRef> members;
-    if (region.indexer) members.push_back(*region.indexer);
+    if (region.indexer && !rows.stripe) members.push_back(*region.indexer);
     members.push_back(region.sparse);
     if (rows.publishesRaw()) members.push_back(region.raw);
     std::unique_ptr<FusedWoProjectionOwner> fused;
@@ -518,6 +583,32 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
         members.insert(members.end(), {region.raw, fusedWo->grouped, fusedWo->projection});
     }
     auto replacement = std::make_unique<RetainedNativeAttention>(rows, sparse, raw, indexer, std::move(fused));
+    if(rows.stripe) {
+        checkAttention(indexer && fusedWo && rows.denseGrid && rows.stripe->tp,"Striped CSA missing graph role");
+        const auto &s=*rows.stripe;
+        const auto &i=std::get<Primitive::IndexerTopK>(indexer->getParams().operation);
+        const int degree=s.tp->degree(), capacity=rows.rows.physicalRows();
+        checkAttention(degree>=2 && s.participant>=0 && s.participant<degree && capacity>=8*degree &&
+            !i.query.byteOffset && !i.selected.byteOffset && !s.count.byteOffset && i.format.fp8() &&
+            i.topK==512 && i.ratio==4 && i.scoreRows>=8 && i.poolRows>512,
+            "Striped CSA requires complete Hopper score tiles and rank banks");
+        const auto name=region.indexer->name()+"_live_ids";
+        const std::size_t width=sizeof(std::int32_t)*i.topK;
+        // Scores have consumed the index operand image. Its dead arena bytes hold receive
+        // banks until the fused sparse reader retires; the next layer rewrites the image.
+        NativeAllGatherStage::Params a{};
+        a.device_id=rows.device; a.tp_ctx=s.tp; a.participant=s.participant; a.stage_name=name;
+        a.local_input=i.selected.tensor; a.input_buffer_id=i.selected.buffer;
+        a.rank_major_output=i.query.tensor; a.output_buffer_id=i.query.buffer;
+        a.bytes_per_participant=std::size_t(capacity/degree)*width;
+        a.arena_rows=NativeAllGatherStage::ArenaRows{s.count.tensor,s.count.buffer,0,capacity/degree,width};
+        auto gather=std::make_unique<NativeAllGatherStage>(std::move(a));
+        auto local=std::make_unique<LocalStripeScore>(rows,*indexer);
+        graph.replaceColdLocalStage(region.indexer->name(),std::move(local));
+        graph.addNode(name,std::move(gather),rows.device);
+        graph.addDependency(name,region.indexer->name());
+        graph.addDependency(region.sparse.name(),name);
+    }
     if (members.size() == 1u)
         graph.replaceColdLocalStage(region.sparse.name(), std::move(replacement));
     else

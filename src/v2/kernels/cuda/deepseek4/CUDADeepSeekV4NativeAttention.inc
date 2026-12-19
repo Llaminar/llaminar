@@ -8,7 +8,6 @@
  */
 #include "CUDADeepSeekV4NativeAttention.h"
 #include "CUDADeepSeekV4FusedWo.h"
-#include "kernels/deepseek4/DeepSeekV4FP8IndexerTiling.h"
 #include "kernels/deepseek4/DeepSeekV4IndexerArithmetic.h"
 #include "CUDADeepSeekV4CountedIndexer.cuh"
 #include "CUDADeepSeekV4FixedDecodeGrid.h"
@@ -26,7 +25,7 @@ namespace llaminar2::deepseek4::cuda
 {
 #ifdef LLAMINAR_CUDA_DSV4_HOPPER_SPLIT
 namespace indexer_fp8 {
-const void *shortlistEntry() noexcept;
+const void *shortlistEntry(IndexQueryImage);
 unsigned shortlistSharedBytes() noexcept;
 }
 #endif
@@ -85,8 +84,16 @@ namespace
     __device__ __forceinline__ unsigned countedScoreBlocks(const CompetitiveShortlist &s, unsigned start,
         unsigned rows, CountedIndexerPass pass, unsigned resident)
     {
+        if (s.indexer.stripeDegree) {
+            const auto &i=s.indexer;
+            const auto stripe=ShortlistStripe::make(i.stripeDegree,i.stripeRank,i.extent.rows,start,rows);
+            // Even when every key fits, or the chunk is empty, the controller explicitly
+            // publishes zero before the native collective. No vacuous scoring CTAs.
+            *i.wireRows=static_cast<int>(stripe.sent);
+            return min(resident,min(stripe.local,max(8u,pass.rows&~7u)));
+        }
         if (s.arithmetic != IndexerArithmetic::Exact)
-            return fp8IndexerGrid(pass.pitch, min(rows, pass.rows), resident);
+            return min(resident, min(rows, pass.rows)); // One radix owner per live pass row.
         if (!rows || !pass.pitch || pass.rows >= resident) return pass.blocks(resident);
         const auto bound = [&](unsigned base, unsigned count) {
             const auto span = OrderedVisibleTileSpan::atOrAfter(start + base, count, s.firstCompetitivePosition);
@@ -361,6 +368,8 @@ struct NativeAttentionProgram::Impl
     std::optional<FusedWo> fusedWo;
     std::uint64_t generation;
     NativeAttentionPhase phase;
+    IndexQueryImage queryImage = IndexQueryImage::FloatHeads;
+    SparseQueryImage sparseImage = SparseQueryImage::FloatHeads;
     NativeAttentionDecodeMode decodeMode = NativeAttentionDecodeMode::NotDecode;
     int admittedContext = 0;
 };
@@ -445,7 +454,15 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
     if (static_cast<std::uint64_t>(m) * groups > INT_MAX)
         throw std::invalid_argument("DeepSeek-V4 prefill attention exceeds native CTA extent");
     Impl p{.rows = {b.rows, a.positions, groups, static_cast<unsigned>(a.window)}, .attention = a,
-        .raw = raw, .generation = generation, .phase = b.phase};
+        .raw = raw, .generation = generation, .phase = b.phase, .queryImage = b.queryImage, .sparseImage = b.sparseImage};
+    const bool transposed = b.sparseImage == SparseQueryImage::TransposedBF16;
+    if (b.sparseImage != sparseQueryImage(transposed, b.fusedWo && a.ratio > 0 &&
+            b.phase == NativeAttentionPhase::CountedTensorParallelPrefill, a.heads, a.format.headDim, a.rope.ropeDim) ||
+        (!transposed && a.stripeDegree))
+        throw std::invalid_argument("DeepSeek-V4 sparse operand, head geometry and stripe ownership disagree");
+    validateIndexQueryImage(b.queryImage, b.indexer.has_value() &&
+        b.phase == NativeAttentionPhase::CountedTensorParallelPrefill &&
+        b.indexerArithmetic == IndexerArithmetic::HopperDirectQuery);
     const bool predecode = prefillDecodedKVSelected(device, b.phase, a.ratio);
     if (b.decoded.has_value() != predecode)
         throw std::invalid_argument("DeepSeek-V4 counted compressed TP sparse requires its original admitted decoded KV workspace");
@@ -494,7 +511,9 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
                 // Decoded KV and the split bank can share backing only across
                 // sparse retirement; neither may overlap the live Wo-a stripe.
                 f->stripeLayout.requireDisjoint(f->stripeActivation, d.operandImage, layout.bytes());
-                entry = split_output::prepareFusedWoEntry();
+                entry = split_output::prepareFusedWoEntry(transposed ? split_output::FusedWoMember::Transposed
+                                                                       : split_output::FusedWoMember::Decoded);
+                if (transposed) p.rows.groups = 1u; // All heads of each live query share a single CTA.
                 shared = split_output::kFusedWoDynamicShared;
 #else
                 throw std::invalid_argument("DeepSeek-V4 fused Wo kernel is absent from the compiled member");
@@ -521,7 +540,7 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
 #if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT) && defined(LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16)
             const auto &f = *b.fusedWo;
             const auto &out = f.projection;
-            p.countedSparse.emplace(Native::prepare(device, split_output::prepareFusedWoEntry(true), backend::kThreads,
+            p.countedSparse.emplace(Native::prepare(device, split_output::prepareFusedWoEntry(split_output::FusedWoMember::Window), backend::kThreads,
                 split_output::kFusedWoDynamicShared, generation, NativeResidentLaunchPolicy::Cooperative, reserve));
             p.rows.windowResident = p.countedSparse->maximumGrid();
             p.fusedWo.emplace(Impl::FusedWo{{a,{.window={}},out,f.stripeLayout,f.stripeActivation,p.rows.windowResident},
@@ -579,7 +598,7 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             if (p.indexed->arithmetic != IndexerArithmetic::Exact) {
                 if (i.heads != 64 || i.format.headDim != 128 || i.topK != 512)
                     throw std::invalid_argument("FP8 indexer measurement requires SM90 and 64x128 heads with top-512");
-                entry = indexer_fp8::shortlistEntry();
+                entry = indexer_fp8::shortlistEntry(b.queryImage);
             }
 #endif
             cudaFuncAttributes attr{};

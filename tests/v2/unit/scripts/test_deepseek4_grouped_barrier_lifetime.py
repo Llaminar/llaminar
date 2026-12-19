@@ -1,4 +1,4 @@
-"""Guard the persistent BF16 ticket's shared mbarrier lifetime (PTX ISA 9.0 §9.7.13.15)."""
+"""Guard the grouped post ticket's shared mbarrier lifetime (PTX ISA 9.0 §9.7.13.15)."""
 from pathlib import Path
 import re
 import unittest
@@ -13,26 +13,48 @@ def compact(source):
 
 
 class GroupedBarrierLifetime(unittest.TestCase):
+    def setUp(self):
+        self.source = compact(TILE.read_text(encoding='utf-8'))
+        self.loop, self.project = self.source.split('voidrunStages(Bank&bank,', 1)[1].split('voidproject(Bank&bank,', 1)
+
+    def ordered(self, text, *steps):
+        pos = 0
+        for step in steps:
+            index = text.find(step, pos)
+            self.assertNotEqual(index, -1, f'missing or out of order: {step}')
+            pos = index + len(step)
+
     def test_retire_both_slots_between_cta_joins(self):
-        source = compact(TILE.read_text(encoding='utf-8'))
         self.assertIn('voidbarrierInvalidate(std::uint64_t&barrier){asmvolatile('
-                      '"mbarrier.inval.shared::cta.b64[%0];"', source)
-        project = source.split('voidproject(Bank&bank,', 1)[1]
-        # A CTA rendezvous alone does not end a barrier's lifetime. Even an
-        # initialized but unused slot must be retired before the next ticket.
-        self.assertIn('barrierInit(bank.ready[slot],1);barrierInit(bank.release[slot],active);', project)
-        self.assertRegex(project, r'consume<GateUp>\([^;]+;__syncthreads\(\);'
-                         r'if\(threadIdx.x==0u?\)\{(?:#pragmaunroll)?'
-                         r'for\(unsignedslot=0u?;slot<2u?;\+\+slot\)\{'
-                         r'barrierInvalidate\(bank.ready\[slot\]\);'
-                         r'barrierInvalidate\(bank.release\[slot\]\);\}\}'
-                         r'__syncthreads\(\);\}')
+                      '"mbarrier.inval.shared::cta.b64[%0];"', self.source)
+        # Every warpgroup, including the decode-only groups, must join before
+        # the elected lane invalidates both pairs, even for one-panel tickets.
+        self.assertTrue(self.loop.endswith('__syncthreads();}template<boolGateUp>__device____forceinline__'))
+        for field in ('arrived', 'packedArrived'):
+            with self.subTest(field=field):
+                self.assertEqual(self.project.count(f'barrierInvalidate(bank.{field}['), 2)
+                self.ordered(self.project, f'barrierInit(bank.{field}[0],', f'barrierInit(bank.{field}[1],',
+                             'fence.mbarrier_init.release.cluster;', '__syncthreads();',
+                             'if(consumer)runStages<GateUp,true>', 'elserunStages<GateUp,false>',
+                             'if(threadIdx.x==0u){' + f'barrierInvalidate(bank.{field}[0]);'
+                             f'barrierInvalidate(bank.{field}[1]);' + '}__syncthreads();')
 
     def test_release_wait_before_slot_reuse(self):
-        source = compact(TILE.read_text(encoding='utf-8'))
-        producer = source.split('voidproduce(Bank&bank,', 1)[1].split('voidconsume(', 1)[0]
-        # Only nonterminal reuse requires a successful prior release wait.
-        self.assertIn('if(k>=2)barrierWait(bank.release[slot],((k>>1)&1u)^1u);', producer)
+        # There is no independent producer warp. All decoders must have read
+        # packed(k), and all consumers retired WGMMA(k-1), at the same CTA join.
+        # Only then can A(k+1) and packed(k+2) write the retired slots.
+        self.ordered(self.loop,
+                     'barrierWait(bank.packedArrived[k&1],static_cast<unsigned>(k>>1)&1u);',
+                     'decodeStage(s);', 'ifconstexpr(Consumer){if(k)retireFour(acc);}',
+                     'if(threadIdx.x==0u)barrierWait(bank.arrived[k&1],static_cast<unsigned>(k>>1)&1u);',
+                     'fence.proxy.async.shared::cta;', '__syncthreads();',
+                     'ifconstexpr(Consumer)commitFour(mma,thr,acc,s,panel);',
+                     'issueActivations(bank,p,k+1,stages,active);',
+                     'prefetchPacked<GateUp>(bank,p,k+2,stages);',
+                     'ifconstexpr(Consumer)retireFour(acc);', '__syncthreads();', 'parkFragment(')
+        self.assertIn('warpgroup_wait<0>();warpgroup_fence_operand(acc);', self.source)
+        self.assertEqual(self.loop.count('prefetchPacked<'), 1)
+        self.assertEqual(self.loop.count('issueActivations('), 1)
 
 
 if __name__ == '__main__':

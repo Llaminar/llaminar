@@ -50,40 +50,4 @@ __device__ __forceinline__ void stageSelectorKey(const std::uint8_t *packed,
     if(!part) scales[row]=scale;
 }
 
-using Dot = cute::SM90::GMMA::MMA_64x64x32_F32E4M3E4M3_SS_TN<>;
-template<std::size_t... I>
-__device__ __forceinline__ void issue(std::uint64_t a, std::uint64_t b, float (&v)[32],
-                                      bool accumulate, std::index_sequence<I...>) {
-    Dot::fma(a, b, v[I]..., accumulate ? cute::SM90::GMMA::ScaleOut::One : cute::SM90::GMMA::ScaleOut::Zero);
-}
-// All 128 lanes participate. Each lane publishes at most two key scores.
-__device__ __forceinline__ void scoreTile(const std::uint8_t *keys, const std::uint8_t *query,
-    const float *keyScale, const float *weight, unsigned lane, unsigned live, float *scores) {
-    float v[32]{};
-    asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
-    #pragma unroll
-    for (unsigned k = 0; k < 128; k += 32)
-        issue(descriptor(keys + k), descriptor(query + k), v, k != 0, std::make_index_sequence<32>{});
-    asm volatile("wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;" ::: "memory");
-    const unsigned h = (lane & 3) * 2;
-    const unsigned key = (lane / 32) * 16 + (lane % 32) / 4;
-    float sum[4]{};
-    #pragma unroll
-    for (unsigned j = 0; j < 8; ++j) {
-        sum[0] += fmaxf(v[4*j],0.f)*weight[8*j+h];
-        sum[1] += fmaxf(v[4*j+1],0.f)*weight[8*j+h+1];
-        sum[2] += fmaxf(v[4*j+2],0.f)*weight[8*j+h];
-        sum[3] += fmaxf(v[4*j+3],0.f)*weight[8*j+h+1];
-    }
-    float lo = (sum[0]+sum[1])*keyScale[key], hi = (sum[2]+sum[3])*keyScale[key+8];
-    #pragma unroll
-    for (int mask = 1; mask <= 2; mask <<= 1) {
-        lo += __shfl_xor_sync(0xffffffffu,lo,mask);
-        hi += __shfl_xor_sync(0xffffffffu,hi,mask);
-    }
-    if (!h) {
-        if (key < live) scores[key] = lo;
-        if (key+8 < live) scores[key+8] = hi;
-    }
-}
-}
+} // namespace llaminar2::deepseek4::cuda::indexer_fp8

@@ -2198,9 +2198,12 @@ namespace llaminar2
             }
 
             PrefixBlockHandle device_hot_handle;
+            // earlier blocks of this harvest would be evicted by its own later blocks (LRU).
             const bool prepare_device_hot =
                 prefix_cache_->deviceHotCapacityEligible(
-                    total_block_bytes);
+                    total_block_bytes) &&
+                (!prefix_device_hot_backend_ ||
+                 static_cast<std::size_t>(complete_blocks - block) <= prefix_device_hot_backend_->slotCount());
             const PrefixDeviceHotLeaseResult hot_lease =
                 prepare_device_hot
                     ? prefix_cache_->prepareDeviceHotCopy(

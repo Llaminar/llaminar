@@ -29,6 +29,8 @@ namespace llaminar2::deepseek4
         /// Ingress arithmetic selected by the graph owner from the admitted boundary family.
         PrefillQueryArithmetic queryArithmetic = PrefillQueryArithmetic::OriginalFP32;
         CountedRoutedArithmetic routedArithmetic = CountedRoutedArithmetic::ExactQ8;
+        /// this forward keeps its residual trunk as BF16; the terminal layer's attention write restores FP32.
+        bool bf16Trunk = false, terminalTrunk = false, bf16AttentionBlock = false;
         /** @brief Borrow only the prepared chunk count and original position bank, not a bucket guess. */
         [[nodiscard]] static std::optional<ExactPrefillIngressRows> from(const ForwardInput *forward,
             DeviceId device, const Qwen4ExpStageRows &stage, const std::int32_t *positions);
