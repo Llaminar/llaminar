@@ -578,11 +578,22 @@ void proveHostedReset(DeviceId device,bool foreignCurrentDevice=false)
             // Real capture, capacity-poisoned IDs and exact live outputs. No
             // terminal copy is needed between launch/publication and reset;
             // the reset must inherit the actual forward producer itself.
+            const auto selectForeignDevice=[&] {
+                if(!foreignCurrentDevice)return;
+                const int foreign=device.ordinal==0 ? 1 : 0;
+                require(foreign!=device.ordinal && backend->setDevice(foreign),
+                    "Hosted foreign-device fixture could not select its real foreign current device");
+            };
             const auto launch=[&](int rows,bool decode,bool bad=false) {
                 std::vector<std::int64_t> requested(idCapacity,-1);
                 for(std::size_t i=0;i<static_cast<std::size_t>(rows)*16;++i)requested[i]=static_cast<std::int64_t>(i%37);
                 if(bad)requested.front()=37;
                 storage.upload(ids,requested);storage.upload(live,std::vector{rows});storage.upload(output,poison);
+                // Exercise retained-storage admission (kernels_->admit) when the
+                // caller thread's active device differs from this participant's
+                // GPU (e.g. PipelineDeviceGeneration::admitOriginalFollower on a
+                // full prefix-cache hit where prefill skipped the head stage).
+                selectForeignDevice();
                 require(decode?Peer::prepareDecode(runner,storage.stream,device):Peer::prepare(runner,storage.stream,device,capacity),
                     "Hosted forward admission failed");
                 require(boundary->hasActiveInterval(),"Hosted prelude failed to arm its actual I/O interval");
@@ -590,12 +601,7 @@ void proveHostedReset(DeviceId device,bool foreignCurrentDevice=false)
                 require(Peer::publish(runner,storage.stream,device,decode?1:capacity,decode),"Hosted forward event publication failed");
             };
             const auto reset=[&] {
-                if(foreignCurrentDevice)
-                {
-                    const int foreign=device.ordinal==0 ? 1 : 0;
-                    require(foreign!=device.ordinal && backend->setDevice(foreign),
-                        "Hosted reset fixture could not select its real foreign current device");
-                }
+                selectForeignDevice();
                 // The exact admitted DGO stream/event/root owners stay intact.
                 // No worker hop, host count readback or additional fence repairs
                 // the current device before this actual public lifecycle call.
@@ -629,6 +635,7 @@ void proveHostedReset(DeviceId device,bool foreignCurrentDevice=false)
             EXPECT_EQ(HostedEvidence::total("intervals"),intervals);
             // New prefill + scalar history forward share exactly one interval.
             launch(0,false);launch(1,true);
+            selectForeignDevice();
             Peer::completeStorage(runner,*boundary,storage.stream);
             ASSERT_FALSE(boundary->hasActiveInterval());terminal=boundary->terminalObservation();
             EXPECT_EQ(terminal.generation,2u);EXPECT_EQ(terminal.counters.requests,2u);

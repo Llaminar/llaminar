@@ -55,8 +55,17 @@ jobs:
         with:
           pattern: master-stage-*
           path: ${{ runner.temp }}/llaminar-staged-images
+      - name: Generate OCI tags from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=sha,format=long
       - name: Verify and publish the matching Release pair
         shell: bash
+        env:
+          LLAMINAR_OCI_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
           exec python3 scripts/ci/run_image_gate.py \
@@ -250,15 +259,33 @@ jobs:
         continue-on-error: true
         shell: bash
         run: bash scripts/ci/transfer_arm64_ccache.sh restore
+      - name: Generate OCI labels from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.title=Llaminar
+            org.opencontainers.image.description=Llaminar LLM inference runtime
+            org.opencontainers.image.licenses=AGPL-3.0-only
       - name: Build and smoke-test the DGX Spark runtime image
         id: build-arm64
         shell: bash
         env:
           TOOLCHAIN_CONTEXT: ${{ steps.toolchain.outputs.neon-context }}
           REGISTRY_CACHE: ${{ steps.toolchain.outputs.neon-registry-cache }}
+          OCI_LABELS: ${{ steps.meta.outputs.labels }}
         run: |
           test "$(uname -m)" = aarch64
+          labels=()
+          while IFS= read -r label; do
+            # Skip empty metadata values so they never erase a Dockerfile default.
+            if [[ "$label" == org.opencontainers.image.?*=?* ]]; then
+              labels+=(--label "$label")
+            fi
+          done <<< "$OCI_LABELS"
           exec bash scripts/docker/build-runtime-image.sh --variant cuda --cpu-isa NEON \
+            "${labels[@]}" \
             --load --verify --tag llaminar-arm64-runtime:master \
             --build-context "${TOOLCHAIN_CONTEXT:?missing admitted NEON toolchain}" \
             --cache-from "type=registry,ref=${REGISTRY_CACHE:?missing master NEON cache reference}" \

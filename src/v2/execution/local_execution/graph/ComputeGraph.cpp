@@ -292,8 +292,20 @@ namespace llaminar2
                 // The exact set of allowed pre-service edges was checked
                 // above, including the optional coalesced completion fences.
                 const bool service_reader = hosted && name == hosted->service.front();
+                const bool same_participant_reader =
+                    reader && reader->stage &&
+                    reader->device == sink->device && reader->stage->device() == sink->device;
+                // In a heterogeneous ticket-segmented graph, a captured GPU region may
+                // absorb an inline early CPU ticket publisher whose outside consumers
+                // are manual host-boundary dispatch stages on DeviceId::cpu() within
+                // the same rank graph. Foreign GPU participants and non-manual readers
+                // remain strictly forbidden.
+                const bool heterogeneous_manual_host_reader =
+                    ticket_local && reader && reader->stage &&
+                    reader->device.is_cpu() && reader->stage->device().is_cpu() &&
+                    reader->stage->isManualGraphBoundary();
                 require(!touched(name) && reader && reader->stage &&
-                    (service_reader || (reader->device==sink->device && reader->stage->device()==sink->device)) &&
+                    (service_reader || same_participant_reader || heterogeneous_manual_host_reader) &&
                     !reader->completed && !reader->weights_cohered &&
                     (wave_local || !reader->graph_capture_wave) &&
                     (ticket_local || !reader->heterogeneous_ticket_unit_contract) &&

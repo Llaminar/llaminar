@@ -39,7 +39,7 @@
 namespace llaminar2::accuracy
 {
 /** @brief Existing supported public-runner execution surfaces; no serving selector. */
-enum class QFNObservationSurface { CPU, GPUCPUOverlay, CPUTailPipeline, HomogeneousLocalTP, GPUCPULocalTP, CPUExpertFollower, FixedNativePipeline, AutoGPUPipeline };
+enum class QFNObservationSurface { CPU, GPUCPUOverlay, CPUTailPipeline, HomogeneousLocalTP, GPUCPULocalTP, CPUExpertFollower, FixedNativePipeline, AutoGPUPipeline, HomogeneousLocalPP };
 
 /** @brief Reject invalid diagnostic input without device work or partial output. */
 inline void requireQFN(bool condition, const char *message)
@@ -120,6 +120,60 @@ inline bool qfnAutoGPUPipelineIntent(const OrchestrationConfig &config)
         config.execution_rank_selection || config.device_for_this_rank)
         return false;
     return true;
+}
+
+/**
+ * @brief Authenticate an explicit rank-local homogeneous GPU pipeline configuration.
+ *
+ * Accepts materialized single-rank pipelines (for example ``llaminar2 plan`` output
+ * for rank-local ``PP(4xMI50, 4xMI50)``) whose stage domains are all rank-local,
+ * strictly single-vendor GPU (all CUDA or all ROCm), disjoint in physical device
+ * ordinals, and cover all 48 QFN layers contiguously without CPU or overlay fallback.
+ */
+inline bool qfnHomogeneousLocalGPUPipelineIntent(const OrchestrationConfig &config)
+{
+    if (config.planning_mode != OrchestrationPlanningMode::Apply ||
+        config.mpi_procs != 1 || !config.hostfile.empty() ||
+        config.moe_routed_expert_plan || config.pp_stage_definitions.size() < 2 ||
+        config.domain_definitions.size() != config.pp_stage_definitions.size())
+        return false;
+    if (config.execution_rank_selection &&
+        (config.execution_rank_selection->size() != 1 ||
+         config.execution_rank_selection->discoveryRanks().front() != 0))
+        return false;
+    std::optional<DeviceType> backend;
+    std::set<std::string> seen_domains;
+    std::set<int> seen_ordinals;
+    int expected_first_layer = 0;
+    for (std::size_t idx = 0; idx < config.pp_stage_definitions.size(); ++idx)
+    {
+        const auto &stage = config.pp_stage_definitions[idx];
+        if (stage.stage_id != static_cast<int>(idx) ||
+            stage.first_layer != expected_first_layer ||
+            stage.last_layer < stage.first_layer ||
+            !seen_domains.insert(stage.domain_name).second)
+            return false;
+        expected_first_layer = stage.last_layer + 1;
+        const auto domain = std::find_if(config.domain_definitions.begin(), config.domain_definitions.end(),
+            [&](const auto &candidate) { return candidate.name == stage.domain_name; });
+        if (domain == config.domain_definitions.end() ||
+            (domain->scope != TPScope::AUTO && domain->scope != TPScope::RANK_LOCAL) ||
+            (domain->owner_rank && *domain->owner_rank != 0) ||
+            !domain->explicit_ranks.empty() || domain->devices.empty())
+            return false;
+        for (const auto &device : domain->devices)
+        {
+            if (device.device_type != DeviceType::CUDA && device.device_type != DeviceType::ROCm)
+                return false;
+            if (!backend)
+                backend = device.device_type;
+            else if (*backend != device.device_type)
+                return false;
+            if (device.device_ordinal < 0 || !seen_ordinals.insert(device.device_ordinal).second)
+                return false;
+        }
+    }
+    return backend.has_value() && expected_first_layer == 48;
 }
 
 /**
@@ -470,6 +524,27 @@ inline QFNObservationSurface qfnObservationSurface(const RankExecutionPlan &plan
                 "QFN fixed native pipeline requires actual original homogeneous local stage domains");
             return QFNObservationSurface::FixedNativePipeline;
         }
+        if (original_config && qfnHomogeneousLocalGPUPipelineIntent(*original_config))
+        {
+            requireQFN(!cpu && cuda != rocm &&
+                       plan.local_pp_devices.size() == original_config->pp_stage_definitions.size() &&
+                       (plan.local_pp_stage_tp_info.empty() ||
+                        plan.local_pp_stage_tp_info.size() == plan.local_pp_devices.size()),
+                       "QFN homogeneous local pipeline requires actual original homogeneous local GPU stage domains");
+            const auto backend = cuda ? DeviceType::CUDA : DeviceType::ROCm;
+            std::set<DeviceId> stage_devices;
+            for (std::size_t stage = 0; stage < plan.local_pp_stage_tp_info.size(); ++stage)
+            {
+                const auto &group = plan.local_pp_stage_tp_info[stage];
+                requireQFN(!group.devices.empty() && group.devices.front() == plan.local_pp_devices[stage],
+                           "QFN homogeneous local pipeline stage primary disagrees with stage roster");
+                for (const auto &member : group.devices)
+                    requireQFN(qfnAddressOwnedByRank(plan, member) && member.device_type == backend &&
+                               stage_devices.insert(member.toLocalDeviceId()).second,
+                               "QFN homogeneous local pipeline stage has foreign, mixed or duplicate GPU devices");
+            }
+            return QFNObservationSurface::HomogeneousLocalPP;
+        }
         requireQFN(cpu, "QFN observer GPU-only PP requires its original fixed native pipeline declaration");
         requireQFN(cuda && rocm && plan.local_pp_devices.size() == 3 &&
                    plan.local_pp_devices.back().device_type == DeviceType::CPU,
@@ -680,7 +755,8 @@ inline void qfnRequireGraphPathRecords(const std::vector<PerfStatRecord> &record
     }
     const bool homogeneous_gpu=surface == QFNObservationSurface::HomogeneousLocalTP ||
         surface == QFNObservationSurface::FixedNativePipeline ||
-        surface == QFNObservationSurface::AutoGPUPipeline;
+        surface == QFNObservationSurface::AutoGPUPipeline ||
+        surface == QFNObservationSurface::HomogeneousLocalPP;
     const auto topology = surface == QFNObservationSurface::CPU
         ? ProductionParityExecutionTopology::CPUOnly
         : homogeneous_gpu ? ProductionParityExecutionTopology::HomogeneousGPU
@@ -922,7 +998,8 @@ public:
             bool cpu = false;
             for (const auto &domain : config.domain_definitions)
                 for (const auto &device : domain.devices) cpu |= device.device_type == DeviceType::CPU;
-            requireQFN(cpu || isObservedFixedNativePipeline(config), "QFN observer GPU-only PP requires its original fixed native pipeline declaration");
+            requireQFN(cpu || isObservedFixedNativePipeline(config) || qfnHomogeneousLocalGPUPipelineIntent(config),
+                       "QFN observer GPU-only PP requires its original fixed native or homogeneous local pipeline declaration");
         }
         if (config.moe_routed_expert_plan)
             for (const auto &domain : config.moe_routed_expert_plan->domains)

@@ -300,6 +300,15 @@ jobs:
         env:
           CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
         run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
+      - name: Generate OCI labels from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.title=Llaminar test runner
+            org.opencontainers.image.description=Sealed Unit and ProductionTestPreflight runner
+            org.opencontainers.image.licenses=AGPL-3.0-only
       - name: Build and stage the sealed PR test-runner image
         id: stage-test-runner
         shell: bash
@@ -308,6 +317,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
           LLAMINAR_DOCKER_CCACHE_MAXSIZE: 8G
+          LLAMINAR_OCI_LABELS: ${{ steps.meta.outputs.labels }}
         run: |
           set -euo pipefail
           export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"
@@ -316,6 +326,14 @@ jobs:
             --cpu-isa "$CPU_ISA" \
             --image "ghcr.io/${GITHUB_REPOSITORY,,}:pr-${PR_NUMBER}" \
             --output "$RUNNER_TEMP/llaminar-pr-stage-$CPU_ISA"
+      - name: Diagnose runner disk before the BuildKit ccache export
+        if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          docker system df
+          docker buildx du --verbose | tail -5 || true
       - name: Export the BuildKit compiler cache mount
         id: export-ccache
         if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}

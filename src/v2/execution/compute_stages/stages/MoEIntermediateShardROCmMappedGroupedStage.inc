@@ -50,7 +50,7 @@ struct ROCmMappedGroupedVerifierHCFFNDeclaration
     Qwen4ExpPrimitiveStage::ResidualRead read;
 
     std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
-    std::optional<MoEOverlayActivationDispatchPackBatchStage::Params> dispatch_pack_batch;
+    std::optional<ROCmMappedAbsorbedDispatchLanes> dispatch_pack_batch;
     std::string terminal_name;
 };
 
@@ -124,6 +124,12 @@ public:
                    ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                    : CollectiveGraphCaptureAuthority::RuntimeBackend;
     }
+    StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+    {
+        return decl_.dispatch_pack_batch
+                   ? StageOwnedActivationPacketRole::Dispatch
+                   : StageOwnedActivationPacketRole::None;
+    }
     bool isGraphCapturable() const override { return program_.has_value(); }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
     bool supportsPaddedPrefillGraphCapturePreflight() const override { return true; }
@@ -131,7 +137,9 @@ public:
     bool supportsPaddedPrefillRealLengthContract() const override { return true; }
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
     {
-        return GraphLaunchPreparationPolicy::CaptureOnly;
+        return decl_.ticket_publish
+                   ? GraphLaunchPreparationPolicy::CaptureAndReplay
+                   : GraphLaunchPreparationPolicy::CaptureOnly;
     }
     CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
 
@@ -204,6 +212,14 @@ public:
             isGraphCaptureActive())
             throw std::logic_error("ROCmMappedRetainedGroupedVerifierHCFFNStage requires cold preparation on exact ROCm stream");
 
+        if (decl_.ticket_publish && decl_.ticket_publish->ticket_storage)
+        {
+            std::string publication_error;
+            if (!decl_.ticket_publish->ticket_storage->armCapturedPublication(&publication_error))
+                throw std::runtime_error(
+                    "ROCmMappedRetainedGroupedVerifierHCFFNStage failed to arm captured ticket publication: " +
+                    publication_error);
+        }
         if (program_)
         {
             validateStorage(stream);

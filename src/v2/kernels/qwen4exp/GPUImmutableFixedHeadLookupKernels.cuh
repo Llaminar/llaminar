@@ -15,6 +15,8 @@
 #include <cuda_fp16.h>
 #define QFN_HEAD_STREAM cudaStream_t
 #define QFN_HEAD_ERROR cudaGetLastError
+#define QFN_HEAD_GET_DEVICE cudaGetDevice
+#define QFN_HEAD_SET_DEVICE cudaSetDevice
 #define QFN_HEAD_SUCCESS cudaSuccess
 #define QFN_HEAD_ERROR_TEXT cudaGetErrorString
 #define QFN_HEAD_FACTORY createCUDAImmutableFixedHeadLookupKernels
@@ -25,6 +27,8 @@
 #include <hip/hip_fp16.h>
 #define QFN_HEAD_STREAM hipStream_t
 #define QFN_HEAD_ERROR hipGetLastError
+#define QFN_HEAD_GET_DEVICE hipGetDevice
+#define QFN_HEAD_SET_DEVICE hipSetDevice
 #define QFN_HEAD_SUCCESS hipSuccess
 #define QFN_HEAD_ERROR_TEXT hipGetErrorString
 #define QFN_HEAD_FACTORY createROCmImmutableFixedHeadLookupKernels
@@ -34,6 +38,7 @@
 #include "ImmutableFixedHeadLookupKernels.h"
 #include "../common/SamplingMath.h"
 #include <algorithm>
+#include <exception>
 #include <string>
 
 namespace llaminar2::qwen4exp
@@ -204,6 +209,34 @@ void check()
     if(status!=QFN_HEAD_SUCCESS)
         throw std::runtime_error(std::string("Fixed-head immutable lookup launch failed: ")+QFN_HEAD_ERROR_TEXT(status));
 }
+/** @brief Bind the table's owning GPU around fixed-head kernel launches and restore caller state. */
+class ScopedDeviceGuard final
+{
+public:
+    explicit ScopedDeviceGuard(int targetDevice)
+    {
+        const auto getError=QFN_HEAD_GET_DEVICE(&previous_);
+        if(getError!=QFN_HEAD_SUCCESS)
+            throw std::runtime_error(std::string("Fixed-head immutable lookup device query failed: ")+QFN_HEAD_ERROR_TEXT(getError));
+        if(previous_!=targetDevice)
+        {
+            const auto setError=QFN_HEAD_SET_DEVICE(targetDevice);
+            if(setError!=QFN_HEAD_SUCCESS)
+                throw std::runtime_error(std::string("Fixed-head immutable lookup device select failed: ")+QFN_HEAD_ERROR_TEXT(setError));
+            switched_=true;
+        }
+    }
+    ~ScopedDeviceGuard() noexcept
+    {
+        if(switched_&&previous_>=0&&QFN_HEAD_SET_DEVICE(previous_)!=QFN_HEAD_SUCCESS)
+            std::terminate();
+    }
+    ScopedDeviceGuard(const ScopedDeviceGuard &)=delete;
+    ScopedDeviceGuard &operator=(const ScopedDeviceGuard &)=delete;
+private:
+    int previous_=-1;
+    bool switched_=false;
+};
 /** @brief Immutable geometry/codebook owner; all state and physical storage are borrowed. */
 template<TensorType Format> class Kernels final:public IImmutableFixedHeadLookupKernels
 {
@@ -230,6 +263,7 @@ public:
     void validateLocal(const ImmutableFixedHeadLookupArgs &a,void *stream) const override
     {
         const auto f=frame(a,stream);const auto native=static_cast<QFN_HEAD_STREAM>(stream);
+        ScopedDeviceGuard deviceGuard(plan_.table().device().ordinal);
         initializeHeader<<<1,1,0,native>>>(f);
         validateOwnedIds<<<blocks((static_cast<std::size_t>(f.capacity)*f.heads+255)/256),256,0,native>>>(f,bounds_);
         check();
@@ -237,18 +271,22 @@ public:
     /** @copydoc IImmutableFixedHeadLookupKernels::validateCohort */
     void validateCohort(const ImmutableFixedHeadLookupArgs &a,void *stream) const override
     {
-        validateHeaders<<<1,1,0,static_cast<QFN_HEAD_STREAM>(stream)>>>(frame(a,stream));check();
+        const auto f=frame(a,stream);
+        ScopedDeviceGuard deviceGuard(plan_.table().device().ordinal);
+        validateHeaders<<<1,1,0,static_cast<QFN_HEAD_STREAM>(stream)>>>(f);check();
     }
     /** @copydoc IImmutableFixedHeadLookupKernels::pack */
     void pack(const ImmutableFixedHeadLookupArgs &a,void *stream) const override
     {
         const auto f=frame(a,stream);
+        ScopedDeviceGuard deviceGuard(plan_.table().device().ordinal);
         packNative<<<blocks((a.localNativeBytes-1)/256+1),256,0,static_cast<QFN_HEAD_STREAM>(stream)>>>(f);check();
     }
     /** @copydoc IImmutableFixedHeadLookupKernels::decode */
     void decode(const ImmutableFixedHeadLookupArgs &a,void *stream) const override
     {
         const auto f=frame(a,stream);
+        ScopedDeviceGuard deviceGuard(plan_.table().device().ordinal);
         decodeRankMajor<Format><<<blocks(static_cast<std::size_t>(f.capacity)*kNgramHeads),128,0,
             static_cast<QFN_HEAD_STREAM>(stream)>>>(f,tables_);check();
     }
@@ -316,6 +354,8 @@ std::unique_ptr<IImmutableFixedHeadPipelineKernels> QFN_HEAD_PIPELINE_FACTORY(Im
 }
 #undef QFN_HEAD_STREAM
 #undef QFN_HEAD_ERROR
+#undef QFN_HEAD_GET_DEVICE
+#undef QFN_HEAD_SET_DEVICE
 #undef QFN_HEAD_SUCCESS
 #undef QFN_HEAD_ERROR_TEXT
 #undef QFN_HEAD_FACTORY
