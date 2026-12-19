@@ -262,6 +262,13 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
 {
     if (profile.expert_count == 0)
         return {};
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+    {
+        // NemoChonk lowers every GPU FFN/MoE layer (main + blk.40 MTP) into persistent
+        // cooperative megakernels backed by BufferArena::NEMOCHONK_MEGAKERNEL_SCRATCH,
+        // never instantiating legacy MoEWorkspaceBuffers::cudaMoE / rocmMoE.
+        return {};
+    }
 
     if (profile.expert_count < 0 ||
         profile.expert_used_count <= 0 ||
@@ -283,6 +290,8 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
     }
     const int total_rows = static_cast<int>(rows * batches);
 
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        return 0u;
     WorkspaceRequirements requirements;
     if (device.is_cuda())
     {
@@ -1086,6 +1095,8 @@ std::pair<int, int> compactRoutedExpertWorkspaceRows(
 WorkspaceRequirements exactCPUProjectionWorkspaceRequirements(const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry, LazyWorkspaceSharding &schema, int groupedRows)
 {
+    if (!geometry.device.is_cpu())
+        return {};
     WorkspaceRequirements requirements;
     const WeightShardingConfig *sharding = nullptr;
     bool has_terminal = false;
@@ -1283,6 +1294,8 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
         geometry.mtp_terminal_logits_layout ==
         MTPTerminalLogitsLayout::FullVocabularyPerParticipant;
 
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        return 0u;
     WorkspaceRequirements requirements;
     bool has_explicit_terminal = false;
     const TensorSizeInfo* tied_embedding = nullptr;
@@ -1301,6 +1314,8 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
 
         const bool terminal = isTerminalProjectionWeight(tensor.name);
         has_explicit_terminal = has_explicit_terminal || terminal;
+        if (profile.architecture == "nemochonk" && !terminal)
+            continue;
         const bool mtp_sidecar = isRetainedMTPSidecarLayer(
             tensor, profile, geometry);
         int projection_rows=qwenPredictorProjectionRows(tensor,profile,geometry,
@@ -1351,6 +1366,8 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
     std::vector<int> fused_columns;
     for (const auto& anchor : profile.tensors)
     {
+        if (profile.architecture == "nemochonk")
+            break;
         if (!WorkspaceMemoryEstimator::ownsProjectionSource(anchor, profile, geometry) ||
             !isQuantizedMatrixWeight(anchor))
         {
@@ -1570,6 +1587,8 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
 
         const bool terminal = isTerminalProjectionWeight(tensor.name);
         has_explicit_terminal = has_explicit_terminal || terminal;
+        if (profile.architecture == "nemochonk" && !terminal)
+            continue;
         const bool mtp_sidecar = isRetainedMTPSidecarLayer(
             tensor, profile, geometry);
         // Stationary TensorSharded CUDA QFN lowers every main-layer non-PLE
@@ -1687,6 +1706,8 @@ size_t exactCUDAQuantizedGemmWorkspaceBytes(
 
     for (const auto& anchor : profile.tensors)
     {
+        if (profile.architecture == "nemochonk")
+            break;
         if (!WorkspaceMemoryEstimator::ownsGenericCUDAQuantizedProjectionSource(anchor, profile, geometry))
             continue;
         if (geometry.cuda_qfn_persistent_megakernels && profile.flash_next &&
@@ -2012,7 +2033,7 @@ size_t gpuFloatingPointWorkspaceBytes(
     size_t execution_rows,
     bool routed_only, LazyWorkspaceSharding &schema)
 {
-    if (!geometry.device.is_gpu())
+    if (!geometry.device.is_gpu() || profile.architecture == "nemochonk")
         return 0;
 
     const size_t columns = maximumFloatingProjectionColumns(
@@ -2368,6 +2389,8 @@ size_t exactAttentionWorkspaceBytes(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        return 0u;
     WorkspaceRequirements requirements;
     // Match QwenGraphBase's typed main-reader selection. QFN .attn_q sources
     // feed selected-index QSA whose scratch belongs to BufferArena, not a
@@ -2466,6 +2489,8 @@ size_t exactRoPEWorkspaceBytes(
     const ModelMemoryProfile& profile,
     const WorkspaceMemoryGeometry& geometry)
 {
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        return 0u;
     if (!hasFullAttentionLayer(
             profile, geometry.first_layer, geometry.last_layer))
     {
@@ -2488,7 +2513,7 @@ size_t exactRoPEWorkspaceBytes(
                })
             .total_bytes_with_alignment();
     }
-    if (!geometry.device.is_gpu())
+    if (!geometry.device.is_gpu() || profile.architecture == "nemochonk")
         return 0u;
     return rope_workspace::requirements({
                .graph_rows = geometry.resident_graph_rows,
@@ -3119,6 +3144,17 @@ size_t WorkspaceMemoryEstimator::estimate(
                     "retained hybrid MTP rollback state");
             }
         }
+        else if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        {
+            // NemoChonk main and compact MTP graph families execute serially and overlay
+            // terminal LMHead + collective workspaces; retain the max plus 8 MiB collective/
+            // runtime headroom so PMA stays strictly >= observed reusable_workspace_bytes.
+            constexpr size_t kNemoChonkSharedRuntimeWorkspaceBytes = 8ULL * 1024ULL * 1024ULL;
+            bytes = checkedAdd(
+                std::max(bytes, compact_family_bytes),
+                kNemoChonkSharedRuntimeWorkspaceBytes,
+                "NemoChonk serial graph-family shared runtime workspace");
+        }
         else
         {
             /*
@@ -3189,6 +3225,8 @@ static size_t estimateExpertServiceWorkspace(const ModelMemoryProfile& profile,
     const int intermediate=original_fragment
         ? original_fragment->projection(WeightRole::MoEExpertUp).rows : profile.expert_feed_forward_length;
     const auto sharding = SchemaFactoryRegistry::getWeightShardingConfig(profile.architecture);
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
+        return 0u;
     WorkspaceRequirements requirements;
     bool found = false;
     for (const auto phase : phases)

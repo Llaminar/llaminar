@@ -734,75 +734,82 @@ namespace llaminar2::cuda::nemochonk
                         return;
                     }
                 }
-                // Full-CTA Split-K (`8` warps = 256 threads/row, float4 __ldg -> 100% SM saturation on router_w N=512!)
-                __shared__ float s_fp32_cta[8];
+                // 2-warp (64 threads/col) streaming float4 Split-K: 4 cols/CTA = 1,312 slots -> 1 wave on router_w (N=512), 0 idle tail!
+                __shared__ float s_fp32_half[4][2];
                 const int tid = static_cast<int>(threadIdx.x);
-                const int warp = tid >> 5;
+                const int pair_in_cta = tid >> 6;  // 0..3 (4 cols per CTA)
+                const int sub_warp = (tid >> 5) & 1; // 0..1 (2 warps per col)
+                const int lane64 = tid & 63;
                 const int lane = tid & 31;
+                const int global_pair = static_cast<int>(blockIdx.x) * 4 + pair_in_cta;
+                const int total_pairs = static_cast<int>(gridDim.x) * 4;
                 const int total = M * N;
-                for (int idx = static_cast<int>(blockIdx.x); idx < total; idx += static_cast<int>(gridDim.x))
-                {
-                    const int m = idx / N;
-                    const int col = idx - m * N;
-                    const float *xm = x_fp32 + static_cast<size_t>(m) * K;
-                    float sum = 0.0f;
-                    if (w.encoding == MatrixEncoding::FP32)
-                    {
-                        const float *wc = static_cast<const float *>(w.floating_data) + static_cast<size_t>(col) * K;
-                        if ((K & 3) == 0)
-                        {
-                            const float4 *xm4 = reinterpret_cast<const float4 *>(xm);
-                            const float4 *wc4 = reinterpret_cast<const float4 *>(wc);
-                            const int k4 = K >> 2;
+                const int n_iters = (total + total_pairs - 1) / total_pairs;
 #pragma unroll 1
-                            for (int k = tid; k < k4; k += 256)
+                for (int it = 0; it < n_iters; ++it)
+                {
+                    const int idx = global_pair + it * total_pairs;
+                    const bool active = (idx < total);
+                    float sum = 0.0f;
+                    int m = 0, col = 0;
+                    if (active)
+                    {
+                        m = idx / N;
+                        col = idx - m * N;
+                        const float *xm = x_fp32 + static_cast<size_t>(m) * K;
+                        if (w.encoding == MatrixEncoding::FP32)
+                        {
+                            const float *wc = static_cast<const float *>(w.floating_data) + static_cast<size_t>(col) * K;
+                            if ((K & 3) == 0)
                             {
-                                const float4 a = __ldg(xm4 + k);
-                                const float4 b = __ldg(wc4 + k);
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, b.x));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, b.y));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, b.z));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, b.w));
+                                const float4 *xm4 = reinterpret_cast<const float4 *>(xm);
+                                const float4 *wc4 = reinterpret_cast<const float4 *>(wc);
+                                const int k4 = K >> 2;
+#pragma unroll 1
+                                for (int k = lane64; k < k4; k += 64)
+                                {
+                                    const float4 a = __ldg(xm4 + k);
+                                    const float4 b = __ldcs(wc4 + k);
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, b.x));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, b.y));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, b.z));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, b.w));
+                                }
+                            }
+                            else
+                            {
+                                for (int k = lane64; k < K; k += 64)
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(__ldg(xm + k), __ldcs(wc + k)));
                             }
                         }
-                        else
+                        else if constexpr (!FAST_ONLY)
                         {
-                            for (int k = tid; k < K; k += 256)
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(__ldg(xm + k), __ldg(wc + k)));
+                            if (w.encoding == MatrixEncoding::FP16)
+                            {
+                                const __half *wc = static_cast<const __half *>(w.floating_data) + static_cast<size_t>(col) * K;
+                                for (int k = lane64; k < K; k += 64)
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __half2float(__ldg(wc + k))));
+                            }
+                            else
+                            {
+                                const __nv_bfloat16 *wc = static_cast<const __nv_bfloat16 *>(w.floating_data) + static_cast<size_t>(col) * K;
+                                for (int k = lane64; k < K; k += 64)
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __bfloat162float(__ldg(wc + k))));
+                            }
                         }
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 16));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 8));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 4));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 1));
                     }
-                    else if constexpr (!FAST_ONLY)
-                    {
-                        if (w.encoding == MatrixEncoding::FP16)
-                        {
-                            const __half *wc = static_cast<const __half *>(w.floating_data) + static_cast<size_t>(col) * K;
-                            for (int k = tid; k < K; k += 256)
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __half2float(__ldg(wc + k))));
-                        }
-                        else
-                        {
-                            const __nv_bfloat16 *wc = static_cast<const __nv_bfloat16 *>(w.floating_data) + static_cast<size_t>(col) * K;
-                            for (int k = tid; k < K; k += 256)
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __bfloat162float(__ldg(wc + k))));
-                        }
-                    }
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 16));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 8));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 4));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 1));
                     if (lane == 0)
-                        s_fp32_cta[warp] = sum;
+                        s_fp32_half[pair_in_cta][sub_warp] = sum;
                     __syncthreads();
-                    if (tid == 0)
+                    if (active && lane64 == 0)
                     {
-                        const float s01 = ::llaminar2::device_fp32_contract::add(s_fp32_cta[0], s_fp32_cta[1]);
-                        const float s23 = ::llaminar2::device_fp32_contract::add(s_fp32_cta[2], s_fp32_cta[3]);
-                        const float s45 = ::llaminar2::device_fp32_contract::add(s_fp32_cta[4], s_fp32_cta[5]);
-                        const float s67 = ::llaminar2::device_fp32_contract::add(s_fp32_cta[6], s_fp32_cta[7]);
                         const float tot = ::llaminar2::device_fp32_contract::add(
-                            ::llaminar2::device_fp32_contract::add(s01, s23),
-                            ::llaminar2::device_fp32_contract::add(s45, s67));
+                            s_fp32_half[pair_in_cta][0], s_fp32_half[pair_in_cta][1]);
                         const float val = tot * alpha;
                         float &dst = y[static_cast<size_t>(m) * y_stride + col];
                         dst = ACCUMULATE ? (dst + val) : val;

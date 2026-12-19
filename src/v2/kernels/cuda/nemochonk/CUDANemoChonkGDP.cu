@@ -377,8 +377,7 @@ namespace llaminar2::cuda::nemochonk
 
             if constexpr (!kPrefill)
             {
-                // Split the 8 big Q8_0 projections (wq, wg, wk[0..2], wv[0..2]) into flat BatchQ8Decode
-                // so tiny FP32/Q8_0 ssm_alpha/ssm_beta[0..2] (N=6..24) NEVER disable BatchQ8 or DecodeFast!
+                // Pack 8 big Q8_0 projections (+ ssm_alpha/beta[0..2] when Q8_0 -> all 12 in 1 flat zero-barrier pass!)
                 if (threadIdx.x == 0)
                 {
                     int running = 0;
@@ -391,15 +390,22 @@ namespace llaminar2::cuda::nemochonk
                     fillBatchQ8SlotCUDA(s_projs[5], inv.wv[0], v_ptr(0),   v_dim, 1.0f, running, all_q8);
                     fillBatchQ8SlotCUDA(s_projs[6], inv.wv[1], v_ptr(1),   v_dim, 1.0f, running, all_q8);
                     fillBatchQ8SlotCUDA(s_projs[7], inv.wv[2], v_ptr(2),   v_dim, 1.0f, running, all_q8);
-                    *s_all_q8 = all_q8 ? 1 : 0;
+                    bool ab_q8 = all_q8;
+                    int running12 = running;
+                    fillBatchQ8SlotCUDA(s_projs[8],  inv.ssm_alpha,   alpha_ptr(), hl, 1.0f, running12, ab_q8);
+                    fillBatchQ8SlotCUDA(s_projs[9],  inv.ssm_beta[0], beta_ptr(0), hl, 1.0f, running12, ab_q8);
+                    fillBatchQ8SlotCUDA(s_projs[10], inv.ssm_beta[1], beta_ptr(1), hl, 1.0f, running12, ab_q8);
+                    fillBatchQ8SlotCUDA(s_projs[11], inv.ssm_beta[2], beta_ptr(2), hl, 1.0f, running12, ab_q8);
+                    *s_all_q8 = ab_q8 ? 2 : (all_q8 ? 1 : 0);
                 }
                 __syncthreads();
+                const int q8_mode = *s_all_q8;
 
-                if constexpr (kFastOnly)
+                if (q8_mode == 2)
                 {
-                    cooperativeMatmulBatchQ8DecodeCUDA(q8_codes_ptr(), q8_scales_ptr(), s_projs, 8, M);
+                    cooperativeMatmulBatchQ8DecodeCUDA(q8_codes_ptr(), q8_scales_ptr(), s_projs, 12, M);
                 }
-                else if (*s_all_q8)
+                else if (q8_mode == 1)
                 {
                     cooperativeMatmulBatchQ8DecodeCUDA(q8_codes_ptr(), q8_scales_ptr(), s_projs, 8, M);
                 }
@@ -426,8 +432,8 @@ namespace llaminar2::cuda::nemochonk
                             cur_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), mw, dst, M, stride);
                     }
                 }
-                // 4 tiny scalar-gate projections (ssm_alpha, ssm_beta[0..2], N=6..24, Q8_0 or FP32):
-                // compact 1-warp-per-row loop using direct pointers (no MatrixDesc struct copy -> 0B spills!)
+                // 4 tiny scalar-gate projections (only needed when ssm_alpha/beta are not Q8_0)
+                if (q8_mode != 2)
                 {
                     const int gtid_ab = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
                     const int warp_id = gtid_ab >> 5;

@@ -694,39 +694,27 @@ namespace llaminar2::rocm::nemochonk
                 const int tc = freshTid();
                 const int mr4 = tc & 15;
                 const int nc4 = tc >> 4;
-                auto doSlot = [&](int s) __attribute__((always_inline)) {
+#pragma unroll 1
+                for (int s = 0; s < 2; ++s)
+                {
                     if (blk + s >= bpr)
-                        return;
-                    int32_t d[4][4];
-                    int4 av_cur = smem.q8.sA[cur][s][0][mr4];
-                    int4 bv_cur = smem.q8.sB[cur][s * 8 + 0][nc4];
-                    float4 as4{}, bs4{};
+                        break;
+                    int32_t d[4][4]{};
 #pragma unroll 1
                     for (int g = 0; g < 8; ++g)
                     {
-                        int4 av_nxt{}, bv_nxt{};
-                        if (g < 7)
-                        {
-                            av_nxt = smem.q8.sA[cur][s][g + 1][mr4];
-                            bv_nxt = smem.q8.sB[cur][s * 8 + g + 1][nc4];
-                        }
-                        else
-                        {
-                            as4 = smem.q8.sAs[cur][s][mr4];
-                            bs4 = smem.q8.sBs[cur][s][nc4];
-                        }
-                        const int32_t a4[4] = {av_cur.x, av_cur.y, av_cur.z, av_cur.w};
-                        const int32_t b4[4] = {bv_cur.x, bv_cur.y, bv_cur.z, bv_cur.w};
+                        const int4 av = smem.q8.sA[cur][s][g][mr4];
+                        const int4 bv = smem.q8.sB[cur][s * 8 + g][nc4];
+                        const int32_t a4[4] = {av.x, av.y, av.z, av.w};
+                        const int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
 #pragma unroll
                             for (int j = 0; j < 4; ++j)
-                                d[i][j] = (g == 0)
-                                    ? rocm_integer_contract::signedDot4(a4[i], b4[j], 0)
-                                    : rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
-                        av_cur = av_nxt;
-                        bv_cur = bv_nxt;
+                                d[i][j] = rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
                     }
+                    const float4 as4 = smem.q8.sAs[cur][s][mr4];
+                    const float4 bs4 = smem.q8.sBs[cur][s][nc4];
                     const float af[4] = {as4.x, as4.y, as4.z, as4.w};
                     const float bf[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
 #pragma unroll
@@ -734,9 +722,7 @@ namespace llaminar2::rocm::nemochonk
 #pragma unroll
                         for (int j = 0; j < 4; ++j)
                             acc[i][j] = fmaf(af[i] * bf[j], static_cast<float>(d[i][j]), acc[i][j]);
-                };
-                doSlot(0);
-                doSlot(1);
+                }
                 if (hasNext)
                 {
                     cur ^= 1;
@@ -796,7 +782,7 @@ namespace llaminar2::rocm::nemochonk
      * all resident CTAs cooperatively execute `total_heavy_tiles` across all `n_heavy` experts
      * simultaneously in ONE grid-wide persistent loop (binary-searching `heavy_tile_prefix` in <=9 steps).
      */
-    template <bool kIsMXFP4>
+    template <bool kIsMXFP4, bool kFuseQ8 = false>
     __device__ __forceinline__ void phaseFastBatchedRoutedGemm64x64(
         NemoChonkPrefillGemmShared &smem,
         const int8_t *__restrict__ A,
@@ -858,7 +844,6 @@ namespace llaminar2::rocm::nemochonk
             const auto *wb_s = readfirstlanePtr(W.payload);
             const auto *ws_s = readfirstlanePtr(W.scales);
             const int32_t *a_row_map = sorted_a_rows + beg;
-            const int32_t *c_row_map = sorted_c_slots + beg;
 
             uint4 v0, v1;
             std::uint32_t sc;
@@ -949,11 +934,19 @@ namespace llaminar2::rocm::nemochonk
                     const int kg = bp_st * 8;
                     if constexpr (kIsMXFP4)
                     {
-                        int32_t w8[8];
-                        fastMXFP4Decode16B(v0, w8);
-#pragma unroll
-                        for (int g = 0; g < 8; ++g)
-                            sB32[buf][kg + g][idx64] = w8[g];
+                        std::uint32_t lo, hi;
+                        fastMXFP4DecodeWord(v0.x, lo, hi);
+                        sB32[buf][kg + 0][idx64] = static_cast<int32_t>(lo);
+                        sB32[buf][kg + 1][idx64] = static_cast<int32_t>(hi);
+                        fastMXFP4DecodeWord(v0.y, lo, hi);
+                        sB32[buf][kg + 2][idx64] = static_cast<int32_t>(lo);
+                        sB32[buf][kg + 3][idx64] = static_cast<int32_t>(hi);
+                        fastMXFP4DecodeWord(v0.z, lo, hi);
+                        sB32[buf][kg + 4][idx64] = static_cast<int32_t>(lo);
+                        sB32[buf][kg + 5][idx64] = static_cast<int32_t>(hi);
+                        fastMXFP4DecodeWord(v0.w, lo, hi);
+                        sB32[buf][kg + 6][idx64] = static_cast<int32_t>(lo);
+                        sB32[buf][kg + 7][idx64] = static_cast<int32_t>(hi);
                         sBsF[buf][bp_st][idx64] = ::llaminar2::native_quantised_scale::e8m0Scale(
                             static_cast<std::uint8_t>(sc));
                     }
@@ -987,39 +980,27 @@ namespace llaminar2::rocm::nemochonk
                 const int tc = freshTid();
                 const int mr4 = tc & 15;
                 const int nc4 = tc >> 4;
-                auto doSlot = [&](int s) __attribute__((always_inline)) {
+#pragma unroll 1
+                for (int s = 0; s < 2; ++s)
+                {
                     if (blk + s >= bpr)
-                        return;
-                    int32_t d[4][4];
-                    int4 av_cur = smem.q8.sA[cur][s][0][mr4];
-                    int4 bv_cur = smem.q8.sB[cur][s * 8 + 0][nc4];
-                    float4 as4{}, bs4{};
+                        break;
+                    int32_t d[4][4]{};
 #pragma unroll 1
                     for (int g = 0; g < 8; ++g)
                     {
-                        int4 av_nxt{}, bv_nxt{};
-                        if (g < 7)
-                        {
-                            av_nxt = smem.q8.sA[cur][s][g + 1][mr4];
-                            bv_nxt = smem.q8.sB[cur][s * 8 + g + 1][nc4];
-                        }
-                        else
-                        {
-                            as4 = smem.q8.sAs[cur][s][mr4];
-                            bs4 = smem.q8.sBs[cur][s][nc4];
-                        }
-                        const int32_t a4[4] = {av_cur.x, av_cur.y, av_cur.z, av_cur.w};
-                        const int32_t b4[4] = {bv_cur.x, bv_cur.y, bv_cur.z, bv_cur.w};
+                        const int4 av = smem.q8.sA[cur][s][g][mr4];
+                        const int4 bv = smem.q8.sB[cur][s * 8 + g][nc4];
+                        const int32_t a4[4] = {av.x, av.y, av.z, av.w};
+                        const int32_t b4[4] = {bv.x, bv.y, bv.z, bv.w};
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
 #pragma unroll
                             for (int j = 0; j < 4; ++j)
-                                d[i][j] = (g == 0)
-                                    ? rocm_integer_contract::signedDot4(a4[i], b4[j], 0)
-                                    : rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
-                        av_cur = av_nxt;
-                        bv_cur = bv_nxt;
+                                d[i][j] = rocm_integer_contract::signedDot4(a4[i], b4[j], d[i][j]);
                     }
+                    const float4 as4 = smem.q8.sAs[cur][s][mr4];
+                    const float4 bs4 = smem.q8.sBs[cur][s][nc4];
                     const float af[4] = {as4.x, as4.y, as4.z, as4.w};
                     const float bf[4] = {bs4.x, bs4.y, bs4.z, bs4.w};
 #pragma unroll
@@ -1027,9 +1008,7 @@ namespace llaminar2::rocm::nemochonk
 #pragma unroll
                         for (int j = 0; j < 4; ++j)
                             acc[i][j] = fmaf(af[i] * bf[j], static_cast<float>(d[i][j]), acc[i][j]);
-                };
-                doSlot(0);
-                doSlot(1);
+                }
                 if (hasNext)
                 {
                     cur ^= 1;
@@ -1038,10 +1017,11 @@ namespace llaminar2::rocm::nemochonk
                 }
             }
 
+            const int32_t *c_row_map = sorted_c_slots + beg;
             const int te = freshTid();
             const int mr_out = (te & 15) * 4;
             const int nc_out = (te >> 4) * 4;
-            if (q8_out_codes != nullptr && q8_out_scales != nullptr)
+            if constexpr (kFuseQ8)
             {
                 // Fused Routed UP -> direct Q8 quantization inside dead smem (16 KB <= 20 KB, ZERO routed_hidden roundtrip!)
                 __syncthreads();
