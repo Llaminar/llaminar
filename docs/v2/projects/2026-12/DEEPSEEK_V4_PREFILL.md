@@ -53,8 +53,9 @@ the prefix-cache unit suites.
 
 Build capability: CUDA ≥ 13 with an `sm_90` target compiles the decoded sparse path; CUTLASS at or above the
 project minimum additionally builds the `sm_90a` objects (`cuda_deepseek4_hopper_output`: split output, K64,
-split ingress, FP8 indexer, grouped BF16 post). Without them, admission refuses DeepSeek-V4 on capability
-9.0 devices (the Docker image until #96; see `DEEPSEEK_V4.md`). Non-Hopper devices keep the original FP32 members. An invalid binding
+split ingress, FP8 indexer, grouped BF16 post). Configure fails for an `sm_90` target without them; a binary
+without an `sm_90` target lacks them, and admission refuses DeepSeek-V4 on capability 9.0 devices.
+Non-Hopper devices keep the original FP32 members. An invalid binding
 fails admission; there is no runtime switch between forms.
 
 Roles on the default Hopper TP2 path (counted main prefill, local intermediate shard):
