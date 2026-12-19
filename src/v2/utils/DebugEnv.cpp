@@ -15,21 +15,6 @@
 
 namespace llaminar2
 {
-    DebugEnv::MoERebalanceConfig::MoERebalanceConfig()
-        : dynamic_imbalance_threshold_per_mille(
-              static_cast<int>(moe_rebalance_policy::kDefaultDynamicImbalanceThresholdPerMille)),
-          dynamic_min_improvement_per_mille(
-              static_cast<int>(moe_rebalance_policy::kDefaultDynamicMinImprovementPerMille)),
-          dynamic_max_swaps_per_layer(
-              static_cast<int>(moe_rebalance_policy::kDefaultDynamicMaxSwapsPerLayer)),
-          dynamic_max_plan_entries_per_wave(
-              static_cast<int>(moe_rebalance_policy::kDefaultDynamicMaxPlanEntriesPerWave)),
-          dynamic_min_window_activations(
-              moe_rebalance_policy::kDefaultDynamicMinWindowActivations),
-          device_rebalance_min_load_spread_improvement_divisor(
-              static_cast<int>(moe_rebalance_policy::kDefaultDeviceMinLoadSpreadImprovementDivisor))
-    {
-    }
 
     bool qfnGroupedHCUpShortKExperiment(bool qualified_default)
     {
