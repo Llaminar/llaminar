@@ -2718,6 +2718,9 @@ if(HAVE_CUDA)
         endif()
         message(STATUS "V2: DeepSeek-V4 sm_90a members not built (no sm_90 target; CUDA ${CUDAToolkit_VERSION}, "
             "${_dsv4_cutlass_found}); DeepSeek-V4 admission rejects capability 9.0 devices")
+    elseif(NOT _dsv4_targets_hopper)
+        message(STATUS "V2: DeepSeek-V4 sm_90a members not built (CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} "
+            "does not target sm_90); DeepSeek-V4 admission rejects capability 9.0 devices")
     endif()
 
     # Only the owning TU needs this compile-time capability. Host lowering and
@@ -2731,7 +2734,7 @@ if(HAVE_CUDA)
 
     # The object set is the authority for the build's arithmetic family. Export
     # the same fact to host admission and public fingerprint/test consumers.
-    if(_dsv4_hopper_toolchain)
+    if(_dsv4_hopper_toolchain AND _dsv4_targets_hopper)
         add_library(cuda_deepseek4_hopper_output OBJECT
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
             kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu
