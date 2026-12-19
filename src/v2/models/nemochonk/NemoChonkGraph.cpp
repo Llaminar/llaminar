@@ -9,6 +9,7 @@
 #include "NemoChonkSidecarManifest.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/LMHeadStage.h"
+#include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
 #include "../../execution/compute_stages/stages/ShardLocalArgmaxStage.h"
 #include "../../execution/compute_stages/stages/nemochonk/NemoChonkMegakernelStages.h"
 #include "../../execution/mtp/MTPForwardConstruction.h"
@@ -962,29 +963,82 @@ namespace llaminar2
             };
         }
 
-        graph.addNode(prefix + "lm_head",
-                      ComputeStageFactory::createLMHead({
-                          .device_id = device,
-                          .hidden_states = output.hidden,
-                          .lm_head_weight = mtp_final_projection.lm_head_weight,
-                          .logits = output.logits,
-                          .seq_len = total_tokens,
-                          .d_model = H,
-                          .vocab_size = mtp_final_projection.lm_head_vocab_size,
-                          .serial_equivalent_partition_width =
-                              mtp_final_projection.serial_equivalent_partition_width,
-                          .use_prefill_replay_row_offset = false,
-                          .compute_all_positions = true,
-                          .fused_shard_local_argmax = std::move(fused_shard_argmax),
-                          .lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy,
-                          .input_buffer_id = BufferId::MTP_HIDDEN,
-                          .output_buffer_id = BufferId::MTP_LOGITS,
-                          .prepared_ref = preparedRefForGraphWeight(mtp_final_projection.lm_head_binding, device),
-                          .prepared_store = prepared_weight_store_,
-                      }),
-                      device);
-        graph.addDependency(prefix + "lm_head", prev_node);
-        std::string terminal_dep = prefix + "lm_head";
+        const auto lm_prepared_ref = preparedRefForGraphWeight(mtp_final_projection.lm_head_binding, device);
+        const bool use_shadow_screen =
+            use_fused_lm_head_argmax &&
+            config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+            LMHeadStage::isPreparedWeightEligibleForShadowScreen(
+                config_.lm_head_shadow_screen_policy,
+                prepared_weight_store_,
+                lm_prepared_ref,
+                mtp_final_projection.serial_equivalent_partition_width,
+                nullptr);
+
+        auto makeLMParams = [&](std::optional<LMHeadStage::FusedShardLocalArgmax> fused_cfg) {
+            return LMHeadStage::Params{
+                .device_id = device,
+                .hidden_states = output.hidden,
+                .lm_head_weight = mtp_final_projection.lm_head_weight,
+                .logits = output.logits,
+                .seq_len = total_tokens,
+                .d_model = H,
+                .vocab_size = mtp_final_projection.lm_head_vocab_size,
+                .serial_equivalent_partition_width =
+                    mtp_final_projection.serial_equivalent_partition_width,
+                .use_prefill_replay_row_offset = false,
+                .compute_all_positions = true,
+                .fused_shard_local_argmax = std::move(fused_cfg),
+                .lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy,
+                .input_buffer_id = BufferId::MTP_HIDDEN,
+                .output_buffer_id = BufferId::MTP_LOGITS,
+                .prepared_ref = lm_prepared_ref,
+                .prepared_store = prepared_weight_store_,
+            };
+        };
+
+        std::string terminal_dep;
+        if (use_shadow_screen)
+        {
+            const auto rows = DeviceRowRange::fullyActive(total_tokens);
+            const int gather_offset_floats = static_cast<int>(
+                NativeVocabularyAllGatherStage::shardArgmaxGatherOffsetFloats(rows.capacity()));
+            auto phase_a = *fused_shard_argmax;
+            phase_a.shadow_phase = LMHeadStage::ShadowScreenPhase::ScreenAndSeed;
+            phase_a.pack_shard_top2_confidence = false;
+            graph.addNode(prefix + "lm_head_shadow_screen",
+                          ComputeStageFactory::createLMHead(makeLMParams(std::move(phase_a))),
+                          device);
+            graph.addDependency(prefix + "lm_head_shadow_screen", prev_node);
+            const std::string seed_gathered = addTerminalLogitsCollectiveToGraph(
+                graph, prefix + "lm_head_shadow_screen", {
+                    .collective = mtp_logits_collective,
+                    .local_logits = output.logits,
+                    .full_logits = output.gathered_logits,
+                    .rows = rows,
+                    .input_id = BufferId::MTP_LOGITS,
+                    .output_id = BufferId::MTP_LOGITS_GATHERED,
+                    .device = device,
+                    .stage_name = prefix + "lm_head_shadow_seed_allgather",
+                    .compact_shard_argmax = true,
+                });
+            auto phase_b = *fused_shard_argmax;
+            phase_b.shadow_phase = LMHeadStage::ShadowScreenPhase::CompactAndRefine;
+            phase_b.shadow_seed_participants = config_.tp_ctx->degree();
+            phase_b.shadow_gather_offset_floats = gather_offset_floats;
+            graph.addNode(prefix + "lm_head",
+                          ComputeStageFactory::createLMHead(makeLMParams(std::move(phase_b))),
+                          device);
+            graph.addDependency(prefix + "lm_head", seed_gathered);
+            terminal_dep = prefix + "lm_head";
+        }
+        else
+        {
+            graph.addNode(prefix + "lm_head",
+                          ComputeStageFactory::createLMHead(makeLMParams(std::move(fused_shard_argmax))),
+                          device);
+            graph.addDependency(prefix + "lm_head", prev_node);
+            terminal_dep = prefix + "lm_head";
+        }
 
         if (use_compact_shard_argmax && !use_fused_lm_head_argmax)
         {

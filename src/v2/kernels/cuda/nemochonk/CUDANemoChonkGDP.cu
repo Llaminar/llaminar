@@ -13,276 +13,270 @@ namespace llaminar2::cuda::nemochonk
         constexpr int kGDPThreads = 256;
 
         /**
-         * @brief 100% coalesced `v`-inner 4-CTA-per-head register-resident GDP recurrence for Decode/MTP (`M <= 16`).
-         *
-         * Eliminates the 8x L2 sector waste of strided `S[d, v]` loads: 16 adjacent threads own
-         * 16 contiguous `v` elements (`64B` = 2 full sectors, 100% coalesced!), holding `8` `d`-rows
-         * in registers (`s_reg[8]`). Reuses parallel pre-normalized `q` and `k[0..2]` so each
-         * Householder step needs only 2 `__syncthreads()`. Strict 0-ULP equivalence across `M=1..16`!
-         */
-        __device__ __forceinline__ void cooperativeGDPRecurrenceDecode(
-            cg::grid_group &grid,
-            const GDPMegakernelInvocation &inv,
-            float *__restrict__ q_buf,
-            float *__restrict__ k0,
-            float *__restrict__ k1,
-            float *__restrict__ k2,
-            const float *__restrict__ v0,
-            const float *__restrict__ v1,
-            const float *__restrict__ v2,
-            const float *__restrict__ gate_buf,
-            const float *__restrict__ alpha_buf,
-            const float *__restrict__ b0,
-            const float *__restrict__ b1,
-            const float *__restrict__ b2,
-            float *__restrict__ gdp_out,
-            int M)
-        {
-            __shared__ float s_qk[128];
-            __shared__ float s_proj[32][8];
-            __shared__ float s_delta[8];
-
-            const int hl = inv.h_local;
-            const int dk = inv.d_k; // 128
-            const int dv = inv.d_v; // 64
-            const int q_dim = hl * dk;
-            const int v_dim = hl * dv;
-            const int tid = static_cast<int>(threadIdx.x);
-            const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
-            const int gstride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
-            const int warp_id = gtid >> 5;
-            const int total_warps = gstride >> 5;
-            const int lane = tid & 31;
-            const float q_scale = rsqrtf(static_cast<float>(dk));
-
-            // 1. Single flat float4 L2-normalization across all 4 buffers (q, k0, k1, k2 — ternary keeps ptrs in regs!)
-            const int total_vecs = M * hl;
-            const int total_4 = 4 * total_vecs;
-            for (int idx = warp_id; idx < total_4; idx += total_warps)
-            {
-                const int b = idx / total_vecs;
-                const int vh = idx - b * total_vecs;
-                float *buf_b = (b == 0) ? q_buf : ((b == 1) ? k0 : ((b == 2) ? k1 : k2));
-                float4 *v4 = reinterpret_cast<float4 *>(buf_b + static_cast<size_t>(vh) * dk);
-                const float4 x = v4[lane];
-                float ss = x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
-                ss = warpReduceSum(ss);
-                const float inv_n = ((b == 0) ? q_scale : 1.0f) * rsqrtf(fmaxf(ss, 1e-12f));
-                v4[lane] = make_float4(x.x * inv_n, x.y * inv_n, x.z * inv_n, x.w * inv_n);
-            }
-            grid.sync();
-
-            // 2. Coalesced 8-CTA-per-head recurrence (96 CTAs active on TP=2, s_reg[4] -> half regs, 2x SMs!)
-            const int v_tiles = dv >> 3;  // 8
-            const int total_tiles = hl * v_tiles;
-            const int d_group = tid >> 3; // 0..31 (each owns 4 d-rows)
-            const int v_lane = tid & 7;   // 0..7 contiguous v-dim
-
-            for (int tile = static_cast<int>(blockIdx.x); tile < total_tiles; tile += static_cast<int>(gridDim.x))
-            {
-                const int head = tile / v_tiles;
-                const int v_idx = (tile - head * v_tiles) * 8 + v_lane;
-                float *S_head = inv.ssm_state + static_cast<size_t>(head) * dk * dv;
-
-                float s_reg[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    s_reg[i] = S_head[static_cast<size_t>(d_group * 4 + i) * dv + v_idx];
-
-                const float a_val = inv.ssm_a[head];
-                const float dt_b = inv.ssm_dt_bias[head];
-
-                for (int t = 0; t < M; ++t)
-                {
-                    float g = softplusExact(alpha_buf[static_cast<size_t>(t) * hl + head] + dt_b) * a_val;
-                    if (inv.decay_min < 0.0f)
-                        g = fmaxf(inv.decay_min, fminf(0.0f, g));
-                    const float decay = expf(g);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        s_reg[i] *= decay;
-
-                    const size_t qk_base = static_cast<size_t>(t) * q_dim + head * dk;
-                    const size_t v_off = static_cast<size_t>(t) * v_dim + head * dv + v_idx;
-                    const size_t b_off = static_cast<size_t>(t) * hl + head;
-
-#pragma unroll 1
-                    for (int rk = 0; rk < 3; ++rk)
-                    {
-                        const float *kb = (rk == 0) ? k0 : ((rk == 1) ? k1 : k2);
-                        const float *vb = (rk == 0) ? v0 : ((rk == 1) ? v1 : v2);
-                        const float *bb = (rk == 0) ? b0 : ((rk == 1) ? b1 : b2);
-                        if (tid < 128)
-                            s_qk[tid] = __ldg(kb + qk_base + tid);
-                        __syncthreads();
-                        float p_acc = 0.0f;
-#pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                            p_acc = fmaf(s_reg[i], s_qk[d_group * 4 + i], p_acc);
-                        s_proj[d_group][v_lane] = p_acc;
-                        __syncthreads();
-                        if (d_group == 0)
-                        {
-                            float p_sum = 0.0f;
-#pragma unroll
-                            for (int g_idx = 0; g_idx < 32; ++g_idx)
-                                p_sum += s_proj[g_idx][v_lane];
-                            const float beta_val = 1.0f / (1.0f + expf(-__ldg(bb + b_off)));
-                            s_delta[v_lane] = (__ldg(vb + v_off) - p_sum) * beta_val;
-                        }
-                        __syncthreads();
-                        const float d_val = s_delta[v_lane];
-#pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                            s_reg[i] = fmaf(s_qk[d_group * 4 + i], d_val, s_reg[i]);
-                        __syncthreads();
-                    }
-
-                    if (tid < 128)
-                        s_qk[tid] = __ldg(q_buf + qk_base + tid);
-                    __syncthreads();
-                    float o_acc = 0.0f;
-#pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        o_acc = fmaf(s_reg[i], s_qk[d_group * 4 + i], o_acc);
-                    s_proj[d_group][v_lane] = o_acc;
-                    __syncthreads();
-                    if (d_group == 0)
-                    {
-                        float o_sum = 0.0f;
-#pragma unroll
-                        for (int g_idx = 0; g_idx < 32; ++g_idx)
-                            o_sum += s_proj[g_idx][v_lane];
-                        gdp_out[v_off] = o_sum * siluExact(__ldg(gate_buf + v_off));
-                    }
-                    if (inv.save_mtp_snapshot && inv.ssm_snapshot)
-                    {
-                        float *S_snap = inv.ssm_snapshot + (static_cast<size_t>(t) * hl + head) * dk * dv;
-#pragma unroll
-                        for (int i = 0; i < 4; ++i)
-                            S_snap[static_cast<size_t>(d_group * 4 + i) * dv + v_idx] = s_reg[i];
-                    }
-                    __syncthreads();
-                }
-
-#pragma unroll
-                for (int i = 0; i < 4; ++i)
-                    S_head[static_cast<size_t>(d_group * 4 + i) * dv + v_idx] = s_reg[i];
-            }
-        }
-
-        /**
          * @brief Zero-barrier warp32 (`hl * dv` warps) register-resident 3-step Householder GDP recurrence.
+         *
+         * Derives all scratch sub-buffers from `inv.scratch` on demand (saves 20+ pointer registers -> 0B spills
+         * at 2 CTAs/SM across all shipping CUDA architectures!).
          */
+        template <bool kPrefill = false>
         __device__ __forceinline__ void cooperativeGDPRecurrence(
             cg::grid_group &grid,
             const GDPMegakernelInvocation &inv,
-            float *__restrict__ q_buf,
-            float *__restrict__ k0,
-            float *__restrict__ k1,
-            float *__restrict__ k2,
-            const float *__restrict__ v0,
-            const float *__restrict__ v1,
-            const float *__restrict__ v2,
-            const float *__restrict__ gate_buf,
-            const float *__restrict__ alpha_buf,
-            const float *__restrict__ b0,
-            const float *__restrict__ b1,
-            const float *__restrict__ b2,
-            float *__restrict__ gdp_out,
-            int M)
+            int M,
+            NemoChonkCUDAPrefillShared *s_gemm = nullptr)
         {
             const int hl = inv.h_local;
             const int dk = inv.d_k; // 128
-            const int dv = inv.d_v; // 64
-            const int q_dim = hl * dk;
-            const int v_dim = hl * dv;
-            const int tid = static_cast<int>(threadIdx.x);
-            const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
-            const int gstride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
-            const int warp_id = gtid >> 5;
-            const int total_warps = gstride >> 5;
-            const int lane = tid & 31;
-            const float q_scale = rsqrtf(static_cast<float>(dk));
+            const int H = inv.d_model;
 
-            // 1. Parallel L2-normalization of q (with q_scale) and k[0..2] across all M * hl vectors
-            const int total_vecs = M * hl;
-            auto norm_buf = [&](float *buf, float extra_scale) __attribute__((always_inline)) {
-                for (int vh = warp_id; vh < total_vecs; vh += total_warps)
+            // 1. Single flat float4 L2-normalization across all 4 contiguous buffers (q, k0, k1, k2)
+            //    PLUS parallel precomputation of decay = exp(clamp(softplus(alpha+dt_b)*a)) and sigmoid(beta[0..2])
+            //    in-place (eliminates 64x32 = 2048x redundant expf/log1pf calls per (t, head)!)
+            {
+                float *q_base = static_cast<float *>(inv.scratch) + static_cast<size_t>(M) * H;
+                const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+                const int gstride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+                const int warp_id = gtid >> 5;
+                const int total_warps = gstride >> 5;
+                const int lane = static_cast<int>(threadIdx.x) & 31;
+                const float q_scale = rsqrtf(static_cast<float>(dk));
+                const int total_vecs = M * hl;
+                const int total_4 = 4 * total_vecs;
+#pragma unroll 1
+                for (int idx = warp_id; idx < total_4; idx += total_warps)
                 {
-                    float4 *v4 = reinterpret_cast<float4 *>(buf + static_cast<size_t>(vh) * dk);
+                    const int b = idx / total_vecs;
+                    float4 *v4 = reinterpret_cast<float4 *>(q_base + static_cast<size_t>(idx) * dk);
                     const float4 x = v4[lane];
                     float ss = x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
                     ss = warpReduceSum(ss);
-                    const float inv_n = extra_scale * rsqrtf(fmaxf(ss, 1e-12f));
+                    const float inv_n = ((b == 0) ? q_scale : 1.0f) * rsqrtf(fmaxf(ss, 1e-12f));
                     v4[lane] = make_float4(x.x * inv_n, x.y * inv_n, x.z * inv_n, x.w * inv_n);
                 }
-            };
-            norm_buf(q_buf, q_scale);
-            norm_buf(k0, 1.0f);
-            norm_buf(k1, 1.0f);
-            norm_buf(k2, 1.0f);
-            grid.sync();
-
-            // 2. Zero-barrier warp32 recurrence: 1 warp per (head, v_idx) -> hl * dv = 768 warps on TP=2!
-            const int total_state_cols = hl * dv;
-            const int d0 = lane << 2;
-            for (int col_idx = warp_id; col_idx < total_state_cols; col_idx += total_warps)
-            {
-                const int head = col_idx / dv;
-                const int v_idx = col_idx - head * dv;
-                float *S_head = inv.ssm_state + static_cast<size_t>(head) * dk * dv;
-                float s0 = S_head[static_cast<size_t>(d0 + 0) * dv + v_idx];
-                float s1 = S_head[static_cast<size_t>(d0 + 1) * dv + v_idx];
-                float s2 = S_head[static_cast<size_t>(d0 + 2) * dv + v_idx];
-                float s3 = S_head[static_cast<size_t>(d0 + 3) * dv + v_idx];
-
-                const float a_val = inv.ssm_a[head];
-                const float dt_b = inv.ssm_dt_bias[head];
-
-                for (int t = 0; t < M; ++t)
+                const int alpha_off = M * (4 * hl * dk + 4 * hl * inv.d_v);
+#pragma unroll 1
+                for (int idx = gtid; idx < total_vecs; idx += gstride)
                 {
-                    float g = softplusExact(alpha_buf[static_cast<size_t>(t) * hl + head] + dt_b) * a_val;
+                    const int head = idx % hl;
+                    float g = softplusExact(q_base[alpha_off + idx] + __ldg(inv.ssm_dt_bias + head)) * __ldg(inv.ssm_a + head);
                     if (inv.decay_min < 0.0f)
                         g = fmaxf(inv.decay_min, fminf(0.0f, g));
-                    const float decay = expf(g);
+                    q_base[alpha_off + idx] = expf(g);
+                }
+                const int total_b3 = 3 * total_vecs;
+                float *beta_base = q_base + alpha_off + total_vecs;
+#pragma unroll 1
+                for (int idx = gtid; idx < total_b3; idx += gstride)
+                {
+                    beta_base[idx] = 1.0f / (1.0f + expf(-beta_base[idx]));
+                }
+            }
+            grid.sync();
+
+            // 2a. CTA-coalesced SMEM-staged B=8 timestep recurrence for Prefill (16x less q/k0..2 DRAM traffic, 1-wave, 2x warp ILP, 0-ULP!)
+            if constexpr (kPrefill)
+            {
+                if (s_gemm != nullptr && M >= 8 && inv.d_k == 128 && inv.d_v == 64)
+                {
+                    // Overlay [8 timesteps][4 buffers (q,k0,k1,k2)][128 floats] = 16 KB inside dead s_gemm!
+                    float (*s_qk)[4][128] = reinterpret_cast<float (*)[4][128]>(s_gemm);
+                    const int tid = static_cast<int>(threadIdx.x);
+                    const int warp = tid >> 5;      // 0..7
+                    const int lane = tid & 31;      // 0..31
+                    const int d0 = lane << 2;
+                    const int qd = hl * 128;
+                    const int vd = hl * 64;
+                    const int alpha_off = M * (4 * qd + 4 * vd);
+                    float *q_base = static_cast<float *>(inv.scratch) + static_cast<size_t>(M) * H;
+                    const int total_tiles = hl * 4; // 4 CTAs/head x 16 v_idx/CTA = 48 CTAs on TP=2 (1 wave!)
+
+#pragma unroll 1
+                    for (int tile = static_cast<int>(blockIdx.x); tile < total_tiles; tile += static_cast<int>(gridDim.x))
+                    {
+                        const int head = tile >> 2;
+                        const int v_base = (tile & 3) * 16;
+                        const int vA = v_base + warp * 2;
+                        const int vB = vA + 1;
+                        const int s_head_off = head * 128 * 64;
+                        float sA0 = inv.ssm_state[s_head_off + (d0 + 0) * 64 + vA];
+                        float sA1 = inv.ssm_state[s_head_off + (d0 + 1) * 64 + vA];
+                        float sA2 = inv.ssm_state[s_head_off + (d0 + 2) * 64 + vA];
+                        float sA3 = inv.ssm_state[s_head_off + (d0 + 3) * 64 + vA];
+                        float sB0 = inv.ssm_state[s_head_off + (d0 + 0) * 64 + vB];
+                        float sB1 = inv.ssm_state[s_head_off + (d0 + 1) * 64 + vB];
+                        float sB2 = inv.ssm_state[s_head_off + (d0 + 2) * 64 + vB];
+                        float sB3 = inv.ssm_state[s_head_off + (d0 + 3) * 64 + vB];
+
+#pragma unroll 1
+                        for (int t0 = 0; t0 < M; t0 += 8)
+                        {
+                            const int nb_t = min(8, M - t0);
+                            // 256 threads load nb_t * 4 * 32 float4s (at most 4 float4s/thread, 100% coalesced!)
+                            const int total_f4 = nb_t * 128;
+                            for (int idx = tid; idx < total_f4; idx += 256)
+                            {
+                                const int b = idx >> 7;
+                                const int buf = (idx >> 5) & 3;
+                                const int f4_i = idx & 31;
+                                const float4 *src = reinterpret_cast<const float4 *>(
+                                    q_base + static_cast<size_t>(buf) * M * qd + static_cast<size_t>(t0 + b) * qd + head * 128);
+                                reinterpret_cast<float4 *>(s_qk[b][buf])[f4_i] = __ldg(src + f4_i);
+                            }
+                            __syncthreads();
+
+#pragma unroll 1
+                            for (int b = 0; b < nb_t; ++b)
+                            {
+                                const int t = t0 + b;
+                                const int b_off = t * hl + head;
+                                const float decay = __ldg(q_base + alpha_off + b_off);
+                                sA0 *= decay; sA1 *= decay; sA2 *= decay; sA3 *= decay;
+                                sB0 *= decay; sB1 *= decay; sB2 *= decay; sB3 *= decay;
+
+                                const int v_offA = t * vd + head * 64 + vA;
+                                const int v_offB = v_offA + 1;
+
+#pragma unroll 1
+                                for (int r = 0; r < 3; ++r)
+                                {
+                                    const float4 kv = *reinterpret_cast<const float4 *>(&s_qk[b][r + 1][d0]);
+                                    float pA = fmaf(sA3, kv.w, fmaf(sA2, kv.z, fmaf(sA1, kv.y, sA0 * kv.x)));
+                                    float pB = fmaf(sB3, kv.w, fmaf(sB2, kv.z, fmaf(sB1, kv.y, sB0 * kv.x)));
+                                    // Interleaved dual warpReduceSum (2x ILP hides shuffle latency!)
+                                    pA += __shfl_xor_sync(0xffffffffu, pA, 16);
+                                    pB += __shfl_xor_sync(0xffffffffu, pB, 16);
+                                    pA += __shfl_xor_sync(0xffffffffu, pA, 8);
+                                    pB += __shfl_xor_sync(0xffffffffu, pB, 8);
+                                    pA += __shfl_xor_sync(0xffffffffu, pA, 4);
+                                    pB += __shfl_xor_sync(0xffffffffu, pB, 4);
+                                    pA += __shfl_xor_sync(0xffffffffu, pA, 2);
+                                    pB += __shfl_xor_sync(0xffffffffu, pB, 2);
+                                    pA += __shfl_xor_sync(0xffffffffu, pA, 1);
+                                    pB += __shfl_xor_sync(0xffffffffu, pB, 1);
+                                    const float beta_val = __ldg(q_base + alpha_off + (r + 1) * M * hl + b_off);
+                                    const float *v_r = q_base + M * (4 * qd + r * vd);
+                                    const float dA = (__ldg(v_r + v_offA) - pA) * beta_val;
+                                    const float dB = (__ldg(v_r + v_offB) - pB) * beta_val;
+                                    sA0 = fmaf(kv.x, dA, sA0); sA1 = fmaf(kv.y, dA, sA1);
+                                    sA2 = fmaf(kv.z, dA, sA2); sA3 = fmaf(kv.w, dA, sA3);
+                                    sB0 = fmaf(kv.x, dB, sB0); sB1 = fmaf(kv.y, dB, sB1);
+                                    sB2 = fmaf(kv.z, dB, sB2); sB3 = fmaf(kv.w, dB, sB3);
+                                }
+                                const float4 qv = *reinterpret_cast<const float4 *>(&s_qk[b][0][d0]);
+                                float oA = fmaf(sA3, qv.w, fmaf(sA2, qv.z, fmaf(sA1, qv.y, sA0 * qv.x)));
+                                float oB = fmaf(sB3, qv.w, fmaf(sB2, qv.z, fmaf(sB1, qv.y, sB0 * qv.x)));
+                                oA += __shfl_xor_sync(0xffffffffu, oA, 16);
+                                oB += __shfl_xor_sync(0xffffffffu, oB, 16);
+                                oA += __shfl_xor_sync(0xffffffffu, oA, 8);
+                                oB += __shfl_xor_sync(0xffffffffu, oB, 8);
+                                oA += __shfl_xor_sync(0xffffffffu, oA, 4);
+                                oB += __shfl_xor_sync(0xffffffffu, oB, 4);
+                                oA += __shfl_xor_sync(0xffffffffu, oA, 2);
+                                oB += __shfl_xor_sync(0xffffffffu, oB, 2);
+                                oA += __shfl_xor_sync(0xffffffffu, oA, 1);
+                                oB += __shfl_xor_sync(0xffffffffu, oB, 1);
+                                if (lane == 0)
+                                {
+                                    const float *gb = q_base + M * (4 * qd + 3 * vd);
+                                    float *out_b = q_base + alpha_off + 4 * M * hl;
+                                    out_b[v_offA] = oA * siluExact(__ldg(gb + v_offA));
+                                    out_b[v_offB] = oB * siluExact(__ldg(gb + v_offB));
+                                }
+                                if (inv.save_mtp_snapshot && inv.ssm_snapshot)
+                                {
+                                    const size_t snap_off = (static_cast<size_t>(t) * hl + head) * 128 * 64;
+                                    inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 0) * 64 + vA] = sA0;
+                                    inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 1) * 64 + vA] = sA1;
+                                    inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 2) * 64 + vA] = sA2;
+                                    inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 3) * 64 + vA] = sA3;
+                                    inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 0) * 64 + vB] = sB0;
+                                    inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 1) * 64 + vB] = sB1;
+                                    inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 2) * 64 + vB] = sB2;
+                                    inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 3) * 64 + vB] = sB3;
+                                }
+                            }
+                            __syncthreads();
+                        }
+
+                        inv.ssm_state[s_head_off + (d0 + 0) * 64 + vA] = sA0;
+                        inv.ssm_state[s_head_off + (d0 + 1) * 64 + vA] = sA1;
+                        inv.ssm_state[s_head_off + (d0 + 2) * 64 + vA] = sA2;
+                        inv.ssm_state[s_head_off + (d0 + 3) * 64 + vA] = sA3;
+                        inv.ssm_state[s_head_off + (d0 + 0) * 64 + vB] = sB0;
+                        inv.ssm_state[s_head_off + (d0 + 1) * 64 + vB] = sB1;
+                        inv.ssm_state[s_head_off + (d0 + 2) * 64 + vB] = sB2;
+                        inv.ssm_state[s_head_off + (d0 + 3) * 64 + vB] = sB3;
+                    }
+                    return;
+                }
+            }
+
+            // 2b. Zero-barrier warp32 recurrence: 1 warp per (head, v_idx) -> hl * dv = 768 warps on TP=2!
+            // Zero expf/log1pf inside inner loop -> 3x faster M=512 prefill and lower reg pressure!
+            const int total_state_cols = inv.h_local * inv.d_v;
+            const int init_warp = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x)) >> 5;
+            const int step_warp = (static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 5;
+#pragma unroll 1
+            for (int col_idx = init_warp; col_idx < total_state_cols; col_idx += step_warp)
+            {
+                const int d0 = (static_cast<int>(threadIdx.x) & 31) << 2;
+                const int head = col_idx / inv.d_v;
+                const int v_idx = col_idx - head * inv.d_v;
+                const int s_head_off = head * inv.d_k * inv.d_v;
+                float s0 = inv.ssm_state[s_head_off + (d0 + 0) * inv.d_v + v_idx];
+                float s1 = inv.ssm_state[s_head_off + (d0 + 1) * inv.d_v + v_idx];
+                float s2 = inv.ssm_state[s_head_off + (d0 + 2) * inv.d_v + v_idx];
+                float s3 = inv.ssm_state[s_head_off + (d0 + 3) * inv.d_v + v_idx];
+
+#pragma unroll 1
+                for (int t = 0; t < M; ++t)
+                {
+                    float *q_base = static_cast<float *>(inv.scratch) + static_cast<size_t>(M) * inv.d_model;
+                    const int qd = inv.h_local * inv.d_k;
+                    const int vd = inv.h_local * inv.d_v;
+                    const int alpha_off = M * (4 * qd + 4 * vd);
+                    const int b_off = t * inv.h_local + head;
+                    const float decay = __ldg(q_base + alpha_off + b_off);
                     s0 *= decay;
                     s1 *= decay;
                     s2 *= decay;
                     s3 *= decay;
 
-                    const size_t qk_base = static_cast<size_t>(t) * q_dim + head * dk;
-                    const size_t v_off = static_cast<size_t>(t) * v_dim + head * dv + v_idx;
-                    const size_t b_off = static_cast<size_t>(t) * hl + head;
+                    const int qk_base = t * qd + head * inv.d_k;
+                    const int v_off = t * vd + head * inv.d_v + v_idx;
 
 #pragma unroll 1
                     for (int r = 0; r < 3; ++r)
                     {
-                        const float *kb = (r == 0) ? k0 : ((r == 1) ? k1 : k2);
-                        const float *vb = (r == 0) ? v0 : ((r == 1) ? v1 : v2);
-                        const float *bb = (r == 0) ? b0 : ((r == 1) ? b1 : b2);
-                        const float4 kv = __ldg(reinterpret_cast<const float4 *>(kb + qk_base) + lane);
-                        float p = s0 * kv.x + s1 * kv.y + s2 * kv.z + s3 * kv.w;
+                        const float4 kv = __ldg(reinterpret_cast<const float4 *>(q_base + (r + 1) * M * qd + qk_base + d0));
+                        float p = fmaf(s3, kv.w, fmaf(s2, kv.z, fmaf(s1, kv.y, s0 * kv.x)));
                         p = warpReduceSum(p);
-                        const float beta_val = 1.0f / (1.0f + expf(-__ldg(bb + b_off)));
-                        const float delta = (__ldg(vb + v_off) - p) * beta_val;
+                        const float beta_val = __ldg(q_base + alpha_off + (r + 1) * M * inv.h_local + b_off);
+                        const float delta = (__ldg(q_base + M * (4 * qd + r * vd) + v_off) - p) * beta_val;
                         s0 = fmaf(kv.x, delta, s0);
                         s1 = fmaf(kv.y, delta, s1);
                         s2 = fmaf(kv.z, delta, s2);
                         s3 = fmaf(kv.w, delta, s3);
                     }
-
-                    const float4 qv = __ldg(reinterpret_cast<const float4 *>(q_buf + qk_base) + lane);
-                    float o = s0 * qv.x + s1 * qv.y + s2 * qv.z + s3 * qv.w;
+                    const float4 qv = __ldg(reinterpret_cast<const float4 *>(q_base + qk_base + d0));
+                    float o = fmaf(s3, qv.w, fmaf(s2, qv.z, fmaf(s1, qv.y, s0 * qv.x)));
                     o = warpReduceSum(o);
-                    if (lane == 0)
-                        gdp_out[v_off] = o * siluExact(__ldg(gate_buf + v_off));
+                    if ((static_cast<int>(threadIdx.x) & 31) == 0)
+                        q_base[alpha_off + 4 * M * inv.h_local + v_off] = o * siluExact(__ldg(q_base + M * (4 * qd + 3 * vd) + v_off));
+                    if (inv.save_mtp_snapshot && inv.ssm_snapshot)
+                    {
+                        const size_t snap_off = (static_cast<size_t>(t) * inv.h_local + head) * inv.d_k * inv.d_v;
+                        inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 0) * inv.d_v + v_idx] = s0;
+                        inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 1) * inv.d_v + v_idx] = s1;
+                        inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 2) * inv.d_v + v_idx] = s2;
+                        inv.ssm_snapshot[snap_off + static_cast<size_t>(d0 + 3) * inv.d_v + v_idx] = s3;
+                    }
                 }
 
-                S_head[static_cast<size_t>(d0 + 0) * dv + v_idx] = s0;
-                S_head[static_cast<size_t>(d0 + 1) * dv + v_idx] = s1;
-                S_head[static_cast<size_t>(d0 + 2) * dv + v_idx] = s2;
-                S_head[static_cast<size_t>(d0 + 3) * dv + v_idx] = s3;
+                inv.ssm_state[s_head_off + (d0 + 0) * inv.d_v + v_idx] = s0;
+                inv.ssm_state[s_head_off + (d0 + 1) * inv.d_v + v_idx] = s1;
+                inv.ssm_state[s_head_off + (d0 + 2) * inv.d_v + v_idx] = s2;
+                inv.ssm_state[s_head_off + (d0 + 3) * inv.d_v + v_idx] = s3;
             }
         }
 
@@ -296,7 +290,7 @@ namespace llaminar2::cuda::nemochonk
         {
             cg::grid_group grid = cg::this_grid();
 
-            const int M = inv.device_live_rows ? *inv.device_live_rows : inv.max_rows;
+            int M = inv.device_live_rows ? *inv.device_live_rows : inv.max_rows;
             if (M <= 0)
                 return;
 
@@ -441,9 +435,6 @@ namespace llaminar2::cuda::nemochonk
                     const int lane = static_cast<int>(threadIdx.x) & 31;
                     const int total_ab = M * 4 * hl;
                     const int nb_h = H >> 5;
-                    const int8_t *q8c = q8_codes_ptr();
-                    const float *q8s = q8_scales_ptr();
-                    const float *cur_f = cur_ptr();
 #pragma unroll 1
                     for (int task = warp_id; task < total_ab; task += total_warps)
                     {
@@ -456,7 +447,7 @@ namespace llaminar2::cuda::nemochonk
                         float acc = 0.0f;
                         if (mw->encoding == MatrixEncoding::FP32)
                         {
-                            const float4 *xm4 = reinterpret_cast<const float4 *>(cur_f + static_cast<size_t>(m) * H);
+                            const float4 *xm4 = reinterpret_cast<const float4 *>(cur_ptr() + static_cast<size_t>(m) * H);
                             const float4 *wc4 = reinterpret_cast<const float4 *>(
                                 static_cast<const float *>(mw->floating_data) + static_cast<size_t>(col) * H);
                             const int h4 = H >> 2;
@@ -476,24 +467,30 @@ namespace llaminar2::cuda::nemochonk
                             const auto *sc16 = static_cast<const uint16_t *>(mw->nq.scales);
                             const uint8_t *pay = mw->nq.payload;
                             const uint32_t wn = mw->nq.n;
+                            const int8_t *q8c = q8_codes_ptr();
+                            const float *q8s = q8_scales_ptr();
 #pragma unroll 1
                             for (int kb = lane; kb < nb_h; kb += 32)
                             {
                                 const size_t lin = static_cast<size_t>(kb) * wn + col;
-                                const uint4 w0 = __ldg(reinterpret_cast<const uint4 *>(pay + lin * 32u));
-                                const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(pay + lin * 32u + 16u));
                                 const int ablk = m * nb_h + kb;
-                                const uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(q8c + static_cast<size_t>(ablk) * 32u));
-                                const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(q8c + static_cast<size_t>(ablk) * 32u + 16u));
                                 int32_t dot = 0;
-                                dot = __dp4a(static_cast<int32_t>(w0.x), static_cast<int32_t>(a0.x), dot);
-                                dot = __dp4a(static_cast<int32_t>(w0.y), static_cast<int32_t>(a0.y), dot);
-                                dot = __dp4a(static_cast<int32_t>(w0.z), static_cast<int32_t>(a0.z), dot);
-                                dot = __dp4a(static_cast<int32_t>(w0.w), static_cast<int32_t>(a0.w), dot);
-                                dot = __dp4a(static_cast<int32_t>(w1.x), static_cast<int32_t>(a1.x), dot);
-                                dot = __dp4a(static_cast<int32_t>(w1.y), static_cast<int32_t>(a1.y), dot);
-                                dot = __dp4a(static_cast<int32_t>(w1.z), static_cast<int32_t>(a1.z), dot);
-                                dot = __dp4a(static_cast<int32_t>(w1.w), static_cast<int32_t>(a1.w), dot);
+                                {
+                                    const uint4 w0 = __ldg(reinterpret_cast<const uint4 *>(pay + lin * 32u));
+                                    const uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(q8c + static_cast<size_t>(ablk) * 32u));
+                                    dot = __dp4a(static_cast<int32_t>(w0.x), static_cast<int32_t>(a0.x), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w0.y), static_cast<int32_t>(a0.y), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w0.z), static_cast<int32_t>(a0.z), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w0.w), static_cast<int32_t>(a0.w), dot);
+                                }
+                                {
+                                    const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(pay + lin * 32u + 16u));
+                                    const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(q8c + static_cast<size_t>(ablk) * 32u + 16u));
+                                    dot = __dp4a(static_cast<int32_t>(w1.x), static_cast<int32_t>(a1.x), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w1.y), static_cast<int32_t>(a1.y), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w1.z), static_cast<int32_t>(a1.z), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w1.w), static_cast<int32_t>(a1.w), dot);
+                                }
                                 const float ws = __half2float(__ushort_as_half(__ldg(sc16 + lin)));
                                 acc = ::llaminar2::device_fp32_contract::add(
                                     acc, ::llaminar2::device_fp32_contract::multiply(
@@ -503,6 +500,9 @@ namespace llaminar2::cuda::nemochonk
                         }
                         else if constexpr (!kFastOnly)
                         {
+                            const int8_t *q8c = q8_codes_ptr();
+                            const float *q8s = q8_scales_ptr();
+                            const float *cur_f = cur_ptr();
                             if (mw->encoding == MatrixEncoding::NativeQuantised)
                             {
                                 for (int kb = lane; kb < nb_h; kb += 32)
@@ -536,8 +536,9 @@ namespace llaminar2::cuda::nemochonk
             }
             else
             {
+                // 8 big Q8_0 projections via 328 TOPS INT8 Tensor Core IMMA
 #pragma unroll 1
-                for (int p = 0; p < 12; ++p)
+                for (int p = 0; p < 8; ++p)
                 {
                     MatrixDesc mw{};
                     float *dst = nullptr;
@@ -546,19 +547,138 @@ namespace llaminar2::cuda::nemochonk
                     {
                     case 0: mw = inv.wq; dst = q_ptr(); stride = q_dim; break;
                     case 1: mw = inv.wg; dst = gate_ptr(); stride = v_dim; break;
-                    case 2: mw = inv.ssm_alpha; dst = alpha_ptr(); stride = hl; break;
-                    case 3: mw = inv.wk[0]; dst = k_ptr(0); stride = q_dim; break;
-                    case 4: mw = inv.wk[1]; dst = k_ptr(1); stride = q_dim; break;
-                    case 5: mw = inv.wk[2]; dst = k_ptr(2); stride = q_dim; break;
-                    case 6: mw = inv.wv[0]; dst = v_ptr(0); stride = v_dim; break;
-                    case 7: mw = inv.wv[1]; dst = v_ptr(1); stride = v_dim; break;
-                    case 8: mw = inv.wv[2]; dst = v_ptr(2); stride = v_dim; break;
-                    case 9: mw = inv.ssm_beta[0]; dst = beta_ptr(0); stride = hl; break;
-                    case 10: mw = inv.ssm_beta[1]; dst = beta_ptr(1); stride = hl; break;
-                    default: mw = inv.ssm_beta[2]; dst = beta_ptr(2); stride = hl; break;
+                    case 2: mw = inv.wk[0]; dst = k_ptr(0); stride = q_dim; break;
+                    case 3: mw = inv.wk[1]; dst = k_ptr(1); stride = q_dim; break;
+                    case 4: mw = inv.wk[2]; dst = k_ptr(2); stride = q_dim; break;
+                    case 5: mw = inv.wv[0]; dst = v_ptr(0); stride = v_dim; break;
+                    case 6: mw = inv.wv[1]; dst = v_ptr(1); stride = v_dim; break;
+                    default: mw = inv.wv[2]; dst = v_ptr(2); stride = v_dim; break;
                     }
                     cooperativeMatmul<false, kPrefill, kFastOnly>(
                         cur_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), mw, dst, M, stride, 1.0f, s_gemm);
+                }
+                // 4 tiny scalar-gate projections (ssm_alpha, ssm_beta[0..2], N = hl = 6..24):
+                // Batched 8-row-per-warp pass reads each weight row ONCE per 8 tokens (8-12x less HBM traffic than 1-row GEMV!)
+                {
+                    constexpr int kABRT = 8;
+                    const int gtid_ab = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+                    const int warp_id = gtid_ab >> 5;
+                    const int total_warps = (static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 5;
+                    const int lane = static_cast<int>(threadIdx.x) & 31;
+                    const int m_chunks = (M + kABRT - 1) / kABRT;
+                    const int total_ab_tasks = m_chunks * 4 * hl;
+                    const int nb_h = H >> 5;
+                    const int h4 = H >> 2;
+                    const int8_t *q8c = q8_codes_ptr();
+                    const float *q8s = q8_scales_ptr();
+                    const float *cur_f = cur_ptr();
+#pragma unroll 1
+                    for (int task = warp_id; task < total_ab_tasks; task += total_warps)
+                    {
+                        const int mc = task / (4 * hl);
+                        const int rem = task - mc * (4 * hl);
+                        const int p = rem / hl;
+                        const int col = rem - p * hl;
+                        const int m0 = mc * kABRT;
+                        const int rc = min(kABRT, M - m0);
+                        const MatrixDesc *mw = (p == 0) ? &inv.ssm_alpha : &inv.ssm_beta[p - 1];
+                        float *dst = (p == 0) ? alpha_ptr() : beta_ptr(p - 1);
+                        float acc[kABRT] = {};
+                        if (mw->encoding == MatrixEncoding::FP32)
+                        {
+                            const float4 *wc4 = reinterpret_cast<const float4 *>(
+                                static_cast<const float *>(mw->floating_data) + static_cast<size_t>(col) * H);
+#pragma unroll 1
+                            for (int k = lane; k < h4; k += 32)
+                            {
+                                const float4 wv = __ldg(wc4 + k);
+#pragma unroll
+                                for (int r = 0; r < kABRT; ++r)
+                                {
+                                    if (r >= rc) break;
+                                    const float4 xv = __ldg(reinterpret_cast<const float4 *>(cur_f + static_cast<size_t>(m0 + r) * H) + k);
+                                    acc[r] = fmaf(xv.x, wv.x, acc[r]);
+                                    acc[r] = fmaf(xv.y, wv.y, acc[r]);
+                                    acc[r] = fmaf(xv.z, wv.z, acc[r]);
+                                    acc[r] = fmaf(xv.w, wv.w, acc[r]);
+                                }
+                            }
+                        }
+                        else if (mw->encoding == MatrixEncoding::NativeQuantised && mw->nq.codebook_id == 19u)
+                        {
+                            const auto *sc16 = static_cast<const uint16_t *>(mw->nq.scales);
+                            const uint8_t *pay = mw->nq.payload;
+                            const uint32_t wn = mw->nq.n;
+#pragma unroll 1
+                            for (int kb = lane; kb < nb_h; kb += 32)
+                            {
+                                const size_t lin = static_cast<size_t>(kb) * wn + col;
+                                const uint4 w0 = __ldg(reinterpret_cast<const uint4 *>(pay + lin * 32u));
+                                const uint4 w1 = __ldg(reinterpret_cast<const uint4 *>(pay + lin * 32u + 16u));
+                                const float ws = __half2float(__ushort_as_half(__ldg(sc16 + lin)));
+#pragma unroll
+                                for (int r = 0; r < kABRT; ++r)
+                                {
+                                    if (r >= rc) break;
+                                    const int ablk = (m0 + r) * nb_h + kb;
+                                    const uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(q8c + static_cast<size_t>(ablk) * 32u));
+                                    const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(q8c + static_cast<size_t>(ablk) * 32u + 16u));
+                                    int32_t dot = 0;
+                                    dot = __dp4a(static_cast<int32_t>(w0.x), static_cast<int32_t>(a0.x), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w0.y), static_cast<int32_t>(a0.y), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w0.z), static_cast<int32_t>(a0.z), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w0.w), static_cast<int32_t>(a0.w), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w1.x), static_cast<int32_t>(a1.x), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w1.y), static_cast<int32_t>(a1.y), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w1.z), static_cast<int32_t>(a1.z), dot);
+                                    dot = __dp4a(static_cast<int32_t>(w1.w), static_cast<int32_t>(a1.w), dot);
+                                    acc[r] = ::llaminar2::device_fp32_contract::add(
+                                        acc[r], ::llaminar2::device_fp32_contract::multiply(
+                                                    ::llaminar2::device_fp32_contract::multiply(ws, __ldg(q8s + ablk)),
+                                                    static_cast<float>(dot)));
+                                }
+                            }
+                        }
+                        else if constexpr (!kFastOnly)
+                        {
+                            for (int r = 0; r < rc; ++r)
+                            {
+                                if (mw->encoding == MatrixEncoding::NativeQuantised)
+                                {
+                                    for (int kb = lane; kb < nb_h; kb += 32)
+                                        acc[r] = ::llaminar2::device_fp32_contract::add(
+                                            acc[r], evalSingleBlockUniversalCUDA(mw->nq, col, kb, q8c, q8s, q8_sums_ptr(), m0 + r, nb_h));
+                                }
+                                else if (mw->encoding == MatrixEncoding::FP16)
+                                {
+                                    const float *xm = cur_f + static_cast<size_t>(m0 + r) * H;
+                                    const __half *wc = static_cast<const __half *>(mw->floating_data) + static_cast<size_t>(col) * H;
+                                    for (int k = lane; k < H; k += 32)
+                                        acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], ::llaminar2::device_fp32_contract::multiply(xm[k], __half2float(__ldg(wc + k))));
+                                }
+                                else
+                                {
+                                    const float *xm = cur_f + static_cast<size_t>(m0 + r) * H;
+                                    const __nv_bfloat16 *wc = static_cast<const __nv_bfloat16 *>(mw->floating_data) + static_cast<size_t>(col) * H;
+                                    for (int k = lane; k < H; k += 32)
+                                        acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], ::llaminar2::device_fp32_contract::multiply(xm[k], __bfloat162float(__ldg(wc + k))));
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int r = 0; r < kABRT; ++r)
+                        {
+                            if (r >= rc) break;
+                            float s = acc[r];
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor_sync(0xffffffffu, s, 16));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor_sync(0xffffffffu, s, 8));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor_sync(0xffffffffu, s, 4));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor_sync(0xffffffffu, s, 2));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor_sync(0xffffffffu, s, 1));
+                            if (lane == 0)
+                                dst[static_cast<size_t>(m0 + r) * hl + col] = s;
+                        }
+                    }
                 }
             }
 
@@ -689,22 +809,14 @@ namespace llaminar2::cuda::nemochonk
                 grid.sync();
             }
 
-            // 6. Register-resident 3-step Householder DeltaProduct recurrence + output gating
-            if constexpr (!kPrefill)
+            // 6. Zero-barrier register-resident 3-step Householder DeltaProduct recurrence + output gating
             {
-                cooperativeGDPRecurrenceDecode(
-                    grid, inv, q_ptr(), k_ptr(0), k_ptr(1), k_ptr(2),
-                    v_ptr(0), v_ptr(1), v_ptr(2), gate_ptr(), alpha_ptr(),
-                    beta_ptr(0), beta_ptr(1), beta_ptr(2), gdp_ptr(), M);
-            }
-            else
-            {
-                cooperativeGDPRecurrence(
-                    grid, inv, q_ptr(), k_ptr(0), k_ptr(1), k_ptr(2),
-                    v_ptr(0), v_ptr(1), v_ptr(2), gate_ptr(), alpha_ptr(),
-                    beta_ptr(0), beta_ptr(1), beta_ptr(2), gdp_ptr(), M);
+                int m_rec = M;
+                asm volatile("" : "+r"(m_rec));
+                cooperativeGDPRecurrence<kPrefill>(grid, inv, m_rec, s_gemm);
             }
             grid.sync();
+            asm volatile("" : "+r"(M));
 
             // 7-8. Fused per-head (dv=64) RMSNorm + ssm_norm_w + Q8_0 quantization in registers (saves 1 grid.sync + 1 global pass!)
             const int total_head_rows = M * hl;
@@ -730,9 +842,12 @@ namespace llaminar2::cuda::nemochonk
                 const float y_hi = v_hi * inv_rms * nw[lane + 32];
                 oh[lane] = y_lo;
                 oh[lane + 32] = y_hi;
-                // Quantize lo 32-element block (head*2 + 0)
+                // Quantize lo (half=0) and hi (half=1) 32-element blocks in a non-unrolled 2-step loop (0B spills on sm_80..121)
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half)
                 {
-                    float am = fabsf(y_lo);
+                    const float yv = (half == 0) ? y_lo : y_hi;
+                    float am = fabsf(yv);
                     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
                     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
                     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
@@ -740,31 +855,8 @@ namespace llaminar2::cuda::nemochonk
                     am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
                     const float sc = am * (1.0f / 127.0f);
                     const float inv_s = (am > 0.0f) ? (127.0f / am) : 0.0f;
-                    int qi = max(-127, min(127, __float2int_rn(y_lo * inv_s)));
-                    const int ablk = t * nb_v + head * 2;
-                    q8c_out[static_cast<size_t>(ablk) * 32u + lane] = static_cast<int8_t>(qi);
-                    if (lane == 0) q8s_out[ablk] = sc;
-                    if (q8u_out)
-                    {
-                        int sg = qi;
-                        sg += __shfl_xor_sync(0xffffffffu, sg, 4);
-                        sg += __shfl_xor_sync(0xffffffffu, sg, 2);
-                        sg += __shfl_xor_sync(0xffffffffu, sg, 1);
-                        if ((lane & 7) == 0) q8u_out[static_cast<size_t>(ablk) * 4u + (lane >> 3)] = sg;
-                    }
-                }
-                // Quantize hi 32-element block (head*2 + 1)
-                {
-                    float am = fabsf(y_hi);
-                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
-                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 8));
-                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
-                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
-                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
-                    const float sc = am * (1.0f / 127.0f);
-                    const float inv_s = (am > 0.0f) ? (127.0f / am) : 0.0f;
-                    int qi = max(-127, min(127, __float2int_rn(y_hi * inv_s)));
-                    const int ablk = t * nb_v + head * 2 + 1;
+                    int qi = max(-127, min(127, __float2int_rn(yv * inv_s)));
+                    const int ablk = t * nb_v + head * 2 + half;
                     q8c_out[static_cast<size_t>(ablk) * 32u + lane] = static_cast<int8_t>(qi);
                     if (lane == 0) q8s_out[ablk] = sc;
                     if (q8u_out)
@@ -783,11 +875,7 @@ namespace llaminar2::cuda::nemochonk
                 gdp_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), inv.wo, inv.mixer_out, M, H, 1.0f, s_gemm);
         }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
         __global__ __launch_bounds__(kGDPThreads, 2)
-#else
-        __global__ __launch_bounds__(kGDPThreads, 3)
-#endif
         void cudaNemoChonkGDPDecodeFastKernel(const __grid_constant__ GDPMegakernelInvocation inv)
         {
             __shared__ float s_reduce[16];

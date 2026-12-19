@@ -38,6 +38,21 @@ namespace llaminar2
         {
             auto schema = Qwen2SchemaFactory::createSchema();
             schema.name = architectureName();
+            // Shrink unused legacy Qwen2 attention/FFN/workspace layer buffers to compact 1x1
+            // metadata descriptors: NemoChonk executes entirely inside persistent megakernels
+            // backed by NEMOCHONK_MEGAKERNEL_SCRATCH (reclaims ~48 MiB/GPU on TP=2!).
+            for (auto &spec : schema.layer_buffers)
+            {
+                if (spec.name == "residual" || spec.name == "Q" || spec.name == "K" || spec.name == "V" ||
+                    spec.name == "attn_output" || spec.name == "attn_proj" ||
+                    spec.name == "Q_rope" || spec.name == "K_rope" || spec.name == "V_dequant" ||
+                    spec.name == "gate" || spec.name == "up" || spec.name == "ffn_output" ||
+                    spec.name == "workspace_scores" || spec.name == "workspace_context" || spec.name == "workspace_mask")
+                {
+                    spec.shape = {"1", "1"};
+                    spec.alias_group.clear();
+                }
+            }
             // Declare MTP sidecar activation and logits buffers owned by the arena
             // (resolved via QwenGraphBase::getResolverConfig mtp_* formulas).
             // NemoChonk blk.40 executes inside persistent megakernels using

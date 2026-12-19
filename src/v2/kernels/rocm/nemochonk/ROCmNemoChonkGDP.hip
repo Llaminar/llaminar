@@ -13,39 +13,36 @@ namespace llaminar2::rocm::nemochonk
         constexpr int kGDPThreads = 256;
 
         /**
-         * @brief 100% coalesced `v`-inner 4-CTA-per-head GDP recurrence for Decode/MTP (`M <= 16`).
+         * @brief 100% HBM2-coalesced `v`-inner 8-CTA-per-head GDP recurrence for ROCm Decode/MTP (`M <= 16`).
+         *
+         * Uses precomputed `decay` and `sigmoid(beta[0..2])` (zero `expf`/`log1pf` inside loop) and
+         * wave64-parallel reduction across `d_group` (zero 32-step serial loop!).
          */
         __device__ __forceinline__ void cooperativeGDPRecurrenceDecode(
             const ROCmGridSync &grid,
-            int hl,
-            int dk,
-            int dv,
-            float decay_min,
-            const float *__restrict__ ssm_a,
-            const float *__restrict__ ssm_dt_bias,
-            float *__restrict__ ssm_state,
-            float *__restrict__ q_buf,
-            float *__restrict__ k0,
-            float *__restrict__ k1,
-            float *__restrict__ k2,
-            const float *__restrict__ v0,
-            const float *__restrict__ v1,
-            const float *__restrict__ v2,
-            const float *__restrict__ gate_buf,
-            const float *__restrict__ alpha_buf,
-            const float *__restrict__ b0,
-            const float *__restrict__ b1,
-            const float *__restrict__ b2,
-            float *__restrict__ gdp_out,
-            int M,
-            float *__restrict__ ssm_snapshot = nullptr)
+            const GDPMegakernelInvocation &inv,
+            int M)
         {
             __shared__ float s_qk[128];
             __shared__ float s_proj[32][8];
             __shared__ float s_delta[8];
 
+            const int hl = inv.h_local;
+            const int dk = inv.d_k;
+            const int dv = inv.d_v;
+            const int H = inv.d_model;
             const int q_dim = hl * dk;
             const int v_dim = hl * dv;
+            const size_t q_stride_buf = static_cast<size_t>(M) * q_dim;
+            const size_t v_stride_buf = static_cast<size_t>(M) * v_dim;
+            const size_t b_stride_buf = static_cast<size_t>(M) * hl;
+            float *q_base = static_cast<float *>(inv.scratch) + static_cast<size_t>(M) * H;
+            float *v_base = q_base + 4u * q_stride_buf;
+            float *gate_buf = v_base + 3u * v_stride_buf;
+            float *alpha_base = gate_buf + v_stride_buf;
+            float *gdp_out = alpha_base + 4u * b_stride_buf;
+            float *ssm_snapshot = inv.save_mtp_snapshot ? inv.ssm_snapshot : nullptr;
+
             const int tid = static_cast<int>(threadIdx.x);
             const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
             const int gstride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
@@ -54,15 +51,13 @@ namespace llaminar2::rocm::nemochonk
             const int lane = tid & 63;
             const float q_scale = rsqrtf(static_cast<float>(dk));
 
-            // 1. Single flat pass L2-normalization across all 4 buffers (q, k0, k1, k2 — ternary keeps ptrs in SGPRs!)
+            // 1. Single flat L2-norm across (q, k0, k1, k2) + parallel precomputation of decay & sigmoid(beta)
             const int total_vecs = M * hl;
             const int total_4 = 4 * total_vecs;
             for (int idx = wave_id; idx < total_4; idx += total_waves)
             {
                 const int b = idx / total_vecs;
-                const int vh = idx - b * total_vecs;
-                float *buf_b = (b == 0) ? q_buf : ((b == 1) ? k0 : ((b == 2) ? k1 : k2));
-                float *v = buf_b + static_cast<size_t>(vh) * dk;
+                float *v = q_base + static_cast<size_t>(idx) * dk;
                 const float x0 = v[lane];
                 const float x1 = v[lane + 64];
                 float ss = x0 * x0 + x1 * x1;
@@ -76,10 +71,22 @@ namespace llaminar2::rocm::nemochonk
                 v[lane] = x0 * inv_n;
                 v[lane + 64] = x1 * inv_n;
             }
+            for (int idx = gtid; idx < total_vecs; idx += gstride)
+            {
+                const int head = idx % hl;
+                float g = softplusExact(alpha_base[idx] + inv.ssm_dt_bias[head]) * inv.ssm_a[head];
+                if (inv.decay_min < 0.0f)
+                    g = fmaxf(inv.decay_min, fminf(0.0f, g));
+                alpha_base[idx] = expf(g);
+            }
+            const int total_b3 = 3 * total_vecs;
+            float *beta_flat = alpha_base + total_vecs;
+            for (int idx = gtid; idx < total_b3; idx += gstride)
+                beta_flat[idx] = 1.0f / (1.0f + expf(-beta_flat[idx]));
             grid.sync();
 
-            // 2. 8-CTA-per-head recurrence (48 CTAs active on TP=4, s_reg[4] -> half VGPRs -> 3 CTAs/CU!)
-            const int v_tiles = dv >> 3;   // 8
+            // 2. Coalesced 8-CTA-per-head recurrence (100% contiguous 32B HBM2 loads on S_head!)
+            const int v_tiles = dv >> 3;
             const int total_tiles = hl * v_tiles;
             const int d_group = tid >> 3;  // 0..31 (each owns 4 d-rows)
             const int v_lane = tid & 7;    // 0..7 contiguous v-dim
@@ -88,53 +95,50 @@ namespace llaminar2::rocm::nemochonk
             {
                 const int head = tile / v_tiles;
                 const int v_idx = (tile - head * v_tiles) * 8 + v_lane;
-                float *S_head = ssm_state + static_cast<size_t>(head) * dk * dv;
+                float *S_head = inv.ssm_state + static_cast<size_t>(head) * dk * dv;
 
                 float s_reg[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
                     s_reg[i] = S_head[static_cast<size_t>(d_group * 4 + i) * dv + v_idx];
 
-                const float a_val = ssm_a[head];
-                const float dt_b = ssm_dt_bias[head];
-
+#pragma unroll 1
                 for (int t = 0; t < M; ++t)
                 {
-                    float g = softplusExact(alpha_buf[static_cast<size_t>(t) * hl + head] + dt_b) * a_val;
-                    if (decay_min < 0.0f)
-                        g = fmaxf(decay_min, fminf(0.0f, g));
-                    const float decay = expf(g);
+                    const size_t b_off = static_cast<size_t>(t) * hl + head;
+                    const float decay = alpha_base[b_off];
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         s_reg[i] *= decay;
 
                     const size_t qk_base = static_cast<size_t>(t) * q_dim + head * dk;
                     const size_t v_off = static_cast<size_t>(t) * v_dim + head * dv + v_idx;
-                    const size_t b_off = static_cast<size_t>(t) * hl + head;
 
 #pragma unroll 1
                     for (int rk = 0; rk < 3; ++rk)
                     {
-                        const float *kb = (rk == 0) ? k0 : ((rk == 1) ? k1 : k2);
-                        const float *vb = (rk == 0) ? v0 : ((rk == 1) ? v1 : v2);
-                        const float *bb = (rk == 0) ? b0 : ((rk == 1) ? b1 : b2);
+                        const float *kb = q_base + static_cast<size_t>(rk + 1) * q_stride_buf + qk_base;
+                        const float *vb = v_base + static_cast<size_t>(rk) * v_stride_buf + v_off;
+                        const float beta_val = alpha_base[static_cast<size_t>(rk + 1) * b_stride_buf + b_off];
                         if (tid < 128)
-                            s_qk[tid] = kb[qk_base + tid];
+                            s_qk[tid] = kb[tid];
                         __syncthreads();
                         float p_acc = 0.0f;
 #pragma unroll
                         for (int i = 0; i < 4; ++i)
                             p_acc = fmaf(s_reg[i], s_qk[d_group * 4 + i], p_acc);
-                        s_proj[d_group][v_lane] = p_acc;
+                        // Reduce 8 d-groups within each wave64 (3 shuffles!), then only 4 wave partials via LDS!
+                        p_acc += __shfl_xor(p_acc, 32, 64);
+                        p_acc += __shfl_xor(p_acc, 16, 64);
+                        p_acc += __shfl_xor(p_acc, 8, 64);
+                        if ((d_group & 7) == 0)
+                            s_proj[d_group >> 3][v_lane] = p_acc;
                         __syncthreads();
                         if (d_group == 0)
                         {
-                            float p_sum = 0.0f;
-#pragma unroll
-                            for (int g_idx = 0; g_idx < 32; ++g_idx)
-                                p_sum += s_proj[g_idx][v_lane];
-                            const float beta_val = 1.0f / (1.0f + expf(-bb[b_off]));
-                            s_delta[v_lane] = (vb[v_off] - p_sum) * beta_val;
+                            const float p_sum = (s_proj[0][v_lane] + s_proj[1][v_lane]) +
+                                                (s_proj[2][v_lane] + s_proj[3][v_lane]);
+                            s_delta[v_lane] = (*vb - p_sum) * beta_val;
                         }
                         __syncthreads();
                         const float d_val = s_delta[v_lane];
@@ -145,20 +149,22 @@ namespace llaminar2::rocm::nemochonk
                     }
 
                     if (tid < 128)
-                        s_qk[tid] = q_buf[qk_base + tid];
+                        s_qk[tid] = q_base[qk_base + tid];
                     __syncthreads();
                     float o_acc = 0.0f;
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         o_acc = fmaf(s_reg[i], s_qk[d_group * 4 + i], o_acc);
-                    s_proj[d_group][v_lane] = o_acc;
+                    o_acc += __shfl_xor(o_acc, 32, 64);
+                    o_acc += __shfl_xor(o_acc, 16, 64);
+                    o_acc += __shfl_xor(o_acc, 8, 64);
+                    if ((d_group & 7) == 0)
+                        s_proj[d_group >> 3][v_lane] = o_acc;
                     __syncthreads();
                     if (d_group == 0)
                     {
-                        float o_sum = 0.0f;
-#pragma unroll
-                        for (int g_idx = 0; g_idx < 32; ++g_idx)
-                            o_sum += s_proj[g_idx][v_lane];
+                        const float o_sum = (s_proj[0][v_lane] + s_proj[1][v_lane]) +
+                                            (s_proj[2][v_lane] + s_proj[3][v_lane]);
                         gdp_out[v_off] = o_sum * siluExact(gate_buf[v_off]);
                     }
                     if (ssm_snapshot)
@@ -178,41 +184,32 @@ namespace llaminar2::rocm::nemochonk
         }
 
         /**
-         * @brief Zero-barrier 512-wave (`hl * dv`) register-resident Gated DeltaProduct (P=3) recurrence!
+         * @brief Zero-barrier `hl * dv` wave64 register-resident Gated DeltaProduct (P=3) prefill recurrence!
          *
-         * Pre-normalizes `q` and `k[0..2]` across all `M * hl` vectors in parallel, then assigns
-         * ONE wave64 (64 lanes x 2 dims = `dk=128`) per `(head, v_idx)` so all `hl * dv = 512`
-         * state columns execute across ALL 60 CUs with ZERO `__syncthreads()`, ZERO LDS, and
-         * 100% register-resident state `s0, s1` across all `M` tokens (40x faster on M=512,
-         * strict 0-ULP serial-row equivalence for MTP verifier!).
+         * Precomputes `decay` and `sigmoid(beta[0..2])` in-place before the recurrence loop (eliminates
+         * 4096x redundant expf/log1pf calls per (t, head) during M=512 prefill!).
          */
         __device__ __forceinline__ void cooperativeGDPRecurrence(
             const ROCmGridSync &grid,
-            int hl,
-            int dk,
-            int dv,
-            float decay_min,
-            const float *__restrict__ ssm_a,
-            const float *__restrict__ ssm_dt_bias,
-            float *__restrict__ ssm_state,
-            float *__restrict__ q_buf,
-            float *__restrict__ k0,
-            float *__restrict__ k1,
-            float *__restrict__ k2,
-            const float *__restrict__ v0,
-            const float *__restrict__ v1,
-            const float *__restrict__ v2,
-            const float *__restrict__ gate_buf,
-            const float *__restrict__ alpha_buf,
-            const float *__restrict__ b0,
-            const float *__restrict__ b1,
-            const float *__restrict__ b2,
-            float *__restrict__ gdp_out,
-            int M,
-            float *__restrict__ ssm_snapshot = nullptr)
+            const GDPMegakernelInvocation &inv,
+            int M)
         {
+            const int hl = inv.h_local;
+            const int dk = inv.d_k;
+            const int dv = inv.d_v;
+            const int H = inv.d_model;
             const int q_dim = hl * dk;
             const int v_dim = hl * dv;
+            const size_t q_stride_buf = static_cast<size_t>(M) * q_dim;
+            const size_t v_stride_buf = static_cast<size_t>(M) * v_dim;
+            const size_t b_stride_buf = static_cast<size_t>(M) * hl;
+            float *q_base = static_cast<float *>(inv.scratch) + static_cast<size_t>(M) * H;
+            float *v_base = q_base + 4u * q_stride_buf;
+            float *gate_buf = v_base + 3u * v_stride_buf;
+            float *alpha_base = gate_buf + v_stride_buf;
+            float *gdp_out = alpha_base + 4u * b_stride_buf;
+            float *ssm_snapshot = inv.save_mtp_snapshot ? inv.ssm_snapshot : nullptr;
+
             const int tid = static_cast<int>(threadIdx.x);
             const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
             const int gstride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
@@ -221,81 +218,84 @@ namespace llaminar2::rocm::nemochonk
             const int lane = tid & 63;
             const float q_scale = rsqrtf(static_cast<float>(dk));
 
-            // 1. Parallel L2-normalization of q (with q_scale) and k[0..2] across all M * hl vectors!
-            // 1 wave64 per (t, head) vector of length dk=128 (2 elements/lane) -> < 10 us for M=512!
+            // 1. Single flat pass L2-normalization across (q, k0, k1, k2) + parallel precompute decay & sigmoid(beta)
             const int total_vecs = M * hl;
-            auto norm_buf = [&](float *buf, float extra_scale) __attribute__((always_inline)) {
-                for (int vh = wave_id; vh < total_vecs; vh += total_waves)
-                {
-                    float *v = buf + static_cast<size_t>(vh) * dk;
-                    const float x0 = v[lane];
-                    const float x1 = v[lane + 64];
-                    float ss = x0 * x0 + x1 * x1;
-                    ss += __shfl_xor(ss, 32, 64);
-                    ss += __shfl_xor(ss, 16, 64);
-                    ss += __shfl_xor(ss, 8, 64);
-                    ss += __shfl_xor(ss, 4, 64);
-                    ss += __shfl_xor(ss, 2, 64);
-                    ss += __shfl_xor(ss, 1, 64);
-                    const float inv = extra_scale * rsqrtf(fmaxf(ss, 1e-12f));
-                    v[lane] = x0 * inv;
-                    v[lane + 64] = x1 * inv;
-                }
-            };
-            norm_buf(q_buf, q_scale);
-            norm_buf(k0, 1.0f);
-            norm_buf(k1, 1.0f);
-            norm_buf(k2, 1.0f);
+            const int total_4 = 4 * total_vecs;
+            for (int idx = wave_id; idx < total_4; idx += total_waves)
+            {
+                const int b = idx / total_vecs;
+                float *v = q_base + static_cast<size_t>(idx) * dk;
+                const float x0 = v[lane];
+                const float x1 = v[lane + 64];
+                float ss = x0 * x0 + x1 * x1;
+                ss += __shfl_xor(ss, 32, 64);
+                ss += __shfl_xor(ss, 16, 64);
+                ss += __shfl_xor(ss, 8, 64);
+                ss += __shfl_xor(ss, 4, 64);
+                ss += __shfl_xor(ss, 2, 64);
+                ss += __shfl_xor(ss, 1, 64);
+                const float inv_n = ((b == 0) ? q_scale : 1.0f) * rsqrtf(fmaxf(ss, 1e-12f));
+                v[lane] = x0 * inv_n;
+                v[lane + 64] = x1 * inv_n;
+            }
+            for (int idx = gtid; idx < total_vecs; idx += gstride)
+            {
+                const int head = idx % hl;
+                float g = softplusExact(alpha_base[idx] + inv.ssm_dt_bias[head]) * inv.ssm_a[head];
+                if (inv.decay_min < 0.0f)
+                    g = fmaxf(inv.decay_min, fminf(0.0f, g));
+                alpha_base[idx] = expf(g);
+            }
+            const int total_b3 = 3 * total_vecs;
+            float *beta_flat = alpha_base + total_vecs;
+            for (int idx = gtid; idx < total_b3; idx += gstride)
+                beta_flat[idx] = 1.0f / (1.0f + expf(-beta_flat[idx]));
             grid.sync();
 
-            // 2. Zero-barrier wave64 recurrence: 1 wave per (head, v_idx) -> hl * dv = 512+ waves!
+            // 2. Zero-barrier wave64 recurrence: 1 wave per (head, v_idx) -> 384 waves fit in 1 wave at (256, 2) on 60 CUs!
             const int total_state_cols = hl * dv;
             for (int col_idx = wave_id; col_idx < total_state_cols; col_idx += total_waves)
             {
                 const int head = col_idx / dv;
                 const int v_idx = col_idx - head * dv;
-                float *S_head = ssm_state + static_cast<size_t>(head) * dk * dv;
+                float *S_head = inv.ssm_state + static_cast<size_t>(head) * dk * dv;
                 float s0 = S_head[static_cast<size_t>(lane) * dv + v_idx];
                 float s1 = S_head[static_cast<size_t>(lane + 64) * dv + v_idx];
 
-                const float a_val = ssm_a[head];
-                const float dt_b = ssm_dt_bias[head];
-
+#pragma unroll 1
                 for (int t = 0; t < M; ++t)
                 {
-                    float g = softplusExact(alpha_buf[static_cast<size_t>(t) * hl + head] + dt_b) * a_val;
-                    if (decay_min < 0.0f)
-                        g = fmaxf(decay_min, fminf(0.0f, g));
-                    const float decay = expf(g);
+                    const size_t b_off = static_cast<size_t>(t) * hl + head;
+                    const float decay = alpha_base[b_off];
                     s0 *= decay;
                     s1 *= decay;
 
                     const size_t qk_base = static_cast<size_t>(t) * q_dim + head * dk;
                     const size_t v_off = static_cast<size_t>(t) * v_dim + head * dv + v_idx;
-                    const size_t b_off = static_cast<size_t>(t) * hl + head;
 
-                    auto apply_rank = [&](const float *kb, const float *vb, const float *bb) __attribute__((always_inline)) {
-                        const float kv0 = kb[qk_base + lane];
-                        const float kv1 = kb[qk_base + lane + 64];
-                        float p = s0 * kv0 + s1 * kv1;
+#pragma unroll 1
+                    for (int rk = 0; rk < 3; ++rk)
+                    {
+                        const float *kb = q_base + static_cast<size_t>(rk + 1) * q_stride_buf + qk_base;
+                        const float *vb = v_base + static_cast<size_t>(rk) * v_stride_buf + v_off;
+                        const float beta_val = alpha_base[static_cast<size_t>(rk + 1) * b_stride_buf + b_off];
+                        const float kv0 = kb[lane];
+                        const float kv1 = kb[lane + 64];
+                        float p = fmaf(s1, kv1, s0 * kv0);
                         p += __shfl_xor(p, 32, 64);
                         p += __shfl_xor(p, 16, 64);
                         p += __shfl_xor(p, 8, 64);
                         p += __shfl_xor(p, 4, 64);
                         p += __shfl_xor(p, 2, 64);
                         p += __shfl_xor(p, 1, 64);
-                        const float beta_val = 1.0f / (1.0f + expf(-bb[b_off]));
-                        const float delta = (vb[v_off] - p) * beta_val;
-                        s0 += kv0 * delta;
-                        s1 += kv1 * delta;
-                    };
-                    apply_rank(k0, v0, b0);
-                    apply_rank(k1, v1, b1);
-                    apply_rank(k2, v2, b2);
+                        const float delta = (*vb - p) * beta_val;
+                        s0 = fmaf(kv0, delta, s0);
+                        s1 = fmaf(kv1, delta, s1);
+                    }
 
-                    const float qv0 = q_buf[qk_base + lane];
-                    const float qv1 = q_buf[qk_base + lane + 64];
-                    float o = s0 * qv0 + s1 * qv1;
+                    const float qv0 = q_base[qk_base + lane];
+                    const float qv1 = q_base[qk_base + lane + 64];
+                    float o = fmaf(s1, qv1, s0 * qv0);
                     o += __shfl_xor(o, 32, 64);
                     o += __shfl_xor(o, 16, 64);
                     o += __shfl_xor(o, 8, 64);
@@ -741,23 +741,9 @@ namespace llaminar2::rocm::nemochonk
             }
 
             if constexpr (!kPrefill)
-            {
-                cooperativeGDPRecurrenceDecode(
-                    grid, hl, dk, dv, inv.decay_min, inv.ssm_a, inv.ssm_dt_bias, inv.ssm_state,
-                    q_ptr(), k_ptr(0), k_ptr(1), k_ptr(2),
-                    v_ptr(0), v_ptr(1), v_ptr(2),
-                    gate_ptr(), alpha_ptr(), beta_ptr(0), beta_ptr(1), beta_ptr(2),
-                    gdp_ptr(), M, inv.save_mtp_snapshot ? inv.ssm_snapshot : nullptr);
-            }
+                cooperativeGDPRecurrenceDecode(grid, inv, M);
             else
-            {
-                cooperativeGDPRecurrence(
-                    grid, hl, dk, dv, inv.decay_min, inv.ssm_a, inv.ssm_dt_bias, inv.ssm_state,
-                    q_ptr(), k_ptr(0), k_ptr(1), k_ptr(2),
-                    v_ptr(0), v_ptr(1), v_ptr(2),
-                    gate_ptr(), alpha_ptr(), beta_ptr(0), beta_ptr(1), beta_ptr(2),
-                    gdp_ptr(), M, inv.save_mtp_snapshot ? inv.ssm_snapshot : nullptr);
-            }
+                cooperativeGDPRecurrence(grid, inv, M);
             grid.sync();
 
             // Fused per-head (dv=64) RMSNorm + ssm_norm_w + Q8_0 quant in registers (saves 1 grid.sync + 1 global pass!)

@@ -324,10 +324,18 @@ namespace llaminar2::cuda::nemochonk
             dot_hi = __dp4a(w[6], static_cast<int32_t>(a1.z), dot_hi);
             dot_hi = __dp4a(w[7], static_cast<int32_t>(a1.w), dot_hi);
 
-            const int32_t *s4 = q8_sums + static_cast<size_t>(blk) * 4u;
-            const int sum_lo = s4[0] + s4[1];
-            const int sum_hi = s4[2] + s4[3];
-            const int sum_a = sum_lo + sum_hi;
+            constexpr bool kNeedsSums = nq::CodebookTraits<CB>::is_dual_scale_asym ||
+                                        nq::CodebookTraits<CB>::is_iq1_m ||
+                                        nq::CodebookTraits<CB>::is_asymmetric;
+            int s0 = 0, s1 = 0, s2 = 0, s3 = 0, sum_lo = 0, sum_hi = 0, sum_a = 0;
+            if constexpr (kNeedsSums)
+            {
+                const int32_t *s4 = q8_sums + static_cast<size_t>(blk) * 4u;
+                s0 = s4[0]; s1 = s4[1]; s2 = s4[2]; s3 = s4[3];
+                sum_lo = s0 + s1;
+                sum_hi = s2 + s3;
+                sum_a = sum_lo + sum_hi;
+            }
             const uint16_t iq1m_qh = (CB == 17u) ? static_cast<uint16_t>(meta.emin) : uint16_t{0};
             constexpr bool kDualHalf = (CB == 8u || CB == 9u || CB == 10u || CB == 13u || CB == 14u || CB == 17u);
             const int32_t d_first = kDualHalf ? dot_lo : (dot_lo + dot_hi);
@@ -336,7 +344,7 @@ namespace llaminar2::cuda::nemochonk
                 d_first, d_second, a_scale,
                 meta.primary, meta.secondary, meta.emin,
                 sum_a, sum_lo, sum_hi,
-                iq1m_qh, s4[0], s4[1], s4[2], s4[3]);
+                iq1m_qh, s0, s1, s2, s3);
             acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
         }
     }

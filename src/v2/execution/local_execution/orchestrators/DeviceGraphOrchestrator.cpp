@@ -4772,7 +4772,7 @@ namespace llaminar2
             .spans_multiple_global_ranks = global_tp && global_tp->degree() > 1,
             .native_local_gpu_tp = cfg.hasNativeLocalVocabularyGather(),
         });
-        return cfg.flash_next != nullptr &&
+        return (cfg.flash_next != nullptr || cfg.nemochonk != nullptr) &&
                collective == MTPTerminalLogitsCollective::NativeLocalVocabularyAllGather &&
                cfg.tp_ctx != nullptr && cfg.tp_ctx->degree() >= 2 &&
                !mtp_request_penalty_policy_.enabled() &&
