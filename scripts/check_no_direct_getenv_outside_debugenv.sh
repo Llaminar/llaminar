@@ -115,7 +115,7 @@ for allowed in "${allowed_exception_files[@]}"; do
 done
 
 if (( ${#violations[@]} > 0 )); then
-    echo "Direct getenv calls are only allowed in ${debug_env_file} and explicit bootstrap exceptions (including the single closed-key MPI bridge)." >&2
+    echo "Direct getenv calls are only allowed in DebugEnv (src/v2/utils/DebugEnv.h / DebugEnv.cpp) and explicit bootstrap exceptions (including the single closed-key MPI bridge)." >&2
     echo "Move new runtime/debug environment access to DebugEnv instead." >&2
     echo "" >&2
     printf '%s\n' "${violations[@]}" >&2
