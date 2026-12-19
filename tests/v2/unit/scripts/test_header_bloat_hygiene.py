@@ -103,6 +103,11 @@ class TestHeaderBloatHygiene(unittest.TestCase):
         line_count = len(defaults.read_text(encoding="utf-8").splitlines())
         self.assertLessEqual(line_count, 120, f"DeviceMoERebalanceDefaults.h grew to {line_count} lines")
 
+    def test_native_partition_plan_reporter_stays_core_free(self) -> None:
+        reporter = REPO_ROOT / "src" / "v2" / "kernels" / "cpu" / "gemm" / "CPUNativeOrderedPartitionPlan.cpp"
+        forbidden = {"Logger.h", "Assertions.h", "<iostream>", "<sstream>"}
+        self.assertEqual(check_forbidden_includes(reporter, forbidden), [])
+
     def test_negative_control_detects_forbidden_include(self) -> None:
         import tempfile
 
