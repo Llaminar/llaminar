@@ -48815,7 +48815,7 @@ if(HAVE_CUDA)
     add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_CUDA
         COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
         LABELS "V2;Integration;CUDA;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
-        MPI_PROCS 1 GPU_DEVICES 1 NO_MODELS
+        MPI_PROCS 1 GPU_DEVICES 1 NO_MODELS TIMEOUT 60
     )
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_CUDA)
 elseif(HAVE_ROCM)
@@ -48823,14 +48823,14 @@ elseif(HAVE_ROCM)
     add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_ROCm
         COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
         LABELS "V2;Integration;ROCm;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
-        MPI_PROCS 1 GPU_DEVICES 1 NO_MODELS
+        MPI_PROCS 1 GPU_DEVICES 1 NO_MODELS TIMEOUT 60
     )
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_ROCm)
 else()
     add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_CPU
         COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
         LABELS "V2;Integration;CPU;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
-        MPI_PROCS 1 NO_MODELS
+        MPI_PROCS 1 NO_MODELS TIMEOUT 60
     )
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_CPU)
 endif()
