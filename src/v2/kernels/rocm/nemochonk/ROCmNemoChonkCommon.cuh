@@ -775,170 +775,219 @@ namespace llaminar2::rocm::nemochonk
         {
             if constexpr (!ACCUMULATE && ALLOW_PREFILL_GEMM)
             {
-                if (w.encoding == MatrixEncoding::FP32 && M >= 16 && smem_gemm != nullptr &&
-                    alpha == 1.0f && (K & 3) == 0)
+                const bool is_fast_float = (w.encoding == MatrixEncoding::FP32) ||
+                                           (!FAST_ONLY && (w.encoding == MatrixEncoding::BF16 || w.encoding == MatrixEncoding::FP16));
+                if (is_fast_float && M >= 8 && smem_gemm != nullptr && (K & 3) == 0)
                 {
                     phaseFastFP32Gemm64x64(
                         *reinterpret_cast<NemoChonkPrefillGemmShared *>(smem_gemm),
-                        x_fp32, static_cast<const float *>(w.floating_data), y, M, N, K, y_stride);
+                        x_fp32, w.floating_data, y, M, N, K, y_stride, alpha, w.encoding);
                     return;
                 }
             }
-            // Wave64-per-row 1-ahead pipelined float4 NT GEMV for FP32 router (N=512 -> 1 wave, 0 __syncthreads!)
+            // Wave64-per-row 1-ahead pipelined NT GEMV for FP32 router AND BF16/FP16 dense/shared/GDP/MQA weights!
             // For M > 1, batches RT=4 rows per weight read (4x less HBM2 traffic, 0-ULP serial==MTP identical!)
-            // Prefill kernels (ALLOW_PREFILL_GEMM=true) already dispatch FP32 M>=16 to phaseFastFP32Gemm64x64.
+            // Prefill kernels (ALLOW_PREFILL_GEMM=true) already dispatch M>=8 to phaseFastFP32Gemm64x64.
             if constexpr (!ALLOW_PREFILL_GEMM)
-            if (w.encoding == MatrixEncoding::FP32 && (K & 3) == 0 && (M * N) >= 128)
             {
-                const int gtid_f = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
-                const int wave_id = (wave_id_override >= 0) ? wave_id_override : (gtid_f >> 6);
-                const int total_waves = (total_waves_override > 0) ? total_waves_override : ((static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 6);
-                const int lane = tid & 63;
-                const int k4 = K >> 2;
-                if constexpr (!ALLOW_PREFILL_GEMM)
-                if (M == 1)
+                const bool is_vec_float = (w.encoding == MatrixEncoding::FP32) ||
+                                          (!FAST_ONLY && (w.encoding == MatrixEncoding::BF16 || w.encoding == MatrixEncoding::FP16));
+                if (is_vec_float && (K & 3) == 0 && (M * N) >= 128)
                 {
-                    const float4 *xm4 = reinterpret_cast<const float4 *>(x_fp32);
-                    for (int col = wave_id; col < N; col += total_waves)
+                    const int gtid_f = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
+                    const int wave_id = (wave_id_override >= 0) ? wave_id_override : (gtid_f >> 6);
+                    const int total_waves = (total_waves_override > 0) ? total_waves_override : ((static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 6);
+                    const int lane = tid & 63;
+                    const int k4 = K >> 2;
+                    const std::uint32_t enc = FAST_ONLY
+                        ? static_cast<std::uint32_t>(MatrixEncoding::FP32)
+                        : static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(w.encoding)));
+                    const bool is_f32 = FAST_ONLY || (enc == static_cast<std::uint32_t>(MatrixEncoding::FP32));
+                    const bool is_bf16 = !FAST_ONLY && (enc == static_cast<std::uint32_t>(MatrixEncoding::BF16));
+                    const std::size_t row_bytes = static_cast<std::size_t>(K) * (is_f32 ? 4u : 2u);
+                    const auto *w_bytes = static_cast<const std::uint8_t *>(w.floating_data);
+
+                    auto unpackVec4 = [&](uint4 raw) __attribute__((always_inline)) -> float4 {
+                        if (is_f32)
+                            return make_float4(__uint_as_float(raw.x), __uint_as_float(raw.y),
+                                               __uint_as_float(raw.z), __uint_as_float(raw.w));
+                        const uint2 u2 = make_uint2(raw.x, raw.y);
+                        return is_bf16 ? fast_gemm_detail::unpackBF16x4(u2) : fast_gemm_detail::unpackFP16x4(u2);
+                    };
+
+                    if (M == 1)
                     {
-                        const float *wc_base = static_cast<const float *>(w.floating_data) + static_cast<size_t>(col) * K;
-                        float sum = 0.0f;
+                        const float4 *xm4 = reinterpret_cast<const float4 *>(x_fp32);
+                        for (int col = wave_id; col < N; col += total_waves)
+                        {
+                            const std::uint8_t *wc_base = w_bytes + static_cast<std::size_t>(col) * row_bytes;
+                            float sum = 0.0f;
+                            if (lane < k4)
+                            {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                                const auto r_w = fast_gemm_detail::makeNtBufRsrc(wc_base);
+                                auto loadRaw = [&](int kk) __attribute__((always_inline)) -> uint4 {
+                                    if (is_f32)
+                                        return fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(kk) * 16u);
+                                    const uint2 u2 = fast_gemm_detail::loadBufNt2(r_w, static_cast<std::uint32_t>(kk) * 8u);
+                                    return make_uint4(u2.x, u2.y, 0u, 0u);
+                                };
+                                uint4 bu_cur = loadRaw(lane);
+#pragma unroll 1
+                                for (int k = lane; k < k4; k += 64)
+                                {
+                                    const float4 a = xm4[k];
+                                    const int kn = k + 64;
+                                    uint4 bu_nxt{};
+                                    if (kn < k4)
+                                        bu_nxt = loadRaw(kn);
+                                    const float4 b = unpackVec4(bu_cur);
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, b.x));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, b.y));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, b.z));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, b.w));
+                                    bu_cur = bu_nxt;
+                                }
+#else
+#pragma unroll 1
+                                for (int k = lane; k < k4; k += 64)
+                                {
+                                    const float4 a = xm4[k];
+                                    float4 b;
+                                    if (is_f32)
+                                    {
+                                        const uint4 bu = pu::loadMaybeNTU4<true>(wc_base + static_cast<size_t>(k) * 16u);
+                                        b = make_float4(__uint_as_float(bu.x), __uint_as_float(bu.y),
+                                                        __uint_as_float(bu.z), __uint_as_float(bu.w));
+                                    }
+                                    else
+                                    {
+                                        const uint2 u2 = fast_gemm_detail::loadSAddrU2(wc_base, static_cast<std::uint32_t>(k) * 8u);
+                                        b = is_bf16 ? fast_gemm_detail::unpackBF16x4(u2) : fast_gemm_detail::unpackFP16x4(u2);
+                                    }
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, b.x));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, b.y));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, b.z));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, b.w));
+                                }
+#endif
+                            }
+                            sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 32, 64));
+                            sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 16, 64));
+                            sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 8, 64));
+                            sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 4, 64));
+                            sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 2, 64));
+                            sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 1, 64));
+                            if (lane == 0)
+                            {
+                                const float val = sum * alpha;
+                                float &dst = y[col];
+                                dst = ACCUMULATE ? (dst + val) : val;
+                            }
+                        }
+                        return;
+                    }
+                    constexpr int RT = 4;
+                    const int n_row_tiles = (M + RT - 1) >> 2;
+                    const int total_rt = n_row_tiles * N;
+                    for (int idx = wave_id; idx < total_rt; idx += total_waves)
+                    {
+                        const int rt = idx / N;
+                        const int col = idx - rt * N;
+                        const int row_base = rt << 2;
+                        const int row_count = min(RT, M - row_base);
+                        const std::uint8_t *wc_base = w_bytes + static_cast<std::size_t>(col) * row_bytes;
+                        float sum[RT] = {0.0f, 0.0f, 0.0f, 0.0f};
                         if (lane < k4)
                         {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                             const auto r_w = fast_gemm_detail::makeNtBufRsrc(wc_base);
-                            uint4 bu_cur = fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(lane) * 16u);
+                            auto loadRaw = [&](int kk) __attribute__((always_inline)) -> uint4 {
+                                if (is_f32)
+                                    return fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(kk) * 16u);
+                                const uint2 u2 = fast_gemm_detail::loadBufNt2(r_w, static_cast<std::uint32_t>(kk) * 8u);
+                                return make_uint4(u2.x, u2.y, 0u, 0u);
+                            };
+                            uint4 bu_cur = loadRaw(lane);
+#pragma unroll 1
                             for (int k = lane; k < k4; k += 64)
                             {
-                                // Load L1-resident activation BEFORE next-iter NT HBM2 prefetch (keeps vmcnt(1) non-blocking!)
-                                const float4 a = xm4[k];
                                 const int kn = k + 64;
+                                const float4 a0 = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base) * K)[k];
                                 uint4 bu_nxt{};
                                 if (kn < k4)
-                                    bu_nxt = fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(kn) * 16u);
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, __uint_as_float(bu_cur.x)));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, __uint_as_float(bu_cur.y)));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, __uint_as_float(bu_cur.z)));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, __uint_as_float(bu_cur.w)));
+                                    bu_nxt = loadRaw(kn);
+                                const float4 b = unpackVec4(bu_cur);
+                                sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.x, b.x));
+                                sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.y, b.y));
+                                sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.z, b.z));
+                                sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.w, b.w));
+#pragma unroll
+                                for (int r = 1; r < RT; ++r)
+                                {
+                                    if (r >= row_count)
+                                        break;
+                                    const float4 ar = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base + r) * K)[k];
+                                    sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.x, b.x));
+                                    sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.y, b.y));
+                                    sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.z, b.z));
+                                    sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.w, b.w));
+                                }
                                 bu_cur = bu_nxt;
                             }
 #else
+#pragma unroll 1
                             for (int k = lane; k < k4; k += 64)
                             {
-                                const float4 a = xm4[k];
-                                const uint4 bu = pu::loadMaybeNTU4<true>(wc_base + static_cast<size_t>(k) * 4u);
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, __uint_as_float(bu.x)));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, __uint_as_float(bu.y)));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, __uint_as_float(bu.z)));
-                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, __uint_as_float(bu.w)));
+                                float4 b;
+                                if (is_f32)
+                                {
+                                    const uint4 bu = pu::loadMaybeNTU4<true>(wc_base + static_cast<size_t>(k) * 16u);
+                                    b = make_float4(__uint_as_float(bu.x), __uint_as_float(bu.y),
+                                                    __uint_as_float(bu.z), __uint_as_float(bu.w));
+                                }
+                                else
+                                {
+                                    const uint2 u2 = fast_gemm_detail::loadSAddrU2(wc_base, static_cast<std::uint32_t>(k) * 8u);
+                                    b = is_bf16 ? fast_gemm_detail::unpackBF16x4(u2) : fast_gemm_detail::unpackFP16x4(u2);
+                                }
+#pragma unroll
+                                for (int r = 0; r < RT; ++r)
+                                {
+                                    if (r >= row_count)
+                                        break;
+                                    const float4 a = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base + r) * K)[k];
+                                    sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.x, b.x));
+                                    sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.y, b.y));
+                                    sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.z, b.z));
+                                    sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.w, b.w));
+                                }
                             }
 #endif
                         }
-                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 32, 64));
-                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 16, 64));
-                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 8, 64));
-                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 4, 64));
-                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 2, 64));
-                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 1, 64));
-                        if (lane == 0)
+#pragma unroll
+                        for (int r = 0; r < RT; ++r)
                         {
-                            const float val = sum * alpha;
-                            float &dst = y[col];
-                            dst = ACCUMULATE ? (dst + val) : val;
+                            if (r < row_count)
+                            {
+                                float s = sum[r];
+                                s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 32, 64));
+                                s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 16, 64));
+                                s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 8, 64));
+                                s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 4, 64));
+                                s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 2, 64));
+                                s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 1, 64));
+                                if (lane == 0)
+                                {
+                                    const float val = s * alpha;
+                                    float &dst = y[static_cast<size_t>(row_base + r) * y_stride + col];
+                                    dst = ACCUMULATE ? (dst + val) : val;
+                                }
+                            }
                         }
                     }
                     return;
                 }
-                constexpr int RT = 4;
-                const int n_row_tiles = (M + RT - 1) >> 2;
-                const int total_rt = n_row_tiles * N;
-                for (int idx = wave_id; idx < total_rt; idx += total_waves)
-                {
-                    const int rt = idx / N;
-                    const int col = idx - rt * N;
-                    const int row_base = rt << 2;
-                    const int row_count = min(RT, M - row_base);
-                    const float *wc_base = static_cast<const float *>(w.floating_data) + static_cast<size_t>(col) * K;
-                    float sum[RT] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    if (lane < k4)
-                    {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-                        const auto r_w = fast_gemm_detail::makeNtBufRsrc(wc_base);
-                        uint4 bu_cur = fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(lane) * 16u);
-#pragma unroll 1
-                        for (int k = lane; k < k4; k += 64)
-                        {
-                            const int kn = k + 64;
-                            const float4 a0 = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base) * K)[k];
-                            uint4 bu_nxt{};
-                            if (kn < k4)
-                                bu_nxt = fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(kn) * 16u);
-                            const float bx = __uint_as_float(bu_cur.x);
-                            const float by = __uint_as_float(bu_cur.y);
-                            const float bz = __uint_as_float(bu_cur.z);
-                            const float bw = __uint_as_float(bu_cur.w);
-                            sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.x, bx));
-                            sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.y, by));
-                            sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.z, bz));
-                            sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.w, bw));
-#pragma unroll
-                            for (int r = 1; r < RT; ++r)
-                            {
-                                if (r >= row_count)
-                                    break;
-                                const float4 ar = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base + r) * K)[k];
-                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.x, bx));
-                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.y, by));
-                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.z, bz));
-                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.w, bw));
-                            }
-                            bu_cur = bu_nxt;
-                        }
-#else
-#pragma unroll 1
-                        for (int k = lane; k < k4; k += 64)
-                        {
-                            const uint4 bu = pu::loadMaybeNTU4<true>(wc_base + static_cast<size_t>(k) * 4u);
-                            const float bx = __uint_as_float(bu.x);
-                            const float by = __uint_as_float(bu.y);
-                            const float bz = __uint_as_float(bu.z);
-                            const float bw = __uint_as_float(bu.w);
-#pragma unroll
-                            for (int r = 0; r < RT; ++r)
-                            {
-                                if (r >= row_count)
-                                    break;
-                                const float4 a = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base + r) * K)[k];
-                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.x, bx));
-                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.y, by));
-                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.z, bz));
-                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.w, bw));
-                            }
-                        }
-#endif
-                    }
-#pragma unroll
-                    for (int r = 0; r < RT; ++r)
-                    {
-                        if (r < row_count)
-                        {
-                            float s = sum[r];
-                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 32, 64));
-                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 16, 64));
-                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 8, 64));
-                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 4, 64));
-                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 2, 64));
-                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 1, 64));
-                            if (lane == 0)
-                            {
-                                const float val = s * alpha;
-                                float &dst = y[static_cast<size_t>(row_base + r) * y_stride + col];
-                                dst = ACCUMULATE ? (dst + val) : val;
-                            }
-                        }
-                    }
-                }
-                return;
             }
             // Full-CTA Split-K (`4` wave64s = 256 threads/row, float4 NT buffer loads -> 100% CU saturation on tiny N!)
             __shared__ float s_fp32_cta[4];
@@ -993,17 +1042,39 @@ namespace llaminar2::rocm::nemochonk
                             sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], wc[k]));
                     }
                 }
-                else if (w.encoding == MatrixEncoding::FP16)
+                else if (w.encoding == MatrixEncoding::FP16 || w.encoding == MatrixEncoding::BF16)
                 {
-                    const __half *wc = static_cast<const __half *>(w.floating_data) + static_cast<size_t>(col) * K;
-                    for (int k = tid; k < K; k += 256)
-                        sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __half2float(wc[k])));
-                }
-                else
-                {
-                    const __hip_bfloat16 *wc = static_cast<const __hip_bfloat16 *>(w.floating_data) + static_cast<size_t>(col) * K;
-                    for (int k = tid; k < K; k += 256)
-                        sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __bfloat162float(wc[k])));
+                    const bool is_bf16 = (w.encoding == MatrixEncoding::BF16);
+                    if ((K & 3) == 0)
+                    {
+                        const float4 *xm4 = reinterpret_cast<const float4 *>(xm);
+                        const uint2 *wc2 = reinterpret_cast<const uint2 *>(
+                            static_cast<const std::uint8_t *>(w.floating_data) + static_cast<size_t>(col) * K * 2u);
+                        const int k4 = K >> 2;
+                        for (int k = tid; k < k4; k += 256)
+                        {
+                            const float4 a = xm4[k];
+                            const uint2 u2 = wc2[k];
+                            const float4 b = is_bf16 ? fast_gemm_detail::unpackBF16x4(u2)
+                                                     : fast_gemm_detail::unpackFP16x4(u2);
+                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, b.x));
+                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, b.y));
+                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, b.z));
+                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, b.w));
+                        }
+                    }
+                    else if (is_bf16)
+                    {
+                        const __hip_bfloat16 *wc = static_cast<const __hip_bfloat16 *>(w.floating_data) + static_cast<size_t>(col) * K;
+                        for (int k = tid; k < K; k += 256)
+                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __bfloat162float(wc[k])));
+                    }
+                    else
+                    {
+                        const __half *wc = static_cast<const __half *>(w.floating_data) + static_cast<size_t>(col) * K;
+                        for (int k = tid; k < K; k += 256)
+                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __half2float(wc[k])));
+                    }
                 }
                 sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 32, 64));
                 sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 16, 64));
@@ -1053,11 +1124,11 @@ namespace llaminar2::rocm::nemochonk
                 }
                 if constexpr (!FAST_ONLY)
                 {
-                    if (alpha == 1.0f && y_stride == N && N >= 32)
+                    if (alpha == 1.0f && N >= 32)
                     {
                         rocm_q8_residual::NativeDecoder decoder(iq_tables);
                         pu::phaseUniversalDenseGemm64x64<false>(
-                            smem_gemm, decoder, q8_codes, q8_scales, w.nq, y, nullptr, M, N, K, 1, M, 0);
+                            smem_gemm, decoder, q8_codes, q8_scales, w.nq, y, nullptr, M, N, K, 1, M, 0, y_stride);
                         return;
                     }
                 }

@@ -84,6 +84,37 @@ namespace llaminar2::rocm::nemochonk
 #endif
         }
 
+        __device__ __forceinline__ uint2 loadSAddrU2(const void *base, std::uint32_t off) noexcept
+        {
+#if defined(__HIP_DEVICE_COMPILE__)
+            using u32x2 = std::uint32_t __attribute__((ext_vector_type(2)));
+            const auto *p = reinterpret_cast<const std::uint8_t __attribute__((address_space(1))) *>(
+                reinterpret_cast<std::uintptr_t>(base));
+            const u32x2 v = *reinterpret_cast<const u32x2 __attribute__((address_space(1))) *>(p + off);
+            return make_uint2(v[0], v[1]);
+#else
+            return *reinterpret_cast<const uint2 *>(static_cast<const std::uint8_t *>(base) + off);
+#endif
+        }
+
+        __device__ __forceinline__ float4 unpackBF16x4(uint2 u) noexcept
+        {
+            return make_float4(
+                __uint_as_float(u.x << 16),
+                __uint_as_float(u.x & 0xFFFF0000u),
+                __uint_as_float(u.y << 16),
+                __uint_as_float(u.y & 0xFFFF0000u));
+        }
+
+        __device__ __forceinline__ float4 unpackFP16x4(uint2 u) noexcept
+        {
+            return make_float4(
+                __half2float(__ushort_as_half(static_cast<std::uint16_t>(u.x & 0xFFFFu))),
+                __half2float(__ushort_as_half(static_cast<std::uint16_t>(u.x >> 16))),
+                __half2float(__ushort_as_half(static_cast<std::uint16_t>(u.y & 0xFFFFu))),
+                __half2float(__ushort_as_half(static_cast<std::uint16_t>(u.y >> 16))));
+        }
+
         __device__ __forceinline__ std::uint32_t loadSAddrU32(const void *base, std::uint32_t off) noexcept
         {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -108,6 +139,7 @@ namespace llaminar2::rocm::nemochonk
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         using i32x4 = int __attribute__((ext_vector_type(4)));
+        using i32x2 = int __attribute__((ext_vector_type(2)));
         __device__ __forceinline__ __amdgpu_buffer_rsrc_t makeNtBufRsrc(const void *uniform_ptr) noexcept
         {
             return __builtin_amdgcn_make_buffer_rsrc(const_cast<void *>(readfirstlanePtr(uniform_ptr)), 0, 0xFFFFFFFFu, 0x00020000u);
@@ -120,6 +152,12 @@ namespace llaminar2::rocm::nemochonk
             return make_uint4(
                 static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[1]),
                 static_cast<std::uint32_t>(v[2]), static_cast<std::uint32_t>(v[3]));
+        }
+
+        __device__ __forceinline__ uint2 loadBufNt2(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
+        {
+            const i32x2 v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, byte_off, 0, 2);
+            return make_uint2(static_cast<std::uint32_t>(v[0]), static_cast<std::uint32_t>(v[1]));
         }
 
         __device__ __forceinline__ std::uint16_t loadBufNt16(__amdgpu_buffer_rsrc_t rsrc, std::uint32_t byte_off) noexcept
@@ -192,7 +230,9 @@ namespace llaminar2::rocm::nemochonk
         int C_stride,
         const int32_t *__restrict__ a_row_map = nullptr,
         const int32_t *__restrict__ c_row_map = nullptr,
-        float alpha = 1.0f)
+        float alpha = 1.0f,
+        int cta_id_override = -1,
+        int cta_count_override = 0)
     {
         using namespace fast_gemm_detail;
         constexpr int BM = 64, BN = 64, BPT = 2;
@@ -206,9 +246,11 @@ namespace llaminar2::rocm::nemochonk
         const auto *as_s = readfirstlanePtr(As);
         const auto *wb_s = readfirstlanePtr(W.payload);
         const auto *ws_s = readfirstlanePtr(W.scales);
+        const int eff_cta_id = (cta_id_override >= 0) ? cta_id_override : static_cast<int>(blockIdx.x);
+        const int eff_cta_cnt = (cta_count_override > 0) ? cta_count_override : static_cast<int>(gridDim.x);
 
 #pragma unroll 1
-        for (int tile = static_cast<int>(blockIdx.x); tile < totalTiles; tile += static_cast<int>(gridDim.x))
+        for (int tile = eff_cta_id; tile < totalTiles; tile += eff_cta_cnt)
         {
             const int mt = __builtin_amdgcn_readfirstlane(tile % mTiles);
             const int nt = __builtin_amdgcn_readfirstlane(tile / mTiles);
@@ -405,20 +447,22 @@ namespace llaminar2::rocm::nemochonk
     }
 
     /**
-     * @brief Persistent 64x64 ping-pong FP32 GEMM (`C = A @ B^T`, 10+ TFLOPs on gfx906, 0B spills).
+     * @brief Persistent 64x64 ping-pong FP32/BF16/FP16 GEMM (`C = A @ B^T`, 10+ TFLOPs on gfx906, 0B spills).
      *
-     * Eliminates HBM amplification on `router_w` (`[512, 3072]` FP32) during prefill.
+     * Eliminates HBM amplification on FP32 `router_w` and BF16/FP16 dense/shared/GDP/MQA weights
+     * (e.g. `UD-Q8_K_XL` and `mtp-BF16`) during prefill.
      */
     __device__ __forceinline__ void phaseFastFP32Gemm64x64(
         NemoChonkPrefillGemmShared &smem,
         const float *__restrict__ A,
-        const float *__restrict__ B,
+        const void *__restrict__ B,
         float *__restrict__ C,
         int M,
         int N,
         int K,
         int C_stride,
-        float alpha = 1.0f)
+        float alpha = 1.0f,
+        ::llaminar2::nemochonk::MatrixEncoding b_enc = ::llaminar2::nemochonk::MatrixEncoding::FP32)
     {
         using namespace fast_gemm_detail;
         constexpr int BM = 64, BN = 64, BK = 16;
@@ -427,7 +471,9 @@ namespace llaminar2::rocm::nemochonk
         const int totalTiles = __builtin_amdgcn_readfirstlane(mTiles * nTiles);
         const int k4 = __builtin_amdgcn_readfirstlane(K >> 2);
         const auto *a_s = readfirstlanePtr(A);
-        const auto *b_s = readfirstlanePtr(B);
+        const auto *b_s = readfirstlanePtr(static_cast<const std::uint8_t *>(B));
+        const std::uint32_t enc = static_cast<std::uint32_t>(
+            __builtin_amdgcn_readfirstlane(static_cast<int>(b_enc)));
 
 #pragma unroll 1
         for (int tile = static_cast<int>(blockIdx.x); tile < totalTiles; tile += static_cast<int>(gridDim.x))
@@ -439,7 +485,7 @@ namespace llaminar2::rocm::nemochonk
             const bool mFull = (m0 + BM <= M);
             const bool nFull = (n0 + BN <= N);
 
-            // 256 threads load 64x16 A (4 float4/row = 256 float4) + 64x16 B (256 float4)
+            // 256 threads load 64x16 A (4 float4/row = 256 float4) + 64x16 B (256 float4/uint2)
             float4 a_ld{}, b_ld{};
             auto issue = [&](int kBase) __attribute__((always_inline)) {
                 const int t = freshTid();
@@ -459,8 +505,19 @@ namespace llaminar2::rocm::nemochonk
                 }
                 if ((nFull || gn < N) && gk4 < k4)
                 {
-                    const uint4 u = loadSAddrU4(b_s, (static_cast<std::uint32_t>(gn) * static_cast<std::uint32_t>(k4) + static_cast<std::uint32_t>(gk4)) * 16u);
-                    b_ld = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+                    const std::uint32_t lin = static_cast<std::uint32_t>(gn) * static_cast<std::uint32_t>(k4) + static_cast<std::uint32_t>(gk4);
+                    if (enc == static_cast<std::uint32_t>(::llaminar2::nemochonk::MatrixEncoding::FP32))
+                    {
+                        const uint4 u = loadSAddrU4(b_s, lin * 16u);
+                        b_ld = make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+                    }
+                    else
+                    {
+                        const uint2 u2 = loadSAddrU2(b_s, lin * 8u);
+                        b_ld = (enc == static_cast<std::uint32_t>(::llaminar2::nemochonk::MatrixEncoding::BF16))
+                                   ? unpackBF16x4(u2)
+                                   : unpackFP16x4(u2);
+                    }
                 }
                 else
                 {

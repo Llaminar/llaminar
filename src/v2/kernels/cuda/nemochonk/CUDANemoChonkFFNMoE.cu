@@ -258,7 +258,7 @@ namespace llaminar2::cuda::nemochonk
             acc_out = acc;
         }
 
-        /** @brief Universal inline routed expert evaluator for bucketed prefill (all 19 codebooks via shared __noinline__ single-block decoder). */
+        /** @brief Universal inline routed expert evaluator for bucketed prefill (all 19 codebooks, 1x weight decode across all rc rows!). */
         __device__ __forceinline__ void evalRoutedUniversalBucketCUDA(
             const DeviceNativeQuantisedMatrixDesc &desc,
             int col,
@@ -271,15 +271,11 @@ namespace llaminar2::cuda::nemochonk
             int row_count,
             float *__restrict__ s_acc_col)
         {
+#pragma unroll 1
             for (int kb = 0; kb < nb; ++kb)
             {
-#pragma unroll 1
-                for (int r = 0; r < row_count; ++r)
-                {
-                    const int in_row = __ldg(bucket_in_rows + beg + r);
-                    const float contrib = evalSingleBlockUniversalCUDA(desc, col, kb, q8_codes, q8_scales, q8_sums, in_row, nb);
-                    s_acc_col[r * 32] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 32], contrib);
-                }
+                evalRoutedUniversalBlockCUDA(
+                    desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col);
             }
         }
 
@@ -739,9 +735,33 @@ namespace llaminar2::cuda::nemochonk
                 float out[kBucketRT][32]; // 2048 B
             };
             static_assert(sizeof(WarpRoutedSmem) == 2048u);
-            static_assert(8u * sizeof(WarpRoutedSmem) <= sizeof(NemoChonkCUDAPrefillShared));
+            static_assert(8u * sizeof(WarpRoutedSmem) + 5120u <= sizeof(NemoChonkCUDAPrefillShared));
             WarpRoutedSmem *w_smem = reinterpret_cast<WarpRoutedSmem *>(s_gemm) + warp_in_cta;
             float *s_acc_col = &w_smem->out[0][lane];
+
+            // Preload compact 4 KB IQ2_S perm LUT + 1 KB sign LUT into SMEM tail (eliminates 241M random L1/TEX misses!)
+            uint32_t *s_iq2s_perm = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(s_gemm) + 16384u);
+            uint32_t *s_iq2s_sign = s_iq2s_perm + 1024u;
+            if constexpr (kFastOnly)
+            {
+                for (int i = tid; i < 1024; i += 256)
+                {
+                    const uint64_t g = __ldg(&nq::d_iq2s_grid[i]);
+                    const uint32_t lo = static_cast<uint32_t>(g);
+                    const uint32_t hi = static_cast<uint32_t>(g >> 32u);
+                    s_iq2s_perm[i] =
+                        (((lo >> 4u) & 3u) << 0u)  | (((lo >> 12u) & 3u) << 4u)  |
+                        (((lo >> 20u) & 3u) << 8u) | (((lo >> 28u) & 3u) << 12u) |
+                        (((hi >> 4u) & 3u) << 16u) | (((hi >> 12u) & 3u) << 20u) |
+                        (((hi >> 20u) & 3u) << 24u)| (((hi >> 28u) & 3u) << 28u);
+                }
+                s_iq2s_sign[tid] =
+                    (((tid >> 0u) & 1u) << 2u)  | (((tid >> 1u) & 1u) << 6u)  |
+                    (((tid >> 2u) & 1u) << 10u) | (((tid >> 3u) & 1u) << 14u) |
+                    (((tid >> 4u) & 1u) << 18u) | (((tid >> 5u) & 1u) << 22u) |
+                    (((tid >> 6u) & 1u) << 26u) | (((tid >> 7u) & 1u) << 30u);
+                __syncthreads();
+            }
 
             for (int tile = warp_id; tile < total_tiles; tile += total_warps)
             {
@@ -792,12 +812,36 @@ namespace llaminar2::cuda::nemochonk
                             // 1. Decode 32 weight columns once (1 col/lane -> 100% coalesced) into 0-bank-conflict SMEM
                             int32_t w[8] = {0, 0, 0, 0, 0, 0, 0, 0};
                             float sc_lo = 0.0f, sc_hi = 0.0f;
-                            if (valid_col)
+                            if (cb == 13u)
                             {
-                                const size_t linear = static_cast<size_t>(kb) * mat.nq.n + col;
-                                if (cb == 13u)
+                                // Coalesced 288B uint32_t staging (3 coalesced LDG.E.32 vs 9 uncoalesced byte loads!)
+                                // + SMEM s_iq2s_perm[1024] & s_iq2s_sign[256] + 2x __byte_perm PRMT decode!
+                                const uint8_t *tile_pay = mat.nq.payload + (static_cast<size_t>(kb) * mat.nq.n + col_base) * 9u;
+                                const bool fast_pay = ((col_base + 32 <= mat.rows) && ((reinterpret_cast<uintptr_t>(tile_pay) & 3u) == 0u));
+                                uint32_t *s_pay32 = reinterpret_cast<uint32_t *>(w_smem->k.w);
+                                if (fast_pay)
                                 {
-                                    nq::decode_groups_vec<13u>(mat.nq.payload + linear * nq::CodebookTraits<13u>::payload_bytes, w);
+                                    const uint32_t *p32 = reinterpret_cast<const uint32_t *>(tile_pay);
+                                    s_pay32[lane] = __ldcs(p32 + lane);
+                                    s_pay32[lane + 32] = __ldcs(p32 + lane + 32);
+                                    if (lane < 8)
+                                        s_pay32[lane + 64] = __ldcs(p32 + lane + 64);
+                                }
+                                __syncwarp();
+                                if (valid_col)
+                                {
+                                    const uint8_t *lp = fast_pay
+                                                            ? (reinterpret_cast<const uint8_t *>(s_pay32) + lane * 9)
+                                                            : (mat.nq.payload + (static_cast<size_t>(kb) * mat.nq.n + col) * 9u);
+                                    const uint8_t qh = lp[4];
+#pragma unroll
+                                    for (int l = 0; l < 4; ++l)
+                                    {
+                                        const int idx = static_cast<int>(lp[l]) | (static_cast<int>((qh >> (2 * l)) & 3u) << 8);
+                                        const uint32_t c = s_iq2s_perm[idx] | s_iq2s_sign[lp[5 + l]];
+                                        w[l * 2]     = static_cast<int32_t>(__byte_perm(0x002B1908u, 0x00D5E7F8u, c));
+                                        w[l * 2 + 1] = static_cast<int32_t>(__byte_perm(0x002B1908u, 0x00D5E7F8u, c >> 16u));
+                                    }
                                     const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(
                                         mp, static_cast<std::uint32_t>(kb), static_cast<std::uint32_t>(col), static_cast<std::uint32_t>(mat.nq.n));
                                     const auto meta = ::llaminar2::native_quantised_scale::loadBlockMetadata<13u>(mp, addr);
@@ -805,7 +849,12 @@ namespace llaminar2::cuda::nemochonk
                                     sc_lo = sc.low;
                                     sc_hi = sc.high;
                                 }
-                                else if (cb == 11u)
+                                __syncwarp();
+                            }
+                            else if (valid_col)
+                            {
+                                const size_t linear = static_cast<size_t>(kb) * mat.nq.n + col;
+                                if (cb == 11u)
                                 {
                                     nq::decode_groups_vec<11u>(mat.nq.payload + linear * nq::CodebookTraits<11u>::payload_bytes, w);
                                     const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(

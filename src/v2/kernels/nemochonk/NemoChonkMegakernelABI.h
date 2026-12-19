@@ -351,9 +351,11 @@ namespace llaminar2::nemochonk
         const std::size_t v_dim = static_cast<std::size_t>(h_local) * d_v;
         const std::size_t max_k = h > v_dim ? h : v_dim;
         const std::size_t q8_bytes = r * (max_k + (max_k >> 5) * (sizeof(float) + 4u * sizeof(std::int32_t)));
+        const std::size_t wy_w_bytes = (r >= 8u) ? (3u * r * q_dim * sizeof(float) + 256u) : 0u;
+        const std::size_t tail_bytes = q8_bytes > wy_w_bytes ? q8_bytes : wy_w_bytes;
         const std::size_t fp32_floats = r * (h + 4u * q_dim + 5u * v_dim + 4u * static_cast<std::size_t>(h_local));
         const std::size_t epilogue_floats = r * (h + 768u);
-        const std::size_t total = (fp32_floats > epilogue_floats ? fp32_floats : epilogue_floats) * sizeof(float) + q8_bytes + 4096u;
+        const std::size_t total = (fp32_floats > epilogue_floats ? fp32_floats : epilogue_floats) * sizeof(float) + tail_bytes + 4096u;
         return (total + 4095u) & ~std::size_t{4095u};
     }
 
@@ -365,7 +367,8 @@ namespace llaminar2::nemochonk
         const std::size_t h = static_cast<std::size_t>(d_model);
         const std::size_t q_dim = static_cast<std::size_t>(local_q_heads) * head_dim;
         const std::size_t max_k = h > q_dim ? h : q_dim;
-        const std::size_t q8_bytes = r * (max_k + (max_k >> 5) * (sizeof(float) + 4u * sizeof(std::int32_t)));
+        const std::size_t q8_bytes = r * (max_k + (max_k >> 5) * (sizeof(float) + 4u * sizeof(std::int32_t))) + 256u;
+        const std::size_t score_rows = r < 64u ? r : 64u;
         const std::size_t floats =
             r * (2u * h +                                                   // cur + idx_q_ln
                  2u * q_dim +                                               // Q + attn_out
@@ -373,11 +376,12 @@ namespace llaminar2::nemochonk
                  static_cast<std::size_t>(idx_dim) +                        // idx_k_raw
                  static_cast<std::size_t>(idx_heads) * idx_dim +            // idx_q
                  static_cast<std::size_t>(idx_heads) +                      // idx_w
-                 static_cast<std::size_t>(max_ctx) +                        // idx_scores
-                 static_cast<std::size_t>(idx_top_k));                      // idx_topk (int32)
+                 static_cast<std::size_t>(idx_top_k)) +                     // idx_topk (int32)
+            score_rows * static_cast<std::size_t>(max_ctx);                 // tiled idx_scores (<= 64 rows!)
         const std::size_t split_kv_bytes =
             (r <= 16u) ? (r * static_cast<std::size_t>(local_q_heads) * 32u * (static_cast<std::size_t>(head_dim) + 2u) * sizeof(float)) : 0u;
-        const std::size_t total = floats * sizeof(float) + q8_bytes + split_kv_bytes + 4096u;
+        const std::size_t radix_bytes = (256u * 256u + 528u) * sizeof(std::int32_t);
+        const std::size_t total = floats * sizeof(float) + q8_bytes + split_kv_bytes + radix_bytes + 4096u;
         return (total + 4095u) & ~std::size_t{4095u};
     }
 

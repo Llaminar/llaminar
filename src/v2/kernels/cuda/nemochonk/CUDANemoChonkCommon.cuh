@@ -52,8 +52,9 @@ namespace llaminar2::cuda::nemochonk
     {
         rp::PrefillImma128Shared imma;
         FastFP32LdsCUDA f32;
+        uint8_t raw_routed[21504]; // 8 x 2048B WarpRoutedSmem + 4096B s_iq2s_perm + 1024B s_iq2s_sign
     };
-    static_assert(sizeof(NemoChonkCUDAPrefillShared) <= 23200u);
+    static_assert(sizeof(NemoChonkCUDAPrefillShared) >= 21504u && sizeof(NemoChonkCUDAPrefillShared) <= 23200u);
 
     template <typename T>
     __device__ __forceinline__ T *alignUp16Ptr(const void *p)
@@ -155,20 +156,40 @@ namespace llaminar2::cuda::nemochonk
         }
     }
 
+    __device__ __forceinline__ float4 unpackBF16x4CUDA(uint2 u) noexcept
+    {
+        return make_float4(
+            __uint_as_float(u.x << 16),
+            __uint_as_float(u.x & 0xFFFF0000u),
+            __uint_as_float(u.y << 16),
+            __uint_as_float(u.y & 0xFFFF0000u));
+    }
+
+    __device__ __forceinline__ float4 unpackFP16x4CUDA(uint2 u) noexcept
+    {
+        return make_float4(
+            __half2float(__ushort_as_half(static_cast<uint16_t>(u.x & 0xFFFFu))),
+            __half2float(__ushort_as_half(static_cast<uint16_t>(u.x >> 16))),
+            __half2float(__ushort_as_half(static_cast<uint16_t>(u.y & 0xFFFFu))),
+            __half2float(__ushort_as_half(static_cast<uint16_t>(u.y >> 16))));
+    }
+
     /**
-     * @brief Persistent 64x64x16 double-buffered SMEM-tiled FP32 GEMM (`C = A @ B^T`, 0B spills).
+     * @brief Persistent 64x64x16 double-buffered SMEM-tiled FP32/BF16/FP16 GEMM (`C = alpha * A @ B^T`, 0B spills).
      *
-     * Eliminates GDDR6X amplification on `router_w` (`[512, 3072]` FP32) during prefill.
+     * Eliminates GDDR6X amplification on FP32 `router_w` and BF16/FP16 dense/shared/GDP/MQA weights during prefill.
      */
     __device__ __forceinline__ void phaseFastFP32Gemm64x64CUDA(
         NemoChonkCUDAPrefillShared &smem,
         const float *__restrict__ A,
-        const float *__restrict__ B,
+        const void *__restrict__ B,
         float *__restrict__ C,
         int M,
         int N,
         int K,
-        int C_stride)
+        int C_stride,
+        float alpha = 1.0f,
+        MatrixEncoding b_enc = MatrixEncoding::FP32)
     {
         constexpr int BM = 64, BN = 64, BK = 16;
         const int mTiles = (M + BM - 1) >> 6;
@@ -181,6 +202,9 @@ namespace llaminar2::cuda::nemochonk
         const int kOff = g4 << 2;
         const int mr4 = (tid & 15) << 2;
         const int nc4 = (tid >> 4) << 2;
+        const bool b_is_f32 = (b_enc == MatrixEncoding::FP32);
+        const bool b_is_bf16 = (b_enc == MatrixEncoding::BF16);
+        const auto *b_bytes = static_cast<const uint8_t *>(B);
 
 #pragma unroll 1
         for (int tile = static_cast<int>(blockIdx.x); tile < totalTiles; tile += static_cast<int>(gridDim.x))
@@ -200,9 +224,22 @@ namespace llaminar2::cuda::nemochonk
                 a_ld = (vm && gk4 < k4)
                     ? __ldg(reinterpret_cast<const float4 *>(A + static_cast<size_t>(gm) * K + (gk4 << 2)))
                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                b_ld = (vn && gk4 < k4)
-                    ? __ldg(reinterpret_cast<const float4 *>(B + static_cast<size_t>(gn) * K + (gk4 << 2)))
-                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (vn && gk4 < k4)
+                {
+                    if (b_is_f32)
+                    {
+                        b_ld = __ldg(reinterpret_cast<const float4 *>(b_bytes + (static_cast<size_t>(gn) * k4 + gk4) * 16u));
+                    }
+                    else
+                    {
+                        const uint2 u2 = __ldg(reinterpret_cast<const uint2 *>(b_bytes + (static_cast<size_t>(gn) * k4 + gk4) * 8u));
+                        b_ld = b_is_bf16 ? unpackBF16x4CUDA(u2) : unpackFP16x4CUDA(u2);
+                    }
+                }
+                else
+                {
+                    b_ld = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
             };
             auto stage = [&](int buf) __attribute__((always_inline)) {
                 smem.f32.sA[buf][kOff + 0][r64] = a_ld.x;
@@ -259,14 +296,14 @@ namespace llaminar2::cuda::nemochonk
                     if (on + 3 < N && ((C_stride & 3) == 0))
                     {
                         *reinterpret_cast<float4 *>(row_dst + on) =
-                            make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+                            make_float4(acc[i][0] * alpha, acc[i][1] * alpha, acc[i][2] * alpha, acc[i][3] * alpha);
                     }
                     else
                     {
 #pragma unroll
                         for (int j = 0; j < 4; ++j)
                             if (on + j < N)
-                                row_dst[on + j] = acc[i][j];
+                                row_dst[on + j] = acc[i][j] * alpha;
                     }
                 }
             }
@@ -381,10 +418,120 @@ namespace llaminar2::cuda::nemochonk
         case 15: evalBlockRowsFixedCB<15, 1>(desc, col, kb, q8_codes, q8_scales, q8_sums, row, 1, nb, acc); break;
         case 16: evalBlockRowsFixedCB<16, 1>(desc, col, kb, q8_codes, q8_scales, q8_sums, row, 1, nb, acc); break;
         case 17: evalBlockRowsFixedCB<17, 1>(desc, col, kb, q8_codes, q8_scales, q8_sums, row, 1, nb, acc); break;
+        case 19: evalBlockRowsFixedCB<19, 1>(desc, col, kb, q8_codes, q8_scales, q8_sums, row, 1, nb, acc); break;
+        case 25: evalBlockRowsFixedCB<25, 1>(desc, col, kb, q8_codes, q8_scales, q8_sums, row, 1, nb, acc); break;
         case 26: evalBlockRowsFixedCB<26, 1>(desc, col, kb, q8_codes, q8_scales, q8_sums, row, 1, nb, acc); break;
         default: __trap(); break;
         }
         return acc[0];
+    }
+
+    /**
+     * @brief Decode one K32 weight block ONCE and apply across all `row_count` bucketed rows (16x less decode!).
+     */
+    template <uint8_t CB>
+    __device__ __forceinline__ void evalRoutedBucketFixedCB(
+        const DeviceNativeQuantisedMatrixDesc &desc,
+        int col,
+        int kb,
+        int nb,
+        const int8_t *__restrict__ q8_codes,
+        const float *__restrict__ q8_scales,
+        const int32_t *__restrict__ q8_sums,
+        const int32_t *__restrict__ bucket_in_rows,
+        int beg,
+        int row_count,
+        float *__restrict__ s_acc_col)
+    {
+        const int N = desc.n;
+        const size_t linear = static_cast<size_t>(kb) * N + col;
+        constexpr int kPayloadBytes = nq::CodebookTraits<CB>::payload_bytes;
+        int32_t w[8];
+        nq::decode_groups_vec<CB>(desc.payload + linear * kPayloadBytes, w);
+
+        const auto mp = ::llaminar2::native_quantised_scale::metadataPlanes(desc);
+        const auto addr = ::llaminar2::native_quantised_scale::blockMajorAddress(
+            mp, static_cast<std::uint32_t>(kb), static_cast<std::uint32_t>(col), static_cast<std::uint32_t>(N));
+        const auto meta = ::llaminar2::native_quantised_scale::loadBlockMetadata<CB>(mp, addr);
+
+        constexpr bool kNeedsSums = nq::CodebookTraits<CB>::is_dual_scale_asym ||
+                                    nq::CodebookTraits<CB>::is_iq1_m ||
+                                    nq::CodebookTraits<CB>::is_asymmetric;
+        constexpr bool kDualHalf = (CB == 8u || CB == 9u || CB == 10u || CB == 13u || CB == 14u || CB == 17u);
+        const uint16_t iq1m_qh = (CB == 17u) ? static_cast<uint16_t>(meta.emin) : uint16_t{0};
+
+#pragma unroll 1
+        for (int r = 0; r < row_count; ++r)
+        {
+            const int in_row = bucket_in_rows ? __ldg(bucket_in_rows + beg + r) : (beg + r);
+            const int blk = in_row * nb + kb;
+            const uint4 a0 = __ldg(reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(blk) * 32u));
+            const uint4 a1 = __ldg(reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(blk) * 32u + 16u));
+            const float a_scale = __ldg(q8_scales + blk);
+            int32_t dot_lo = 0, dot_hi = 0;
+            dot_lo = __dp4a(w[0], static_cast<int32_t>(a0.x), dot_lo);
+            dot_lo = __dp4a(w[1], static_cast<int32_t>(a0.y), dot_lo);
+            dot_lo = __dp4a(w[2], static_cast<int32_t>(a0.z), dot_lo);
+            dot_lo = __dp4a(w[3], static_cast<int32_t>(a0.w), dot_lo);
+            dot_hi = __dp4a(w[4], static_cast<int32_t>(a1.x), dot_hi);
+            dot_hi = __dp4a(w[5], static_cast<int32_t>(a1.y), dot_hi);
+            dot_hi = __dp4a(w[6], static_cast<int32_t>(a1.z), dot_hi);
+            dot_hi = __dp4a(w[7], static_cast<int32_t>(a1.w), dot_hi);
+
+            int s0 = 0, s1 = 0, s2 = 0, s3 = 0, sum_lo = 0, sum_hi = 0, sum_a = 0;
+            if constexpr (kNeedsSums)
+            {
+                const int32_t *s4 = q8_sums + static_cast<size_t>(blk) * 4u;
+                s0 = s4[0]; s1 = s4[1]; s2 = s4[2]; s3 = s4[3];
+                sum_lo = s0 + s1; sum_hi = s2 + s3; sum_a = sum_lo + sum_hi;
+            }
+            const int32_t d_first = kDualHalf ? dot_lo : (dot_lo + dot_hi);
+            const int32_t d_second = kDualHalf ? dot_hi : 0;
+            const float contrib = nq::native_quantised_block_contribution_from_reduced_terms_rn<CB>(
+                d_first, d_second, a_scale,
+                meta.primary, meta.secondary, meta.emin,
+                sum_a, sum_lo, sum_hi,
+                iq1m_qh, s0, s1, s2, s3);
+            s_acc_col[r * 32] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 32], contrib);
+        }
+    }
+
+    static __device__ __noinline__ void evalRoutedUniversalBlockCUDA(
+        const DeviceNativeQuantisedMatrixDesc &desc,
+        int col,
+        int kb,
+        int nb,
+        const int8_t *__restrict__ q8_codes,
+        const float *__restrict__ q8_scales,
+        const int32_t *__restrict__ q8_sums,
+        const int32_t *__restrict__ bucket_in_rows,
+        int beg,
+        int row_count,
+        float *__restrict__ s_acc_col)
+    {
+        switch (desc.codebook_id)
+        {
+        case 13: evalRoutedBucketFixedCB<13>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 11: evalRoutedBucketFixedCB<11>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 7:  evalRoutedBucketFixedCB<7> (desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 8:  evalRoutedBucketFixedCB<8> (desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 6:  evalRoutedBucketFixedCB<6> (desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 4:  evalRoutedBucketFixedCB<4> (desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 24: evalRoutedBucketFixedCB<24>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 0:  evalRoutedBucketFixedCB<0> (desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 5:  evalRoutedBucketFixedCB<5> (desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 9:  evalRoutedBucketFixedCB<9> (desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 10: evalRoutedBucketFixedCB<10>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 12: evalRoutedBucketFixedCB<12>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 14: evalRoutedBucketFixedCB<14>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 15: evalRoutedBucketFixedCB<15>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 16: evalRoutedBucketFixedCB<16>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 17: evalRoutedBucketFixedCB<17>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 19: evalRoutedBucketFixedCB<19>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 25: evalRoutedBucketFixedCB<25>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        case 26: evalRoutedBucketFixedCB<26>(desc, col, kb, nb, q8_codes, q8_scales, q8_sums, bucket_in_rows, beg, row_count, s_acc_col); break;
+        default: __trap(); break;
+        }
     }
 
     /**
@@ -702,6 +849,36 @@ namespace llaminar2::cuda::nemochonk
     /**
      * @brief Roofline grid-cooperative projection Y[M, N] = X[M, K] @ W^T across ALL codebooks & floating formats.
      */
+    template <uint8_t CB>
+    static __device__ __noinline__ void callPersistentImma128x128CUDA(
+        rp::PrefillImma128Shared *smem_imma,
+        const int8_t *q8_codes,
+        const float *q8_scales,
+        const DeviceNativeQuantisedMatrixDesc &nq,
+        int M,
+        float *y,
+        int y_stride)
+    {
+        rp::persistentImma128x128<CB, rp::PrefillEpilogueKind::DirectStore, 64>(
+            *smem_imma, q8_codes, q8_scales, nq, M, y, nullptr, y_stride,
+            static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x));
+    }
+
+    static __device__ __noinline__ void callPhaseFastFloatGemm64x64CUDA(
+        NemoChonkCUDAPrefillShared *smem,
+        const float *A,
+        const void *B,
+        float *C,
+        int M,
+        int N,
+        int K,
+        int C_stride,
+        float alpha,
+        MatrixEncoding b_enc)
+    {
+        phaseFastFP32Gemm64x64CUDA(*smem, A, B, C, M, N, K, C_stride, alpha, b_enc);
+    }
+
     template <bool ACCUMULATE = false, bool ALLOW_PREFILL_GEMM = false, bool FAST_ONLY = false, bool ALLOW_FP32_GEMM = false, bool ALLOW_NARROW_Q8 = true, bool STRICT_Q8 = false>
     __device__ __forceinline__ void cooperativeMatmul(
         const float *__restrict__ x_fp32,
@@ -724,13 +901,16 @@ namespace llaminar2::cuda::nemochonk
         {
             if (w.encoding != MatrixEncoding::NativeQuantised)
             {
-                if constexpr (!ACCUMULATE && ALLOW_PREFILL_GEMM && ALLOW_FP32_GEMM)
+                if constexpr (!ACCUMULATE && ALLOW_PREFILL_GEMM && (ALLOW_FP32_GEMM || !FAST_ONLY))
                 {
-                    if (w.encoding == MatrixEncoding::FP32 && M > 16 && smem_gemm != nullptr &&
-                        alpha == 1.0f && (K & 3) == 0)
+                    const bool is_fast_float = (w.encoding == MatrixEncoding::FP32) ||
+                                               (!FAST_ONLY && (w.encoding == MatrixEncoding::BF16 || w.encoding == MatrixEncoding::FP16));
+                    if (is_fast_float && M >= 8 && smem_gemm != nullptr && (K & 3) == 0)
                     {
-                        phaseFastFP32Gemm64x64CUDA(
-                            *smem_gemm, x_fp32, static_cast<const float *>(w.floating_data), y, M, N, K, y_stride);
+                        if constexpr (FAST_ONLY)
+                            phaseFastFP32Gemm64x64CUDA(*smem_gemm, x_fp32, w.floating_data, y, M, N, K, y_stride, alpha, MatrixEncoding::FP32);
+                        else
+                            callPhaseFastFloatGemm64x64CUDA(smem_gemm, x_fp32, w.floating_data, y, M, N, K, y_stride, alpha, w.encoding);
                         return;
                     }
                 }
@@ -784,17 +964,36 @@ namespace llaminar2::cuda::nemochonk
                         }
                         else if constexpr (!FAST_ONLY)
                         {
-                            if (w.encoding == MatrixEncoding::FP16)
+                            const bool is_bf16 = (w.encoding == MatrixEncoding::BF16);
+                            if ((K & 3) == 0)
                             {
-                                const __half *wc = static_cast<const __half *>(w.floating_data) + static_cast<size_t>(col) * K;
-                                for (int k = lane64; k < K; k += 64)
-                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __half2float(__ldg(wc + k))));
+                                const float4 *xm4 = reinterpret_cast<const float4 *>(xm);
+                                const uint2 *wc2 = reinterpret_cast<const uint2 *>(
+                                    static_cast<const uint8_t *>(w.floating_data) + static_cast<size_t>(col) * K * 2u);
+                                const int k4 = K >> 2;
+#pragma unroll 1
+                                for (int k = lane64; k < k4; k += 64)
+                                {
+                                    const float4 a = __ldg(xm4 + k);
+                                    const uint2 u2 = __ldcs(wc2 + k);
+                                    const float4 b = is_bf16 ? unpackBF16x4CUDA(u2) : unpackFP16x4CUDA(u2);
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, b.x));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, b.y));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, b.z));
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, b.w));
+                                }
                             }
-                            else
+                            else if (is_bf16)
                             {
                                 const __nv_bfloat16 *wc = static_cast<const __nv_bfloat16 *>(w.floating_data) + static_cast<size_t>(col) * K;
                                 for (int k = lane64; k < K; k += 64)
                                     sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __bfloat162float(__ldg(wc + k))));
+                            }
+                            else
+                            {
+                                const __half *wc = static_cast<const __half *>(w.floating_data) + static_cast<size_t>(col) * K;
+                                for (int k = lane64; k < K; k += 64)
+                                    sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(xm[k], __half2float(__ldg(wc + k))));
                             }
                         }
                         sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor_sync(0xffffffffu, sum, 16));
@@ -823,15 +1022,67 @@ namespace llaminar2::cuda::nemochonk
         const uint8_t cb = w.nq.codebook_id;
         const int nb = static_cast<int>(w.nq.blocks_per_row);
 
-        // 328 TOPS INT8 Tensor Core IMMA (`cp.async` + `ldmatrix` + `mma.sync.m16n8k32.s8`) for prefill Q8_0!
+        // 328 TOPS INT8 Tensor Core IMMA (`cp.async` + `ldmatrix` + `mma.sync.m16n8k32.s8`) for prefill Q8_0 (+ Q6_K in Universal),
+        // and 16-row 1x-decode SMEM-tiled universal GEMM for all other codebooks (Q5_K/Q4_K/IQ4_XS/MXFP4/... -> 16x faster, 0B spills!).
         if constexpr (!ACCUMULATE && ALLOW_PREFILL_GEMM)
         {
-            if (smem_gemm != nullptr && alpha == 1.0f && cb == 19u && N >= 64 && (!ALLOW_NARROW_Q8 || M > 16))
+            if (smem_gemm != nullptr && alpha == 1.0f && N >= 64 && (!ALLOW_NARROW_Q8 || M > 16))
             {
-                rp::persistentImma128x128<19u, rp::PrefillEpilogueKind::DirectStore, 64>(
-                    smem_gemm->imma, q8_codes, q8_scales, w.nq, M, y, nullptr, y_stride,
-                    static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x));
-                return;
+                if (cb == 19u)
+                {
+                    if constexpr (FAST_ONLY)
+                    {
+                        rp::persistentImma128x128<19u, rp::PrefillEpilogueKind::DirectStore, 64>(
+                            smem_gemm->imma, q8_codes, q8_scales, w.nq, M, y, nullptr, y_stride,
+                            static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x));
+                    }
+                    else
+                    {
+                        callPersistentImma128x128CUDA<19u>(&smem_gemm->imma, q8_codes, q8_scales, w.nq, M, y, y_stride);
+                    }
+                    return;
+                }
+                if constexpr (!FAST_ONLY)
+                {
+                    if (cb == 8u)
+                    {
+                        callPersistentImma128x128CUDA<8u>(&smem_gemm->imma, q8_codes, q8_scales, w.nq, M, y, y_stride);
+                        return;
+                    }
+                    if (M > 16)
+                    {
+                        // 16-row x 32-col warp-tiled universal GEMM overlaid in s_gemm (8 warps x 2 KB = 16 KB, 1x weight decode!)
+                        const int tid = static_cast<int>(threadIdx.x);
+                        const int warp_in_cta = tid >> 5;
+                        const int lane = tid & 31;
+                        const int warp_id = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid) >> 5;
+                        const int total_warps = (static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 5;
+                        const int col_tiles = (N + 31) >> 5;
+                        const int m_tiles = (M + 15) >> 4;
+                        const int total_tiles = m_tiles * col_tiles;
+                        float *s_acc_col = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(smem_gemm) + warp_in_cta * 2048u) + lane;
+                        for (int tile = warp_id; tile < total_tiles; tile += total_warps)
+                        {
+                            const int mt = tile / col_tiles;
+                            const int ct = tile - mt * col_tiles;
+                            const int beg = mt << 4;
+                            const int rc = min(16, M - beg);
+                            const int col = (ct << 5) + lane;
+                            if (col < N)
+                            {
+                                for (int r = 0; r < rc; ++r)
+                                    s_acc_col[r * 32] = 0.0f;
+#pragma unroll 1
+                                for (int kb = 0; kb < nb; ++kb)
+                                    evalRoutedUniversalBlockCUDA(w.nq, col, kb, nb, q8_codes, q8_scales, q8_sums, nullptr, beg, rc, s_acc_col);
+                                for (int r = 0; r < rc; ++r)
+                                    y[static_cast<size_t>(beg + r) * y_stride + col] = s_acc_col[r * 32];
+                            }
+                        }
+                        __syncthreads();
+                        return;
+                    }
+                }
             }
         }
 

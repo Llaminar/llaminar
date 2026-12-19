@@ -1774,4 +1774,195 @@ namespace llaminar2::nemochonk::test
 #endif
     }
 
+    /**
+     * @brief Wave 5 long-context replay: sparse DSA with causal length > 4096 and idx_top_k = 2048.
+     *
+     * Exercises (1) the prefill megakernel (M = 32 > 16) with the tiled 16x16 DSA scorer, the exact
+     * 4-pass order-preserving radix top-k + deterministic prefix scatter, and the BK = 8 shared-KV
+     * FlashAttention tile; (2) the decode megakernel's multi-CTA L2-resident radix top-k
+     * (causal_len > 4096) for grouped M = 4 versus serial 4 x M = 1 (strict byte equivalence);
+     * (3) CPU FP32 reference parity and NaN-poisoned-scratch bitwise replay for both paths.
+     */
+    TEST(NemoChonkMegakernelReplay, MQADSA_LongContext_RadixTopK_PrefillM32_DecodeM4_Replay)
+    {
+        std::mt19937 rng(4099);
+        constexpr int max_ctx = 4672;
+        constexpr int top_k = 2048;
+        constexpr int H = 256;
+        constexpr int qh = 4;
+        constexpr int hd = 256;
+        constexpr int q_dim = qh * hd;
+        constexpr int idx_h = 4;
+        constexpr int idx_d = 128;
+        constexpr int kMaxRows = 32;
+
+        auto hc_read = randVec(3, rng, 0.5f);
+        auto attn_norm = randVec(H, rng, 1.0f);
+        auto wq = randVec(q_dim * H, rng, 0.06f);
+        auto wk = randVec(hd * H, rng, 0.06f);
+        auto wv = randVec(hd * H, rng, 0.06f);
+        auto wo = randVec(H * q_dim, rng, 0.06f);
+        auto iq_nw = randVec(H, rng, 1.0f);
+        auto iq_nb = randVec(H, rng, 0.1f);
+        auto ik_nw = randVec(idx_d, rng, 1.0f);
+        auto ik_nb = randVec(idx_d, rng, 0.1f);
+        auto iq_b = randVec(idx_h * idx_d * H, rng, 0.06f);
+        auto ik_w = randVec(idx_d * H, rng, 0.06f);
+        auto iproj = randVec(idx_h * H, rng, 0.06f);
+        auto embed = randVec(kMaxRows * H, rng);
+        auto init_kv_k = randVec(max_ctx * hd, rng, 0.15f);
+        auto init_kv_v = randVec(max_ctx * hd, rng, 0.15f);
+        auto init_idx_k = randVec(max_ctx * idx_d, rng, 0.15f);
+
+        auto baseInv = [&](int M, int past) {
+            MQADSAMegakernelInvocation inv{};
+            inv.prev_epilogue.kind = PrevEpilogueKind::InitWideResFromEmbed;
+            inv.d_model = H;
+            inv.local_q_heads = qh;
+            inv.head_dim = hd;
+            inv.idx_heads = idx_h;
+            inv.idx_dim = idx_d;
+            inv.idx_top_k = top_k;
+            inv.max_ctx = max_ctx;
+            inv.max_rows = M;
+            inv.past_len = past;
+            inv.rms_eps = 1e-5f;
+            inv.ln_eps = 1e-6f;
+            return inv;
+        };
+
+        struct Case { int M; int past; float tol; const char *tag; };
+        const Case cases[] = {
+            {kMaxRows, 4500, 2e-3f, "prefill M=32 past=4500"},
+            {4, 4600, 2e-3f, "decode M=4 past=4600"},
+        };
+
+        for (const Case &c : cases)
+        {
+            std::vector<float> cpu_streams(c.M * 3 * H, 0.0f);
+            std::vector<float> cpu_out(c.M * H, 0.0f);
+            auto cpu_k = init_kv_k;
+            auto cpu_v = init_kv_v;
+            auto cpu_ik = init_idx_k;
+            MQADSAMegakernelInvocation cpu_inv = baseInv(c.M, c.past);
+            cpu_inv.prev_epilogue.prev_ar_buf = embed.data();
+            cpu_inv.streams = cpu_streams.data();
+            cpu_inv.mixer_out = cpu_out.data();
+            cpu_inv.hc_attn_read = hc_read.data();
+            cpu_inv.attn_norm_w = attn_norm.data();
+            cpu_inv.wq = fp32Desc(wq.data(), q_dim, H);
+            cpu_inv.wk = fp32Desc(wk.data(), hd, H);
+            cpu_inv.wv = fp32Desc(wv.data(), hd, H);
+            cpu_inv.wo = fp32Desc(wo.data(), H, q_dim);
+            cpu_inv.idx_q_norm_w = iq_nw.data();
+            cpu_inv.idx_q_norm_b = iq_nb.data();
+            cpu_inv.idx_k_norm_w = ik_nw.data();
+            cpu_inv.idx_k_norm_b = ik_nb.data();
+            cpu_inv.idx_q_b = fp32Desc(iq_b.data(), idx_h * idx_d, H);
+            cpu_inv.idx_k = fp32Desc(ik_w.data(), idx_d, H);
+            cpu_inv.idx_proj = fp32Desc(iproj.data(), idx_h, H);
+            cpu_inv.kv_k_cache = cpu_k.data();
+            cpu_inv.kv_v_cache = cpu_v.data();
+            cpu_inv.idx_k_cache = cpu_ik.data();
+            cpu::nemochonk::executeMQADSA(cpu_inv);
+
+#if defined(HAVE_CUDA) || defined(HAVE_ROCM)
+            if (!hasGpuDevice())
+                GTEST_SKIP() << "No GPU device available";
+
+            GpuStream stream;
+            GpuBuf d_embed(embed.size() * 4); d_embed.upload(embed);
+            GpuBuf d_streams(c.M * 3 * H * 4);
+            GpuBuf d_out(c.M * H * 4);
+            GpuBuf d_hc_read(3 * 4); d_hc_read.upload(hc_read);
+            GpuBuf d_attn_norm(H * 4); d_attn_norm.upload(attn_norm);
+            GpuBuf d_wq(wq.size() * 4); d_wq.upload(wq);
+            GpuBuf d_wk(wk.size() * 4); d_wk.upload(wk);
+            GpuBuf d_wv(wv.size() * 4); d_wv.upload(wv);
+            GpuBuf d_wo(wo.size() * 4); d_wo.upload(wo);
+            GpuBuf d_iq_nw(iq_nw.size() * 4); d_iq_nw.upload(iq_nw);
+            GpuBuf d_iq_nb(iq_nb.size() * 4); d_iq_nb.upload(iq_nb);
+            GpuBuf d_ik_nw(ik_nw.size() * 4); d_ik_nw.upload(ik_nw);
+            GpuBuf d_ik_nb(ik_nb.size() * 4); d_ik_nb.upload(ik_nb);
+            GpuBuf d_iq_b(iq_b.size() * 4); d_iq_b.upload(iq_b);
+            GpuBuf d_ik_w(ik_w.size() * 4); d_ik_w.upload(ik_w);
+            GpuBuf d_iproj(iproj.size() * 4); d_iproj.upload(iproj);
+            GpuBuf d_kv_k(init_kv_k.size() * 4); d_kv_k.upload(init_kv_k);
+            GpuBuf d_kv_v(init_kv_v.size() * 4); d_kv_v.upload(init_kv_v);
+            GpuBuf d_idx_k(init_idx_k.size() * 4); d_idx_k.upload(init_idx_k);
+            const std::size_t sbytes = mqaDsaScratchBytes(c.M, H, qh, hd, idx_h, idx_d, max_ctx, top_k);
+            GpuBuf d_scratch(sbytes);
+            d_scratch.poisonNaN();
+            GpuBuf d_grid_barrier(16 * sizeof(std::uint32_t));
+            d_grid_barrier.upload(std::vector<std::uint32_t>(16, 0u));
+
+            MQADSAMegakernelInvocation gpu_inv = cpu_inv;
+            gpu_inv.prev_epilogue.prev_ar_buf = d_embed.as<const float>();
+            gpu_inv.streams = d_streams.as<float>();
+            gpu_inv.mixer_out = d_out.as<float>();
+            gpu_inv.hc_attn_read = d_hc_read.as<const float>();
+            gpu_inv.attn_norm_w = d_attn_norm.as<const float>();
+            gpu_inv.wq = fp32Desc(d_wq.ptr, q_dim, H);
+            gpu_inv.wk = fp32Desc(d_wk.ptr, hd, H);
+            gpu_inv.wv = fp32Desc(d_wv.ptr, hd, H);
+            gpu_inv.wo = fp32Desc(d_wo.ptr, H, q_dim);
+            gpu_inv.idx_q_norm_w = d_iq_nw.as<const float>();
+            gpu_inv.idx_q_norm_b = d_iq_nb.as<const float>();
+            gpu_inv.idx_k_norm_w = d_ik_nw.as<const float>();
+            gpu_inv.idx_k_norm_b = d_ik_nb.as<const float>();
+            gpu_inv.idx_q_b = fp32Desc(d_iq_b.ptr, idx_h * idx_d, H);
+            gpu_inv.idx_k = fp32Desc(d_ik_w.ptr, idx_d, H);
+            gpu_inv.idx_proj = fp32Desc(d_iproj.ptr, idx_h, H);
+            gpu_inv.kv_k_cache = d_kv_k.as<float>();
+            gpu_inv.kv_v_cache = d_kv_v.as<float>();
+            gpu_inv.idx_k_cache = d_idx_k.as<float>();
+            gpu_inv.scratch = d_scratch.ptr;
+            gpu_inv.scratch_bytes = sbytes;
+            gpu_inv.grid_barrier = d_grid_barrier.as<std::uint32_t>();
+
+            auto launch = [&](const MQADSAMegakernelInvocation &inv) {
+#ifdef HAVE_CUDA
+                cuda::nemochonk::launchNemoChonkMQADSA(inv, stream.s);
+#else
+                rocm::nemochonk::launchNemoChonkMQADSA(inv, stream.s);
+#endif
+                stream.sync();
+            };
+            launch(gpu_inv);
+            const auto gpu_out1 = d_out.download<float>(c.M * H);
+            EXPECT_LT(maxAbsDiff(cpu_out, gpu_out1), c.tol) << c.tag;
+
+            // NaN-poisoned scratch replay from identical initial caches must be byte identical.
+            d_kv_k.upload(init_kv_k);
+            d_kv_v.upload(init_kv_v);
+            d_idx_k.upload(init_idx_k);
+            d_scratch.poisonNaN();
+            launch(gpu_inv);
+            const std::string l_replay = std::string("MQADSA long-context replay (") + c.tag + ")";
+            expectBitwiseEqual(gpu_out1, d_out.download<float>(c.M * H), l_replay.c_str());
+
+            if (c.M <= 16)
+            {
+                // Decode-family grouped verifier rows must equal serial M=1 rows byte for byte.
+                d_kv_k.upload(init_kv_k);
+                d_kv_v.upload(init_kv_v);
+                d_idx_k.upload(init_idx_k);
+                for (int t = 0; t < c.M; ++t)
+                {
+                    d_scratch.poisonNaN();
+                    MQADSAMegakernelInvocation s_inv = gpu_inv;
+                    s_inv.max_rows = 1;
+                    s_inv.past_len = c.past + t;
+                    s_inv.prev_epilogue.prev_ar_buf = d_embed.as<const float>() + static_cast<std::size_t>(t) * H;
+                    s_inv.streams = d_streams.as<float>() + static_cast<std::size_t>(t) * 3 * H;
+                    s_inv.mixer_out = d_out.as<float>() + static_cast<std::size_t>(t) * H;
+                    launch(s_inv);
+                }
+                const std::string l_serial = std::string("MQADSA long-context serial M=1 vs grouped (") + c.tag + ")";
+                expectBitwiseEqual(gpu_out1, d_out.download<float>(c.M * H), l_serial.c_str());
+            }
+#endif
+        }
+    }
+
 } // namespace llaminar2::nemochonk::test

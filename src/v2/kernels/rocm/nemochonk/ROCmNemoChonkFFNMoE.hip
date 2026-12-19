@@ -687,27 +687,34 @@ namespace llaminar2::rocm::nemochonk
             }
             grid.sync();
 
-            // 2. Exclusive prefix sum + batched heavy-expert tile prefix for UP on block 0, thread 0 (<1 us for E=512)
+            // 2. Exclusive prefix sum + batched heavy-expert tile prefix (c >= 9) for UP (MXFP4 & Q8_0!) on block 0, thread 0
+            constexpr int kHeavyMin = 9;
             const int up_n_tiles = (F_exp + 63) >> 6;
             if (blockIdx.x == 0 && tid == 0)
             {
                 int acc = 0;
                 int n_hm = 0, t_hm = 0;
+                int heavy_cb = -1;
                 for (int e = 0; e < E; ++e)
                 {
                     exp_offsets[e] = acc;
                     const int c = exp_counts[e];
                     acc += c;
-                    if (s_gemm != nullptr && c >= 16)
+                    if (s_gemm != nullptr && c >= kHeavyMin)
                     {
                         const MatrixDesc &up_e = routed_up_exps[e];
                         if (up_e.encoding == MatrixEncoding::NativeQuantised && up_e.rows == F_exp &&
-                            up_e.nq.codebook_id == kNativeQuantisedMXFP4Codebook)
+                            (up_e.nq.codebook_id == kNativeQuantisedMXFP4Codebook || up_e.nq.codebook_id == 19u))
                         {
-                            heavy_exps[n_hm] = e;
-                            heavy_tile_prefix[n_hm] = t_hm;
-                            t_hm += ((c + 63) >> 6) * up_n_tiles;
-                            ++n_hm;
+                            if (heavy_cb < 0)
+                                heavy_cb = static_cast<int>(up_e.nq.codebook_id);
+                            if (static_cast<int>(up_e.nq.codebook_id) == heavy_cb)
+                            {
+                                heavy_exps[n_hm] = e;
+                                heavy_tile_prefix[n_hm] = t_hm;
+                                t_hm += ((c + 63) >> 6) * up_n_tiles;
+                                ++n_hm;
+                            }
                         }
                     }
                 }
@@ -715,6 +722,7 @@ namespace llaminar2::rocm::nemochonk
                 heavy_tile_prefix[n_hm] = t_hm;
                 heavy_meta[0] = n_hm;
                 heavy_meta[1] = t_hm;
+                heavy_meta[2] = heavy_cb;
             }
             grid.sync();
 
@@ -738,19 +746,32 @@ namespace llaminar2::rocm::nemochonk
             }
             grid.sync();
 
-            // 4a. Single flat persistent 64x64 ping-pong GEMM batched across ALL heavy MXFP4 experts -> DIRECT Q8!
+            // 4a. Single flat persistent 64x64 ping-pong GEMM batched across ALL heavy MXFP4 or Q8_0 experts -> DIRECT Q8!
+            const int up_heavy_cb = heavy_meta[2];
             if (s_gemm != nullptr)
             {
                 const int n_hm = heavy_meta[0];
                 const int t_hm = heavy_meta[1];
                 if (n_hm > 0 && t_hm > 0)
                 {
-                    phaseFastBatchedRoutedGemm64x64<true, true>(
-                        *s_gemm, q8_in_codes, q8_in_scales,
-                        routed_up_exps, exp_offsets, heavy_exps, heavy_tile_prefix, n_hm, t_hm,
-                        nullptr, F_exp, D, F_exp,
-                        sorted_rows, sorted_slots, true, relu_clamp,
-                        q8_codes, q8_scales);
+                    if (up_heavy_cb == static_cast<int>(kNativeQuantisedMXFP4Codebook))
+                    {
+                        phaseFastBatchedRoutedGemm64x64<true, true>(
+                            *s_gemm, q8_in_codes, q8_in_scales,
+                            routed_up_exps, exp_offsets, heavy_exps, heavy_tile_prefix, n_hm, t_hm,
+                            nullptr, F_exp, D, F_exp,
+                            sorted_rows, sorted_slots, true, relu_clamp,
+                            q8_codes, q8_scales);
+                    }
+                    else if (up_heavy_cb == 19)
+                    {
+                        phaseFastBatchedRoutedGemm64x64<false, true>(
+                            *s_gemm, q8_in_codes, q8_in_scales,
+                            routed_up_exps, exp_offsets, heavy_exps, heavy_tile_prefix, n_hm, t_hm,
+                            nullptr, F_exp, D, F_exp,
+                            sorted_rows, sorted_slots, true, relu_clamp,
+                            q8_codes, q8_scales);
+                    }
                 }
             }
 
@@ -778,8 +799,8 @@ namespace llaminar2::rocm::nemochonk
                 const uint8_t cb = (up_e.encoding == MatrixEncoding::NativeQuantised)
                     ? __builtin_amdgcn_readfirstlane(up_e.nq.codebook_id)
                     : uint8_t{255};
-                if (s_gemm != nullptr && (end - beg) >= 16 && up_e.encoding == MatrixEncoding::NativeQuantised &&
-                    up_e.rows == F_exp && cb == kNativeQuantisedMXFP4Codebook)
+                if (s_gemm != nullptr && (end - beg) >= kHeavyMin && up_e.encoding == MatrixEncoding::NativeQuantised &&
+                    up_e.rows == F_exp && static_cast<int>(cb) == up_heavy_cb)
                     continue;
                 const int col = (ct << 6) + lane;
                 const bool valid_col = (col < F_exp);
@@ -789,9 +810,8 @@ namespace llaminar2::rocm::nemochonk
                 {
                     if (cb == kNativeQuantisedMXFP4Codebook && col < up_e.rows)
                     {
-                        // Register-resident RT_REG=4 MXFP4 Routed UP -> direct Q8 with SGPR uniform A loads
-                        // (<= 128 VGPRs -> 2 WG/CU = 2x occupancy + 16x less L1 vector traffic, 0B spills!)
-                        constexpr int RT_REG = 4;
+                        // Single-pass pipelined RT_REG=8 MXFP4 Routed UP -> direct Q8 (reads weights EXACTLY ONCE for all cnt<=8!)
+                        constexpr int RT_REG = 8;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                         const auto r_pay = fast_gemm_detail::makeNtBufRsrc(up_e.nq.payload);
 #endif
@@ -813,16 +833,30 @@ namespace llaminar2::rocm::nemochonk
                                 rows_r[r] = __builtin_amdgcn_readfirstlane((r < cnt) ? sorted_rows[p + r] : 0);
                                 acc[r] = 0.0f;
                             }
+                            const std::uint32_t init_ln = static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            uint4 raw_cur = fast_gemm_detail::loadBufNt4(r_pay, init_ln * 16u);
+#else
+                            uint4 raw_cur = pu::loadMaybeNTU4<true>(up_e.nq.payload + static_cast<size_t>(init_ln) * 16u);
+#endif
+                            std::uint8_t sc_cur = sc8[init_ln];
 #pragma unroll 1
                             for (int kb = 0; kb < nb_d; ++kb)
                             {
-                                const std::uint32_t ln = static_cast<std::uint32_t>(kb) * uN + static_cast<std::uint32_t>(col);
+                                const int kb_nxt = kb + 1;
+                                uint4 raw_nxt{};
+                                std::uint8_t sc_nxt = 0u;
+                                if (kb_nxt < nb_d)
+                                {
+                                    const std::uint32_t nxt_ln = static_cast<std::uint32_t>(kb_nxt) * uN + static_cast<std::uint32_t>(col);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-                                const uint4 raw_cur = fast_gemm_detail::loadBufNt4(r_pay, ln * 16u);
+                                    raw_nxt = fast_gemm_detail::loadBufNt4(r_pay, nxt_ln * 16u);
 #else
-                                const uint4 raw_cur = pu::loadMaybeNTU4<true>(up_e.nq.payload + static_cast<size_t>(ln) * 16u);
+                                    raw_nxt = pu::loadMaybeNTU4<true>(up_e.nq.payload + static_cast<size_t>(nxt_ln) * 16u);
 #endif
-                                const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc8[ln]);
+                                    sc_nxt = sc8[nxt_ln];
+                                }
+                                const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc_cur);
                                 std::uint32_t w0, w1, w2, w3;
                                 fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.x, w0, w1);
                                 fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.y, w2, w3);
@@ -863,6 +897,8 @@ namespace llaminar2::rocm::nemochonk
                                         acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
                                     }
                                 }
+                                raw_cur = raw_nxt;
+                                sc_cur = sc_nxt;
                             }
 #pragma unroll
                             for (int r = 0; r < RT_REG; ++r)
@@ -1082,65 +1118,68 @@ namespace llaminar2::rocm::nemochonk
                 }
             }
 
-            // 5. Build heavy DOWN tile prefix (no cooperativeQuantizeActiveRoutedQ8 needed -> -1 grid.sync, -4.7 GB HBM2!)
+            // 5. Build heavy DOWN tile prefix (c >= 9, MXFP4 or Q8_0 -> 100% CU saturation!)
             const int dn_n_tiles = (D + 63) >> 6;
             if (s_gemm != nullptr && blockIdx.x == 0 && tid == 0)
             {
                 int n_hm = 0, t_hm = 0;
+                int heavy_cb = -1;
                 for (int e = 0; e < E; ++e)
                 {
                     const int c = exp_offsets[e + 1] - exp_offsets[e];
-                    if (c >= 16)
+                    if (c >= kHeavyMin)
                     {
                         const MatrixDesc &dn_e = routed_down_exps[e];
                         if (dn_e.encoding == MatrixEncoding::NativeQuantised && dn_e.rows == D && dn_e.cols == F_exp &&
-                            dn_e.nq.codebook_id == kNativeQuantisedMXFP4Codebook)
+                            (dn_e.nq.codebook_id == kNativeQuantisedMXFP4Codebook || dn_e.nq.codebook_id == 19u))
                         {
-                            heavy_exps[n_hm] = e;
-                            heavy_tile_prefix[n_hm] = t_hm;
-                            t_hm += ((c + 63) >> 6) * dn_n_tiles;
-                            ++n_hm;
+                            if (heavy_cb < 0)
+                                heavy_cb = static_cast<int>(dn_e.nq.codebook_id);
+                            if (static_cast<int>(dn_e.nq.codebook_id) == heavy_cb)
+                            {
+                                heavy_exps[n_hm] = e;
+                                heavy_tile_prefix[n_hm] = t_hm;
+                                t_hm += ((c + 63) >> 6) * dn_n_tiles;
+                                ++n_hm;
+                            }
                         }
                     }
                 }
                 heavy_tile_prefix[n_hm] = t_hm;
                 heavy_meta[0] = n_hm;
                 heavy_meta[1] = t_hm;
+                heavy_meta[2] = heavy_cb;
             }
             grid.sync();
 
-            // 6a. Single flat persistent 64x64 ping-pong GEMM batched across ALL heavy experts DOWN (100% CU saturation!)
+            // 6a. Single flat persistent 64x64 ping-pong GEMM batched across ALL heavy MXFP4 or Q8_0 experts DOWN!
+            const int dn_heavy_cb = heavy_meta[2];
             if (s_gemm != nullptr)
             {
                 const int n_hm = heavy_meta[0];
                 const int t_hm = heavy_meta[1];
                 if (n_hm > 0 && t_hm > 0)
                 {
-                    phaseFastBatchedRoutedGemm64x64<true, false>(
-                        *s_gemm, q8_codes, q8_scales,
-                        routed_down_exps, exp_offsets, heavy_exps, heavy_tile_prefix, n_hm, t_hm,
-                        routed_slot_out, D, F_exp, D,
-                        sorted_slots, sorted_slots, false, 0.0f);
-                }
-                for (int e = 0; e < E; ++e)
-                {
-                    const int beg = exp_offsets[e];
-                    const int cnt_e = exp_offsets[e + 1] - beg;
-                    if (cnt_e < 16)
-                        continue;
-                    const MatrixDesc dn_e = routed_down_exps[e];
-                    if (dn_e.encoding == MatrixEncoding::NativeQuantised && dn_e.rows == D && dn_e.cols == F_exp &&
-                        dn_e.nq.codebook_id == 19u)
+                    if (dn_heavy_cb == static_cast<int>(kNativeQuantisedMXFP4Codebook))
                     {
-                        phaseFastQ8Gemm64x64(
-                            *s_gemm, q8_codes, q8_scales, dn_e.nq,
-                            routed_slot_out, cnt_e, D, F_exp, D,
-                            sorted_slots + beg, sorted_slots + beg);
+                        phaseFastBatchedRoutedGemm64x64<true, false>(
+                            *s_gemm, q8_codes, q8_scales,
+                            routed_down_exps, exp_offsets, heavy_exps, heavy_tile_prefix, n_hm, t_hm,
+                            routed_slot_out, D, F_exp, D,
+                            sorted_slots, sorted_slots, false, 0.0f);
+                    }
+                    else if (dn_heavy_cb == 19)
+                    {
+                        phaseFastBatchedRoutedGemm64x64<false, false>(
+                            *s_gemm, q8_codes, q8_scales,
+                            routed_down_exps, exp_offsets, heavy_exps, heavy_tile_prefix, n_hm, t_hm,
+                            routed_slot_out, D, F_exp, D,
+                            sorted_slots, sorted_slots, false, 0.0f);
                     }
                 }
             }
 
-            // 6b. Coalesced 64-col wave64 RT_B=16 LDS-accumulated Routed DOWN for light experts (1 <= cnt < 16) and other 18 codebooks
+            // 6b. Coalesced 64-col wave64 Routed DOWN for light experts (1 <= cnt <= 8) and other 18 codebooks
             const int dn_col_tiles = (D + 63) >> 6;
             const int total_dn_expert_tiles = E * dn_col_tiles;
             for (int et = wave_id; et < total_dn_expert_tiles; et += total_waves)
@@ -1155,8 +1194,8 @@ namespace llaminar2::rocm::nemochonk
                 const uint8_t cb = (dn_e.encoding == MatrixEncoding::NativeQuantised)
                     ? __builtin_amdgcn_readfirstlane(dn_e.nq.codebook_id)
                     : uint8_t{255};
-                if (s_gemm != nullptr && (end - beg) >= 16 && dn_e.encoding == MatrixEncoding::NativeQuantised &&
-                    dn_e.rows == D && dn_e.cols == F_exp && (cb == kNativeQuantisedMXFP4Codebook || cb == 19u))
+                if (s_gemm != nullptr && (end - beg) >= kHeavyMin && dn_e.encoding == MatrixEncoding::NativeQuantised &&
+                    dn_e.rows == D && dn_e.cols == F_exp && static_cast<int>(cb) == dn_heavy_cb)
                     continue;
                 const int col = (ct << 6) + lane;
                 if (col >= D)
@@ -1165,8 +1204,8 @@ namespace llaminar2::rocm::nemochonk
                 {
                     if (cb == kNativeQuantisedMXFP4Codebook && dn_e.rows > 0 && dn_e.cols > 0)
                     {
-                        // Register-resident RT_REG=4 MXFP4 Routed DOWN with SGPR uniform A loads (<= 128 VGPRs -> 2 WG/CU!)
-                        constexpr int RT_REG = 4;
+                        // Single-pass pipelined RT_REG=8 MXFP4 Routed DOWN (reads weights EXACTLY ONCE for all cnt<=8!)
+                        constexpr int RT_REG = 8;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                         const auto r_pay = fast_gemm_detail::makeNtBufRsrc(dn_e.nq.payload);
 #endif
@@ -1187,16 +1226,30 @@ namespace llaminar2::rocm::nemochonk
                                 slots_r[r] = __builtin_amdgcn_readfirstlane((r < cnt) ? sorted_slots[p + r] : 0);
                                 acc[r] = 0.0f;
                             }
+                            const std::uint32_t init_ln = static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            uint4 raw_cur = fast_gemm_detail::loadBufNt4(r_pay, init_ln * 16u);
+#else
+                            uint4 raw_cur = pu::loadMaybeNTU4<true>(dn_e.nq.payload + static_cast<size_t>(init_ln) * 16u);
+#endif
+                            std::uint8_t sc_cur = sc8[init_ln];
 #pragma unroll 1
                             for (int kb = 0; kb < nb_f; ++kb)
                             {
-                                const std::uint32_t ln = static_cast<std::uint32_t>(kb) * uN + static_cast<std::uint32_t>(col);
+                                const int kb_nxt = kb + 1;
+                                uint4 raw_nxt{};
+                                std::uint8_t sc_nxt = 0u;
+                                if (kb_nxt < nb_f)
+                                {
+                                    const std::uint32_t nxt_ln = static_cast<std::uint32_t>(kb_nxt) * uN + static_cast<std::uint32_t>(col);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
-                                const uint4 raw_cur = fast_gemm_detail::loadBufNt4(r_pay, ln * 16u);
+                                    raw_nxt = fast_gemm_detail::loadBufNt4(r_pay, nxt_ln * 16u);
 #else
-                                const uint4 raw_cur = pu::loadMaybeNTU4<true>(dn_e.nq.payload + static_cast<size_t>(ln) * 16u);
+                                    raw_nxt = pu::loadMaybeNTU4<true>(dn_e.nq.payload + static_cast<size_t>(nxt_ln) * 16u);
 #endif
-                                const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc8[ln]);
+                                    sc_nxt = sc8[nxt_ln];
+                                }
+                                const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc_cur);
                                 std::uint32_t w0, w1, w2, w3;
                                 fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.x, w0, w1);
                                 fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.y, w2, w3);
@@ -1237,6 +1290,8 @@ namespace llaminar2::rocm::nemochonk
                                         acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
                                     }
                                 }
+                                raw_cur = raw_nxt;
+                                sc_cur = sc_nxt;
                             }
 #pragma unroll
                             for (int r = 0; r < RT_REG; ++r)

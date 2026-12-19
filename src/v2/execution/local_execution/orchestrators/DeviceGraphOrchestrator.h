@@ -10457,6 +10457,13 @@ namespace llaminar2
             ForwardGraphOutputReadyState main_forward;
             ForwardGraphOutputReadyState grouped_verifier;
             uint64_t next_publication_sequence = 1;
+            /**
+             * Newest publication sequence already observed by a host benchmark
+             * completion boundary. The difference to the next terminal event's
+             * sequence is the exact number of chained forward-graph launches the
+             * boundary covers, each of which owns one canonical rendezvous bound.
+             */
+            uint64_t benchmark_observed_publication_sequence = 0;
         };
 
         /** Select the publication slot owned by one concrete producer role. */

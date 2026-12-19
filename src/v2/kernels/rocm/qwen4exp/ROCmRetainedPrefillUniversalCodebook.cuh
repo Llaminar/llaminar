@@ -687,9 +687,11 @@ namespace llaminar2::rocm::prefill_universal
         float *__restrict__ C_gate,
         int M, int N, int K,
         int SK, int total_m_stride,
-        int tile_begin = 0)
+        int tile_begin = 0,
+        int y_stride = 0)
     {
         auto *u = reinterpret_cast<UniversalGemmShared *>(raw_smem);
+        const int out_stride = (y_stride > 0) ? y_stride : N;
         const int bpr = __builtin_amdgcn_readfirstlane(K >> 5);
         const std::uint32_t kind = __builtin_amdgcn_readfirstlane(codebookContributionKind(W.codebook_id));
         const bool need_sum = (kind != kKindSingleSym && kind != kKindDualSym);
@@ -949,7 +951,7 @@ namespace llaminar2::rocm::prefill_universal
                                     }
                                     else
                                     {
-                                        C_primary[(static_cast<std::size_t>(sk_id) * total_m_stride + gm) * N + gn] = acc[R.value][C.value];
+                                        C_primary[(static_cast<std::size_t>(sk_id) * total_m_stride + gm) * out_stride + gn] = acc[R.value][C.value];
                                     }
                                 }
                             });

@@ -13,10 +13,8 @@ namespace llaminar2::cuda::nemochonk
         constexpr int kGDPThreads = 256;
 
         /**
-         * @brief Zero-barrier warp32 (`hl * dv` warps) register-resident 3-step Householder GDP recurrence.
-         *
-         * Derives all scratch sub-buffers from `inv.scratch` on demand (saves 20+ pointer registers -> 0B spills
-         * at 2 CTAs/SM across all shipping CUDA architectures!).
+         * @brief Zero-barrier warp32 (`hl * dv` warps) register-resident 3-step Householder GDP recurrence,
+         *        (prefill uses the CTA-coalesced SMEM-staged B=8 timestep recurrence below).
          */
         template <bool kPrefill = false>
         __device__ __forceinline__ void cooperativeGDPRecurrence(
@@ -30,8 +28,9 @@ namespace llaminar2::cuda::nemochonk
             const int H = inv.d_model;
 
             // 1. Single flat float4 L2-normalization across all 4 contiguous buffers (q, k0, k1, k2)
-            //    PLUS parallel precomputation of decay = exp(clamp(softplus(alpha+dt_b)*a)) and sigmoid(beta[0..2])
-            //    in-place (eliminates 64x32 = 2048x redundant expf/log1pf calls per (t, head)!)
+            //    PLUS parallel precomputation of decay `exp(g)` & sigmoid(beta[0..2])
+            //    (sm_86 measurement: the serial SMEM-staged recurrence below beats chunkwise WY at TP=2, hl=12:
+            //     2.20 vs 2.71 ms/layer at M=512, so CUDA keeps the zero-barrier serial path.)
             {
                 float *q_base = static_cast<float *>(inv.scratch) + static_cast<size_t>(M) * H;
                 const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
@@ -542,14 +541,47 @@ namespace llaminar2::cuda::nemochonk
             }
             else
             {
-                // 8 big Q8_0 projections via 328 TOPS INT8 Tensor Core IMMA
-#pragma unroll 1
-                for (int p = 0; p < 8; ++p)
+                // 8 big Q8_0 projections via 328 TOPS INT8 Tensor Core IMMA:
+                // Partition ALL gridDim.x CTAs proportionally across all 8 projections in parallel
+                // -> eliminates 85-93% SM idle time (1 wave instead of 8 tiny 12-24 CTA waves = ~5x faster!)
+                const bool can_batch_8 =
+                    (s_gemm != nullptr) && (M > 16) && (static_cast<int>(gridDim.x) >= 8) &&
+                    (inv.wq.encoding == MatrixEncoding::NativeQuantised && inv.wq.nq.codebook_id == 19u && inv.wq.rows >= 64) &&
+                    (inv.wg.encoding == MatrixEncoding::NativeQuantised && inv.wg.nq.codebook_id == 19u && inv.wg.rows >= 64) &&
+                    (inv.wk[0].encoding == MatrixEncoding::NativeQuantised && inv.wk[0].nq.codebook_id == 19u && inv.wk[0].rows >= 64) &&
+                    (inv.wk[1].encoding == MatrixEncoding::NativeQuantised && inv.wk[1].nq.codebook_id == 19u && inv.wk[1].rows >= 64) &&
+                    (inv.wk[2].encoding == MatrixEncoding::NativeQuantised && inv.wk[2].nq.codebook_id == 19u && inv.wk[2].rows >= 64) &&
+                    (inv.wv[0].encoding == MatrixEncoding::NativeQuantised && inv.wv[0].nq.codebook_id == 19u && inv.wv[0].rows >= 64) &&
+                    (inv.wv[1].encoding == MatrixEncoding::NativeQuantised && inv.wv[1].nq.codebook_id == 19u && inv.wv[1].rows >= 64) &&
+                    (inv.wv[2].encoding == MatrixEncoding::NativeQuantised && inv.wv[2].nq.codebook_id == 19u && inv.wv[2].rows >= 64);
+                if (can_batch_8)
                 {
+                    const int G = static_cast<int>(gridDim.x);
+                    const int b_id = static_cast<int>(blockIdx.x);
+                    const int nt_q = max(1, (q_dim + 127) >> 7);
+                    const int nt_v = max(1, (v_dim + 127) >> 7);
+                    const int w_sum = 4 * nt_q + 4 * nt_v;
+                    int p_sel = 7;
+                    int beg_sel = 0, cnt_sel = 1;
+                    int pref = 0;
+                    for (int p = 0; p < 8; ++p)
+                    {
+                        const int wp = (p == 0 || (p >= 2 && p <= 4)) ? nt_q : nt_v;
+                        const int beg = (pref * G) / w_sum;
+                        const int end = ((pref + wp) * G) / w_sum;
+                        pref += wp;
+                        if (b_id >= beg && b_id < end)
+                        {
+                            p_sel = p;
+                            beg_sel = beg;
+                            cnt_sel = end - beg;
+                            break;
+                        }
+                    }
                     MatrixDesc mw{};
                     float *dst = nullptr;
                     int stride = 0;
-                    switch (p)
+                    switch (p_sel)
                     {
                     case 0: mw = inv.wq; dst = q_ptr(); stride = q_dim; break;
                     case 1: mw = inv.wg; dst = gate_ptr(); stride = v_dim; break;
@@ -560,8 +592,32 @@ namespace llaminar2::cuda::nemochonk
                     case 6: mw = inv.wv[1]; dst = v_ptr(1); stride = v_dim; break;
                     default: mw = inv.wv[2]; dst = v_ptr(2); stride = v_dim; break;
                     }
-                    cooperativeMatmul<false, kPrefill, kFastOnly>(
-                        cur_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), mw, dst, M, stride, 1.0f, s_gemm);
+                    rp::persistentImma128x128<19u, rp::PrefillEpilogueKind::DirectStore, 64>(
+                        s_gemm->imma, q8_codes_ptr(), q8_scales_ptr(), mw.nq, M, dst, nullptr, stride,
+                        b_id - beg_sel, cnt_sel);
+                }
+                else
+                {
+#pragma unroll 1
+                    for (int p = 0; p < 8; ++p)
+                    {
+                        MatrixDesc mw{};
+                        float *dst = nullptr;
+                        int stride = 0;
+                        switch (p)
+                        {
+                        case 0: mw = inv.wq; dst = q_ptr(); stride = q_dim; break;
+                        case 1: mw = inv.wg; dst = gate_ptr(); stride = v_dim; break;
+                        case 2: mw = inv.wk[0]; dst = k_ptr(0); stride = q_dim; break;
+                        case 3: mw = inv.wk[1]; dst = k_ptr(1); stride = q_dim; break;
+                        case 4: mw = inv.wk[2]; dst = k_ptr(2); stride = q_dim; break;
+                        case 5: mw = inv.wv[0]; dst = v_ptr(0); stride = v_dim; break;
+                        case 6: mw = inv.wv[1]; dst = v_ptr(1); stride = v_dim; break;
+                        default: mw = inv.wv[2]; dst = v_ptr(2); stride = v_dim; break;
+                        }
+                        cooperativeMatmul<false, kPrefill, kFastOnly>(
+                            cur_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), mw, dst, M, stride, 1.0f, s_gemm);
+                    }
                 }
                 // 4 tiny scalar-gate projections (ssm_alpha, ssm_beta[0..2], N = hl = 6..24):
                 // Batched 8-row-per-warp pass reads each weight row ONCE per 8 tokens (8-12x less HBM traffic than 1-row GEMV!)
@@ -890,7 +946,13 @@ namespace llaminar2::cuda::nemochonk
             runNemoChonkGDPBody<false, true>(inv, s_reduce, nullptr, s_projs, &s_all_q8);
         }
 
+        // sm_86/sm_89: 2 CTAs/SM (<=128 regs, 0B spills) doubles resident warps for the latency-bound
+        // serial recurrence + IMMA phases; sm_80/90/120 keep the measured 1-CTA register budget.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ >= 1200)
         __global__ __launch_bounds__(kGDPThreads, 1)
+#else
+        __global__ __launch_bounds__(kGDPThreads, 2)
+#endif
         void cudaNemoChonkGDPPrefillFastKernel(const __grid_constant__ GDPMegakernelInvocation inv)
         {
             __shared__ float s_reduce[16];

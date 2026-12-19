@@ -11,6 +11,53 @@ namespace llaminar2::cuda::nemochonk
     namespace
     {
         constexpr int kMQAThreads = 256;
+        constexpr int kDSARowTile = 64;
+
+        __device__ __forceinline__ uint32_t floatToOrderedUint(float f)
+        {
+            if (isnan(f))
+                return 0u;
+            const uint32_t u = __float_as_uint(f);
+            return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+        }
+
+        /** @brief 256-thread block exclusive prefix sum of binary flags in s_scan[16]; returns total block count. */
+        __device__ __forceinline__ int blockBinaryPrefixSum256CUDA(int flag, int *s_scan, int &rank_out)
+        {
+            const int tid = static_cast<int>(threadIdx.x);
+            const int lane = tid & 31;
+            const int warp = tid >> 5;
+            const uint32_t mask = __ballot_sync(0xffffffffu, flag != 0);
+            const int w_rank = __popc(mask & ((1u << lane) - 1u));
+            const int w_cnt = __popc(mask);
+            if (lane == 0)
+                s_scan[warp] = w_cnt;
+            __syncthreads();
+            if (tid == 0)
+            {
+                int acc = 0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w)
+                {
+                    const int c = s_scan[w];
+                    s_scan[w] = acc;
+                    acc += c;
+                }
+                s_scan[8] = acc;
+            }
+            __syncthreads();
+            rank_out = s_scan[warp] + w_rank;
+            const int total = s_scan[8];
+            __syncthreads();
+            return total;
+        }
+
+        struct DSATileSmemCUDA
+        {
+            float ik[16][132]; // 8,448 B (zero SMEM bank conflicts!)
+            float iq[16][132]; // 8,448 B
+        };
+        static_assert(sizeof(DSATileSmemCUDA) <= sizeof(NemoChonkCUDAPrefillShared));
 
         template <bool kPrefill, bool kFastOnly>
         __device__ __forceinline__ void runNemoChonkMQADSABody(
@@ -43,11 +90,19 @@ namespace llaminar2::cuda::nemochonk
             auto idx_q_ptr     = [&]() -> float * { return idx_q_ln_ptr() + static_cast<size_t>(M) * H; };
             auto idx_w_ptr     = [&]() -> float * { return idx_q_ptr() + static_cast<size_t>(M) * inv.idx_heads * inv.idx_dim; };
             auto attn_out_ptr  = [&]() -> float * { return alignUp16Ptr<float>(idx_w_ptr() + static_cast<size_t>(M) * inv.idx_heads); };
-            auto idx_scores_ptr = [&]() -> float * { return attn_out_ptr() + static_cast<size_t>(M) * q_dim; };
-            auto idx_topk_ptr  = [&]() -> int32_t * { return reinterpret_cast<int32_t *>(idx_scores_ptr() + static_cast<size_t>(M) * max(1, total_kv)); };
+            auto idx_topk_ptr  = [&]() -> int32_t * { return alignUp16Ptr<int32_t>(attn_out_ptr() + static_cast<size_t>(M) * q_dim); };
             auto q8_codes_ptr  = [&]() -> int8_t * { return alignUp16Ptr<int8_t>(idx_topk_ptr() + static_cast<size_t>(M) * inv.idx_top_k); };
             auto q8_scales_ptr = [&]() -> float * { return alignUp16Ptr<float>(q8_codes_ptr() + static_cast<size_t>(M) * max(H, q_dim)); };
             auto q8_sums_ptr   = [&]() -> int32_t * { return alignUp16Ptr<int32_t>(q8_scales_ptr() + static_cast<size_t>(M) * (max(H, q_dim) >> 5)); };
+            auto split_buf_ptr = [&]() -> float * { return alignUp16Ptr<float>(q8_sums_ptr() + static_cast<size_t>(M) * (max(H, q_dim) >> 5) * 4u); };
+            auto idx_scores_ptr = [&]() -> float * {
+                const size_t split_floats = (M <= 16) ? (static_cast<size_t>(M) * qh * 32u * (static_cast<size_t>(hd) + 2u)) : 0u;
+                return alignUp16Ptr<float>(split_buf_ptr() + split_floats);
+            };
+            auto radix_hist_ptr = [&]() -> int32_t * {
+                const size_t score_rows = static_cast<size_t>(min(M, kDSARowTile));
+                return alignUp16Ptr<int32_t>(idx_scores_ptr() + score_rows * static_cast<size_t>(max(1, total_kv)));
+            };
 
             // 1-2. Fused PrevEpilogue + 12-CTA/row norm + Q8 quantization + fused shortcut norm!
             if constexpr (!kPrefill)
@@ -260,97 +315,530 @@ namespace llaminar2::cuda::nemochonk
                     idx_q_ln_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), inv.idx_q_b, idx_q_ptr(), M, inv.idx_heads * inv.idx_dim, 1.0f, s_gemm);
                 grid.sync();
 
-                const int total_pairs = M * total_kv;
-                for (int pair = global_warp; pair < total_pairs; pair += total_warps)
-                {
-                    const int t = pair / total_kv;
-                    const int ik = pair - t * total_kv;
-                    const int causal_len = past + t + 1;
-                    if (ik >= causal_len)
-                    {
-                        if (lane == 0)
-                            idx_scores_ptr()[pair] = -INFINITY;
-                        continue;
-                    }
-                    const float *ik_vec = inv.idx_k_cache + static_cast<size_t>(ik) * inv.idx_dim;
-                    const float *iq_t = idx_q_ptr() + static_cast<size_t>(t) * inv.idx_heads * inv.idx_dim;
-                    const float *iw_t = idx_w_ptr() + static_cast<size_t>(t) * inv.idx_heads;
-                    float total_sc = 0.0f;
-                    for (int h = 0; h < inv.idx_heads; ++h)
-                    {
-                        const float *iq_h = iq_t + h * inv.idx_dim;
-                        float dot = 0.0f;
-                        for (int d = lane; d < inv.idx_dim; d += 32)
-                            dot += iq_h[d] * ik_vec[d];
-                        dot = warpReduceSum(dot);
-                        total_sc += fmaxf(dot, 0.0f) * iw_t[h];
-                    }
-                    if (lane == 0)
-                        idx_scores_ptr()[pair] = total_sc;
-                }
-                grid.sync();
+                __shared__ int32_t s_hist[256];
+                __shared__ int32_t s_scan[16];
+                const int tid_s = static_cast<int>(threadIdx.x);
 
-                for (int t = static_cast<int>(blockIdx.x); t < M; t += static_cast<int>(gridDim.x))
+                if constexpr (!kPrefill)
                 {
-                    const int causal_len = past + t + 1;
-                    if (causal_len <= inv.idx_top_k)
-                        continue;
-                    const float *sc = idx_scores_ptr() + static_cast<size_t>(t) * total_kv;
-                    int32_t *out_k = idx_topk_ptr() + static_cast<size_t>(t) * inv.idx_top_k;
-                    __shared__ float s_lo, s_hi;
-                    float lmin = 1e30f, lmax = -1e30f;
-                    for (int ik = static_cast<int>(threadIdx.x); ik < causal_len; ik += static_cast<int>(blockDim.x))
+                    if (inv.idx_dim == 128)
                     {
-                        lmin = fminf(lmin, sc[ik]);
-                        lmax = fmaxf(lmax, sc[ik]);
-                    }
-                    lmax = warpReduceMax(lmax);
-                    lmin = -warpReduceMax(-lmin);
-                    if (lane == 0)
-                    {
-                        s_reduce[threadIdx.x >> 5] = lmax;
-                        s_reduce[8 + (threadIdx.x >> 5)] = lmin;
-                    }
-                    __syncthreads();
-                    if (threadIdx.x == 0)
-                    {
-                        float gmax = -1e30f, gmin = 1e30f;
-                        for (int w = 0; w < (static_cast<int>(blockDim.x) >> 5); ++w)
+                        for (int ik = global_warp; ik < total_kv; ik += total_warps)
                         {
-                            gmax = fmaxf(gmax, s_reduce[w]);
-                            gmin = fminf(gmin, s_reduce[8 + w]);
+                            const float4 ik4 = __ldg(reinterpret_cast<const float4 *>(inv.idx_k_cache + static_cast<size_t>(ik) * 128u) + lane);
+                            for (int t = 0; t < M; ++t)
+                            {
+                                const int causal_len = past + t + 1;
+                                if (ik >= causal_len)
+                                {
+                                    if (lane == 0)
+                                        idx_scores_ptr()[static_cast<size_t>(t) * total_kv + ik] = -INFINITY;
+                                    continue;
+                                }
+                                const float *iq_t = idx_q_ptr() + static_cast<size_t>(t) * inv.idx_heads * 128u;
+                                const float *iw_t = idx_w_ptr() + static_cast<size_t>(t) * inv.idx_heads;
+                                float total_sc = 0.0f;
+                                for (int h = 0; h < inv.idx_heads; ++h)
+                                {
+                                    const float4 iq4 = __ldg(reinterpret_cast<const float4 *>(iq_t + static_cast<size_t>(h) * 128u) + lane);
+                                    float dot = fmaf(iq4.w, ik4.w, fmaf(iq4.z, ik4.z, fmaf(iq4.y, ik4.y, iq4.x * ik4.x)));
+                                    dot = warpReduceSum(dot);
+                                    total_sc = fmaf(fmaxf(dot, 0.0f), __ldg(iw_t + h), total_sc);
+                                }
+                                if (lane == 0)
+                                    idx_scores_ptr()[static_cast<size_t>(t) * total_kv + ik] = total_sc;
+                            }
                         }
-                        s_lo = gmin;
-                        s_hi = gmax;
                     }
-                    __syncthreads();
-                    float lo = s_lo, hi = s_hi;
-                    for (int iter = 0; iter < 32; ++iter)
+                    else
                     {
-                        const float mid = 0.5f * (lo + hi);
-                        int c_gt = 0;
-                        for (int ik = static_cast<int>(threadIdx.x); ik < causal_len; ik += static_cast<int>(blockDim.x))
-                            c_gt += (sc[ik] > mid) ? 1 : 0;
-                        const int total_gt = static_cast<int>(blockReduceSum(static_cast<float>(c_gt), s_reduce));
-                        if (total_gt >= inv.idx_top_k)
-                            lo = mid;
-                        else
-                            hi = mid;
+                        const int total_pairs = M * total_kv;
+                        for (int pair = global_warp; pair < total_pairs; pair += total_warps)
+                        {
+                            const int t = pair / total_kv;
+                            const int ik = pair - t * total_kv;
+                            if (ik >= past + t + 1)
+                            {
+                                if (lane == 0)
+                                    idx_scores_ptr()[pair] = -INFINITY;
+                                continue;
+                            }
+                            const float *ik_vec = inv.idx_k_cache + static_cast<size_t>(ik) * inv.idx_dim;
+                            const float *iq_t = idx_q_ptr() + static_cast<size_t>(t) * inv.idx_heads * inv.idx_dim;
+                            const float *iw_t = idx_w_ptr() + static_cast<size_t>(t) * inv.idx_heads;
+                            float total_sc = 0.0f;
+                            for (int h = 0; h < inv.idx_heads; ++h)
+                            {
+                                const float *iq_h = iq_t + static_cast<size_t>(h) * inv.idx_dim;
+                                float dot = 0.0f;
+                                for (int d = lane; d < inv.idx_dim; d += 32)
+                                    dot += iq_h[d] * ik_vec[d];
+                                dot = warpReduceSum(dot);
+                                total_sc += fmaxf(dot, 0.0f) * iw_t[h];
+                            }
+                            if (lane == 0)
+                                idx_scores_ptr()[pair] = total_sc;
+                        }
                     }
-                    const float thresh = hi;
-                    if (threadIdx.x == 0)
+                    grid.sync();
+
+                    // Adaptive L2-resident radix top-k: 1 CTA in SMEM (0 grid.sync!) for L<=4096, <=32 CTAs (<=32 KB L2!) for L<=64K!
+                    int32_t *g_hist = radix_hist_ptr();
+                    int32_t *cta_gt_off = g_hist + 256 * 256;
+                    int32_t *cta_eq_off = cta_gt_off + 257;
+                    int32_t *rmeta = cta_eq_off + 257;
+                    const int b_id = static_cast<int>(blockIdx.x);
+                    const int max_ctas_cap = min(static_cast<int>(gridDim.x), 32);
+
+                    for (int t = 0; t < M; ++t)
                     {
-                        int written = 0;
-                        for (int ik = 0; ik < causal_len && written < inv.idx_top_k; ++ik)
-                            if (sc[ik] > thresh)
-                                out_k[written++] = ik;
-                        for (int ik = 0; ik < causal_len && written < inv.idx_top_k; ++ik)
-                            if (sc[ik] == thresh)
-                                out_k[written++] = ik;
+                        const int causal_len = past + t + 1;
+                        if (causal_len <= inv.idx_top_k)
+                            continue;
+                        const float *sc = idx_scores_ptr() + static_cast<size_t>(t) * total_kv;
+                        int32_t *out_k = idx_topk_ptr() + static_cast<size_t>(t) * inv.idx_top_k;
+
+                        if (causal_len <= 4096)
+                        {
+                            if (b_id == 0)
+                            {
+                                __shared__ uint32_t s_pref_d;
+                                __shared__ int32_t s_krem_d;
+                                __shared__ int32_t s_done_d;
+                                if (tid_s == 0)
+                                {
+                                    s_pref_d = 0u;
+                                    s_krem_d = inv.idx_top_k;
+                                    s_done_d = 0;
+                                }
+                                __syncthreads();
+                                for (int pass = 0; pass < 4; ++pass)
+                                {
+                                    if (s_done_d)
+                                        break;
+                                    const uint32_t prefix = s_pref_d;
+                                    const int shift = 24 - pass * 8;
+                                    const uint32_t mask = (pass == 0) ? 0u : (~0u << (32 - pass * 8));
+                                    s_hist[tid_s] = 0;
+                                    __syncthreads();
+                                    for (int ik = tid_s; ik < causal_len; ik += 256)
+                                    {
+                                        const uint32_t key = floatToOrderedUint(__ldg(sc + ik));
+                                        if ((key & mask) == prefix)
+                                            atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1);
+                                    }
+                                    __syncthreads();
+                                    if (tid_s == 0)
+                                    {
+                                        int k_rem = s_krem_d;
+                                        int acc = 0;
+                                        uint32_t chosen = 0u;
+                                        int chosen_cnt = 0;
+                                        for (int bin = 255; bin >= 0; --bin)
+                                        {
+                                            const int cnt = s_hist[bin];
+                                            if (acc + cnt >= k_rem)
+                                            {
+                                                k_rem -= acc;
+                                                chosen = static_cast<uint32_t>(bin);
+                                                chosen_cnt = cnt;
+                                                break;
+                                            }
+                                            acc += cnt;
+                                        }
+                                        s_pref_d = prefix | (chosen << shift);
+                                        s_krem_d = k_rem;
+                                        if (k_rem == chosen_cnt)
+                                            s_done_d = 1;
+                                    }
+                                    __syncthreads();
+                                }
+                                const uint32_t thresh_key = s_pref_d;
+                                int written = 0;
+                                for (int base = 0; base < causal_len; base += 256)
+                                {
+                                    const int ik = base + tid_s;
+                                    const int is_gt = (ik < causal_len && floatToOrderedUint(__ldg(sc + ik)) > thresh_key) ? 1 : 0;
+                                    int rank = 0;
+                                    const int n_gt = blockBinaryPrefixSum256CUDA(is_gt, s_scan, rank);
+                                    if (is_gt && (written + rank) < inv.idx_top_k)
+                                        out_k[written + rank] = ik;
+                                    written += n_gt;
+                                }
+                                if (written < inv.idx_top_k)
+                                {
+                                    for (int base = 0; base < causal_len && written < inv.idx_top_k; base += 256)
+                                    {
+                                        const int ik = base + tid_s;
+                                        const int is_eq = (ik < causal_len && floatToOrderedUint(__ldg(sc + ik)) == thresh_key) ? 1 : 0;
+                                        int rank = 0;
+                                        const int n_eq = blockBinaryPrefixSum256CUDA(is_eq, s_scan, rank);
+                                        if (is_eq && (written + rank) < inv.idx_top_k)
+                                            out_k[written + rank] = ik;
+                                        written += n_eq;
+                                    }
+                                }
+                            }
+                            grid.sync();
+                            continue;
+                        }
+
+                        const int active_ctas = min(max_ctas_cap, max(1, (causal_len + 2047) >> 11));
+                        const int chunk = (causal_len + active_ctas - 1) / active_ctas;
+                        const int beg_b = min(causal_len, b_id * chunk);
+                        const int end_b = min(causal_len, beg_b + chunk);
+
+                        if (b_id == 0 && tid_s == 0)
+                        {
+                            rmeta[0] = 0;
+                            rmeta[1] = inv.idx_top_k;
+                            rmeta[3] = 0;
+                        }
+                        grid.sync();
+
+                        for (int pass = 0; pass < 4; ++pass)
+                        {
+                            if (rmeta[3] != 0)
+                                break;
+                            const uint32_t prefix = static_cast<uint32_t>(rmeta[0]);
+                            const int shift = 24 - pass * 8;
+                            const uint32_t mask = (pass == 0) ? 0u : (~0u << (32 - pass * 8));
+                            if (b_id < active_ctas)
+                            {
+                                s_hist[tid_s] = 0;
+                                __syncthreads();
+                                for (int ik = beg_b + tid_s; ik < end_b; ik += 256)
+                                {
+                                    const uint32_t key = floatToOrderedUint(__ldg(sc + ik));
+                                    if ((key & mask) == prefix)
+                                        atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1);
+                                }
+                                __syncthreads();
+                                g_hist[b_id * 256 + tid_s] = s_hist[tid_s];
+                            }
+                            grid.sync();
+                            if (b_id == 0)
+                            {
+                                int sum_b = 0;
+                                for (int c = 0; c < active_ctas; ++c)
+                                    sum_b += g_hist[c * 256 + tid_s];
+                                s_hist[tid_s] = sum_b;
+                                __syncthreads();
+                                if (tid_s == 0)
+                                {
+                                    int k_rem = rmeta[1];
+                                    int acc = 0;
+                                    uint32_t chosen = 0u;
+                                    int chosen_cnt = 0;
+                                    for (int bin = 255; bin >= 0; --bin)
+                                    {
+                                        const int cnt = s_hist[bin];
+                                        if (acc + cnt >= k_rem)
+                                        {
+                                            k_rem -= acc;
+                                            chosen = static_cast<uint32_t>(bin);
+                                            chosen_cnt = cnt;
+                                            break;
+                                        }
+                                        acc += cnt;
+                                    }
+                                    rmeta[0] = static_cast<int32_t>(prefix | (chosen << shift));
+                                    rmeta[1] = k_rem;
+                                    if (k_rem == chosen_cnt)
+                                        rmeta[3] = 1;
+                                }
+                            }
+                            grid.sync();
+                        }
+
+                        const uint32_t thresh_key = static_cast<uint32_t>(rmeta[0]);
+                        if (b_id < active_ctas)
+                        {
+                            int l_gt = 0, l_eq = 0;
+                            for (int ik = beg_b + tid_s; ik < end_b; ik += 256)
+                            {
+                                const uint32_t key = floatToOrderedUint(__ldg(sc + ik));
+                                l_gt += (key > thresh_key) ? 1 : 0;
+                                l_eq += (key == thresh_key) ? 1 : 0;
+                            }
+#pragma unroll
+                            for (int off = 16; off > 0; off >>= 1)
+                            {
+                                l_gt += __shfl_xor_sync(0xffffffffu, l_gt, off);
+                                l_eq += __shfl_xor_sync(0xffffffffu, l_eq, off);
+                            }
+                            if (lane == 0)
+                            {
+                                s_scan[tid_s >> 5] = l_gt;
+                                s_scan[8 + (tid_s >> 5)] = l_eq;
+                            }
+                            __syncthreads();
+                            if (tid_s == 0)
+                            {
+                                int g_sum = 0, e_sum = 0;
+#pragma unroll
+                                for (int w = 0; w < 8; ++w)
+                                {
+                                    g_sum += s_scan[w];
+                                    e_sum += s_scan[8 + w];
+                                }
+                                cta_gt_off[b_id] = g_sum;
+                                cta_eq_off[b_id] = e_sum;
+                            }
+                        }
+                        grid.sync();
+                        if (b_id == 0 && tid_s == 0)
+                        {
+                            int gt_acc = 0, eq_acc = 0;
+                            for (int c = 0; c < active_ctas; ++c)
+                            {
+                                const int cg = cta_gt_off[c];
+                                const int ce = cta_eq_off[c];
+                                cta_gt_off[c] = gt_acc;
+                                cta_eq_off[c] = eq_acc;
+                                gt_acc += cg;
+                                eq_acc += ce;
+                            }
+                            cta_gt_off[active_ctas] = gt_acc;
+                            cta_eq_off[active_ctas] = eq_acc;
+                            rmeta[2] = gt_acc;
+                        }
+                        grid.sync();
+
+                        if (b_id < active_ctas)
+                        {
+                            const int total_gt = rmeta[2];
+                            int gt_cur = cta_gt_off[b_id];
+                            int eq_cur = cta_eq_off[b_id];
+                            for (int base = beg_b; base < end_b; base += 256)
+                            {
+                                const int ik = base + tid_s;
+                                int is_gt = 0, is_eq = 0;
+                                if (ik < end_b)
+                                {
+                                    const uint32_t key = floatToOrderedUint(__ldg(sc + ik));
+                                    is_gt = (key > thresh_key) ? 1 : 0;
+                                    is_eq = (key == thresh_key) ? 1 : 0;
+                                }
+                                int gt_rank = 0, eq_rank = 0;
+                                const int n_gt = blockBinaryPrefixSum256CUDA(is_gt, s_scan, gt_rank);
+                                const int n_eq = blockBinaryPrefixSum256CUDA(is_eq, s_scan, eq_rank);
+                                if (is_gt && (gt_cur + gt_rank) < inv.idx_top_k)
+                                    out_k[gt_cur + gt_rank] = ik;
+                                if (is_eq)
+                                {
+                                    const int pos = total_gt + eq_cur + eq_rank;
+                                    if (pos < inv.idx_top_k)
+                                        out_k[pos] = ik;
+                                }
+                                gt_cur += n_gt;
+                                eq_cur += n_eq;
+                            }
+                        }
+                        grid.sync();
                     }
-                    __syncthreads();
                 }
-                grid.sync();
+                else
+                {
+                    for (int t0 = 0; t0 < M; t0 += kDSARowTile)
+                    {
+                        const int tb = min(kDSARowTile, M - t0);
+                        const int max_causal = past + t0 + tb;
+                        if (max_causal <= inv.idx_top_k)
+                            continue;
+
+                        if (inv.idx_dim == 128 && s_gemm != nullptr)
+                        {
+                            auto *dsa_smem = reinterpret_cast<DSATileSmemCUDA *>(s_gemm);
+                            const int n_qtiles = (tb + 15) >> 4;
+                            const int n_ktiles = (max_causal + 15) >> 4;
+                            const int total_tiles = n_qtiles * n_ktiles;
+                            const int ti = tid_s >> 4;
+                            const int ki = tid_s & 15;
+
+                            for (int tile = static_cast<int>(blockIdx.x); tile < total_tiles; tile += static_cast<int>(gridDim.x))
+                            {
+                                const int kt = tile / n_qtiles;
+                                const int qt = tile - kt * n_qtiles;
+                                const int tq0 = t0 + (qt << 4);
+                                const int ik0 = kt << 4;
+                                const int q_rows = min(16, (t0 + tb) - tq0);
+                                const int k_rows = min(16, max_causal - ik0);
+                                if (ik0 >= past + tq0 + q_rows)
+                                    continue;
+
+                                for (int idx4 = tid_s; idx4 < 512; idx4 += 256)
+                                {
+                                    const int kr = idx4 >> 5;
+                                    const int d4 = idx4 & 31;
+                                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    if (kr < k_rows)
+                                        v = __ldg(reinterpret_cast<const float4 *>(inv.idx_k_cache + static_cast<size_t>(ik0 + kr) * 128u) + d4);
+                                    reinterpret_cast<float4 *>(&dsa_smem->ik[kr][d4 * 4])[0] = v;
+                                }
+                                __syncthreads();
+
+                                float total_sc = 0.0f;
+                                const bool active_pair = (ti < q_rows) && (ki < k_rows) && ((ik0 + ki) < (past + tq0 + ti + 1));
+                                const float *iw_row = (ti < q_rows) ? (idx_w_ptr() + static_cast<size_t>(tq0 + ti) * inv.idx_heads) : nullptr;
+
+                                for (int h = 0; h < inv.idx_heads; ++h)
+                                {
+                                    for (int idx4 = tid_s; idx4 < 512; idx4 += 256)
+                                    {
+                                        const int qr = idx4 >> 5;
+                                        const int d4 = idx4 & 31;
+                                        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                        if (qr < q_rows)
+                                            v = __ldg(reinterpret_cast<const float4 *>(
+                                                idx_q_ptr() + (static_cast<size_t>(tq0 + qr) * inv.idx_heads + h) * 128u) + d4);
+                                        reinterpret_cast<float4 *>(&dsa_smem->iq[qr][d4 * 4])[0] = v;
+                                    }
+                                    __syncthreads();
+                                    if (active_pair)
+                                    {
+                                        const float4 *q4 = reinterpret_cast<const float4 *>(&dsa_smem->iq[ti][0]);
+                                        const float4 *k4 = reinterpret_cast<const float4 *>(&dsa_smem->ik[ki][0]);
+                                        float dot = 0.0f;
+#pragma unroll 4
+                                        for (int d4 = 0; d4 < 32; ++d4)
+                                        {
+                                            const float4 qv = q4[d4];
+                                            const float4 kv = k4[d4];
+                                            dot = fmaf(qv.x, kv.x, dot);
+                                            dot = fmaf(qv.y, kv.y, dot);
+                                            dot = fmaf(qv.z, kv.z, dot);
+                                            dot = fmaf(qv.w, kv.w, dot);
+                                        }
+                                        total_sc = fmaf(fmaxf(dot, 0.0f), __ldg(iw_row + h), total_sc);
+                                    }
+                                    __syncthreads();
+                                }
+
+                                if (ti < q_rows && ki < k_rows)
+                                {
+                                    const int local_t = (tq0 - t0) + ti;
+                                    idx_scores_ptr()[static_cast<size_t>(local_t) * total_kv + (ik0 + ki)] =
+                                        active_pair ? total_sc : -INFINITY;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            const int total_pairs = tb * total_kv;
+                            for (int pair = global_warp; pair < total_pairs; pair += total_warps)
+                            {
+                                const int lt = pair / total_kv;
+                                const int ik = pair - lt * total_kv;
+                                const int t = t0 + lt;
+                                if (ik >= past + t + 1)
+                                {
+                                    if (lane == 0)
+                                        idx_scores_ptr()[pair] = -INFINITY;
+                                    continue;
+                                }
+                                const float *ik_vec = inv.idx_k_cache + static_cast<size_t>(ik) * inv.idx_dim;
+                                const float *iq_t = idx_q_ptr() + static_cast<size_t>(t) * inv.idx_heads * inv.idx_dim;
+                                const float *iw_t = idx_w_ptr() + static_cast<size_t>(t) * inv.idx_heads;
+                                float total_sc = 0.0f;
+                                for (int h = 0; h < inv.idx_heads; ++h)
+                                {
+                                    const float *iq_h = iq_t + static_cast<size_t>(h) * inv.idx_dim;
+                                    float dot = 0.0f;
+                                    for (int d = lane; d < inv.idx_dim; d += 32)
+                                        dot += iq_h[d] * ik_vec[d];
+                                    dot = warpReduceSum(dot);
+                                    total_sc += fmaxf(dot, 0.0f) * iw_t[h];
+                                }
+                                if (lane == 0)
+                                    idx_scores_ptr()[pair] = total_sc;
+                            }
+                        }
+                        grid.sync();
+
+                        __shared__ uint32_t s_prefix;
+                        __shared__ int32_t s_krem;
+                        for (int lt = static_cast<int>(blockIdx.x); lt < tb; lt += static_cast<int>(gridDim.x))
+                        {
+                            const int t = t0 + lt;
+                            const int causal_len = past + t + 1;
+                            if (causal_len <= inv.idx_top_k)
+                                continue;
+                            const float *sc = idx_scores_ptr() + static_cast<size_t>(lt) * total_kv;
+                            int32_t *out_k = idx_topk_ptr() + static_cast<size_t>(t) * inv.idx_top_k;
+                            if (tid_s == 0)
+                            {
+                                s_prefix = 0u;
+                                s_krem = inv.idx_top_k;
+                            }
+                            __syncthreads();
+
+                            for (int pass = 0; pass < 4; ++pass)
+                            {
+                                const uint32_t prefix = s_prefix;
+                                const int shift = 24 - pass * 8;
+                                const uint32_t mask = (pass == 0) ? 0u : (~0u << (32 - pass * 8));
+                                s_hist[tid_s] = 0;
+                                __syncthreads();
+                                for (int ik = tid_s; ik < causal_len; ik += 256)
+                                {
+                                    const uint32_t key = floatToOrderedUint(__ldg(sc + ik));
+                                    if ((key & mask) == prefix)
+                                        atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1);
+                                }
+                                __syncthreads();
+                                if (tid_s == 0)
+                                {
+                                    int k_rem = s_krem;
+                                    int acc = 0;
+                                    uint32_t chosen = 0u;
+                                    for (int bin = 255; bin >= 0; --bin)
+                                    {
+                                        const int cnt = s_hist[bin];
+                                        if (acc + cnt >= k_rem)
+                                        {
+                                            k_rem -= acc;
+                                            chosen = static_cast<uint32_t>(bin);
+                                            break;
+                                        }
+                                        acc += cnt;
+                                    }
+                                    s_prefix = prefix | (chosen << shift);
+                                    s_krem = k_rem;
+                                }
+                                __syncthreads();
+                            }
+
+                            const uint32_t thresh_key = s_prefix;
+                            int written = 0;
+                            for (int base = 0; base < causal_len; base += 256)
+                            {
+                                const int ik = base + tid_s;
+                                const int is_gt = (ik < causal_len && floatToOrderedUint(__ldg(sc + ik)) > thresh_key) ? 1 : 0;
+                                int rank = 0;
+                                const int n_gt = blockBinaryPrefixSum256CUDA(is_gt, s_scan, rank);
+                                if (is_gt)
+                                    out_k[written + rank] = ik;
+                                written += n_gt;
+                            }
+                            if (written < inv.idx_top_k)
+                            {
+                                for (int base = 0; base < causal_len && written < inv.idx_top_k; base += 256)
+                                {
+                                    const int ik = base + tid_s;
+                                    const int is_eq = (ik < causal_len && floatToOrderedUint(__ldg(sc + ik)) == thresh_key) ? 1 : 0;
+                                    int rank = 0;
+                                    const int n_eq = blockBinaryPrefixSum256CUDA(is_eq, s_scan, rank);
+                                    if (is_eq && (written + rank) < inv.idx_top_k)
+                                        out_k[written + rank] = ik;
+                                    written += n_eq;
+                                }
+                            }
+                            __syncthreads();
+                        }
+                        grid.sync();
+                    }
+                }
             }
 
             // 5. Barrier-free Warp32 NoPE MQA Attention
@@ -365,8 +853,7 @@ namespace llaminar2::cuda::nemochonk
                 constexpr int kSplits = 16;
                 constexpr float kLog2E = 1.4426950408889634f;
                 const float attn_scale_log2 = attn_scale * kLog2E;
-                float *split_buf = reinterpret_cast<float *>(
-                    q8_sums_ptr() + static_cast<size_t>(M) * (max(H, q_dim) >> 5) * 4u);
+                float *split_buf = split_buf_ptr();
                 const int stride_s = hd + 2;
                 const int tid_a = static_cast<int>(threadIdx.x);
                 const int warp_in_cta = tid_a >> 5; // 0..7
@@ -550,6 +1037,169 @@ namespace llaminar2::cuda::nemochonk
             }
             else
             {
+                if (hd == 256 && qh <= 32 && s_gemm != nullptr)
+                {
+                    // BK=8 Shared-KV Prefill MQA: 8 warps x 2 Q-heads = 16 Q-heads share ONE 8-key SMEM tile
+                    // (16x less GDDR6X KV traffic, 8x fewer __syncthreads(), 8x fewer softmax rescales, 16 KB overlaid in s_gemm!)
+                    constexpr float kLog2E = 1.44269504088896340736f;
+                    constexpr int kBK = 8;
+                    float4 *s_kv_k4 = reinterpret_cast<float4 *>(s_gemm);          // [8][64] float4 = 8 KB
+                    float4 *s_kv_v4 = s_kv_k4 + kBK * 64;                          // [8][64] float4 = 8 KB (16 KB total <= 21 KB)
+                    const int warp = static_cast<int>(threadIdx.x) >> 5;
+                    const int tid_m = static_cast<int>(threadIdx.x);
+                    const int h_groups = (qh + 15) >> 4;
+                    const int total_cta_tasks = M * h_groups;
+                    for (int task_cta = static_cast<int>(blockIdx.x); task_cta < total_cta_tasks; task_cta += static_cast<int>(gridDim.x))
+                    {
+                        const int t = task_cta / h_groups;
+                        const int hg = task_cta - t * h_groups;
+                        const int causal_len = past + t + 1;
+                        const bool sparse_row = use_sparse && (causal_len > inv.idx_top_k);
+                        const int n_attend = sparse_row ? inv.idx_top_k : causal_len;
+                        const int32_t *sel = sparse_row ? (idx_topk_ptr() + static_cast<size_t>(t) * inv.idx_top_k) : nullptr;
+                        const int h0 = hg * 16 + warp;
+                        const int h1 = h0 + 8;
+                        const bool v0 = (h0 < qh);
+                        const bool v1 = (h1 < qh);
+
+                        float4 q00 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), q01 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        float4 q10 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), q11 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (v0)
+                        {
+                            const float4 *qr = reinterpret_cast<const float4 *>(Q_ptr() + (static_cast<size_t>(t) * qh + h0) * hd);
+                            const float4 a = __ldg(qr + lane), b = __ldg(qr + lane + 32);
+                            q00 = make_float4(a.x * attn_scale, a.y * attn_scale, a.z * attn_scale, a.w * attn_scale);
+                            q01 = make_float4(b.x * attn_scale, b.y * attn_scale, b.z * attn_scale, b.w * attn_scale);
+                        }
+                        if (v1)
+                        {
+                            const float4 *qr = reinterpret_cast<const float4 *>(Q_ptr() + (static_cast<size_t>(t) * qh + h1) * hd);
+                            const float4 a = __ldg(qr + lane), b = __ldg(qr + lane + 32);
+                            q10 = make_float4(a.x * attn_scale, a.y * attn_scale, a.z * attn_scale, a.w * attn_scale);
+                            q11 = make_float4(b.x * attn_scale, b.y * attn_scale, b.z * attn_scale, b.w * attn_scale);
+                        }
+                        float m0 = -INFINITY, l0 = 0.0f;
+                        float m1 = -INFINITY, l1 = 0.0f;
+                        float4 o00 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), o01 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        float4 o10 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), o11 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+                        for (int i0 = 0; i0 < n_attend; i0 += kBK)
+                        {
+                            const int bk = min(kBK, n_attend - i0);
+                            const int n_f4 = bk * 64;
+                            for (int idx = tid_m; idx < n_f4; idx += 256)
+                            {
+                                const int kb = idx >> 6;
+                                const int d4 = idx & 63;
+                                const int ik = sel ? __ldg(sel + i0 + kb) : (i0 + kb);
+                                s_kv_k4[idx] = __ldg(reinterpret_cast<const float4 *>(inv.kv_k_cache + static_cast<size_t>(ik) * hd) + d4);
+                                s_kv_v4[idx] = __ldg(reinterpret_cast<const float4 *>(inv.kv_v_cache + static_cast<size_t>(ik) * hd) + d4);
+                            }
+                            __syncthreads();
+
+                            if (v0)
+                            {
+                                float sc[kBK];
+                                float m_tile = -INFINITY;
+#pragma unroll
+                                for (int kb = 0; kb < kBK; ++kb)
+                                {
+                                    if (kb < bk)
+                                    {
+                                        const float4 kv0 = s_kv_k4[kb * 64 + lane];
+                                        const float4 kv1 = s_kv_k4[kb * 64 + lane + 32];
+                                        const float dot =
+                                            fmaf(q00.x, kv0.x, fmaf(q00.y, kv0.y, fmaf(q00.z, kv0.z, q00.w * kv0.w))) +
+                                            fmaf(q01.x, kv1.x, fmaf(q01.y, kv1.y, fmaf(q01.z, kv1.z, q01.w * kv1.w)));
+                                        const float s = warpReduceSum(dot);
+                                        sc[kb] = s;
+                                        m_tile = fmaxf(m_tile, s);
+                                    }
+                                }
+                                const float m_new = fmaxf(m0, m_tile);
+                                const float alpha = (i0 == 0) ? 0.0f : exp2f((m0 - m_new) * kLog2E);
+                                l0 *= alpha;
+                                o00.x *= alpha; o00.y *= alpha; o00.z *= alpha; o00.w *= alpha;
+                                o01.x *= alpha; o01.y *= alpha; o01.z *= alpha; o01.w *= alpha;
+#pragma unroll
+                                for (int kb = 0; kb < kBK; ++kb)
+                                {
+                                    if (kb < bk)
+                                    {
+                                        const float p = exp2f((sc[kb] - m_new) * kLog2E);
+                                        l0 += p;
+                                        const float4 vv0 = s_kv_v4[kb * 64 + lane];
+                                        const float4 vv1 = s_kv_v4[kb * 64 + lane + 32];
+                                        o00.x = fmaf(p, vv0.x, o00.x); o00.y = fmaf(p, vv0.y, o00.y);
+                                        o00.z = fmaf(p, vv0.z, o00.z); o00.w = fmaf(p, vv0.w, o00.w);
+                                        o01.x = fmaf(p, vv1.x, o01.x); o01.y = fmaf(p, vv1.y, o01.y);
+                                        o01.z = fmaf(p, vv1.z, o01.z); o01.w = fmaf(p, vv1.w, o01.w);
+                                    }
+                                }
+                                m0 = m_new;
+                            }
+                            if (v1)
+                            {
+                                float sc[kBK];
+                                float m_tile = -INFINITY;
+#pragma unroll
+                                for (int kb = 0; kb < kBK; ++kb)
+                                {
+                                    if (kb < bk)
+                                    {
+                                        const float4 kv0 = s_kv_k4[kb * 64 + lane];
+                                        const float4 kv1 = s_kv_k4[kb * 64 + lane + 32];
+                                        const float dot =
+                                            fmaf(q10.x, kv0.x, fmaf(q10.y, kv0.y, fmaf(q10.z, kv0.z, q10.w * kv0.w))) +
+                                            fmaf(q11.x, kv1.x, fmaf(q11.y, kv1.y, fmaf(q11.z, kv1.z, q11.w * kv1.w)));
+                                        const float s = warpReduceSum(dot);
+                                        sc[kb] = s;
+                                        m_tile = fmaxf(m_tile, s);
+                                    }
+                                }
+                                const float m_new = fmaxf(m1, m_tile);
+                                const float alpha = (i0 == 0) ? 0.0f : exp2f((m1 - m_new) * kLog2E);
+                                l1 *= alpha;
+                                o10.x *= alpha; o10.y *= alpha; o10.z *= alpha; o10.w *= alpha;
+                                o11.x *= alpha; o11.y *= alpha; o11.z *= alpha; o11.w *= alpha;
+#pragma unroll
+                                for (int kb = 0; kb < kBK; ++kb)
+                                {
+                                    if (kb < bk)
+                                    {
+                                        const float p = exp2f((sc[kb] - m_new) * kLog2E);
+                                        l1 += p;
+                                        const float4 vv0 = s_kv_v4[kb * 64 + lane];
+                                        const float4 vv1 = s_kv_v4[kb * 64 + lane + 32];
+                                        o10.x = fmaf(p, vv0.x, o10.x); o10.y = fmaf(p, vv0.y, o10.y);
+                                        o10.z = fmaf(p, vv0.z, o10.z); o10.w = fmaf(p, vv0.w, o10.w);
+                                        o11.x = fmaf(p, vv1.x, o11.x); o11.y = fmaf(p, vv1.y, o11.y);
+                                        o11.z = fmaf(p, vv1.z, o11.z); o11.w = fmaf(p, vv1.w, o11.w);
+                                    }
+                                }
+                                m1 = m_new;
+                            }
+                            __syncthreads();
+                        }
+                        if (v0)
+                        {
+                            float4 *o_row4 = reinterpret_cast<float4 *>(attn_out_ptr() + (static_cast<size_t>(t) * qh + h0) * hd);
+                            const float inv_l = 1.0f / l0;
+                            o_row4[lane] = make_float4(o00.x * inv_l, o00.y * inv_l, o00.z * inv_l, o00.w * inv_l);
+                            o_row4[lane + 32] = make_float4(o01.x * inv_l, o01.y * inv_l, o01.z * inv_l, o01.w * inv_l);
+                        }
+                        if (v1)
+                        {
+                            float4 *o_row4 = reinterpret_cast<float4 *>(attn_out_ptr() + (static_cast<size_t>(t) * qh + h1) * hd);
+                            const float inv_l = 1.0f / l1;
+                            o_row4[lane] = make_float4(o10.x * inv_l, o10.y * inv_l, o10.z * inv_l, o10.w * inv_l);
+                            o_row4[lane + 32] = make_float4(o11.x * inv_l, o11.y * inv_l, o11.z * inv_l, o11.w * inv_l);
+                        }
+                    }
+                    grid.sync();
+                }
+                else
+                {
                 for (int task = global_warp; task < total_qh; task += total_warps)
                 {
                     const int t = task / qh;
@@ -633,6 +1283,7 @@ namespace llaminar2::cuda::nemochonk
                     }
                 }
                 grid.sync();
+                }
             }
 
             // 6. Quantize attn_out[M, q_dim] + Wo_local -> mixer_out [M, H]
@@ -650,7 +1301,11 @@ namespace llaminar2::cuda::nemochonk
             }
         }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ >= 1200)
+// sm_80: the Wave 5 adaptive L2-resident radix top-k needs > 128 regs under the A100 scheduler (12 B spill at 2 CTAs/SM),
+// so A100 keeps 1 CTA/SM; sm_90/sm_12x fit 2 CTAs/SM and sm_86/sm_89 fit 3 CTAs/SM with 0B spills.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800)
+        __global__ __launch_bounds__(kMQAThreads, 1)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ >= 1200)
         __global__ __launch_bounds__(kMQAThreads, 2)
 #else
         __global__ __launch_bounds__(kMQAThreads, 3)

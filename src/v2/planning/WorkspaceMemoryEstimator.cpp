@@ -290,8 +290,6 @@ WorkspaceRequirements exactMoEWorkspaceRequirements(
     }
     const int total_rows = static_cast<int>(rows * batches);
 
-    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
-        return 0u;
     WorkspaceRequirements requirements;
     if (device.is_cuda())
     {
@@ -1294,8 +1292,6 @@ size_t exactROCmQuantizedGemmWorkspaceBytes(
         geometry.mtp_terminal_logits_layout ==
         MTPTerminalLogitsLayout::FullVocabularyPerParticipant;
 
-    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
-        return 0u;
     WorkspaceRequirements requirements;
     bool has_explicit_terminal = false;
     const TensorSizeInfo* tied_embedding = nullptr;
@@ -3225,8 +3221,6 @@ static size_t estimateExpertServiceWorkspace(const ModelMemoryProfile& profile,
     const int intermediate=original_fragment
         ? original_fragment->projection(WeightRole::MoEExpertUp).rows : profile.expert_feed_forward_length;
     const auto sharding = SchemaFactoryRegistry::getWeightShardingConfig(profile.architecture);
-    if (profile.architecture == "nemochonk" && geometry.device.is_gpu())
-        return 0u;
     WorkspaceRequirements requirements;
     bool found = false;
     for (const auto phase : phases)
