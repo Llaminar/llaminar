@@ -7178,6 +7178,23 @@ set_tests_properties(V2_Integration_ROCmMI50SafePersistentGridPolicy PROPERTIES
     TIMEOUT 30
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GeneralCompatDispatchWarningsPolicy)
+add_test(NAME V2_Unit_Static_HeaderBloatHygiene
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_header_bloat_hygiene.py
+)
+set_tests_properties(V2_Unit_Static_HeaderBloatHygiene PROPERTIES
+    LABELS "V2;Unit;StaticAnalysis;Build;SourcePolicy;DeviceFree;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Integration_HeaderBloatHygienePolicy
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_header_bloat_hygiene.py
+)
+set_tests_properties(V2_Integration_HeaderBloatHygienePolicy PROPERTIES
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Build;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeaderBloatHygienePolicy)
 add_test(NAME V2_Integration_GPUSpillEvidence
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_spill_guard.py
