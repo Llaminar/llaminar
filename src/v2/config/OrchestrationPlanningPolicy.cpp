@@ -33,6 +33,19 @@ namespace llaminar2
     {
         if (context_tokens < 2)
             throw std::invalid_argument("Automatic orchestration requires context length >= 2");
+        if (context_tokens > 8192)
+        {
+            // Long-context reservations (> 8K, e.g. 32K/64K/256K) declare a KV capacity
+            // ceiling, not an uncached per-request prompt length. Bound the default
+            // ranking horizon to a decode-balanced multi-chunk workload (4096 prompt /
+            // 1024 generation, i.e. 8 full 512-row prefill chunks) so multi-stage PP
+            // candidates still price pipelined prefill overlap without letting an
+            // unbounded ctx/2 prefill term drown out interactive decode latency.
+            constexpr int long_context_default_prompt = 4096;
+            constexpr int long_context_default_generation = 1024;
+            const int prompt = std::min(long_context_default_prompt, context_tokens / 2);
+            return {prompt, std::min(long_context_default_generation, context_tokens - prompt)};
+        }
         // Keep a meaningful generation horizon instead of pricing one token.
         // Small contexts share their capacity without eliminating either phase.
         constexpr int default_phase_tokens = 256;
