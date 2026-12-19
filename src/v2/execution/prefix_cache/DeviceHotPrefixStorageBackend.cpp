@@ -10,6 +10,7 @@
  */
 
 #include "execution/prefix_cache/DeviceHotPrefixStorageBackend.h"
+#include "utils/Logger.h"
 
 #include "execution/config/RuntimeConfig.h"
 

@@ -36,6 +36,7 @@
 
 #ifdef HAVE_CUDA
 #include <cuda_runtime.h>
+#include <iostream>
 #endif
 
 using namespace llaminar2;

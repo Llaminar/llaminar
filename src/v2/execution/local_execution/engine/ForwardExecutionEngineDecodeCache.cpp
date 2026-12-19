@@ -3,6 +3,10 @@
  * @brief ForwardExecutionEngine construction, cache management, decode graph cache, and cache-hit replay.
  */
 #include "ForwardExecutionEngineInternal.h"
+#include <chrono>
+#include <iomanip>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

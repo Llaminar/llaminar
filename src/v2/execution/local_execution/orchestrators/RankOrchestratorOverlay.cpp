@@ -3,6 +3,11 @@
  * @brief RankOrchestrator MTP publication, prefix cache, overlay maintenance, and device sync.
  */
 #include "RankOrchestratorInternal.h"
+#include <iostream>
+#include <chrono>
+#include <iomanip>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

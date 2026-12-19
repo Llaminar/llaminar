@@ -114,6 +114,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 #ifdef HAVE_ROCM
 extern "C" bool hipMoE_group_tokens_small_float(

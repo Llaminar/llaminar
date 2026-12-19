@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <vector>
 #include <utility>
+#include "utils/DebugEnv.h"
 
 using namespace llaminar2;
 

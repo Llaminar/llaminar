@@ -2,9 +2,10 @@
  * @file CPUNativeQuantisedPackedWeightsSIMD.h
  * @brief x86 AVX2/AVX-512 inline scale loaders for CPUNativeQuantisedPackedWeights.
  *
- * Isolates `<immintrin.h>` and the SIMD scale decoders away from
- * `CPUNativeQuantisedPackedWeights.h` so non-kernel translation units that
- * inspect prepared-weight metadata do not parse 40,000+ lines of x86 intrinsics.
+ * Isolates `<immintrin.h>` and `CPUNativeQuantisedMultiScaleKernels.h` (which
+ * pulls in `SIMDHelpers.h`) away from `CPUNativeQuantisedPackedWeights.h` so
+ * non-kernel translation units that inspect prepared-weight metadata do not
+ * parse 60,000+ lines of x86 intrinsics and SIMD decode tables.
  */
 
 #pragma once
@@ -13,6 +14,7 @@
 
 #if defined(__AVX2__) || defined(__AVX512F__)
 #include <immintrin.h>
+#include "CPUNativeQuantisedMultiScaleKernels.h"
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -25,10 +27,56 @@
 
 namespace llaminar2::cpu::native_quantised
 {
+#if defined(__AVX2__) || defined(__AVX512F__)
+    /**
+     * @brief Reconstruct an IQ4_XS source scale strip in registers.
+     */
+    template <int Columns>
+    [[nodiscard]] LLAMINAR_ALWAYS_INLINE_SCALE inline auto loadIQ4XSCodedScales(
+        const CPUNativeQuantisedPackedWeights &packed, int chunk, int block, int column)
+    {
+        constexpr auto codebook = kNativeQuantisedIQ4XSSourceScaleCodebook;
+        constexpr auto physical = CPUNativeQuantisedEncoding::NibbleLUTSourceScale;
+        constexpr auto source = native_quantised_formats::IQ4_XS.codebook_id;
+        using Ops = multi_scale::SIMD<Columns>;
+        const CPUNativeQuantisedBlockGeometry geometry{
+            preparedInterleavedBlockStride(physical, false, source),
+            preparedSuperblockHeaderBytes(physical, source),
+            static_cast<std::size_t>(packed.blocks_per_row)};
+        const auto *base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        const auto *planes = base + geometry.blockOffset(0, block) +
+            preparedCodedPlaneOffset(physical, preparedDataStride(physical, source));
+        return coded_metadata::sourceScaleFactors<codebook, Ops>(
+            iq4xsCodes<Columns>(planes, column),
+            iq4xsBases<Columns>(base + geometry.headerOffset(0, block), column)).primary;
+    }
+
+    /**
+     * @brief Reconstruct a Q4_K coded scale/minimum strip in registers.
+     */
+    template <int Columns>
+    [[nodiscard]] LLAMINAR_ALWAYS_INLINE_SCALE inline auto loadQ4KCodedFactors(
+        const CPUNativeQuantisedPackedWeights &packed, int chunk, int block, int column)
+    {
+        constexpr auto physical = CPUNativeQuantisedEncoding::Q4KSuperblockCoded;
+        constexpr auto source = native_quantised_formats::Q4_K.codebook_id;
+        using Ops = multi_scale::SIMD<Columns>;
+        using L = coded_metadata::Lanes<Ops>;
+        const CPUNativeQuantisedBlockGeometry geometry{
+            preparedInterleavedBlockStride(physical, true, source),
+            preparedSuperblockHeaderBytes(physical, source),
+            static_cast<std::size_t>(packed.blocks_per_row)};
+        const auto *base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
+        const auto *planes = base + geometry.blockOffset(0, block) + preparedDataStride(physical, source);
+        return coded_metadata::reconstruct<5, Ops>(
+            q4kCodes<Columns>(planes, column),
+            L::template superblockWords<5>(base + geometry.headerOffset(0, block), column));
+    }
+#endif
+
 #if defined(__AVX512F__)
     /**
      * @brief Widen sixteen plain FP16 scales directly to FP32.
-     * @param primary Aligned inline primary words within one 64-column unit.
      */
     [[nodiscard]] LLAMINAR_ALWAYS_INLINE_SCALE inline __m512 loadPlainFP16Scales512(const uint16_t *primary) noexcept
     {
@@ -37,86 +85,62 @@ namespace llaminar2::cpu::native_quantised
     }
 
     /**
-     * @brief Out-of-line slow path for IQ3_S / IQ4_XS source-scale factors so hot
-     *        plain-FP16 kernels stay throw-free, inlined, and zero-spill.
+     * @brief Load sixteen inline per-block FP16 scale words.
      */
-    [[nodiscard]] LLAMINAR_COLD_NOINLINE_SCALE inline __m512 loadSourceScaled512Slow(
-        const CPUNativeQuantisedPackedWeights &packed,
-        const uint16_t *primary,
-        __m512 base)
+    [[nodiscard]] LLAMINAR_ALWAYS_INLINE_SCALE inline __m512 loadScales512(
+        const CPUNativeQuantisedPackedWeights &,
+        const uint16_t *primary) noexcept
     {
-        const __m512i raw = _mm512_cvtepu16_epi32(_mm256_load_si256(
-            reinterpret_cast<const __m256i *>(primary + 64)));
-        if (packed.codebook_id == 11)
-        {
-            if (_mm512_test_epi32_mask(raw, _mm512_set1_epi32(~15)) != 0)
-                throw std::invalid_argument("IQ3_S coefficient contains reserved bits");
-            return _mm512_mul_ps(base, _mm512_cvtepi32_ps(_mm512_add_epi32(
-                _mm512_slli_epi32(raw, 1), _mm512_set1_epi32(1))));
-        }
-        if (_mm512_test_epi32_mask(raw, _mm512_set1_epi32(~63)) != 0)
-            throw std::invalid_argument("IQ4_XS coefficient contains reserved bits");
-        return _mm512_mul_ps(base, _mm512_cvtepi32_ps(
-            _mm512_sub_epi32(_mm512_and_si512(raw, _mm512_set1_epi32(63)), _mm512_set1_epi32(32))));
+        return loadPlainFP16Scales512(primary);
     }
 
     /**
-     * @brief Load sixteen effective scales without rounding source products to half.
-     * @param packed Retained CPU interleaved weight owner.
-     * @param primary Aligned inline primary words within one 64-column unit.
+     * @brief Load sixteen effective scales from an admitted nibble block.
      */
     [[nodiscard]] LLAMINAR_ALWAYS_INLINE_SCALE inline __m512 loadScales512(
         const CPUNativeQuantisedPackedWeights &packed,
-        const uint16_t *primary)
+        int chunk, int block, int column)
     {
-        const __m512 base = loadPlainFP16Scales512(primary);
-        if (__builtin_expect(!packed.usesNibbleLUTSourceScale(), 1))
-            return base;
-        return loadSourceScaled512Slow(packed, primary, base);
+        if (packed.usesNibbleLUTSourceScale())
+            return loadIQ4XSCodedScales<16>(packed, chunk, block, column);
+        const auto *primary = packed.interleavedB(chunk, block, 0, 0) + packed.data_stride + 2 * column;
+        const __m256i words = _mm256_load_si256(reinterpret_cast<const __m256i *>(primary));
+        return _mm512_cvtph_ps(words);
     }
 #endif
 
 #if defined(__AVX2__)
     /**
-     * @brief Out-of-line slow path for AVX2 IQ3_S / IQ4_XS source-scale factors.
+     * @brief Widen eight plain FP16 scales directly to FP32.
      */
-    [[nodiscard]] LLAMINAR_COLD_NOINLINE_SCALE inline __m256 loadSourceScaled256Slow(
-        const CPUNativeQuantisedPackedWeights &packed,
-        const uint16_t *primary,
-        __m256 base)
+    [[nodiscard]] LLAMINAR_ALWAYS_INLINE_SCALE inline __m256 loadPlainFP16Scales256(const uint16_t *primary) noexcept
     {
-        const __m256i raw = _mm256_cvtepu16_epi32(_mm_load_si128(
-            reinterpret_cast<const __m128i *>(primary + 64)));
-        if (packed.codebook_id == 11)
-        {
-            if (!_mm256_testz_si256(raw, _mm256_set1_epi32(~15)))
-                throw std::invalid_argument("IQ3_S coefficient contains reserved bits");
-            return _mm256_mul_ps(base, _mm256_cvtepi32_ps(_mm256_add_epi32(
-                _mm256_slli_epi32(raw, 1), _mm256_set1_epi32(1))));
-        }
-        if (!_mm256_testz_si256(raw, _mm256_set1_epi32(~63)))
-            throw std::invalid_argument("IQ4_XS coefficient contains reserved bits");
-        return _mm256_mul_ps(base, _mm256_cvtepi32_ps(
-            _mm256_sub_epi32(_mm256_and_si256(raw, _mm256_set1_epi32(63)), _mm256_set1_epi32(32))));
+        return _mm256_cvtph_ps(_mm_load_si128(
+            reinterpret_cast<const __m128i *>(primary)));
     }
 
     /**
-     * @brief Load eight effective scales using the same original source equation.
-     * @param packed Retained CPU interleaved weight owner.
-     * @param primary Aligned inline primary words within one 64-column unit.
+     * @brief Load eight inline per-block FP16 scale words.
+     */
+    [[nodiscard]] LLAMINAR_ALWAYS_INLINE_SCALE inline __m256 loadScales256(
+        const CPUNativeQuantisedPackedWeights &,
+        const uint16_t *primary) noexcept
+    {
+        return loadPlainFP16Scales256(primary);
+    }
+
+    /**
+     * @brief Load eight effective scales from an admitted nibble block.
      */
     [[nodiscard]] LLAMINAR_ALWAYS_INLINE_SCALE inline __m256 loadScales256(
         const CPUNativeQuantisedPackedWeights &packed,
-        const uint16_t *primary)
+        int chunk, int block, int column)
     {
-        const __m256 base = _mm256_cvtph_ps(_mm_load_si128(
-            reinterpret_cast<const __m128i *>(primary)));
-        if (__builtin_expect(!packed.usesNibbleLUTSourceScale(), 1))
-            return base;
-        return loadSourceScaled256Slow(packed, primary, base);
+        if (packed.usesNibbleLUTSourceScale())
+            return loadIQ4XSCodedScales<8>(packed, chunk, block, column);
+        const auto *primary = packed.interleavedB(chunk, block, 0, 0) + packed.data_stride + 2 * column;
+        const __m128i words = _mm_load_si128(reinterpret_cast<const __m128i *>(primary));
+        return _mm256_cvtph_ps(words);
     }
 #endif
 } // namespace llaminar2::cpu::native_quantised
-
-#undef LLAMINAR_ALWAYS_INLINE_SCALE
-#undef LLAMINAR_COLD_NOINLINE_SCALE

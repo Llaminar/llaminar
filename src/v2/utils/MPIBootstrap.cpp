@@ -22,6 +22,7 @@
  */
 
 #include "MPIBootstrap.h"
+#include <iostream>
 #include "MPISessionOwner.h"
 #include "ScopedOpenMPPartitionAffinity.h"
 #include "Logger.h"

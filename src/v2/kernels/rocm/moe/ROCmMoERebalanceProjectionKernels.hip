@@ -3,6 +3,7 @@
  * @brief ROCm overlay rebalance directory, claim index, domain-command projection, and LLEP command materialization kernels.
  */
 #include "ROCmMoERebalanceCommon.hip.inc"
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace
 {

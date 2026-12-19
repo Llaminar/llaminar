@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "DeviceMoERebalanceDefaults.h"
 #include <cstdint>
 
 #if defined(__CUDACC__)
@@ -21,103 +22,6 @@
 
 namespace llaminar2::moe_rebalance_policy
 {
-    constexpr uint32_t kPlanExpertPayloadArrival = 1u;
-    constexpr uint32_t kPlanResidentExpertAssignment = 2u;
-    constexpr uint32_t kPlanOwnershipTransfer = 3u;
-    constexpr uint32_t kMaxPolicyParticipants = 8u;
-    /** Mathematical floor of a max/min ratio expressed per mille (1.0). */
-    constexpr uint32_t kMinimumDynamicImbalanceThresholdPerMille = 1000u;
-    constexpr uint32_t kDefaultDynamicImbalanceThresholdPerMille = 1300u;
-    /**
-     * Legacy layer-wide relative makespan reduction floor per mille.
-     *
-     * In large MoE models (e.g. 512 experts, top-k 10), a single capacity-
-     * preserving swap improves the complete layer makespan by ~1-3%, so a 5%
-     * (50 per mille) single-cycle floor rejected nearly all profitable moves.
-     * Calibrated Track 66 economics replaces the blanket layer-wide floor with
-     * the per-cycle pair score margin (@ref kDefaultDynamicScoreMarginPerMille)
-     * plus the measured token payoff test; callers may still configure a
-     * positive layer-wide floor explicitly.
-     */
-    constexpr uint32_t kDefaultDynamicMinImprovementPerMille = 0u;
-    /**
-     * Minimum promoted/demoted demand ratio per mille for cross-tier cycles.
-     *
-     * 1250 per mille (1.25x) suppresses marginal swap churn while admitting
-     * genuine hot/cold exchanges whose layer-wide delta is 1-3%.
-     */
-    constexpr uint32_t kDefaultDynamicScoreMarginPerMille = 1250u;
-    /** Default 2-hit admission filter: minimum hits in the current window. */
-    constexpr uint32_t kDefaultAdmissionMinHits = 2u;
-    /** Default 2-hit admission filter: minimum saturating seen-window count. */
-    constexpr uint32_t kDefaultAdmissionMinSeen = 2u;
-    /** Default wave interval for 2-bit seen-window right-shift decay (`>>= 1`). */
-    constexpr uint32_t kDefaultAdmissionDecayWavePeriod = 4u;
-    /**
-     * Default per-layer cycle cap during Prefill shadow priming waves.
-     *
-     * Capping each PrefillPrime wave to 2 cycles per layer spans 8 routed
-     * layers per wave across the default 16-slot migration pool (covering all
-     * 48 layers in 6 bounded waves on 64K prompts with zero additional VRAM
-     * reservation in staging or shadow arenas).
-     */
-    constexpr uint32_t kDefaultPrefillPrimeMaxCyclesPerLayer = 2u;
-    /** Token stride triggering bounded multi-wave prefill priming on long (20K/32K/64K+) prompts. */
-    constexpr uint64_t kDefaultPrefillPrimeMultiWaveStrideTokens = 10000u;
-    /** Hard upper bound on consecutive PrefillPrime waves emitted from one long prompt boundary. */
-    constexpr uint32_t kDefaultPrefillPrimeMaxMultiWaves = 6u;
-    /** Default initial decode maintenance cadence window in completed tokens. */
-    constexpr uint32_t kDefaultMaintenanceWindowTokens = 16u;
-    /** Default interactive adaptive cadence ceiling in completed tokens. */
-    constexpr uint32_t kDefaultMaintenanceMaxWindowTokens = 128u;
-    /**
-     * Maximum paired ownership swaps considered for one routed layer.
-     *
-     * Four swaps per layer paired with the default 16-slot migration pool
-     * spans 4 routed layers per decode wave (2x baseline layer breadth with
-     * zero extra VRAM overhead) while keeping single-layer shift convergence
-     * responsive.
-     */
-    constexpr uint32_t kDefaultDynamicMaxSwapsPerLayer = 4u;
-    /**
-     * Maximum device-authored command records retained for one wave.
-     *
-     * Each paired swap publishes two durable commands; 32 records match the
-     * default 16-slot shared migration shadow pool without extra VRAM reservation.
-     */
-    constexpr uint32_t kDefaultDynamicMaxPlanEntriesPerWave = 32u;
-    constexpr uint64_t kDefaultDynamicMinWindowActivations = 64u;
-    /**
-     * Expected interactive routed-token horizon used by the payoff test.
-     *
-     * Calibrated for interactive and multi-domain serving (Track 66): hot
-     * domain experts clear transfer cost easily over 256 tokens while noisy
-     * low-frequency tail experts are rejected instead of polluting residency.
-     * Deployments may still override the value explicitly via CLI/config.
-     */
-    constexpr uint64_t kDefaultMigrationPayoffHorizonTokens = 256u;
-    /**
-     * Portable physical migration-cycle capacity retained by default.
-     *
-     * Sixteen slots keep per-GPU staging and shadow arena reservations tight so
-     * hot-tier expert capacity is never displaced; multi-layer breadth comes
-     * from per-layer wave caps (@ref kDefaultPrefillPrimeMaxCyclesPerLayer and
-     * @ref kDefaultDynamicMaxSwapsPerLayer) and bounded multi-wave prefill
-     * priming (@ref kDefaultPrefillPrimeMaxMultiWaves).
-     */
-    constexpr uint32_t kDefaultMigrationTransferSlots = 16u;
-    /**
-     * Portable default for the per-GPU background migration stream pool.
-     *
-     * Migration cycle slots retain independent storage, events, and command
-     * identity. They do not require one expensive runtime queue each: a small
-     * pool can enqueue every slot asynchronously and lets the GPU's copy and
-     * compute engines schedule the actual overlap. Four preserves concurrent
-     * upload, download, and repack work on current CUDA/ROCm devices while the
-     * public runtime setting remains available for topology-specific tuning.
-     */
-    constexpr uint32_t kDefaultMigrationExecutionStreams = 4u;
-    constexpr uint32_t kDefaultDeviceMinLoadSpreadImprovementDivisor = 15u;
 
     /** Objective preferred for the next slot in one bounded Dynamic wave. */
     enum class DynamicPlacementAxisObjective : uint8_t

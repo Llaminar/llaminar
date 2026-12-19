@@ -6,6 +6,9 @@
 #include "OrchestrationRunnerInternal.h"
 #include "models/ModelCapabilities.h"
 #include "models/deepseek4/DeepSeekV4MappedWidths.h"
+#include <chrono>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

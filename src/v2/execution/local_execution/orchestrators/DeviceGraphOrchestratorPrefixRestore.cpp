@@ -5,6 +5,8 @@
 #include "DeviceGraphOrchestratorInternal.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUPrefixArchive.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include <filesystem>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

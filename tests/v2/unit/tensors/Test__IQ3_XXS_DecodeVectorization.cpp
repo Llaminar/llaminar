@@ -19,6 +19,8 @@
 #include <cmath>
 #include <random>
 #include <chrono>
+#include <iostream>
+#include "utils/CPUFeatures.h"
 
 using namespace llaminar2;
 using namespace llaminar2::simd;

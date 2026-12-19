@@ -26,6 +26,7 @@
 #include "execution/qwen4exp/PooledImmutableDirectedLookupGraph.h"
 #include "execution/local_execution/graph/DeviceGraphCaptureController.h"
 #include "../../utils/CompiledGPUBackends.h"
+#include <chrono>
 namespace llaminar2::test {
 /** @brief Context identity only; every data/API operation remains unavailable to this host proof. */
 class CohortContext final:public IGPUDeviceContext {

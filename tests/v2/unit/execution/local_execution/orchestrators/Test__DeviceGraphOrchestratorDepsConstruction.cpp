@@ -39,6 +39,7 @@
 #include "../../../../mocks/MockMPITopology.h"
 #include "../../../../mocks/MockModelContext.h"
 #include "../../../../mocks/MockComputeStage.h"
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 using namespace llaminar2;
 

@@ -42,6 +42,7 @@
 #include "tensors/TensorClasses.h"
 #include "backends/BackendManager.h"
 #include <cuda_runtime.h>
+#include <iostream>
 
 using namespace llaminar2;
 #endif

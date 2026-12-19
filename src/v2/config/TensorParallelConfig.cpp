@@ -12,6 +12,7 @@
  */
 
 #include "TensorParallelConfig.h"
+#include "utils/Logger.h"
 #include "collective/ILocalTPContext.h"
 #include <algorithm>
 #include <numeric>

@@ -41,6 +41,8 @@ extern "C" bool hipOps_rope_fp32_decode(float *,float *,const float *,int,int,in
 #include "kernels/common/KVHadamardQ81Contract.h"
 #include "models/qwen4exp/Qwen4ExpBufferLayout.h"
 #include "tensors/Tensors.h"
+#include <iostream>
+#include <iomanip>
 
 extern "C" bool hip_convert_tensor_to_q8_1_hadamard(
     const void *d_src,

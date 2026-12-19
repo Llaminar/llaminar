@@ -31,6 +31,7 @@
 #include "CPUNativeQuantisedQ6Kernels.h"
 #include "CPUNativeQuantisedQ5X86Kernels.h"
 #include "CPUNativeQuantisedMultiScaleKernels.h"
+#include "CPUNativeQuantisedPackedWeightsSIMD.h"
 #include "CPUNativeQuantisedOutputVector.h"
 #include "VNNIEmulation.h"
 #include "tensors/BlockStructures.h"
@@ -284,7 +285,7 @@ namespace llaminar2::cpu::native_quantised
                 for (std::size_t row = 0; row < Rows; ++row)
                     block[row] = a[row] + kb;
                 const auto dots = dotSignedQ8BlockAVX2(packed.admittedBlockUnit(chunk, kb) + 4 * column, block);
-                const auto scale = packed.loadScales256(packed.chunkScales(chunk, kb) + column);
+                const auto scale = loadScales256(packed, packed.chunkScales(chunk, kb) + column);
 #pragma GCC unroll 2
                 for (std::size_t row = 0; row < Rows; ++row)
                     fp[row] = accumulateSingleScaleBlockAVX2(fp[row], dots.values[row], scale,
@@ -344,7 +345,7 @@ namespace llaminar2::cpu::native_quantised
         if constexpr (Domain == NibbleDotAVX2::Linear)
         {
             if (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded)
-                return packed.loadQ4KCodedFactors<8>(chunk, block, column);
+                return loadQ4KCodedFactors<8>(packed, chunk, block, column);
         }
         if constexpr (Domain == NibbleDotAVX2::SmallLUT)
         {
@@ -357,7 +358,7 @@ namespace llaminar2::cpu::native_quantised
             if constexpr (Domain == NibbleDotAVX2::SignedLUT)
             {
                 if (packed.usesNibbleLUTSourceScale())
-                    return {.primary = packed.loadIQ4XSCodedScales<8>(chunk, block, column)};
+                    return {.primary = loadIQ4XSCodedScales<8>(packed, chunk, block, column)};
             }
 
             // The remaining ordinary nibble encodings have adjacent half
@@ -652,7 +653,7 @@ namespace llaminar2::cpu::native_quantised
                 const __m256i corrected = _mm256_sub_epi32(
                     _mm256_add_epi32(dot_even, dot_odd),
                     q8WeightBiasAVX2(activation));
-                const __m256 weight_scale = packed.loadScales256(packed.chunkScales(chunk, kb) + segment * 8);
+                const __m256 weight_scale = loadScales256(packed, packed.chunkScales(chunk, kb) + segment * 8);
                 const float activation_scale =
                     nativeQuantisedFP16ScaleToFP32(activation.d);
                 fp_accumulator = accumulateSingleScaleBlockAVX2(
@@ -1016,7 +1017,7 @@ namespace llaminar2::cpu::native_quantised
                     _mm256_add_epi32(dot0_even, dot0_odd), q8WeightBiasAVX2(a0));
                 const __m256i corrected1 = _mm256_sub_epi32(
                     _mm256_add_epi32(dot1_even, dot1_odd), q8WeightBiasAVX2(a1));
-                const __m256 weight_scale = packed.loadScales256(packed.chunkScales(chunk, kb) + segment * 8);
+                const __m256 weight_scale = loadScales256(packed, packed.chunkScales(chunk, kb) + segment * 8);
                 const float a0_scale = nativeQuantisedFP16ScaleToFP32(a0.d);
                 const float a1_scale = nativeQuantisedFP16ScaleToFP32(a1.d);
                 fp0 = accumulateSingleScaleBlockAVX2(
@@ -1063,7 +1064,7 @@ namespace llaminar2::cpu::native_quantised
                     dot_odd = dotSignedQ8WeightsAVX2(dot_odd, w_odd, a, (group + 1) * 4);
                 }
                 const __m256i corrected = _mm256_sub_epi32(_mm256_add_epi32(dot_even, dot_odd), q8WeightBiasAVX2(a));
-                const __m256 w_scale = packed.loadScales256(packed.chunkScales(chunk, kb) + segment * 8);
+                const __m256 w_scale = loadScales256(packed, packed.chunkScales(chunk, kb) + segment * 8);
                 fp = accumulateSingleScaleBlockAVX2(fp, corrected, w_scale,
                     nativeQuantisedFP16ScaleToFP32(a.d), packed.numerical_policy);
             }
@@ -1125,7 +1126,7 @@ namespace llaminar2::cpu::native_quantised
                 }
                 const __m256i c0 = _mm256_sub_epi32(_mm256_add_epi32(dot0_even, dot0_odd), q8WeightBiasAVX2(a0));
                 const __m256i c1 = _mm256_sub_epi32(_mm256_add_epi32(dot1_even, dot1_odd), q8WeightBiasAVX2(a1));
-                const __m256 w_scale = packed.loadScales256(packed.chunkScales(chunk, kb) + segment * 8);
+                const __m256 w_scale = loadScales256(packed, packed.chunkScales(chunk, kb) + segment * 8);
                 fp0 = accumulateSingleScaleBlockAVX2(fp0, c0, w_scale,
                     nativeQuantisedFP16ScaleToFP32(a0.d), packed.numerical_policy);
                 fp1 = accumulateSingleScaleBlockAVX2(fp1, c1, w_scale,

@@ -5,6 +5,10 @@
 #include "WeightManagerInternal.h"
 #include "models/deepseek4/DeepSeekV4Config.h"
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include <fstream>
+#include <chrono>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

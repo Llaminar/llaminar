@@ -52,6 +52,7 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

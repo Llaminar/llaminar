@@ -45,6 +45,8 @@
 #include <map>
 #include <set>
 #include "fixtures/backends/NativeGraphObjectGeometryRecordedAccess.h"
+#include <filesystem>
+#include "utils/DebugEnv.h"
 
 namespace llaminar2::test
 {

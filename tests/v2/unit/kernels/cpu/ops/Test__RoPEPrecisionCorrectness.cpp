@@ -18,6 +18,7 @@
 #include <cmath>
 #include <random>
 #include <algorithm>
+#include <iostream>
 
 namespace llaminar2::test
 {

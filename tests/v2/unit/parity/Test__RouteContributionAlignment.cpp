@@ -11,6 +11,7 @@
 #include <limits>
 #include <fstream>
 #include <cstdlib>
+#include <filesystem>
 namespace llaminar2::test::parity {
 namespace {
 /** @brief Expose actual static operations without constructing a backend fixture. */

@@ -23,6 +23,8 @@
 #include <cmath>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <fstream>
+#include <filesystem>
 
 using namespace llaminar2;
 namespace { std::vector<GGUFTensorType> sourceFormats(); }

@@ -101,6 +101,7 @@ void providerFailureReplay(DeviceId device, unsigned slots){
 #include "PooledCrossVendorReadReplay.inc"
 #include "PooledExactIdentityBoundaryReplay.inc"
 #include "PooledCrossVendorMultiOwnerReplay.inc"
+#include <chrono>
 
 /** @brief Cross the canonical original-native inventory through the new actual pooled source consumer on one backend. */
 void providerAllFormatsReplay(DeviceId device, bool productionPLE, unsigned slots, PooledFormatReplayGroup group){

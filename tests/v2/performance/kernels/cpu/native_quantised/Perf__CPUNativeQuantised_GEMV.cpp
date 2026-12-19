@@ -69,6 +69,8 @@
 #include "../../native_quantised_dispatch/NativeQuantisedPairedRequestManifest.h"
 #include "../../native_quantised_dispatch/NativeQuantisedShapeManifest.h"
 #include "../../native_quantised_dispatch/NativeQuantisedProfilerControl.h"
+#include <iostream>
+#include "utils/DebugEnv.h"
 
 using namespace llaminar2;
 using namespace llaminar2::cpu::native_quantised;

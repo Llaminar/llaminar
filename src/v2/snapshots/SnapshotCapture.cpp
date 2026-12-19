@@ -37,6 +37,7 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

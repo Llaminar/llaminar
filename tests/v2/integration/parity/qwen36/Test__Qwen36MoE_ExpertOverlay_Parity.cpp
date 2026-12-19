@@ -32,6 +32,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test::parity;

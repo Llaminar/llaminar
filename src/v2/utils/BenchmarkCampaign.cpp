@@ -23,6 +23,7 @@
 #include <set>
 #include <sstream>
 #include <tuple>
+#include <filesystem>
 
 namespace llaminar2
 {

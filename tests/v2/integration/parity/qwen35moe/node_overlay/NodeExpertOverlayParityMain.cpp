@@ -9,6 +9,7 @@
 #include "backends/GPUDeviceProcessLifetime.h"
 #include "utils/MPISessionOwner.h"
 #include "NodeExpertOverlayParitySupport.h"
+#include <iostream>
 
 /** Run registered cells inside one explicit MPI/backend process lifetime. */
 int main(int argc, char **argv)

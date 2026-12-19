@@ -5,6 +5,9 @@
 #include "DeviceGraphCaptureControllerInternal.h"
 #include "backends/GPUGraphComputeNodeBudget.h"
 #include <map>
+#include <chrono>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

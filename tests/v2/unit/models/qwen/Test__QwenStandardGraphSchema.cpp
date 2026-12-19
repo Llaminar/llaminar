@@ -18,6 +18,7 @@
 #include "execution/local_execution/graph/GraphResolver.h"
 #include "execution/local_execution/graph/GraphSchema.h"
 #include "utils/MPIContext.h"
+#include <iostream>
 
 using namespace llaminar2;
 

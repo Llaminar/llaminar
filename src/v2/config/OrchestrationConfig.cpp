@@ -26,6 +26,7 @@
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2
 {

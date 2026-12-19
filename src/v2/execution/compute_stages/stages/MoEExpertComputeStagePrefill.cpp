@@ -6,6 +6,7 @@
 #ifdef HAVE_CUDA
 #include "kernels/cuda/moe/CUDAMoEKernel.h"
 #endif
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

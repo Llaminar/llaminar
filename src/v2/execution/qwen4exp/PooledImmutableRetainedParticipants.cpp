@@ -28,6 +28,7 @@
 #include "models/qwen4exp/Qwen4ExpReplicatedPLECohort.h"
 #include <thread>
 #include <stdexcept>
+#include <chrono>
 namespace llaminar2::qwen4exp {
 struct PooledImmutableRetainedParticipants::State {
     /** @brief Original cache-local parent lifetime, not a GPU execution/progress ledger. */

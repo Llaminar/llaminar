@@ -26,6 +26,7 @@
 #include "models/deepseek4/DeepSeekV4ResidentAdmission.h"
 #include "models/deepseek4/DeepSeekV4RouterDeclaration.h"
 #include "models/deepseek4/DeepSeekV4ResidentRoots.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

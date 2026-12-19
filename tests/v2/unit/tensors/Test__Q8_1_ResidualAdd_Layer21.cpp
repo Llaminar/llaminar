@@ -29,6 +29,7 @@
 #include <vector>
 #include "tensors/SIMDHelpers.h"
 #include "tensors/Tensors.h"
+#include <iostream>
 
 namespace llaminar2::test
 {

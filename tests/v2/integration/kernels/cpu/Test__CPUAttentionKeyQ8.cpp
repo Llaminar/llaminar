@@ -15,6 +15,7 @@
 #include <array>
 #include <cstring>
 #include <omp.h>
+#include "utils/CPUFeatures.h"
 
 namespace llaminar2::test
 {

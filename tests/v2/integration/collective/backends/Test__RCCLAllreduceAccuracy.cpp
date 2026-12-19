@@ -55,6 +55,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <iostream>
+#include <chrono>
 
 namespace llaminar2
 {

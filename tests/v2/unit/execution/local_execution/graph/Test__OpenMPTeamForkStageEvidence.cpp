@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "utils/DebugEnv.h"
 
 using namespace llaminar2;
 

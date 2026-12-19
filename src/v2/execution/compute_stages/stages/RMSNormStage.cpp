@@ -11,6 +11,7 @@
  */
 
 #include "RMSNormStage.h"
+#include <iomanip>
 #include "../../../utils/DebugEnv.h"
 #include "../../../tensors/Tensors.h"
 #include "../../../transfer/TransferEngine.h"

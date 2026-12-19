@@ -19,6 +19,7 @@
 #include <atomic>
 #include <future>
 #include <thread>
+#include <chrono>
 
 using namespace llaminar2;
 using namespace llaminar2::test;

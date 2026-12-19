@@ -13,6 +13,7 @@
 #include "execution/local_execution/device/DeviceContext.h"
 #include "../../../utils/CPUProjectionTestWorkspace.h"
 #include "../../../utils/CPUSerialArenaTestAdmission.h"
+#include <chrono>
 
 namespace llaminar2::test::native_quantised_transfer_parity_detail
 {
