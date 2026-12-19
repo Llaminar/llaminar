@@ -556,10 +556,17 @@ namespace llaminar2
             if (name.find("token_embd") != std::string::npos)
                 return true;
             // SSM/GDN convolution kernels are not GEMM weights
-            if (name.find("ssm_conv1d") != std::string::npos)
+            if (name.find("ssm_conv1d") != std::string::npos ||
+                name.find("gdp_conv_") != std::string::npos)
                 return true;
-            // SSM/GDN per-head scalar parameters (e.g. ssm_a, ssm_dt) without .weight suffix
-            if (name.find(".ssm_a") != std::string::npos && name.find(".weight") == std::string::npos)
+            // SSM/GDN per-head scalar parameters (e.g. ssm_a, ssm_dt)
+            if (name.find(".ssm_a") != std::string::npos)
+                return true;
+            // NemoChonk Wide-Residual (3-stream HyperConnection) scalar/3x3 control weights
+            if (name == "hc_head_read.weight" ||
+                name.find(".hc_attn_") != std::string::npos ||
+                name.find(".hc_ffn_") != std::string::npos ||
+                name.find(".hc_moe_") != std::string::npos)
                 return true;
             // MoE 3D expert weight tensors (gate_exps, up_exps, down_exps)
             if (name.find("_exps.weight") != std::string::npos)

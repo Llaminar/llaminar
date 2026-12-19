@@ -22,6 +22,8 @@
 #include "qwen4exp/Qwen4ExpSchema.h"
 #include "deepseek4/DeepSeekV4Graph.h"
 #include "deepseek4/DeepSeekV4Schema.h"
+#include "nemochonk/NemoChonkGraph.h"
+#include "nemochonk/NemoChonkSchema.h"
 #include "../execution/local_execution/graph/GraphBuilderRegistry.h"
 #include "../execution/local_execution/graph/SchemaFactoryRegistry.h"
 
@@ -102,6 +104,13 @@ namespace llaminar2
             &DeviceMoEArrivalForwardDeclaration::declare);
         SchemaFactoryRegistry::registerFactory("qwen4exp",
             [](){return std::make_unique<Qwen4ExpSchemaFactory>();});
+
+        // NemoChonk (Mistral 5 Nano/Flash: GDP + NoPE Sparse MQA+DSA + Wide-Res + Latent Shortcut MoE)
+        GraphBuilderRegistry::registerFactory("nemochonk",
+            [](const GraphConfig &config, std::shared_ptr<IMPIContext> mpi)
+            { return std::make_shared<NemoChonkGraph>(config, std::move(mpi)); });
+        SchemaFactoryRegistry::registerFactory("nemochonk",
+            []() { return std::make_unique<NemoChonkSchemaFactory>(); });
 
         // =================================================================
         // Future models: add registration calls here

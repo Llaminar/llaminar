@@ -340,6 +340,14 @@ namespace llaminar2
             return "MTP_SPEC_STATE_PUBLICATION";
         case ComputeStageType::SHARD_LOCAL_ARGMAX:
             return "SHARD_LOCAL_ARGMAX";
+        case ComputeStageType::NEMOCHONK_GDP_MEGAKERNEL:
+            return "NEMOCHONK_GDP_MEGAKERNEL";
+        case ComputeStageType::NEMOCHONK_MQA_DSA_MEGAKERNEL:
+            return "NEMOCHONK_MQA_DSA_MEGAKERNEL";
+        case ComputeStageType::NEMOCHONK_FFN_MOE_MEGAKERNEL:
+            return "NEMOCHONK_FFN_MOE_MEGAKERNEL";
+        case ComputeStageType::NEMOCHONK_HEAD_MTP_MEGAKERNEL:
+            return "NEMOCHONK_HEAD_MTP_MEGAKERNEL";
         default:
             return "UNKNOWN";
         }

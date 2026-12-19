@@ -2452,6 +2452,14 @@ namespace llaminar2
             total_tokens,
             device);
 
+        bool terminal_layer_trimmed = false;
+        if (auto custom_trunk_terminal = buildCustomMegakernelTrunkAndFinalNorm(
+                graph, input, embed_output, prev_node, total_tokens, device))
+        {
+            prev_node = *custom_trunk_terminal;
+        }
+        else
+        {
         prev_node = addEmbeddingTrunkExpansion(graph, embed_output,
             buffers_.current_hidden, prev_node, total_tokens, device);
 
@@ -2518,7 +2526,6 @@ namespace llaminar2
             buffers_.layer_buffers.normalized != nullptr &&
             buffers_.layer_buffers.get(BufferId::QFN_HC_READ_LOGITS) != nullptr &&
             (terminal_layer_m1_rocm_qualified || terminal_layer_m1_cuda_qualified);
-        bool terminal_layer_trimmed = false;
 
         // Build complete graphs for each layer
         for (int layer = 0; layer < config_.n_layers; ++layer)
@@ -2770,6 +2777,7 @@ namespace llaminar2
             lm_head_input = head.rows;
             lm_head_dependency = std::move(head.producer);
         }
+        } // end else (standard Qwen trunk + final norm)
 
         // -------------------------------------------------------------------------
         // Stage 4: LM Head (with optional Column-Parallel + AllGather)

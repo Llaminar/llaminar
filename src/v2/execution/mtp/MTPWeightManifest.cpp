@@ -14,6 +14,8 @@
 #include "../../loaders/ModelLoader.h"
 #include "planning/ModelMemoryProfile.h"
 #include "models/qwen4exp/Qwen4ExpSidecarManifest.h"
+#include "models/nemochonk/NemoChonkConfig.h"
+#include "models/nemochonk/NemoChonkSidecarManifest.h"
 
 #include <algorithm>
 #include <limits>
@@ -242,6 +244,52 @@ namespace llaminar2
             return manifest;
         }
 
+        /** @brief Discover the exact NemoChonk blk.40 MQA+DSA + Latent Shortcut MoE predictor roles. */
+        template<class HasTensor>
+        MTPWeightManifest nemoChonkManifest(uint32_t source_layer, bool has_pre_exp_norm, const HasTensor &has_tensor)
+        {
+            const std::string prefix = "blk." + std::to_string(source_layer) + ".";
+            MTPDepthWeightNames names;
+            names.depth_index = 0;
+            names.source_layer_index = static_cast<int>(source_layer);
+            names.nextn_block_layout = true;
+            names.fc = prefix + "nextn.eh_proj.weight";
+            names.pre_fc_norm_embedding = prefix + "nextn.enorm.weight";
+            names.pre_fc_norm_hidden = prefix + "nextn.hnorm.weight";
+            names.final_norm = prefix + "nextn.shared_head_norm.weight";
+            names.attn_norm = prefix + "attn_norm.weight";
+            names.wq = prefix + "attn_q.weight";
+            names.wk = prefix + "attn_k.weight";
+            names.wv = prefix + "attn_v.weight";
+            names.wo = prefix + "attn_output.weight";
+            names.ffn_norm = prefix + "ffn_norm.weight";
+            names.moe_gate = prefix + "ffn_gate_inp.weight";
+            names.moe_up_exps = prefix + "ffn_up_exps.weight";
+            names.moe_down_exps = prefix + "ffn_down_exps.weight";
+            names.shared_expert_up = prefix + "ffn_up_shexp.weight";
+            names.shared_expert_down = prefix + "ffn_down_shexp.weight";
+            for (const char *suffix : {
+                     "indexer.q_norm.weight", "indexer.q_norm.bias",
+                     "indexer.k_norm.weight", "indexer.k_norm.bias",
+                     "indexer.attn_q_b.weight", "indexer.attn_k.weight", "indexer.proj.weight",
+                     "exp_probs_b.bias", "ffn_latent_down.weight", "ffn_latent_up.weight",
+                     "ffn_routed_norm.weight",
+                 })
+                names.additional_required.push_back(prefix + suffix);
+            if (has_pre_exp_norm)
+                names.additional_required.push_back(prefix + "ffn_pre_exp_norm.weight");
+
+            MTPWeightManifest manifest;
+            manifest.depth = 1;
+            manifest.depths.push_back(std::move(names));
+            manifest.missing_required = missingFrom(has_tensor, manifest.depths.front().requiredNames());
+            manifest.available = manifest.missing_required.empty();
+            manifest.diagnostic = manifest.available
+                ? "using explicit NemoChonk blk." + std::to_string(source_layer) + " MQA+DSA Latent Shortcut MoE predictor"
+                : "NemoChonk predictor source is incomplete";
+            return manifest;
+        }
+
     } // namespace
 
     int mtpLearnedBlockCount(
@@ -253,6 +301,13 @@ namespace llaminar2
             const auto *directory = loader.ggufDirectory();
             if (!directory) throw std::invalid_argument("Qwen4Exp MTP counting requires its exact source directory");
             return static_cast<int>(Qwen4ExpConfig(*directory).predictorLayers());
+        }
+        if (architecture == "nemochonk")
+        {
+            if (loader.nemoChonkPredictorManifest()) return 1;
+            const auto *directory = loader.ggufDirectory();
+            if (!directory) return 0;
+            return static_cast<int>(NemoChonkConfig(*directory).predictorLayers());
         }
         return resolveLearnedBlockCount(architecture, block_count,
             [&](const std::string &key) { return loader.getUInt64(key, 0); },
@@ -396,6 +451,13 @@ namespace llaminar2
             if (!directory) throw std::invalid_argument("Qwen4Exp main boundary requires its exact source directory");
             return static_cast<int>(Qwen4ExpConfig(*directory).mainLayers());
         }
+        if (architecture == "nemochonk")
+        {
+            if (const auto *manifest = loader.nemoChonkPredictorManifest()) return static_cast<int>(manifest->sourceLayer());
+            const auto *directory = loader.ggufDirectory();
+            if (!directory) return raw_layer_count;
+            return static_cast<int>(NemoChonkConfig(*directory).mainLayers());
+        }
         if (raw_layer_count <= 0)
             return raw_layer_count;
 
@@ -506,6 +568,20 @@ namespace llaminar2
                 Qwen4ExpPredictorHiddenNorm::PerBranch, Qwen4ExpPredictorSource::Inline}, config.mainLayers(),
                 [&](const std::string &name) { return loader.hasTensor(name); });
         }
+        if (architecture == "nemochonk")
+        {
+            if (const auto *manifest = loader.nemoChonkPredictorManifest())
+                return nemoChonkManifest(manifest->sourceLayer(), manifest->hasPreExpNorm(),
+                    [&](const std::string &name) { return loader.hasTensor(name); });
+            const auto *directory = loader.ggufDirectory();
+            if (!directory) return unavailable("NemoChonk MTP admission requires the exact source directory");
+            const NemoChonkConfig config(*directory);
+            if (!config.predictorLayers())
+                return unavailable("NemoChonk target has no learned predictor; pair --mtp-model or select --no-mtp");
+            const std::string pre_exp = "blk." + std::to_string(config.mainLayers()) + ".ffn_pre_exp_norm.weight";
+            return nemoChonkManifest(config.mainLayers(), loader.hasTensor(pre_exp),
+                [&](const std::string &name) { return loader.hasTensor(name); });
+        }
         return discoverMTPManifestForDirectory(
             mtpLearnedBlockCount(loader, architecture, base_layer_count),
             base_layer_count, explicit_mtp,
@@ -524,6 +600,18 @@ namespace llaminar2
                     return std::any_of(profile.tensors.begin(), profile.tensors.end(),
                         [&](const auto &tensor) { return tensor.name == name; });
                 });
+        }
+        if (profile.architecture == "nemochonk")
+        {
+            if (profile.mtp_layer_count != 1)
+                return unavailable("NemoChonk planning metadata has no learned predictor");
+            const auto has_tensor = [&](const std::string &name) {
+                return std::any_of(profile.tensors.begin(), profile.tensors.end(),
+                    [&](const auto &tensor) { return tensor.name == name; });
+            };
+            const uint32_t source_layer = static_cast<uint32_t>(profile.mainLayerCount());
+            const std::string pre_exp = "blk." + std::to_string(source_layer) + ".ffn_pre_exp_norm.weight";
+            return nemoChonkManifest(source_layer, has_tensor(pre_exp), has_tensor);
         }
         return discoverMTPManifestForDirectory(profile.mtp_layer_count,
             profile.n_layers, explicit_mtp, [&](const std::string &name) {

@@ -2660,7 +2660,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             const bool owns_grouped_stage = std::any_of(
                 profile.tensors.begin(), profile.tensors.end(), [&](const auto &tensor)
                 {
-                    if (!tensor.name.ends_with(".ffn_gate_exps.weight"))
+                    if (!tensor.name.ends_with(".ffn_gate_exps.weight") &&
+                        !(profile.architecture == "nemochonk" && tensor.name.ends_with(".ffn_up_exps.weight")))
                         return false;
                     const bool ordinary_main = tensor.layer_index >= cfg.first_layer &&
                         tensor.layer_index <= last_layer && tensor.layer_index < profile.mainLayerCount() &&
@@ -2705,7 +2706,8 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     if (!cfg.weight_residency.selectsRoutedExperts() &&
                         !std::any_of(profile.tensors.begin(), profile.tensors.end(), [&](const auto &parent)
                         { return parent.layer_index == tensor.layer_index &&
-                                 parent.name.ends_with(".ffn_gate_exps.weight"); }))
+                                 (parent.name.ends_with(".ffn_gate_exps.weight") ||
+                                  (profile.architecture == "nemochonk" && parent.name.ends_with(".ffn_up_exps.weight"))); }))
                         return false;
                     const bool ordinary_main = tensor.layer_index >= cfg.first_layer &&
                         tensor.layer_index <= last_layer && tensor.layer_index < profile.mainLayerCount();

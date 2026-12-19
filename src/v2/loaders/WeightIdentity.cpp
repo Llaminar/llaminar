@@ -144,12 +144,30 @@ namespace llaminar2
             return WeightRole::HyperConnectionProjection;
         if (stem == "hc_attn_norm.weight" || stem == "hc_ffn_norm.weight" ||
             stem == "output_hc_norm.weight" || stem == "nextn.hc_head_norm.weight" ||
-            stem == "nextn.hnorm.weight")
+            stem == "nextn.hnorm.weight" ||
+            stem == "hc_head_read.weight" || stem == "hc_moe_read.weight" ||
+            stem == "hc_attn_read.weight" || stem == "hc_attn_write.weight" || stem == "hc_attn_mix.weight" ||
+            stem == "hc_ffn_read.weight" || stem == "hc_ffn_write.weight" || stem == "hc_ffn_mix.weight")
             return WeightRole::HyperConnectionNorm;
-        if (stem == "indexer.q_proj.weight" || stem == "indexer.k_proj.weight")
+        if (stem == "indexer.q_proj.weight" || stem == "indexer.k_proj.weight" ||
+            stem == "indexer.attn_q_b.weight" || stem == "indexer.attn_k.weight" ||
+            stem == "indexer.proj.weight")
             return WeightRole::SparseIndexerProjection;
-        if (stem == "indexer.q_norm.weight" || stem == "indexer.k_norm.weight")
+        if (stem == "indexer.q_norm.weight" || stem == "indexer.k_norm.weight" ||
+            stem == "indexer.q_norm.bias" || stem == "indexer.k_norm.bias")
             return WeightRole::SparseIndexerNorm;
+        if (stem == "gdp_k0.weight" || stem == "gdp_k1.weight" || stem == "gdp_k2.weight")
+            return WeightRole::AttentionK;
+        if (stem == "gdp_v0.weight" || stem == "gdp_v1.weight" || stem == "gdp_v2.weight")
+            return WeightRole::AttentionV;
+        if (stem == "gdp_beta0.weight" || stem == "gdp_beta1.weight" || stem == "gdp_beta2.weight")
+            return WeightRole::GDNAlphaBetaProjection;
+        if (stem.starts_with("gdp_conv_"))
+            return WeightRole::GDNSsmParam;
+        if (stem == "ffn_latent_down.weight")
+            return WeightRole::FFNUp;
+        if (stem == "ffn_latent_up.weight")
+            return WeightRole::FFNDown;
         if (stem == "ple_key.weight" || stem == "ple_value.weight")
             return WeightRole::PerLayerEmbeddingProjection;
         if (stem == "ple_norm_key.weight" || stem == "ple_norm_query.weight" || stem == "ple_norm_conv.weight")

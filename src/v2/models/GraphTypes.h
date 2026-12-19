@@ -48,6 +48,7 @@
 #include "../utils/ToolCallTypes.h"
 #include "qwen4exp/Qwen4ExpWeights.h"
 #include "deepseek4/DeepSeekV4Weights.h"
+#include "nemochonk/NemoChonkWeights.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -73,6 +74,7 @@ namespace llaminar2
     class Qwen4ExpConfig;
     class DeepSeekV4Config;
     namespace deepseek4 { class DeepSeekV4VerifierWorkspace; }
+    class NemoChonkConfig;
     class ResolvedImmutableRowTablePlacement;
     class IKVCache;
     class IMPIContext;
@@ -141,6 +143,9 @@ namespace llaminar2
         std::shared_ptr<const DeepSeekV4Config> deepseek_v4;
         /// Exact participant-local DSpark tentative bank contract; null for ordinary target execution.
         std::shared_ptr<const deepseek4::DeepSeekV4VerifierWorkspace> deepseek_v4_verifier;
+
+        /// Exact NemoChonk metadata contract. Null for non-NemoChonk models.
+        std::shared_ptr<const NemoChonkConfig> nemochonk;
 
         /// Frozen family-level ordinary prefill arithmetic contract of the
         /// DeepSeek-V4 terminal head-mix projection ("hc_head_mixes"). The
@@ -1119,6 +1124,7 @@ namespace llaminar2
     {
         Qwen4ExpLayerWeights<TensorBase *> flash_next; ///< Typed branch, indexer and PLE views.
         DeepSeekV4LayerWeights<TensorBase *> deepseek_v4; ///< DeepSeek-V4 extension views.
+        NemoChonkLayerWeights nemochonk;               ///< Typed GDP, MQA+DSA, Wide-Res, and Latent Shortcut MoE views.
         // Attention weights (Full Attention layers)
         TensorBase *wq = nullptr;        ///< Query projection
         TensorBase *wk = nullptr;        ///< Key projection
@@ -1239,7 +1245,8 @@ namespace llaminar2
      */
     struct MTPDepthWeights
     {
-        HyperConnectionWeights<TensorBase *> hyper_connection_head; ///< Predictor's terminal branch mixer.
+        HyperConnectionWeights<TensorBase *> hyper_connection_head;
+        TensorBase *nemochonk_hc_head_read = nullptr; ///< [3] NemoChonk trunk head wide-res readout weights. ///< Predictor's terminal branch mixer.
         int depth_index = 0;
         int source_layer_index = -1;
         bool nextn_block_layout = false;
@@ -1501,6 +1508,7 @@ namespace llaminar2
     {
         HyperConnectionWeights<TensorBase *> hyper_connection_head;
         DeepSeekV4HyperConnectionWeights<TensorBase *> deepseek_v4_head; ///< output_hc_{fn,base,scale}.
+        TensorBase *nemochonk_hc_head_read = nullptr; ///< [3] NemoChonk trunk head wide-res readout weights.
         TensorBase *embedding_table = nullptr; ///< [vocab_size, d_model]
         TensorBase *final_norm = nullptr;      ///< [d_model]
         TensorBase *lm_head = nullptr;         ///< [vocab_size, d_model]
