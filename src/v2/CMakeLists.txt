@@ -2744,7 +2744,7 @@ if(HAVE_CUDA)
             CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
             POSITION_INDEPENDENT_CODE ON)
         target_include_directories(cuda_deepseek4_hopper_output PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+            ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS} "${CUTLASS_DIR}/include")
         target_compile_options(cuda_deepseek4_hopper_output PRIVATE
             "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
         target_link_libraries(cuda_deepseek4_hopper_output PRIVATE CUDA::cudart)
@@ -2765,7 +2765,7 @@ if(HAVE_CUDA)
             CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
             POSITION_INDEPENDENT_CODE ON)
         target_include_directories(cuda_deepseek4_hopper_shared_fp8 PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+            ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS} "${CUTLASS_DIR}/include")
         target_compile_options(cuda_deepseek4_hopper_shared_fp8 PRIVATE
             "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
         target_compile_definitions(cuda_deepseek4_hopper_shared_fp8 PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
@@ -2783,7 +2783,7 @@ if(HAVE_CUDA)
             CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
             POSITION_INDEPENDENT_CODE ON)
         target_include_directories(cuda_deepseek4_hopper_ingress_general PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+            ${CMAKE_CURRENT_SOURCE_DIR} ${MPI_CXX_INCLUDE_DIRS} "${CUTLASS_DIR}/include")
         target_compile_options(cuda_deepseek4_hopper_ingress_general PRIVATE
             "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
         target_compile_definitions(cuda_deepseek4_hopper_ingress_general PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
