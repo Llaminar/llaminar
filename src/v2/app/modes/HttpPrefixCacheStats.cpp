@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <utility>
+#include <chrono>
 
 namespace llaminar2
 {

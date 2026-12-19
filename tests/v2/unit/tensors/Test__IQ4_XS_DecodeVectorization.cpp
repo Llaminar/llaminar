@@ -12,6 +12,8 @@
 #include <cmath>
 #include <vector>
 #include <iomanip>
+#include <iostream>
+#include <chrono>
 
 using namespace llaminar2;
 using namespace llaminar2::simd;

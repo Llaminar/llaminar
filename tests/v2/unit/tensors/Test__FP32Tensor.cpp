@@ -17,6 +17,7 @@
 #include "tensors/TensorFactory.h"
 #include <memory>
 #include <cmath>
+#include <iostream>
 
 using namespace llaminar2;
 

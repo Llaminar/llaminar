@@ -17,6 +17,7 @@
 #include "config/OrchestrationConfig.h"
 
 #include <algorithm>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 using namespace llaminar2;
 

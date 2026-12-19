@@ -14,6 +14,7 @@
 #include <random>
 #include <chrono>
 #include <cstring>
+#include "utils/CPUFeatures.h"
 
 using namespace llaminar2;
 

@@ -15,6 +15,7 @@
 
 #include "tensors/SIMDHelpers.h"
 #include "tensors/BlockStructures.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::simd;

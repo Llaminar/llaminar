@@ -16,6 +16,7 @@
 #include <limits>
 #include <vector>
 #include <unistd.h>
+#include <filesystem>
 
 namespace llaminar2::accuracy
 {

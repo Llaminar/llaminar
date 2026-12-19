@@ -97,6 +97,7 @@ extern "C" bool rocmGemv_native_quantised_query_serial_m1_config(
 #include <utility>
 #include <unordered_set>
 #include <vector>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

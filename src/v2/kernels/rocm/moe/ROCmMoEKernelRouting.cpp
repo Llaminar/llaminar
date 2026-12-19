@@ -3,6 +3,8 @@
  * @brief ROCmMoEKernel router logits, rebalance controller, token grouping, and descriptor tables.
  */
 #include "ROCmMoEKernelInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

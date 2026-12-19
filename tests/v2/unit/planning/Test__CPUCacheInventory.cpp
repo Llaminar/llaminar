@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <filesystem>
 
 using namespace llaminar2;
 

@@ -3,6 +3,11 @@
  * @brief DeviceGraphOrchestrator core lifecycle, rendezvous, trace logger, and initialization.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include <fstream>
+#include <chrono>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

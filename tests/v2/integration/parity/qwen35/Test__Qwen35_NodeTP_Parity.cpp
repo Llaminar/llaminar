@@ -40,6 +40,8 @@
 #include <iterator>
 #include <utility>
 #include <vector>
+#include <iostream>
+#include "utils/Logger.h"
 
 using namespace llaminar2;
 using namespace llaminar2::test::parity;

@@ -20,6 +20,7 @@
 #include "collective/GlobalTPContext.h"
 #include "../../../utils/TestTensorFactory.h"
 #include <gtest/gtest.h>
+#include <filesystem>
 
 using namespace llaminar2;
 namespace

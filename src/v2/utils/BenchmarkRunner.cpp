@@ -47,6 +47,7 @@
 #include <numeric>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <chrono>
 
 namespace llaminar2
 {

@@ -49,6 +49,8 @@
 #include <cstring>
 #include <memory>
 #include <dlfcn.h>
+#include <chrono>
+#include <iomanip>
 
 // This test works with sysfs parsing regardless of backend availability
 // The HAVE_CUDA/HAVE_ROCM guards are only for optional runtime verification

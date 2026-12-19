@@ -69,6 +69,7 @@
 #include "collective/backends/ROCmPeerPushResources.h"
 #ifdef LLAMINAR_RCCL_NATIVE_REPLAY_OWNER
 #include "../utils/OriginalPeerPushReplayPlacement.h"
+#include <iostream>
 #endif
 namespace rccl = llaminar2::rccl_dynamic;
 

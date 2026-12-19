@@ -34,6 +34,7 @@
 #include "kernels/KernelFactory.h"
 #include "loaders/ModelContext.h"
 #include "utils/Logger.h"
+#include <iostream>
 
 /**
  * @file Test__Qwen35MoE_LongContext_Parity.cpp

@@ -12,6 +12,8 @@
 #include "Qwen4ExpCurrentDemandObservation.h"
 #include "utils/DebugEnv.h"
 #include <set>
+#include <fstream>
+#include <filesystem>
 using namespace llaminar2;
 using namespace llaminar2::test::parity;
 using namespace llaminar2::test::parity::qwen4exp;

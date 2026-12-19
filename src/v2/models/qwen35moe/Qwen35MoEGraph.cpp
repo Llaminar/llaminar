@@ -23,6 +23,7 @@
  */
 
 #include "Qwen35MoEGraphInternal.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

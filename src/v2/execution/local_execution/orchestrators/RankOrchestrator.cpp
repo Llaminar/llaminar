@@ -3,6 +3,10 @@
  * @brief RankOrchestrator construction, lifecycle, and rank_orchestrator_detail helpers.
  */
 #include "RankOrchestratorInternal.h"
+#include <chrono>
+#include <iomanip>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

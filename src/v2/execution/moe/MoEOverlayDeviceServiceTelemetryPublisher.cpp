@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
+#include <chrono>
 
 namespace llaminar2
 {

@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedPackedWeightsSIMD.h"
 #include "kernels/common/NativeQuantisedScaleLoad.h"
 #include "kernels/common/NativeQuantisedPrimaryPlaneUpload.h"
 #include "tensors/MXFP4Format.h"
@@ -232,7 +233,7 @@ TEST(MXFP4CPUScaleLoaders, NativeE8M0BytesAndFP16WordsWidenExactlyOnEveryISA)
         for (int group = 0; group < 4; ++group)
         {
             alignas(64) float out[16];
-            _mm512_store_ps(out, primary ? packed.loadScales512(primary + group * 16)
+            _mm512_store_ps(out, primary ? loadScales512(packed, primary + group * 16)
                 : loadNibbleFactors512(packed, 0, 0, group * 16).primary);
             for (int lane = 0; lane < 16; ++lane)
                 EXPECT_EQ(bits(out[lane]), expected[group * 16 + lane]) << "512 col " << group * 16 + lane;
@@ -245,7 +246,7 @@ TEST(MXFP4CPUScaleLoaders, NativeE8M0BytesAndFP16WordsWidenExactlyOnEveryISA)
         for (int group = 0; group < 8; ++group)
         {
             alignas(32) float out[8];
-            _mm256_store_ps(out, primary ? packed.loadScales256(primary + group * 8)
+            _mm256_store_ps(out, primary ? loadScales256(packed, primary + group * 8)
                 : loadNibbleFactors256<NibbleDotAVX2::SmallLUT>(packed, 0, 0, group * 8).primary);
             for (int lane = 0; lane < 8; ++lane)
                 EXPECT_EQ(bits(out[lane]), expected[group * 8 + lane]) << "256 col " << group * 8 + lane;

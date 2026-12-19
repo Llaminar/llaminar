@@ -43,6 +43,67 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+
+namespace llaminar2::cpu::native_quantised
+{
+    /** @brief Widen the six-bit IQ4_XS codes of one SIMD strip. */
+    template <int Columns>
+    [[nodiscard, gnu::always_inline]] inline auto iq4xsCodes(const std::uint8_t *planes, int column)
+    {
+        using I = typename multi_scale::SIMD<Columns>::I;
+        if constexpr (Columns == 16)
+        {
+            std::uint64_t low;
+            std::uint32_t high;
+            std::memcpy(&low, planes + column / 2, sizeof(low));
+            std::memcpy(&high, planes + 32 + column / 4, sizeof(high));
+            const auto first = _pdep_u64(low & 0xffffffffull, 0x0f0f0f0f0f0f0f0full) |
+                _pdep_u64(high & 0xffffu, 0x3030303030303030ull);
+            const auto second = _pdep_u64(low >> 32, 0x0f0f0f0f0f0f0f0full) |
+                _pdep_u64(high >> 16, 0x3030303030303030ull);
+            return std::bit_cast<I>(_mm512_cvtepu8_epi32(
+                _mm_set_epi64x(static_cast<long long>(second), static_cast<long long>(first))));
+        }
+        else
+        {
+            std::uint32_t low;
+            std::uint16_t high;
+            std::memcpy(&low, planes + column / 2, sizeof(low));
+            std::memcpy(&high, planes + 32 + column / 4, sizeof(high));
+            const auto bytes = _pdep_u64(low, 0x0f0f0f0f0f0f0f0full) |
+                _pdep_u64(high, 0x3030303030303030ull);
+            return std::bit_cast<I>(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes)));
+        }
+    }
+
+    /** @brief Widen the original IQ4_XS superblock d of one SIMD strip. */
+    template <int Columns>
+    [[nodiscard, gnu::always_inline]] inline auto iq4xsBases(const std::uint8_t *header, int column)
+    {
+        const auto *bases = header + 2 * column;
+        using F = typename multi_scale::SIMD<Columns>::F;
+        if constexpr (Columns == 16)
+            return std::bit_cast<F>(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(bases))));
+        else
+            return std::bit_cast<F>(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(bases))));
+    }
+
+    /** @brief Widen the twelve-bit Q4_K codes of one SIMD strip. */
+    template <int Columns>
+    [[nodiscard, gnu::always_inline]] inline auto q4kCodes(const std::uint8_t *planes, int column)
+    {
+        using Ops = multi_scale::SIMD<Columns>;
+        using L = coded_metadata::Lanes<Ops>;
+        typename Ops::I low;
+        if constexpr (Columns == 16)
+            low = std::bit_cast<typename Ops::I>(_mm512_cvtepu8_epi32(
+                _mm_loadu_si128(reinterpret_cast<const __m128i *>(planes + column))));
+        else
+            low = std::bit_cast<typename Ops::I>(_mm256_cvtepu8_epi32(
+                _mm_loadl_epi64(reinterpret_cast<const __m128i *>(planes + column))));
+        return low | (L::nibbles(planes + 64, column) << 8);
+    }
+} // namespace llaminar2::cpu::native_quantised
 #include <utility>
 
 #include "CPUNativeQuantisedMultiScaleKernels.h"
@@ -524,7 +585,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                         if constexpr (Codebook == 5)
                             base[strip] = L::half(L::template superblockWords<5>(header, pass + strip * 16));
                         else
-                            base[strip] = Packed::template iq4xsBases<16>(header, pass + strip * 16);
+                            base[strip] = iq4xsBases<16>(header, pass + strip * 16);
                     }
                     const std::uint8_t *unit = first_unit;
                     for (int k = kb; k < superblock_end; ++k, unit += block_stride)
@@ -553,13 +614,13 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                 const coded_metadata::Q4KBaseFactors<F> q4k{
                                     base[strip], L::half(L::template superblockWords<5>(block_header, column) >> 16)};
                                 const auto factors = coded_metadata::reconstruct<5, Ops>(
-                                    Packed::template q4kCodes<16>(planes, column), q4k);
+                                    q4kCodes<16>(planes, column), q4k);
                                 scale0 = factors.primary;
                                 scale1 = factors.secondary;
                             }
                             else
                                 scale0 = coded_metadata::sourceScaleFactors<kNativeQuantisedIQ4XSSourceScaleCodebook, Ops>(
-                                    Packed::template iq4xsCodes<16>(planes, column), base[strip]).primary;
+                                    iq4xsCodes<16>(planes, column), base[strip]).primary;
     #pragma GCC unroll 4
                             for (std::size_t row = 0; row < Rows; ++row)
                             {

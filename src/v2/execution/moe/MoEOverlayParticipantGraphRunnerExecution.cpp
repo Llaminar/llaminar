@@ -3,6 +3,8 @@
  * @brief Participant graph runner sparse protocol execution, rebalance transactions, and retirement.
  */
 #include "MoEOverlayParticipantGraphRunnerInternal.h"
+#include <chrono>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

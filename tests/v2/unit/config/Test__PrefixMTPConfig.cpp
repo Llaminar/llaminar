@@ -35,6 +35,7 @@
 #include "execution/mpi_orchestration/RankExecutionPlan.h"
 #include "models/GraphTypes.h"
 #include "utils/DebugEnv.h"
+#include <filesystem>
 
 using namespace llaminar2;
 

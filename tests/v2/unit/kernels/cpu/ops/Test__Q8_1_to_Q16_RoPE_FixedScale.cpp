@@ -19,6 +19,7 @@
 #include <random>
 #include <algorithm>
 #include <numeric>
+#include <iostream>
 
 using namespace llaminar2::primitives;
 using namespace llaminar2;

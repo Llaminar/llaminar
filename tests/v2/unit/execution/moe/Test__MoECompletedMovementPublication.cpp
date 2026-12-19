@@ -13,6 +13,8 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <cstdlib>
+#include <fstream>
+#include <filesystem>
 
 namespace llaminar2::test
 {

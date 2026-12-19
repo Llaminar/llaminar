@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <omp.h>
 #include <optional>
+#include <filesystem>
 
 using namespace llaminar2;
 using namespace llaminar2::test;

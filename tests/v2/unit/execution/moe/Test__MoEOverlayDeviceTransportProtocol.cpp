@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2
 {

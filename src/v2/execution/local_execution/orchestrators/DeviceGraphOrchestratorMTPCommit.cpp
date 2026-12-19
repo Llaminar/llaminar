@@ -5,6 +5,8 @@
 #include "DeviceGraphOrchestratorInternal.h"
 #include "../../../collective/DistributedStochasticSamplerGPU.h"
 #include "../../../collective/ILocalTPContext.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

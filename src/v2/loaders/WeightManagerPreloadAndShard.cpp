@@ -4,6 +4,10 @@
  */
 #include "WeightManagerInternal.h"
 #include "loaders/GPUPreparedWeightPoolLayout.h"
+#include <chrono>
+#include <iomanip>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

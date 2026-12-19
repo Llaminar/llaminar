@@ -4,6 +4,7 @@
  */
 #include "ROCmBackendInternal.h"
 #include "kernels/rocm/ops/ROCmPromptSuffixKernels.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

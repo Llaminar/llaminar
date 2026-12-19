@@ -10,6 +10,7 @@
  */
 #include "NodeExpertOverlayParityFixture.h"
 #include "../../../../utils/HeterogeneousTicketParityEvidence.h"
+#include "utils/Logger.h"
 
 namespace llaminar2::test::parity::qwen35moe::node_overlay
 {

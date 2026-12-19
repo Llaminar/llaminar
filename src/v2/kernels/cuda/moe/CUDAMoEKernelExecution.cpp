@@ -3,6 +3,8 @@
  * @brief CUDAMoEKernel grouped decode, grouped prefill, floating MoE, and retained HC/FFN execution.
  */
 #include "CUDAMoEKernelInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

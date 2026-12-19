@@ -39,6 +39,7 @@
 #include <vector>
 #include <malloc.h>
 #include <pthread.h>
+#include "utils/Logger.h"
 
 #define LOG_DEBUG(message) do { if constexpr (false) { std::ostringstream unused_log; unused_log << message; } } while (false)
 #define LOG_INFO(message) LOG_DEBUG(message)

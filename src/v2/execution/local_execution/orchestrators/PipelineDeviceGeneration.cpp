@@ -57,6 +57,7 @@
 #include <atomic>
 #include <set>
 #include <stdexcept>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

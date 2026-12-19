@@ -27,6 +27,7 @@
 
 #ifdef HAVE_ROCM
 #include "backends/rocm/ROCmBackend.h"
+#include <iostream>
 #endif
 
 using namespace llaminar2;

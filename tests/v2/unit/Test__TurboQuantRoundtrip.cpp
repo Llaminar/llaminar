@@ -29,6 +29,7 @@
 #include <random>
 #include <vector>
 #include <numeric>
+#include <iostream>
 
 using namespace llaminar2;
 

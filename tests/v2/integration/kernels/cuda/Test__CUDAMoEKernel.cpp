@@ -100,6 +100,8 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <iostream>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 #ifdef HAVE_CUDA
 extern "C" bool cudaMoE_query_row_major_grid(

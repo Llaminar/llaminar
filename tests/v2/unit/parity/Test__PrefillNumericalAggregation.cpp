@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <filesystem>
 namespace llaminar2::test::parity {
 namespace {
 /** @brief Static access only; no fixture instance or execution owner is created. */

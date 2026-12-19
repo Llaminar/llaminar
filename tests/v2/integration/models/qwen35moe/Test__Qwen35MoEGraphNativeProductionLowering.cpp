@@ -86,6 +86,7 @@
 #include <vector>
 
 #include <unistd.h>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace llaminar2::test
 {

@@ -29,6 +29,9 @@
 #include "loaders/gpu_pipeline/LoadOrchestrator.h"
 #include "models/qwen35/Qwen35Schema.h"
 #include "tensors/Tensors.h"
+#include <iostream>
+#include <fstream>
+#include <filesystem>
 #endif
 
 namespace llaminar2::test::recorded_gdn

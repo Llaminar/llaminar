@@ -11,6 +11,7 @@
 #include <array>
 #include <filesystem>
 #include <unistd.h>
+#include <fstream>
 
 namespace llaminar2::test
 {

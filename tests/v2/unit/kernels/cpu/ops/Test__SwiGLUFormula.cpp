@@ -20,6 +20,7 @@
 #include <algorithm>
 
 #include "kernels/cpu/primitives/SwiGLUPrimitives.h"
+#include <iostream>
 
 namespace llaminar2
 {

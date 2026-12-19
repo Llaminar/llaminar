@@ -3,6 +3,7 @@
  * @brief CUDA overlay rebalance directory, claim index, domain-command projection, and LLEP command materialization kernels.
  */
 #include "CUDAMoERebalanceCommon.cuh"
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace
 {

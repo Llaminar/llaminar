@@ -19,6 +19,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "utils/Logger.h"
 #ifndef HAVE_NCCL
 #define HAVE_NCCL 1
 #endif

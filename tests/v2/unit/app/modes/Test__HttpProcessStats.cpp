@@ -15,6 +15,7 @@
 #include <semaphore>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <filesystem>
 
 using namespace llaminar2;
 using namespace std::chrono_literals;

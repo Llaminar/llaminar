@@ -28,6 +28,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include "utils/Logger.h"
 
 namespace llaminar2::test
 {

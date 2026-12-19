@@ -14,6 +14,7 @@
 #include "backends/DeviceId.h"
 #include <gtest/gtest.h>
 #include <memory>
+#include <chrono>
 
 using namespace llaminar2;
 

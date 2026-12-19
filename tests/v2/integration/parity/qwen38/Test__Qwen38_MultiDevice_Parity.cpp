@@ -16,6 +16,7 @@
 #include <mpi.h>
 #include <unistd.h>
 #include <iterator>
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test::parity;

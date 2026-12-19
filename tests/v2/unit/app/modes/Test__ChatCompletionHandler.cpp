@@ -31,6 +31,7 @@
 #include <future>
 #include <atomic>
 #include <stdexcept>
+#include <chrono>
 
 using namespace llaminar2;
 using namespace llaminar2::test;

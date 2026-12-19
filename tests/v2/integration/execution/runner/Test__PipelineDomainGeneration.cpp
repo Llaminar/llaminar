@@ -45,6 +45,7 @@
 #include "planning/RankHardwareOwnership.h"
 #include "planning/PlanningObservedResource.h"
 #include "transfer/CapturedTransferChannel.h"
+#include "utils/DebugEnv.h"
 
 namespace llaminar2::test
 {

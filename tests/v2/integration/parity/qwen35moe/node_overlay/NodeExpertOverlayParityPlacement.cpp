@@ -7,6 +7,8 @@
  * mathematics, graph execution, or evidence publication ordering.
  */
 #include "NodeExpertOverlayParityFixture.h"
+#include <filesystem>
+#include "utils/Logger.h"
 
 namespace llaminar2::test::parity::qwen35moe::node_overlay
 {

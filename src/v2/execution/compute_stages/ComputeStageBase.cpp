@@ -19,6 +19,7 @@
 #include "../../kernels/KernelFactory.h"
 #include <chrono>
 #include <stdexcept>
+#include <iomanip>
 
 namespace llaminar2
 {
