@@ -1992,8 +1992,6 @@ namespace llaminar2
         publication.blocks_per_row_capacity =
             (decode_gateup_d_model_cap_ + 31) / 32;
         publication.capture_recorded = recorded_during_capture;
-        publication.capture_sequence =
-            recorded_during_capture ? cudaStreamCaptureSequence(getStream()) : 0;
         if (router_basis == RouterQ8Basis::SignedHadamard32)
             PerfStatsCollector::addCounter("kernel", "cuda_moe_router_hadamard32_calls", 1.0,
                 "router", "cuda:" + std::to_string(device_ordinal_),
@@ -2042,14 +2040,8 @@ namespace llaminar2
         if (d_model <= 0 || publication.d_model_capacity < d_model ||
             publication.blocks_per_row_capacity < ((d_model + 31) / 32))
             return "insufficient_d_model_capacity";
-        // Only the capture that recorded the producer orders it before this
-        // consumer. A payload from an earlier, finished capture holds whatever
-        // that graph last wrote, and a new tensor at the freed source address
-        // would otherwise consume another input's Q8 rows.
         if (publication.capture_recorded &&
-            (!isCudaMoEDecodeCaptureActive(getStream()) ||
-             publication.capture_sequence == 0 ||
-             cudaStreamCaptureSequence(getStream()) != publication.capture_sequence))
+            !isCudaMoEDecodeCaptureActive(getStream()))
         {
             return "capture_provenance";
         }

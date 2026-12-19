@@ -924,22 +924,6 @@ namespace
     }
 
     /**
-     * @brief Return the native capture sequence active on @p stream, or 0.
-     *
-     * Forked streams joined into one capture report the same sequence, so this
-     * identifies one capture session rather than one stream.
-     */
-    [[maybe_unused]] unsigned long long cudaStreamCaptureSequence(void *stream)
-    {
-        if (!stream)
-            return 0;
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        unsigned long long sequence = 0;
-        const cudaError_t err = cudaStreamGetCaptureInfo(static_cast<cudaStream_t>(stream), &status, &sequence);
-        return err == cudaSuccess && status == cudaStreamCaptureStatusActive ? sequence : 0;
-    }
-
-    /**
      * Return true whenever CUDA work is being recorded for replay.
      *
      * Llaminar has an internal graph-capture guard, but several low-level tests
