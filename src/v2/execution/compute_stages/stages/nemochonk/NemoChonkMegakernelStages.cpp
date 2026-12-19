@@ -425,7 +425,7 @@ namespace llaminar2
             cuda::nemochonk::launchNemoChonkGDPRestoreSnapshotRow(
                 inv_.conv_state, inv_.conv_snapshot, conv_elems,
                 inv_.ssm_state, inv_.ssm_snapshot, ssm_elems,
-                row, nullptr, params_.max_rows, static_cast<cudaStream_t>(stream));
+                row, nullptr, params_.max_rows, static_cast<void *>(stream));
             return true;
         }
 #endif
@@ -435,7 +435,7 @@ namespace llaminar2
             rocm::nemochonk::launchNemoChonkGDPRestoreSnapshotRow(
                 inv_.conv_state, inv_.conv_snapshot, conv_elems,
                 inv_.ssm_state, inv_.ssm_snapshot, ssm_elems,
-                row, nullptr, params_.max_rows, static_cast<hipStream_t>(stream));
+                row, nullptr, params_.max_rows, static_cast<void *>(stream));
             return true;
         }
 #endif
@@ -461,7 +461,7 @@ namespace llaminar2
             cuda::nemochonk::launchNemoChonkGDPRestoreSnapshotRow(
                 inv_.conv_state, inv_.conv_snapshot, conv_elems,
                 inv_.ssm_state, inv_.ssm_snapshot, ssm_elems,
-                -1, device_row_index_view.data(), params_.max_rows, static_cast<cudaStream_t>(stream));
+                -1, device_row_index_view.data(), params_.max_rows, static_cast<void *>(stream));
             return true;
         }
 #endif
@@ -471,7 +471,7 @@ namespace llaminar2
             rocm::nemochonk::launchNemoChonkGDPRestoreSnapshotRow(
                 inv_.conv_state, inv_.conv_snapshot, conv_elems,
                 inv_.ssm_state, inv_.ssm_snapshot, ssm_elems,
-                -1, device_row_index_view.data(), params_.max_rows, static_cast<hipStream_t>(stream));
+                -1, device_row_index_view.data(), params_.max_rows, static_cast<void *>(stream));
             return true;
         }
 #endif
@@ -505,7 +505,7 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::GPU_CUDA)
         {
             const auto exec = gpuExecution();
-            cuda::nemochonk::launchNemoChonkGDP(inv_, static_cast<cudaStream_t>(exec.nativeStream()));
+            cuda::nemochonk::launchNemoChonkGDP(inv_, exec.nativeStream());
             PerfStatsCollector::addCounter("nemochonk_megakernel", "cuda_gdp_calls", 1.0,
                                            "graph_capture", device().toString());
             return true;
@@ -515,7 +515,7 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::GPU_ROCM)
         {
             const auto exec = gpuExecution();
-            rocm::nemochonk::launchNemoChonkGDP(inv_, static_cast<hipStream_t>(exec.nativeStream()));
+            rocm::nemochonk::launchNemoChonkGDP(inv_, exec.nativeStream());
             PerfStatsCollector::addCounter("nemochonk_megakernel", "rocm_gdp_calls", 1.0,
                                            "graph_capture", device().toString());
             return true;
@@ -649,7 +649,7 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::GPU_CUDA)
         {
             const auto exec = gpuExecution();
-            cuda::nemochonk::launchNemoChonkMQADSA(inv_, static_cast<cudaStream_t>(exec.nativeStream()));
+            cuda::nemochonk::launchNemoChonkMQADSA(inv_, exec.nativeStream());
             PerfStatsCollector::addCounter("nemochonk_megakernel", "cuda_mqa_dsa_calls", 1.0,
                                            "graph_capture", device().toString());
             return true;
@@ -659,7 +659,7 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::GPU_ROCM)
         {
             const auto exec = gpuExecution();
-            rocm::nemochonk::launchNemoChonkMQADSA(inv_, static_cast<hipStream_t>(exec.nativeStream()));
+            rocm::nemochonk::launchNemoChonkMQADSA(inv_, exec.nativeStream());
             PerfStatsCollector::addCounter("nemochonk_megakernel", "rocm_mqa_dsa_calls", 1.0,
                                            "graph_capture", device().toString());
             return true;
@@ -824,7 +824,7 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::GPU_CUDA)
         {
             const auto exec = gpuExecution();
-            cuda::nemochonk::launchNemoChonkFFNMoE(inv_, static_cast<cudaStream_t>(exec.nativeStream()));
+            cuda::nemochonk::launchNemoChonkFFNMoE(inv_, exec.nativeStream());
             PerfStatsCollector::addCounter("nemochonk_megakernel", "cuda_ffn_moe_calls", 1.0,
                                            "graph_capture", device().toString());
             return true;
@@ -834,7 +834,7 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::GPU_ROCM)
         {
             const auto exec = gpuExecution();
-            rocm::nemochonk::launchNemoChonkFFNMoE(inv_, static_cast<hipStream_t>(exec.nativeStream()));
+            rocm::nemochonk::launchNemoChonkFFNMoE(inv_, exec.nativeStream());
             PerfStatsCollector::addCounter("nemochonk_megakernel", "rocm_ffn_moe_calls", 1.0,
                                            "graph_capture", device().toString());
             return true;
@@ -941,7 +941,7 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::GPU_CUDA)
         {
             const auto exec = gpuExecution();
-            cuda::nemochonk::launchNemoChonkHeadMTP(inv_, static_cast<cudaStream_t>(exec.nativeStream()));
+            cuda::nemochonk::launchNemoChonkHeadMTP(inv_, exec.nativeStream());
             PerfStatsCollector::addCounter("nemochonk_megakernel", "cuda_head_mtp_calls", 1.0,
                                            "graph_capture", device().toString());
             return true;
@@ -951,7 +951,7 @@ namespace llaminar2
         if (ctx->backendType() == ComputeBackendType::GPU_ROCM)
         {
             const auto exec = gpuExecution();
-            rocm::nemochonk::launchNemoChonkHeadMTP(inv_, static_cast<hipStream_t>(exec.nativeStream()));
+            rocm::nemochonk::launchNemoChonkHeadMTP(inv_, exec.nativeStream());
             PerfStatsCollector::addCounter("nemochonk_megakernel", "rocm_head_mtp_calls", 1.0,
                                            "graph_capture", device().toString());
             return true;

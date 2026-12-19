@@ -878,8 +878,9 @@ namespace llaminar2::rocm::nemochonk
         }
     } // namespace
 
-    void launchNemoChonkGDP(const GDPMegakernelInvocation &inv, hipStream_t stream)
+    void launchNemoChonkGDP(const GDPMegakernelInvocation &inv, void *stream_ptr)
     {
+        const hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
         if (!stream)
             throw std::invalid_argument("launchNemoChonkGDP requires an explicit non-null HIP stream");
         int device = 0;
@@ -952,8 +953,9 @@ namespace llaminar2::rocm::nemochonk
     void launchNemoChonkGDPRestoreSnapshotRow(
         float *conv_state, const float *conv_snap, std::size_t conv_elems,
         float *ssm_state, const float *ssm_snap, std::size_t ssm_elems,
-        int host_row, const int *device_row_ptr, int max_rows, hipStream_t stream)
+        int host_row, const int *device_row_ptr, int max_rows, void *stream_ptr)
     {
+        const hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
         if (!stream)
             throw std::invalid_argument("launchNemoChonkGDPRestoreSnapshotRow requires non-null HIP stream");
         const std::size_t max_n = conv_elems > ssm_elems ? conv_elems : ssm_elems;

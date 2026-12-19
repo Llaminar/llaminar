@@ -118,8 +118,9 @@ namespace llaminar2::rocm::nemochonk
         }
     } // namespace
 
-    void launchNemoChonkHeadMTP(const HeadMTPMegakernelInvocation &inv, hipStream_t stream)
+    void launchNemoChonkHeadMTP(const HeadMTPMegakernelInvocation &inv, void *stream_ptr)
     {
+        const hipStream_t stream = static_cast<hipStream_t>(stream_ptr);
         if (!stream)
             throw std::invalid_argument("launchNemoChonkHeadMTP requires an explicit non-null HIP stream");
         int device = 0;

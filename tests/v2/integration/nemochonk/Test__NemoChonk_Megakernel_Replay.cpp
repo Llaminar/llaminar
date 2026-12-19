@@ -11,8 +11,7 @@
 #ifdef HAVE_CUDA
 #include "kernels/cuda/nemochonk/CUDANemoChonkMegakernels.h"
 #include <cuda_runtime.h>
-#endif
-#ifdef HAVE_ROCM
+#elif defined(HAVE_ROCM)
 #include "kernels/rocm/nemochonk/ROCmNemoChonkMegakernels.h"
 #include <hip/hip_runtime.h>
 #endif

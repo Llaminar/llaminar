@@ -10,6 +10,12 @@
  */
 #pragma once
 
+#include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
+#include <hip/hip_fp16.h>
+#include <cmath>
+#include <cstdint>
+
 #include "kernels/nemochonk/NemoChonkMegakernelABI.h"
 #include "kernels/common/DeviceFP32NumericalContract.h"
 #include "kernels/common/DeviceQ8ActivationNumericalContract.h"
@@ -17,12 +23,6 @@
 #include "kernels/rocm/moe/ROCmMappedOverlayDeviceHelpers.cuh"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
 #include "ROCmNemoChonkFastGemm.cuh"
-
-#include <hip/hip_bf16.h>
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <cmath>
-#include <cstdint>
 
 namespace llaminar2::rocm::nemochonk
 {
