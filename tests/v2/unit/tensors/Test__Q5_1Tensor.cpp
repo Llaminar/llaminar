@@ -18,6 +18,7 @@
 #include "v2/utils/MPIContext.h"
 #include "v2/tensors/TensorFactory.h"
 #include "v2/kernels/cpu/gemm/FloatingPointGemmKernel.h"
+#include <iostream>
 
 namespace llaminar2
 {

@@ -4,6 +4,10 @@
  */
 #include "ROCmQuantisedGemmKernelInternal.h"
 #include "ROCmNativeQuantisedArchitecture.h"
+#include <chrono>
+#include <iomanip>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

@@ -14,6 +14,7 @@
 #include <limits>
 #include <atomic>
 #include <tuple>
+#include "utils/DebugEnv.h"
 
 using namespace llaminar2;
 

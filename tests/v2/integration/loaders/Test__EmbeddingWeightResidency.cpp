@@ -33,6 +33,8 @@
 #include <vector>
 #include <future>
 #include <latch>
+#include <fstream>
+#include <filesystem>
 
 namespace llaminar2::test
 {

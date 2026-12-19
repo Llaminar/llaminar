@@ -25,6 +25,7 @@
 
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
+#include <iostream>
 #endif
 
 using namespace llaminar2;

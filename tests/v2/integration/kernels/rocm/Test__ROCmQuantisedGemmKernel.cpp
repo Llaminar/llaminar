@@ -48,6 +48,7 @@
 
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
+#include <fstream>
 
 extern "C" void rocmGemv_int8_vnni_reset_tuning_overrides();
 extern "C" void rocmGemv_int8_vnni_reset_wide_tuning_overrides();

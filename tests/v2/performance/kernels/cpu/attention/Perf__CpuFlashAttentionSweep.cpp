@@ -45,6 +45,7 @@
 #include "tensors/TensorClasses.h"
 #include "utils/KernelProfiler.h"
 #include "utils/Logger.h"
+#include <iostream>
 
 using namespace llaminar2;
 

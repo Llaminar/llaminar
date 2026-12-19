@@ -7,6 +7,9 @@
 #include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
 #include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include <chrono>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

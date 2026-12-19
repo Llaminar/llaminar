@@ -5,6 +5,8 @@
 #include "MoEExpertComputeStageInternal.h"
 #ifdef HAVE_ROCM
 #include "kernels/rocm/gemm/ROCmQuantisedGemmKernel.h"
+#include <chrono>
+#include "utils/Logger.h"
 #endif
 
 namespace llaminar2

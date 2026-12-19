@@ -67,6 +67,7 @@
 #include <utility>
 #include <unordered_set>
 #include <unistd.h>
+#include <filesystem>
 
 namespace llaminar2
 {

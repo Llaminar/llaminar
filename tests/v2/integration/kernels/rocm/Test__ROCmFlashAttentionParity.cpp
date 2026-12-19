@@ -95,6 +95,7 @@
 #include <memory>
 #include <span>
 #include <utility>
+#include <fstream>
 
 using namespace llaminar2;
 

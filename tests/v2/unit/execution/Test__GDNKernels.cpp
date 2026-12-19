@@ -80,6 +80,7 @@
 #include "../../utils/PreparedWeightTestHarness.h"
 #include "../../utils/CPUProjectionTestWorkspace.h"
 #include "../../utils/GDNQKVBundleTestHarness.h"
+#include "utils/Logger.h"
 
 using namespace llaminar2;
 using ::testing::_;

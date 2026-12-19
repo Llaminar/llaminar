@@ -3,6 +3,9 @@
  * @brief MoEExpertComputeStage core lifecycle, trace authority, and primary execution paths.
  */
 #include "MoEExpertComputeStageInternal.h"
+#include <chrono>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

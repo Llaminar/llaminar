@@ -8,6 +8,11 @@
 #include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
+#include <fstream>
+#include <chrono>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

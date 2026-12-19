@@ -50,6 +50,7 @@
 #include <random>
 #include <string>
 #include "../../../../utils/CPURoPETestBinding.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test::cuda;

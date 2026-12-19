@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include "loaders/ModelLoader.h"
 #include <fstream>
+#include <iostream>
 
 namespace llaminar2
 {

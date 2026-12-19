@@ -10,6 +10,7 @@
  * reduction order bitwise identical to serial M=1 decode and GPU-aligned MoE.
  */
 #include "CPUNativeQuantisedGemmKernel.h"
+#include "CPUNativeQuantisedPackedWeightsSIMD.h"
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUNativeMXFP4GroupedAVX512.h"
 #include "CPUNativeQuantisedScalarReference.h"
@@ -301,19 +302,19 @@ namespace
                 const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                 const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                 const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d);
-                const __m512 s0 = packed.loadScales512(sc_ptr + 0);
+                const __m512 s0 = loadScales512(packed, sc_ptr + 0);
                 fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), s0, d0, Policy);
                 fp10 = accumulateSingleScaleBlockAVX512(fp10, _mm512_sub_epi32(i10, ub1), s0, d1, Policy);
                 fp20 = accumulateSingleScaleBlockAVX512(fp20, _mm512_sub_epi32(i20, ub2), s0, d2, Policy);
-                const __m512 s1 = packed.loadScales512(sc_ptr + 16);
+                const __m512 s1 = loadScales512(packed, sc_ptr + 16);
                 fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), s1, d0, Policy);
                 fp11 = accumulateSingleScaleBlockAVX512(fp11, _mm512_sub_epi32(i11, ub1), s1, d1, Policy);
                 fp21 = accumulateSingleScaleBlockAVX512(fp21, _mm512_sub_epi32(i21, ub2), s1, d2, Policy);
-                const __m512 s2 = packed.loadScales512(sc_ptr + 32);
+                const __m512 s2 = loadScales512(packed, sc_ptr + 32);
                 fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), s2, d0, Policy);
                 fp12 = accumulateSingleScaleBlockAVX512(fp12, _mm512_sub_epi32(i12, ub1), s2, d1, Policy);
                 fp22 = accumulateSingleScaleBlockAVX512(fp22, _mm512_sub_epi32(i22, ub2), s2, d2, Policy);
-                const __m512 s3 = packed.loadScales512(sc_ptr + 48);
+                const __m512 s3 = loadScales512(packed, sc_ptr + 48);
                 fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), s3, d0, Policy);
                 fp13 = accumulateSingleScaleBlockAVX512(fp13, _mm512_sub_epi32(i13, ub1), s3, d1, Policy);
                 fp23 = accumulateSingleScaleBlockAVX512(fp23, _mm512_sub_epi32(i23, ub2), s3, d2, Policy);

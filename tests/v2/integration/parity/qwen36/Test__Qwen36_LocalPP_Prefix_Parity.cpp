@@ -14,6 +14,7 @@
 #include "collective/BackendRouter.h"
 
 #include <unistd.h>
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test::parity::qwen36;

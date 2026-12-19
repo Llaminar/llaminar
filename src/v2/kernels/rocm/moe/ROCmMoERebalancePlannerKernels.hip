@@ -3,6 +3,7 @@
  * @brief ROCm overlay rebalance planner, LLEP preplanner, dynamic ownership controller, and histogram packing kernels.
  */
 #include "ROCmMoERebalanceCommon.hip.inc"
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace
 {

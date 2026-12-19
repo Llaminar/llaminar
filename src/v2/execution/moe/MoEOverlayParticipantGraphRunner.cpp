@@ -3,6 +3,7 @@
  * @brief Participant graph runner setup, graph variant construction, and runtime lifecycle.
  */
 #include "MoEOverlayParticipantGraphRunnerInternal.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

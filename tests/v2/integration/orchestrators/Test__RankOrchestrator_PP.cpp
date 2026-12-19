@@ -38,6 +38,7 @@
 
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
+#include <iostream>
 #endif
 
 // Forward-declare cudaGetDeviceCount to avoid CUDA/HIP header conflicts

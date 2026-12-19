@@ -58,6 +58,12 @@
 #include "collective/backends/CollectiveProviderPreload.h"
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
 #include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include <iostream>
+#include <chrono>
+#include <filesystem>
+#include <iomanip>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

@@ -26,6 +26,7 @@
 #include <immintrin.h>
 
 #include "tensors/SIMDHelpers.h"
+#include <iostream>
 
 using namespace llaminar2;
 

@@ -89,6 +89,7 @@
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include <hip/hip_runtime.h>
 #include <rocprofiler-sdk-roctx/roctx.h>
+#include <iostream>
 #endif
 
 using namespace llaminar2;

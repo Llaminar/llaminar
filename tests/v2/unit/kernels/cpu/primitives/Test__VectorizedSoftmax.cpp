@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
+#include <iostream>
 
 using namespace llaminar2::kernels::gemm;
 using namespace llaminar2::kernels::simd;

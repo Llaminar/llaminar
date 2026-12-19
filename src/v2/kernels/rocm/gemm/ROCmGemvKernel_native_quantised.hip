@@ -7,6 +7,8 @@
 #include "ROCmNativeQuantisedDecodeCommon.hip.inc"
 #include "kernels/rocm/gemm/ROCmNativeQuantisedDecodeDispatchGenerated.inc"
 #include "kernels/rocm/ops/ROCmSwiGLUDecodeEquivalentMath.h"
+#include <chrono>
+#include "utils/DebugEnv.h"
 
 // ============================================================================
 // Runtime tuning overrides for native-quantised GEMV dispatch.

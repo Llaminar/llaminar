@@ -7,6 +7,7 @@
  */
 #include "integration/parity/ParityReferenceCache.h"
 #include <gtest/gtest.h>
+#include <filesystem>
 
 using llaminar2::test::parity::resolveParityReferenceCache;
 

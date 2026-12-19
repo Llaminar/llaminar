@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

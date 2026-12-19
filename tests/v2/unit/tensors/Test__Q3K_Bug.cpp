@@ -4,6 +4,7 @@
 #include <vector>
 #include <random>
 #include <iostream>
+#include "utils/CPUFeatures.h"
 
 using namespace llaminar2;
 using namespace llaminar2::simd;

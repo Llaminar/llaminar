@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstring>
 #include <iomanip>
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::simd;

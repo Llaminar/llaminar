@@ -3,6 +3,8 @@
  * @brief RankOrchestrator stochastic local-TP sampling and MTP speculative coordination.
  */
 #include "RankOrchestratorInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

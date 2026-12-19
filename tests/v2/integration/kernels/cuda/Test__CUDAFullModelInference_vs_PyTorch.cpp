@@ -63,6 +63,7 @@
 
 // NumPy .npy file loading
 #include <cnpy.h>
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test::cuda;

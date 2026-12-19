@@ -11,6 +11,7 @@
 #include "../device/DeviceContext.h"
 #include "../../../interfaces/ICollectiveContext.h"
 #include "../../../utils/Logger.h"
+#include <chrono>
 
 namespace llaminar2
 {

@@ -28,6 +28,7 @@
 
 // libfort for tables
 #include "fort.hpp"
+#include <iostream>
 
 using namespace llaminar2;
 

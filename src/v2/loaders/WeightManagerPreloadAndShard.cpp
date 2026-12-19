@@ -11,6 +11,10 @@
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #endif
 #include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include <chrono>
+#include <iomanip>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

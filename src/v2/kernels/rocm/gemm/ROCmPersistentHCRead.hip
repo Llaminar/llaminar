@@ -101,6 +101,7 @@ void resolvePersistentHCReadPolicy(PersistentHCReadArgs& args,FullNativeHCFFNOut
 } // namespace llaminar2::rocm
 
 #include "ROCmCTAOwnedHCReadBody.hip.inc"
+#include "utils/DebugEnv.h"
 namespace llaminar2::rocm {
 /** @copydoc prepareCTAOwnedHCRead */
 CTAOwnedHCReadProgram prepareCTAOwnedHCRead(DeviceId device,PersistentHCReadArgs& args,std::uint64_t generation) {
