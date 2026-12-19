@@ -80,7 +80,7 @@ TEST(OrchestrationPlanningPolicy, WorkloadParsingRejectsPartialAndCoercedCounts)
 
 TEST(OrchestrationPlanningPolicy, DefaultWorkloadKeepsBothPhasesAndChecksCapacityWithoutOverflow)
 {
-    for (const int context : {2, 3, 128, 511, 512, 8192, std::numeric_limits<int>::max()})
+    for (const int context : {2, 3, 128, 511, 512, 8192, 8193, 16384, 65536, 262144, std::numeric_limits<int>::max()})
     {
         const auto work = OrchestrationPlanningWorkload::defaultsForContext(context);
         EXPECT_GT(work.promptTokens(), 0);
@@ -89,6 +89,8 @@ TEST(OrchestrationPlanningPolicy, DefaultWorkloadKeepsBothPhasesAndChecksCapacit
     }
     EXPECT_EQ(OrchestrationPlanningWorkload::defaultsForContext(128), OrchestrationPlanningWorkload(64, 64));
     EXPECT_EQ(OrchestrationPlanningWorkload::defaultsForContext(8192), OrchestrationPlanningWorkload(256, 256));
+    for (const int long_context : {8193, 16384, 65536, 262144, std::numeric_limits<int>::max()})
+        EXPECT_EQ(OrchestrationPlanningWorkload::defaultsForContext(long_context), OrchestrationPlanningWorkload(4096, 1024));
     for (const int context : {std::numeric_limits<int>::min(), -1, 0, 1})
     {
         EXPECT_THROW((void)OrchestrationPlanningWorkload::defaultsForContext(context), std::invalid_argument);

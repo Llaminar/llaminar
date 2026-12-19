@@ -1139,17 +1139,19 @@ TEST(AutomaticOrchestrationPlanner, ParallelAdmissionRetiresAfterCapacityAndCall
     EXPECT_EQ(recovered.counts().evaluated,2u);
 }
 
-/** @test Long-context auto startup (> 2048 tokens) scales default prompt proportionally without mutating explicit workloads. */
-TEST(AutomaticOrchestrationPlanner, LongContextDefaultWorkloadScalesPromptProportionally)
+/** @test Long-context auto startup (> 8K) bounds default workload to a decode-balanced multi-chunk horizon without mutating explicit workloads. */
+TEST(AutomaticOrchestrationPlanner, LongContextDefaultWorkloadIsBoundedAndDecodeBalanced)
 {
     test::PlanningGGUFFixture file;
     PlanningModelSource source(file.path());
     const auto observed = inventory(DeviceType::CUDA);
 
-    // 1. max_seq_len=65536 with unset workload => prompt=32768, generation=256 (multi-chunk PP overlap active!).
+    // 1. Long contexts (16K/64K/256K) with unset workload => bounded (4096, 1024)
+    //    (8 full 512-row chunks for multi-stage PP overlap, balanced so decode is not drowned by ctx/2 prefill).
+    for (const int ctx_len : {16384, 65536, 262144})
     {
         auto cfg = request(source, DeviceType::CUDA);
-        cfg.max_seq_len = 65536;
+        cfg.max_seq_len = ctx_len;
         cfg.prefill_max_bucket_size = 512;
         cfg.kv_cache_precision = "fp16";
         std::optional<OrchestrationPlanningWorkload> seen;
@@ -1157,22 +1159,31 @@ TEST(AutomaticOrchestrationPlanner, LongContextDefaultWorkloadScalesPromptPropor
             [&](const AutomaticPlanningPreparation &ctx) -> std::optional<AutomaticOrchestrationPlanner::Evaluate> {
                 seen = ctx.workload();
                 return [](const auto &cand, const auto &work) {
-                    return OrchestrationCostEstimate(work, smaller(cand) ? 1.0 : 2.0, .01, "long-ctx oracle");
+                    // Larger candidate models TP4 (+47% faster decode, slightly slower per-token prefill);
+                    // smaller candidate models PP2xTP2 (-9% prefill, -32% slower decode).
+                    const double prefill_ms = smaller(cand) ? 1.752 : 1.920;
+                    const double decode_ms = smaller(cand) ? 17.45 : 11.87;
+                    return OrchestrationCostEstimate(work,
+                        prefill_ms * 1e-3 * work.promptTokens(), decode_ms * 1e-3, "long-ctx decode-balance oracle");
                 };
             }, collectPlanningHostServiceBudgets,
             [](const AutomaticPlanningPreparation &ctx) { return nativeBudgets(ctx.inventory()); });
         ASSERT_TRUE(startup.root_selection);
         ASSERT_TRUE(seen.has_value());
-        EXPECT_EQ(*seen, OrchestrationPlanningWorkload(32768, 256));
+        EXPECT_EQ(*seen, OrchestrationPlanningWorkload(4096, 1024));
+        // Under the bounded (4096, 1024) default, fast-decode (larger) beats fast-prefill/slow-decode (smaller)
+        // at 262K context instead of losing to an unbounded ctx/2 prefill term.
+        EXPECT_FALSE(smaller(startup.root_selection->candidate()));
     }
 
-    // 2. max_seq_len <= 8192 retains canonical {256, 256}; explicit workload overrides scaling.
+    // 2. max_seq_len <= 8192 retains canonical {256, 256}; explicit workload overrides default scaling.
     for (const auto &[ctx_len, explicit_wl, expected] : std::vector<
              std::tuple<int, std::optional<OrchestrationPlanningWorkload>, OrchestrationPlanningWorkload>>{
              {2048, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
              {4096, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
              {8192, std::nullopt, OrchestrationPlanningWorkload(256, 256)},
-             {65536, OrchestrationPlanningWorkload(512, 128), OrchestrationPlanningWorkload(512, 128)}})
+             {65536, OrchestrationPlanningWorkload(512, 128), OrchestrationPlanningWorkload(512, 128)},
+             {262144, OrchestrationPlanningWorkload(131072, 256), OrchestrationPlanningWorkload(131072, 256)}})
     {
         auto cfg = request(source, DeviceType::CUDA);
         cfg.max_seq_len = ctx_len;
