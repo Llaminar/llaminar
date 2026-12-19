@@ -3,6 +3,8 @@
  * @brief ROCmMoEKernel compiled partition policy, grouped_ffn format program, lifecycle, and workspace binding.
  */
 #include "ROCmMoEKernelInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2::rocm
 {

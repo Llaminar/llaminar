@@ -15,6 +15,7 @@
 #include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPLEBuilder.h"
 #include <typeinfo>
 #include "../../../utils/CompiledGPUBackends.h"
+#include <fstream>
 namespace llaminar2::test {
 TEST(PooledImmutableOwnerPinChain, OriginalConcretePositiveAndC0ChainsPass){for(uint32_t capacity:{0u,3u}){OwnerChainCase c(capacity);
     EXPECT_NO_THROW(requirePooledPinOwnerCompletion(c.graph,c.returned,c.complete.last));const auto before=c.graph.getExecutionOrder().size();

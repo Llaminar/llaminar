@@ -8,6 +8,7 @@
  */
 
 #include "CPUNativeQuantisedGemmKernel.h"
+#include "CPUNativeQuantisedPackedWeightsSIMD.h"
 #include "CPUNativeQuantisedWeightPacker.h"
 #include "CPUNativeQuantisedGemv.h"
 #include "CPUQ8ResidualCorrection.h"
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <new>
 #include <type_traits>
+#include <chrono>
 
 namespace llaminar2::cpu::native_quantised
 {
@@ -1959,22 +1961,22 @@ namespace llaminar2::cpu::native_quantised
                         const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                         const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d);
 
-                        const __m512 s0 = packed.loadScales512(sc_ptr + 0);
+                        const __m512 s0 = loadScales512(packed, sc_ptr + 0);
                         fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), s0, d0, Policy);
                         fp10 = accumulateSingleScaleBlockAVX512(fp10, _mm512_sub_epi32(i10, ub1), s0, d1, Policy);
                         fp20 = accumulateSingleScaleBlockAVX512(fp20, _mm512_sub_epi32(i20, ub2), s0, d2, Policy);
 
-                        const __m512 s1 = packed.loadScales512(sc_ptr + 16);
+                        const __m512 s1 = loadScales512(packed, sc_ptr + 16);
                         fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), s1, d0, Policy);
                         fp11 = accumulateSingleScaleBlockAVX512(fp11, _mm512_sub_epi32(i11, ub1), s1, d1, Policy);
                         fp21 = accumulateSingleScaleBlockAVX512(fp21, _mm512_sub_epi32(i21, ub2), s1, d2, Policy);
 
-                        const __m512 s2 = packed.loadScales512(sc_ptr + 32);
+                        const __m512 s2 = loadScales512(packed, sc_ptr + 32);
                         fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), s2, d0, Policy);
                         fp12 = accumulateSingleScaleBlockAVX512(fp12, _mm512_sub_epi32(i12, ub1), s2, d1, Policy);
                         fp22 = accumulateSingleScaleBlockAVX512(fp22, _mm512_sub_epi32(i22, ub2), s2, d2, Policy);
 
-                        const __m512 s3 = packed.loadScales512(sc_ptr + 48);
+                        const __m512 s3 = loadScales512(packed, sc_ptr + 48);
                         fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), s3, d0, Policy);
                         fp13 = accumulateSingleScaleBlockAVX512(fp13, _mm512_sub_epi32(i13, ub1), s3, d1, Policy);
                         fp23 = accumulateSingleScaleBlockAVX512(fp23, _mm512_sub_epi32(i23, ub2), s3, d2, Policy);
@@ -2031,16 +2033,16 @@ namespace llaminar2::cpu::native_quantised
                         const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
                         const float d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
-                        const __m512 s0 = packed.loadScales512(sc_ptr + 0);
+                        const __m512 s0 = loadScales512(packed, sc_ptr + 0);
                         fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), s0, d0, Policy);
                         fp10 = accumulateSingleScaleBlockAVX512(fp10, _mm512_sub_epi32(i10, ub1), s0, d1, Policy);
-                        const __m512 s1 = packed.loadScales512(sc_ptr + 16);
+                        const __m512 s1 = loadScales512(packed, sc_ptr + 16);
                         fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), s1, d0, Policy);
                         fp11 = accumulateSingleScaleBlockAVX512(fp11, _mm512_sub_epi32(i11, ub1), s1, d1, Policy);
-                        const __m512 s2 = packed.loadScales512(sc_ptr + 32);
+                        const __m512 s2 = loadScales512(packed, sc_ptr + 32);
                         fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), s2, d0, Policy);
                         fp12 = accumulateSingleScaleBlockAVX512(fp12, _mm512_sub_epi32(i12, ub1), s2, d1, Policy);
-                        const __m512 s3 = packed.loadScales512(sc_ptr + 48);
+                        const __m512 s3 = loadScales512(packed, sc_ptr + 48);
                         fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), s3, d0, Policy);
                         fp13 = accumulateSingleScaleBlockAVX512(fp13, _mm512_sub_epi32(i13, ub1), s3, d1, Policy);
                     }
@@ -2080,10 +2082,10 @@ namespace llaminar2::cpu::native_quantised
                         const __m512i ub0 = _mm512_set1_epi32(static_cast<int32_t>(a0.sum_qs) * 128);
                         const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb);
                         const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d);
-                        fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), packed.loadScales512(sc_ptr + 0), d0, Policy);
-                        fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), packed.loadScales512(sc_ptr + 16), d0, Policy);
-                        fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), packed.loadScales512(sc_ptr + 32), d0, Policy);
-                        fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), packed.loadScales512(sc_ptr + 48), d0, Policy);
+                        fp00 = accumulateSingleScaleBlockAVX512(fp00, _mm512_sub_epi32(i00, ub0), loadScales512(packed, sc_ptr + 0), d0, Policy);
+                        fp01 = accumulateSingleScaleBlockAVX512(fp01, _mm512_sub_epi32(i01, ub0), loadScales512(packed, sc_ptr + 16), d0, Policy);
+                        fp02 = accumulateSingleScaleBlockAVX512(fp02, _mm512_sub_epi32(i02, ub0), loadScales512(packed, sc_ptr + 32), d0, Policy);
+                        fp03 = accumulateSingleScaleBlockAVX512(fp03, _mm512_sub_epi32(i03, ub0), loadScales512(packed, sc_ptr + 48), d0, Policy);
                     }
                     _mm512_store_ps(tile[rr] + 0, fp00); _mm512_store_ps(tile[rr] + 16, fp01);
                     _mm512_store_ps(tile[rr] + 32, fp02); _mm512_store_ps(tile[rr] + 48, fp03);
@@ -2159,8 +2161,8 @@ namespace llaminar2::cpu::native_quantised
                     const __m512i u4 = _mm512_set1_epi32(static_cast<int32_t>(a4.sum_qs) * 128);
                     const __m512i u5 = _mm512_set1_epi32(static_cast<int32_t>(a5.sum_qs) * 128);
                     const uint16_t *const sc_ptr = packed.chunkScales(chunk, kb) + zbase * 16;
-                    const __m512 sc0 = packed.loadScales512(sc_ptr);
-                    const __m512 sc1 = packed.loadScales512(sc_ptr + 16);
+                    const __m512 sc0 = loadScales512(packed, sc_ptr);
+                    const __m512 sc1 = loadScales512(packed, sc_ptr + 16);
                     const float d0 = nativeQuantisedFP16ScaleToFP32(a0.d), d1 = nativeQuantisedFP16ScaleToFP32(a1.d);
                     const float d2 = nativeQuantisedFP16ScaleToFP32(a2.d), d3 = nativeQuantisedFP16ScaleToFP32(a3.d);
                     const float d4 = nativeQuantisedFP16ScaleToFP32(a4.d), d5 = nativeQuantisedFP16ScaleToFP32(a5.d);

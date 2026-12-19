@@ -29,6 +29,7 @@
 #include "tensors/Tensors.h"
 #include "utils/PrefillGraphBucketDefaults.h"
 #include "../../../utils/TestTensorFactory.h"
+#include "utils/DebugEnv.h"
 
 using namespace llaminar2;
 using llaminar2::cuda::CUDAQuantisedGemmKernel;

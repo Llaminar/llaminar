@@ -9,6 +9,7 @@
 #include "utils/MPISessionOwner.cpp"
 #include <gtest/gtest.h>
 #include <type_traits>
+#include <filesystem>
 
 namespace llaminar2 {
 /** @brief Keep every disposable root until actual scoped owners/children retire. */

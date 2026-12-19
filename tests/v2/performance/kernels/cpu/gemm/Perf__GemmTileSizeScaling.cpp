@@ -28,6 +28,7 @@
 #include "kernels/cpu/gemm/GemmKernelTemplate.h"
 #include "kernels/cpu/SimdTraits.h"
 #include "tensors/Tensors.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::kernels;

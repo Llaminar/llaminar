@@ -4,6 +4,7 @@
  */
 
 #include "OrchestrationRunnerInternal.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

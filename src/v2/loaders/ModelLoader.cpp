@@ -44,6 +44,7 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
+#include <fstream>
 #endif
 
 namespace llaminar2

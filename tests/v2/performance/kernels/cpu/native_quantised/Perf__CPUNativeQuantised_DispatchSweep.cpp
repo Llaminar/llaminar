@@ -53,6 +53,7 @@
 #include "../../native_quantised_dispatch/NativeQuantisedProfilerControl.h"
 #include "utils/TestTensorFactory.h"
 #include "utils/CPUProjectionTestWorkspace.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::cpu::native_quantised;

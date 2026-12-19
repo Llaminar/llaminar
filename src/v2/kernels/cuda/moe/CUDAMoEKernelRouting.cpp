@@ -3,6 +3,8 @@
  * @brief CUDAMoEKernel routing, rebalance controller, token grouping, and descriptor table setup.
  */
 #include "CUDAMoEKernelInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

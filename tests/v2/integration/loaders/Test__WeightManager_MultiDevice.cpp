@@ -35,6 +35,7 @@
 #include "mocks/MockWeightManager.h"
 #include "mocks/MockModelLoader.h"
 #include "utils/TestTensorFactory.h"
+#include <fstream>
 
 using namespace llaminar2;
 using namespace llaminar2::test;

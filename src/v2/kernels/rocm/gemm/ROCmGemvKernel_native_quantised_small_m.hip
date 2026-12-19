@@ -3,6 +3,7 @@
  * @brief ROCm NativeQuantised small-M and batched grouped verifier GEMV kernels.
  */
 #include "ROCmNativeQuantisedMoEDeviceHelpers.hip.inc"
+#include "utils/DebugEnv.h"
 
 LLAMINAR_DEFINE_ROCM_IQ_GRID_INIT(small_m)
 

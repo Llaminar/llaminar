@@ -6,6 +6,7 @@
 #include "execution/mtp/MTPDraftDietConfig.h"
 #include "execution/mtp/MTPDraftShortlistBuilder.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

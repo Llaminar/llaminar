@@ -13,6 +13,8 @@
 #include <vector>
 #include <cmath>
 #include <random>
+#include <iostream>
+#include <chrono>
 
 using namespace llaminar2;
 using namespace llaminar2::simd;

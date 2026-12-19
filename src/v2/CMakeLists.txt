@@ -1670,6 +1670,19 @@ endif()
 # inherits the core's complete compile flags; the core links it below.
 set(LLAMINAR_NATIVE_PARTITION_PLAN_FLAGS_TARGET llaminar2_core)
 include("${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/NativePartitionPlan.cmake")
+# Base utilities (Logger + DebugEnv) compiled once and shared across core,
+# GPU backends, and standalone core-free unit tests so headers do not drag
+# heavy stdlib or env-parsing implementations into every translation unit.
+add_library(llaminar2_base_utils STATIC
+    execution/config/RuntimeConfig.cpp
+    tensors/CoherenceAuditLog.cpp
+    utils/DebugEnv.cpp
+    utils/Logger.cpp
+)
+set_target_properties(llaminar2_base_utils PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(llaminar2_base_utils PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(llaminar2_base_utils PUBLIC cxx_std_20)
+
 add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     # Interfaces
     interfaces/IMPIContext.cpp
@@ -2620,6 +2633,7 @@ target_link_libraries(llaminar2_core PRIVATE llaminar2_text_pre_tokenizer PkgCon
     llaminar2_native_partition_plan)
 
 target_link_libraries(llaminar2_core PUBLIC
+    llaminar2_base_utils
     MPI::MPI_CXX
     OpenMP::OpenMP_CXX
     OpenSSL::Crypto

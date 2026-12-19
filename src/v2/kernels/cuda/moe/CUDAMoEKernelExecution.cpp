@@ -5,6 +5,8 @@
 #include "CUDAMoEKernelInternal.h"
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
 #include "execution/moe/MoERuntimeTable.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

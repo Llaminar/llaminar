@@ -17,6 +17,7 @@
 #include <fstream>
 #include <sstream>
 #include <cstdlib>
+#include <filesystem>
 
 namespace llaminar2::test::parity
 {

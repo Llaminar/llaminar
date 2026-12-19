@@ -11,6 +11,7 @@
 #include <vector>
 #include <random>
 #include <cstring>
+#include "utils/CPUFeatures.h"
 
 using namespace llaminar2;
 using namespace llaminar2::simd;

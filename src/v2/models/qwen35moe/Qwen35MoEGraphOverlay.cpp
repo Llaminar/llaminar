@@ -9,6 +9,8 @@
 #include "Qwen35MoEGraphInternal.h"
 #include "execution/moe/MoEOverlayHostedDispatchArena.h"
 #include "models/deepseek4/DeepSeekV4PrefillWirePolicy.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

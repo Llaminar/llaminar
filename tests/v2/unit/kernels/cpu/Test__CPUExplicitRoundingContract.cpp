@@ -24,6 +24,7 @@
 #include <limits>
 #include "utils/Q8ScaleUnderflowFixture.h"
 #include "utils/FP32SubnormalContractCases.h"
+#include "utils/CPUFeatures.h"
 
 namespace llaminar2::test
 {

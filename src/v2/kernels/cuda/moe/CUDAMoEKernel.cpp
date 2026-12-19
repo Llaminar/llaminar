@@ -3,6 +3,8 @@
  * @brief CUDAMoEKernel lifecycle, IQ grid table initialization, workspace binding, and router gate cache.
  */
 #include "CUDAMoEKernelInternal.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2::cudamoe_detail
 {

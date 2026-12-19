@@ -7,6 +7,10 @@
  * mathematics, graph execution, or evidence publication ordering.
  */
 #include "NodeExpertOverlayParitySupport.h"
+#include <filesystem>
+#include <iomanip>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
+#include "utils/Logger.h"
 
 namespace llaminar2::test::parity::qwen35moe::node_overlay
 {

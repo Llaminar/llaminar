@@ -8,6 +8,9 @@
 
 # Note: enable_testing() is called in parent CMakeLists.txt (src/v2/CMakeLists.txt)
 
+# Ensure even standalone core-free unit tests resolve out-of-line Logger and DebugEnv.
+link_libraries(llaminar2_base_utils)
+
 # The profiling annotations belong only to test/tuning executables. Use the
 # package's imported target so missing headers/libraries fail during configure,
 # rather than handing Ninja an unchecked SDK filename. A serving-only Release
@@ -7175,6 +7178,23 @@ set_tests_properties(V2_Integration_ROCmMI50SafePersistentGridPolicy PROPERTIES
     TIMEOUT 30
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GeneralCompatDispatchWarningsPolicy)
+add_test(NAME V2_Unit_Static_HeaderBloatHygiene
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_header_bloat_hygiene.py
+)
+set_tests_properties(V2_Unit_Static_HeaderBloatHygiene PROPERTIES
+    LABELS "V2;Unit;StaticAnalysis;Build;SourcePolicy;DeviceFree;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Integration_HeaderBloatHygienePolicy
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_header_bloat_hygiene.py
+)
+set_tests_properties(V2_Integration_HeaderBloatHygienePolicy PROPERTIES
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;Build;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HeaderBloatHygienePolicy)
 add_test(NAME V2_Integration_GPUSpillEvidence
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_gpu_spill_guard.py

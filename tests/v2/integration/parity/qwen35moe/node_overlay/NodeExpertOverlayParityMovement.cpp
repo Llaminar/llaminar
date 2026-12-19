@@ -9,6 +9,8 @@
  * the independent MTP, routing, or reference implementations.
  */
 #include "NodeExpertOverlayParityFixture.h"
+#include <chrono>
+#include "utils/Logger.h"
 
 namespace llaminar2::test::parity::qwen35moe::node_overlay
 {

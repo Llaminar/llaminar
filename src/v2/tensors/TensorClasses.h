@@ -113,7 +113,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <any>
-#include <iostream>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -2010,9 +2009,9 @@ namespace llaminar2
         void dumpCoherenceAuditLog() const
         {
 #if LLAMINAR_ASSERTIONS_ACTIVE
-            coherence_audit_log_.dump(std::cerr,
-                                      debug_name_.empty() ? "(unnamed)" : debug_name_.c_str(),
-                                      static_cast<const void *>(this));
+            coherence_audit_log_.dumpToStderr(
+                debug_name_.empty() ? "(unnamed)" : debug_name_.c_str(),
+                static_cast<const void *>(this));
 #endif
         }
 

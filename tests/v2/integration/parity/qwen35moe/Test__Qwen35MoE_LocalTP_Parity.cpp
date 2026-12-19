@@ -18,6 +18,7 @@
 #include "Qwen35MoEParityTestBase.h"
 #include "collective/BackendRouter.h"
 #include "backends/GPUDeviceContextPool.h"
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::test::parity;

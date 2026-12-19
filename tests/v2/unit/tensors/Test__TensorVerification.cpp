@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <chrono>
 
 using namespace llaminar2;
 using namespace llaminar2::verification;

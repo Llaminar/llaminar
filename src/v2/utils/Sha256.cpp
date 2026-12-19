@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <sys/stat.h>
+#include <filesystem>
 
 namespace llaminar2
 {

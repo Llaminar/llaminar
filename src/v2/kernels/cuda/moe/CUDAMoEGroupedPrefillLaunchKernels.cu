@@ -4,6 +4,7 @@
  */
 #include "CUDAMoENativeQuantisedDecodeHelpers.cuh"
 #include "CUDAExpertQ8Activation.cuh"
+#include "utils/DebugEnv.h"
 
 namespace
 {

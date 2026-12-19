@@ -3,6 +3,9 @@
  * @brief Capture plan building and segment replay execution.
  */
 #include "DeviceGraphCaptureControllerInternal.h"
+#include <chrono>
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

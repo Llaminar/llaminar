@@ -3,6 +3,7 @@
  * @brief ROCmMoEKernel grouped decode, grouped prefill, last-producer bindings, and retained resident HC/FFN execution.
  */
 #include "ROCmMoEKernelInternal.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

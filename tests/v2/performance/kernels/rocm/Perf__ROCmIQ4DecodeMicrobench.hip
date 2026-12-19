@@ -19,6 +19,7 @@
 
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
+#include <iostream>
 #endif
 
 namespace

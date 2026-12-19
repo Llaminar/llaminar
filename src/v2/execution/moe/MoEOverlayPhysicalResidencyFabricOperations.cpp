@@ -3,6 +3,7 @@
  * @brief Physical residency fabric wave preparation, projection transfer scheduling, and reusable context sealing.
  */
 #include "MoEOverlayPhysicalResidencyFabricInternal.h"
+#include <chrono>
 
 namespace llaminar2
 {

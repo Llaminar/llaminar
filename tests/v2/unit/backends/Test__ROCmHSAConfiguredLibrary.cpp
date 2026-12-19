@@ -55,6 +55,7 @@ private:
 #define LOG_WARN(...) do { std::ostringstream message; message << __VA_ARGS__; } while (false)
 #define LOG_ERROR(...) do { std::ostringstream message; message << __VA_ARGS__; } while (false)
 #include LLAMINAR_ROCM_HSA_REPLAY_CPP
+#include "utils/Logger.h"
 #undef LOG_ERROR
 #undef LOG_WARN
 #undef LOG_INFO

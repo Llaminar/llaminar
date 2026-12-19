@@ -93,7 +93,10 @@ if command -v nvidia-smi &>/dev/null; then
 fi
 
 # Check ROCm GPUs
-if command -v rocm-smi &>/dev/null; then
+if command -v amd-smi &>/dev/null; then
+    ROCM_COUNT=$(amd-smi list 2>/dev/null | grep -c '^GPU:' || echo 0)
+    echo "[onstart] Found $ROCM_COUNT ROCm GPU(s) via amd-smi"
+elif command -v rocm-smi &>/dev/null; then
     ROCM_COUNT=$(rocm-smi --showid 2>/dev/null | grep -c "GPU" || echo 0)
     echo "[onstart] Found $ROCM_COUNT ROCm GPU(s)"
 fi

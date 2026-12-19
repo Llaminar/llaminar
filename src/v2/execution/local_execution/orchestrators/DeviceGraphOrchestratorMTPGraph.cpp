@@ -4,6 +4,8 @@
  */
 #include "DeviceGraphOrchestratorInternal.h"
 #include "../../../backends/GPUGraphComputeNodeBudget.h"
+#include "utils/DebugEnv.h"
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

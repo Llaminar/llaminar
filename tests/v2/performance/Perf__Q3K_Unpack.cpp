@@ -6,6 +6,7 @@
 #include <iomanip>
 #include "tensors/SIMDHelpers.h"
 #include "tensors/Tensors.h"
+#include "utils/CPUFeatures.h"
 
 using namespace llaminar2;
 

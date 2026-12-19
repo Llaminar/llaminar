@@ -23,6 +23,7 @@
 #include "tensors/Tensors.h"
 #include "loaders/ModelLoader.h"
 #include <fstream>
+#include <iostream>
 
 using namespace llaminar2;
 

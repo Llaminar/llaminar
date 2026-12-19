@@ -21,6 +21,7 @@
 #include "v2/tensors/FP16Utils.h"
 #include "v2/kernels/cpu/gemm/FloatingPointGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include <iostream>
 
 namespace llaminar2
 {

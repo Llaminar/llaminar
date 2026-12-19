@@ -43,6 +43,7 @@
 #include <iostream>
 #include <iomanip>
 #include "../../../utils/CPURoPETestBinding.h"
+#include <fstream>
 
 using namespace llaminar2;
 using namespace llaminar2::test;

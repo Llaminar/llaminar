@@ -19,6 +19,7 @@
  */
 
 #include "OrchestrationConfigParser.h"
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "OrchestrationConfigDocument.h"
 #include "OrchestrationStartupPolicy.h"
 #include "config/ActivationPrecisionPolicy.h"

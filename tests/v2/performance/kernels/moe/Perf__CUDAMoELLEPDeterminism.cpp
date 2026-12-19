@@ -33,6 +33,8 @@
 #include <memory>
 #include <numeric>
 #include <vector>
+#include <iostream>
+#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 
 namespace
 {

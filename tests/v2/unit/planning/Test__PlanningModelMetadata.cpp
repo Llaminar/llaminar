@@ -10,6 +10,7 @@
 #include "execution/mpi_orchestration/IExecutionPlanBuilder.h"
 #include "../../utils/PlanningGGUFFixture.h"
 #include <gtest/gtest.h>
+#include <filesystem>
 
 using namespace llaminar2;
 

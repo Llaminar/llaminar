@@ -1100,9 +1100,6 @@ namespace
         std::optional<mapped_gv::MappedGroupedVerifierHCFFNAdmission> admission_;
     };
 } // namespace
-#else
-namespace llaminar2
-{
 #endif // HAVE_CUDA
 
 bool lowerCUDAMappedGroupedVerifierHCFFN(ComputeGraph &graph, const std::string &previous_write_node)

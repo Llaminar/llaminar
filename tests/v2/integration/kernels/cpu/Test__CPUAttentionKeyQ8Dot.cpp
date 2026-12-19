@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <type_traits>
 #include <vector>
+#include "utils/CPUFeatures.h"
 
 namespace
 {

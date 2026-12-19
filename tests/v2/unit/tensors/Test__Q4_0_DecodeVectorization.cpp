@@ -10,6 +10,7 @@
 #include <random>
 #include <cmath>
 #include <chrono>
+#include <iostream>
 
 using namespace llaminar2;
 using namespace llaminar2::simd;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include "utils/Logger.h"
 
 namespace llaminar2
 {

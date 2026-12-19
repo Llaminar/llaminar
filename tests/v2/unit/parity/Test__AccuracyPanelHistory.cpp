@@ -10,6 +10,8 @@
 #include "integration/parity/FinalLogitMeanKLContract.h"
 #include <gtest/gtest.h>
 #include <unistd.h>
+#include <fstream>
+#include <filesystem>
 
 namespace llaminar2::test::parity
 {
