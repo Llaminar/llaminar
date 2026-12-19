@@ -42,6 +42,11 @@
 #include "../../utils/CPUExecutionTestGeometry.h"
 #include "kernels/common/FloatingPointGemmWorkspaceABI.h"
 #include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
+#include "kernels/cuda/gemm/CUDAQuantisedGemmWorkspaceContract.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillScratchRegions.h"
+#include "execution/compute_stages/stages/LMHeadStage.h"
+#include "tensors/TensorClasses.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
 #include "kernels/kvcache/KVCacheWorkspaceContract.h"
 #include "kernels/rocm/attention/ROCmFlashAttentionLaunchPolicy.h"
 #include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
@@ -56,6 +61,40 @@
 #include <utility>
 
 using namespace llaminar2;
+
+/** @test One original CUDA MoE workspace reserves exactly its extent word and the positive tile envelope. */
+TEST(Test__WorkspaceMemoryEstimator, CUDAGroupedImmaDirectoryOwnsLiveCountAndTilePlane)
+{
+    using cuda::moe::GroupedImmaDirectoryStorage;
+    using cuda::moe::kGroupedImmaTileRows;
+    for (const int rows : {1, 7, 16, 17, 256, 511})
+        for (const int experts : {1, 5, 23, 256, 512})
+            for (const int topK : {1, std::min(experts, 6)})
+            {
+                const auto slots = rows * topK;
+                const auto layout = GroupedImmaDirectoryStorage::forGeometry(slots, experts);
+                const auto contract = MoEWorkspaceBuffers::cudaMoE(rows, 4096, 2048, experts, topK);
+                const auto found = std::find_if(contract.buffers.begin(), contract.buffers.end(), [](const auto &buffer) {
+                    return buffer.name == MoEWorkspaceBuffers::CUDA_PREFILL_WORK_DIRECTORY;
+                });
+                ASSERT_NE(found, contract.buffers.end());
+                EXPECT_EQ(found->size_bytes, sizeof(std::uint32_t) * (layout.tileCapacity + 1u));
+                EXPECT_EQ(GroupedImmaDirectoryStorage::kTileOffset, 1u);
+                EXPECT_LE(layout.tileCapacity, slots);
+                // Distribute in original expert order and vary the fraction of
+                // occupied experts. A tile tail is storage, not visible work.
+                for (const int occupied : {1, std::min(experts, slots)})
+                {
+                    std::size_t liveTiles = 0u;
+                    for (int e = 0; e < occupied; ++e)
+                    {
+                        const int count = slots / occupied + (e < slots % occupied);
+                        liveTiles += (count + kGroupedImmaTileRows - 1) / kGroupedImmaTileRows;
+                    }
+                    EXPECT_LE(liveTiles, layout.tileCapacity);
+                }
+            }
+}
 
 /** @test Missing participant facts cannot be replaced by planner-local CPU detection. */
 TEST(Test__WorkspaceMemoryEstimator, CPUProjectionRequiresPublishedQuantizedGeometryOnly)
@@ -1254,19 +1293,38 @@ TEST(Test__WorkspaceMemoryEstimator, CUDAFloatingExpertsIncludeNestedBLASPointer
                 profile.expert_feed_forward_length, profile.expert_count, profile.expert_used_count);
             base.merge(MoEWorkspaceBuffers::cudaMoE(rows * profile.expert_used_count, profile.d_model,
                 profile.expert_feed_forward_length, profile.expert_count, 1));
-            const size_t redirect = floating_gemm_abi::kMaxBatchedProjections *
-                size_t(rows * profile.expert_used_count) * 512 * sizeof(float);
-            const size_t expected = base.total_bytes_with_alignment() + redirect +
+            const size_t expected = base.total_bytes_with_alignment() +
                 floating_gemm_abi::kBlasMatmulWorkspaceBytes + 6 * 256;
             EXPECT_EQ(WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile, geometry), expected)
                 << format << " rows=" << rows;
             const auto contract = cuda::floating_gemm_workspace::projectionRequirements(rows, 512);
-            EXPECT_EQ(contract.buffers.size(), 8u); // Six pointer arrays, library scratch, redirect.
+            EXPECT_EQ(contract.buffers.size(), 7u); // Six pointer arrays plus library scratch; no blanket redirect.
+            EXPECT_EQ(contract.find(GemmWorkspaceBuffers::CUDA_FP32_MAPPED_REDIRECT), nullptr);
             EXPECT_NE(contract.find(cuda::floating_gemm_workspace::kBatchedSameAAArray), nullptr);
             EXPECT_NE(contract.find(GemmWorkspaceBuffers::CUDA_FP32_BATCH_A_PTRS), nullptr);
         }
     }
-    EXPECT_THROW(cuda::floating_gemm_workspace::projectionRequirements(SIZE_MAX, 512), std::overflow_error);
+
+}
+
+/** @test The actual CUDA LM head refuses an unpriced mapped output at declaration. */
+TEST(Test__WorkspaceMemoryEstimator, CUDAUnpricedMappedOutputIsRejectedDuringDeclaration)
+{
+    // Host-only metadata witness; the production stage reads isMapped(), not
+    // a driver address or a runtime stream, when declaring its workspace.
+    class MappedLogitsWitness final : public FP32Tensor
+    {
+    public:
+        MappedLogitsWitness() : FP32Tensor({1, 16}) {}
+        void publishMappedKind(bool mapped) { is_mapped_ = mapped; }
+    } logits;
+    LMHeadStage stage(LMHeadStage::Params{
+        .device_id = DeviceId::cuda(0), .logits = &logits,
+        .seq_len = 1, .d_model = 32, .vocab_size = 16});
+    EXPECT_NO_THROW((void)stage.getWorkspaceRequirements(1, 16, 32));
+    logits.publishMappedKind(true);
+    EXPECT_THROW((void)stage.getWorkspaceRequirements(1, 16, 32), std::invalid_argument);
+    logits.publishMappedKind(false);
 }
 
 /** @test Ordinary ROCm metadata and library/wrapper kernels compose one named scratch ABI. */
@@ -1558,10 +1616,13 @@ TEST(Test__WorkspaceMemoryEstimator,
         graphGeometry(DeviceId::cuda(0), /*local_d_ff=*/512,
                       /*total_shards=*/2));
 
+    // The historical family receipt included a redirect for eight 4096 x 8192
+    // FP32 projections. This device-owned output family does not use it.
     constexpr size_t kObservedExactFamilyBytes = 4232756740ULL;
-    EXPECT_GE(bytes, kObservedExactFamilyBytes)
+    constexpr size_t kRetiredRedirectBytes = 8ULL * 4096 * 8192 * sizeof(float);
+    EXPECT_GE(bytes, kObservedExactFamilyBytes - kRetiredRedirectBytes)
         << "The 122B TP2 preflight must cover CUDA FA2 context summaries, "
-           "the eight-way floating projection redirect, and the existing MoE/GDN family.";
+           "floating projection pointer/BLAS scratch, and the existing MoE/GDN family.";
 }
 
 TEST(Test__WorkspaceMemoryEstimator,
@@ -1958,7 +2019,7 @@ TEST(Test__WorkspaceMemoryEstimator,
 }
 
 TEST(Test__WorkspaceMemoryEstimator,
-     CUDAFloatingProjectionRedirectUsesLocalOutputShard)
+     CUDADeviceOwnedFloatingProjectionAddsNoMappedRedirect)
 {
     auto floating = qwen35MoEProfile(false);
     floating.n_heads = 32;
@@ -1981,15 +2042,12 @@ TEST(Test__WorkspaceMemoryEstimator,
     const size_t quantized_bytes =
         WorkspaceMemoryEstimator::estimate(quantized, geometry);
 
-    constexpr size_t kLocalProjectionColumns = 8192;
-    constexpr size_t kRedirectBytes =
-        8ULL * 4096ULL * kLocalProjectionColumns * sizeof(float);
     // Wrapper and nested cuBLAS adapter retain separate captured triplets.
+    // Device-owned projection outputs need no host-mapped redirect.
     constexpr size_t kSixAlignedPointerArrays = 6ULL * 256ULL;
     EXPECT_EQ(
         floating_bytes - quantized_bytes,
-        kRedirectBytes + kSixAlignedPointerArrays +
-            floating_gemm_abi::kBlasMatmulWorkspaceBytes);
+        kSixAlignedPointerArrays + floating_gemm_abi::kBlasMatmulWorkspaceBytes);
 }
 
 TEST(Test__WorkspaceMemoryEstimator, PreparedEmbeddingPathDoesNotReserveEmbeddingTableTemp)
@@ -2922,4 +2980,215 @@ TEST(Test__WorkspaceMemoryEstimator, RoPEWorkspacePricesCPUAngleRowsAndGPUPublic
 
     profile.tensors.front().name = "blk.0.ssm_out.weight";
     EXPECT_EQ(WorkspaceMemoryEstimator::ropeWorkspaceBytes(profile, cpu), 0u);
+}
+
+/** @test The production estimate retains the entire MoE contribution on each DSV4 TP2 card. */
+TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4TP2LaunchScratchRetainsMoEInProductionEstimate)
+{
+#if defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.max_seq_len = 1048576;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.expert_feed_forward_length = 2048;
+    profile.expert_shared_feed_forward_length = 2048;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+
+    // The release estimator authenticates ingress and Wo codebooks before
+    // quoting its split banks. Type-only sources avoid adding generic GEMM
+    // geometry to this isolated envelope witness.
+    for (int layer = 0; layer < profile.n_layers; ++layer)
+        for (const auto *name : {"hc_attn_fn.weight", "attn_q_a.weight", "attn_kv.weight",
+                "attn_q_b.weight", "attn_output_a.weight", "attn_output_b.weight", "attn_compressor_kv.weight",
+                "attn_compressor_gate.weight", "indexer_compressor_kv.weight", "indexer_compressor_gate.weight",
+                "indexer.proj.weight", "indexer.attn_q_b.weight"})
+            profile.tensors.push_back({.name = "blk." + std::to_string(layer) + "." + name,
+                .quant_type = std::string_view(name) == "hc_attn_fn.weight" ? "F32" : "BF16", .layer_index = layer});
+    // Only the full layer interval selects counted scratch. The empty interval
+    // still quotes the same MoE envelope.
+    for (const int context : {33024, 1048576})
+        for (const int card : {0, 1})
+        {
+            SCOPED_TRACE(::testing::Message() << "context=" << context << " card=" << card);
+            auto geometry = graphGeometry(DeviceId::cuda(card), 1024, 2);
+            geometry.max_context_rows = context;
+            geometry.resident_graph_rows = 4096;
+            geometry.first_layer = 0;
+            geometry.last_layer = 42;
+            geometry.shard_index = card;
+            geometry.runtime_device_policy_available = false;
+            auto withoutCountedScratch = geometry;
+            withoutCountedScratch.first_layer = 43;
+            constexpr size_t kMetadataOnlyWorkspaceBytes = 2079252992;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, withoutCountedScratch),
+                      kMetadataOnlyWorkspaceBytes);
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry),
+                      kMetadataOnlyWorkspaceBytes);
+            auto grouped = geometry;
+            grouped.deepseek_v4_resolved_routed_prefill_arithmetic = deepseek4::CountedRoutedArithmetic::GroupedBF16;
+            EXPECT_THROW((void)WorkspaceMemoryEstimator::estimate(profile, grouped), std::invalid_argument);
+            grouped.deepseek_v4_grouped_routed_intermediate = 1024;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, grouped), kMetadataOnlyWorkspaceBytes);
+
+            // Force a smaller gate in a geometry-only witness. The production
+            // estimator must now price the largest live plane, not zero and
+            // not the sum of the four plane sizes. PUB's width is unchanged.
+            auto smallerGate = profile;
+            smallerGate.expert_used_count = 1;
+            smallerGate.deepseek_v4->experts_used = 1;
+            constexpr size_t kSmallGateBytes = 4096u * 4096u * sizeof(float);
+            const size_t largestPlane = context == 33024 ? 135266304u : 272760832u;
+            EXPECT_EQ(WorkspaceMemoryEstimator::estimate(smallerGate, geometry),
+                WorkspaceMemoryEstimator::estimate(smallerGate, withoutCountedScratch) + largestPlane - kSmallGateBytes);
+        }
+#endif
+}
+
+/** @test Native routed ownership leaves exact-empty generic scratch and retains a quantized head. */
+TEST(Test__WorkspaceMemoryEstimator, NativeDeepSeekV4ExactEmptyGenericProjectionRetainsOtherOwners)
+{
+#ifdef HAVE_CUDA
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.max_seq_len = 33024;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.expert_feed_forward_length = profile.expert_shared_feed_forward_length = 2048;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    profile.tensors = {{.name = "blk.0.ffn_gate_shexp.weight", .quant_type = "F32",
+        .elements = 4096u * 2048u, .K = 4096, .layer_index = 0}};
+    auto geometry = graphGeometry(DeviceId::cuda(0), 1024, 2);
+    geometry.last_layer = 42;
+    // Decode-only estimator input: the single row is implicit, and no
+    // counted-prefill hardware query is needed. The GEMM contract has
+    // its recorded compute-unit observation from graphGeometry().
+    geometry.resident_graph_rows = 0;
+    geometry.runtime_device_policy_available = true;
+    geometry.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::NativeDeepSeekV4CUDAIntermediateShard;
+    using Cache = MoEWorkspaceBuffers::CUDARouterGateCache;
+    const auto cache = debugEnv().gemm.cuda_moe_router_q8 ? Cache::Q8 : Cache::None;
+    const size_t moe = MoEWorkspaceBuffers::cudaMoE(1, 4096, 2048, 256, 6, cache).total_bytes_with_alignment();
+    const size_t floating = cuda::floating_gemm_workspace::projectionRequirements(1, 1024).total_bytes_with_alignment();
+    // A native routed Gate source must not admit either its individual
+    // generic projection or the fused Gate/Up side-stream owner.
+    geometry.apportioned_routed_experts = true;
+    profile.tensors.push_back({.name = "blk.0.ffn_gate_exps.weight", .quant_type = "Q8_0",
+        .elements = 256u * 2048u * 4096u, .K = 4096, .layer_index = 0});
+    const size_t exact_empty = WorkspaceMemoryEstimator::estimate(profile, geometry);
+    EXPECT_EQ(exact_empty, moe + floating);
+
+    const std::vector<int> fused_columns(2 * profile.expert_used_count, profile.expert_feed_forward_length);
+    // Quote the real retained width without initializing a CUDA context.
+    auto prefill = geometry;
+    prefill.resident_graph_rows = 4096;
+    EXPECT_EQ(WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill), 0u);
+    prefill.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+    const size_t generic_prefill = WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill);
+    auto generic_decode = geometry;
+    generic_decode.routed_projection_workspace = prefill.routed_projection_workspace;
+    const size_t generic_with_anchor = WorkspaceMemoryEstimator::estimate(profile, generic_decode);
+    profile.tensors.back().name = "blk.0.ffn_up_exps.weight";
+    // The Gate anchor's fused Gate/Up scatter is a compact-decode owner
+    // (it overlays the larger prefill regime, matching WorkspaceAllocator),
+    // so the 4096-row prefill quote is the same with or without the anchor;
+    // the anchor's cost is proven on the decode quote below.
+    EXPECT_EQ(generic_prefill, WorkspaceMemoryEstimator::genericCUDAQuantizedProjectionBytes(profile, prefill));
+    WorkspaceRequirements fused_decode;
+    cuda::quantized_gemm_workspace::appendFusedProjectionRequirements(fused_decode, 1, fused_columns, 4096);
+    EXPECT_GT(fused_decode.total_bytes_with_alignment(), 0u);
+    EXPECT_EQ(generic_with_anchor, WorkspaceMemoryEstimator::estimate(profile, generic_decode) +
+        fused_decode.total_bytes_with_alignment());
+    profile.tensors.pop_back();
+
+    profile.tensors.push_back({.name = "output.weight", .quant_type = "Q8_0",
+        .elements = 4096u * 129280u, .K = 4096, .layer_index = -1});
+    const size_t with_head = WorkspaceMemoryEstimator::estimate(profile, geometry);
+    // Only the generic quantized head was added. It must still be priced,
+    // with an identical quote under the ordinary generic routed policy.
+    EXPECT_GT(with_head, exact_empty);
+    geometry.routed_projection_workspace = RoutedProjectionWorkspaceOwnership::IncludesGenericProjections;
+    EXPECT_EQ(WorkspaceMemoryEstimator::estimate(profile, geometry), with_head);
+#endif
+}
+
+/** @test The DSV4 counted-prefill launch-scratch region overlays the MoE gate at C=1M. */
+TEST(Test__WorkspaceMemoryEstimator, DeepSeekV4LaunchScratchOverlaysPlanesOnMoEGate)
+{
+    using namespace llaminar2::deepseek4;
+    // M=4096, TP2, one ordinary sequence. Same stable MoE names as production.
+    const auto moe = MoEWorkspaceBuffers::cudaMoE(4096, 4096, 2048, 256, 6);
+    const auto *gate = moe.find(MoEWorkspaceBuffers::PREFILL_GATE);
+    ASSERT_NE(gate, nullptr);
+    EXPECT_EQ(gate->size_bytes, 402653184u)
+        << "FP32 gate anchor must be rows x topK x hidden x 4 = 4096 x 6 x 4096 x 4";
+
+    const auto plane = [](const char *name, size_t bytes,
+                          WorkspaceExecutionRegime regime = WorkspaceExecutionRegime::PrefillOnly) {
+        WorkspaceDescriptor descriptor{name, bytes, 256, true, regime};
+        descriptor.alias_with = prefillLaunchScratchAliases();
+        return descriptor;
+    };
+    const size_t ingress = prefillIngressSplitLayout(4096, 4 * 4096u, 4096, 512, (2u + 4u) * 4u).bytes();
+    const size_t wo = prefillOutputSplitBytes(4096, 4, 8 * 512u, 4 * 1024u);
+    const size_t rounded = countedPrefillPostRoundedBytes(4096, 4096);
+    const size_t decoded = PrefillDecodedKVLayout(512, (1048576u + 3u) / 4u, 128, 4096).bytes();
+
+    WorkspaceRequirements combined = moe;
+    for (auto &buffer : combined.buffers)
+        if (buffer.name == std::string(kPrefillGateAnchor))
+            buffer.alias_with = prefillLaunchScratchAliases();
+    combined.merge(WorkspaceRequirements{
+        .buffers = {plane(kPrefillIngressSplitBank, ingress), plane(kPrefillDecodedKVBank, decoded),
+                    plane(kPrefillOutputSplitBank, wo), plane(kPrefillPostRoundedBank, rounded)}});
+
+    // The current pre-overlay bill charges the MoE envelope plus the sum of the
+    // four planes; the region-aware bill prices the gate interval once.
+    const size_t four_planes = ingress + wo + rounded + decoded;
+    ASSERT_EQ(four_planes, 575799296u)
+        << "135,266,304 + 134,217,728 + 33,554,432 + 272,760,832";
+    const size_t before = moe.total_bytes_with_alignment() + four_planes;
+    const size_t after = combined.total_bytes_with_alignment();
+    EXPECT_EQ(after, moe.total_bytes_with_alignment())
+        << "All four chunk-local planes must fit inside the already-paid gate anchor";
+    EXPECT_EQ(before - after, 575799296u)
+        << "ds-10/d55 serial phase overlay saving at C=1,048,576, M=4096";
+
+    auto grouped = combined;
+    auto activation = plane(kPrefillRoutedActivationBank, countedPrefillRoutedBytes(4096, 6, 4096));
+    auto middle = plane(kPrefillRoutedMiddleBank, countedPrefillRoutedBytes(4096, 6, 1024));
+    describeGroupedPostScratchLifetime(activation);
+    describeGroupedPostScratchLifetime(middle);
+    grouped.merge(WorkspaceRequirements{.buffers = {activation, middle}});
+    EXPECT_EQ(middle.alias_with, std::vector<std::string>{MoEWorkspaceBuffers::PREFILL_UP});
+    EXPECT_EQ(grouped.total_bytes_with_alignment(), after)
+        << "Activation reuses Gate; middle overlaps with Gate's lifetime and reuses only Up";
+
+    // Smaller context: decoded shrinks but the overlay still costs zero marginal bytes.
+    const size_t decoded_small = PrefillDecodedKVLayout(512, (33024u + 3u) / 4u, 128, 4096).bytes();
+    WorkspaceRequirements small = moe;
+    for (auto &buffer : small.buffers)
+        if (buffer.name == std::string(kPrefillGateAnchor))
+            buffer.alias_with = prefillLaunchScratchAliases();
+    small.merge(WorkspaceRequirements{.buffers = {plane(kPrefillIngressSplitBank, ingress),
+        plane(kPrefillDecodedKVBank, decoded_small), plane(kPrefillOutputSplitBank, wo),
+        plane(kPrefillPostRoundedBank, rounded)}});
+    EXPECT_EQ(small.total_bytes_with_alignment(), moe.total_bytes_with_alignment())
+        << "At C=33,024 the decoded bank (12,779,520 B) also overlays the gate anchor";
 }

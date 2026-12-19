@@ -1311,7 +1311,11 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
               !MoEOverlayNoPeerResidency::hasNoPeerTopology(*config_.moe.routed_expert_plan) &&
               !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan)) ||
              hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
+#if defined(HAVE_ROCM) || defined(HAVE_CUDA)
         (void)lowerRetainedROCmPrefillPLE(graph, prefix, reserve_rocm_ple_coresidency);
+#else
+        (void)reserve_rocm_ple_coresidency;
+#endif
     }
 #endif
     if(prior)

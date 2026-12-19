@@ -28,6 +28,7 @@
 #include "utils/FNV1a.h"
 #include "utils/Logger.h"
 
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -66,6 +67,8 @@ namespace llaminar2
             std::uint32_t gate_execution_mask = 0u;
             std::uint32_t down_execution_mask = 0u;
             bool observe_histogram = true;
+            /// Positive DeepSeek-V4 routed SwiGLU operand clamp, or 0 for plain SwiGLU.
+            float routed_swiglu_limit = 0.0f;
             rocm::MappedFollowerInSwitchP2PBinding p2p{};
             std::string stage_name;
         };
@@ -98,6 +101,12 @@ namespace llaminar2
             }
             if (!params_.service_telemetry.empty() && !params_.service_telemetry.valid())
                 throw std::invalid_argument("MoEOverlayROCmMappedFollowerStage received partial service telemetry");
+            // The one-row and grouped mapped follower bodies compute plain SwiGLU.
+            // A DeepSeek-V4 operand clamp needs its own implementation; refusing
+            // it here keeps an unclamped result from passing as clamped output.
+            if (params_.routed_swiglu_limit != 0.0f)
+                throw std::invalid_argument("MoEOverlayROCmMappedFollowerStage does not implement the "
+                                            "DeepSeek-V4 routed SwiGLU operand clamp");
             if (isOriginalFinalStage())
             {
                 moe_kernel_ = ::llaminar::v2::kernels::KernelFactory::createMoEKernel(params_.device_id);
@@ -460,6 +469,7 @@ namespace llaminar2
             mix(static_cast<std::uint64_t>(params_.top_k));
             mix(params_.gate_execution_mask);
             mix(params_.down_execution_mask);
+            mix(std::bit_cast<std::uint32_t>(params_.routed_swiglu_limit));
             mix(reinterpret_cast<std::uintptr_t>(params_.runtime_layer));
             mix(reinterpret_cast<std::uintptr_t>(params_.lane.control_device));
             mix(reinterpret_cast<std::uintptr_t>(params_.lane.grant_device));

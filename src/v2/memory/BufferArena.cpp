@@ -155,6 +155,18 @@ namespace llaminar2
         BufferId id,
         const BufferDescriptor &descriptor)
     {
+        std::optional<TensorType> deviceOnly;
+        if (descriptor.storage == BufferDescriptor::StoragePolicy::DeviceOnly)
+        {
+            if (!descriptor.device.is_gpu() || !config_.physical_memory_authority)
+                throw std::invalid_argument("Device-only arena storage requires its admitted GPU physical authority");
+            switch (descriptor.tensor_type)
+            {
+            case BufferTensorType::FP32: deviceOnly = TensorType::FP32; break;
+            case BufferTensorType::INT32: deviceOnly = TensorType::INT32; break;
+            default: throw std::invalid_argument("Device-only arena storage has an unsupported native dtype");
+            }
+        }
         if(descriptor.device.is_cpu())
         {
             const auto declaration=CPUTensorStorageDeclaration::fromDescriptor(
@@ -208,12 +220,10 @@ namespace llaminar2
                 descriptor.name + "'");
         }
 
-        return registerBuffer(
-            id,
-            rows,
-            cols,
-            bufferTensorTypeToStr(descriptor.tensor_type),
-            descriptor.device);
+        if (!registerBuffer(id, rows, cols, bufferTensorTypeToStr(descriptor.tensor_type), descriptor.device))
+            return false;
+        buffers_[static_cast<size_t>(id)].device_only_type = deviceOnly;
+        return true;
     }
 
     bool BufferArena::registerExternalBuffer(BufferId id, ITensor *tensor)
@@ -634,7 +644,11 @@ namespace llaminar2
             std::shared_ptr<TensorBase> tensor;
             try
             {
-                tensor.reset(createTensorForBuffer(b,bid).release());
+                if (b.device_only_type)
+                    tensor = TransferEngine::declareGPUActivationRoot({b.rows, b.cols}, *b.device_only_type,
+                        b.home_device, config_.physical_memory_authority);
+                else
+                    tensor.reset(createTensorForBuffer(b,bid).release());
             }
             catch (const std::exception &error)
             {
@@ -1126,6 +1140,14 @@ namespace llaminar2
     // =========================================================================
     // Buffer access
     // =========================================================================
+
+    void BufferArena::requireAccountedGPUActivationRoot(BufferId id, DeviceId device) const
+    {
+        const auto *root = dynamic_cast<const TensorBase *>(getTensor(id));
+        if (!root || !config_.physical_memory_authority || !device.is_gpu())
+            throw std::invalid_argument("Arena interval requires an admitted GPU root and its original authority");
+        TransferEngine::instance().requireGPUActivationRoot(*root, *config_.physical_memory_authority, device);
+    }
 
     ITensor *BufferArena::getTensor(BufferId id) const
     {

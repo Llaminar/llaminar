@@ -74,6 +74,12 @@ Placement rules:
 - Native GPU TP groups use one vendor's collective; never place CUDA and ROCm in one NCCL/RCCL group—use separate domains with an admitted boundary.
 - Dense PP intervals must cover main transformer layers without gaps/overlaps (trailing MTP sidecar blocks are not pipeline layers).
 
+Image input (vision checkpoints, currently DeepSeek-V4-Flash-Vision-Exp): add `--mmproj <projector GGUF>`
+(llama.cpp `mmproj` format). The server accepts OpenAI `image_url` parts with `data:` URLs; single-shot chat
+(`--chat-single`) attaches local files with repeatable `--image <file>`. `--image` is rejected in every other
+mode. Multi-rank placements reject image prompts. Model-specific limits are in
+`docs/v2/projects/2026-12/DEEPSEEK_V4.md`.
+
 ## ExpertOverlay Tiers, Compute Policy & Dynamic Residency
 
 All multi-device routed MoE uses one ExpertOverlay placement authority (including single-tier homogeneous deployments). Use compact tiers only when authoring placement:

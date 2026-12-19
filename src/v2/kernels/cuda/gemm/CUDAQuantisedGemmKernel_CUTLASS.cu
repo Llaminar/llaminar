@@ -27,10 +27,14 @@
 #include "kernels/common/ProjectionWorkLaunch.h"
 #include <cuda_runtime.h>
 #include "kernels/cuda/gemm/CUDAQuantisedActivationProducers.h"
+#include "kernels/cuda/gemm/CUDADenseK32Activation.cuh"
+#include "kernels/cuda/gemm/CUDADSparkCommittedQ8Projection.h"
+#include "backends/cuda/CUDADeferredKernelLaunch.h"
 #include <stdexcept>
 #include <iostream>
 #include <cmath>
 #include <algorithm>
+#include <climits>
 
 #include "backends/BackendManager.h"
 #include "backends/GPUDeviceContextPool.h"
@@ -156,29 +160,10 @@ namespace
         {
             const int k_start = b * BLOCKWISE_BLOCK_SIZE;
 
-            // Coalesced load: each lane reads one element
-            float val = row_fp32[k_start + lane];
-
-            // Warp-level max_abs reduction via shuffle
-            float abs_val = fabsf(val);
-#pragma unroll
-            for (int mask = 16; mask > 0; mask >>= 1)
-            {
-                abs_val = fmaxf(abs_val, __shfl_xor_sync(0xFFFFFFFF, abs_val, mask));
-            }
-
-            float scale = (abs_val > 0.0f) ? (abs_val / 127.0f) : 1.0f;
-            float inv_scale = 1.0f / scale;
-
-            if (lane == 0)
-                row_scales[b] = scale;
-
-            // Quantize, coalesced write, and optionally record the quantized
-            // block sum. Asymmetric NativeQuantised prefill uses this sum for the
-            // min correction instead of recomputing it for every output tile.
-            float qval = val * inv_scale;
-            const int32_t q = static_cast<int32_t>(rintf(fminf(127.0f, fmaxf(-127.0f, qval))));
-            row_int8[k_start + lane] = static_cast<int8_t>(q);
+            // The producer and resident projections publish the identical
+            // original dense K32 rounding and physical layout.
+            const int32_t q = llaminar2::cuda::retained_projection::quantizeDenseK32Warp(
+                row_fp32[k_start + lane], row_int8 + k_start, row_scales + b, static_cast<unsigned>(lane));
 
             if (sums_A_blockwise)
             {
@@ -198,7 +183,61 @@ namespace
     // NOTE: blockwise_gemm_dp4a_kernel, quantize_activations_kernel, and
     // apply_scaling_kernel have been removed — NativeQuantised-only mode.
 
+    /** @brief Order the unchanged Q8 row pack behind the original live suffix count. */
+    __global__ void setDSparkActivationPackGrid(cudaGraphDeviceNode_t pack, llaminar2::cuda::DSparkCommittedQ8Rows rows,
+        unsigned kGrid)
+    {
+        const int live = rows.liveRows();
+        if (cudaGraphKernelNodeSetEnabled(pack, live != 0) != cudaSuccess ||
+            (live && cudaGraphKernelNodeSetGridDim(pack, dim3(kGrid, static_cast<unsigned>(live))) != cudaSuccess))
+            __trap();
+    }
+
 } // anonymous namespace
+
+void llaminar2::cuda::recordDSparkCommittedQ8Activation(DSparkCommittedQ8Rows rows,
+    const DSparkCommittedQ8Activation &operand, int device, void *stream)
+{
+    const auto native = static_cast<cudaStream_t>(stream);
+    const auto physical = static_cast<std::size_t>(rows.physicalRows());
+    if (!native || native == cudaStreamLegacy || native == cudaStreamPerThread ||
+        !operand.source || !operand.quantized || !operand.scales || operand.k <= 0 || physical > 65535u ||
+        operand.k % BLOCKWISE_BLOCK_SIZE || physical > static_cast<std::size_t>(INT_MAX) / operand.k ||
+        operand.sourceElements < physical * operand.k || operand.quantizedElements < physical * operand.k ||
+        operand.scaleElements < physical * (operand.k / BLOCKWISE_BLOCK_SIZE))
+        throw std::invalid_argument("DeepSeek-V4 DSpark Q8_0 pack is not bound to its packed physical row/scale planes");
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess || current != device)
+        throw std::invalid_argument("DeepSeek-V4 DSpark Q8_0 pack was recorded outside its owning CUDA worker");
+    constexpr int warps = 4;
+    constexpr int threads = warps * 32;
+    auto kGrid = static_cast<unsigned>(std::min(256, (operand.k / BLOCKWISE_BLOCK_SIZE + warps - 1) / warps));
+    cudaGraphDeviceNode_t unbound{};
+    void *controlArgs[]{&unbound, &rows, &kGrid};
+    cudaKernelNodeParams control{};
+    control.func = reinterpret_cast<void *>(setDSparkActivationPackGrid);
+    control.gridDim = dim3(1);
+    control.blockDim = dim3(1);
+    control.kernelParams = controlArgs;
+
+    auto *source = operand.source;
+    auto *quantized = operand.quantized;
+    auto *scales = operand.scales;
+    std::int32_t *sums = nullptr; // Symmetric Q8_0 never consumes asymmetric A sums.
+    int mPitch = rows.physicalRows(), k = operand.k;
+    auto originalRowABI = DeviceRowRange::fullyActive(mPitch);
+    void *packArgs[]{&source, &quantized, &scales, &sums, &mPitch, &k, &originalRowABI};
+    cudaKernelNodeParams work{};
+    // Same symbol and original row pitch as the fixed-M symmetric path. Every
+    // submitted grid row is live; a mask inside the producer is unnecessary.
+    work.func = reinterpret_cast<void *>(quantize_activations_blockwise_kernel<false, DeviceRowRange>);
+    work.gridDim = dim3(kGrid, 1);
+    work.blockDim = dim3(threads);
+    work.kernelParams = packArgs;
+    const auto status = appendCUDADeferredKernelLaunch(native, control, sizeof(controlArgs) / sizeof(*controlArgs), work);
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string("DeepSeek-V4 DSpark Q8_0 pack needs an owned deferred CUDA definition: ") + cudaGetErrorString(status));
+}
 
 // =========================================================================
 // Extern "C" API for .cpp adapter

@@ -37,6 +37,8 @@ namespace llaminar2
             << ", d_ff[" << d_ff_start << ":" << dFFEnd() << "]=" << d_ff_count
             << ", vocab[" << vocab_start << ":" << vocabEnd() << "]=" << vocab_count
             << " (" << (work_fraction * 100.0f) << "%)";
+        if (prompt_embedding_publication == PromptEmbeddingPeerPublication::RootedBroadcast)
+            oss << ", prompt_images=rooted_broadcast";
         return oss.str();
     }
 
@@ -828,6 +830,28 @@ namespace llaminar2
         if (offset != columns || !result.validate())
             throw std::logic_error("Original shared expert TP partition did not preserve complete native source coverage");
         return result;
+    }
+
+    TensorParallelConfig TensorParallelConfig::withPromptEmbeddingPublication(
+        PromptEmbeddingPeerPublication publication) const
+    {
+        if (publication == PromptEmbeddingPeerPublication::RootedBroadcast && worldSize() < 2)
+            throw std::invalid_argument("Rooted prompt-embedding publication requires at least two TP participants");
+        auto result = *this;
+        for (auto &assignment : result.assignments_)
+            assignment.prompt_embedding_publication = publication;
+        return result;
+    }
+
+    PromptEmbeddingPeerPublication TensorParallelConfig::promptEmbeddingPublication() const
+    {
+        if (assignments_.empty())
+            return PromptEmbeddingPeerPublication::None;
+        const auto policy = assignments_.front().prompt_embedding_publication;
+        for (const auto &assignment : assignments_)
+            if (assignment.prompt_embedding_publication != policy)
+                throw std::logic_error("TP participants disagree on their sealed prompt-embedding publication");
+        return policy;
     }
 
     std::string TensorParallelConfig::toString() const

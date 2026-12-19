@@ -1,0 +1,245 @@
+/**
+ * @file Test__DeepSeekV4DSparkRealCPUPublic.cpp
+ * @brief Real-checkpoint public CPU paired-startup and request/prefix parity.
+ *
+ * Source files and image content are authenticated by the campaign before this
+ * test opens them. Compare target-only and paired execution on the same
+ * prefill partition, not cold against a different archived partition.
+ */
+#include "app/PromptImageEncoderFactory.h"
+#include "backends/BackendManager.h"
+#include "config/OrchestrationConfigParser.h"
+#include "config/OrchestrationStartupPolicy.h"
+#include "execution/mpi_orchestration/ExecutionPlanBuilder.h"
+#include "execution/runner/OrchestrationRunner.h"
+#include "multimodal/PromptImageEncoder.h"
+#include "utils/MPIContext.h"
+#include "utils/MPISessionOwner.h"
+#include "utils/PerfStatsCollector.h"
+#include "utils/Tokenizer.h"
+
+#include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
+#include <mpi.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace llaminar2::test
+{
+namespace
+{
+constexpr int kOutputs = 7, kBlock = 64;
+using Prompt = multimodal::ExpandedPrompt;
+
+/** @brief Keep the cold/warm control evidence independent of the paired implementation. */
+struct Observation
+{
+    std::vector<std::int32_t> tokens;
+    std::uint64_t logits = 0;
+    PrefixCacheRequestSummary prefix;
+    MTPRequestSummary mtp;
+};
+
+/** @brief Use the public prefill and decode API and hash only the untimed prefill boundary. */
+Observation observe(OrchestrationRunner &runner, const Prompt &request, const SamplingParams &sampling)
+{
+    runner.clearCache();
+    runner.setSamplingParams(sampling);
+    if (request.rows && !runner.setNextPromptEmbeddingRows(request.rows))
+        throw std::runtime_error("Original CPU rank rejected its Vision input: " + runner.lastError());
+    if (!runner.prefill(request.tokens)) throw std::runtime_error(runner.lastError());
+    const auto probe = runner.prefixStateProbe(PrefixProbeCapturePolicy{.hash_terminal_state = true});
+    if (!probe.terminal_logits_hash_available)
+        throw std::runtime_error("Original prefill did not expose a diagnostic terminal-logit identity");
+    Observation out{.logits = probe.terminal_logits_hash};
+    while (out.tokens.size() < kOutputs)
+    {
+        runner.setDecodeStepBudget(DecodeStepBudget::hardLimit(kOutputs - static_cast<int>(out.tokens.size())));
+        const auto step = runner.decodeStep();
+        runner.setDecodeStepTokenBudget(0);
+        if (!step.success()) throw std::runtime_error(step.error);
+        out.tokens.insert(out.tokens.end(), step.tokens.begin(), step.tokens.end());
+        if (step.is_complete || step.tokens.empty()) break;
+    }
+    const auto summary = runner.requestRuntimeSummary();
+    out.prefix = summary.prefix_request;
+    out.mtp = summary.mtp_request;
+    return out;
+}
+
+/** @brief Run both original loaders with matched independently observed request phases. */
+void verifyPublicCPUPrefix(bool vision)
+{
+    const char *path = std::getenv("LLAMINAR_DSPARK_REAL_REPLAY_DIRECTORY");
+    ASSERT_TRUE(path && *path);
+    const std::filesystem::path dir(path);
+    std::ifstream source(dir / "real-sources.json");
+    ASSERT_TRUE(source);
+    const auto inputs = nlohmann::json::parse(source);
+    ASSERT_EQ(inputs.at("schema"), "llaminar.deepseek4.dspark.real_native_replay.v1");
+    ASSERT_EQ(inputs.at("topology"), "cpu:0");
+    const auto target = inputs.at("target").get<std::string>();
+    const auto draft = inputs.at("draft").get<std::string>();
+    const auto context = inputs.at("context").get<int>();
+    ASSERT_GT(context, 0);
+    const auto mmproj = vision ? inputs.at("mmproj").get<std::string>() : std::string{};
+    initCPUBackend(-1);
+    PerfStatsCollector::reloadConfigurationFromEnvironment();
+    ASSERT_TRUE(PerfStatsCollector::isDomainEnabled("dspark"));
+    const auto configFor = [&](bool active) {
+        std::vector<std::string> args{"dspark-real-public-cpu", "-m", target, "--mtp-model", draft,
+            "--mpi-procs", "1", "--context-length", std::to_string(context), "--device", "cpu:0",
+            "--moe-residency-maintenance", "off", "--top-k", "4", "--prefix-cache-storage", "ram",
+            "--prefix-cache-ram-budget-mb", "128", "--prefix-cache-block-size", std::to_string(kBlock),
+            "--prefix-cache-terminal-state", "always", "--prefix-cache-moe-policy", "placement-fingerprint"};
+        if (vision) args.insert(args.end(), {"--mmproj", mmproj});
+        if (active) args.insert(args.end(), {"--mtp", "--mtp-depth-policy", "fixed", "--mtp-draft-tokens", "2"});
+        else args.push_back("--no-mtp");
+        std::vector<char *> argv;
+        for (auto &arg : args) argv.push_back(arg.data());
+        auto config = OrchestrationConfigParser{}.parseArgs(static_cast<int>(argv.size()), argv.data());
+        publishOrchestrationStartupPolicy(config);
+        return config;
+    };
+    const auto encoderFor = [&](OrchestrationRunner &runner) -> std::shared_ptr<const multimodal::IPromptImageEncoder> {
+        if (!vision) return {};
+        return createPromptImageEncoder(mmproj, target, *MPIContextFactory::self(), runner.primaryDeviceId(), runner.physicalMemoryAuthority());
+    };
+    const auto promptFor = [&](OrchestrationRunner &runner, const auto &encoder, const char *imageName) -> Prompt {
+        const auto tokenizer = runner.tokenizer();
+        if (!tokenizer) throw std::logic_error("Original target tokenizer is absent");
+        auto tokens = tokenizer->encode(inputs.at("prompt").get<std::string>());
+        if (!vision) return {std::move(tokens), {}};
+        if (!encoder || tokens.size() < 2) throw std::invalid_argument("Vision request has no encoder or text boundary");
+        std::ifstream image(dir / imageName, std::ios::binary);
+        if (!image) throw std::invalid_argument("Missing authenticated Vision request image");
+        std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(image), {});
+        tokens.insert(tokens.begin() + 1, encoder->placeholderToken());
+        return encoder->expand(tokens, {std::move(bytes)});
+    };
+    const auto prefixFor = [&](const Prompt &request) -> Prompt {
+        int prefix = kBlock;
+        std::shared_ptr<const PromptEmbeddingRows> rows;
+        if (request.rows)
+        {
+            if (request.rows->atomic_spans.size() != 1)
+                throw std::logic_error("Original Vision control requires one complete atomic image span");
+            prefix = ((request.rows->atomic_spans.front().second + kBlock - 1) / kBlock) * kBlock;
+            auto truncated = std::make_shared<PromptEmbeddingRows>(*request.rows);
+            truncated->position_rows.resize(prefix);
+            rows = std::move(truncated);
+        }
+        if (prefix <= 0 || static_cast<std::size_t>(prefix) >= request.tokens.size() || request.tokens.size() + kOutputs > static_cast<std::size_t>(context))
+            throw std::invalid_argument("Real prompt does not leave an exact admitted suffix and response horizon");
+        return {{request.tokens.begin(), request.tokens.begin() + prefix}, std::move(rows)};
+    };
+    const SamplingParams greedy{.temperature = 0.f, .seed = 42};
+    Observation coldControl, prefixControl, partialControl;
+    std::vector<std::int32_t> promptIds, prefixIds;
+    {
+        OrchestrationRunner ordinary(configFor(false), createExecutionPlanBuilder());
+        ASSERT_TRUE(ordinary.initialize()) << ordinary.lastError();
+        ASSERT_FALSE(ordinary.executionPlan().dspark_block);
+        ordinary.setStopTokens({});
+        const auto encoder = encoderFor(ordinary);
+        const auto longer = promptFor(ordinary, encoder, "image.png");
+        const auto prefix = prefixFor(longer);
+        promptIds = longer.tokens;
+        prefixIds = prefix.tokens;
+        coldControl = observe(ordinary, longer, greedy);
+        ASSERT_EQ(coldControl.prefix.matched_tokens, 0);
+        ASSERT_TRUE(ordinary.purgePrefixCache()) << ordinary.lastError();
+        prefixControl = observe(ordinary, prefix, greedy);
+        partialControl = observe(ordinary, longer, greedy);
+        ASSERT_EQ(partialControl.prefix.matched_tokens, prefixIds.size());
+        ASSERT_TRUE(partialControl.prefix.partial_hit && !partialControl.prefix.terminal_logits_restored);
+        ASSERT_EQ(coldControl.tokens.size(), kOutputs);
+        ASSERT_EQ(prefixControl.tokens.size(), kOutputs);
+        ASSERT_EQ(partialControl.tokens.size(), kOutputs);
+    }
+
+    OrchestrationRunner paired(configFor(true), createExecutionPlanBuilder());
+    ASSERT_TRUE(paired.initialize()) << paired.lastError();
+    ASSERT_TRUE(paired.executionPlan().dspark_block);
+    paired.setStopTokens({});
+    const auto encoder = encoderFor(paired);
+    const auto longer = promptFor(paired, encoder, "image.png");
+    const auto prefix = prefixFor(longer);
+    ASSERT_EQ(longer.tokens, promptIds);
+    ASSERT_EQ(prefix.tokens, prefixIds);
+    const int frontier = static_cast<int>(prefixIds.size());
+    const auto cold = observe(paired, longer, greedy);
+    EXPECT_EQ(cold.prefix.matched_tokens, 0);
+    EXPECT_EQ(cold.logits, coldControl.logits);
+    EXPECT_EQ(cold.tokens, coldControl.tokens);
+    ASSERT_TRUE(paired.purgePrefixCache()) << paired.lastError();
+    const auto seed = observe(paired, prefix, greedy);
+    EXPECT_EQ(seed.tokens, prefixControl.tokens);
+    EXPECT_EQ(seed.logits, prefixControl.logits);
+    EXPECT_EQ(seed.prefix.matched_tokens, 0);
+    if (vision)
+    {
+        const auto different = promptFor(paired, encoder, "different-image.png");
+        ASSERT_EQ(different.tokens, longer.tokens) << "Media negative must hold sentinel IDs fixed";
+        EXPECT_LT(observe(paired, different, greedy).prefix.matched_tokens, frontier);
+    }
+    const auto full = observe(paired, prefix, greedy);
+    EXPECT_EQ(full.tokens, seed.tokens);
+    EXPECT_EQ(full.logits, seed.logits);
+    EXPECT_TRUE(full.prefix.hit && full.prefix.terminal_logits_restored);
+    EXPECT_EQ(full.prefix.matched_tokens, frontier);
+    EXPECT_EQ(full.prefix.storage_tier, "ram");
+    const auto partial = observe(paired, longer, greedy);
+    EXPECT_EQ(partial.tokens, partialControl.tokens);
+    EXPECT_EQ(partial.logits, partialControl.logits);
+    EXPECT_TRUE(partial.prefix.partial_hit && !partial.prefix.terminal_logits_restored);
+    EXPECT_EQ(partial.prefix.matched_tokens, frontier);
+    EXPECT_EQ(partial.prefix.storage_tier, "ram");
+
+    // This is a cache replay of the same sampled law, not an ordinary-sampler
+    // seed comparison or the independent stochastic arithmetic oracle.
+    const SamplingParams compact{.temperature = 0.8f, .top_k = 4, .top_p = 0.94f, .seed = 42};
+    ASSERT_TRUE(paired.purgePrefixCache()) << paired.lastError();
+    const auto compactCold = observe(paired, prefix, compact);
+    const auto compactWarm = observe(paired, prefix, compact);
+    EXPECT_EQ(compactCold.prefix.matched_tokens, 0);
+    EXPECT_TRUE(compactWarm.prefix.hit && compactWarm.prefix.terminal_logits_restored);
+    EXPECT_EQ(compactWarm.tokens, compactCold.tokens);
+    EXPECT_EQ(compactWarm.logits, compactCold.logits);
+    EXPECT_EQ(compactWarm.mtp.draft_steps, compactCold.mtp.draft_steps);
+    EXPECT_EQ(compactWarm.mtp.accepted_tokens, compactCold.mtp.accepted_tokens);
+    EXPECT_GT(compactWarm.mtp.draft_steps, 0u);
+    EXPECT_TRUE(compactWarm.mtp.enabled && compactWarm.mtp.stochastic_verify);
+    std::cout << "DSparkRealCPUPublic " << nlohmann::json{{"vision", vision}, {"context", context},
+        {"prefix", frontier}, {"prompt_tokens", promptIds.size()}, {"cold_logits", cold.logits},
+        {"partial_logits", partial.logits}, {"cold_response", cold.tokens}, {"partial_response", partial.tokens},
+        {"compact_response", compactWarm.tokens}, {"attempts", compactWarm.mtp.draft_steps},
+        {"accepts", compactWarm.mtp.accepted_tokens}}.dump() << '\n';
+}
+} // namespace
+
+TEST(DeepSeekV4DSparkRealCPUPublicText, TargetOnlyAndPairedRAMRequestLifecycle)
+{ verifyPublicCPUPrefix(false); }
+
+TEST(DeepSeekV4DSparkRealCPUPublicVision, TargetOnlyAndPairedRAMRequestLifecycle)
+{ verifyPublicCPUPrefix(true); }
+} // namespace llaminar2::test
+
+/** @brief Keep both original native model lifetimes within the canonical test process owner. */
+int main(int argc, char **argv)
+{
+    if (const auto terminal = llaminar2::MPISessionOwner::enterProcess(argc, argv)) return *terminal;
+    int provided = 0;
+    if (MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided) != MPI_SUCCESS) return EXIT_FAILURE;
+    int result = EXIT_FAILURE;
+    if (provided >= MPI_THREAD_MULTIPLE)
+    {
+        ::testing::InitGoogleTest(&argc, argv);
+        result = RUN_ALL_TESTS();
+    }
+    return MPI_Finalize() == MPI_SUCCESS ? result : EXIT_FAILURE;
+}

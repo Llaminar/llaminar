@@ -50,6 +50,7 @@
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemv.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedScalarReference.h"
+#include "kernels/cpu/gemm/CPUNativeQuantisedTileConfig.h"
 #include "kernels/cpu/gemm/CPUProjectionQ8Publication.h"
 #include "kernels/cpu/gemm/CPUQ8ResidualCorrection.h"
 #include "kernels/cpu/gemm/FloatingPointGemmKernel.h"
@@ -1339,6 +1340,13 @@ namespace
             //      noipa contiguous 64-col hc_up, followed by fused ResidualRead + post_quant).
             bool fused_middle_done = false;
 #if defined(__AVX2__)
+            // The fused middle reproduces the x86 serial K-tile tree of a
+            // backend-native hc_down (nativeQuantisedUsesKPartitions of its
+            // serial tile configuration). AArch64 serial decode gives every
+            // backend-native matrix one increasing-K accumulator
+            // (CPUNativeNEONMoEChunk::partitions() == 1), so this K-partitioned
+            // program has no AArch64 instance: the general middle below runs
+            // the native AArch64 tiles with the serial-decode bytes.
             constexpr int kMaxFusedLowRank = 512;
             if (fuse_norm_q8 && isa >= ISALevel::AVX2 &&
                 up_.isTwoTermQ8Native() && up_params_.hc_residual_down &&
@@ -4927,6 +4935,10 @@ void lowerRetainedCPUFFN(ComputeGraph &graph,
 
         if (routed_deps_ok && gate_deps_ok && all_experts_local_native && gate_ok)
         {
+            // The fused one-row plan evaluates plain SwiGLU after the Qwen4Exp
+            // low-rank HC mixer; no model using that mixer declares an operand limit.
+            if (rp.swiglu_activation.clampsOperands())
+                throw std::invalid_argument("Retained CPU FFN megakernel implements no SwiGLU operand limit");
             routed_params = rp;
             gate_params = gp;
             terminal_name = gate_name;

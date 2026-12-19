@@ -3187,7 +3187,8 @@ void moe_grouped_swiglu_quantize_prefill_kernel(
     int8_t*      __restrict__ A_int8_out,        // [total_slots, intermediate] quantized SwiGLU output
     float*       __restrict__ scales_out,        // [total_slots, blocks_per_intermediate]
     int intermediate,
-    ROCmMoEGroupedRouteAdmission admission)
+    ROCmMoEGroupedRouteAdmission admission,
+    float swiglu_limit)
 {
     (void)admission;
     // 8 threads per K32 block (each thread owns 1x float4 = 4 elements -> 32 blocks/CTA, 4x less traffic).
@@ -3201,10 +3202,10 @@ void moe_grouped_swiglu_quantize_prefill_kernel(
     const size_t vidx = grouped_block * 8u + static_cast<size_t>(lane8);
     const float4 gv = reinterpret_cast<const float4*>(gate_data)[vidx];
     const float4 uv = reinterpret_cast<const float4*>(up_data)[vidx];
-    const float v0 = llaminar2::rocm::decode_equivalent::swigluValue(gv.x, uv.x);
-    const float v1 = llaminar2::rocm::decode_equivalent::swigluValue(gv.y, uv.y);
-    const float v2 = llaminar2::rocm::decode_equivalent::swigluValue(gv.z, uv.z);
-    const float v3 = llaminar2::rocm::decode_equivalent::swigluValue(gv.w, uv.w);
+    const float v0 = llaminar2::rocm::decode_equivalent::swigluValue(gv.x, uv.x, swiglu_limit);
+    const float v1 = llaminar2::rocm::decode_equivalent::swigluValue(gv.y, uv.y, swiglu_limit);
+    const float v2 = llaminar2::rocm::decode_equivalent::swigluValue(gv.z, uv.z, swiglu_limit);
+    const float v3 = llaminar2::rocm::decode_equivalent::swigluValue(gv.w, uv.w, swiglu_limit);
     float abs_val = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
     abs_val = fmaxf(abs_val, __shfl_xor(abs_val, 4, 8));
     abs_val = fmaxf(abs_val, __shfl_xor(abs_val, 2, 8));
@@ -5824,7 +5825,7 @@ bool rocmMoE_grouped_prefill_pipeline(
     llaminar2::rocm::MoEGroupedPrefillSubmission *submitted,
     llaminar2::rocm::MoEGroupedSourceTuple singleton_sources,
     const llaminar2::MoEPrefillGroupingProvenance::DirectoryBorrow *grouping_directory,
-    llaminar2::rocm::MoEGroupedSourceTuple routed_sources)
+    llaminar2::rocm::MoEGroupedSourceTuple routed_sources, float swiglu_limit)
 {
     if (submitted) *submitted = {};
     if (completed_observation) *completed_observation = {};
@@ -6356,7 +6357,7 @@ bool rocmMoE_grouped_prefill_pipeline(
                 quant_grid, quant_block, 0, hip_stream,
                 d_scratch_gate, d_scratch_up,
                 d_scratch_swiglu_int8, d_scratch_swiglu_scales,
-                intermediate, admission);
+                intermediate, admission, swiglu_limit);
         }
     }
 

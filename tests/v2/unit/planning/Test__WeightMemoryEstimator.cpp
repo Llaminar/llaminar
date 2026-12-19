@@ -5,6 +5,7 @@
 #include "kernels/cpu/gemm/CPUWeightPreparationMemory.h"
 #include "memory/CPUStorageRoot.h"
 #include "planning/ModelMemoryProfile.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
 #include "loaders/WeightSlicer.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "backends/DeviceId.h"
@@ -781,6 +782,43 @@ TEST(Test__WeightMemoryEstimator, SingleDevice_NativeBytes)
     // Should include all tensors (both layers + embedding + lm_head + norms)
     EXPECT_EQ(est.native_bytes, profile.total_native_bytes);
     EXPECT_GT(est.device_bytes, 0u);
+}
+
+/** @test Full replicated router hash tables keep their original integer extent on each card. */
+TEST(Test__WeightMemoryEstimator, DeepSeekV4RouterHashUsesExactOriginalI32Bytes)
+{
+    ModelMemoryProfile profile;
+    profile.architecture = "deepseek4";
+    profile.n_layers = 43;
+    profile.d_model = 4096;
+    profile.d_ff = 2048;
+    profile.n_heads = 64;
+    profile.n_kv_heads = 1;
+    profile.head_dim = 512;
+    profile.vocab_size = 129280;
+    profile.expert_count = 256;
+    profile.expert_used_count = 6;
+    profile.deepseek_v4 = DeepSeekV4MemoryGeometry{
+        43, 4096, 4, 64, 512, 1024, 8, 1024, 128, 64, 128, 512, 256, 6, 21, 20, 64};
+    constexpr size_t table_bytes = 129280u * 6u * sizeof(std::int32_t);
+    for (int layer = 0; layer < 3; ++layer)
+        profile.tensors.push_back({.name = "blk." + std::to_string(layer) + ".ffn_gate_tid2eid.weight",
+            .native_bytes = table_bytes, .quant_type = "I32", .elements = 129280u * 6u, .K = 6, .layer_index = layer});
+    const auto tp = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, 2)
+        .bindParticipants({DeviceId::cuda(0), DeviceId::cuda(1)}, profile.d_ff, profile.vocab_size);
+    for (const auto &a : tp.assignments())
+    {
+        const auto estimate = [&](int first, int last) {
+            return WeightMemoryEstimator::estimate(profile, a.device, a.local_rank, 2, first, last, {}, a);
+        };
+        const auto one = estimate(0, 0);
+        EXPECT_EQ(one.native_bytes, table_bytes);
+        EXPECT_EQ(one.device_bytes, table_bytes);
+        EXPECT_EQ(estimate(0, 2).device_bytes, 3 * table_bytes);
+        EXPECT_EQ(estimate(3, 42).device_bytes, 0u);
+    }
+    profile.tensors.front().quant_type = "BF16";
+    EXPECT_THROW((void)WeightMemoryEstimator::estimate(profile, DeviceId::cuda(0)), std::invalid_argument);
 }
 
 TEST(Test__WeightMemoryEstimator, SingleDevice_CUDAPackedBytesGTNative)

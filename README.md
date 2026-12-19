@@ -42,6 +42,7 @@ Llaminar is focused on and certified for the following flagship GGUF model famil
 
 * **Qwen 3.8 Flash Next (QFN, MoE)** — persistent cooperative prefill and decode megakernels, NativeQuantised support across the full quant spectrum (`UD-IQ1_M` through `Q8_0`), Q8_1 Hadamard KV cache, shared MTP speculative decoding (`--mtp-model`), and multi-GPU TP / ExpertOverlay placement.
 * **Qwen 3.8 27B (Dense)** — persistent megakernels, dynamic MTP speculative decoding, vocabulary-sharded LM head, and single-GPU, TP, PP, and mixed-vendor CUDA + ROCm serving.
+* **DeepSeek-V4-Flash and Flash-Vision-Exp (MoE)** — CPU and CUDA, single request, image prompts and authored dense TP; see `docs/v2/projects/2026-12/DEEPSEEK_V4.md` for supported placements.
 
 Earlier GGUF families (Qwen 3.5 / 3.6 dense and MoE, Qwen 3 dense, and Qwen 2.5 dense) remain supported for backward compatibility.
 
@@ -236,6 +237,7 @@ You can add these options to the command when you need them:
 | Require multi-token prediction (MTP) | Add `--mtp`; the GGUF must include complete MTP weights |
 | Disable MTP on a GGUF with MTP weights | Add `--no-mtp` |
 | Connect from another machine | Change to `--host 0.0.0.0` and use the server's IP address |
+| Accept images (vision checkpoints) | Add `--mmproj <projector GGUF>`; send OpenAI `image_url` parts with `data:` URLs. Single-shot chat (`--chat-single`) attaches files with `--image <file>` (repeatable) |
 
 QFN can explicitly partition its original native table by head with
 `--ngram-storage vram --ngram-distribution fixed-head-sharded`. This requires
@@ -549,7 +551,8 @@ Before running a recipe, download its named GGUF into `MODEL_DIR` and select
 the matching NVIDIA, AMD, mixed-GPU, or CPU-only `DEVICE_ARGS` setup. Model
 activations remain FP32. Native GPU TP sums default to FP16 transport for dense
 and MoE models, including decode rows. Use `--tp-allreduce-precision fp32` for
-an explicit FP32 policy.
+an explicit FP32 policy. DeepSeek-V4 declares FP32 TP sums itself and rejects
+any other explicit precision.
 
 The commands ask auto to use a particular device count and strategy. The
 planner still chooses the individual devices, how layers or experts are
@@ -1215,6 +1218,18 @@ validate the creator's original file identity and exact extent before mapping.
 These creators reject an unowned external MPI launch; use the wrapper above.
 Native communication-library file lifetimes remain part of their separately
 qualified SDK closure.
+
+The default exact process identity policy is `pidfd`. On Linux systems with
+proc task-directory descriptor signalling but without `pidfd_open`, explicitly
+set `LLAMINAR_MPI_PROCESS_IDENTITY=proc-directory` on the owned launcher or
+frontend. This policy requires procfs for the current PID namespace and a
+kernel that accepts **readable task-directory descriptors** in `pidfd_send_signal`.
+The original proxy and guardian are observed through retained task descriptors,
+including zombie detection independent of inherited control sockets. Only a
+child authenticated by the sole, wait-owning subreaper can acquire a signalling
+descriptor; signals never use bare PIDs. Both policies use the same native MPI
+root publication and `waitpid` retirement proof. The explicit policy does not
+admit a bare external MPI launch or switch policies on a failed check.
 
 The guardian also handles abrupt application or launcher exits. If the guardian
 itself is killed, it cannot certify retirement, so its original private roots
@@ -1889,8 +1904,34 @@ activation/workspace VRAM; larger chunks may improve prefill throughput.
 The option replaces the startup `LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES` list with
 the canonical buckets up to that size, including the exact requested endpoint.
 Without the option, an explicit environment bucket list remains authoritative.
+
 ExpertOverlay's separate `--moe-overlay-prefill-segment-rows` limit may further
 bound its chunk size; raise both limits to request larger overlay segments.
+
+**DeepSeek-V4 Hopper diagnostics (experimental, accuracy limits exceeded).**
+Leave these process-start switches unset for the default arithmetic, which is
+required for any topology with a CPU participant:
+
+```sh
+export LLAMINAR_DSV4_FP8_INDEXER=1
+export LLAMINAR_DSV4_DIAGNOSTIC_SHARED_FP8=1
+export LLAMINAR_DSV4_DIAGNOSTIC_ROUTED_PREFILL=grouped-bf16   # default exact-q8
+export LLAMINAR_DSV4_DIAGNOSTIC_HC_MIXER_BF16=1
+```
+
+Run them with `--prefill-max-bucket-size 4096 --moe-overlay-prefill-segment-rows 4096`.
+The mixer requires grouped BF16 and shared FP8; shared FP8 also changes decode.
+`LLAMINAR_DSV4_PREFILL_R4_K64=1` additionally selects K64 sparse attention on a
+fixed 4,096-row geometry (`LLAMINAR_PREFILL_GRAPH_BUCKET_SIZES=4096` and the
+segment option, without the max-bucket option). Arithmetic choices participate
+in graph and prefix identity.
+
+On two H100 NVL with TP2, cold uncached 32K prefill took 4.372 s (median of
+five) with the four switches and about 7.2 s with the default arithmetic; the
+2.033 s target is vLLM's time on the same cards. The four-switch profile fails
+2 of 47 paired TP2 accuracy checks, so it is a diagnostic, not a certified
+mode. Details: `docs/v2/projects/2026-12/DEEPSEEK_V4_PREFILL.md` and
+`DEEPSEEK_V4_ACCURACY.md`.
 
 Production GPU inference uses retained captured graphs, including compatible
 NCCL/RCCL collectives. Request reset publishes new execution state without

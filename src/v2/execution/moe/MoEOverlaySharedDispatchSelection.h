@@ -68,12 +68,105 @@ namespace llaminar2 {
         Unneeded,
         Needed
     };
+    /** @brief Original token/slot geometry shared by exact GPU-lane and hosted row selection. */
+    struct MoEOverlayOriginalDispatchRouteRows
+    {
+        const float *experts = nullptr;
+        const float *weights = nullptr;
+        const std::int32_t *live_rows = nullptr;
+        std::int32_t capacity = 0;
+        std::int32_t top_k = 0;
+        std::uint32_t expert_count = 0;
+        std::int32_t model_layer = -1;
+    };
+
+    /**
+     * @brief Authenticate a live token's original routes and evaluate its consumers in slot order.
+     * @tparam Choose Decisions authored by the original consumer group, independent of packet storage.
+     * @param rows The exact router outputs and native row authority.
+     * @param routes Exact request-acquired participant/cohort bank.
+     * @param epoch Epoch of the same selected bank.
+     * @param row Original token coordinate; inactive suffixes are never read.
+     * @param choose Validate and classify each valid non-neutral route.
+     * @return Whether at least one original consumer needs this token, or any contract failed.
+     */
+    template<typename Choose>
+    LLAMINAR_SHARED_ROW_HD inline MoEOverlaySharedRowDecision
+    selectMoEOverlayOriginalDispatchRow(const MoEOverlayOriginalDispatchRouteRows &rows,
+        const std::int32_t *routes, std::uint64_t epoch, std::int32_t row, Choose choose) noexcept
+    {
+        if (!routes || !rows.experts || !rows.weights || row < 0 || !epoch || rows.capacity <= 0 ||
+            rows.top_k <= 0 || !rows.expert_count || rows.model_layer < 0)
+            return MoEOverlaySharedRowDecision::Invalid;
+        const auto active = rows.live_rows ? *rows.live_rows : rows.capacity;
+        if (active < 0 || active > rows.capacity) return MoEOverlaySharedRowDecision::Invalid;
+        if (row >= active) return MoEOverlaySharedRowDecision::Unneeded;
+        bool needed = false;
+        for (int slot = 0; slot < rows.top_k; ++slot)
+        {
+            const auto coordinate = static_cast<std::size_t>(row) * rows.top_k + slot;
+            const float value = rows.experts[coordinate], weight = rows.weights[coordinate];
+            if (!(value >= 0.0f && value < rows.expert_count) ||
+                !(weight >= -0x1.fffffep+127F && weight <= 0x1.fffffep+127F))
+                return MoEOverlaySharedRowDecision::Invalid;
+            const auto expert = static_cast<std::int32_t>(value);
+            if (static_cast<float>(expert) != value) return MoEOverlaySharedRowDecision::Invalid;
+            const auto target = routes[expert];
+            if (MoEOverlayRouteTarget::fromWord(target).isCohort() && moeOverlayJointRouteWeightIsZero(weight))
+                continue;
+            const auto selection = choose(expert, target);
+            if (selection == MoEOverlaySharedRowDecision::Invalid) return selection;
+            needed = needed || selection == MoEOverlaySharedRowDecision::Needed;
+        }
+        return needed ? MoEOverlaySharedRowDecision::Needed : MoEOverlaySharedRowDecision::Unneeded;
+    }
+
+    /**
+     * @brief Decide whether the original CPU receiver union needs one token, without duplicate rows.
+     * @param rows The exact routed source operands of this ticket.
+     * @param acquired_routes Original placement authority selected by the request epoch.
+     * @param epoch That exact nonzero acquired epoch.
+     * @param row Original token coordinate.
+     * @param consumers Cold authenticated CPU consumer membership (not a second owner table).
+     * @param count Number of admitted CPU consumers in the original group.
+     * @return One needed row for the union, even if several original CPU consumers need it.
+     */
+    LLAMINAR_SHARED_ROW_HD inline MoEOverlaySharedRowDecision
+    selectMoEOverlayHostedDispatchRow(const MoEOverlayOriginalDispatchRouteRows &rows,
+        const std::int32_t *acquired_routes, std::uint64_t epoch, std::int32_t row,
+        const MoEOverlaySharedDispatchTarget *consumers, std::uint32_t count) noexcept
+    {
+        if (!consumers || !count) return MoEOverlaySharedRowDecision::Invalid;
+        return selectMoEOverlayOriginalDispatchRow(rows, acquired_routes, epoch, row,
+            [&](std::int32_t expert, std::int32_t word) {
+                if (MoEOverlayRouteTarget::fromWord(word).isAbsent()) return MoEOverlaySharedRowDecision::Invalid;
+                bool needed = false;
+                for (std::uint32_t i = 0; i < count; ++i)
+                {
+                    const auto &member = consumers[i];
+                    std::int32_t target = -1;
+                    if (member.participant < 0 || !member.membership.validFor(rows.expert_count, member.participant, rows.model_layer) ||
+                        !member.membership.resolve(expert, word, &target))
+                        return MoEOverlaySharedRowDecision::Invalid;
+                    needed = needed || target == member.participant;
+                }
+                return needed ? MoEOverlaySharedRowDecision::Needed : MoEOverlaySharedRowDecision::Unneeded;
+            });
+    }
+
     /**
      * @brief Resolve one original row against every original consumer, without mutation.
      * @param launch Immutable source operand and original group descriptor.
      * @param routes Acquired original placement bank, not an independent owner table.
      * @param epoch SAME acquired placement epoch; the outer grant validates selector/generation.
      * @param row Original physical row owned by one copy CTA.
+     * Keep the GPU route loop on the launch operands directly: a callback over a
+     * materialized row view increases live registers in inlined verifier callers.
+     * Slot validation matches selectMoEOverlayOriginalDispatchRow. The launch
+     * geometry (physical_rows, top_k, expert_count, model layer) is not
+     * rechecked per row: MoEOverlayActivationDispatchPackLaunch::valid()
+     * admits it, and every reread stays live in the inlined gfx906 verifier,
+     * which then spills at its two-wave register cap.
      * @return Needed exactly once if any consumer selects an original route slot.
      */
     LLAMINAR_SHARED_ROW_HD inline MoEOverlaySharedRowDecision

@@ -277,6 +277,9 @@ namespace llaminar2
             std::shared_ptr<const std::vector<qwen4exp::QwenSparseAttentionParticipantProgram>>
                 attention_participants;
 
+            /// Retained source-qualified dense assignment shared by BOM and prepared weight construction.
+            std::shared_ptr<const TensorParallelConfig> retained_local_tp_assignment;
+
             /// Maximum sequence length
             size_t max_seq_len = 4096;
 
@@ -296,6 +299,7 @@ namespace llaminar2
 
             /// Activation precision for intermediate buffers
             ActivationPrecision activation_precision = ActivationPrecision::FP32;
+            deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
             /// Preserve the selected attention implementation across TP composition.
             FusedAttentionBackend fused_attention_backend = FusedAttentionBackend::JIT;
@@ -1064,6 +1068,9 @@ namespace llaminar2
          */
         bool initializePromptRepetitionHistory(
             std::span<const int32_t> unique_tokens, int request_index = 0) override;
+
+        /** @brief Stage prompt-embedding rows on every participant (each owns its bank). */
+        bool stagePromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows) override;
 
         bool configureMTPRequestPenaltyPolicy(
             const MTPRequestPenaltyPolicy &policy) override;

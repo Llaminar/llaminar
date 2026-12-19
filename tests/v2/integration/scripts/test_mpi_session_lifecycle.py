@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import array
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import select
 import pty
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -268,6 +270,12 @@ class Replay:
             for pid in (item["pid"], item.get("descendant"), *item.get("native_children", [])):
                 if pid is None:
                     continue
+                if os.environ.get("LLAMINAR_MPI_PROCESS_IDENTITY") == "proc-directory":
+                    # No PID pathname signalling. Any extant entry (including
+                    # a zombie or a reused PID) conservatively fails cleanup.
+                    if Path(f"/proc/{pid}/stat").exists():
+                        raise AssertionError(f"{directory.name}: process {pid} survived cleanup")
+                    continue
                 try:
                     descriptor = os.pidfd_open(pid)
                 except ProcessLookupError:
@@ -322,6 +330,34 @@ class Replay:
         self.finish(process, directory, 0, [observation])
         self.terminal()
         self.retirement()
+
+    def inherited_control(self) -> None:
+        """Keep the real proxy endpoint open and leave the killed proxy unreaped."""
+        report = self.root / "retained-control.json"
+        receiver_path = self.root / "retain.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(str(receiver_path))
+            receiver.settimeout(10)
+            process, directory = self.start("retained-control",
+                [sys.executable, __file__, "--child", "wait", str(report), str(self.outside)],
+                environment={"LD_PRELOAD": str(self.args.retain_proxy_socket),
+                             "LLAMINAR_TEST_RETAIN_PROXY_SOCKET": str(receiver_path)})
+            handles = array.array("i")
+            data, messages, flags, _ = receiver.recvmsg(1, socket.CMSG_SPACE(handles.itemsize), socket.MSG_CMSG_CLOEXEC)
+            for level, kind, value in messages:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    handles.frombytes(value)
+            try:
+                if data != b"P" or flags & socket.MSG_CTRUNC or len(handles) != 1:
+                    raise AssertionError("did not receive the real proxy endpoint")
+                state = _wait(lambda: _read(report), "retained endpoint child ready")
+                process.kill()
+                _wait(lambda: all(not Path(state[k]).exists() for k in ("temporary", "shared")),
+                      "exact parent death while its socket remains open")
+                self.finish(process, directory, -signal.SIGKILL, [state])
+            finally:
+                for descriptor in handles:
+                    os.close(descriptor)
 
     def retirement(self) -> None:
         """Keep the first failed-root diagnostic after an earlier root retired."""
@@ -650,13 +686,19 @@ def main() -> None:
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--singleton", type=Path)
     parser.add_argument("--mpirun", type=Path, required=True)
-    parser.add_argument("--case", choices=("launcher", "mpi", "native_options", "stubborn", "ctest_timeout", "singleton", "identity", "retirement", "root_retirement", "root_unlink", "root_identity", "all"), default="all")
+    parser.add_argument("--retain-proxy-socket", type=Path)
+    parser.add_argument("--case", choices=("launcher", "mpi", "native_options", "stubborn", "ctest_timeout", "singleton", "identity", "inherited_control", "retirement", "root_retirement", "root_unlink", "root_identity", "all"), default="all")
     parser.add_argument("--root-side", choices=("both", "shared", "temporary"), default="both")
     parser.add_argument("--repeat", type=int, choices=range(1, 21), default=1)
     args = parser.parse_args()
     if args.case in {"singleton", "identity", "all"} and args.singleton is None:
         parser.error("Actual frontend ownership cases require --singleton")
-    root = Path(tempfile.mkdtemp(prefix="llaminar-mpi-replay-"))
+    if args.case == "inherited_control" and args.retain_proxy_socket is None:
+        parser.error("Inherited endpoint proof requires --retain-proxy-socket")
+    # The CTest owner may supply a deeply nested TMPDIR. Replay owns a
+    # separate private test directory; keep nested native Unix socket names
+    # within the kernel pathname bound even in an out-of-tree preflight.
+    root = Path(tempfile.mkdtemp(prefix="llaminar-mpi-replay-", dir="/tmp"))
     replay = Replay(args, root)
     passed = False
     failures = []

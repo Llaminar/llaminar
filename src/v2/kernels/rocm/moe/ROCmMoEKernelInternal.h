@@ -1091,10 +1091,13 @@ extern "C"
         const int *device_effective_seq_len,
         int device_idx, void *stream);
 
+    bool hipMoE_clamp_swiglu_operands(float *gate, float *up, int count,
+                                    int device_idx, void *stream, float limit);
+
     bool hipMoE_swiglu(
         float *gate, const float *up,
         int count,
-        int device_idx, void *stream);
+        int device_idx, void *stream, float swiglu_limit);
 
     bool hipMoE_weighted_add(
         float *output, const float *input,
@@ -1328,7 +1331,7 @@ extern "C"
         int K,
         uint8_t codebook_id,
         int device_idx,
-        void *stream);
+        void *stream, float swiglu_limit);
 
     bool rocmMoE_grouped_swiglu_down_native_quantised_decode_table(
         const float *const *d_gate_ptrs,
@@ -1350,7 +1353,7 @@ extern "C"
         uint32_t policy_codebook_mask,
         int device_idx,
         void *stream,
-        const llaminar2::NativeDownCompletionView* completion=nullptr);
+        const llaminar2::NativeDownCompletionView* completion, float swiglu_limit);
 
     bool rocmMoE_grouped_swiglu_down_floating_decode_table(
         const float *const *d_gate_ptrs,
@@ -1366,7 +1369,7 @@ extern "C"
         int num_experts,
         llaminar2::DeviceMoEWeightFormat format,
         int device_idx,
-        void *stream);
+        void *stream, float swiglu_limit);
 
     bool rocmMoE_grouped_gate_up_native_quantised_decode_table(
         const float *d_hidden,
@@ -1390,7 +1393,7 @@ extern "C"
         uint32_t policy_codebook_mask,
         int device_idx,
         void *stream,
-        const llaminar2::NativeTileCompletionView* completion=nullptr);
+        const llaminar2::NativeTileCompletionView* completion, float swiglu_limit);
 
     bool rocmMoE_grouped_gate_up_floating_decode_table(
         const float *d_hidden,
@@ -1444,7 +1447,7 @@ extern "C"
         uint8_t codebook_id,
         uint32_t policy_codebook_mask,
         int device_idx,
-        void *stream);
+        void *stream, float swiglu_limit);
 
 
 

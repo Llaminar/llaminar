@@ -419,8 +419,10 @@ namespace llaminar2::cpu::native_quantised::test
                 auto *native = dynamic_cast<CPUNativeQuantisedGemmKernel *>(engine.get());
                 ASSERT_NE(native, nullptr);
                 const auto &packed = native->packedWeights();
+                // Exact-node roots are guarded base-page mappings (CPUStorageRoot):
+                // THP is disabled before first touch so placement is certifiable.
                 EXPECT_EQ(packed.native_interleaved.storageKind(),
-                          AlignedVector<uint8_t>::StorageKind::AnonymousPageMapping);
+                          AlignedVector<uint8_t>::StorageKind::ExactNodePageMapping);
                 expectIdenticalBytes(reference.native_interleaved, packed.native_interleaved,
                                      "NUMA preparation changed native bytes");
                 expectFinalPlacement(packed.native_interleaved.data(),

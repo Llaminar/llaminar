@@ -8,6 +8,7 @@
  * available.
  */
 
+#include <string>
 #include "PrefillBucketUtils.h"
 
 #include "utils/PrefillGraphBucketDefaults.h"
@@ -487,9 +488,26 @@ namespace llaminar2
         while (local_offset < policy.real_token_count)
         {
             const int remaining = policy.real_token_count - local_offset;
-            const int real_count = exact
+            int real_count = exact
                 ? *std::prev(std::upper_bound(buckets.begin(), buckets.end(), remaining))
                 : std::min(remaining, chunk_target);
+            // A chunk may not end inside an atomic span (e.g. a bidirectional
+            // image block): end before it instead, so the next chunk holds it.
+            const int chunk_begin = policy.real_token_start + local_offset;
+            for (const auto &[span_begin, span_end] : policy.atomic_spans)
+            {
+                const int chunk_end = chunk_begin + real_count;
+                if (span_begin >= chunk_end || span_end <= chunk_end) continue;
+                if (span_begin <= chunk_begin)
+                {
+                    schedule.error = "atomic prefill span [" + std::to_string(span_begin) + ", " +
+                                     std::to_string(span_end) + ") exceeds the largest prefill chunk of " +
+                                     std::to_string(chunk_target) + " rows";
+                    schedule.chunks.clear();
+                    return schedule;
+                }
+                real_count = span_begin - chunk_begin;
+            }
             /*
              * An explicit chunk interval is also a fixed physical graph
              * contract.  In particular, its final short tail must replay the
@@ -536,6 +554,25 @@ namespace llaminar2
 
         schedule.ok = true;
         return schedule;
+    }
+
+    std::optional<std::string> devicePrefillCursorScheduleMismatch(
+        const PrefillChunkSchedule &schedule,
+        const PrefillChunkSchedulerPolicy &policy)
+    {
+        const long long end = static_cast<long long>(policy.real_token_start) + policy.real_token_count;
+        for (const auto &chunk : schedule.chunks)
+        {
+            const long long remaining = end - chunk.token_offset;
+            const long long device_rows = std::min<long long>(chunk.bucket_seq_len, remaining);
+            if (device_rows != chunk.real_count)
+                return "prefill chunk " + std::to_string(chunk.chunk_index) + " plans " +
+                       std::to_string(chunk.real_count) + " live rows at position " +
+                       std::to_string(chunk.token_offset) + " but the device chunk cursor would take " +
+                       std::to_string(device_rows) + " rows of its " + std::to_string(chunk.bucket_seq_len) +
+                       "-row bucket; an atomic span cannot be held whole by the device-resident prefill schedule";
+        }
+        return std::nullopt;
     }
 
     PrefillChunkMaintenanceDecision evaluatePrefillChunkMaintenance(

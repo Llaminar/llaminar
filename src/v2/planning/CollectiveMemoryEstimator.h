@@ -23,6 +23,9 @@
 
 namespace llaminar2
 {
+    /** @brief Transport modes installed by the graph that owns the participant. */
+    enum class LocalTPWireContract : std::uint8_t { IncludesFP16Conversion, NativeFP32Only };
+
     /** @brief Persistent allocations owned by one LocalTP participant. */
     struct LocalTPCollectiveMemoryBOM
     {
@@ -99,6 +102,7 @@ namespace llaminar2
          * @param max_seq_len Maximum context rows admitted by the runner.
          * @param hidden_size Model hidden width.
          * @param backend Concrete backend installed for this LocalTP group.
+         * @param wire Whether this graph owns FP16 conversion or only native FP32 transport.
          * @return Per-participant persistent collective BOM.
          * @throws std::invalid_argument for non-positive geometry.
          * @throws std::overflow_error when byte arithmetic exceeds size_t.
@@ -106,18 +110,19 @@ namespace llaminar2
         [[nodiscard]] static LocalTPCollectiveMemoryBOM localTP(
             int max_seq_len,
             int hidden_size,
-            CollectiveBackendType backend)
+            CollectiveBackendType backend,
+            LocalTPWireContract wire = LocalTPWireContract::IncludesFP16Conversion)
         {
             if (max_seq_len <= 0 || hidden_size <= 0)
             {
                 throw std::invalid_argument(
                     "LocalTP collective memory requires positive sequence and hidden geometry");
             }
+            const bool native = backend == CollectiveBackendType::NCCL || backend == CollectiveBackendType::RCCL;
             if (backend == CollectiveBackendType::AUTO)
-            {
-                throw std::invalid_argument(
-                    "LocalTP collective memory requires a resolved backend");
-            }
+                throw std::invalid_argument("LocalTP collective memory requires a resolved backend");
+            if (wire == LocalTPWireContract::NativeFP32Only && !native)
+                throw std::invalid_argument("FP32-only LocalTP requires a native GPU collective backend");
 
             const auto checkedMultiply = [](
                 std::size_t left,
@@ -146,22 +151,16 @@ namespace llaminar2
                     sizeof(float),
                     "LocalTP backend transport bytes overflow size_t"),
                 "LocalTP backend transport margin overflows size_t");
-            const std::size_t fp16_elements = withMargin(
-                elements,
-                "LocalTP FP16 scratch elements overflow size_t");
-            const bool owns_native_gpu_scratch =
-                backend == CollectiveBackendType::NCCL ||
-                backend == CollectiveBackendType::RCCL;
-            const std::size_t fp16_bytes = owns_native_gpu_scratch
-                                               ? fp16ScratchAllocationBytes(
-                                                     fp16_elements)
-                                               : 0u;
+            const std::size_t fp16_elements = wire == LocalTPWireContract::IncludesFP16Conversion
+                ? withMargin(elements, "LocalTP FP16 scratch elements overflow size_t") : 0u;
+            const std::size_t fp16_bytes = native && fp16_elements != 0u
+                ? fp16ScratchAllocationBytes(fp16_elements) : 0u;
             return {
                 .backend_payload_capacity_bytes = backend_bytes,
                 .fp16_scratch_elements = fp16_elements,
                 .fp16_scratch_bytes = fp16_bytes,
                 .graph_capture_boundary_bytes =
-                    owns_native_gpu_scratch ? nativePipelineBoundaryBytes(backend) : 0u,
+                    native ? nativePipelineBoundaryBytes(backend) : 0u,
             };
         }
     };

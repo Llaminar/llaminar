@@ -727,7 +727,7 @@ TEST(Test__NUMAAllocator, DedicatedMappingsSurviveAlternatingNodeChurn)
     }
 }
 
-TEST(Test__NUMAAllocator, HugePageAdvisedMappingsRetainExactFirstTouchNode)
+TEST(Test__NUMAAllocator, GuardedExactNodeRootsRetainFirstTouchNode)
 {
     NUMAAllocator &allocator = NUMAAllocator::instance();
     if (!allocator.isNUMAAvailable())
@@ -740,11 +740,11 @@ TEST(Test__NUMAAllocator, HugePageAdvisedMappingsRetainExactFirstTouchNode)
     for (int round = 0; round < rounds; ++round)
     {
         const int target_node = round % allocator.numNUMANodes();
-        auto storage =
-            AlignedVector<std::uint8_t>::pageMappedUninitialized(
-                mapping_bytes);
-        ASSERT_TRUE(allocator.prepareExternalReceiveRangeOnNode(
-            storage.data(), storage.size(), target_node));
+        // Use the same typed exact-node path as production staging and slot
+        // roots. Ordinary page mappings may be THP-backed and are not an
+        // exact-placement allocator on fragmented kernels.
+        auto storage = CPUStoragePlacement::onNode(target_node)
+                           .allocateUnadmitted<std::uint8_t>(mapping_bytes);
 
         for (size_t offset = 0; offset < storage.allocationBytes();
              offset += page_size)

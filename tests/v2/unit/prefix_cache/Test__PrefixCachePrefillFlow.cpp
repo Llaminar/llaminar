@@ -15,6 +15,7 @@
 
 #include "backends/GlobalDeviceAddress.h"
 #include "config/OrchestrationConfig.h"
+#include "execution/PromptEmbeddingRows.h"
 #include "execution/local_execution/engine/PrefillBucketUtils.h"
 #include "execution/local_execution/orchestrators/IInferenceRunner.h"
 #include "execution/mtp/MTPSpecStateContract.h"
@@ -185,6 +186,14 @@ namespace
                 EXPECT_GT(harvest_calls, 0);
             ++pipeline_epoch_reads;
             return pipeline_movement;
+        }
+
+        /** @brief Retain the suffix and the runner position at its publication. */
+        bool stagePromptEmbeddingRows(std::shared_ptr<const PromptEmbeddingRows> rows) override
+        {
+            staged_embedding_rows = std::move(rows);
+            staged_embedding_position = position;
+            return true;
         }
 
         PrefixLookupResult lookupPrefix(const std::vector<int32_t> &tokens) override
@@ -528,6 +537,8 @@ namespace
         std::vector<int> prepared_checkpoints;
         bool prepare_ok = true;
         int populate_calls = 0;
+        int staged_embedding_position = -1;
+        std::shared_ptr<const PromptEmbeddingRows> staged_embedding_rows;
         int harvest_calls = 0;
         std::vector<int> harvested_frontiers;
         std::vector<int> harvested_positions;
@@ -2026,6 +2037,45 @@ TEST(Test__PrefixCachePrefillFlow, FullHitWithoutTerminalLogitsRecomputesFinalBl
     EXPECT_THAT(mock_ptr->populated_tokens, ElementsAre(2));
     EXPECT_EQ(mock_ptr->forward_calls, 1);
     EXPECT_THAT(mock_ptr->last_forward_tokens, ElementsAre(3, 4));
+}
+
+/** @test Missing terminal logits must not restore a partial image archive. */
+TEST(Test__PrefixCachePrefillFlow, MultimodalTerminalBackoffRestoresWholeArchiveFrontier)
+{
+    auto mock = std::make_unique<PrefixFlowMockRunner>();
+    auto *observed = mock.get();
+    auto &hit = observed->lookup_result;
+    hit.supported = true;
+    hit.cache_enabled = true;
+    hit.block_size = 2;
+    hit.cached_tokens = 8;
+    hit.has_terminal_logits = false;
+    hit.blocks.resize(4);
+    for (int i = 0; i < 4; ++i)
+    {
+        hit.blocks[i].key.token_start = i * 2;
+        hit.blocks[i].key.token_count = 2;
+    }
+
+    auto rows = std::make_shared<PromptEmbeddingRows>();
+    rows->width = 1;
+    rows->rows = {1.0f, 2.0f};
+    rows->position_rows = {0, 0, 0, 0, 0, 1, 2, 0};
+    rows->atomic_spans = {{5, 7}};
+    auto runner = makeRunner(std::move(mock));
+    ASSERT_TRUE(runner->setNextPromptEmbeddingRows(rows)) << runner->lastError();
+    ASSERT_TRUE(runner->prefill({1, 2, 3, 4, 5, 6, 7, 8})) << runner->lastError();
+
+    // The usual one-block backoff is 6, inside [5,7). The archive
+    // owns a complete earlier boundary at 4, not a synthetic block at 5.
+    EXPECT_THAT(observed->populated_tokens, ElementsAre(4));
+    EXPECT_EQ(observed->staged_embedding_position, 4);
+    ASSERT_TRUE(observed->staged_embedding_rows);
+    EXPECT_EQ(observed->staged_embedding_rows->atomic_spans, rows->atomic_spans);
+    EXPECT_EQ(observed->staged_embedding_rows->position_rows, rows->position_rows);
+    EXPECT_EQ(observed->staged_embedding_rows->rows, rows->rows);
+    EXPECT_THAT(observed->last_forward_tokens, ElementsAre(5, 6, 7, 8));
+    EXPECT_EQ(runner->prefixStateProbe().prefix_request.matched_tokens, 4);
 }
 
 TEST(Test__PrefixCachePrefillFlow, AdvertisedTerminalRestoreFailureHardFails)

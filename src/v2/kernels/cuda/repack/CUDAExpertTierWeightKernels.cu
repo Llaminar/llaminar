@@ -571,7 +571,7 @@ namespace llaminar2
         // for mapped-host upload without adding service CTAs/SMs. Native repack
         // launches still use one unit per CTA and the exact same arithmetic.
         const auto blocks = run == MappedTransferServiceRun::CapturedInterval
-            ? 1u : static_cast<unsigned>(capacity < 4u ? capacity : 4u);
+            ? kMappedTransferCapturedServiceBlocks : static_cast<unsigned>(capacity < 4u ? capacity : 4u);
         mappedTransferServiceKernel<CUDAQueuedTransferPayload><<<blocks, 256u, 0u,
             reinterpret_cast<cudaStream_t>(stream)>>>(
                 commands, completions, cursors, capacity, maximum_bytes, wake, run);

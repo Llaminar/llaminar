@@ -1,0 +1,75 @@
+/**
+ * @file CUDADeepSeekV4PrefillOutputSplit.h
+ * @brief Immutable Hopper-only counted Wo program ABI (no private allocations).
+ */
+#pragma once
+
+#include "kernels/common/DeviceRowRange.h"
+#include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillOutputWorkspace.h"
+#include "kernels/deepseek4/DeepSeekV4FusedWoAOperandLayout.h"
+#include <cuda.h>
+#include <cstdint>
+
+namespace llaminar2::deepseek4::cuda::split_output
+{
+    /** @brief Two serial projections over the same exactly admitted split bank.
+     * Each role borrows its original FP32 values and native BF16 weights. */
+    struct Matrix
+    {
+        const float *input;
+        const std::uint16_t *weights;
+        float *output;
+        unsigned groups, columns, reduction;
+    };
+    struct Arguments
+    {
+        DeviceRowRange rows;
+        RawStoreArgs raw;
+        Matrix stripe, full;
+        std::uint16_t *planes;
+    };
+
+    /** @brief Complete local fused output operands from the exact original retained owners. */
+    struct FusedWoOutputCut
+    {
+        Arguments projection;
+        FusedWoAOperandLayout stripeLayout;
+        std::uint16_t *stripeActivation;
+    };
+
+    /** @brief Map encodings and operand addresses are sealed before recording.
+     * Passed by value in the captured node, never rebuilt against live rows. */
+    struct Maps
+    {
+        CUtensorMap a, b, pairedWeight;
+        bool pairedWeightBound; ///< N128 descriptor encoded before capture for an admitted fused projection.
+        bool mappedWeight; ///< Tight BF16 strides that cannot encode a TMA map use the same MMA via scalar staging.
+    };
+    struct Descriptors { Maps stripe, full; };
+
+    // One A tile and one B tile per arriving slot. Raw retirement uses
+    // this same bank before the ring is initialized.
+    constexpr unsigned kRingSlots = 2;
+    constexpr unsigned kDynamicShared = kRingSlots * kSplitOutputReduction *
+        (kSplitOutputRows + kSplitOutputColumns) * sizeof(std::uint16_t);
+    // Quote the raw bank plus one worst-case address correction, not a second ring.
+    inline constexpr unsigned kCountedWoSharedAlignment = 1024;
+    inline constexpr unsigned kCountedWoDynamicShared = kDynamicShared + kCountedWoSharedAlignment - 1;
+
+    [[nodiscard]] inline constexpr unsigned roundTiles(unsigned x, unsigned tile)
+    {
+        return x / tile + (x % tile != 0u);
+    }
+
+    /** @return Two 2D compact swizzled maps per role; the caller must first
+     * verify their workspace and weight ownership. Never called in capture. */
+    [[nodiscard]] Descriptors bindDescriptors(const Arguments &a);
+
+    /** @brief Bind Wo-a to the already-published fused attention plane;
+     * Wo-b still uses the original serial split bank after sparse retirement. */
+    [[nodiscard]] Descriptors bindFusedDescriptors(const Arguments &a, const std::uint16_t *stripeActivation);
+
+    /** @return Exact sm_90a entry with opt-in dynamic shared enabled. */
+    [[nodiscard]] const void *prepareEntry();
+}

@@ -28,6 +28,7 @@
 #include "backends/DeviceId.h"
 #include "KVHeadCoverage.h"
 #include "QueryHeadPartitionDeclaration.h"
+#include <cstdint>
 #include <vector>
 #include <optional>
 #include <stdexcept>
@@ -42,6 +43,22 @@ namespace llaminar2
 
 namespace llaminar2
 {
+
+    /**
+     * @brief How a dense TP participant receives request prompt-embedding (image) rows.
+     *
+     * Sealed once by rank admission from the explicit `--mmproj` request and
+     * carried, identical on every member, by the retained assignment that both
+     * the activation BOM and the graph consume. A vision-capable checkpoint
+     * alone never selects publication: text-only TP keeps no image roots.
+     */
+    enum class PromptEmbeddingPeerPublication : std::uint8_t
+    {
+        None,            ///< Text-only participant: no image bank, map or collective.
+        RootedBroadcast, ///< Rows produced once on participant 0 (the original continuation
+                         ///< GPU) and broadcast over the native TP communicator into every
+                         ///< member's admitted bank.
+    };
 
     /**
      * @brief Per-device assignment for tensor parallelism
@@ -76,6 +93,9 @@ namespace llaminar2
 
         // Rank in the device group (0, 1, 2, ...)
         int local_rank = 0;
+
+        /// Sealed request-image publication of this participant (uniform across the group).
+        PromptEmbeddingPeerPublication prompt_embedding_publication = PromptEmbeddingPeerPublication::None;
 
         /**
          * @param other Original device assignment used by a graph/admission identity.
@@ -169,6 +189,19 @@ namespace llaminar2
          * @return Same TP assignment with only its FFN intervals replaced.
          */
         [[nodiscard]] TensorParallelConfig withNativeSharedFFN(int columns, int group) const;
+        /**
+         * @brief Seal one request-image publication policy on every participant.
+         * @param publication Policy admitted for the complete roster.
+         * @return Same assignment with only the publication policy replaced.
+         * @throws std::invalid_argument For RootedBroadcast on fewer than two participants.
+         */
+        [[nodiscard]] TensorParallelConfig withPromptEmbeddingPublication(
+            PromptEmbeddingPeerPublication publication) const;
+        /**
+         * @return The group's uniform publication policy.
+         * @throws std::logic_error When members disagree (a stale or partial seal).
+         */
+        [[nodiscard]] PromptEmbeddingPeerPublication promptEmbeddingPublication() const;
         /**
          * @brief Select a shard by an unambiguous storage-device identity.
          * @param device Exact storage address space to find.

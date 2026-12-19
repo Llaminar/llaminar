@@ -103,8 +103,9 @@ namespace llaminar2
             if(moe_kernel_)(void)moe_kernel_->originalM1HiddenQ8BindingSignature();
             signature=(signature^0x4d31513800000001ULL)*kFNV1a64Prime;
         }
-        if (!signature) return 0;
+        if (!signature && !params_.swiglu_activation.clampsOperands()) return 0;
         const auto mix = [&](uint64_t value) { signature = (signature ^ value) * kFNV1a64Prime; };
+        mix(params_.swiglu_activation.captureWord());
         mix(params_.seq_len); mix(params_.d_model); mix(params_.intermediate);
         mix(params_.force_grouped_verifier_prefill_for_decode); mix(params_.force_decode_equivalent_verifier_prefill);
         mix(params_.disable_grouped_decode_shortcut);
@@ -231,10 +232,28 @@ namespace llaminar2
         return true;
     }
 
+    /** @brief The immutable FP8 triplet is consumed only by retained post lowering. */
+    SharedExpertFFNStage::ProjectionOwner SharedExpertFFNStage::projectionOwner() const
+    {
+        if (!params_.prepared_store) return ProjectionOwner::StageGemm;
+        const auto owner = [&](const auto &ref) {
+            return ref ? params_.prepared_store->sharedFP8Lifetime(*ref) : nullptr;
+        };
+        const auto gate = owner(params_.prepared_ref_gate);
+        const auto up = owner(params_.prepared_ref_up);
+        const auto down = owner(params_.prepared_ref_down);
+        if (!gate && !up && !down) return ProjectionOwner::StageGemm;
+        if (!params_.device_id.is_cuda() || !gate || gate != up || gate != down)
+            throw std::logic_error("Shared expert requires one CUDA FP8 post megakernel weight owner");
+        return ProjectionOwner::RetainedPostMegakernel;
+    }
+
     void SharedExpertFFNStage::ensureGemmEnginesCached() const
     {
         if (cached_gate_gemm_)
             return;
+        if (projectionOwner() == ProjectionOwner::RetainedPostMegakernel)
+            throw std::logic_error("Retained post megakernel owns the FP8 shared expert; standalone GEMM is invalid");
 
         if (!params_.prepared_store ||
             !params_.prepared_ref_gate.has_value() ||
@@ -599,6 +618,13 @@ namespace llaminar2
                 execution.publish(projection.output);
         }
 
+        if (params_.swiglu_activation.clampsOperands() &&
+            !ensureMoEKernel()->clampSwiGLUOperands(
+                scratch_gate_, scratch_up_, params_.seq_len * intermediate, params_.swiglu_activation.operandLimit()))
+        {
+            LOG_ERROR("[SharedExpertFFNStage] Shared SwiGLU operand clamp failed");
+            return false;
+        }
         if (!cached_down_gemm_->multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
                 scratch_gate_,
                 scratch_up_,
@@ -838,7 +864,8 @@ namespace llaminar2
                 bool fused_dual_executed = false;
                 if (!down_rocm->try_multiply_dual_q8_swiglu_down(
                         params_.input, gate_rocm, up_rocm, params_.output,
-                        seq_len, d_model, intermediate, getWorkspace(), fused_dual_executed))
+                        seq_len, d_model, intermediate, getWorkspace(), fused_dual_executed,
+                        params_.swiglu_activation.operandLimit()))
                 {
                     LOG_ERROR("[SharedExpertFFNStage] Fused ROCm dual Q8 SwiGLU/down path failed");
                     return false;
@@ -881,7 +908,7 @@ namespace llaminar2
                 *this,
                 scratch_gate_, scratch_up_, params_.output,
                 cached_down_gemm_, seq_len, d_model, intermediate,
-                getWorkspace()))
+                getWorkspace(), ensureMoEKernel(), params_.swiglu_activation.operandLimit()))
         {
             LOG_ERROR("[SharedExpertFFNStage] Shared SwiGLU/down projection failed");
             return false;
@@ -897,6 +924,9 @@ namespace llaminar2
             owned_moe_kernel_ = KernelFactory::createMoEKernel(params_.device_id);
             moe_kernel_ = owned_moe_kernel_.get();
         }
+        // Grouped shared-expert routes evaluate SwiGLU inside this kernel.
+        if (moe_kernel_)
+            moe_kernel_->setExpertSwiGLUActivationPolicy(params_.swiglu_activation);
         if (params_.device_id.is_gpu() && params_.required_router_q8_publication&&
             (shouldUseGroupedVerifierPrefillRoute()||params_.required_router_q8_publication->requiredOriginalM1Source()))
         {
@@ -1012,11 +1042,18 @@ namespace llaminar2
 
         if (!shouldUseGroupedDecodeRoute())
         {
+            /*
+             * The ordinary route issues gate/up through one fused two-projection
+             * submission. Its auxiliary streams/events are context-owned and must
+             * exist before capture; this stage provisions them itself rather than
+             * relying on an earlier FusedQKV/GDN stage of the same graph.
+             */
             if (params_.device_id.is_gpu() &&
                 !cached_gate_gemm_->prepareFusedProjectionGraphCapture(2))
             {
-                LOG_ERROR("[SharedExpertFFNStage] Failed to prepare fused projection "
-                          "resources before prefill graph capture");
+                LOG_ERROR("[SharedExpertFFNStage] Failed to provision fused gate/up "
+                          "projection resources before graph capture"
+                          << " device=" << params_.device_id.to_string());
                 return false;
             }
             return true;
@@ -1288,8 +1325,7 @@ namespace llaminar2
 
     WorkspaceRequirements SharedExpertFFNStage::getWorkspaceRequirements(int m, int n, int k) const
     {
-        auto *self = const_cast<SharedExpertFFNStage *>(this);
-        self->ensureGemmEnginesCached();
+        if (projectionOwner() == ProjectionOwner::StageGemm) ensureGemmEnginesCached();
 
         const int rows = std::max({1, m, params_.seq_len});
         const int d_model =
@@ -1381,7 +1417,7 @@ namespace llaminar2
     void SharedExpertFFNStage::bindWorkspace(DeviceWorkspaceManager *workspace)
     {
         const bool workspace_changed = bound_workspace_ != workspace;
-        ensureGemmEnginesCached();
+        if (projectionOwner() == ProjectionOwner::StageGemm) ensureGemmEnginesCached();
 
         if (auto *c = dynamic_cast<IWorkspaceConsumer *>(cached_gate_gemm_))
             c->bindWorkspace(workspace);

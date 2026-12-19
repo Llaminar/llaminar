@@ -20,6 +20,7 @@
 #include "execution/moe/ExpertPreparedMemoryGeometry.h"
 #include "execution/moe/MoEOverlayPreparedWeightSource.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
+#include "memory/NUMAAllocator.h"
 
 #include <gtest/gtest.h>
 #include "tensors/MXFP4Format.h"
@@ -1203,6 +1204,63 @@ namespace llaminar2
             EXPECT_EQ(reused->projections[0].engine.get(), old_gate_address)
                 << "Pool reuse must preserve the graph-stable kernel object";
             reused.reset();
+        }
+
+        TEST(CpuExpertSlotPool, BoundProjectionPlacementReplay)
+        {
+            auto &numa = NUMAAllocator::instance();
+            if (!numa.isNUMAAvailable())
+                GTEST_SKIP() << "Exact NUMA page observation required";
+            const auto page = NUMAAllocator::externalRangeAlignment();
+            const NativeQuantisedSourceIdentity source{
+                .codebook_id = native_quantised_formats::Q4_0.codebook_id,
+                .is_superblock = native_quantised_formats::Q4_0.is_superblock,
+                .present = true,
+            };
+            // Exercise the packed and both floating storage element widths.
+            for (auto specs : {cpuSlotProjectionSpecs(source),
+                               cpuFloatingSlotProjectionSpecs(TensorType::FP16),
+                               cpuFloatingSlotProjectionSpecs(TensorType::BF16),
+                               cpuFloatingSlotProjectionSpecs(TensorType::FP32)})
+            {
+                for (auto &spec : specs)
+                {
+                    spec.N = 1536;
+                    spec.K = 4096;
+                }
+                for (int node = 0; node < numa.numNUMANodes(); ++node)
+                {
+                    SCOPED_TRACE(node);
+                    auto pool = CpuExpertSlotPool::createForTest({
+                        .participant_id = 2,
+                        .layer_idx = 7,
+                        .capacity = 1,
+                        .projections = specs,
+                        .memory_placement = CpuExpertSlotPool::MemoryPlacement::boundNode(node),
+                        .perf_device = "cpu-bound-test",
+                    });
+                    EXPECT_EQ(pool->allocationBytes(), plannedCpuSlotAllocationBytes(specs));
+                    std::array<const std::uint8_t *, 3> backing{};
+                    for (std::uint64_t epoch : {1u, 2u})
+                    {
+                        auto lease = pool->acquire(11, epoch);
+                        ASSERT_TRUE(lease);
+                        ASSERT_EQ(lease->projections.size(), backing.size());
+                        for (std::size_t i = 0; i < backing.size(); ++i)
+                        {
+                            const auto bytes = lease->projections[i].destination_bytes;
+                            ASSERT_FALSE(bytes.empty());
+                            EXPECT_EQ(reinterpret_cast<std::uintptr_t>(bytes.data()) % page, 0u);
+                            if (epoch == 1) backing[i] = bytes.data();
+                            EXPECT_EQ(bytes.data(), backing[i]);
+                            for (std::size_t offset = 0; offset < bytes.size(); offset += page)
+                                ASSERT_EQ(numa.getNUMANodeForAddress(bytes.data() + offset), node)
+                                    << "projection=" << i << " offset=" << offset;
+                        }
+                    }
+                    EXPECT_EQ(pool->usedSlots(), 0u);
+                }
+            }
         }
 
         TEST(CpuExpertSlotPool, EveryCatalogedFormatBuildsStableTripletMetadata)

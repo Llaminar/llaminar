@@ -1052,7 +1052,7 @@ def preflight_optional_hardware_requirements(
         if "HardwareOptional" not in row.labels:
             if (context_cases or isa_labels or stage_labels or rank_labels or peer_labels or
                     row.labels & {"LocalHostDevices", "ROCmHostNativeAtomics",
-                                  "IndependentNUMAReporters", "NUMALocalOrdinal0"} or
+                                  "IndependentNUMAReporters", "NUMALocalOrdinal0", "LocalHostOrdinal0"} or
                     any(label.startswith(("CUDADevices", "ROCmDevices")) for label in row.labels)):
                 raise RuntimeError("optional ISA/stage labels require HardwareOptional: " + row.name)
             continue
@@ -1064,6 +1064,9 @@ def preflight_optional_hardware_requirements(
             raise RuntimeError("malformed optional native geometry: " + row.name)
         backends = row.labels & {"CUDA", "ROCm"}
         local_host = "LocalHostDevices" in row.labels
+        local_ordinal_zero = "LocalHostOrdinal0" in row.labels
+        if local_ordinal_zero and (not local_host or len(isa_labels) != 1 or row.mpi_ranks is not None):
+            raise RuntimeError("local ordinal-zero qualification needs a local non-MPI exact ISA: " + row.name)
         independent_reporters = "IndependentNUMAReporters" in row.labels
         if independent_reporters and (backends != {"CUDA", "ROCm"} or "DistinctNUMARanks" in row.labels):
             raise RuntimeError("independent reporters require both native families: " + row.name)
@@ -1073,7 +1076,7 @@ def preflight_optional_hardware_requirements(
         family_labels = sorted(label for label in row.labels
                                if label.startswith(("CUDADevices", "ROCmDevices")))
         if family_labels:
-            if (row.labels & {"ROCmHostNativeAtomics", "NUMALocalOrdinal0"} or context_cases or backends != {"CUDA", "ROCm"} or len(family_labels) != 2
+            if (row.labels & {"ROCmHostNativeAtomics", "NUMALocalOrdinal0", "LocalHostOrdinal0"} or context_cases or backends != {"CUDA", "ROCm"} or len(family_labels) != 2
                     or len(device_labels) != 1 or isa_labels or stage_labels or rank_labels or peer_labels
                     or any(re.fullmatch(r"(?:CUDA|ROCm)Devices[1-9][0-9]*", label) is None for label in family_labels)):
                 raise RuntimeError("ambiguous optional mixed-family geometry: " + row.name)
@@ -1102,7 +1105,7 @@ def preflight_optional_hardware_requirements(
         try:
             requirement = {"backend": next(iter(backends)).lower(), "degree": int(device_labels[0][7:]),
                 "locality": "local-host" if local_host else "two-distinct-numa-local-ranks" if distinct_ranks else "original-numa-local-rank"}
-            if "NUMALocalOrdinal0" in row.labels:
+            if "NUMALocalOrdinal0" in row.labels or local_ordinal_zero:
                 requirement["ordinal"] = 0
             if "ROCmHostNativeAtomics" in row.labels:
                 requirement["requires_host_native_atomics"] = True

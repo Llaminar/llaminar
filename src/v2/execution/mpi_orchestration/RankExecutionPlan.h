@@ -20,6 +20,7 @@
 
 #include "../../backends/GlobalDeviceAddress.h"
 #include "../../config/OrchestrationConfig.h"
+#include <memory>
 #include <optional>
 #include <vector>
 #include <string>
@@ -27,6 +28,7 @@
 
 namespace llaminar2
 {
+    namespace deepseek4 { class DSparkBlockPlan; }
 
     // =========================================================================
     // WeightShardInfo
@@ -297,6 +299,8 @@ namespace llaminar2
         /// downstream consumers (MDO::Config, InferenceRunnerConfig) never
         /// re-parse raw strings from OrchestrationConfig.
         RuntimeConfig runtime;
+        /** Fixed-block DSpark policy for this original rank, never projected as recurrent MTP. */
+        std::shared_ptr<const deepseek4::DSparkBlockPlan> dspark_block;
 
         // =====================================================================
         // Primary device for this rank

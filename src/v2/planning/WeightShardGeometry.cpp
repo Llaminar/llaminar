@@ -16,6 +16,8 @@
 #include "config/GDNHeadAssignment.h"
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "loaders/WeightIdentity.h"
+#include "models/deepseek4/DeepSeekV4TensorParallelGeometry.h"
+#include "tensors/NativeTensorExtent.h"
 #include "execution/moe/MoEExpertProjectionOwnership.h"
 #include <algorithm>
 #include <limits>
@@ -358,6 +360,33 @@ namespace llaminar2
         const auto &assignment = assignment_;
         const int shard_index = shard_index_, total_shards = total_shards_;
         const bool expert = isRoutedExpertRole(role);
+        // Unlike a proportional element estimate, these four exact source
+        // operands have model-authenticated N/K axes and indivisible native
+        // blocks. Use the same physical rectangle as the loader.
+        if (total_shards > 1)
+        {
+            using Dim = WeightDimensionType;
+            const auto dim = sharding_->getDimensionType(tensor.name);
+            if (isDeepSeekV4AttentionShardDimension(dim))
+            {
+                const auto type = tensorTypeFromName(tensor.quant_type);
+                if (!assignment || !profile.deepseek_v4 || !type || !tensor.K ||
+                    !tensor.elements || tensor.elements % tensor.K || resident_experts || expert ||
+                    profile.n_heads != static_cast<int>(profile.deepseek_v4->heads) || profile.n_kv_heads != 1)
+                    throw std::invalid_argument("DeepSeek-V4 TP BOM lacks original attention source or participant: " + tensor.name);
+                const bool vector = dim == Dim::DeepSeekV4SinkElements;
+                const auto rows = tensor.elements / tensor.K;
+                auto source = deepSeekV4AttentionNativeSource(*type,
+                    vector ? std::vector<std::size_t>{tensor.K} : std::vector<std::size_t>{tensor.K, rows});
+                const auto geometry = DeepSeekV4TensorParallelGeometry::partition(*profile.deepseek_v4, total_shards);
+                const auto window = geometry.weightWindow(dim, *assignment, source);
+                if ((vector && rows != 1) || nativeMatrixExtent(rows, tensor.K,
+                        source.native_group_elements, source.native_group_bytes) != tensor.native_bytes)
+                    throw std::invalid_argument("DeepSeek-V4 TP BOM native bytes disagree with the original codebook: " + tensor.name);
+                return {checkedProduct(window.rows, window.columns),
+                    vector ? std::nullopt : std::optional{WeightShardMatrix{window.rows, window.columns, 1}}, window};
+            }
+        }
         if (resident_experts && (!expert || profile.expert_count <= 0 ||
                 *resident_experts > static_cast<size_t>(profile.expert_count)))
             throw std::invalid_argument("Explicit expert residency does not match its parent tensor");

@@ -221,6 +221,13 @@ namespace llaminar2
             &packet, device_ordinal_, stream);
     }
 
+    bool CUDAMoEKernel::packMoEOverlayHostedDispatchTicket(const MoEKernelLaunchContext &launch,
+        const MoEOverlayHostedDispatchPackLaunch &ticket)
+    {
+        void *const stream = explicitMoELaunchStream(launch, "packMoEOverlayHostedDispatchTicket");
+        return stream && cudaMoEOverlayPackHostedDispatchTicket(&ticket, device_ordinal_, stream);
+    }
+
     bool CUDAMoEKernel::consumeMoEOverlayCanonicalRouteTicket(
         const MoEKernelLaunchContext &launch,
         const MoEOverlayCanonicalRouteTicketConsumeLaunch &ticket)
@@ -1764,10 +1771,9 @@ namespace llaminar2
             return false;
         }
 
-        const std::size_t required_entries =
-            cuda::moe::groupedImmaDirectoryEntries(
-                static_cast<std::size_t>(total_slots),
-                static_cast<std::size_t>(num_experts));
+        const auto storage = cuda::moe::GroupedImmaDirectoryStorage::forGeometry(
+            static_cast<std::size_t>(total_slots), static_cast<std::size_t>(num_experts));
+        const auto required_entries = storage.tileCapacity;
         if (d_prefill_imma_directory_ &&
             prefill_imma_directory_entries_cap_ >=
                 static_cast<int>(required_entries))
@@ -1779,7 +1785,7 @@ namespace llaminar2
         if (!bindWorkspaceBuffer(
                 &directory,
                 MoEWorkspaceBuffers::CUDA_PREFILL_WORK_DIRECTORY,
-                required_entries * sizeof(uint32_t),
+                storage.words() * sizeof(uint32_t),
                 "grouped IMMA work directory"))
         {
             d_prefill_imma_directory_ = nullptr;
@@ -1787,7 +1793,10 @@ namespace llaminar2
             return false;
         }
 
-        d_prefill_imma_directory_ = static_cast<uint32_t *>(directory);
+        // The standalone kernels own the original tile sequence, not the
+        // device-owned active count in the co-resident layout's first word.
+        d_prefill_imma_directory_ = static_cast<uint32_t *>(directory) +
+            cuda::moe::GroupedImmaDirectoryStorage::kTileOffset;
         prefill_imma_directory_entries_cap_ =
             static_cast<int>(required_entries);
         return true;

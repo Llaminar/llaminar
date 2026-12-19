@@ -15,6 +15,7 @@
 #include "app/AppContext.h"
 #include "config/OrchestrationConfig.h"
 #include "planning/AutomaticPlanningStartup.h"
+#include <functional>
 #include <iosfwd>
 #include <optional>
 #include <variant>
@@ -166,6 +167,20 @@ namespace llaminar2
                                        std::ostream &out);
 
         /**
+         * @brief Callback invoked after the runner is constructed and before
+         *        its own initialization (i.e. before graphics capture, model
+         *        admission and any serving-family materialization).
+         *
+         * This is the exact boundary where a diagnostic caller must declare
+         * graph-owned snapshot memory and select a snapshot filter: the
+         * OrchestrationRunner rejects both after initialization has begun.
+         * Only the evaluated KLD canary passes a callback; ordinary frontends
+         * leave it empty, so production behavior is unchanged.
+         */
+        using RunnerPreInitialize =
+            std::function<void(IOrchestrationRunner &)>;
+
+        /**
          * @brief Execute the runtime init phase
          *
          * On success, returns a fully-initialized AppContext with runner and tokenizer.
@@ -175,22 +190,24 @@ namespace llaminar2
          * @param config Request, replaced by published apply policy before rank admission.
          * @param argc Argument count (MPI_Init may modify)
          * @param argv Argument vector (MPI_Init may modify)
+         * @param pre_initialize Empty for production; otherwise runnable callback
+         *        declared before runner initialization (diagnostic use only).
          * @return Active context or typed terminal exit (errors already logged).
          */
-        RuntimeInitResult execute(OrchestrationConfig &config, int &argc, char **&argv);
+        RuntimeInitResult execute(OrchestrationConfig &config, int &argc, char **&argv,
+            RunnerPreInitialize pre_initialize = {});
 
         /**
-         * @brief Run the identical initializer inside an already-owned original process session.
+         * @brief Run the identical initializer with a pre-initialize diagnostic hook.
          * @param config Original parsed request, published as in execute().
          * @param argc Original argument count. @param argv Original argument vector.
          * @param original Live canonical process owner retained by the caller through context retirement.
-         * @return Same active/terminal result; returned AppContext does not own process finalization.
-         * @throws std::invalid_argument Before context access when original owns no MPI session.
-         * @note Caller declares original before all discovery/selected contexts. This is a borrow,
-         *       never a second MPI initialization or finalization authority.
+         * @param pre_initialize Callback run between runner construction and initialization.
+         * @return Same active/terminal result.
          */
         RuntimeInitResult executeInSession(OrchestrationConfig& config,int& argc,char**& argv,
-            const MPIProcessSession& original);
+            const MPIProcessSession& original,
+            RunnerPreInitialize pre_initialize = {});
 
     private:
         /**
@@ -200,7 +217,7 @@ namespace llaminar2
          * @return Same runtime result with the supplied finalizer ownership moved only on success.
          */
         RuntimeInitResult executeWithLifetime(OrchestrationConfig& config,int& argc,char**& argv,
-            MPIProcessSession session);
+            MPIProcessSession session, RunnerPreInitialize pre_initialize = {});
         AutomaticPlanningStartup::Prepare prepare_; ///< Shared evidence policy before discovery membership narrows.
     };
 

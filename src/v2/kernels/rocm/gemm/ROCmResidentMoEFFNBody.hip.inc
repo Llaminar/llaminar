@@ -126,7 +126,7 @@ __global__ __launch_bounds__(256,1) void rocmResidentMoEFFNKernel(const llaminar
                 const float g=residentMoEOrderedPartial(a.gate_partials,route,n,routes,F,residentMoEPartitions(gate,gate_policy,gate_execution));
                 const float u=residentMoEOrderedPartial(a.up_partials,route,n,routes,F,residentMoEPartitions(up,gate_policy,gate_execution));
                 if(shared){a.shared_gate_output[n]=g;a.shared_up_output[n]=u;}
-                value=llaminar2::rocm::decode_equivalent::swigluValue(g,u);
+                value=llaminar2::rocm::decode_equivalent::swigluValue(g,u,shared?a.shared_swiglu_limit:a.routed_swiglu_limit);
             }
             float maximum=fabsf(value);
             #pragma unroll

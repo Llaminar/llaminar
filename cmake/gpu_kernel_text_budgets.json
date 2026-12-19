@@ -175,6 +175,24 @@
         "reason": "Specialized sm_86 persistent TieredOverlay Continuation grouped-verifier HC+Router+InlineDispatch+Shared+MoE megakernel shards (measured sm_86 max 432.38 KB, 0 B private)."
       },
       {
+        "pattern": "CUDADeepSeekV4Kernels.cu",
+        "max_text_bytes": 917504,
+        "forbid_private_memory": true,
+        "reason": "DeepSeek-V4 persistent prefill post-attention, draft-post and attention-ingress megakernels; each entry carries the complete routed and shared codebook set (measured sm_90 max 847.50 KB, sm_80/86/89 max 748.88 KB, sm_120/121 max 818.50 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDADeepSeekV4PrefillIngressHopper.cu",
+        "max_text_bytes": 655360,
+        "forbid_private_memory": true,
+        "reason": "DeepSeek-V4 sm_90a counted attention-ingress megakernel (WGMMA Q/KV/indexer projections, norm, RoPE and KV publication in one resident launch; measured sm_90a max 576.50 KB, 0 B private)."
+      },
+      {
+        "pattern": "CUDADeepSeekV4PrefillIngressHopperGeneral.cu",
+        "max_text_bytes": 720896,
+        "forbid_private_memory": true,
+        "reason": "DeepSeek-V4 sm_90a counted attention-ingress megakernel, general-codebook entry covering every supported NativeQuantised projection encoding (measured sm_90a max 637.00 KB, 0 B private)."
+      },
+      {
         "pattern": "CUDAMappedGroupedVerifierHCFFNShardCompat.cu",
         "max_text_bytes": 1556480,
         "forbid_private_memory": true,

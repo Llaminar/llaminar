@@ -193,7 +193,7 @@ TEST(Qwen4ExpPrefixCapacity, DenseShiftedKVHasNoAuxiliaryOwner)
                 EXPECT_EQ(capacity.mtpKVBytes(),base.mtpKVBytes());
                 EXPECT_TRUE(capacity.includes_mtp_state);
                 EXPECT_FALSE(capacity.mtp_auxiliary.kind.has_value());
-                EXPECT_EQ(capacity.mtp_auxiliary.blockBytes(1),0u);
+                EXPECT_EQ(capacity.mtp_auxiliary.blockBytes(),0u);
                 EXPECT_EQ(capacity.mtp_auxiliary.endpointBytes(),0u);
                 EXPECT_EQ(capacity.modelAuxiliaryBytes(),expected);
                 EXPECT_EQ(capacity.totalBytes(),base.totalBytes()+expected);

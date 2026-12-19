@@ -1020,6 +1020,49 @@ TEST(ModelKLDQFNContract, DiscoveryArtifactOwnershipAndTerminalOutcome)
         EXPECT_EQ(complete,local&&peers);
     }
 }
+/** @test The DeepSeek-V4 observer must prove reset evidence for every history. */
+TEST(ModelKLDQFNContract, DeepSeekV4ResetEvidenceRequiresEveryHistory)
+{
+    const auto row = [](const std::string &id) {
+        return json{{"history_id", id}, {"row_id", id + ":prefill"}, {"phase", "prefill"},
+            {"decode_offset", nullptr}, {"consumed_tokens", 3}, {"input_token", nullptr},
+            {"vocabulary", 8}};
+    };
+    const auto evidence = [&] {
+        json cases = json::array();
+        json resets = json::array();
+        for (const std::string &id : {"a", "b"})
+        {
+            cases.push_back({{"history_id", id}, {"logits_file", id + ".f32"},
+                {"rows", json::array({row(id)})}});
+            resets.push_back({{"history_id", id}, {"logits_file", "reset/" + id + ".f32"},
+                {"rows", json::array({row(id)})}, {"byte_equal", true}});
+        }
+        return std::pair(cases, resets);
+    }();
+    const auto &cases = evidence.first;
+    const auto &resets = evidence.second;
+    // Complete per-history evidence is the only accepted shape.
+    EXPECT_NO_THROW(requireDeepSeekV4ResetEvidence(cases, resets));
+    // The legacy observer replayed only its first history; that evidence is incomplete.
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, json::array({resets[0]})),
+                 std::invalid_argument);
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, json()), std::invalid_argument);
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, json::array({resets[1], resets[0]})),
+                 std::invalid_argument);
+    auto changed_rows = resets;
+    changed_rows[0]["rows"][0]["consumed_tokens"] = 99;
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, changed_rows), std::invalid_argument);
+    auto not_equal = resets;
+    not_equal[0]["byte_equal"] = false;
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, not_equal), std::invalid_argument);
+    auto missing_flag = resets;
+    missing_flag[0].erase("byte_equal");
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, missing_flag), std::invalid_argument);
+    auto extra = resets;
+    extra.push_back(resets[0]);
+    EXPECT_THROW((void)requireDeepSeekV4ResetEvidence(cases, extra), std::invalid_argument);
+}
 
 /** @test Automatic GPU-only multi-rank pipeline intent admits heterogeneous GPU stages and rejects CPU/mixed overrides. */
 TEST(ModelKLDQFNContract, AutoGPUPipelineIntentAndSurfaceContract)

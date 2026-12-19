@@ -6,6 +6,7 @@
  * identity before backend subgrouping; no live count is read on the host.
  */
 
+#include "kernels/cuda/gemm/CUDAFloatingPointGemmWorkspaceContract.h"
 #include "LMHeadStage.h"
 #include "StageWeightBytesEstimate.h"
 #include "kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
@@ -1246,6 +1247,8 @@ namespace llaminar2
                     true});
             }
         }
+        if (params_.device_id.is_cuda() && logits)
+            cuda::floating_gemm_workspace::requireAdmittedProjectionOutput(logits->isMapped());
 
         // Always declare the 4-byte self-resetting completion counter on ROCm LMHead stages
         // so WorkspaceDeclaration preflight (which builds the MTP graph before live argmax

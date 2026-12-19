@@ -3,6 +3,11 @@
  * @brief DeviceGraphOrchestrator core lifecycle, rendezvous, trace logger, and initialization.
  */
 #include "DeviceGraphOrchestratorInternal.h"
+#include "memory/DeviceArgmaxArenaGeometry.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUGeneration.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAGeneration.h"
 
 namespace llaminar2
 {
@@ -998,6 +1003,8 @@ namespace llaminar2
               std::move(deps.reusable_execution_workspaces)),
           physical_memory_authority_(
               std::move(deps.physical_memory_authority)),
+          dspark_cpu_cold_(std::move(deps.dspark_cpu)),
+          dspark_cuda_cold_(std::move(deps.dspark_cuda)),
           memory_authority_mode_(memory_authority_mode)
     {
         if (!injected_model_ctx_)
@@ -1441,6 +1448,10 @@ namespace llaminar2
 
             for (auto &cache : layer_graph_cache_)
                 cache.invalidate();
+            // All ordinary prefill borrowers and paired program leaves retire
+            // before their original arena or physical source can disappear.
+            retireDSparkCPUProgram();
+            retireDSparkCUDAProgram();
 
             mtp_sidecar_depth0_cache_.invalidate();
             mtp_sidecar_depth0_device_token_cache_.invalidate();
@@ -2882,6 +2893,8 @@ namespace llaminar2
          * retry faults can overwhelm a ROCm secondary interrupt ring.
          */
 
+        if (dspark_cpu_cold_ && arena_)
+            throw std::logic_error("DeepSeek-V4 DSpark CPU cannot replace its original paired arena");
         if (pipeline_maintenance_admission_)
             throw std::logic_error("Arena replacement cannot retain an original pipeline maintenance admission family");
         // Reinitialization replaces the arena and therefore invalidates every
@@ -2947,6 +2960,28 @@ namespace llaminar2
             LOG_DEBUG("[DeviceGraphOrchestrator] Registered arena root: '" << entry.descriptor.name
                 << "' -> " << bufferIdName(entry.id) << " [" << arena_->getRows(entry.id)
                 << "x" << arena_->getCols(entry.id) << "]");
+        }
+        if (const auto &paired = dspark_cpu_cold_)
+        {
+            if (!physical_memory_authority_ || paired->participant() !=
+                PhysicalMemoryAllocatorIdentity{physical_memory_authority_->worldRank(), state_.device_id})
+                throw std::invalid_argument("DeepSeek-V4 DSpark CPU factory requires the original admitted rank and NUMA arena");
+            paired->arena().registerIn(*arena_);
+        }
+        if (const auto &paired = dspark_cuda_cold_)
+        {
+            if (!physical_memory_authority_ || paired->participant() !=
+                PhysicalMemoryAllocatorIdentity{physical_memory_authority_->worldRank(), state_.device_id})
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA factory requires the original admitted rank and device arena");
+            // Every paired root is a device-only accounted activation: the DSpark
+            // stages authenticate the PMA lease and reject host shadows.
+            for (const auto &entry : paired->activationEntries())
+            {
+                auto descriptor = entry.descriptor;
+                descriptor.storage = BufferDescriptor::StoragePolicy::DeviceOnly;
+                if (!arena_->registerBuffer(entry.id, descriptor))
+                    throw std::logic_error("DeepSeek-V4 DSpark CUDA arena registration failed: " + entry.descriptor.name);
+            }
         }
 
         // =====================================================================
@@ -3331,19 +3366,24 @@ namespace llaminar2
                 static_cast<size_t>(stochastic_draft_row_capacity_) *
                 kStochasticTopKPartialBlocks *
                 kStochasticTopKSmallKCap;
-            constexpr size_t kArgmaxPartialCapacity = 1024;
-            if (!arena_->registerBuffer(BufferId::ARGMAX_PARTIAL_VALS, 1, kArgmaxPartialCapacity,
-                                        "FP32", state_.device_id))
+            for (const auto [id, type] : {std::pair{BufferId::ARGMAX_PARTIAL_VALS, BufferTensorType::FP32},
+                                          std::pair{BufferId::ARGMAX_PARTIAL_IDXS, BufferTensorType::INT32}})
             {
-                LOG_ERROR("[DeviceGraphOrchestrator] Failed to register ARGMAX_PARTIAL_VALS buffer");
-                return false;
+                // The DeepSeek arena quote includes these device-written roots;
+                // preserve the existing declaration for other model arenas.
+                using Storage = BufferDescriptor::StoragePolicy;
+                if (!arena_->registerBuffer(id, BufferDescriptor{
+                        .name = bufferIdName(id), .shape = {1, DeviceArgmaxArenaGeometry::partial_capacity},
+                        .tensor_type = type, .device = state_.device_id,
+                        .storage = config.deepseek_v4 ? Storage::DeviceOnly : Storage::Standard}))
+                    throw std::logic_error(std::string("Failed to register argmax arena root: ") + bufferIdName(id));
             }
-            if (!arena_->registerBuffer(BufferId::ARGMAX_PARTIAL_IDXS, 1, kArgmaxPartialCapacity,
-                                        "INT32", state_.device_id))
-            {
-                LOG_ERROR("[DeviceGraphOrchestrator] Failed to register ARGMAX_PARTIAL_IDXS buffer");
-                return false;
-            }
+            // A CUDA DSpark pair declares these four exact-width roots in its own cold
+            // inventory, registered before this point; they are not re-registered here.
+            const auto pairedRoot = [&](BufferId id) {
+                return dspark_cuda_cold_ && std::ranges::any_of(dspark_cuda_cold_->activationEntries(),
+                    [&](const auto &entry) { return entry.id == id; });
+            };
             if (!arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_TOKEN_IDS,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         kStochasticDistributionMaxK,
@@ -3369,11 +3409,6 @@ namespace llaminar2
                                         stochastic_vocab_cols,
                                         "FP32",
                                         state_.device_id) ||
-                !arena_->registerBuffer(BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES,
-                                        static_cast<size_t>(stochastic_draft_row_capacity_),
-                                        stochastic_vocab_cols,
-                                        "FP32",
-                                        state_.device_id) ||
                 !arena_->registerBuffer(BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS,
                                         1,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
@@ -3389,7 +3424,7 @@ namespace llaminar2
                                         static_cast<size_t>(stochastic_draft_row_capacity_),
                                         "FP32",
                                         state_.device_id) ||
-                !arena_->registerBuffer(BufferId::MTP_CONDITION_TOKEN,
+                (!pairedRoot(BufferId::MTP_CONDITION_TOKEN) && !arena_->registerBuffer(BufferId::MTP_CONDITION_TOKEN,
                                         1,
                                         static_cast<size_t>(
                                             mtp_sidecar_condition_token_slot_width_) *
@@ -3397,24 +3432,24 @@ namespace llaminar2
                                                 mtp_sidecar_capture_layout_
                                                     .conditionTokenSlotCount()),
                                         "INT32",
-                                        state_.device_id) ||
+                                        state_.device_id)) ||
                 !arena_->registerBuffer(BufferId::MTP_POSITION_IDS,
                                         1,
                                         static_cast<size_t>(
                                             mtp_sidecar_condition_token_slot_width_),
                                         "INT32",
                                         state_.device_id) ||
-                !arena_->registerBuffer(BufferId::MTP_VERIFIER_INPUT_TOKENS,
+                (!pairedRoot(BufferId::MTP_VERIFIER_INPUT_TOKENS) && !arena_->registerBuffer(BufferId::MTP_VERIFIER_INPUT_TOKENS,
                                         1,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         "INT32",
-                                        state_.device_id) ||
-                !arena_->registerBuffer(
+                                        state_.device_id)) ||
+                (!pairedRoot(BufferId::MTP_VERIFIER_STOP_TOKENS) && !arena_->registerBuffer(
                     BufferId::MTP_VERIFIER_STOP_TOKENS,
                     1,
                     sampling_math::kSpeculativeBatchMaxStopTokens,
                     "INT32",
-                    state_.device_id) ||
+                    state_.device_id)) ||
                 !arena_->registerBuffer(
                     BufferId::MTP_GREEDY_PENALTY_POLICY,
                     1,
@@ -3435,11 +3470,11 @@ namespace llaminar2
                     GenerationRequestSeedGeometry::words_per_request,
                     "INT32",
                     state_.device_id) ||
-                !arena_->registerBuffer(BufferId::MTP_VERIFIER_POSITION_IDS,
+                (!pairedRoot(BufferId::MTP_VERIFIER_POSITION_IDS) && !arena_->registerBuffer(BufferId::MTP_VERIFIER_POSITION_IDS,
                                         1,
                                         static_cast<size_t>(stochastic_target_row_capacity_),
                                         "INT32",
-                                        state_.device_id) ||
+                                        state_.device_id)) ||
                 !arena_->registerBuffer(
                     BufferId::MTP_VERIFIER_REQUEST_LENGTHS,
                     1,
@@ -4003,7 +4038,6 @@ namespace llaminar2
             arena_->isRegistered(BufferId::STOCHASTIC_DRAFT_TOKEN_IDS) &&
             arena_->isRegistered(BufferId::STOCHASTIC_DRAFT_PROBS) &&
             arena_->isRegistered(BufferId::STOCHASTIC_PROCESSED_LOGITS) &&
-            arena_->isRegistered(BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES) &&
             arena_->isRegistered(BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS) &&
             arena_->isRegistered(BufferId::STOCHASTIC_DRAFT_SAMPLE_TOKENS) &&
             arena_->isRegistered(BufferId::STOCHASTIC_DRAFT_SAMPLE_PROBS) &&
@@ -4036,7 +4070,6 @@ namespace llaminar2
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_DRAFT_TOKEN_IDS, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_DRAFT_PROBS, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_PROCESSED_LOGITS, state_.device_id);
-            arena_->allocateDeviceStorage(BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_DRAFT_SAMPLE_TOKENS, state_.device_id);
             arena_->allocateDeviceStorage(BufferId::STOCHASTIC_DRAFT_SAMPLE_PROBS, state_.device_id);
@@ -4082,8 +4115,6 @@ namespace llaminar2
                 arena_->getDevicePtr(BufferId::STOCHASTIC_DRAFT_PROBS, state_.device_id);
             stochastic_processed_logits_dev_ =
                 arena_->getDevicePtr(BufferId::STOCHASTIC_PROCESSED_LOGITS, state_.device_id);
-            stochastic_inverse_rejection_samples_dev_ =
-                arena_->getDevicePtr(BufferId::STOCHASTIC_INVERSE_REJECTION_SAMPLES, state_.device_id);
             stochastic_target_sample_tokens_dev_ =
                 arena_->getDevicePtr(BufferId::STOCHASTIC_TARGET_SAMPLE_TOKENS, state_.device_id);
             stochastic_draft_sample_tokens_dev_ =

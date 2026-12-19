@@ -9,6 +9,7 @@
  * to the same original retained parent and never to ordinary main replay.
  */
 #include "execution/local_execution/graph/RetainedParentTemplateStageCoverage.h"
+#include "kernels/deepseek4/DeepSeekV4SharedFP8PreparedPlanes.h"
 #include "execution/moe/MoEExpertOverlayExecutionPlan.h"
 #include "../../../../utils/CPUJointSourceTestPlan.h"
 
@@ -752,6 +753,29 @@ TEST(Test__GraphSegmentCache, RetainedParticipantAuxiliaryExecutableTemplatePres
     EXPECT_FALSE(validateRetainedParentTemplateStageCoverage(
         graph, cache.segments, cache.retained_composed_parent_replay, &error));
     EXPECT_EQ(error, "composed parent does not cover its complete source graph");
+}
+
+TEST(Test__GraphSegmentCache, RetainedParticipantAuxiliaryExecutableTemplateRejectsDroppedSharedFP8)
+{
+    constexpr std::uint64_t original = 14695981039346656037ull;
+    const deepseek4::SharedFP8PreparedOwner owner{};
+    const auto fp8 = owner.captureSignature(original);
+    auto live = fp8;
+    ComputeGraph graph;
+    addFakeSegmentStage(graph, "post", true, false, ComputeStageType::COPY, false, false, false, &live);
+    auto cache = auxiliaryMainPlan(graph);
+    retainAuxiliaryTemplateStageIdentity(graph, cache);
+    std::string error;
+    const auto validate = [&] {
+        return validateRetainedParentTemplateStageCoverage(
+            graph, cache.segments, cache.retained_composed_parent_replay, &error);
+    };
+    ASSERT_TRUE(validate()) << error;
+    live = original;
+    EXPECT_FALSE(validate());
+    EXPECT_FALSE(error.empty());
+    live = fp8;
+    EXPECT_TRUE(validate()) << error;
 }
 
 namespace

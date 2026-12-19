@@ -46,6 +46,8 @@
 #include "planning/ActivationMemoryEstimator.h"
 #include "planning/CollectiveMemoryEstimator.h"
 #include "planning/WorkspaceMemoryEstimator.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 #if defined(HAVE_ROCM) || defined(HAVE_CUDA)
 #include "models/qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "models/qwen4exp/Qwen4ExpRetainedGDNPreAttentionPolicy.h"
@@ -67,6 +69,11 @@
 #include "execution/local_execution/graph/SchemaFactoryRegistry.h"
 #include "execution/prefix_cache/PrefixArchiveIOGeometry.h"
 #include "execution/prefix_cache/PrefixPayloadLayout.h"
+#include "models/deepseek4/DeepSeekV4BufferLayout.h"
+#include "execution/moe/MoEIntermediateShardArenaGeometry.h"
+#include "models/deepseek4/DeepSeekV4CUDAArrivalWork.h"
+#include "loaders/DeepSeekV4SharedFP8WeightRole.h"
+#include "memory/CPUStorageRoot.h"
 #include "utils/Logger.h"
 
 #include "fort.hpp"
@@ -392,6 +399,8 @@ size_t routedParticipantActivationBytes(
         profile, config, first_layer, last_layer);
     switch (config.routed_expert_compact_buffer_lifetime)
     {
+    case RoutedExpertCompactBufferLifetime::NoCompactEndpoint:
+        return 0;
     case RoutedExpertCompactBufferLifetime::PerLayerGraphOwned:
         if (participating_layers == 0)
             return 0;
@@ -812,6 +821,7 @@ ActivationGraphMemoryGeometry continuationActivationGeometry(const ModelMemoryPr
             .shared_tp_assignment = cfg.tensor_parallel_assignment,
             .routed_compute_policy = cfg.routed_compute_policy,
             .gpu_expert_intermediate_tiling = cfg.gpu_expert_intermediate_tiling,
+            .routed_projection_workspace = cfg.routed_projection_workspace,
             .mtp_target_query_rows = cfg.mtp_target_query_rows,
             .retained_mtp_candidate_rows = cfg.mtp_enabled ? cfg.mtp_target_query_rows : 0,
             .mtp_terminal_logits_layout =
@@ -1367,6 +1377,18 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
         if (cfg.concurrent_workspace_owners == 0u)
             throw std::invalid_argument(
                 "Memory planning requires a positive workspace-owner count");
+        if (cfg.dspark_cpu)
+        {
+            if (device_configs.size() != 1)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CPU requires one original rank-local compute owner");
+            cfg.dspark_cpu->requireOriginal(profile, cfg);
+        }
+        if (cfg.dspark_cuda)
+        {
+            if (device_configs.size() != 1)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA requires one original rank-local compute owner");
+            cfg.dspark_cuda->requireOriginal(profile, cfg);
+        }
         // CPU source windows have only host backing and were authenticated
         // above against the original common source declaration. GPU upload rings
         // retain their paired device/pinned-host contract.
@@ -1612,6 +1634,24 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             auto graph_owners = cfg.captured_serving_graphs.mtp_graph_owners;
             if (cfg.native_pipeline_maintenance_budget && graph_owners.ownsControllerExecutables())
                 graph_owners = graph_owners.withVerifierPreparationTopology(MTPGraphOwnerPlan::VerifierPreparationTopology::NativePipelineMaintenance);
+            CapturedCUDAArrivalOwnerInventory arrival;
+            if (const auto &dsv4 = cfg.captured_serving_graphs.resident_deepseek_cuda)
+            {
+                if (!cfg.device.is_cuda() || graph_owners.retainsGraphCapacity() || !cfg.captured_serving_graphs.ordinary_generation ||
+                    generation_execution != DeviceGenerationExecutionPolicy::NativeConditionalGraph || cfg.total_shards != 1 ||
+                    cfg.captured_serving_graphs.generation_parent_role != MTPGenerationParentRole::Controller)
+                    throw std::invalid_argument("DeepSeek-V4 resident CUDA handles require the original native singleton graph family");
+                using Phase = deepseek4::CUDAArrivalPhase;
+                const auto prefill_sites = deepseek4::residentCUDAArrivalSites(Phase::CountedPrefill, dsv4->layers, dsv4->selected_layers);
+                const auto decode_sites = deepseek4::residentCUDAArrivalSites(Phase::FixedDecodePosition, dsv4->layers, dsv4->selected_layers);
+                const auto programs = cfg.captured_serving_graphs.sparse_query_program_count;
+                arrival.add({CUDAArrivalOwnerRole::Prefill, prefill_executable_count, prefill_sites});
+                arrival.add({CUDAArrivalOwnerRole::SerialDecode, programs, decode_sites});
+                arrival.add({CUDAArrivalOwnerRole::ResidentOrdinaryForward, programs, decode_sites});
+                // The WHILE body imports its own physical mutable slots from
+                // the resident-input definition, not the source executable.
+                arrival.add({CUDAArrivalOwnerRole::GenerationParent, programs, decode_sites});
+            }
             captured_graph_bytes =
                 estimateCapturedGraphExecutableBytes(
                     cfg.device,
@@ -1633,6 +1673,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                             graph_owners.generalAuxiliaryExecutableSlotCount(),
                         .bounded_helper_executable_count =
                             graph_owners.boundedHelperExecutableSlotCount(),
+                        .cuda_arrival_owners = std::move(arrival),
                     });
         }
 
@@ -1890,8 +1931,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                         cfg.device,
                         /*shard_index=*/0,
                         /*total_shards=*/1,
-                        cfg.first_layer,
-                        weight_last_layer,
+                        // This quote contributes only global embedding/head components.
+                        // An empty layer interval avoids pricing an unowned dense replica.
+                        /*first_layer=*/1,
+                        /*last_layer=*/0,
                         mirrored_residency,
                         std::nullopt,
                         weight_components, cfg.native_source_placement, weight_source_policy);
@@ -2030,10 +2073,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
              * An all-GDN pipeline slice archives a complete recurrent image,
              * even though it has no attention block to stage. Do not confuse
              * zero K/V layers with absence of restorable main-model state.
+             * Model-owned attention banks (DeepSeek-V4) are restorable state
+             * too: the runtime archives them, so admission must price the
+             * same tiers rather than admit zero bytes for them.
              */
             const bool has_prefix_main_state =
                 persistent_state.main_full_attention_layers > 0 ||
-                persistent_state.main_gdn_layers > 0;
+                persistent_state.main_gdn_layers > 0 ||
+                persistent_state.main_model_owned_layers > 0;
             const bool prefix_enabled =
                 cfg.device.is_gpu() &&
                 cfg.prefix_cache.enabled &&
@@ -2172,6 +2219,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                          .ple_channels = owns_ple ? profile.flash_next->residual_width : 0u},
                         {.sparse_layers = static_cast<size_t>(persistent_state.mtp_sparse_attention_layers)}, max_seq);
                 }
+                if (profile.deepseek_v4)
+                {
+                    // Same authority as the live owner's prefixPayloadCapacityLayout().
+                    prefix_capacity_layout.model_state_layers = persistent_state.main_model_owned_layers;
+                    prefix_capacity_layout = deepSeekV4PrefixCapacityLayout(prefix_capacity_layout,
+                        deepSeekV4ArchiveGeometry(*profile.deepseek_v4, max_seq));
+                }
                 const size_t prefix_block_bytes = prefix_capacity_layout.totalBytes();
 
                 if (cfg.prefix_cache.storage_mode ==
@@ -2250,7 +2304,10 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     CollectiveMemoryEstimator::localTP(
                         max_seq,
                         profile.d_model,
-                        *cfg.local_tp_backend)
+                        *cfg.local_tp_backend,
+                        profile.deepseek_v4 && cfg.device.is_cuda()
+                            ? LocalTPWireContract::NativeFP32Only
+                            : LocalTPWireContract::IncludesFP16Conversion)
                         .perDeviceBytes();
             }
             if (cfg.rank_ordered_resources)
@@ -2305,6 +2362,16 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 profile,
                 continuationActivationGeometry(profile,cfg,ngram_lookup),
                 cfg.device);
+            if (const auto &paired = cfg.dspark_cpu)
+            {
+                if (paired->workspace()->targetWidth() > activation_seq)
+                    throw std::invalid_argument("DeepSeek-V4 DSpark CPU target width exceeds its original activation arena");
+                activation_bytes = checkedAdd(activation_bytes, paired->arena().activationBytes(),
+                    "DeepSeek-V4 DSpark CPU canonical activation roots");
+            }
+            if (const auto &paired = cfg.dspark_cuda)
+                activation_bytes = checkedAdd(activation_bytes, paired->activationBytes(),
+                    "DeepSeek-V4 DSpark CUDA canonical activation roots");
 
             /*
              * A continuation endpoint may also own routed experts. Its compact
@@ -2452,6 +2519,14 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .mtp_terminal_logits_collective =
                         terminal_logits_collective,
                     .compact_routed_expert_token_rows = compact_routed_expert_token_rows,
+                    .deepseek_v4_resolved_routed_prefill_arithmetic = cfg.deepseek_v4_resolved_routed_prefill_arithmetic,
+                    .deepseek_v4_grouped_routed_intermediate = deepseek4::requiresGroupedRoutedPrefillWorkspace(
+                        cfg.deepseek_v4_resolved_routed_prefill_arithmetic)
+                        ? MoEIntermediateShardArenaGeometry::resolve(profile, cfg.total_shards, cfg.shard_index,
+                            cfg.tensor_parallel_assignment, cfg.first_layer, std::min(last_layer, profile.mainLayerCount() - 1),
+                            cfg.gpu_expert_intermediate_tiling, cfg.mtp_shifted_kv_head_layout).routedIntermediate()
+                        : 0,
+                    .routed_projection_workspace = cfg.routed_projection_workspace,
                     .attention_kv_format = KVCacheMemoryEstimator::attentionExecutionFormat(cfg.kv_precision),
                     .attention_visibility = cfg.device.is_gpu() &&
                             KVCacheMemoryEstimator::attentionExecutionFormat(cfg.kv_precision) == TensorType::FP16
@@ -2462,6 +2537,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                     .qfn_fa_output_activation = cfg.qfn_fa_output_activation,
                     .qfn_gdn_qkv_activation = cfg.qfn_gdn_qkv_activation,
                     .weight_components = weight_components,
+                    .dspark_cpu_workspace = cfg.dspark_cpu ? cfg.dspark_cpu->workspace() : nullptr,
                 });
         }
         else
@@ -2527,7 +2603,9 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 : WorkspaceMemoryEstimator::estimateRoutedExpertParticipant(profile,invocation_geometry);
         }
 
-        bool ordinary_cpu_grouped_roots_charged = false;
+        // A paired serial plan already coalesces these typed roots with the
+        // draft. Ordinary continuations and routed endpoints still price theirs here.
+        bool ordinary_cpu_grouped_roots_charged = static_cast<bool>(cfg.dspark_cpu);
         if(cfg.device.is_cpu() && cfg.cpu_serial_expert_storage)
         {
             const auto &declaration=*cfg.cpu_serial_expert_storage;
@@ -2568,7 +2646,7 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
             }
         }
 
-        else if (cfg.device.is_cpu() && cfg.routed_expert_compact_buffer_lifetime ==
+        else if (!ordinary_cpu_grouped_roots_charged && cfg.device.is_cpu() && cfg.routed_expert_compact_buffer_lifetime ==
                      RoutedExpertCompactBufferLifetime::PerLayerGraphOwned)
         {
             // Serial overlay topology is wholly authored by its endpoint
@@ -2824,10 +2902,37 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 cfg.device.is_gpu()
                     ? cfg.weight_load_staging.device_bytes
                     : native_weight_source_staging_bytes);
-        DeviceMemoryPlan dev_plan(
-            bom_builder.build(), max_seq, activation_seq);
-
-        appendPhysicalPlan(result, std::move(dev_plan));
+        auto owned_bom = bom_builder.build();
+        if (const auto &paired = cfg.dspark_cpu)
+        {
+            // Price the entire original pair before any fit decision. Only
+            // loader staging is serial; both prepared sets remain live.
+            PhysicalMemoryPlanBuilder graph_bom;
+            graph_bom.add(owned_bom);
+            const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
+            owned_bom = *admitted.find(paired->participant());
+        }
+        std::optional<PhysicalMemoryBOM> dspark_cuda_host_bom;
+        if (const auto &paired = cfg.dspark_cuda)
+        {
+            // The draft loads through rank-local host staging; that serial peak
+            // belongs to the original CPU allocator beside the CUDA participant.
+            if (!cfg.associated_host_memory || !cfg.associated_host_memory->valid() ||
+                !cfg.associated_host_memory->device.is_cpu() || cfg.associated_host_memory->world_rank != cfg.world_rank)
+                throw std::invalid_argument("DeepSeek-V4 DSpark CUDA quote requires its original rank-local host observation");
+            const auto host = cfg.native_context_preparation
+                ? cfg.native_context_preparation->originalResource(DeviceId::cpu()) : *cfg.associated_host_memory;
+            PhysicalMemoryPlanBuilder graph_bom;
+            graph_bom.add(owned_bom);
+            graph_bom.add(host, PhysicalMemoryOwner::WeightLoadStaging, 0u);
+            const auto admitted = paired->extendColdPlan(graph_bom.build()).build();
+            owned_bom = *admitted.find(paired->participant());
+            if (const auto *staging = admitted.find(PhysicalMemoryAllocatorIdentity{cfg.world_rank, DeviceId::cpu()}))
+                dspark_cuda_host_bom = *staging;
+        }
+        appendPhysicalPlan(result, DeviceMemoryPlan(owned_bom, max_seq, activation_seq));
+        if (dspark_cuda_host_bom)
+            appendPhysicalPlan(result, DeviceMemoryPlan(*dspark_cuda_host_bom, max_seq, activation_seq));
         // Fold the complete source-certified host/device contribution through
         // the existing physical merger before any optional capacity is sized.
         // ParentTerminal is test infrastructure and is deliberately absent.
@@ -2885,7 +2990,13 @@ MemoryPlan MemoryPlanner::planOwnerGroup(
                 prefix_cache_host_staging_bytes);
             host_builder.add(
                 PhysicalMemoryOwner::WeightLoadStaging,
-                cfg.weight_load_staging.host_bytes);
+                checkedAdd(cfg.weight_load_staging.host_bytes,
+                    deepseek4::resolveSharedArithmetic(cfg.device, profile.architecture) ==
+                        deepseek4::SharedArithmetic::HopperFP8K128V2
+                        ? CPUStoragePlacement::local().physicalBytes<std::uint16_t>(
+                            deepseek4::SharedFP8Geometry::packSourceAndScratchBytes() / sizeof(std::uint16_t))
+                        : 0u,
+                    "shared FP8 cold host scratch"));
             host_builder.add(PhysicalMemoryOwner::ActivationTransportStaging, pipeline_host_bytes);
             if (cfg.rank_ordered_resources)
                 host_builder.add(PhysicalMemoryOwner::LocalCollective, cfg.rank_ordered_resources->hostBytes());

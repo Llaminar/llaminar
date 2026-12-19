@@ -37,12 +37,45 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace llaminar2
 {
     class PersistentWorkspaceSlotLease;
+    class DeviceMoERuntimeTable;
+    class WorkspaceBufferLease;
+
+    /** @brief Original packed descriptor and K32/IMMA scratch views. */
+    struct ResidentPackedPrefillProjection
+    {
+        std::span<DeviceNativeQuantisedMatrixDesc> gate, up, down;
+        std::span<std::uint32_t> directory; ///< Work directory allocation with separate live extent.
+        std::span<std::int8_t> hiddenCodes, swigluCodes;
+        std::span<float> hiddenScales, swigluScales;
+    };
+
+    /** @brief Original floating descriptor writes and retained grouped FP32 intermediate. */
+    struct ResidentFloatingPrefillProjection
+    {
+        std::span<DeviceMoEFloatingMatrixDesc> gate, up, down;
+        std::span<float> swiglu;
+        DeviceMoEWeightFormat format;
+    };
+
+    /** @brief Original runtime borrow and physical workspace retention for one resident expert phase. */
+    struct ResidentExpertPrefillWorkspace
+    {
+        DeviceMoELayerRuntime *runtime; ///< Device-owned pinned placement and reusable row plan.
+        std::span<int> counts, offsets, slots, inverse; ///< Original expert and route axes at admitted capacity.
+        std::span<float> weights, compactDown;
+        std::variant<ResidentPackedPrefillProjection, ResidentFloatingPrefillProjection> projection;
+        ExpertSwiGLUActivationPolicy activation; ///< Original configured clamp and activation ordering.
+        std::uint64_t generation; ///< Arena generation used for every address in this set.
+        std::vector<std::shared_ptr<const WorkspaceBufferLease>> physical; ///< Cold retained exact named PMA-backed views.
+    };
 
     /**
      * @brief CUDA backend for MoE router, grouping, gather/scatter, and elementwise glue.
@@ -54,6 +87,13 @@ namespace llaminar2
     class CUDAMoEKernel final : public IMoEKernel, public CUDAKernelBase
     {
     public:
+        /** @copydoc IMoEKernel::setRouterScoringPolicy */
+        void setRouterScoringPolicy(const MoERouterScoringPolicy &policy) override { router_scoring_ = policy; }
+        /** @copydoc IMoEKernel::setExpertSwiGLUActivationPolicy */
+        void setExpertSwiGLUActivationPolicy(ExpertSwiGLUActivationPolicy policy) override { swiglu_limit_ = policy.operandLimit(); }
+        /** @copydoc IMoEKernel::clampSwiGLUOperands */
+        bool clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit) override;
+
         /// @brief Construct a CUDA MoE kernel bound to one CUDA ordinal.
         explicit CUDAMoEKernel(int device_ordinal);
 
@@ -91,6 +131,10 @@ namespace llaminar2
         bool consumeMoEOverlayActivationReturn(
             const MoEKernelLaunchContext &launch,
             const MoEOverlayActivationReturnConsumeLaunch &packet) override;
+
+        /** @copydoc IMoEKernel::packMoEOverlayHostedDispatchTicket */
+        bool packMoEOverlayHostedDispatchTicket(const MoEKernelLaunchContext &launch,
+            const MoEOverlayHostedDispatchPackLaunch &ticket) override;
 
         /** @copydoc IMoEKernel::consumeMoEOverlayCanonicalRouteTicket */
         bool consumeMoEOverlayCanonicalRouteTicket(
@@ -1089,9 +1133,25 @@ namespace llaminar2
         /// @brief Bind graph-owned workspace scratch used by routing/grouped MoE kernels.
         void bindWorkspace(DeviceWorkspaceManager *workspace) override;
 
+        /**
+         * @brief Borrow pre-admitted grouped scratch using the original initialized runtime and retained descriptor leases.
+         * @param placement Original rank-local placement table, retained by the graph.
+         * @param layer Original represented model layer on this kernel's device.
+         * @param gateUpTable, downTable IDs returned by original descriptor preparation on this kernel.
+         * @param rows, topK Exact immutable phase capacity and original route axis, never live execution work.
+         * @param workspaceGeneration Original graph workspace ID, checked before any address is borrowed.
+         * @return Stable views and physical leases; no device allocation, upload or launch is performed.
+         * @throws std::runtime_error On unprepared, foreign or mismatched workspace/runtime ownership.
+         */
+        [[nodiscard]] ResidentExpertPrefillWorkspace bindResidentExpertPrefillWorkspace(
+            DeviceMoERuntimeTable &placement, int layer, int gateUpTable, int downTable,
+            int rows, int topK, std::uint64_t workspaceGeneration, DeviceMoEProjectionSet projections);
+
         void unbindWorkspace() override { bindWorkspace(nullptr); }
 
     private:
+        MoERouterScoringPolicy router_scoring_; ///< Installed router scoring (Softmax by default).
+        float swiglu_limit_ = 0.0f; ///< SwiGLU clamp (0 = unclamped).
         /**
          * @brief Shared fused decode implementation after route metadata is resolved.
          *

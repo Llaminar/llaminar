@@ -52,6 +52,7 @@
 #include "../../../kernels/cpu/gemm/CPUNativeQuantisedGemmKernel.h"
 #include "../../../kernels/cpu/primitives/VectorPrimitives.h"
 #include "../../../kernels/cpu/primitives/SwiGLUPrimitives.h"
+#include "../../../kernels/common/DeviceSwiGLUNumericalContract.h"
 #include "../../../loaders/PreparedWeightStore.h"
 #include "../../../backends/BackendManager.h"
 #include "../../../utils/Assertions.h"
@@ -503,8 +504,18 @@ namespace llaminar2
             FP32Tensor *gate_tensor, FP32Tensor *up_tensor, TensorBase *output,
             ITensorGemm *down_gemm,
             int m, int n, int intermediate,
-            DeviceWorkspaceManager *workspace)
+            DeviceWorkspaceManager *workspace,
+            IMoEKernel *clamp_kernel, float swiglu_limit)
         {
+            // DeepSeek-V4: clamp the materialized operands, then run the unchanged GEMM.
+            if (swiglu_limit > 0.0f &&
+                (!clamp_kernel || !clamp_kernel->clampSwiGLUOperands(
+                                      gate_tensor, up_tensor, m * intermediate, swiglu_limit)))
+            {
+                LOG_ERROR("[MoEExpertComputeStage] SwiGLU operand clamp failed on "
+                          << producer_stage.device().to_string());
+                return false;
+            }
             const bool ok = down_gemm->multiply_tensor_with_fused_swiglu(
                     gate_tensor, up_tensor, output,
                     m, n, intermediate,

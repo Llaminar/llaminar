@@ -402,6 +402,47 @@ namespace
         EXPECT_TRUE(contractHasBinding(contract.outputs, BufferId::NORMALIZED, BufferAccess::WRITE));
     }
 
+    /** @brief The vocabulary head depends on the stage that publishes its actual row view. */
+    TEST_F(Test__QwenStandardGraph_PPLayerRange, TerminalHeadConsumesItsBoundRowProducer)
+    {
+        const auto config = makeConfig(TOTAL_LAYERS, TOTAL_LAYERS);
+        createWeightsForLayers(TOTAL_LAYERS);
+        createBuffers();
+        const auto compact = tensor_factory_->createFP32({std::size_t{1}, std::size_t{D_MODEL}});
+        buffers_.layer_buffers.extensions[BufferId::LM_HEAD_INPUT_ROW] = compact.get();
+        QwenStandardGraph graph(config, mpi_ctx_);
+        graph.setWeights(weights_);
+        graph.setBuffers(buffers_);
+
+        for (const bool bucketed : {false, true})
+        {
+            auto input = createForwardInput();
+            if (bucketed)
+            {
+                input.bucket_seq_len = input.seq_len;
+                input.real_seq_len = input.seq_len - 1;
+            }
+            ForwardOutput output;
+            output.hidden = current_hidden_.get();
+            auto built = graph.buildPartialForwardGraph(input, output, 0, TOTAL_LAYERS, true, true);
+            const auto *const head = built.getNode("lm_head");
+            const auto *const select = built.getNode("lm_head_row_select");
+            ASSERT_NE(head, nullptr);
+            ASSERT_NE(head->stage, nullptr);
+            const auto inputs = head->stage->bufferContract().inputs;
+            EXPECT_TRUE(contractHasBinding(inputs,
+                bucketed ? BufferId::LM_HEAD_INPUT_ROW : BufferId::NORMALIZED, BufferAccess::READ));
+            EXPECT_EQ(head->dependencies, std::vector<std::string>{bucketed ? "lm_head_row_select" : "final_norm"});
+            if (bucketed)
+            {
+                ASSERT_NE(select, nullptr);
+                EXPECT_EQ(select->dependencies, std::vector<std::string>{"final_norm"});
+            }
+            else
+                EXPECT_EQ(select, nullptr);
+        }
+    }
+
     // ============================================================================
     // Regression: IModelContext::totalBlockCount()
     // ============================================================================

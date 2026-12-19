@@ -19,6 +19,8 @@
 #include "CUDANativeQuantisedPrefillShard.h"
 #include "CUDANativeQuantisedPrefillDiagnostics.h"
 #include "CUDANativeQuantisedWorkspaceHardware.h"
+#include "CUDANativeQuantisedResidentBK64.h"
+#include "CUDANativeQuantisedDecodeCommon.cuh"
 #include "utils/DebugEnv.h"
 #include "utils/PerfStatsCollector.h"
 
@@ -26,9 +28,53 @@
 #include <cstdint>
 #include <new>
 #include <string>
+#include <stdexcept>
+#include <utility>
 
 using namespace llaminar2::cuda::prefill;
 using namespace llaminar2::cuda::prefill_host;
+
+namespace llaminar2::cuda::prefill
+{
+namespace
+{
+    /** @brief Require the precise metadata used by the original prepared decoder. */
+    template<unsigned CB>
+    bool residentBK64MetadataValid(DeviceNativeQuantisedMatrixDesc weights)
+    {
+        if constexpr (!isSupportedNativeQuantisedPrefillCodebook(CB)) return false;
+        else return weights.codebook_id == CB &&
+            (weights.mins || !cuda_native_quantised::CodebookTraits<CB>::requires_secondary_metadata);
+    }
+
+    /** @brief Evaluate the shared decoder traits only for codebooks present in the original backend. */
+    template<unsigned... CB>
+    bool validatesResidentMetadata(DeviceNativeQuantisedMatrixDesc weights, std::integer_sequence<unsigned, CB...>)
+    { return (residentBK64MetadataValid<CB>(weights) || ...); }
+}
+
+ResidentBK64Projection prepareResidentBK64Projection(DeviceId device,
+    DeviceNativeQuantisedMatrixDesc weights, float *destination)
+{
+    const auto shard = prefillShardIndexForCodebook(weights.codebook_id);
+    const auto planes = native_quantised_scale::metadataPlanes(weights);
+    if (!device.is_cuda() || device.ordinal < 0 || !weights.valid() || !destination ||
+        !weights.source_identity_present || weights.k % 32 ||
+        weights.blocks_per_row != static_cast<unsigned>(weights.k / 32) || shard < 0 ||
+        !nativeQuantisedLayoutValid(weights.codebook_id, weights.metadata_layout) ||
+        (planes.coded() && !planes.secondary) ||
+        !validatesResidentMetadata(weights, std::make_integer_sequence<unsigned, 256>{}))
+        throw std::invalid_argument("Resident BK64 projection requires an original valid CUDA prepared matrix and output");
+    const auto &hardware = cudaHardwareMetadata().at(device.ordinal);
+    int ordered = 0, parts = 0;
+    if (hardware.sm_major < 8 || !cudaNativeQuantisedGemvTuned_queryCanonicalM1Schedule(
+            weights.arithmeticPolicyCodebookId(), weights.n, weights.k, hardware.sm_count, &ordered, &parts) ||
+        parts <= 0 || (!ordered && parts != 1))
+        throw std::invalid_argument("Resident BK64 projection lost the original CUDA K-partition policy");
+    return {weights, destination, {parts, 1 + (weights.k / 32 - 1) / parts}, ordered,
+        static_cast<std::uint8_t>(shard)};
+}
+} // namespace llaminar2::cuda::prefill
 
 namespace llaminar2::cuda::prefill_host
 {
@@ -311,8 +357,10 @@ extern "C"
             return false;
         if (!isSupportedNativeQuantisedPrefillCodebook(codebook_id))
             return false;
+        // The source identity stays in the caller's descriptor. Admission
+        // checks its arithmetic family, not the physical decoder inventory.
         if (!cudaNativeQuantisedGemvTuned_supportsCodebook(
-                arithmetic_policy_codebook_id))
+                llaminar2::nativeQuantisedPolicyCodebook(arithmetic_policy_codebook_id)))
             return false;
 
         llaminar2::cuda::generated::CUDADensePrefillOverlayConfig
@@ -383,7 +431,7 @@ extern "C"
         if (!isSupportedNativeQuantisedPrefillCodebook(codebook_id))
             return false;
         if (!cudaNativeQuantisedGemvTuned_supportsCodebook(
-                arithmetic_policy_codebook_id))
+                llaminar2::nativeQuantisedPolicyCodebook(arithmetic_policy_codebook_id)))
             return false;
 
         int canonical_rows = 0;
@@ -528,7 +576,7 @@ extern "C" bool cudaNativeQuantisedPrefill_fp32_withPolicy(
     if (!prefill_ctx)
         return false;
     if (!cudaNativeQuantisedGemvTuned_supportsCodebook(
-            arithmetic_policy_codebook_id))
+            llaminar2::nativeQuantisedPolicyCodebook(arithmetic_policy_codebook_id)))
         return false;
     if (!isAmperePlus(cuda_device_id))
         return false;

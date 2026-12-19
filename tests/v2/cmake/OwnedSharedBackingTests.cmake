@@ -80,7 +80,13 @@ add_v2_test(V2_Integration_MoEOwnedSharedBackingNativeStartup
         --mpirun ${MPIEXEC_EXECUTABLE}
     LABELS "V2;Integration;ProductionTestPreflight;CPU;MoE;MPI;SharedMemory;Lifecycle;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 120 ENVIRONMENT "${_owned_shared_cpu_env}")
-list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS
+add_v2_test(V2_Integration_MoESealedActivationBackingNativeLifecycle
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration/scripts/test_moe_owned_shared_startup.py
+        --helper $<TARGET_FILE:llaminar_mpi_session> --probe $<TARGET_FILE:v2_moe_owned_shared_startup_probe>
+        --mpirun ${MPIEXEC_EXECUTABLE} --sealed-only
+    LABELS "V2;Integration;ProductionTestPreflight;CPU;DeviceFree;MoE;MPI;SharedMemory;Lifecycle;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 90 ENVIRONMENT "${_owned_shared_cpu_env}")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MoESealedActivationBackingNativeLifecycle
     V2_Integration_MPIOwnedSharedFileIdentity V2_Integration_MoEOwnedSharedBackingStartupReplay
     V2_Integration_MoEOwnedSharedRankBatchStartup V2_Integration_MPIOwnedSharedBorrow
     V2_Integration_MPIOwnedSharedBackingRetirement V2_Integration_MoEOwnedSharedBackingNativeStartup)

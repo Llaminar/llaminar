@@ -163,6 +163,10 @@ public:
         return hasOriginalCanonicalTicket() ? ManualGraphBoundaryScheduling::ConcurrentTicketService
             : ManualGraphBoundaryScheduling::BetweenExecutableLaunches;
     }
+    /** @return Exact original colocated return ticket, without granting mutable publication access. */
+    const MoEOverlayCanonicalRouteReturnTicketStorage *originalCanonicalReturn() const noexcept {
+        return params_.original_canonical_ticket.get();
+    }
     /** @return Only this explicit collective owns the deferred local device-ingress terminal. */
     ConcurrentManualFailureRole concurrentManualFailureRole() const noexcept override {
         return hasOriginalCanonicalTicket() ? ConcurrentManualFailureRole::DeviceIngressPublisher

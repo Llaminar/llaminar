@@ -4185,7 +4185,8 @@ void native_quantised_dual_q8_gsk_reduce_swiglu_q8_kernel(
     int m_row_offset,
     int N_single,
     int parts,
-    const int*   __restrict__ d_live_rows)
+    const int*   __restrict__ d_live_rows,
+    float swiglu_limit)
 {
     const int eff_M = d_live_rows ? min(M_chunk, max(0, *d_live_rows - m_row_offset)) : M_chunk;
     const int bpr = N_single >> 5;
@@ -4210,10 +4211,10 @@ void native_quantised_dual_q8_gsk_reduce_swiglu_q8_kernel(
         g0 = __fadd_rn(g0, gv.x); g1 = __fadd_rn(g1, gv.y); g2 = __fadd_rn(g2, gv.z); g3 = __fadd_rn(g3, gv.w);
         u0 = __fadd_rn(u0, uv.x); u1 = __fadd_rn(u1, uv.y); u2 = __fadd_rn(u2, uv.z); u3 = __fadd_rn(u3, uv.w);
     }
-    const float v0 = llaminar2::rocm::decode_equivalent::swigluValue(g0, u0);
-    const float v1 = llaminar2::rocm::decode_equivalent::swigluValue(g1, u1);
-    const float v2 = llaminar2::rocm::decode_equivalent::swigluValue(g2, u2);
-    const float v3 = llaminar2::rocm::decode_equivalent::swigluValue(g3, u3);
+    const float v0 = llaminar2::rocm::decode_equivalent::swigluValue(g0, u0, swiglu_limit);
+    const float v1 = llaminar2::rocm::decode_equivalent::swigluValue(g1, u1, swiglu_limit);
+    const float v2 = llaminar2::rocm::decode_equivalent::swigluValue(g2, u2, swiglu_limit);
+    const float v3 = llaminar2::rocm::decode_equivalent::swigluValue(g3, u3, swiglu_limit);
     float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
     mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
     mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
@@ -5637,7 +5638,8 @@ extern "C" bool rocmGemm_native_quantised_dual_q8_swiglu_quantize(
     int M, int N_single, int K,
     uint8_t arithmetic_policy_codebook_id,
     int device_id, void* stream,
-    const int* d_live_rows)
+    const int* d_live_rows,
+    float swiglu_limit)
 {
     if (!d_A_int8_in || !d_scales_A_in || !d_pay_gate || !d_sc_gate ||
         !d_pay_up || !d_sc_up || !d_A_int8_out || !d_scales_A_out ||
@@ -5713,7 +5715,7 @@ extern "C" bool rocmGemm_native_quantised_dual_q8_swiglu_quantize(
         native_quantised_dual_q8_gsk_reduce_swiglu_q8_kernel
             <<<dim3(static_cast<unsigned int>(sw_blocks), 1, 1), dim3(256, 1, 1), 0, hip_stream>>>(
                 d_gsk_partials, d_A_int8_out, d_scales_A_out,
-                m_cur, m_off, N_single, actual_parts, d_live_rows);
+                m_cur, m_off, N_single, actual_parts, d_live_rows, swiglu_limit);
     }
     return hipGetLastError() == hipSuccess;
 }

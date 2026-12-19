@@ -233,6 +233,54 @@ namespace llaminar2::cuda::moe
                columns == 256;
     }
 
+    /** @return true when one row count names a compiled grouped-IMMA Down tile. */
+    [[nodiscard]] inline constexpr bool validGroupedImmaDownTileRows(
+        int tile_rows) noexcept
+    {
+        return tile_rows == kGroupedImmaTileRows;
+    }
+
+    /** @return whether the compiled wide-tile specialization exists at a width.
+     * The 32- and 64-row tiles are compiled only for the production CTA widths
+     * (32/64 output columns); wider CTAs keep the 16-row tile where their
+     * register budget was qualified.  This is a dispatch-time boundary of the
+     * shared compiled body, not a new default. */
+    [[nodiscard]] inline constexpr bool groupedImmaDownWideTileAdmitted(
+        int tile_rows, GroupedImmaColumns columns) noexcept
+    {
+        return tile_rows == 16 ||
+               (groupedImmaColumns(columns) <= 64);
+    }
+
+    /** @brief Exact legal CUDA grid for one projection directory launch. */
+    struct GroupedImmaProjectionGrid
+    {
+        unsigned int x = 0; ///< Column-tile count.
+        unsigned int y = 0; ///< Directory-entry rows.
+        unsigned int z = 0; ///< Directory-entry planes.
+    };
+
+    /** @return the exact grid produced by the standalone projection launcher. */
+    [[nodiscard]] inline constexpr GroupedImmaProjectionGrid
+    groupedImmaProjectionGrid(int n, int directory_entries, int columns_per_block) noexcept
+    {
+        constexpr unsigned int kGridDimensionLimit = 65535u;
+        if (n <= 0 || directory_entries <= 0 || columns_per_block <= 0)
+            return {};
+        const unsigned int rows =
+            static_cast<unsigned int>(directory_entries);
+        const unsigned int rows_y = std::min(rows, kGridDimensionLimit);
+        const unsigned int rows_z = (rows + rows_y - 1u) / rows_y;
+        if (rows_z == 0 || rows_z > kGridDimensionLimit)
+            return {};
+        GroupedImmaProjectionGrid grid{};
+        grid.x = static_cast<unsigned int>(
+            (n + columns_per_block - 1) / columns_per_block);
+        grid.y = rows_y;
+        grid.z = rows_z;
+        return grid;
+    }
+
     /** @return true when a gate/up warp schedule names a compiled kernel. */
     [[nodiscard]] inline constexpr bool validGroupedImmaGateUpSchedule(
         GroupedImmaGateUpSchedule schedule) noexcept
@@ -255,18 +303,145 @@ namespace llaminar2::cuda::moe
      */
     [[nodiscard]] inline constexpr std::size_t groupedImmaDirectoryEntries(
         std::size_t total_slots,
-        std::size_t num_experts) noexcept
+        std::size_t num_experts,
+        int tile_rows = kGroupedImmaTileRows) noexcept
     {
         total_slots = std::max<std::size_t>(1, total_slots);
         num_experts = std::max<std::size_t>(1, num_experts);
+        const std::size_t row_count =
+            tile_rows <= 0 ? static_cast<std::size_t>(kGroupedImmaTileRows)
+                           : static_cast<std::size_t>(tile_rows);
         const std::size_t active_expert_bound =
             std::min(total_slots, num_experts);
         return std::min(
             total_slots,
             active_expert_bound +
-                (total_slots + kGroupedImmaTileRows - 1) /
-                    kGroupedImmaTileRows);
+                (total_slots + row_count - 1) / row_count);
     }
+
+    /**
+     * @brief Exact live directory entries for one route count vector.
+     * @details This is the arithmetic the device directory builder executes
+     * per expert (`ceil(count/tile_rows)`), summed over owners with work.
+     * Device-free oracle for the submitted live extent.
+     * @param per_expert_counts Exact route count per expert (host).
+     * @param tile_rows Rows per compiled tile.
+     * @return Live directory entries, zero only when every expert is empty.
+     */
+    [[nodiscard]] inline constexpr std::size_t groupedImmaLiveDirectoryEntries(
+        const int *per_expert_counts, std::size_t num_experts,
+        int tile_rows = kGroupedImmaTileRows) noexcept
+    {
+        if (per_expert_counts == nullptr || tile_rows <= 0 ||
+            num_experts == 0)
+            return 0;
+        std::size_t live = 0;
+        for (std::size_t i = 0; i < num_experts; ++i)
+        {
+            const int count = per_expert_counts[i];
+            if (count > 0)
+                live += (static_cast<std::size_t>(count) +
+                         static_cast<std::size_t>(tile_rows) - 1u) /
+                    static_cast<std::size_t>(tile_rows);
+        }
+        return live;
+    }
+
+    /**
+     * @brief Exact count of partial (owner tail) live tiles.
+     * @details One partial tile per owner whose live count is not an exact
+     * multiple of the tile row width; it executes fewer live rows and pads
+     * the remainder with zeros in the staged activation tile.
+     */
+    [[nodiscard]] inline constexpr std::size_t groupedImmaPartialLiveTiles(
+        const int *per_expert_counts, std::size_t num_experts,
+        int tile_rows = kGroupedImmaTileRows) noexcept
+    {
+        if (per_expert_counts == nullptr || tile_rows <= 0 ||
+            num_experts == 0)
+            return 0;
+        std::size_t partial = 0;
+        for (std::size_t i = 0; i < num_experts; ++i)
+        {
+            const int count = per_expert_counts[i];
+            if (count > 0 && (count % tile_rows) != 0)
+                ++partial;
+        }
+        return partial;
+    }
+
+    /**
+     * @brief Exact zero-padded rows executed inside live tiles.
+     * @details Sum of `ceil(count/tile_rows)*tile_rows - count` over owners
+     * with work. This is extra MMA row capacity inside live tiles (staged
+     * zero rows), distinct from wholly inactive CTAs.
+     */
+    [[nodiscard]] inline constexpr std::size_t groupedImmaPaddedRows(
+        const int *per_expert_counts, std::size_t num_experts,
+        int tile_rows = kGroupedImmaTileRows) noexcept
+    {
+        if (per_expert_counts == nullptr || tile_rows <= 0 ||
+            num_experts == 0)
+            return 0;
+        std::size_t padded = 0;
+        for (std::size_t i = 0; i < num_experts; ++i)
+        {
+            const int count = per_expert_counts[i];
+            if (count > 0)
+            {
+                const std::size_t tiles =
+                    (static_cast<std::size_t>(count) +
+                     static_cast<std::size_t>(tile_rows) - 1u) /
+                    static_cast<std::size_t>(tile_rows);
+                padded += tiles * static_cast<std::size_t>(tile_rows) -
+                    static_cast<std::size_t>(count);
+            }
+        }
+        return padded;
+    }
+
+    /**
+     * @brief Wholly inactive compute CTAs in a submitted capacity grid.
+     * @details Every directory slot beyond the live tile count launches
+     * one CTA per column tile (grid.x) that exits on the unused-entry
+     * sentinel before any arithmetic. It is an early-exit capacity artefact,
+     * NOT required protocol: the launch state and correctness do not depend
+     * on those CTAs completing.
+     * @param grid_x Column tile count (grid.x).
+     * @param grid_y Directory slots (grid.y).
+     * @param grid_z Directory slot partitions (grid.z).
+     * @param live_tiles Exact live directory entries.
+     * @return Wholly inactive compute CTAs = idle slots x grid.x.
+     */
+    [[nodiscard]] inline constexpr std::size_t groupedImmaInactiveComputeCtAs(
+        std::size_t grid_x, std::size_t grid_y, std::size_t grid_z,
+        std::size_t live_tiles) noexcept
+    {
+        if (grid_x == 0 || grid_y == 0 || grid_z == 0)
+            return 0;
+        const std::size_t slots = grid_y * grid_z;
+        return slots > live_tiles ? (slots - live_tiles) * grid_x : 0;
+    }
+
+    /**
+     * @brief Physical layout of the original graph-owned grouped IMMA directory bank.
+     * @details The first word belongs to the in-grid extent publisher. The
+     * standalone directory owns the same tile plane but never reads that
+     * extent word; its separately ordered launch retains its current ABI.
+     */
+    struct GroupedImmaDirectoryStorage
+    {
+        static constexpr std::size_t kTileOffset = 1u;
+        std::size_t tileCapacity; ///< Maximum representable entries; not an issued work extent.
+
+        /** @brief Quote one spectrum-complete arena bank from original slot and expert axes. */
+        [[nodiscard]] static constexpr GroupedImmaDirectoryStorage forGeometry(std::size_t slots, std::size_t experts) noexcept
+        {
+            return {groupedImmaDirectoryEntries(slots, experts)};
+        }
+        /** @return Allocation extent including the dedicated logical count publication. */
+        [[nodiscard]] constexpr std::size_t words() const noexcept { return kTileOffset + tileCapacity; }
+    };
 } // namespace llaminar2::cuda::moe
 
 extern "C"
@@ -289,6 +464,7 @@ extern "C"
         int num_experts,
         int total_slots,
         int directory_entries,
+        int tile_rows,
         int device_idx,
         void *stream);
 
@@ -318,6 +494,8 @@ extern "C"
      * @param codebook_mask OR-mask of every descriptor codebook in the table.
      * @param k_partitions Public serial-M1 partition count.
      * @param columns Capture-time output-column ownership per CTA.
+     * @param tile_rows Rows per grouped-Down work tile; only the compiled
+     *        16-row tile is accepted.
      * @param device_idx CUDA ordinal owning every pointer.
      * @param stream Exact non-null producer stream.
      * @return true when every required specialization launch was accepted.
@@ -339,6 +517,7 @@ extern "C"
         uint32_t codebook_mask,
         int k_partitions,
         llaminar2::cuda::moe::GroupedImmaColumns columns,
+        int tile_rows,
         int device_idx,
         void *stream);
 
@@ -375,6 +554,7 @@ extern "C"
      * @param schedule Capture-time projection-to-warp ownership policy.
      * @param device_idx CUDA ordinal owning every pointer.
      * @param stream Exact non-null producer stream.
+     * @param swiglu_limit Positive DeepSeek-V4 operand clamp, or 0 for plain SwiGLU.
      * @return true when every required specialization launch was accepted.
      */
     bool cudaMoEGroupedImma_projectGateUpSwiGlu(
@@ -398,7 +578,8 @@ extern "C"
         llaminar2::cuda::moe::GroupedImmaColumns columns,
         llaminar2::cuda::moe::GroupedImmaGateUpSchedule schedule,
         int device_idx,
-        void *stream);
+        void *stream,
+        float swiglu_limit);
 
     /**
      * @brief Inspect one compiled codebook specialization without launching it.
@@ -418,6 +599,7 @@ extern "C"
     bool cudaMoEGroupedImma_queryKernelResources(
         uint8_t codebook_id,
         llaminar2::cuda::moe::GroupedImmaColumns columns,
+        int tile_rows,
         int *registers_per_thread,
         std::size_t *local_memory_bytes_per_thread,
         std::size_t *static_shared_memory_bytes,

@@ -70,6 +70,68 @@ TEST(FP32ArenaReshape, SharesCompleteHostStorageAndLogicalRowDecode)
     second.sealStorage();
     EXPECT_NE(view.captureIdentity(), second.captureIdentity());
 }
+/** @test Prepared matrix intervals retain one physical root, not copy or allocation authority. */
+TEST(FP32ArenaReshape, ContiguousIntervalPreservesOtherRowsAndCopyAuthority)
+{
+    Arena fixture;
+    const auto device = DeviceId::cpu();
+    constexpr auto buffer = BufferId::MTP_CONCAT;
+    auto root = fixture.arena.getSharedTensor(buffer);
+    std::fill_n(root->mutable_data(), 32, -99.0f);
+    const auto first = FP32ArenaReshape::fromArenaRange(fixture.arena, buffer, {2, 4}, 4 * sizeof(float), device);
+    const auto second = FP32ArenaReshape::fromArenaRange(fixture.arena, buffer, {2, 4}, 16 * sizeof(float), device);
+    first.sealStorage(); second.sealStorage();
+    EXPECT_EQ(first.tensor().transferStorageOwner(), root.get());
+    EXPECT_EQ(second.tensor().transferStorageOwner(), root.get());
+    EXPECT_EQ(first.captureIdentity().address, root->data() + 4);
+    EXPECT_EQ(second.captureIdentity().address, root->data() + 16);
+    EXPECT_EQ(first.byteOffset(), 4 * sizeof(float));
+    EXPECT_EQ(first.captureIdentity().bytes, 8 * sizeof(float));
+    EXPECT_NE(first.captureIdentity(), second.captureIdentity());
+    std::fill_n(first.tensor().mutable_data(), 8, 41.0f);
+    std::fill_n(static_cast<float *>(second.tensor().raw_mutable_data()), 8, 52.0f);
+    for (size_t i = 0; i < 32; ++i)
+        EXPECT_EQ(root->data()[i], i >= 4 && i < 12 ? 41.0f : i >= 16 && i < 24 ? 52.0f : -99.0f);
+    auto destination = fixture.arena.getSharedTensor(BufferId::MTP_PROJECTED);
+    destination->mutable_data()[0] = 17.f;
+    EXPECT_FALSE(TransferEngine::instance().copyActivation(&first.tensor(), destination.get(), device, sizeof(float)).success);
+    EXPECT_FALSE(TransferEngine::instance().copyActivation(destination.get(), &first.tensor(), device, sizeof(float)).success);
+    EXPECT_EQ(destination->data()[0], 17.f);
+    EXPECT_EQ(root->data()[0], -99.f);
+    EXPECT_EQ(root->data()[4], 41.f);
+    EXPECT_THROW(FP32ArenaReshape::fromArenaRange(fixture.arena, buffer, {1, 1}, 1, device), std::invalid_argument);
+    EXPECT_THROW(FP32ArenaReshape::fromArenaRange(fixture.arena, buffer, {1, 2}, 31 * sizeof(float), device), std::invalid_argument);
+}
+
+/** @test The native-looking subrange binds exact offset but borrows the root event and allocation. */
+TEST(FP32ArenaReshape, PreparedDeviceSubrangeUsesOriginalRootPublication)
+{
+    llaminar2::testing::installHardwareFreeGPUContextFactories();
+    for (const auto device : {DeviceId::cuda(0), DeviceId::rocm(0)})
+    {
+        Backend backend(device.type);
+        Arena fixture(device);
+        constexpr auto rootID = BufferId::MTP_CONCAT;
+        auto root = fixture.arena.getSharedTensor(rootID);
+        root->setBackendForTesting(&backend);
+        auto view = FP32ArenaReshape::fromArenaRange(fixture.arena, rootID, {2, 4}, 32, device);
+        EXPECT_EQ(view.tensor().gpu_data_ptr(), nullptr);
+        TransferEngine::prepareDeviceOutput(&view.tensor(), device, stream());
+        EXPECT_EQ(backend.getAllocationCount(), 1);
+        view.sealStorage();
+        EXPECT_EQ(view.captureIdentity().byte_offset, 32);
+        EXPECT_EQ(view.captureIdentity().address, static_cast<const std::byte *>(root->gpu_data_ptr()) + 32);
+        EXPECT_EQ(view.tensor().gpu_data_ptr(), view.captureIdentity().address);
+        TransferEngine::publishDeviceWrite(&view.tensor(), device, stream());
+        EXPECT_EQ(root->coherenceState(), view.tensor().coherenceState());
+        auto *other = reinterpret_cast<void *>(0x12400);
+        TransferEngine::requireDeviceInput(&view.tensor(), device, other);
+        const auto joined = backend.getEventRecordsForStream(other);
+        ASSERT_FALSE(joined.empty());
+        EXPECT_EQ(joined.back().type, Backend::EventRecord::WAIT);
+        EXPECT_EQ(backend.getAllocationCount(), 1);
+    }
+}
 TEST(FP32ArenaReshape, RejectsInvalidOrUnretainedAdmission)
 {
     Arena fixture;

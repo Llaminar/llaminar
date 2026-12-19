@@ -22,6 +22,7 @@
 #include "tensors/TensorKernels.h"
 #include "utils/PerfStatsCollector.h"
 #include "kernels/cpu/CPUInvocationWorkspace.h"
+#include "CPUNativeNEONMoEChunk.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -451,11 +452,12 @@ namespace llaminar2::cpu::native_quantised
          * @param activation Exact admitted middle Q8 workspace, with one row per live route.
          * @param hidden Original hidden width.
          * @param intermediate Original expert width.
+         * @param swiglu_limit Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for plain SwiGLU.
          * @return Empty for other supported schedules, or whether the native team completed its publication.
          */
         static std::optional<bool> tryExecuteStandaloneMoEOneRow(std::span<const BatchedPrequantizedProjectionDesc> gate,
             std::span<const BatchedPrequantizedProjectionDesc> down, std::span<Q8_1Block> activation,
-            int hidden, int intermediate);
+            int hidden, int intermediate, float swiglu_limit = 0.0f);
 
         /**
          * @brief Check whether a one-token native MoE execution qualifies for in-team execution.
@@ -487,6 +489,10 @@ namespace llaminar2::cpu::native_quantised
                 void (*tile)(const RowEntry &, int) = nullptr;
                 void (*part_range)(const RowEntry &, int, int, int, float *, bool) = nullptr;
                 alignas(64) std::array<std::uint8_t, 64> lut{};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                CPUNativeNEONMoEChunk::AdmittedView neon_view{}; ///< Admitted native view of @ref weights.
+                multi_scale::NEONByteDot neon_dot = multi_scale::NEONByteDot::ASIMD; ///< Admitted native integer family.
+#endif
                 int blocks = 0;
                 int partitions = 0;
                 ISALevel isa = ISALevel::Scalar;
@@ -501,6 +507,7 @@ namespace llaminar2::cpu::native_quantised
             int gate_partitions = 0;
             int k_split = 1;
             ISALevel isa = ISALevel::Scalar;
+            float swiglu_limit = 0.0f; ///< Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for none.
             bool valid = false;
         };
 
@@ -531,7 +538,8 @@ namespace llaminar2::cpu::native_quantised
             std::span<const BatchedPrequantizedProjectionDesc> down,
             int hidden, int intermediate,
             int workers, ISALevel isa,
-            size_t splitk_partials_capacity);
+            size_t splitk_partials_capacity,
+            float swiglu_limit = 0.0f);
 
         /**
          * @brief Execute a pre-built @ref StandaloneMoEOneRowPlan inside an already-active OpenMP team.
@@ -553,7 +561,8 @@ namespace llaminar2::cpu::native_quantised
             std::span<const BatchedPrequantizedProjectionDesc> down,
             std::span<Q8_1Block> activation,
             int hidden, int intermediate,
-            float *splitk_partials, size_t splitk_partials_capacity);
+            float *splitk_partials, size_t splitk_partials_capacity,
+            float swiglu_limit = 0.0f);
 
         /**
          * @brief Execute unequal-M pre-quantized projections in one CPU team.
@@ -614,6 +623,7 @@ namespace llaminar2::cpu::native_quantised
          * @param gate_up_ownership Independent requested gate/up ownership; defaults to typed Auto.
          * @param down_ownership Independent requested down ownership; defaults to typed Auto.
          * @param down_route_order Optional original routing order for a complete shared Down bank.
+         * @param swiglu_limit Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for none.
          * @return `true` only when every team participant completes every phase.
          * @throws std::invalid_argument Before any phase writes for unsupported explicit ownership.
          */
@@ -632,7 +642,8 @@ namespace llaminar2::cpu::native_quantised
             std::span<float> partial_storage,
             FusedOutputJobOwnership gate_up_ownership = FusedOutputJobOwnership::Auto,
             FusedOutputJobOwnership down_ownership = FusedOutputJobOwnership::Auto,
-            std::optional<GroupedDownRouteOrder> down_route_order = std::nullopt);
+            std::optional<GroupedDownRouteOrder> down_route_order = std::nullopt,
+            float swiglu_limit = 0.0f);
 
         /**
          * @brief Execute a complete grouped MoE FFN (Gate+Up -> SwiGLU -> Q8_1 -> Down)
@@ -659,6 +670,7 @@ namespace llaminar2::cpu::native_quantised
          * @param activation_blocks_per_row Number of Q8_1 blocks per intermediate row.
          * @param down_descriptors Down descriptors (1 per active expert).
          * @param down_route_order Optional route-partition validation for indexed Down publication.
+         * @param swiglu_limit Positive DeepSeek-V4 SwiGLU operand clamp, or 0 for plain SwiGLU.
          * @return `true` when every phase completes cleanly; `false` on contract violation.
          */
         static bool execute_moe_grouped_fused_ffn(
@@ -673,7 +685,8 @@ namespace llaminar2::cpu::native_quantised
             int intermediate,
             int activation_blocks_per_row,
             std::span<const BatchedPrequantizedProjectionDesc> down_descriptors,
-            std::optional<GroupedDownRouteOrder> down_route_order = std::nullopt);
+            std::optional<GroupedDownRouteOrder> down_route_order = std::nullopt,
+            float swiglu_limit = 0.0f);
 
         /**
          * @brief Project router-published Q8_1 rows without requantizing hidden state.
@@ -761,10 +774,10 @@ namespace llaminar2::cpu::native_quantised
         template<int KSplit>
         static bool runPreparedFixedMoETilesSplitK(std::span<const PreparedMoERow> gate_plans,
             std::span<const PreparedMoERow> down_plans, std::span<Q8_1Block> activation,
-            int hidden, int intermediate, int gate_partitions, int workers, ISALevel isa);
+            int hidden, int intermediate, int gate_partitions, int workers, ISALevel isa, float swiglu_limit);
         static std::optional<bool> runPreparedFixedMoETiles(std::span<const BatchedPrequantizedProjectionDesc> gate,
             std::span<const BatchedPrequantizedProjectionDesc> down, std::span<Q8_1Block> activation,
-            int hidden, int intermediate, int workers);
+            int hidden, int intermediate, int workers, float swiglu_limit);
 
         /**
          * @brief Reject an unsupported explicit phase before any FFN payload write.

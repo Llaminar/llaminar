@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 using namespace llaminar2;
@@ -30,7 +31,7 @@ struct Pair final {
     const std::array<int,2> participants{0,1};
     std::string basename;
     MoEOverlaySharedBackingEpoch epoch;
-    Pair():epoch{MoEOverlaySharedBackingKind::ActivationRows,0,17,23,29}
+    Pair():epoch{MoEOverlaySharedBackingKind::PipelineActivation,0,17,23,29}
     {
         static std::atomic<unsigned> sequence{0};
         basename="startup-replay-"+std::to_string(::getpid())+"-"+std::to_string(++sequence);
@@ -62,6 +63,39 @@ std::optional<detail::MoEOverlaySharedBackingDeclarationV1> declaration(const Ow
     detail::MoEOverlaySharedBackingDeclarationV1 value;std::memcpy(&value,message.bytes.data(),sizeof(value));return value;
 }
 }
+/** @test The single-rank owner needs neither the named MPI mount quota nor startup packets. */
+TEST(MoEOverlaySharedBackingStartup, RankLocalMappingHasSealedExtentAndNoSharedName)
+{
+    Pair replay;
+    auto rank = replay.contexts[0];
+    const std::array<int,1> local{0};
+    const auto root=MPISessionOwner::sharedDirectory();
+    ASSERT_TRUE(root);
+    // The target worker gives the MPI mount 64 MiB. Verify an address beyond
+    // that quota without filling it (or depending on the test host's quota).
+    constexpr std::size_t extent=72u << 20u;
+    auto file=establishMoEOverlaySharedBacking(*rank,replay.epoch,0,local,replay.basename,extent);
+    ASSERT_GE(file.descriptor(),0);
+    EXPECT_TRUE(file.path().starts_with("memfd:"));
+    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(root->path())/replay.basename));
+    EXPECT_TRUE(replay.link->messages.empty());
+    EXPECT_EQ(::ftruncate(file.descriptor(),extent-4096),-1);
+    EXPECT_EQ(::ftruncate(file.descriptor(),extent+4096),-1);
+    EXPECT_THROW(file.requireExtent(extent-4096),std::runtime_error);
+    ASSERT_NO_THROW(file.requireExtent(extent));
+    auto *const view=static_cast<volatile unsigned char *>(::mmap(nullptr,extent,PROT_READ|PROT_WRITE,
+        MAP_SHARED,file.descriptor(),0));
+    ASSERT_NE(static_cast<const volatile void *>(view),MAP_FAILED);
+    view[extent-1]=37;
+    EXPECT_EQ(view[extent-1],37);
+    EXPECT_NO_THROW(file.unlink());
+    const int fd=file.descriptor();
+    file={};
+    EXPECT_EQ(::fcntl(fd,F_GETFD),-1);
+    EXPECT_EQ(view[extent-1],37); // mmap lifetime is still owned by the caller.
+    EXPECT_EQ(::munmap(const_cast<unsigned char *>(view),extent),0);
+}
+
 TEST(MoEOverlaySharedBackingStartup, ActualHandshakeReturnsOneOriginalFileWithOnlyLiveMetadata)
 {
     Pair pair;std::vector<std::size_t> source_bytes,peer_bytes;

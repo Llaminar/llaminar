@@ -30,6 +30,7 @@
 #include "backends/DeviceId.h"
 #include "backends/IBackend.h"
 #include "tensors/CoherenceState.h"
+#include "tensors/TensorType.h"
 #include "transfer/TransferMethod.h"
 
 // Forward declarations
@@ -1338,6 +1339,16 @@ namespace llaminar2
         void requireCapturedDeviceStorage(const CapturedDeviceStorageLease& lease,
             const TensorBase& tensor, DeviceId device, size_t bytes) const;
         TransferEngine() = default;
+
+        /** @return Whether the admitted participant has a native batch submission API. */
+        [[nodiscard]] static bool supportsPrefixArchiveCopyBatch(DeviceId device) noexcept;
+        /** @brief Submit independent live slices from immutable pools into archive leases.
+         * @details Destinations must be disjoint across the batch. The caller retains the
+         * source and both destination tiers through its existing publication event.
+         * The descriptor arrays are consumed during submission. Never called in capture.
+         */
+        static void submitPrefixArchiveCopyBatch(DeviceId device, std::span<void *const> destinations,
+            std::span<const void *const> sources, std::span<const size_t> bytes, void *stream);
 
         /**
          * @brief Initialize exact immutable metadata in an already admitted workspace region.
@@ -2738,6 +2749,45 @@ namespace llaminar2
         /// Upload tensor data from host to target device.
         /// Updates TensorCoherenceState appropriately.
         TransferResult upload(TensorBase *tensor, DeviceId target_device);
+
+        /**
+         * @brief Publish one original raw GPU weight with its persistent allocation claim.
+         * @param tensor Original host-backed owner, not a view or preallocated GPU root.
+         * @param original Borrow of the original rank worker and its admitted PMA.
+         * @param owner Persistent primary or additional model weight declaration.
+         * @param exactStream That worker's exact non-null setup stream, outside capture.
+         * @details The canonical tensor retains the exact lease until native free.
+         * This setup operation rejects migration, rewrites and foreign claims.
+         */
+        void admitAndUploadRawGPUWeight(TensorBase &tensor, const PreparedGPUContextUsePermit &original,
+            PhysicalMemoryOwner owner, void *exactStream);
+
+        /**
+         * @brief Allocate one exact device-only activation root, zero and event-publish it on its original setup stream.
+         * @param shape Complete native root shape; positive dimensions with representable byte extent.
+         * @param type Original FP32 activation or INT32 packed/control storage type.
+         * @param original Native context permit with the admitted ActivationArena bill.
+         * @param exactStream Original worker setup stream. Must be called on that worker before capture.
+         * @return Immutable storage placement with mutable device contents and no host backing.
+         */
+        [[nodiscard]] std::shared_ptr<TensorBase> admitGPUActivationRoot(
+            const std::vector<std::size_t> &shape, TensorType type, const PreparedGPUContextUsePermit &original, void *exactStream);
+
+        /** @brief Declare a device-only arena root, without allocation or contents publication.
+         * @details The first physical allocation claims the declared PMA, and native free precedes release.
+         * The producer must initialize any readable extent and publish on its exact stream.
+         */
+        [[nodiscard]] static std::shared_ptr<TensorBase> declareGPUActivationRoot(
+            const std::vector<std::size_t> &shape, TensorType type, DeviceId device,
+            const std::shared_ptr<PhysicalMemoryAuthority> &memory);
+
+        /**
+         * @brief Authenticate a borrowed live activation against its original PMA and exact device.
+         * @param tensor Already admitted native root, not a logical view.
+         * @param memory Original physical authority, never a parallel receipt.
+         * @param device Exact device that owns the activation.
+         */
+        void requireGPUActivationRoot(const TensorBase &tensor, const PhysicalMemoryAuthority &memory, DeviceId device) const;
 
         /// Download tensor data from device to host.
         /// Updates TensorCoherenceState appropriately.

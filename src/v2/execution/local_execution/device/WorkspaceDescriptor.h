@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include <algorithm>
 #include <memory>
 #include <limits>
 #include <stdexcept>
@@ -114,6 +115,41 @@ namespace llaminar2
             WorkspaceExecutionRegime::Any; ///< Participant lifetime classification
         WorkspaceContentLifetime content_lifetime =
             WorkspaceContentLifetime::ParticipantExecution; ///< Stored-byte lifetime
+        /**
+         * @brief Names this buffer may physically alias inside one participant.
+         *
+         * Declared on the side that proves the intervals disjoint: two names
+         * may share bytes when either member lists the other here and they are
+         * not mutual @ref simultaneous_with members. The planner treats such a
+         * pair as non-co-resident inside every participant that contains both
+         * names, exactly like names from two event-separated participants.
+         * Names not connected through an alias edge remain co-resident and are
+         * always summed (single physical authority, rule 15: only proven
+         * non-concurrent regions may overlay).
+         *
+         * Quotation uses the same deterministic interval placement as runtime;
+         * an alias chain never implies that its endpoints can overlap.
+         */
+        std::vector<std::string> alias_with = {};
+        /**
+         * @brief Names in the same alias family that are live simultaneously.
+         *
+         * Must be symmetric in the final declaration audit of a participant:
+         * if A lists B, B must list A, otherwise the plan fails. Simultaneous
+         * members never share bytes; quotation accounts for their disjoint intervals.
+         */
+        std::vector<std::string> simultaneous_with = {};
+
+        /// @return Whether this buffer may alias the named buffer.
+        [[nodiscard]] bool mayAlias(const std::string &other) const noexcept
+        {
+            return std::find(alias_with.begin(), alias_with.end(), other) != alias_with.end();
+        }
+        /// @return Whether this buffer declares itself live with the named buffer.
+        [[nodiscard]] bool simultaneousWith(const std::string &other) const noexcept
+        {
+            return std::find(simultaneous_with.begin(), simultaneous_with.end(), other) != simultaneous_with.end();
+        }
 
         // Default constructor
         WorkspaceDescriptor() = default;
@@ -176,50 +212,20 @@ namespace llaminar2
         bool empty() const noexcept { return buffers.empty() && !cpu_grouped_moe_storage && !cpu_router_q8_storage; }
 
         /**
-         * @brief Calculate total bytes needed for all buffers
+         * @brief Calculate total bytes needed for all buffers, honoring alias components.
          *
-         * Note: Does not account for alignment padding between buffers.
-         * Actual allocation may require more memory due to alignment.
-         *
-         * @return Sum of all buffer size_bytes
+         * @return Raw byte extent of the legal interval layout (alignment ignored).
          */
-        size_t named_bytes() const
-        {
-            size_t total = 0;
-            for (const auto &buf : buffers)
-            {
-                if (buf.size_bytes > std::numeric_limits<size_t>::max() - total)
-                    throw std::overflow_error("Named workspace byte sum overflows");
-                total += buf.size_bytes;
-            }
-            return total;
-        }
+        size_t named_bytes() const;
 
         /**
-         * @brief Calculate total bytes including worst-case alignment padding
+         * @brief Quote named buffers using the runtime placement rules and alignment.
          *
-         * Assumes each buffer needs up to (alignment-1) padding bytes.
-         *
-         * @return Upper bound on memory needed including alignment
+         * An absent alias target contributes no edge. A pair with no explicit
+         * alias edge, or with a reciprocal simultaneous edge, stays disjoint.
+         * @throws std::invalid_argument if the named layout cannot be placed.
          */
-        size_t named_bytes_with_alignment() const
-        {
-            size_t total = 0;
-            for (const auto &buf : buffers)
-            {
-                if (buf.alignment == 0 || (buf.alignment & (buf.alignment - 1)) != 0)
-                    throw std::invalid_argument("Named workspace alignment must be a positive power of two");
-                const size_t padding = buf.alignment - 1;
-                if (buf.size_bytes > std::numeric_limits<size_t>::max() - padding)
-                    throw std::overflow_error("Aligned workspace extent overflows");
-                const size_t aligned_size = (buf.size_bytes + padding) & ~padding;
-                if (aligned_size > std::numeric_limits<size_t>::max() - total)
-                    throw std::overflow_error("Aligned workspace byte sum overflows");
-                total += aligned_size;
-            }
-            return total;
-        }
-
+        size_t named_bytes_with_alignment() const;
         /** @return Complete CPU root contribution, coalescing a compatible grouped router once. */
         size_t cpu_grouped_bytes() const;
         /** @return Named logical bytes plus independently allocated typed roots. */

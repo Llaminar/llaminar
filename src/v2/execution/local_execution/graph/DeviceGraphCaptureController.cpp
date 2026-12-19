@@ -379,7 +379,6 @@ namespace llaminar2
         if (segment_cache.evidence_family == 0)
             throw std::overflow_error("Graph executable evidence identity exhausted");
 
-        const auto &order = graph.getExecutionOrder();
         const GraphNativeCaptureEnvelope native_capture_envelope =
             graph.nativeCaptureEnvelope();
         const bool device_owned_timeline_transaction =
@@ -444,6 +443,14 @@ namespace llaminar2
         graph.requireRetainedParticipantAuxiliaryRange();
         if(graph.retainedParticipantAuxiliaryRange() && !retained_parent_composition)
             throw std::invalid_argument("Participant auxiliary body requires its complete retained native parent");
+
+        // A contracted resident grid owns submission, not host completion.
+        // Generic topological traversal can legitimately interleave the next
+        // GPU layer and ready CPU stages. Form one logical service unit per
+        // authenticated cutpoint without adding any CUDA wait edge.
+        const auto ticket_order = retained_heterogeneous_authority
+            ? graph.retainedConcurrentTicketRecordingOrder() : std::vector<std::string>{};
+        const auto &order = retained_heterogeneous_authority ? ticket_order : graph.getExecutionOrder();
 
         bool current_capturable = false;
         bool first = true;

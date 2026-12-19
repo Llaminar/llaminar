@@ -1562,6 +1562,13 @@ namespace llaminar2
     {
         if (!acquireMoEKernelObject())
             return nullptr;
+        /*
+         * The kernel object may be shared (layer router/expert pipeline owner, or
+         * the CPU serial workspace across layers). Every expert stage installs its
+         * own clamp immediately before use, so each launch and each graph capture
+         * records this layer's value.
+         */
+        moe_kernel_->setExpertSwiGLUActivationPolicy(params_.swiglu_activation);
 
         if (params_.device_id.is_gpu() &&
             params_.routed_pipeline_kernel_owner)
@@ -3351,7 +3358,7 @@ namespace llaminar2
                             }
                             const auto candidate = CPUNativeQuantisedGemmKernel::tryExecuteStandaloneMoEOneRow(
                                 std::span(gate_up).first(2 * routes), std::span(down).first(routes), activation,
-                                d_model, intermediate);
+                                d_model, intermediate, params_.swiglu_activation.operandLimit());
                             if (candidate.has_value() && !*candidate)
                                 throw std::runtime_error("Prepared standalone CPU MoE did not complete its fixed worker team");
                             return candidate.value_or(false);
@@ -3506,7 +3513,7 @@ namespace llaminar2
                             scratch_up_batch_[info.batch_idx].get(),
                             scratch_out_.get(),
                             down_gemm, /*m=*/1, d_model, intermediate,
-                            getWorkspace()))
+                            getWorkspace(), ensureMoEKernel(), params_.swiglu_activation.operandLimit()))
                     {
                         LOG_ERROR("[MoEExpertComputeStage] CUDA decode SwiGLU/down projection failed for expert "
                                   << info.expert_id << " layer " << params_.layer_idx);
@@ -3588,11 +3595,22 @@ namespace llaminar2
                      * see one route while another sees several, yet both must
                      * materialize the same logical expert activation bytes.
                      */
-                    primitives::compute_swiglu_gpu_aligned_expert_serial(
-                        gate_fp32,
-                        up_fp32,
-                        swiglu_scratch_batch_[i].data(),
-                        intermediate);
+                    if (params_.swiglu_activation.clampsOperands())
+                    {
+                        // DeepSeek-V4: same contract program on clamped operands.
+                        for (int c = 0; c < intermediate; ++c)
+                            swiglu_scratch_batch_[i][static_cast<size_t>(c)] =
+                                device_swiglu_contract::swigluValue(
+                                    gate_fp32[c], up_fp32[c], params_.swiglu_activation.operandLimit());
+                    }
+                    else
+                    {
+                        primitives::compute_swiglu_gpu_aligned_expert_serial(
+                            gate_fp32,
+                            up_fp32,
+                            swiglu_scratch_batch_[i].data(),
+                            intermediate);
+                    }
                 }
 
                 // Phase 2b: Use the canonical expert down-projection launcher
@@ -3652,7 +3670,7 @@ namespace llaminar2
                                 /*m=*/1,
                                 d_model,
                                 intermediate,
-                                getWorkspace()))
+                                getWorkspace(), ensureMoEKernel(), params_.swiglu_activation.operandLimit()))
                         {
                             LOG_ERROR("[MoEExpertComputeStage] Decode SwiGLU/down projection failed for expert "
                                       << info.expert_id << " layer " << params_.layer_idx);
@@ -4719,7 +4737,8 @@ namespace llaminar2
                     intermediate,
                     swiglu_q8_blocks_per_row,
                     {down_projection_descriptors.data(), static_cast<size_t>(down_projection_count)},
-                    down_route_order))
+                    down_route_order,
+                    params_.swiglu_activation.operandLimit()))
             {
                 LOG_ERROR("[MoEExpertComputeStage] CPU NativeQuantised single-OMP "
                           "fused grouped FFN transaction failed in layer "
@@ -4827,6 +4846,16 @@ namespace llaminar2
                     return false;
                 }
 
+                // Both down variants consume these materialized rows: clamp once.
+                if (params_.swiglu_activation.clampsOperands() &&
+                    !ensureMoEKernel()->clampSwiGLUOperands(
+                        grouped_scratch_gate.get(), grouped_scratch_up.get(),
+                        expert_rows * intermediate, params_.swiglu_activation.operandLimit()))
+                {
+                    LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row SwiGLU operand clamp failed"
+                              << " layer=" << params_.layer_idx);
+                    return false;
+                }
                 const bool down_ok = verifier_rows && expert_rows > 1
                     ? down_gemm->
                           multiply_tensor_with_fused_swiglu_verifier_rows_decode_equivalent(
@@ -4848,7 +4877,7 @@ namespace llaminar2
                           expert_rows,
                           d_model,
                           intermediate,
-                          getWorkspace());
+                          getWorkspace(), nullptr, 0.0f);
                 if (!down_ok)
                 {
                     LOG_ERROR("[MoEExpertComputeStage] CPU grouped-row SwiGLU/down projection failed"

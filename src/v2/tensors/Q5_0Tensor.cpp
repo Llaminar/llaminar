@@ -10,6 +10,7 @@
  */
 
 #include "TensorClasses.h"
+#include "SIMDHelpers.h"
 #include "VnniPackContext.h"
 #include "../kernels/KernelFactory.h"
 #include "../utils/DebugEnv.h"

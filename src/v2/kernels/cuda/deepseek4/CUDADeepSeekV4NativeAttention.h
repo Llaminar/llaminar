@@ -1,0 +1,84 @@
+/**
+ * @file CUDADeepSeekV4NativeAttention.h
+ * @brief Native prefill/decode attention and raw-ring publication with exact device-issued geometry.
+ *
+ * This program is separate from the pre/post compute grids. It borrows the
+ * original layer's shortlist, attention and raw-ring operands, and records
+ * their real operations behind one native control producer. CSA uses a bounded
+ * cooperative score/shortlist program to reuse the original score scratch.
+ */
+#pragma once
+#include "kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
+#include "kernels/common/NativeCooperativeKernel.h"
+
+#include "kernels/common/DeviceRowRange.h"
+#include "kernels/deepseek4/DeepSeekV4Kernels.h"
+#include "kernels/deepseek4/DeepSeekV4PrefillDecodedKV.h"
+
+#include <memory>
+#include <optional>
+
+namespace llaminar2::deepseek4::cuda
+{
+    namespace split_output { struct FusedWoOutputCut; }
+    /** @brief Phase owns arithmetic and control geometry, not an inference from storage shape. */
+    enum class NativeAttentionPhase : std::uint8_t
+    {
+        CountedPrefill, CountedPrefillProjectionOwnsRaw, FixedDecodePosition, FixedDecodeProjectionOwnsRaw,
+        CountedTensorParallelPrefill ///< Original dense TP graph owns raw retirement in its projection role.
+    };
+
+    /** @brief Whether the owning TU compiled an explicit real sm_90 resident sparse entry. */
+    bool prefillDecodedKVCompiled() noexcept;
+    /** @brief The owning CUDA image's Q/P policy; callers never infer it from device naming. */
+    DecodedSparseQP prefillDecodedKVArithmetic() noexcept;
+    /** @brief Exact Hopper dense TP compressed-lane predicate; unaffected roles never bind a bank. */
+    bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int ratio);
+
+    /** @brief Borrowed from the owning participant workspace after reservation and materialization. */
+    struct NativeDecodedKVBinding
+    {
+        std::uint16_t *operandImage;
+        PrefillDecodedKVLayout layout;
+    };
+
+    /** @brief Original attention/state roles; a missing indexer is valid only for W/HCA. */
+    struct NativeAttentionBinding
+    {
+        DeviceRowRange rows;
+        SparseAttentionArgs attention;
+        RawStoreArgs raw;
+        std::optional<IndexerTopKArgs> indexer;
+        NativeAttentionPhase phase = NativeAttentionPhase::CountedPrefill;
+        std::optional<NativeDecodedKVBinding> decoded;
+        std::shared_ptr<const split_output::FusedWoOutputCut> fusedWo; ///< Exact additional original obligations; never inferred from scratch shape.
+        int admittedContext = 0; ///< Exact model context bound for fixed CSA scratch admission.
+        CountedSparseRecipe sparseRecipe = CountedSparseRecipe::Original; ///< Immutable counted fused attention member.
+    };
+
+    enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread };
+    struct SparseSpreadGeometry;
+    /** @brief Stable launch form from immutable admitted geometry, usable before preparation. */
+    [[nodiscard]] NativeAttentionDecodeMode nativeAttentionDecodeMode(DeviceId device,
+        NativeAttentionPhase phase, const SparseSpreadGeometry &geometry);
+
+    /** @brief Prepared graph-only attention chain, with no manufactured storage or launch arguments. */
+    class NativeAttentionProgram final
+    {
+    public:
+        /** @brief Authenticate original row aliases, geometry and loaded cooperative residency. */
+        [[nodiscard]] static NativeAttentionProgram prepare(DeviceId device, const NativeAttentionBinding &binding,
+            std::uint64_t workspaceGeneration,
+            NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+        /** @brief Record one selector and its exact original prefill or decode work/retirement roles. */
+        void record(void *stream, std::uint64_t workspaceGeneration) const;
+        /** @return Launch specialization sealed at preparation and embedded at capture. */
+        [[nodiscard]] NativeAttentionDecodeMode decodeMode() const noexcept;
+    private:
+        friend class DenseTPPrefillGridControl;
+        struct Impl;
+        /** @brief Retain the immutable native arguments and exact observed program resources. */
+        explicit NativeAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+        std::shared_ptr<const Impl> impl_;
+    };
+}

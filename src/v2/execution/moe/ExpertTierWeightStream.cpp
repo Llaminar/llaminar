@@ -22,6 +22,7 @@
 
 #include "../../kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
 #include "../../utils/FNV1a.h"
+#include "../../kernels/cpu/gemm/CPUNativeQuantisedDecode.h"
 
 #include <algorithm>
 #include <array>

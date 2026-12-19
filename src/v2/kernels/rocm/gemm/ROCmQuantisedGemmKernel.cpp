@@ -3157,7 +3157,8 @@ namespace llaminar2
             TensorBase *output,
             int m, int d_model, int intermediate,
             DeviceWorkspaceManager *workspace,
-            bool &executed)
+            bool &executed,
+            float swiglu_limit)
         {
             executed = false;
             if (!input || !gate_kernel || !up_kernel || !output ||
@@ -3276,7 +3277,7 @@ namespace llaminar2
                     impl_->d_scales_A_blockwise,
                     d_gsk_partials, gsk_partials_bytes,
                     m, intermediate, d_model,
-                    gate_policy, rocm_device_id_, gpu_stream_, d_live_rows))
+                    gate_policy, rocm_device_id_, gpu_stream_, d_live_rows, swiglu_limit))
             {
                 LOG_ERROR("[ROCmQuantisedGemmKernel::try_multiply_dual_q8_swiglu_down] Dual Q8 Gate+Up+SwiGLU kernel failed");
                 return false;

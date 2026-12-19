@@ -53,8 +53,11 @@
 
 
 #include "OrchestrationRunnerInternal.h"
+#include "models/deepseek4/DeepSeekV4DSparkBlockPlan.h"
+#include "models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.h"
 #include "collective/backends/CollectiveProviderPreload.h"
 #include "execution/moe/MoERoutedExpertStartupSeeding.h"
+#include "models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.h"
 
 namespace llaminar2
 {
@@ -1541,6 +1544,8 @@ namespace llaminar2
                 pending_exclusive_model_retirement.reset();
             }
         }
+        dspark_cpu_requirements_.reset();
+        dspark_cuda_requirements_.reset();
         model_ctx_.reset();
 
         if (exports_reusable_model_context)
@@ -1736,7 +1741,8 @@ namespace llaminar2
         try
         {
             planning_model_metadata_.emplace(exchangePlanningModelMetadata(mpi_ctx_, [&] {
-                return readPlanningModelMetadata(config_.model_path, config_.shared_predictor);
+                return readPlanningModelMetadata(config_.model_path, config_.shared_predictor,
+                    PlanningPairPublication::IncludeDSparkCapability);
             }));
         }
         catch (const std::exception &error)
@@ -2024,7 +2030,7 @@ namespace llaminar2
         weight_config.weight_precision = WeightPrecision::NATIVE;
         weight_config.use_mmap = config_.use_mmap;
         weight_config.shared_predictor = config_.shared_predictor;
-        weight_config.predictor_materialization = retainsMTPGraphCapacity(config_.mtp)
+        weight_config.predictor_materialization = plan_.dspark_block || retainsMTPGraphCapacity(config_.mtp)
             ? SharedPredictorMaterialization::Active : SharedPredictorMaterialization::Inactive;
         weight_config.predictor_repack_q4_0 =
             retainsMTPGraphCapacity(config_.mtp) &&
@@ -2975,6 +2981,34 @@ namespace llaminar2
             .local_runtime_device_policy = true,
         });
 
+        if (const auto &block = plan_.dspark_block)
+        {
+            if (device_configs.size() != 1 || imported_model_context_reuse_authority_ || dspark_cpu_requirements_ ||
+                dspark_cuda_requirements_ || snapshot_capture_setup_.enabled())
+                return setError("DeepSeek-V4 DSpark requires its one fresh original continuation without diagnostic graph variants");
+            auto &input = device_configs.front();
+            const auto &metadata = planningModelMetadata();
+            const auto original = PhysicalMemoryAllocatorIdentity{input.world_rank, input.device};
+            if (input.device.is_cpu())
+            {
+                dspark_cpu_requirements_ = deepseek4::DSparkCPUColdExecutionRequirements::declare(model_ctx_->concreteLoader(),
+                    metadata, original, block->contextLimit(), block->retainedRows(),
+                    {.proposalSupport = std::min(5, profile.vocab_size),
+                     .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)});
+                input.source_tensor_index = metadata.tensorIndex();
+                input.dspark_cpu = dspark_cpu_requirements_;
+            }
+            else
+            {
+                dspark_cuda_requirements_ = deepseek4::DeepSeekV4DSparkCUDAColdRequirements::declare(model_ctx_->concreteLoader(),
+                    metadata, original, block->contextLimit(), block->retainedRows(),
+                    {.proposalSupport = std::min(5, profile.vocab_size),
+                     .targetSupport = std::clamp(config_.top_k, 1, profile.vocab_size)});
+                input.source_tensor_index = metadata.tensorIndex();
+                input.dspark_cuda = dspark_cuda_requirements_;
+            }
+        }
+
         // CPU threads are not needed to observe GPUs. Only immutable role/BOM
         // declarations precede quotas; actual CPU0 map/object/pthread birth is
         // normal final-Admitted materialization before source/graph capture.
@@ -3208,6 +3242,67 @@ namespace llaminar2
             auto shadow_sel = selectLMHeadShadowAdmission(profile, device_configs, final_plan);
             if (shadow_sel.policy == LMHeadShadowScreenPolicy::CertifiedQ4_0L2Opt)
                 final_plan = std::move(shadow_sel.physical_plan);
+        }
+
+        // DeepSeek-V4 vision tower: admit the metadata-derived bytes of the
+        // tower selected for this rank's continuation before it is loaded, so
+        // the fit check and the admission certificate cover the complete load
+        // peak. A CPU continuation holds the host tower (VisionHostTower); a
+        // CUDA continuation holds the device tower (VisionDeviceTower on that
+        // GPU) plus the host request/load bound (VisionHostTower).
+        if (profile.deepseek_v4 && !config_.mmproj_path.empty())
+        {
+            VisionTowerMemoryDemand demand;
+            try
+            {
+                demand = deepseek4::visionTowerMemoryDemand(config_.mmproj_path, *mpi_ctx_, profile.d_model,
+                                                            plan_.primary_device.toLocalDeviceId());
+            }
+            catch (const std::exception &error)
+            {
+                return setError(std::string("DeepSeek-V4 vision tower admission failed: ") + error.what());
+            }
+            PhysicalMemoryPlanBuilder builder(final_plan);
+            bool host_line = false, device_line = !demand.device_tower.is_gpu();
+            for (const auto &bom : final_plan.resources())
+            {
+                // Each rank loads its own tower: only this rank's allocators.
+                if (bom.resource().world_rank != plan_.rank) continue;
+                for (const auto owner : {PhysicalMemoryOwner::VisionHostTower, PhysicalMemoryOwner::VisionDeviceTower})
+                {
+                    const std::size_t bytes = demand.bytesFor(bom.resource().device, owner);
+                    if (bytes == 0) continue;
+                    if (owner == PhysicalMemoryOwner::VisionHostTower)
+                    {
+                        if (host_line) continue; // one rank host allocator line
+                        host_line = true;
+                    }
+                    else device_line = true;
+                    builder.add(bom.resource(), owner, bytes);
+                }
+            }
+            if (!host_line)
+                return setError("DeepSeek-V4 vision tower has no admitted CPU allocator");
+            if (!device_line)
+                return setError("DeepSeek-V4 device vision tower has no admitted allocator for " +
+                                demand.device_tower.toString());
+            final_plan = builder.build();
+            if (!final_plan.fits())
+            {
+                // Name every exhausted member: on an integrated GPU the host
+                // and device lines share one pool with the model weights.
+                std::string deficits;
+                for (const auto &bom : final_plan.resources())
+                    if (bom.deficitBytes() > 0)
+                        deficits += " " + bom.resource().id() + " deficit_bytes=" + std::to_string(bom.deficitBytes());
+                if (deficits.empty())
+                    deficits = " the rank's shared host pool (CPU + integrated accelerator) is exhausted";
+                return setError("Memory plan validation failed — DeepSeek-V4 vision tower (host " +
+                                std::to_string(demand.host_bytes) + " bytes, device " +
+                                std::to_string(demand.device_bytes) + " bytes" +
+                                (demand.device_tower.is_gpu() ? " on " + demand.device_tower.toString() : "") +
+                                ") exceeds the admitted physical memory:" + deficits);
+            }
         }
 
         if (imported_model_context_reuse_authority_)
@@ -3876,6 +3971,8 @@ namespace llaminar2
 
     bool OrchestrationRunner::buildSingleDeviceComputeGraph()
     {
+        if (plan_.dspark_block && !dspark_cpu_requirements_ && !dspark_cuda_requirements_)
+            return setError("DeepSeek-V4 DSpark requires its original admitted cold pair");
         // Determine target device from execution plan
         DeviceId device = DeviceId::cpu();
         std::string device_source = "default (CPU)";
@@ -3933,7 +4030,9 @@ namespace llaminar2
 
         // Build config from execution plan via canonical factory
         auto runner_config = InferenceRunnerConfig::fromPlan(plan_);
+        runner_config.dspark_cpu = dspark_cpu_requirements_;
         runner_config.mtp_draft_diet = config_.mtp_draft_diet;
+        runner_config.dspark_cuda = dspark_cuda_requirements_;
         if (retained_prepared_weight_plan_validated_)
         {
             const auto weight_manager =

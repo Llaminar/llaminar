@@ -12,7 +12,9 @@
  */
 
 #include "CUDAMoEOverlayActivationPacketKernels.h"
+#include "CUDAHostedDispatchTicketLaunch.inc"
 #include "backends/cuda/CUDAHardwareMetadata.h"
+#include "backends/cuda/CUDADeferredKernelLaunch.h"
 
 #include <cuda_runtime.h>
 
@@ -61,6 +63,58 @@ namespace
     }
     /** Bounded route-slot blocks; each block walks additional slots grid-stride. */
     constexpr unsigned int kSparseRoutePayloadBlocks = 256u;
+
+#if CUDART_VERSION >= 13000
+    /**
+     * @brief Acquire the original CPU release and select its exact compact work.
+     * @param node Final owner-local payload node, which stays disabled for empty and abort.
+     * @param launch Immutable original CPU ticket and destination binding.
+     */
+    __global__ void acquireAndSelectCanonicalRouteTicketWork(cudaGraphDeviceNode_t node,
+        llaminar2::MoEOverlayCanonicalRouteTicketConsumeLaunch launch)
+    {
+        using namespace llaminar2;
+        using namespace moe_activation_packet_device;
+        awaitCanonicalRouteTicket(launch.control);
+        const auto control = snapshotPeerPublished(launch.control);
+        const auto status = static_cast<MoEOverlayCanonicalRouteTicketStatus>(control.publication_status);
+        const bool returned = moeOverlayCanonicalRouteTicketStatusSucceeded(status) && control.residency_epoch != 0u;
+        const bool aborted = status == MoEOverlayCanonicalRouteTicketStatus::Aborted &&
+            !control.residency_epoch && !control.live_entry_count;
+        if (!control.valid() || !control.publicationPending() || !(returned || aborted) ||
+            control.d_model != launch.d_model || static_cast<std::size_t>(control.route_capacity) != launch.route_capacity ||
+            control.live_entry_count > launch.route_capacity)
+            __trap();
+        const auto blocks = min(static_cast<unsigned>(control.live_entry_count), kCUDACanonicalTicketPayloadTileLimit);
+        if (blocks && cudaGraphKernelNodeSetGridDim(node, dim3(blocks)) != cudaSuccess)
+            __trap();
+        if (cudaGraphKernelNodeSetEnabled(node, blocks != 0u) != cudaSuccess)
+            __trap();
+    }
+
+    /**
+     * @brief Record one immutable acquire/extent control and one owner-local mutable payload handle.
+     * @param stream Explicit original capture stream.
+     * @param args Original mapped source and participant-local destination; copied at recording.
+     * @return CUDA graph declaration status. The caller follows it with the original acknowledgement.
+     */
+    cudaError_t recordCanonicalRouteTicketLiveWork(cudaStream_t stream,
+        llaminar2::MoEOverlayCanonicalRouteTicketConsumeLaunch args)
+    {
+        cudaGraphDeviceNode_t handle{};
+        void *control_args[]{&handle, &args};
+        void *work_args[]{&args};
+        cudaKernelNodeParams control{}, work{};
+        control.func = reinterpret_cast<void *>(acquireAndSelectCanonicalRouteTicketWork);
+        control.gridDim = control.blockDim = dim3(1u);
+        control.kernelParams = control_args;
+        work.func = reinterpret_cast<void *>(llaminar2::moe_activation_packet_device::materializeCanonicalRouteTicketKernel);
+        work.gridDim = dim3(1u); // Definition only; this node cannot submit unrevised.
+        work.blockDim = dim3(kThreads);
+        work.kernelParams = work_args;
+        return llaminar2::appendCUDADeferredKernelLaunch(stream, control, 2u, work);
+    }
+#endif
 
     /**
      * @brief Expose more PCIe reads once the row-owned grid reaches its bound.
@@ -389,34 +443,61 @@ extern "C" bool cudaMoEOverlayActivationConsumeReturn(
     return launchAccepted();
 }
 
+extern "C" bool cudaMoEOverlayPackHostedDispatchTicket(
+    const llaminar2::MoEOverlayHostedDispatchPackLaunch *launch,
+    int device_ordinal, void *stream)
+{
+    if (!launch || !launch->valid() || stream == cudaStreamLegacy || stream == cudaStreamPerThread ||
+        !selectLaunchContext(device_ordinal, stream)) return false;
+    const auto exact = reinterpret_cast<cudaStream_t>(stream);
+    using namespace llaminar2::moe_hosted_dispatch_cuda;
+    if (launch->hidden.capacity == 1)
+    {
+        publishSingleHostedDispatchTicket<<<1u, kHostedDispatchThreads, 0u, exact>>>(*launch);
+        return launchAccepted();
+    }
+#if CUDART_VERSION >= 13000
+    return recordHostedDispatchTicketRows(exact, *launch) == cudaSuccess;
+#else
+    return false;
+#endif
+}
+
 extern "C" bool cudaMoEOverlayConsumeCanonicalRouteTicket(
     const llaminar2::MoEOverlayCanonicalRouteTicketConsumeLaunch *launch,
     int device_ordinal,
     void *stream)
 {
-    if (!launch || !launch->valid() ||
+    if (!launch || !launch->valid() || stream == cudaStreamLegacy || stream == cudaStreamPerThread ||
         !selectLaunchContext(device_ordinal, stream))
-    {
         return false;
-    }
-    // Route-row tiles amortize mapped metadata; the grid strides over rows.
-    const unsigned int blocks = static_cast<unsigned int>(std::min<std::size_t>(
-        kSparseRoutePayloadBlocks, launch->route_capacity));
+    using namespace llaminar2;
     const auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-    llaminar2::moe_activation_packet_device::awaitCanonicalRouteTicketKernel
-        <<<1u, 1u, 0u, cuda_stream>>>(*launch);
-    if (!launch->metadataOnly() && launch->route_capacity <= 32u)
+    if (!launch->metadataOnly() && launch->route_capacity <= kCUDACanonicalTicketBoundedSlots)
     {
-        llaminar2::moe_activation_packet_device::
-            materializeAndAcknowledgeSingleRowCanonicalRouteTicketKernel
+        moe_activation_packet_device::materializeAndAcknowledgeSingleRowCanonicalRouteTicketKernel
             <<<1u, 1024u, 0u, cuda_stream>>>(*launch);
         return launchAccepted();
     }
-    if (!launch->metadataOnly())
+    if (launch->work == MoEOverlayCanonicalRouteTicketWork::RetainedLiveCanonicalRows)
     {
-        llaminar2::moe_activation_packet_device::
-            materializeCanonicalRouteTicketKernel
-            <<<blocks, kThreads, 0u, cuda_stream>>>(*launch);
+#if CUDART_VERSION >= 13000
+        if (recordCanonicalRouteTicketLiveWork(cuda_stream, *launch) != cudaSuccess) return false;
+#else
+        return false;
+#endif
+    }
+    else
+    {
+        moe_activation_packet_device::awaitCanonicalRouteTicketKernel<<<1u, 1u, 0u, cuda_stream>>>(*launch);
+        if (!launch->metadataOnly())
+        {
+            // Other declared transport modes retain their own production geometry.
+            const auto blocks = static_cast<unsigned>(std::min<std::size_t>(
+                kCUDACanonicalTicketPayloadTileLimit, launch->route_capacity));
+            moe_activation_packet_device::materializeCanonicalRouteTicketKernel
+                <<<blocks, kThreads, 0u, cuda_stream>>>(*launch);
+        }
     }
     /* A separate warp-coalesced node cannot race multi-row materialization blocks.
      * Its exact-stream release is the sole authority permitting host payload reuse. */

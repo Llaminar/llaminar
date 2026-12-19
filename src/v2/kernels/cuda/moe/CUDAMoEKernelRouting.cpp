@@ -686,6 +686,13 @@ namespace llaminar2
         // cache and hidden bank; capture only consumes their retained addresses.
         const bool q8_prefill = gate_is_fp32 &&
             debugEnv().gemm.cuda_moe_router_prefill == CUDARouterPrefillArithmetic::Q8;
+        // The opt-in Q8 prefill router has no scored selection stage; the
+        // ordinary and owned-row FP routers both apply it.
+        if (!router_scoring_.isSoftmax() && q8_prefill)
+        {
+            LOG_ERROR("[CUDAMoEKernel] scored (sqrt-softplus) routing does not implement the Q8 prefill router");
+            return false;
+        }
         invalidateRouterQ8HiddenPublication();
         if (!prepareRequiredRouterQ8Hidden(seq_len, d_model, top_k))
             return false;
@@ -751,7 +758,13 @@ namespace llaminar2
                 .format = gate_is_fp32 ? MoERouterPreparedFormat::FP32 :
                     (gate_type == TensorType::FP16 ? MoERouterPreparedFormat::FP16 : MoERouterPreparedFormat::BF16),
                 .gate = gate_weights, .logits = d_route_logits_,
-                .selected = owned->selected, .selected_bytes = owned->selected_bytes};
+                .selected = owned->selected, .selected_bytes = owned->selected_bytes,
+                .scored = {.enabled = !router_scoring_.isSoftmax(), .bias = router_scoring_.selection_bias,
+                           .hash_table = router_scoring_.hash_table, .hash_vocab = router_scoring_.hash_vocab,
+                           .token_ids = router_scoring_.token_ids, .route_scale = router_scoring_.route_scale,
+                           .image_bias = router_scoring_.image_bias,
+                           .image_sentinel_base = router_scoring_.image_sentinel_base,
+                           .image_sentinel_count = router_scoring_.image_sentinel_count}};
             const bool submitted = cuda::routeOwnedRows(launch, stream, router_q8_prefill_hardware_);
             if (submitted && gate_type == TensorType::FP16)
                 PerfStatsCollector::addCounter("cuda_moe", "router_fp16_owned_operands", 1.0, {}, {},
@@ -782,10 +795,21 @@ namespace llaminar2
                  {"d_model", std::to_string(d_model)},
                  {"num_experts", std::to_string(num_experts)}});
         }
+        const bool scored = !router_scoring_.isSoftmax();
+        if (scored &&
+            !cudaMoE_scored_router_logit_transform(d_route_logits_, seq_len, num_experts, top_k,
+                router_scoring_.selection_bias, router_scoring_.hash_table, router_scoring_.hash_vocab,
+                router_scoring_.token_ids, device_effective_seq_len, device_ordinal_, getStream(),
+                router_scoring_.image_bias, router_scoring_.image_sentinel_base, router_scoring_.image_sentinel_count))
+            return false;
         if (!cudaMoE_softmax_topk(d_route_logits_, output_indices, output_weights,
-                                  seq_len, num_experts, top_k, normalize_weights,
+                                  seq_len, num_experts, top_k, normalize_weights || scored,
                                   device_ordinal_, getStream(),
                                   device_effective_seq_len))
+            return false;
+        if (scored && router_scoring_.route_scale != 1.0f &&
+            !cudaMoE_scale_route_weights(output_weights, seq_len, top_k, router_scoring_.route_scale,
+                                         device_effective_seq_len, device_ordinal_, getStream()))
             return false;
         return true;
     }
@@ -822,7 +846,7 @@ namespace llaminar2
     {
         if (count <= 0)
             return;
-        cudaMoE_swiglu(gate, up, count, device_ordinal_, getStream());
+        cudaMoE_swiglu(gate, up, count, device_ordinal_, getStream(), swiglu_limit_);
     }
 
     void CUDAMoEKernel::weightedAdd(float *output, const float *input, float weight, int count)
@@ -1412,6 +1436,22 @@ namespace llaminar2
             if (!route_ok)
                 return false;
         }
+        const bool scored = !router_scoring_.isSoftmax();
+        if (scored)
+        {
+            if (q8_router_requested)
+            {
+                LOG_ERROR("[CUDAMoEKernel::decodeRouteSelect] scored routing does not support the Q8 router");
+                return false;
+            }
+            if (!cudaMoE_scored_router_logit_transform(d_route_logits_, 1, num_experts, top_k,
+                    router_scoring_.selection_bias, router_scoring_.hash_table, router_scoring_.hash_vocab,
+                    router_scoring_.token_ids, nullptr, device_ordinal_, stream,
+                    router_scoring_.image_bias, router_scoring_.image_sentinel_base,
+                    router_scoring_.image_sentinel_count))
+                return false;
+            normalize_weights = true;
+        }
         const bool unique_owner_route =
             row_execution_policy == RoutedExpertRowExecutionPolicy::ParticipantAssigned &&
             prepared_decode_resident_set_policy_ ==
@@ -1457,6 +1497,12 @@ namespace llaminar2
                                            stream,
                                            active_row_count_device);
         if (!route_ready)
+            return false;
+        // Both owner variants publish into the same runtime layer; the
+        // DeepSeek-V4 route scale applies after either selection.
+        if (scored && router_scoring_.route_scale != 1.0f &&
+            !cudaMoE_scale_runtime_route_weights(runtime_layer, legacy_weights, top_k,
+                                                 router_scoring_.route_scale, device_ordinal_, stream))
             return false;
         if (write_legacy_outputs)
         {
@@ -2717,6 +2763,27 @@ namespace llaminar2
         swiGLU(static_cast<float *>(gate->gpu_data_ptr()),
                static_cast<const float *>(up->gpu_data_ptr()), count);
         markDeviceWritten(gate, device, stream);
+    }
+
+    bool CUDAMoEKernel::clampSwiGLUOperands(ITensor *gate, ITensor *up, int count, float limit)
+    {
+        if (limit <= 0.0f)
+            return true;
+        if (count <= 0 || !gate || !up || gate->numel() < static_cast<size_t>(count) ||
+            up->numel() < static_cast<size_t>(count))
+            return false;
+        void *stream = requireStream("CUDAMoEKernel::clampSwiGLUOperands");
+        const DeviceId device = deviceId();
+        if (!requireTensorOnDevice(gate, device, stream, "gate") ||
+            !requireTensorOnDevice(up, device, stream, "up"))
+            return false;
+        if (!cudaMoE_swiglu_clamp_operands(static_cast<float *>(gate->gpu_data_ptr()),
+                                           static_cast<float *>(up->gpu_data_ptr()),
+                                           count, limit, device_ordinal_, stream))
+            return false;
+        markDeviceWritten(gate, device, stream);
+        markDeviceWritten(up, device, stream);
+        return true;
     }
 
     void CUDAMoEKernel::weightedAddFromTensors(ITensor *output, ITensor *input, float weight, int count)

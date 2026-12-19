@@ -31,6 +31,10 @@ RUN --mount=type=bind,from=seed,target=/seed \
 DOCKERFILE
         ;;
     save)
+        # Reclaim intermediate BuildKit build layers (keeping exec.cachemount
+        # intact!) before exporting the multi-GB ccache mount so large PRs
+        # cannot exhaust the GitHub Actions runner root disk during tar export.
+        docker buildx prune -f --filter "type!=exec.cachemount" >/dev/null 2>&1 || true
         # Export into a fresh directory so evicted objects from the restored
         # archive cannot sneak back into the new cache or grow it past its cap.
         # Stream a single tar archive instead of BuildKit type=local FileSync,

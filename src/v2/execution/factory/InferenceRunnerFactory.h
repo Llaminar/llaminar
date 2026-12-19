@@ -82,6 +82,7 @@
 namespace llaminar2
 {
     class IGlobalTPContext;
+    namespace deepseek4 { class DSparkCPUColdExecutionRequirements; }
 
     class RetainedHostServiceDeclarations;
 
@@ -116,6 +117,10 @@ namespace llaminar2
     {
         int max_seq_len = 4096;
         int activation_seq_len = 0;
+        /** Original admitted paired CPU plan for the concrete single-participant factory. */
+        std::shared_ptr<const deepseek4::DSparkCPUColdExecutionRequirements> dspark_cpu;
+        /** Original admitted paired CUDA plan for the concrete single-participant factory. */
+        std::shared_ptr<const deepseek4::DeepSeekV4DSparkCUDAColdRequirements> dspark_cuda;
         /// Exact frozen CPU endpoint/worker root declarations retained with admission.
         std::vector<std::shared_ptr<const CPUSerialExpertStorageAdmission>> cpu_serial_expert_storage;
         /// Immutable admitted participant programs, copied into both factory paths.
@@ -130,6 +135,7 @@ namespace llaminar2
 
         // Activation precision
         ActivationPrecision activation_precision = ActivationPrecision::FP32;
+        deepseek4::CountedRoutedArithmetic deepseek_v4_routed_prefill_arithmetic = deepseek4::kDefaultCountedRoutedArithmetic;
 
         // Fused attention backend selection
         // - JIT: AVX-512 VNNI optimized (default)
@@ -353,6 +359,7 @@ namespace llaminar2
             config.ordinary_terminal_projection = runtime.ordinary_terminal_projection;
             config.batch_size = runtime.batch_size;
             config.activation_precision = runtime.activation_precision;
+            config.deepseek_v4_routed_prefill_arithmetic = runtime.deepseek_v4_routed_prefill_arithmetic;
             config.kv_cache_precision = runtime.kv_cache_precision;
             config.tp_allreduce_precision_override =
                 runtime.tp_allreduce_precision_override;

@@ -16,6 +16,7 @@
 
 #include "backends/cuda/CUDAHardwareMetadata.h"
 #include "kernels/common/NativeCooperativeKernel.cuh"
+#include "kernels/cuda/gemm/CUDARetainedKpartProjection.cuh"
 #include "kernels/cuda/moe/CUDARetainedHCPrefix.cuh"
 #include "kernels/cuda/qwen4exp/CUDARetainedQuantisedSubTile.cuh"
 #include "kernels/common/GeneralCompatDispatchWarning.h"
@@ -570,7 +571,7 @@ namespace
 #pragma unroll 1
                 for (unsigned b = blk_begin; b < blk_end; ++b)
                 {
-                    sum = __fadd_rn(sum, moe::retainedNativeQuantisedBlockDynamic(
+                    sum = __fadd_rn(sum, retained_projection::retainedNativeQuantisedBlockDynamic(
                         w, b, col, act_codes + b * 32u, act_scales[b]));
                 }
             }
@@ -637,7 +638,7 @@ namespace
 #pragma unroll 1
                 for (unsigned b = blk_begin; b < blk_end; ++b)
                 {
-                    sum = __fadd_rn(sum, moe::retainedNativeQuantisedBlockDynamic(
+                    sum = __fadd_rn(sum, retained_projection::retainedNativeQuantisedBlockDynamic(
                         w, b, col, act_codes + b * 32u, act_scales[b]));
                 }
             }

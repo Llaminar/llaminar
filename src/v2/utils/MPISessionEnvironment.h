@@ -27,7 +27,7 @@ namespace llaminar2::mpi_session
         PrteLocalTemporaryDirectory, PrteRemoteTemporaryDirectory,
         RequiredProtocol, ReadyPublication, ModuleDirectory, ComponentPath,
         DynamicComponents, Selector, ExportList, InternalExportList,
-        OmWorldSize, PmiSize, PmixNamespace, MpiLocalRank, Count
+        OmWorldSize, PmiSize, PmixNamespace, MpiLocalRank, ProcessIdentityPolicy, Count
     };
     /** @brief One source-declared variable; callers cannot supply arbitrary names to the reader. */
     struct EnvironmentBinding
@@ -117,6 +117,8 @@ namespace llaminar2::mpi_session
         for (const auto &binding : kExternalBindings)
             if (binding.key == key)
                 return binding.name;
+        if (key == EnvironmentKey::ProcessIdentityPolicy)
+            return "LLAMINAR_MPI_PROCESS_IDENTITY";
         throw std::invalid_argument("Unknown MPI bootstrap environment key");
     }
 

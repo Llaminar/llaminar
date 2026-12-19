@@ -4,6 +4,7 @@
  */
 
 #include "Qwen35MoEGraphInternal.h"
+#include "models/deepseek4/DeepSeekV4RouterDeclaration.h"
 
 namespace llaminar2
 {
@@ -155,8 +156,9 @@ namespace llaminar2
                 "; refusing to lower the request through the non-overlay routed path");
         }
 
-        const bool mapped_intermediate_shards = intermediateShardArena() && overlay_plan &&
-            hasMappedGPUCPUIntermediateShardTopology(*overlay_plan);
+        const auto shard_path = selectGPUIntermediateShardGraphPath(overlay_plan.get(), device,
+            intermediateShardArena() != nullptr, bool(config_.deepseek_v4), retainsMTPGraphCapacity(config_.mtp));
+        const bool mapped_intermediate_shards = shard_path == GPUIntermediateShardGraphPath::MappedEndpoint;
         const auto mapped_shard_phase = mapped_intermediate_shards &&
                 !mtp_sidecar_context && !config_.grouped_mtp_verifier && !config_.live_mtp_request_batch_condition &&
                 forward_execution_phase_ == ForwardExecutionPhase::Prefill
@@ -205,7 +207,8 @@ namespace llaminar2
 #endif
             return false;
         }();
-        if (intermediateShardArena() && !mapped_intermediate_shards)
+        if (shard_path == GPUIntermediateShardGraphPath::NativeShard ||
+            shard_path == GPUIntermediateShardGraphPath::NativeShardWithoutCompactEndpoint)
         {
             if (!use_expert_overlay || batch_size != 1)
                 throw std::invalid_argument("GPU F-shard model lowering requires its original overlay and one device-owned row prefix; request-major rows are not wired");
@@ -497,8 +500,10 @@ namespace llaminar2
                 throw std::logic_error("Qwen35 MoE singleton native lowering differs from its complete admitted stage ownership");
             return true;
         }();
+        const bool resident_local_whole_experts = !use_expert_overlay && !mtp_sidecar_context &&
+            declaresResidentLocalWholeExperts(device);
         const bool resolved_fully_replicated_local_rows =
-            single_participant_overlay_local ||
+            resident_local_whole_experts || single_participant_overlay_local ||
             (resolved_local_tp_replicated_fast_candidate &&
              !phase_split_local_tp_apportioned_gpu_prefill) ||
             (!use_expert_overlay &&
@@ -894,7 +899,7 @@ namespace llaminar2
          */
         const bool bind_overlay_epoch = use_expert_overlay;
         if (total_tokens == 1 &&
-            (mapped_intermediate_shards ||
+            (resident_local_whole_experts || mapped_intermediate_shards ||
              (rocm_env.moe_grouped_decode && rocm_env.moe_device_routed_decode && runtime_table_eligible)))
         {
             moe_runtime_table = moeRuntimeTableForDevice(
@@ -2576,8 +2581,8 @@ namespace llaminar2
         // =====================================================================
         // Stage 1: Pre-FFN RMSNorm (fused with attention residual add)
         // =====================================================================
-        std::optional<Qwen4ExpHyperconnectionBuilder::BlockRead> residual_read;
-        if (config_.flash_next)
+        std::optional<ResidualBlockRead> residual_read;
+        if (config_.usesResidualTrunk())
         {
             residual_read.emplace(addBranchBlockRead(graph, prefix, buffers,
                 layer_idx, total_tokens, device, ResidualBlock::FeedForward, predictor));
@@ -2697,6 +2702,9 @@ namespace llaminar2
                 device.is_gpu() && batch_size == 1
                     ? routed_live_rows
                     : nullptr;
+            if (config_.deepseek_v4)
+                deepseek4::bindRouterDeclaration(route_params, *config_.deepseek_v4, layer_idx, layer,
+                    modelForwardInput(), !deepseek4::graphAdmitsPromptImages(config_));
             route_params.output_indices = routing_indices;
             route_params.output_weights = routing_weights;
             route_params.input_buffer_id = buffers.idFor(BufferId::NORMALIZED);
@@ -3032,6 +3040,11 @@ namespace llaminar2
                 expert_params.down_exps = layer.moe_down_exps;
                 expert_params.expert_intermediate = expert_intermediate;
                 expert_params.layer_idx = layer_idx;
+                // DeepSeek-V4 clamps routed-expert SwiGLU operands per layer.
+                expert_params.swiglu_activation = config_.deepseek_v4
+                    ? config_.deepseek_v4->layer(layer_idx).routedSwiGLU : ExpertSwiGLUActivationPolicy{};
+                expert_params.shared_swiglu_activation = config_.deepseek_v4
+                    ? config_.deepseek_v4->layer(layer_idx).sharedSwiGLU : ExpertSwiGLUActivationPolicy{};
                 expert_params.routing_indices = routing_indices;
                 expert_params.routing_weights = routing_weights;
                 expert_params.routing_indices_buffer_id = buffers.idFor(BufferId::MOE_EXPERT_INDICES);
@@ -3051,7 +3064,7 @@ namespace llaminar2
                         ? MoEDecodeDescriptorSource::RuntimePlacementTable
                         : MoEDecodeDescriptorSource::StaticDescriptorTable;
                 expert_params.runtime_decode_has_explicit_owner_metadata =
-                    single_participant_overlay_local ||
+                    resident_local_whole_experts || single_participant_overlay_local ||
                     masked_local_tp_overlay_decode_runtime_table ||
                     captured_distributed_overlay_runtime_table ||
                     full_local_tp_replicated_overlay_decode_runtime_table ||
@@ -4674,7 +4687,7 @@ namespace llaminar2
                 const bool standard_gpu_runtime_table_requested =
                     device.is_gpu() &&
                     moe_runtime_table &&
-                    (serial_decode_runtime_table_requested ||
+                    (resident_local_whole_experts || serial_decode_runtime_table_requested ||
                      grouped_main_verifier_layer);
                 if (standard_gpu_runtime_table_requested)
                 {

@@ -723,7 +723,7 @@ namespace llaminar2
                         gateup_table.weight_format,
                         device_ordinal_,
                         producer_stream,
-                        execution);
+                        execution, swiglu_limit_);
                 },
                 [&](const EnqueuedWorkspaceRead<float> &read)
                 {
@@ -850,7 +850,7 @@ namespace llaminar2
                     execution,
                     grouped_prefill_grouping_.scopeForProjection(seq_len, top_k), owner_admission,
                     owner_admission ? &owner_completed : nullptr, d_grouped_population_selection_, &grouped_submitted,
-                    singleton_sources, grouping_offset_slots ? &grouping_directory : nullptr, original_routed_key.routed_sources);
+                    singleton_sources, grouping_offset_slots ? &grouping_directory : nullptr, original_routed_key.routed_sources, swiglu_limit_);
             },
             [&](const EnqueuedWorkspaceRead<float> &read)
             {
@@ -1206,7 +1206,7 @@ namespace llaminar2
                         gateup_table.weight_format,
                         device_ordinal_,
                         producer_stream,
-                        execution);
+                        execution, swiglu_limit_);
                 },
                 [&](const EnqueuedWorkspaceRead<float> &read)
                 {
@@ -1280,7 +1280,8 @@ namespace llaminar2
                 static_cast<float*>(workspace_->getBuffer(MoEWorkspaceBuffers::ROCM_SHARED_GATE)),
                 address(frontier->sharedInputGate),
                 address(frontier->sharedGateScratch),address(frontier->sharedUpScratch),address(frontier->routedOutput),
-                address(frontier->sharedOutput),address(frontier->combined),d_canonical_route_contributions};
+                address(frontier->sharedOutput),address(frontier->combined),d_canonical_route_contributions,
+                frontier->routedActivation.operandLimit(),frontier->sharedActivation.operandLimit()};
             program::DirectBankInput direct;
             if(frontier->directRouter.indices) {
                 const auto& router=frontier->directRouter;
@@ -1370,7 +1371,7 @@ namespace llaminar2
                     producer_stream,
                     execution,
                     MoEPrefillRouteScope::SelectedRoutes, owner_admission,
-                    owner_admission ? &owner_completed : nullptr, d_grouped_population_selection_, &grouped_submitted);
+                    owner_admission ? &owner_completed : nullptr, d_grouped_population_selection_, &grouped_submitted, {}, nullptr, {}, swiglu_limit_);
             },
             [&](const EnqueuedWorkspaceRead<float> &read)
             {
@@ -2031,6 +2032,8 @@ public:
         mix(reinterpret_cast<std::uintptr_t>(rows.count));mix(rows.count_capacity);mix(rows.first_physical_row);
         mix(rows.physical_rows);mix(rows.repeats_per_row);mix(rows.schema_version);
         mix(args_.hidden_columns);mix(args_.routed_columns);mix(args_.shared_columns);mix(args_.experts);mix(args_.top_k);mix(args_.resident_grid);
+        mix(std::bit_cast<std::uint32_t>(args_.routed_swiglu_limit));
+        mix(std::bit_cast<std::uint32_t>(args_.shared_swiglu_limit));
         mix(args_.execution.routed_gate);mix(args_.execution.routed_down);
         mix(args_.execution.shared_gate);mix(args_.execution.shared_down);
         mix(args_.original.firstIntermediateColumn());mix(args_.original.intermediateColumns());
@@ -2461,6 +2464,8 @@ std::unique_ptr<PreparedResidentMoEFFN> ROCmMoEKernel::prepareResidentMoEFFNImpl
         intermediate_values*NativeQuantisedGroupedDecodePolicy::maximum_k_partitions*sizeof(float)));
     args.down_partials=static_cast<float*>(bind(MoEWorkspaceBuffers::DOWN_PARTIALS,
         size_t(request.top_k)*H*NativeQuantisedGroupedDecodePolicy::maximum_k_partitions*sizeof(float)));
+    args.routed_swiglu_limit=request.routed_activation.operandLimit();
+    args.shared_swiglu_limit=request.shared_activation.operandLimit();
     args.swiglu_q8=static_cast<int8_t*>(bind(MoEWorkspaceBuffers::DECODE_SWIGLU_INT8,intermediate_values));
     args.swiglu_scales=static_cast<float*>(bind(MoEWorkspaceBuffers::DECODE_SWIGLU_SCALES,intermediate_values/32*sizeof(float)));
     const rocm::ResidentMoEFFNPolicyMasks masks{

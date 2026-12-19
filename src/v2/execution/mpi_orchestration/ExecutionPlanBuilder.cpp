@@ -18,6 +18,7 @@
  */
 
 #include "ExecutionPlanBuilder.h"
+#include "config/DeepSeekV4FastArithmeticAdmission.h"
 #include "planning/RankHardwareOwnership.h"
 #include "../moe/MoERoutedExpertPlacementPlan.h"
 #include "../../utils/Logger.h"
@@ -29,6 +30,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include "models/ModelCapabilities.h"
 
 namespace llaminar2
 {
@@ -505,6 +507,66 @@ namespace llaminar2
                 config.mtp.sidecar_dense_policy, terminal_devices, terminal_ranks, model_config);
             for (auto &plan : plans)
                 plan.runtime.mtp.sidecar_dense_policy = sidecar_policy;
+        }
+
+        const auto caps = modelCapabilitiesOf(model_config.name);
+        // Every compute role, routed expert tiers included, must run on a
+        // backend the model declares. Checked here, before any weight loads.
+        const auto any_device = [&](const auto &predicate) {
+            const bool planned = std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
+                return predicate(plan.primary_device) || std::ranges::any_of(plan.local_tp_devices, predicate) ||
+                    std::ranges::any_of(plan.local_pp_devices, predicate) ||
+                    std::ranges::any_of(plan.local_pp_stage_tp_info, [&](const auto &stage) {
+                        return std::ranges::any_of(stage.devices, predicate);
+                    }) || std::ranges::any_of(plan.my_domains, [&](const auto &domain) {
+                        return std::ranges::any_of(domain.devices, predicate);
+                    });
+            });
+            return planned || (config.moe_routed_expert_plan &&
+                std::ranges::any_of(config.moe_routed_expert_plan->domains, [&](const auto &domain) {
+                    return std::ranges::any_of(domain.participants, predicate);
+                }));
+        };
+        if (caps.compute != ModelBackendSupport{} && any_device([&](const GlobalDeviceAddress &device) {
+                return !caps.compute.admits(device.device_type);
+            }))
+            throw std::invalid_argument(std::string(caps.unsupported_backend_message));
+        // The vision tower runs on the dense continuation; expert-only tiers
+        // never execute it. Reject an unsupported continuation backend here,
+        // before the tower or any weight loads.
+        if (!config.mmproj_path.empty() &&
+            std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
+                const auto unsupported = [&](const GlobalDeviceAddress &device) {
+                    return !caps.prompt_images.admits(device.device_type);
+                };
+                return unsupported(plan.primary_device) || std::ranges::any_of(plan.local_tp_devices, unsupported) ||
+                    std::ranges::any_of(plan.local_pp_devices, unsupported);
+            }))
+            throw std::invalid_argument(std::string(caps.prompt_images_message));
+        // A CUDA participant must be servable by the objects in this binary;
+        // capability comes from the observed card the address names.
+        if (caps.cuda_build_requirement != ModelCUDABuildRequirement::None && any_device([&](const GlobalDeviceAddress &device) {
+                if (device.device_type != DeviceType::CUDA) return false;
+                return std::ranges::any_of(cluster_inventory.ranks, [&](const RankInventory &rank) {
+                    if (!device.isLocal() && rank.hostname != device.hostname) return false;
+                    return std::ranges::any_of(rank.gpus, [&](const DeviceInfo &gpu) {
+                        return gpu.type == DeviceType::CUDA && gpu.local_device_id == device.device_ordinal &&
+                            !caps.admitsCUDACapability(gpu.compute_capability_major, gpu.compute_capability_minor);
+                    });
+                });
+            }))
+            throw std::invalid_argument(std::string(caps.cuda_build_message));
+
+        if (caps.diagnostic_arithmetic == ModelDiagnosticArithmetic::DeepSeekV4)
+        {
+            using deepseek4::FastArithmeticTopology;
+            const bool includes_cpu = any_device([](const GlobalDeviceAddress &device) {
+                return device.device_type == DeviceType::CPU;
+            });
+            deepseek4::requireFastArithmeticTopology(includes_cpu
+                ? FastArithmeticTopology::IncludesCPU : FastArithmeticTopology::GPUOnly);
+            deepseek4::requireFastIndexerTopology(std::any_of(plans.begin(), plans.end(),
+                [](const auto &plan) { return plan.usesLocalTP(); }));
         }
 
         // Declared ngram source/cache roles may be outside compute domains,

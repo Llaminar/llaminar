@@ -33,7 +33,7 @@ namespace llaminar2
                     if (ctx.mpi_ctx->world_size() > 1)
                         ctx.runner->abortMPIWorkers(detail);
                 }
-                ctx.runner->shutdown();
+                ctx.shutdownInference();
             }
             return 1;
         }
@@ -68,7 +68,7 @@ namespace llaminar2
                 LOG_ERROR("Use --chat-template to specify one (e.g., --chat-template chatml)");
                 if (mpi_coordinated)
                     runner->shutdownMPIWorkers();
-                runner->shutdown();
+                ctx.shutdownInference();
                 return 1;
             }
 
@@ -89,7 +89,7 @@ namespace llaminar2
             if (mpi_coordinated)
                 runner->shutdownMPIWorkers();
 
-            runner->shutdown();
+            ctx.shutdownInference();
             return result;
         }
         else
@@ -99,7 +99,7 @@ namespace llaminar2
             {
                 runner->runMPIWorkerLoop();
             }
-            runner->shutdown();
+            ctx.shutdownInference();
             return 0;
         }
     }

@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "PrefillProjectionArithmetic.h"
 #include "execution/moe/GPUExpertIntermediateTiling.h"
 #include <array>
 #include <vector>
@@ -92,6 +93,8 @@ namespace llaminar2
             BufferId gate_buffer; ///< Exact gate coherence authority.
             GatedRMSNormProjectionParameters parameters; ///< Original norm arithmetic.
         };
+        /// Typed ordinary prefill arithmetic policy (see PrefillProjectionArithmetic.h).
+        using PrefillProjectionArithmetic = ::llaminar2::PrefillProjectionArithmetic;
         struct Params
         {
             STAGE_PARAMS_COMMON_FIELDS;
@@ -186,6 +189,8 @@ namespace llaminar2
              * serial-decode numerical contract.
              */
             bool force_decode_equivalent_verifier_prefill = false;
+            /// Typed ordinary prefill arithmetic policy (default: shape-selected cuBLAS).
+            PrefillProjectionArithmetic prefill_projection_arithmetic = PrefillProjectionArithmetic::Ordinary;
             /// Immutable verifier geometry; its borrowed count is ordered by the graph producer.
             std::optional<DeviceRowRange> verifier_row_range;
             /// Device-owned live prefill prefix for ordinary padded prefill buckets (never switches to verifier arithmetic).
@@ -387,7 +392,7 @@ namespace llaminar2
         void recordGDNOutputResidualSubmission(int columns);
         std::optional<PerfStatsCollector::CounterIdentity> gdn_output_residual_submission_identity_;
 
-        bool executeDecodeEquivalentVerifierPrefill(
+        bool executeGroupedDecodeEquivalentProjection(
             const TensorBase *A_base,
             TensorBase *C_base,
             ITensorGemm *gemm,

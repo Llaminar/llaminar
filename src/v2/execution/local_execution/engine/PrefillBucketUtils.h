@@ -13,6 +13,7 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace llaminar2
@@ -96,6 +97,12 @@ namespace llaminar2
         int max_rebalance_interval_tokens = 0; ///< Real tokens before rebalance is required; 0 disables force flag.
         int real_token_start = 0;             ///< First real token offset covered by this schedule.
         int real_token_count = 0;             ///< Number of real tokens covered by this schedule.
+        /**
+         * Absolute [begin, end) position ranges no chunk boundary may split
+         * (image blocks attend bidirectionally inside one forward). Sorted,
+         * disjoint; a span longer than the chunk target fails planning.
+         */
+        std::vector<std::pair<int, int>> atomic_spans;
     };
 
     /**
@@ -378,6 +385,24 @@ namespace llaminar2
      * @brief Plan a real-token range using an explicit chunk scheduling policy.
      */
     PrefillChunkSchedule planPrefillChunkSchedule(
+        const PrefillChunkSchedulerPolicy &policy);
+
+    /**
+     * @brief Check a planned schedule against the device-resident chunk cursor.
+     * @param schedule Successful plan of @p policy.
+     * @param policy The policy that produced it (its real range is the admitted request rows).
+     * @return Empty when every chunk's live rows equal what the captured GPU
+     *         chunk materializer derives on device, min(bucket, remaining
+     *         request rows); otherwise a diagnostic naming the first chunk.
+     * @details The GPU materializer advances from the device cache cursor and
+     * knows only the bucket width and the request total. A chunk the host
+     * planner shortened (so that an atomic image span does not straddle its
+     * end) is therefore not representable: the device would consume rows past
+     * the planned end and split the span. Such a request is rejected before any
+     * admission or cursor advance, never executed as a split text prefill.
+     */
+    std::optional<std::string> devicePrefillCursorScheduleMismatch(
+        const PrefillChunkSchedule &schedule,
         const PrefillChunkSchedulerPolicy &policy);
 
     /**

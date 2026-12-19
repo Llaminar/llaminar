@@ -6,6 +6,7 @@
  * same stateless production helpers used by the captured mapped-row writer.
  * Native metadata validation/event/capture tests remain a separate obligation.
  */
+#include "execution/moe/MoEOverlayHostedDispatchRows.h"
 #include "execution/moe/MoEOverlaySharedDispatchSelection.h"
 #include <gtest/gtest.h>
 #include <array>
@@ -144,6 +145,97 @@ TEST(MoEOverlaySharedDispatchSelection, OriginalGroupRejectsDuplicatesAndForeign
     foreign[0].membership = MoEOverlayJointRouteTarget::fromOriginalCohort(4, 999, 9, 4);
     EXPECT_FALSE(validateMoEOverlaySharedDispatchGroup(4, 9, foreign));
     EXPECT_FALSE(validateMoEOverlaySharedDispatchGroup(4, 9, {}));
+}
+
+/** @test Hosted consumer union shares original row validation and never requests inactive payload. */
+TEST(MoEOverlaySharedDispatchSelection, HostedDemandDeduplicatesCohortsAndRejectsRetiredRows)
+{
+    for (int degree : {1, 3, 13})
+    {
+        SharedRows f(degree);
+        const MoEOverlayOriginalDispatchRouteRows rows{f.ids.data(), f.weights.data(), &f.active,
+            SharedRows::capacity, 2, 4, 9};
+        ASSERT_TRUE(validateMoEOverlaySharedDispatchGroup(4, 9, f.targets));
+        const auto demand = [&](int row) {
+            return selectMoEOverlayHostedDispatchRow(rows, f.routes.data(), 41, row,
+                f.targets.data(), static_cast<std::uint32_t>(f.targets.size()));
+        };
+        for (int live : {65, 17, 0, 1, 65, 3})
+        {
+            f.active = live;
+            int expected = 0, actual = 0;
+            for (int row = 0; row < SharedRows::capacity; ++row)
+            {
+                const bool needs = row < live && row % 4 != 0;
+                expected += needs;
+                const auto decision = demand(row);
+                EXPECT_EQ(decision, needs ? MoEOverlaySharedRowDecision::Needed : MoEOverlaySharedRowDecision::Unneeded);
+                EXPECT_EQ(decision, selectMoEOverlaySharedRow(f.launch, f.routes.data(), 41, row));
+                actual += decision == MoEOverlaySharedRowDecision::Needed;
+            }
+            EXPECT_EQ(actual, expected);
+        }
+        f.ids[4] = std::numeric_limits<float>::quiet_NaN();
+        f.active = 2;
+        EXPECT_EQ(demand(2), MoEOverlaySharedRowDecision::Unneeded); // Retired garbage is not data.
+        f.active = 3;
+        EXPECT_EQ(demand(2), MoEOverlaySharedRowDecision::Invalid);
+        f.weights[2] = -0.f;
+        f.weights[3] = 0.f;
+        EXPECT_EQ(demand(1), MoEOverlaySharedRowDecision::Unneeded);
+        f.weights[3] = std::bit_cast<float>(std::uint32_t{1});
+        EXPECT_EQ(demand(1), MoEOverlaySharedRowDecision::Needed);
+        f.targets.front().membership = MoEOverlayJointRouteTarget::fromOriginalCohort(4,
+            f.targets.front().participant, 10, 4);
+        EXPECT_EQ(demand(1), MoEOverlaySharedRowDecision::Invalid);
+    }
+}
+
+/** @test Payload addresses follow exact admitted CTA ordinals, not allocation capacity. */
+TEST(MoEOverlaySharedDispatchSelection, HostedExactGridNeverWritesUnusedMappedRows)
+{
+    SharedRows f(3);
+    f.input[2 * SharedRows::width + 1] = -0.f;
+    f.input[2 * SharedRows::width + 2] = std::bit_cast<float>(std::uint32_t{0x7FC000A5u});
+    std::array<std::int32_t, SharedRows::capacity + 2> directory;
+    directory.fill(-96);
+    const MoEOverlayHostedDispatchRows copy{f.input.data(), f.output.data(), directory.data(),
+        SharedRows::capacity, SharedRows::width};
+    ASSERT_TRUE(copy.valid());
+    ASSERT_EQ(copy.directoryBytes(), (1 + SharedRows::capacity) * sizeof(std::int32_t));
+    const MoEOverlayOriginalDispatchRouteRows routes{f.ids.data(), f.weights.data(), &f.active,
+        SharedRows::capacity, 2, 4, 9};
+    for (int live : {65, 17, 0, 3, 1, 65})
+    {
+        f.active = live;
+        f.output.fill(-137.f);
+        int selected = 0;
+        for (int row = 0; row < live; ++row)
+        {
+            const auto need = selectMoEOverlayHostedDispatchRow(routes, f.routes.data(), 41, row,
+                f.targets.data(), static_cast<std::uint32_t>(f.targets.size()));
+            ASSERT_NE(need, MoEOverlaySharedRowDecision::Invalid);
+            if (need == MoEOverlaySharedRowDecision::Needed)
+                directory[++selected] = row;
+        }
+        directory[0] = selected; // Job publication, after all live entries are defined.
+        for (std::uint32_t cta = 0; cta < static_cast<std::uint32_t>(selected); ++cta)
+        {
+            const auto row = copy.rowForCTA(cta, selected);
+            ASSERT_GE(row, 0);
+            for (int col = 0; col < SharedRows::width; ++col) copy.copyWord(row, col);
+        }
+        EXPECT_EQ(copy.rowForCTA(0, SharedRows::capacity), -1);
+        EXPECT_EQ(copy.rowForCTA(selected, selected), -1);
+        EXPECT_EQ(directory.back(), -96);
+        for (int row = 0; row < SharedRows::capacity; ++row)
+            for (int col = 0; col < SharedRows::width; ++col)
+            {
+                const auto offset = row * SharedRows::width + col;
+                const float expected = row < live && row % 4 ? f.input[offset] : -137.f;
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(f.output[offset]), std::bit_cast<std::uint32_t>(expected));
+            }
+    }
 }
 
 /** @test Exact signed zero filtering never drops nonzero subnormal coefficients under FTZ. */

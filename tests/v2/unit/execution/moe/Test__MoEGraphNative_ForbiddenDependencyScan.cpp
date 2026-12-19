@@ -7005,7 +7005,7 @@ namespace llaminar2::test
 
         EXPECT_NE(
             cuda_kernel.find(
-                "expert_indices[out] = static_cast<float>(selected[k])"),
+                "expert_indices[out] = static_cast<float>(expert)"),
             std::string::npos)
             << "CUDA softmax/top-k must publish final FP32 expert IDs";
         EXPECT_NE(
@@ -7015,7 +7015,7 @@ namespace llaminar2::test
             << "ROCm softmax/top-k must publish final FP32 expert IDs";
         EXPECT_NE(
             cuda_kernel.find(
-                "selected_packet[out] = {static_cast<float>(selected[k]), probability}"),
+                "selected_packet[out] = {static_cast<float>(expert), probability}"),
             std::string::npos)
             << "CUDA owned top-k must publish the unchanged pair without another packing launch";
         EXPECT_NE(
@@ -11762,7 +11762,10 @@ namespace llaminar2::test
                 for (const auto signature : {
                          "json requireQFNPath(",
                          "std::uint64_t qfnTPHostPublications(std::size_t participants)",
-                         "json completedQFNRankPathRecords()"})
+                         "json completedQFNRankPathRecords()",
+                         // DeepSeek-V4 chunk invariance reads the completed
+                         // forward-graph records after its observation retired.
+                         "json runChunkInvarianceObserver("})
                 {
                     const auto observer = braceBalancedDeclarationRegion(
                         non_observer_source, signature);

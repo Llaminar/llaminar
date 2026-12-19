@@ -2387,7 +2387,7 @@ namespace llaminar2
         if (!setMoEDevice(device_ordinal_, "swiGLU"))
             return;
 
-        if (!hipMoE_swiglu(gate, up, count, device_ordinal_, getStream()))
+        if (!hipMoE_swiglu(gate, up, count, device_ordinal_, getStream(), swiglu_limit_))
         {
             LOG_ERROR("[ROCmMoEKernel::swiGLU] kernel launch failed");
         }

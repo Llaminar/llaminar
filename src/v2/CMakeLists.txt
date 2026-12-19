@@ -424,6 +424,7 @@ if(HAVE_CUDA)
         # decode: eight complete, deterministic modules behind one host-only
         # dispatcher that owns the public ABI and the launch-policy state.
         kernels/cuda/gemm/CUDANativeQuantisedPrefillDispatch.cu
+        kernels/cuda/gemm/CUDANativeQuantisedResidentBK64.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard0.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard1.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard2.cu
@@ -433,6 +434,7 @@ if(HAVE_CUDA)
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard6.cu
         kernels/cuda/gemm/CUDANativeQuantisedPrefillShard7.cu
         kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.cu   # device-planned byte-exact grouped MoE IMMA prefill
+        kernels/cuda/gemm/CUDAResidentRoutedImma.cu         # live wide routed experts inside cooperative post
         kernels/cuda/moe/CUDAMoEGroupedIntermediateExchange.cu # lossless SwiGLU/scales exchange boundary
         # Ops kernels (split from monolithic CUDAOpsKernels.cu)
         kernels/cuda/ops/CUDARMSNormKernels.cu        # RMSNorm kernels (FP32, BF16, FP16)
@@ -484,6 +486,11 @@ if(HAVE_CUDA)
         kernels/cuda/gdn/CUDAGatedDeltaNetKernels.cu  # GDN recurrence, conv1d, GatedRMSNorm, OutputGate
         kernels/cuda/gemm/CUDAQ8ResidualCorrection.cu # Explicit two-term native Q8 activation projection
         kernels/cuda/qwen4exp/CUDAQwen4ExpKernels.cu # Flash Next residual and PLE primitives
+        kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu # DeepSeek-V4 HC, compressor, indexer, sparse attention, routing
+        kernels/cuda/deepseek4/CUDADSparkGreedyMarkov.cu # retained original W1/W2 proposal and confidence
+        kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCompactVerifier.cu # exact retained DSpark p/q comparison leaf
+        kernels/cuda/deepseek4/CUDADeepSeekV4SpeculativeBankPublish.cu # tentative raw pack and accepted native bank publication
+        kernels/cuda/deepseek4/CUDADeepSeekV4VisionTower.cu # DeepSeek-V4 device vision tower (BF16 tensor-core ViT + aligner)
         kernels/cuda/qwen4exp/CUDARetainedGDN.cu     # Cooperative CUDA Full GDN Attention megakernel
         kernels/cuda/qwen4exp/CUDARetainedQSA.cu     # Cooperative CUDA QSA Pre/Post Attention megakernels
         kernels/cuda/qwen4exp/CUDARetainedPrefillGDN.cu
@@ -1881,6 +1888,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/moe/MoEOverlayNodeLocalRankBatchTransport.cpp
     execution/moe/MoEOverlayNodeLocalRouteExchange.cpp
     execution/moe/MoEOverlaySparseCollective.cpp
+    execution/moe/MoEOverlayHostedDispatchArena.cpp
     execution/moe/MoEOverlayParticipantResidency.cpp
     execution/moe/SocketAwareRebalancer.cpp
     execution/moe/MoERebalanceController.cpp
@@ -1901,6 +1909,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/prefix_cache/DeviceHotPrefixStorageBackend.cpp
     execution/prefix_cache/DiskPrefixStorageBackend.cpp
     execution/prefix_cache/PrefixArchivePersistence.cpp
+    execution/PromptEmbeddingAdmission.cpp
     execution/prefix_cache/PrefixCacheCoordinator.cpp
     execution/prefix_cache/PrefixRestoreMetadata.cpp
     execution/prefix_cache/PrefixCacheFingerprint.cpp
@@ -1960,6 +1969,8 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/orchestrators/DeviceGraphOrchestrator.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorTopology.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorRebalance.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCPU.cpp
+    execution/local_execution/orchestrators/DeviceGraphOrchestratorDSparkCUDA.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorForward.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPGraph.cpp
     execution/local_execution/orchestrators/DeviceGraphOrchestratorMTPShifted.cpp
@@ -2001,9 +2012,11 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/config/InferenceMode.cpp
     execution/local_execution/device/DeviceWorkspaceManager.cpp
     execution/local_execution/device/WorkspaceDescriptor.cpp
+    kernels/common/Q8ResidualCorrectionWorkspace.cpp
     execution/local_execution/device/WorkspaceAllocator.cpp
     # Unified transfer engine (explicit coherence state machine + centralized data movement)
     transfer/TransferEngine.cpp
+    transfer/TransferEnginePrefixArchiveCUDA.cpp
     transfer/PreparedDevicePeerCopy.cpp
     transfer/ImmutableNativeDeviceStorage.cpp
     transfer/CapturedTransferChannel.cpp
@@ -2137,6 +2150,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     collective/NativeCPUCollectiveProgram.cpp
     app/MPIProcessSession.cpp
     app/RuntimeInitPhase.cpp
+    app/PromptImageEncoderFactory.cpp
     # Subcommands
     app/commands/CommandMPI.cpp
     app/commands/BenchmarkCommand.cpp
@@ -2244,6 +2258,49 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     kernels/qwen4exp/Qwen4ExpKernels.cpp
     kernels/common/DiagnosticSnapshotCopy.cpp
     kernels/cpu/qwen4exp/CPUQwen4ExpKernels.cpp
+    kernels/deepseek4/DeepSeekV4Kernels.cpp
+    kernels/cpu/deepseek4/CPUDeepSeekV4Kernels.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4PrimitiveStage.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4VerifierBankStage.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeOutputLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4DecodeIngressLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4NativeAttentionLowering.cpp
+    execution/compute_stages/stages/deepseek4/DeepSeekV4PostAttentionLowering.cpp
+    models/deepseek4/DeepSeekV4Config.cpp
+    models/deepseek4/DeepSeekV4DSparkManifest.cpp
+    models/deepseek4/DeepSeekV4DSparkWeightPlan.cpp
+    models/deepseek4/DeepSeekV4DSparkPreparedSidecar.cpp
+    models/deepseek4/DeepSeekV4DSparkCommittedContextGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDACommittedContext.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDADraftIngress.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDABlockAttention.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAQKVWave.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDADraftPost.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDADraftGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAMarkovStage.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUTargetCapture.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUExactTarget.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUAcceptedState.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUTargetSampler.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUCanonicalStorage.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUColdExecutionRequirements.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUGeneration.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAColdRequirements.cpp
+    models/deepseek4/DeepSeekV4DSparkCUDAGeneration.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUWorkspace.cpp
+    models/deepseek4/DeepSeekV4DSparkDraftAttentionGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkDraftFFNGraph.cpp
+    models/deepseek4/DeepSeekV4DSparkCPUProposalGraph.cpp
+    models/deepseek4/DeepSeekV4VerifierBankPublicationStage.cpp
+    models/deepseek4/DeepSeekV4ImagePreprocess.cpp
+    models/deepseek4/DeepSeekV4VisionEncoder.cpp
+    models/deepseek4/DeepSeekV4DeviceVisionTower.cpp
+    models/deepseek4/DeepSeekV4PromptImages.cpp
+    models/deepseek4/DeepSeekV4GraphConfigBuilder.cpp
+    models/deepseek4/DeepSeekV4BufferLayout.cpp
+    models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
+    models/deepseek4/DeepSeekV4Graph.cpp
+    models/deepseek4/DeepSeekV4AuxiliaryState.cpp
     kernels/cpu/qwen4exp/CPUImmutableLookupKernels.cpp
     kernels/qwen4exp/ImmutableFixedHeadLookupKernels.cpp
     kernels/qwen4exp/QwenSparseAttention.cpp
@@ -2337,6 +2394,9 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     utils/Sampler.cpp
     utils/Sha256.cpp
     utils/ChatTemplate.cpp
+    multimodal/ImageIO.cpp
+    utils/DeepSeekV4ChatEncoding.cpp
+    utils/PythonJson.cpp
     utils/ChatUI.cpp
     utils/ToolCallParser.cpp
     utils/PerfStatsCollector.cpp
@@ -2590,6 +2650,145 @@ if((HAVE_CUDA OR HAVE_ROCM) AND LLAMINAR_SHARED_CORE AND UNIX AND NOT APPLE)
 endif()
 
 if(HAVE_CUDA)
+    # CUTLASS 3.6 first provides CuTe's SM90::GMMA layouts and MMA types.
+    # This requirement is specific to the split objects, not generic CUTLASS GEMM.
+    set(_dsv4_cutlass_minimum "3.6.0")
+    set(_dsv4_cutlass_version "unknown")
+    if(LLAMINAR_HAVE_CUTLASS)
+        set(_cutlass_version_header "${CUTLASS_DIR}/include/cutlass/version.h")
+        if(EXISTS "${_cutlass_version_header}")
+            file(STRINGS "${_cutlass_version_header}" _cutlass_version_lines
+                REGEX "^[ \t]*#[ \t]*define[ \t]+CUTLASS_(MAJOR|MINOR|PATCH)[ \t]+[0-9]+")
+            set(_cutlass_version_parts "")
+            foreach(_part IN ITEMS MAJOR MINOR PATCH)
+                if("${_cutlass_version_lines}" MATCHES "CUTLASS_${_part}[ \t]+([0-9]+)([ \t;]|$)")
+                    list(APPEND _cutlass_version_parts "${CMAKE_MATCH_1}")
+                endif()
+            endforeach()
+            list(LENGTH _cutlass_version_parts _cutlass_version_part_count)
+            if(_cutlass_version_part_count EQUAL 3)
+                list(JOIN _cutlass_version_parts "." _dsv4_cutlass_version)
+            endif()
+        endif()
+    endif()
+    set(_dsv4_hopper_toolchain OFF)
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND
+       NOT _dsv4_cutlass_version STREQUAL "unknown" AND
+       _dsv4_cutlass_version VERSION_GREATER_EQUAL _dsv4_cutlass_minimum)
+        set(_dsv4_hopper_toolchain ON)
+    endif()
+    # The published DeepSeek-V4 Hopper policy includes the sm_90a members.
+    # Without CUDA >= 13 and CUTLASS >= 3.6 they are omitted. Configure
+    # still succeeds (the Docker image builds with packaged CUTLASS until
+    # issue #96), and DeepSeek-V4 admission refuses capability 9.0
+    # devices, so no H100 runs a different arithmetic family silently.
+    set(_dsv4_targets_hopper OFF)
+    if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90a?(-real|-virtual)?(;|$)" OR
+       CMAKE_CUDA_ARCHITECTURES MATCHES "^all(-major)?$")
+        set(_dsv4_targets_hopper ON)
+    endif()
+    if(NOT _dsv4_hopper_toolchain)
+        if(NOT LLAMINAR_HAVE_CUTLASS)
+            set(_dsv4_cutlass_found "no CUTLASS headers at CUTLASS_DIR=${CUTLASS_DIR}")
+        else()
+            set(_dsv4_cutlass_found "CUTLASS ${_dsv4_cutlass_version} at CUTLASS_DIR=${CUTLASS_DIR}")
+        endif()
+        string(CONCAT _dsv4_omitted_message
+            "V2: DeepSeek-V4 sm_90a members omitted: they need CUDA >= 13.0 and "
+            "CUTLASS >= ${_dsv4_cutlass_minimum}; found CUDA ${CUDAToolkit_VERSION} and ${_dsv4_cutlass_found}. "
+            "This build refuses DeepSeek-V4 on capability 9.0 (H100) devices. Point the CUTLASS_DIR "
+            "environment variable at CUTLASS >= ${_dsv4_cutlass_minimum} and use CUDA 13 to include them "
+            "(issue #96 moves the Docker image to such a CUTLASS).")
+        if(_dsv4_targets_hopper)
+            message(WARNING "${_dsv4_omitted_message}")
+        else()
+            message(STATUS "${_dsv4_omitted_message}")
+        endif()
+    endif()
+
+    # Only the owning TU needs this compile-time capability. Host lowering and
+    # admission query that object; no CLI knob or non-Hopper JIT substitutes it.
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" AND
+        CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)90(-real)?(;|$)")
+        set(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED ON)
+        set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+            COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE=1)
+    endif()
+
+    # The object set is the authority for the build's arithmetic family. Export
+    # the same fact to host admission and public fingerprint/test consumers.
+    if(_dsv4_hopper_toolchain)
+        add_library(cuda_deepseek4_hopper_output OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopper.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4IndexerFP8.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4GroupedBF16Post.cu)
+        set_target_properties(cuda_deepseek4_hopper_output PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF CUDA_RESOLVE_DEVICE_SYMBOLS OFF
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_output PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_output PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_link_libraries(cuda_deepseek4_hopper_output PRIVATE CUDA::cudart)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_output>)
+        target_compile_definitions(cuda_deepseek4_hopper_output PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+
+        # Close only the cold ingress member at 90a. Mixing these device
+        # relocations into the fleet link would either omit the 90a body or
+        # change the ordinary shard images. Host admission imports one handle.
+        add_library(cuda_deepseek4_hopper_ingress_general STATIC
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngressHopperGeneral.cu)
+
+        add_library(cuda_deepseek4_hopper_shared_fp8 OBJECT
+            kernels/cuda/deepseek4/CUDADeepSeekV4PrefillSharedFP8Hopper.cu
+            kernels/cuda/deepseek4/CUDADeepSeekV4DecodeSharedFP8Hopper.cu)
+        set_target_properties(cuda_deepseek4_hopper_shared_fp8 PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_shared_fp8 PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_shared_fp8 PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(cuda_deepseek4_hopper_shared_fp8 PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_sources(cuda_backend PRIVATE $<TARGET_OBJECTS:cuda_deepseek4_hopper_shared_fp8>)
+        set(_dsv4_link "${REPO_ROOT}/cmake/LinkHopperFP8.py")
+        set_property(TARGET cuda_backend PROPERTY RULE_LAUNCH_LINK "\"${Python3_EXECUTABLE}\" \"${_dsv4_link}\"")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_dsv4_link}")
+        foreach(shard RANGE 0 7)
+            target_sources(cuda_deepseek4_hopper_ingress_general PRIVATE
+                kernels/cuda/gemm/CUDANativeQuantisedResidentLeaf${shard}.cu)
+        endforeach()
+        set_target_properties(cuda_deepseek4_hopper_ingress_general PROPERTIES
+            CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON
+            CUDA_ARCHITECTURES "90a-real"
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_EXTENSIONS ON
+            POSITION_INDEPENDENT_CODE ON)
+        target_include_directories(cuda_deepseek4_hopper_ingress_general PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} "${CUTLASS_DIR}/include")
+        target_compile_options(cuda_deepseek4_hopper_ingress_general PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>")
+        target_compile_definitions(cuda_deepseek4_hopper_ingress_general PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_link_libraries(cuda_deepseek4_hopper_ingress_general PRIVATE CUDA::cudart)
+        target_link_libraries(cuda_backend PRIVATE cuda_deepseek4_hopper_ingress_general)
+
+        target_compile_definitions(cuda_backend PRIVATE LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        target_compile_definitions(llaminar2_core PUBLIC LLAMINAR_CUDA_DSV4_HOPPER_SPLIT=1)
+        if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
+            # The decoded member replaces its three-term Q/P policy; there is
+            # no runtime knob. The same build fact is visible to prefix lookup.
+            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4Kernels.cu APPEND PROPERTY
+                COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
+            set_property(SOURCE kernels/cuda/deepseek4/CUDADeepSeekV4PrefillOutputSplit.cu
+                kernels/cuda/deepseek4/CUDADeepSeekV4PrefillK64.cu APPEND PROPERTY
+                COMPILE_DEFINITIONS LLAMINAR_CUDA_DSV4_DECODED_SPARSE_RN_BF16=1)
+            set(LLAMINAR_DSV4_DECODED_SPARSE_RN_BF16_COMPILED ON)
+        endif()
+    endif()
     if(LLAMINAR_SHARED_CORE)
         target_link_libraries(llaminar2_core PRIVATE
             -Wl,--whole-archive cuda_backend -Wl,--no-whole-archive
@@ -2710,6 +2909,22 @@ if(HAVE_ROCM)
         target_include_directories(llaminar2_core PUBLIC ${RCCL_INCLUDE_DIR})
         # DO NOT link RCCL library here - it comes via rocm_backend to prevent symbol conflicts
         message(STATUS "V2: RCCL headers available (library linked via rocm_backend)")
+    endif()
+endif()
+
+# The combined CUDA+HIP device images are referenced only through absolute
+# 64-bit pointers (fatbin registration control structs), never through
+# PC32-relative relocations, so the host linker may hoist them outside the
+# host code<->data window. See cmake/CoreDeviceImageSections.ld; the
+# post-link verifier prints the measured layout, the image segment flags
+# and the host span, and fails on an executable image segment or a
+# 1.9 GiB host span (cmake/CoreLinkLayout.py).
+if(LLAMINAR_SHARED_CORE AND (HAVE_CUDA OR HAVE_ROCM))
+    target_link_options(llaminar2_core PRIVATE
+        "LINKER:-T,${REPO_ROOT}/cmake/CoreDeviceImageSections.ld")
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set_property(TARGET llaminar2_core PROPERTY RULE_LAUNCH_LINK
+            "\"${Python3_EXECUTABLE}\" \"${REPO_ROOT}/cmake/CoreLinkLayout.py\"")
     endif()
 endif()
 

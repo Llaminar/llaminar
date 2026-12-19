@@ -15,7 +15,15 @@ add_v2_test(V2_Unit_RetainedCPUMegakernelReplay
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
         "LLAMINAR_SKIP_ROCM_STARTUP=1")
 
-set(cpu_mk_isa_cells scalar)
+# The explicit scalar ISA is an admitted projection route only on x86: AArch64
+# native projections admit native instruction families exclusively
+# (neon_execution::instruction), so an ARM process never runs these
+# megakernels with scalar tiles. ARM qualifies every native cell instead.
+if(V2_CPU_TARGET_X86)
+    set(cpu_mk_isa_cells scalar)
+else()
+    set(cpu_mk_isa_cells)
+endif()
 foreach(cpu_mk_cell IN LISTS V2_CPU_NATIVE_ISA_CELLS)
     string(TOLOWER "${cpu_mk_cell}" cpu_mk_cell_name)
     list(APPEND cpu_mk_isa_cells "${cpu_mk_cell_name}")
@@ -35,4 +43,14 @@ foreach(cpu_mk_isa IN LISTS cpu_mk_isa_cells)
         ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
             "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=${cpu_mk_runtime}")
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${cpu_mk_test_name})
+
+    set(cpu_strip_test_name "V2_Integration_CPUGroupedMoESkewedWholeExpertStripReplay_${cpu_mk_isa}")
+    add_v2_test(${cpu_strip_test_name}
+        COMMAND $<TARGET_FILE:v2_test_retained_cpu_megakernel_replay>
+            --gtest_filter=RetainedCPUMegakernelReplay.GroupedMoESkewedWholeExpertStripReplay
+        LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;MoE;ByteExact;Replay;Regression"
+        MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 20
+        ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1" "LLAMINAR_SKIP_CUDA_STARTUP=1"
+            "LLAMINAR_SKIP_ROCM_STARTUP=1" "LLAMINAR_ISA_LEVEL=${cpu_mk_runtime}")
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS ${cpu_strip_test_name})
 endforeach()
