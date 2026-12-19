@@ -15,12 +15,12 @@ namespace llaminar2
     namespace
     {
         const std::vector<NemoChonkBufferDeclaration> kDeclarations{
-            {BufferId::NEMOCHONK_EMBEDDING_ROWS, {"nemochonk_embedding_rows", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
+            {BufferId::NEMOCHONK_EMBEDDING_ROWS, {"nemochonk_embedding_rows", {"1", "1"}, "fp32", BufferSemantic::Scratch}},
             {BufferId::NEMOCHONK_STREAMS, {"nemochonk_streams", {"seq_len", "3", "d_model"}, "fp32", BufferSemantic::InOut}},
             {BufferId::NEMOCHONK_SHORTCUT, {"nemochonk_shortcut", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
             {BufferId::NEMOCHONK_MIXER_OUT, {"nemochonk_mixer_out", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
             {BufferId::NEMOCHONK_MOE_FUSED_AR, {"nemochonk_moe_fused_ar", {"seq_len", "nemochonk_fused_ar_width"}, "fp32", BufferSemantic::Scratch}},
-            {BufferId::NEMOCHONK_MTP_STREAMS, {"nemochonk_mtp_streams", {"seq_len", "d_model"}, "fp32", BufferSemantic::Scratch}},
+            {BufferId::NEMOCHONK_MTP_STREAMS, {"nemochonk_mtp_streams", {"1", "1"}, "fp32", BufferSemantic::Scratch}},
             {BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH, {"nemochonk_megakernel_scratch", {"nemochonk_scratch_words"}, "int32", BufferSemantic::Scratch}},
             {BufferId::NEMOCHONK_GDP_CONV_STATE, {"nemochonk_gdp_conv_state", {"nemochonk_gdp_layers", "3", "nemochonk_gdp_local_channels"}, "fp32", BufferSemantic::InOut}},
             {BufferId::NEMOCHONK_GDP_RECURRENCE_STATE, {"nemochonk_gdp_recurrence_state", {"nemochonk_gdp_layers", "nemochonk_gdp_local_heads", "128", "64"}, "fp32", BufferSemantic::InOut}},

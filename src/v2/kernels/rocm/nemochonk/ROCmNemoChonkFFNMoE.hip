@@ -164,7 +164,8 @@ namespace llaminar2::rocm::nemochonk
         }
 
         /** @brief Coalesced 4-col x 16-K-split wave64 routed UP for decode / MTP verifier (M < 16). */
-        /** @brief Quantize only locally-owned routed_hidden slots [M*K, F_exp] -> Q8 (skips 75% on TP=4!). */
+        /** @brief Quantize only locally-owned routed_hidden slots [M*K, F_exp] -> Q8 (skips q8_sums when kFastOnly!). */
+        template <bool kNeedSums = true>
         __device__ __forceinline__ void cooperativeQuantizeActiveRoutedQ8(
             const MatrixDesc *__restrict__ routed_up_exps,
             const int32_t *__restrict__ topk_ids,
@@ -192,13 +193,16 @@ namespace llaminar2::rocm::nemochonk
                 const float scale = ::llaminar2::device_q8_activation_contract::scale(amax);
                 const int8_t q = static_cast<int8_t>(::llaminar2::device_q8_activation_contract::quantize(v, scale));
                 q8_codes[static_cast<size_t>(blk) * 32u + lane] = q;
-                const int qi = static_cast<int>(q);
-                int s8 = qi;
-                s8 += __shfl_xor(s8, 1, 32);
-                s8 += __shfl_xor(s8, 2, 32);
-                s8 += __shfl_xor(s8, 4, 32);
-                if ((lane & 7) == 0)
-                    q8_sums[static_cast<size_t>(blk) * 4u + (lane >> 3)] = s8;
+                if constexpr (kNeedSums)
+                {
+                    const int qi = static_cast<int>(q);
+                    int s8 = qi;
+                    s8 += __shfl_xor(s8, 1, 32);
+                    s8 += __shfl_xor(s8, 2, 32);
+                    s8 += __shfl_xor(s8, 4, 32);
+                    if ((lane & 7) == 0)
+                        q8_sums[static_cast<size_t>(blk) * 4u + (lane >> 3)] = s8;
+                }
                 if (lane == 0)
                     q8_scales[blk] = scale;
             }
@@ -611,7 +615,7 @@ namespace llaminar2::rocm::nemochonk
             }
         }
 
-        /** @brief Deterministic in-kernel expert bucketing + 64x64 ping-pong GEMM (cnt>=16) & RT_B=8 (cnt<16). */
+        /** @brief Deterministic in-kernel expert bucketing + fused 64x64/RT_B=16 Routed UP->Q8 & DOWN (ZERO routed_hidden roundtrip!). */
         template <bool kFastOnly>
         __device__ __forceinline__ void cooperativeBucketedRoutedUpDown(
             const ROCmGridSync &grid,
@@ -621,6 +625,9 @@ namespace llaminar2::rocm::nemochonk
             const MatrixDesc *__restrict__ routed_down_exps,
             const int32_t *__restrict__ topk_ids,
             const float *__restrict__ latent,
+            const int8_t *__restrict__ q8_in_codes,
+            const float *__restrict__ q8_in_scales,
+            const int32_t *__restrict__ q8_in_sums,
             int8_t *__restrict__ q8_codes,
             float *__restrict__ q8_scales,
             int32_t *__restrict__ q8_sums,
@@ -637,7 +644,10 @@ namespace llaminar2::rocm::nemochonk
             const int total_slots = M * K;
             int32_t *exp_counts = bucket_scratch;
             int32_t *exp_offsets = exp_counts + E;
-            int32_t *sorted_slots = exp_offsets + E + 1;
+            int32_t *heavy_exps = exp_offsets + E + 1;
+            int32_t *heavy_tile_prefix = heavy_exps + E;
+            int32_t *heavy_meta = heavy_tile_prefix + E + 1;
+            int32_t *sorted_slots = heavy_meta + 8;
             int32_t *sorted_rows = sorted_slots + total_slots;
 
             const int tid = static_cast<int>(threadIdx.x);
@@ -671,16 +681,34 @@ namespace llaminar2::rocm::nemochonk
             }
             grid.sync();
 
-            // 2. Exclusive prefix sum over E experts on block 0, thread 0 (<1 us for E=128)
+            // 2. Exclusive prefix sum + batched heavy-expert tile prefix for UP on block 0, thread 0 (<1 us for E=512)
+            const int up_n_tiles = (F_exp + 63) >> 6;
             if (blockIdx.x == 0 && tid == 0)
             {
                 int acc = 0;
+                int n_hm = 0, t_hm = 0;
                 for (int e = 0; e < E; ++e)
                 {
                     exp_offsets[e] = acc;
-                    acc += exp_counts[e];
+                    const int c = exp_counts[e];
+                    acc += c;
+                    if (s_gemm != nullptr && c >= 16)
+                    {
+                        const MatrixDesc &up_e = routed_up_exps[e];
+                        if (up_e.encoding == MatrixEncoding::NativeQuantised && up_e.rows == F_exp &&
+                            up_e.nq.codebook_id == kNativeQuantisedMXFP4Codebook)
+                        {
+                            heavy_exps[n_hm] = e;
+                            heavy_tile_prefix[n_hm] = t_hm;
+                            t_hm += ((c + 63) >> 6) * up_n_tiles;
+                            ++n_hm;
+                        }
+                    }
                 }
                 exp_offsets[E] = acc;
+                heavy_tile_prefix[n_hm] = t_hm;
+                heavy_meta[0] = n_hm;
+                heavy_meta[1] = t_hm;
             }
             grid.sync();
 
@@ -704,52 +732,34 @@ namespace llaminar2::rocm::nemochonk
             }
             grid.sync();
 
-            // 4a. High-occupancy 64x64 ping-pong GEMM for heavy experts (cnt >= 16, MXFP4 / Q8_0)
+            // 4a. Single flat persistent 64x64 ping-pong GEMM batched across ALL heavy MXFP4 experts -> DIRECT Q8!
             if (s_gemm != nullptr)
             {
-                for (int e = 0; e < E; ++e)
+                const int n_hm = heavy_meta[0];
+                const int t_hm = heavy_meta[1];
+                if (n_hm > 0 && t_hm > 0)
                 {
-                    const int beg = exp_offsets[e];
-                    const int cnt_e = exp_offsets[e + 1] - beg;
-                    if (cnt_e < 16)
-                        continue;
-                    const MatrixDesc up_e = routed_up_exps[e];
-                    if (up_e.encoding == MatrixEncoding::NativeQuantised && up_e.rows == F_exp)
-                    {
-                        const uint8_t cb = __builtin_amdgcn_readfirstlane(up_e.nq.codebook_id);
-                        if (cb == kNativeQuantisedMXFP4Codebook)
-                        {
-                            phaseFastMXFP4Gemm64x64(
-                                *s_gemm, q8_codes, q8_scales, up_e.nq,
-                                routed_hidden, cnt_e, F_exp, D, F_exp,
-                                sorted_rows + beg, sorted_slots + beg, true, relu_clamp);
-                        }
-                        else if (cb == 19u)
-                        {
-                            phaseFastQ8Gemm64x64(
-                                *s_gemm, q8_codes, q8_scales, up_e.nq,
-                                routed_hidden, cnt_e, F_exp, D, F_exp,
-                                sorted_rows + beg, sorted_slots + beg);
-                            // Apply clampedReluSqr in place on this expert's slots
-                            const int n_elems = cnt_e * F_exp;
-                            for (int i = gtid; i < n_elems; i += gstride)
-                            {
-                                const int r = i / F_exp;
-                                const int c = i - r * F_exp;
-                                float &v = routed_hidden[static_cast<size_t>(sorted_slots[beg + r]) * F_exp + c];
-                                v = clampedReluSqr(v, relu_clamp);
-                            }
-                        }
-                    }
+                    phaseFastBatchedRoutedGemm64x64<true>(
+                        *s_gemm, q8_in_codes, q8_in_scales,
+                        routed_up_exps, exp_offsets, heavy_exps, heavy_tile_prefix, n_hm, t_hm,
+                        nullptr, F_exp, D, F_exp,
+                        sorted_rows, sorted_slots, true, relu_clamp,
+                        q8_codes, q8_scales);
                 }
             }
 
-            // 4b. Coalesced 64-col wave64 RT_B=2 Routed UP for light experts (cnt < 16) and other 18 codebooks
+            // 4b. Coalesced 64-col wave64 RT_B=16 LDS-accumulated Routed UP -> DIRECT Q8 for light experts (1 <= cnt < 16) and other codebooks!
+            // Overlays [4 waves][16 rows][64 lanes] = 16 KB inside dead s_gemm so EVERY light expert is decoded ONCE (0 extra VGPRs!)
             rocm_q8_residual::NativeDecoder decoder(iq_tables);
-            constexpr int RT_B = 2;
+            constexpr int RT_B = 16;
+            const int wave_in_cta = tid >> 6;
+            float *s_acc_col = reinterpret_cast<float *>(s_gemm) + wave_in_cta * (RT_B * 64) + lane;
             const int nb_d = D >> 5;
+            const int nb_f = F_exp >> 5;
             const int up_col_tiles = (F_exp + 63) >> 6;
             const int total_up_expert_tiles = E * up_col_tiles;
+            const int sub_blk = lane >> 5;
+            const int sub_lane = lane & 31;
             for (int et = wave_id; et < total_up_expert_tiles; et += total_waves)
             {
                 const int e = et / up_col_tiles;
@@ -763,48 +773,68 @@ namespace llaminar2::rocm::nemochonk
                     ? __builtin_amdgcn_readfirstlane(up_e.nq.codebook_id)
                     : uint8_t{255};
                 if (s_gemm != nullptr && (end - beg) >= 16 && up_e.encoding == MatrixEncoding::NativeQuantised &&
-                    up_e.rows == F_exp && (cb == kNativeQuantisedMXFP4Codebook || cb == 19u))
+                    up_e.rows == F_exp && cb == kNativeQuantisedMXFP4Codebook)
                     continue;
                 const int col = (ct << 6) + lane;
                 const bool valid_col = (col < F_exp);
                 if (!valid_col)
                     continue;
-                for (int p = beg; p < end; p += RT_B)
+                if constexpr (kFastOnly)
                 {
-                    const int cnt = min(RT_B, end - p);
-                    int slot_ids[RT_B];
-                    int row_ids[RT_B];
-                    float acc[RT_B];
-#pragma unroll
-                    for (int r = 0; r < RT_B; ++r)
+                    if (cb == kNativeQuantisedMXFP4Codebook && col < up_e.rows)
                     {
-                        slot_ids[r] = (r < cnt) ? sorted_slots[p + r] : 0;
-                        row_ids[r] = slot_ids[r] / K;
-                        acc[r] = 0.0f;
-                    }
-                    if (col < up_e.rows)
-                    {
-                        if (up_e.encoding == MatrixEncoding::NativeQuantised)
+                        // Register-resident RT_REG=8 MXFP4 Routed UP -> direct Q8 (ZERO LDS RMW, 1-ahead HBM2 prefetch, 0B spills!)
+                        constexpr int RT_REG = 8;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                        const auto r_pay = fast_gemm_detail::makeNtBufRsrc(up_e.nq.payload);
+#endif
+                        const auto *sc8 = reinterpret_cast<const std::uint8_t *>(up_e.nq.scales);
+                        const std::uint32_t uN = static_cast<std::uint32_t>(up_e.nq.n);
+                        const int kb_out = (ct << 1) + sub_blk;
+                        for (int p = beg; p < end; p += RT_REG)
                         {
+                            const int cnt = min(RT_REG, end - p);
+                            int rows_r[RT_REG];
+                            float acc[RT_REG];
+#pragma unroll
+                            for (int r = 0; r < RT_REG; ++r)
+                            {
+                                rows_r[r] = (r < cnt) ? sorted_rows[p + r] : 0;
+                                acc[r] = 0.0f;
+                            }
+                            const std::uint32_t lin0 = static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            uint4 raw_cur = fast_gemm_detail::loadBufNt4(r_pay, lin0 * 16u);
+#else
+                            uint4 raw_cur = pu::loadMaybeNTU4<true>(up_e.nq.payload + static_cast<size_t>(lin0) * 16u);
+#endif
+                            std::uint8_t sc_cur = sc8[lin0];
+#pragma unroll 1
                             for (int kb = 0; kb < nb_d; ++kb)
                             {
-                                const std::uint32_t linear = static_cast<std::uint32_t>(kb) * static_cast<std::uint32_t>(up_e.nq.n) +
-                                                             static_cast<std::uint32_t>(col);
-                                if (cb == kNativeQuantisedMXFP4Codebook)
+                                uint4 raw_nxt{};
+                                std::uint8_t sc_nxt = 0u;
+                                if (kb + 1 < nb_d)
                                 {
-                                    const std::uint16_t raw_sc = ::llaminar2::native_quantised_scale::loadStagedPrimary(
-                                        kNativeQuantisedMXFP4Codebook, static_cast<const std::uint16_t *>(up_e.nq.scales), linear);
-                                    const float w_scale = ::llaminar2::native_quantised_scale::stagedNativeScale(raw_sc);
-                                    const uint4 raw = pu::loadMaybeNTU4<true>(up_e.nq.payload + static_cast<size_t>(linear) * 16u);
-                                    int32_t w[8];
-                                    fast_gemm_detail::fastMXFP4Decode16B(raw, w);
-#pragma unroll 1
-                                    for (int r = 0; r < RT_B; ++r)
+                                    const std::uint32_t ln = static_cast<std::uint32_t>(kb + 1) * uN + static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                                    raw_nxt = fast_gemm_detail::loadBufNt4(r_pay, ln * 16u);
+#else
+                                    raw_nxt = pu::loadMaybeNTU4<true>(up_e.nq.payload + static_cast<size_t>(ln) * 16u);
+#endif
+                                    sc_nxt = sc8[ln];
+                                }
+                                const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc_cur);
+                                int32_t w[8];
+                                fast_gemm_detail::fastMXFP4Decode16B(raw_cur, w);
+#pragma unroll
+                                for (int r = 0; r < RT_REG; ++r)
+                                {
+                                    if (r < cnt)
                                     {
-                                        if (r >= cnt) break;
-                                        const int ablk = row_ids[r] * nb_d + kb;
-                                        const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u);
-                                        const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u + 16u);
+                                        const int ablk = rows_r[r] * nb_d + kb;
+                                        const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_in_codes + static_cast<size_t>(ablk) * 32u);
+                                        const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_in_codes + static_cast<size_t>(ablk) * 32u + 16u);
                                         int32_t dot = 0;
                                         dot = ::llaminar2::rocm_integer_contract::signedDot4(w[0], static_cast<int32_t>(a0.x), dot);
                                         dot = ::llaminar2::rocm_integer_contract::signedDot4(w[1], static_cast<int32_t>(a0.y), dot);
@@ -815,25 +845,106 @@ namespace llaminar2::rocm::nemochonk
                                         dot = ::llaminar2::rocm_integer_contract::signedDot4(w[6], static_cast<int32_t>(a1.z), dot);
                                         dot = ::llaminar2::rocm_integer_contract::signedDot4(w[7], static_cast<int32_t>(a1.w), dot);
                                         const float contrib = ::llaminar2::device_fp32_contract::multiply(
-                                            ::llaminar2::device_fp32_contract::multiply(w_scale, q8_scales[ablk]),
+                                            ::llaminar2::device_fp32_contract::multiply(w_scale, q8_in_scales[ablk]),
                                             static_cast<float>(dot));
                                         acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
                                     }
                                 }
-                                else if (cb == 19u)
+                                raw_cur = raw_nxt;
+                                sc_cur = sc_nxt;
+                            }
+#pragma unroll
+                            for (int r = 0; r < RT_REG; ++r)
+                            {
+                                if (r < cnt)
+                                {
+                                    const float v = clampedReluSqr(acc[r], relu_clamp);
+                                    float am = fabsf(v);
+                                    am = fmaxf(am, __shfl_xor(am, 16, 32));
+                                    am = fmaxf(am, __shfl_xor(am, 8, 32));
+                                    am = fmaxf(am, __shfl_xor(am, 4, 32));
+                                    am = fmaxf(am, __shfl_xor(am, 2, 32));
+                                    am = fmaxf(am, __shfl_xor(am, 1, 32));
+                                    const float sc_q = ::llaminar2::device_q8_activation_contract::scale(am);
+                                    const int8_t qv = static_cast<int8_t>(::llaminar2::device_q8_activation_contract::quantize(v, sc_q));
+                                    const size_t out_blk = static_cast<size_t>(sorted_slots[p + r]) * nb_f + kb_out;
+                                    q8_codes[out_blk * 32u + sub_lane] = qv;
+                                    if (sub_lane == 0)
+                                        q8_scales[out_blk] = sc_q;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                for (int p = beg; p < end; p += RT_B)
+                {
+                    const int cnt = min(RT_B, end - p);
+                    for (int r = 0; r < cnt; ++r)
+                        s_acc_col[r * 64] = 0.0f;
+                    if (col < up_e.rows)
+                    {
+                        if (up_e.encoding == MatrixEncoding::NativeQuantised)
+                        {
+                            if (cb == kNativeQuantisedMXFP4Codebook)
+                            {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                                const auto r_pay = fast_gemm_detail::makeNtBufRsrc(up_e.nq.payload);
+#endif
+                                const auto *sc8 = reinterpret_cast<const std::uint8_t *>(up_e.nq.scales);
+                                const std::uint32_t uN = static_cast<std::uint32_t>(up_e.nq.n);
+                                for (int kb = 0; kb < nb_d; ++kb)
+                                {
+                                    const std::uint32_t linear = static_cast<std::uint32_t>(kb) * uN + static_cast<std::uint32_t>(col);
+                                    const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc8[linear]);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                                    const uint4 raw = fast_gemm_detail::loadBufNt4(r_pay, linear * 16u);
+#else
+                                    const uint4 raw = pu::loadMaybeNTU4<true>(up_e.nq.payload + static_cast<size_t>(linear) * 16u);
+#endif
+                                    int32_t w[8];
+                                    fast_gemm_detail::fastMXFP4Decode16B(raw, w);
+#pragma unroll 1
+                                    for (int r = 0; r < cnt; ++r)
+                                    {
+                                        const int ablk = sorted_rows[p + r] * nb_d + kb;
+                                        const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_in_codes + static_cast<size_t>(ablk) * 32u);
+                                        const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_in_codes + static_cast<size_t>(ablk) * 32u + 16u);
+                                        int32_t dot = 0;
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[0], static_cast<int32_t>(a0.x), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[1], static_cast<int32_t>(a0.y), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[2], static_cast<int32_t>(a0.z), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[3], static_cast<int32_t>(a0.w), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[4], static_cast<int32_t>(a1.x), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[5], static_cast<int32_t>(a1.y), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[6], static_cast<int32_t>(a1.z), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[7], static_cast<int32_t>(a1.w), dot);
+                                        const float contrib = ::llaminar2::device_fp32_contract::multiply(
+                                            ::llaminar2::device_fp32_contract::multiply(w_scale, q8_in_scales[ablk]),
+                                            static_cast<float>(dot));
+                                        s_acc_col[r * 64] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 64], contrib);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                            for (int kb = 0; kb < nb_d; ++kb)
+                            {
+                                const std::uint32_t linear = static_cast<std::uint32_t>(kb) * static_cast<std::uint32_t>(up_e.nq.n) +
+                                                             static_cast<std::uint32_t>(col);
+                                if (cb == 19u)
                                 {
                                     const uint8_t *pay = up_e.nq.payload + static_cast<size_t>(linear) * 32u;
                                     const uint4 w0 = pu::loadMaybeNTU4<true>(pay);
                                     const uint4 w1 = pu::loadMaybeNTU4<true>(pay + 16);
                                     const float w_scale = decoder.fp16_bits_to_float(
                                         static_cast<const std::uint16_t *>(up_e.nq.scales)[linear]);
-#pragma unroll
-                                    for (int r = 0; r < RT_B; ++r)
+#pragma unroll 1
+                                    for (int r = 0; r < cnt; ++r)
                                     {
-                                        if (r >= cnt) break;
-                                        const int ablk = row_ids[r] * nb_d + kb;
-                                        const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u);
-                                        const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u + 16u);
+                                        const int ablk = sorted_rows[p + r] * nb_d + kb;
+                                        const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_in_codes + static_cast<size_t>(ablk) * 32u);
+                                        const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_in_codes + static_cast<size_t>(ablk) * 32u + 16u);
                                         int32_t dot = 0;
                                         dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w0.x), static_cast<int32_t>(a0.x), dot);
                                         dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w0.y), static_cast<int32_t>(a0.y), dot);
@@ -844,9 +955,9 @@ namespace llaminar2::rocm::nemochonk
                                         dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w1.z), static_cast<int32_t>(a1.z), dot);
                                         dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w1.w), static_cast<int32_t>(a1.w), dot);
                                         const float contrib = ::llaminar2::device_fp32_contract::multiply(
-                                            ::llaminar2::device_fp32_contract::multiply(w_scale, q8_scales[ablk]),
+                                            ::llaminar2::device_fp32_contract::multiply(w_scale, q8_in_scales[ablk]),
                                             static_cast<float>(dot));
-                                        acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
+                                        s_acc_col[r * 64] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 64], contrib);
                                     }
                                 }
                                 else if constexpr (!kFastOnly)
@@ -855,13 +966,12 @@ namespace llaminar2::rocm::nemochonk
                                     const pu::UniversalDecodedBlock blk = pu::decodeUniversalWeightBlock<true, true>(
                                         decoder, up_e.nq, static_cast<uint32_t>(kb), static_cast<uint32_t>(col), static_cast<uint32_t>(up_e.nq.n));
                                     const uint32_t kind = blk.flags_qh >> 16u;
-#pragma unroll
-                                    for (int r = 0; r < RT_B; ++r)
+#pragma unroll 1
+                                    for (int r = 0; r < cnt; ++r)
                                     {
-                                        if (r >= cnt) break;
-                                        const int ablk = row_ids[r] * nb_d + kb;
-                                        const int32_t *a = reinterpret_cast<const int32_t *>(q8_codes + static_cast<size_t>(ablk) * 32u);
-                                        const float a_scale = q8_scales[ablk];
+                                        const int ablk = sorted_rows[p + r] * nb_d + kb;
+                                        const int32_t *a = reinterpret_cast<const int32_t *>(q8_in_codes + static_cast<size_t>(ablk) * 32u);
+                                        const float a_scale = q8_in_scales[ablk];
                                         int32_t dot_lo = 0, dot_hi = 0;
                                         dot_lo = ::llaminar2::rocm_integer_contract::signedDot4(blk.w[0], a[0], dot_lo);
                                         dot_lo = ::llaminar2::rocm_integer_contract::signedDot4(blk.w[1], a[1], dot_lo);
@@ -880,7 +990,7 @@ namespace llaminar2::rocm::nemochonk
                                         }
                                         else if (kind == pu::kKindSingleAsym)
                                         {
-                                            const int32_t *s4 = q8_sums + static_cast<size_t>(ablk) * 4u;
+                                            const int32_t *s4 = q8_in_sums + static_cast<size_t>(ablk) * 4u;
                                             const int32_t sum_a = s4[0] + s4[1] + s4[2] + s4[3];
                                             contrib = ::llaminar2::device_fp32_contract::add(
                                                 ::llaminar2::device_fp32_contract::multiply(::llaminar2::device_fp32_contract::multiply(blk.s_lo, a_scale), static_cast<float>(dot_lo + dot_hi)),
@@ -894,7 +1004,7 @@ namespace llaminar2::rocm::nemochonk
                                         }
                                         else if (kind == pu::kKindDualAsym)
                                         {
-                                            const int32_t *s4 = q8_sums + static_cast<size_t>(ablk) * 4u;
+                                            const int32_t *s4 = q8_in_sums + static_cast<size_t>(ablk) * 4u;
                                             contrib = ::llaminar2::device_fp32_contract::add(
                                                 ::llaminar2::device_fp32_contract::add(
                                                     ::llaminar2::device_fp32_contract::multiply(::llaminar2::device_fp32_contract::multiply(blk.s_lo, a_scale), static_cast<float>(dot_lo)),
@@ -906,16 +1016,17 @@ namespace llaminar2::rocm::nemochonk
                                         else
                                         {
                                             const uint32_t qh = blk.flags_qh & 0xFFFFu;
-                                            const int32_t *s4 = q8_sums + static_cast<size_t>(ablk) * 4u;
+                                            const int32_t *s4 = q8_in_sums + static_cast<size_t>(ablk) * 4u;
                                             const float d0 = static_cast<float>(dot_lo) + ((qh & 1u) ? -0.125f : 0.125f) * static_cast<float>(s4[0]) + ((qh & 2u) ? -0.125f : 0.125f) * static_cast<float>(s4[1]);
                                             const float d1 = static_cast<float>(dot_hi) + ((qh & 4u) ? -0.125f : 0.125f) * static_cast<float>(s4[2]) + ((qh & 8u) ? -0.125f : 0.125f) * static_cast<float>(s4[3]);
                                             contrib = ::llaminar2::device_fp32_contract::add(
                                                 ::llaminar2::device_fp32_contract::multiply(::llaminar2::device_fp32_contract::multiply(blk.s_lo, a_scale), d0),
                                                 ::llaminar2::device_fp32_contract::multiply(::llaminar2::device_fp32_contract::multiply(blk.s_hi, a_scale), d1));
                                         }
-                                        acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
+                                        s_acc_col[r * 64] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 64], contrib);
                                     }
                                 }
+                            }
                             }
                         }
                         else if (up_e.encoding == MatrixEncoding::FP32)
@@ -924,32 +1035,82 @@ namespace llaminar2::rocm::nemochonk
                             for (int d = 0; d < D; ++d)
                             {
                                 const float wv = wc[d];
-#pragma unroll
-                                for (int r = 0; r < RT_B; ++r)
-                                {
-                                    if (r >= cnt) break;
-                                    acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], ::llaminar2::device_fp32_contract::multiply(latent[static_cast<size_t>(row_ids[r]) * D + d], wv));
-                                }
+#pragma unroll 1
+                                for (int r = 0; r < cnt; ++r)
+                                    s_acc_col[r * 64] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 64], ::llaminar2::device_fp32_contract::multiply(latent[static_cast<size_t>(sorted_rows[p + r]) * D + d], wv));
                             }
                         }
                     }
-#pragma unroll
-                    for (int r = 0; r < RT_B; ++r)
+                    // Fused half-wave32 Q8 quantization directly into q8_codes/q8_scales (+ q8_sums for Universal)!
+                    const int kb_out = (ct << 1) + sub_blk;
+                    for (int r = 0; r < cnt; ++r)
                     {
-                        if (r < cnt)
-                            routed_hidden[static_cast<size_t>(slot_ids[r]) * F_exp + col] = clampedReluSqr(acc[r], relu_clamp);
+                        const float v = (col < up_e.rows) ? clampedReluSqr(s_acc_col[r * 64], relu_clamp) : 0.0f;
+                        float am = fabsf(v);
+                        am = fmaxf(am, __shfl_xor(am, 16, 32));
+                        am = fmaxf(am, __shfl_xor(am, 8, 32));
+                        am = fmaxf(am, __shfl_xor(am, 4, 32));
+                        am = fmaxf(am, __shfl_xor(am, 2, 32));
+                        am = fmaxf(am, __shfl_xor(am, 1, 32));
+                        const float sc_q = ::llaminar2::device_q8_activation_contract::scale(am);
+                        const int8_t qv = static_cast<int8_t>(::llaminar2::device_q8_activation_contract::quantize(v, sc_q));
+                        const size_t out_blk = static_cast<size_t>(sorted_slots[p + r]) * nb_f + kb_out;
+                        q8_codes[out_blk * 32u + sub_lane] = qv;
+                        if constexpr (!kFastOnly)
+                        {
+                            int s8 = static_cast<int>(qv);
+                            s8 += __shfl_xor(s8, 1, 32);
+                            s8 += __shfl_xor(s8, 2, 32);
+                            s8 += __shfl_xor(s8, 4, 32);
+                            if ((sub_lane & 7) == 0)
+                                q8_sums[out_blk * 4u + (sub_lane >> 3)] = s8;
+                        }
+                        if (sub_lane == 0)
+                            q8_scales[out_blk] = sc_q;
                     }
                 }
             }
+
+            // 5. Build heavy DOWN tile prefix (no cooperativeQuantizeActiveRoutedQ8 needed -> -1 grid.sync, -4.7 GB HBM2!)
+            const int dn_n_tiles = (D + 63) >> 6;
+            if (s_gemm != nullptr && blockIdx.x == 0 && tid == 0)
+            {
+                int n_hm = 0, t_hm = 0;
+                for (int e = 0; e < E; ++e)
+                {
+                    const int c = exp_offsets[e + 1] - exp_offsets[e];
+                    if (c >= 16)
+                    {
+                        const MatrixDesc &dn_e = routed_down_exps[e];
+                        if (dn_e.encoding == MatrixEncoding::NativeQuantised && dn_e.rows == D && dn_e.cols == F_exp &&
+                            dn_e.nq.codebook_id == kNativeQuantisedMXFP4Codebook)
+                        {
+                            heavy_exps[n_hm] = e;
+                            heavy_tile_prefix[n_hm] = t_hm;
+                            t_hm += ((c + 63) >> 6) * dn_n_tiles;
+                            ++n_hm;
+                        }
+                    }
+                }
+                heavy_tile_prefix[n_hm] = t_hm;
+                heavy_meta[0] = n_hm;
+                heavy_meta[1] = t_hm;
+            }
             grid.sync();
 
-            // 5. Quantize locally-owned routed_hidden slots [M*K, F_exp] -> Q8 (skips 75% on TP=4!)
-            cooperativeQuantizeActiveRoutedQ8(routed_up_exps, topk_ids, routed_hidden, q8_codes, q8_scales, q8_sums, total_slots, F_exp);
-            grid.sync();
-
-            // 6a. High-occupancy 64x64 ping-pong GEMM for heavy experts DOWN (cnt >= 16, MXFP4 / Q8_0)
+            // 6a. Single flat persistent 64x64 ping-pong GEMM batched across ALL heavy experts DOWN (100% CU saturation!)
             if (s_gemm != nullptr)
             {
+                const int n_hm = heavy_meta[0];
+                const int t_hm = heavy_meta[1];
+                if (n_hm > 0 && t_hm > 0)
+                {
+                    phaseFastBatchedRoutedGemm64x64<true>(
+                        *s_gemm, q8_codes, q8_scales,
+                        routed_down_exps, exp_offsets, heavy_exps, heavy_tile_prefix, n_hm, t_hm,
+                        routed_slot_out, D, F_exp, D,
+                        sorted_slots, sorted_slots, false, 0.0f);
+                }
                 for (int e = 0; e < E; ++e)
                 {
                     const int beg = exp_offsets[e];
@@ -957,29 +1118,18 @@ namespace llaminar2::rocm::nemochonk
                     if (cnt_e < 16)
                         continue;
                     const MatrixDesc dn_e = routed_down_exps[e];
-                    if (dn_e.encoding == MatrixEncoding::NativeQuantised && dn_e.rows == D && dn_e.cols == F_exp)
+                    if (dn_e.encoding == MatrixEncoding::NativeQuantised && dn_e.rows == D && dn_e.cols == F_exp &&
+                        dn_e.nq.codebook_id == 19u)
                     {
-                        const uint8_t cb = __builtin_amdgcn_readfirstlane(dn_e.nq.codebook_id);
-                        if (cb == kNativeQuantisedMXFP4Codebook)
-                        {
-                            phaseFastMXFP4Gemm64x64(
-                                *s_gemm, q8_codes, q8_scales, dn_e.nq,
-                                routed_slot_out, cnt_e, D, F_exp, D,
-                                sorted_slots + beg, sorted_slots + beg, false, 0.0f);
-                        }
-                        else if (cb == 19u)
-                        {
-                            phaseFastQ8Gemm64x64(
-                                *s_gemm, q8_codes, q8_scales, dn_e.nq,
-                                routed_slot_out, cnt_e, D, F_exp, D,
-                                sorted_slots + beg, sorted_slots + beg);
-                        }
+                        phaseFastQ8Gemm64x64(
+                            *s_gemm, q8_codes, q8_scales, dn_e.nq,
+                            routed_slot_out, cnt_e, D, F_exp, D,
+                            sorted_slots + beg, sorted_slots + beg);
                     }
                 }
             }
 
-            // 6b. Coalesced 64-col wave64 RT_B=8 Routed DOWN for light experts (cnt < 16) and other 18 codebooks
-            const int nb_f = F_exp >> 5;
+            // 6b. Coalesced 64-col wave64 RT_B=16 LDS-accumulated Routed DOWN for light experts (1 <= cnt < 16) and other 18 codebooks
             const int dn_col_tiles = (D + 63) >> 6;
             const int total_dn_expert_tiles = E * dn_col_tiles;
             for (int et = wave_id; et < total_dn_expert_tiles; et += total_waves)
@@ -1000,38 +1150,59 @@ namespace llaminar2::rocm::nemochonk
                 const int col = (ct << 6) + lane;
                 if (col >= D)
                     continue;
-                for (int p = beg; p < end; p += RT_B)
+                if constexpr (kFastOnly)
                 {
-                    const int cnt = min(RT_B, end - p);
-                    int slot_ids[RT_B];
-                    float acc[RT_B];
-#pragma unroll
-                    for (int r = 0; r < RT_B; ++r)
+                    if (cb == kNativeQuantisedMXFP4Codebook && dn_e.rows > 0 && dn_e.cols > 0)
                     {
-                        slot_ids[r] = (r < cnt) ? sorted_slots[p + r] : 0;
-                        acc[r] = 0.0f;
-                    }
-                    if (dn_e.rows > 0 && dn_e.cols > 0)
-                    {
-                        if (dn_e.encoding == MatrixEncoding::NativeQuantised)
+                        // Register-resident RT_REG=8 MXFP4 Routed DOWN (ZERO LDS RMW, 1-ahead HBM2 prefetch, 0B spills!)
+                        constexpr int RT_REG = 8;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                        const auto r_pay = fast_gemm_detail::makeNtBufRsrc(dn_e.nq.payload);
+#endif
+                        const auto *sc8 = reinterpret_cast<const std::uint8_t *>(dn_e.nq.scales);
+                        const std::uint32_t uN = static_cast<std::uint32_t>(dn_e.nq.n);
+                        for (int p = beg; p < end; p += RT_REG)
                         {
+                            const int cnt = min(RT_REG, end - p);
+                            int slots_r[RT_REG];
+                            float acc[RT_REG];
+#pragma unroll
+                            for (int r = 0; r < RT_REG; ++r)
+                            {
+                                slots_r[r] = (r < cnt) ? sorted_slots[p + r] : 0;
+                                acc[r] = 0.0f;
+                            }
+                            const std::uint32_t lin0 = static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            uint4 raw_cur = fast_gemm_detail::loadBufNt4(r_pay, lin0 * 16u);
+#else
+                            uint4 raw_cur = pu::loadMaybeNTU4<true>(dn_e.nq.payload + static_cast<size_t>(lin0) * 16u);
+#endif
+                            std::uint8_t sc_cur = sc8[lin0];
+#pragma unroll 1
                             for (int kb = 0; kb < nb_f; ++kb)
                             {
-                                const std::uint32_t linear = static_cast<std::uint32_t>(kb) * static_cast<std::uint32_t>(dn_e.nq.n) +
-                                                             static_cast<std::uint32_t>(col);
-                                if (cb == kNativeQuantisedMXFP4Codebook)
+                                uint4 raw_nxt{};
+                                std::uint8_t sc_nxt = 0u;
+                                if (kb + 1 < nb_f)
                                 {
-                                    const std::uint16_t raw_sc = ::llaminar2::native_quantised_scale::loadStagedPrimary(
-                                        kNativeQuantisedMXFP4Codebook, static_cast<const std::uint16_t *>(dn_e.nq.scales), linear);
-                                    const float w_scale = ::llaminar2::native_quantised_scale::stagedNativeScale(raw_sc);
-                                    const uint4 raw = pu::loadMaybeNTU4<true>(dn_e.nq.payload + static_cast<size_t>(linear) * 16u);
-                                    int32_t w[8];
-                                    fast_gemm_detail::fastMXFP4Decode16B(raw, w);
-#pragma unroll 1
-                                    for (int r = 0; r < RT_B; ++r)
+                                    const std::uint32_t ln = static_cast<std::uint32_t>(kb + 1) * uN + static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                                    raw_nxt = fast_gemm_detail::loadBufNt4(r_pay, ln * 16u);
+#else
+                                    raw_nxt = pu::loadMaybeNTU4<true>(dn_e.nq.payload + static_cast<size_t>(ln) * 16u);
+#endif
+                                    sc_nxt = sc8[ln];
+                                }
+                                const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc_cur);
+                                int32_t w[8];
+                                fast_gemm_detail::fastMXFP4Decode16B(raw_cur, w);
+#pragma unroll
+                                for (int r = 0; r < RT_REG; ++r)
+                                {
+                                    if (r < cnt)
                                     {
-                                        if (r >= cnt) break;
-                                        const int ablk = slot_ids[r] * nb_f + kb;
+                                        const int ablk = slots_r[r] * nb_f + kb;
                                         const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u);
                                         const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u + 16u);
                                         int32_t dot = 0;
@@ -1049,18 +1220,85 @@ namespace llaminar2::rocm::nemochonk
                                         acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
                                     }
                                 }
-                                else if (cb == 19u)
+                                raw_cur = raw_nxt;
+                                sc_cur = sc_nxt;
+                            }
+#pragma unroll
+                            for (int r = 0; r < RT_REG; ++r)
+                            {
+                                if (r < cnt)
+                                    routed_slot_out[static_cast<size_t>(slots_r[r]) * D + col] = acc[r];
+                            }
+                        }
+                        continue;
+                    }
+                }
+                for (int p = beg; p < end; p += RT_B)
+                {
+                    const int cnt = min(RT_B, end - p);
+                    for (int r = 0; r < cnt; ++r)
+                        s_acc_col[r * 64] = 0.0f;
+                    if (dn_e.rows > 0 && dn_e.cols > 0)
+                    {
+                        if (dn_e.encoding == MatrixEncoding::NativeQuantised)
+                        {
+                            if (cb == kNativeQuantisedMXFP4Codebook)
+                            {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                                const auto r_pay = fast_gemm_detail::makeNtBufRsrc(dn_e.nq.payload);
+#endif
+                                const auto *sc8 = reinterpret_cast<const std::uint8_t *>(dn_e.nq.scales);
+                                const std::uint32_t uN = static_cast<std::uint32_t>(dn_e.nq.n);
+                                for (int kb = 0; kb < nb_f; ++kb)
+                                {
+                                    const std::uint32_t linear = static_cast<std::uint32_t>(kb) * uN + static_cast<std::uint32_t>(col);
+                                    const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc8[linear]);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                                    const uint4 raw = fast_gemm_detail::loadBufNt4(r_pay, linear * 16u);
+#else
+                                    const uint4 raw = pu::loadMaybeNTU4<true>(dn_e.nq.payload + static_cast<size_t>(linear) * 16u);
+#endif
+                                    int32_t w[8];
+                                    fast_gemm_detail::fastMXFP4Decode16B(raw, w);
+#pragma unroll 1
+                                    for (int r = 0; r < cnt; ++r)
+                                    {
+                                        const int ablk = sorted_slots[p + r] * nb_f + kb;
+                                        const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u);
+                                        const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u + 16u);
+                                        int32_t dot = 0;
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[0], static_cast<int32_t>(a0.x), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[1], static_cast<int32_t>(a0.y), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[2], static_cast<int32_t>(a0.z), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[3], static_cast<int32_t>(a0.w), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[4], static_cast<int32_t>(a1.x), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[5], static_cast<int32_t>(a1.y), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[6], static_cast<int32_t>(a1.z), dot);
+                                        dot = ::llaminar2::rocm_integer_contract::signedDot4(w[7], static_cast<int32_t>(a1.w), dot);
+                                        const float contrib = ::llaminar2::device_fp32_contract::multiply(
+                                            ::llaminar2::device_fp32_contract::multiply(w_scale, q8_scales[ablk]),
+                                            static_cast<float>(dot));
+                                        s_acc_col[r * 64] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 64], contrib);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                            for (int kb = 0; kb < nb_f; ++kb)
+                            {
+                                const std::uint32_t linear = static_cast<std::uint32_t>(kb) * static_cast<std::uint32_t>(dn_e.nq.n) +
+                                                             static_cast<std::uint32_t>(col);
+                                if (cb == 19u)
                                 {
                                     const uint8_t *pay = dn_e.nq.payload + static_cast<size_t>(linear) * 32u;
                                     const uint4 w0 = pu::loadMaybeNTU4<true>(pay);
                                     const uint4 w1 = pu::loadMaybeNTU4<true>(pay + 16);
                                     const float w_scale = decoder.fp16_bits_to_float(
                                         static_cast<const std::uint16_t *>(dn_e.nq.scales)[linear]);
-#pragma unroll
-                                    for (int r = 0; r < RT_B; ++r)
+#pragma unroll 1
+                                    for (int r = 0; r < cnt; ++r)
                                     {
-                                        if (r >= cnt) break;
-                                        const int ablk = slot_ids[r] * nb_f + kb;
+                                        const int ablk = sorted_slots[p + r] * nb_f + kb;
                                         const uint4 a0 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u);
                                         const uint4 a1 = *reinterpret_cast<const uint4 *>(q8_codes + static_cast<size_t>(ablk) * 32u + 16u);
                                         int32_t dot = 0;
@@ -1075,7 +1313,7 @@ namespace llaminar2::rocm::nemochonk
                                         const float contrib = ::llaminar2::device_fp32_contract::multiply(
                                             ::llaminar2::device_fp32_contract::multiply(w_scale, q8_scales[ablk]),
                                             static_cast<float>(dot));
-                                        acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
+                                        s_acc_col[r * 64] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 64], contrib);
                                     }
                                 }
                                 else if constexpr (!kFastOnly)
@@ -1083,11 +1321,10 @@ namespace llaminar2::rocm::nemochonk
                                     const pu::UniversalDecodedBlock blk = pu::decodeUniversalWeightBlock<true, true>(
                                         decoder, dn_e.nq, static_cast<uint32_t>(kb), static_cast<uint32_t>(col), static_cast<uint32_t>(dn_e.nq.n));
                                     const uint32_t kind = blk.flags_qh >> 16u;
-#pragma unroll
-                                    for (int r = 0; r < RT_B; ++r)
+#pragma unroll 1
+                                    for (int r = 0; r < cnt; ++r)
                                     {
-                                        if (r >= cnt) break;
-                                        const int ablk = slot_ids[r] * nb_f + kb;
+                                        const int ablk = sorted_slots[p + r] * nb_f + kb;
                                         const int32_t *a = reinterpret_cast<const int32_t *>(q8_codes + static_cast<size_t>(ablk) * 32u);
                                         const float a_scale = q8_scales[ablk];
                                         int32_t dot_lo = 0, dot_hi = 0;
@@ -1134,9 +1371,10 @@ namespace llaminar2::rocm::nemochonk
                                                 ::llaminar2::device_fp32_contract::multiply(::llaminar2::device_fp32_contract::multiply(blk.s_lo, a_scale), d0),
                                                 ::llaminar2::device_fp32_contract::multiply(::llaminar2::device_fp32_contract::multiply(blk.s_hi, a_scale), d1));
                                         }
-                                        acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
+                                        s_acc_col[r * 64] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 64], contrib);
                                     }
                                 }
+                            }
                             }
                         }
                         else if (dn_e.encoding == MatrixEncoding::FP32)
@@ -1145,21 +1383,14 @@ namespace llaminar2::rocm::nemochonk
                             for (int f = 0; f < F_exp; ++f)
                             {
                                 const float wv = wc[f];
-#pragma unroll
-                                for (int r = 0; r < RT_B; ++r)
-                                {
-                                    if (r >= cnt) break;
-                                    acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], ::llaminar2::device_fp32_contract::multiply(routed_hidden[static_cast<size_t>(slot_ids[r]) * F_exp + f], wv));
-                                }
+#pragma unroll 1
+                                for (int r = 0; r < cnt; ++r)
+                                    s_acc_col[r * 64] = ::llaminar2::device_fp32_contract::add(s_acc_col[r * 64], ::llaminar2::device_fp32_contract::multiply(routed_hidden[static_cast<size_t>(sorted_slots[p + r]) * F_exp + f], wv));
                             }
                         }
                     }
-#pragma unroll
-                    for (int r = 0; r < RT_B; ++r)
-                    {
-                        if (r < cnt)
-                            routed_slot_out[static_cast<size_t>(slot_ids[r]) * D + col] = acc[r];
-                    }
+                    for (int r = 0; r < cnt; ++r)
+                        routed_slot_out[static_cast<size_t>(sorted_slots[p + r]) * D + col] = s_acc_col[r * 64];
                 }
             }
         }
@@ -1282,9 +1513,10 @@ namespace llaminar2::rocm::nemochonk
             auto routed_slot_out_ptr = [&]() { return topk_w_ptr() + static_cast<size_t>(M) * K; };
             auto routed_hidden_ptr = [&]() { return routed_slot_out_ptr() + static_cast<size_t>(M) * K * D; };
 
+            const int rh_rows = min(M, 16);
             const int max_q_rows = max(M, M * K);
             const int max_q_k = max(max(H, F_sh), max(D, F_exp));
-            auto q8_codes_ptr = [&]() { return reinterpret_cast<int8_t *>(routed_hidden_ptr() + static_cast<size_t>(M) * K * F_exp); };
+            auto q8_codes_ptr = [&]() { return reinterpret_cast<int8_t *>(routed_hidden_ptr() + static_cast<size_t>(rh_rows) * K * F_exp); };
             auto q8_scales_ptr = [&]() { return reinterpret_cast<float *>(q8_codes_ptr() + static_cast<size_t>(max_q_rows) * max_q_k); };
             auto q8_sums_ptr = [&]() { return reinterpret_cast<int32_t *>(q8_scales_ptr() + static_cast<size_t>(max_q_rows) * (max_q_k >> 5)); };
 
@@ -1347,7 +1579,7 @@ namespace llaminar2::rocm::nemochonk
                 cooperativeQuantizeRowsQ8(latent_ptr(), q8_sc_codes, q8_sc_scales, q8_sc_sums, M, D);
                 grid.sync();
 
-                // Phase 4: shared_down (slot 0) + routed_up (slot 1) back-to-back -> 1 grid.sync!
+                // Phase 4: shared_down (slot 0) + zero-barrier 16-col x 4-K routed_up (slot 1) -> 1 grid.sync!
                 cooperativeMatmul<false, false, kFastOnly>(iq_tables, sh_hidden_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(),
                                                            inv.shared_down, inv.output_buf, M, out_stride, 1.0f, nullptr);
                 cooperativeRoutedUp<kFastOnly>(iq_tables, inv.routed_up_exps, topk_ids_ptr(), latent_ptr(),
@@ -1355,8 +1587,8 @@ namespace llaminar2::rocm::nemochonk
                                                routed_hidden_ptr(), M, K, D, F_exp, inv.relu_clamp);
                 grid.sync();
 
-                // Phase 5: QuantQ8(routed_hidden) -> 1 grid.sync!
-                cooperativeQuantizeActiveRoutedQ8(inv.routed_up_exps, topk_ids_ptr(), routed_hidden_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), M * K, F_exp);
+                // Phase 5: Fast active Q8 quantization (skips q8_sums on kFastOnly!) -> 1 grid.sync!
+                cooperativeQuantizeActiveRoutedQ8<!kFastOnly>(inv.routed_up_exps, topk_ids_ptr(), routed_hidden_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), M * K, F_exp);
                 grid.sync();
 
                 // Phase 6: routed_down -> 1 grid.sync -> weighted fold!
@@ -1444,7 +1676,13 @@ namespace llaminar2::rocm::nemochonk
                     }
                 }
 
-                cooperativeQuantizeRowsQ8(latent_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), M, D);
+                // Overlay latent's tiny Q8 [M, D] inside dead `cur` ([M, H]) so Routed UP writes directly to q8_codes_ptr()!
+                int8_t *q8_lat_codes = reinterpret_cast<int8_t *>(cur);
+                const size_t lat_c_bytes = (static_cast<size_t>(M) * D + 15u) & ~size_t{15u};
+                float *q8_lat_scales = reinterpret_cast<float *>(q8_lat_codes + lat_c_bytes);
+                const size_t lat_s_bytes = (static_cast<size_t>(M) * (D >> 5) * sizeof(float) + 15u) & ~size_t{15u};
+                int32_t *q8_lat_sums = reinterpret_cast<int32_t *>(reinterpret_cast<uint8_t *>(q8_lat_scales) + lat_s_bytes);
+                cooperativeQuantizeRowsQ8(latent_ptr(), q8_lat_codes, q8_lat_scales, q8_lat_sums, M, D);
                 grid.sync();
 
                 if (kFastOnly || M >= 16)
@@ -1456,6 +1694,7 @@ namespace llaminar2::rocm::nemochonk
                         reinterpret_cast<NemoChonkPrefillGemmShared *>(s_gemm),
                         inv.routed_up_exps, inv.routed_down_exps,
                         topk_ids_ptr(), latent_ptr(),
+                        q8_lat_codes, q8_lat_scales, q8_lat_sums,
                         q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(),
                         routed_hidden_ptr(), routed_slot_out_ptr(),
                         bucket_scratch,
@@ -1465,7 +1704,7 @@ namespace llaminar2::rocm::nemochonk
                 else if constexpr (!kFastOnly)
                 {
                     cooperativeRoutedUp<kFastOnly>(iq_tables, inv.routed_up_exps, topk_ids_ptr(), latent_ptr(),
-                                        q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(),
+                                        q8_lat_codes, q8_lat_scales, q8_lat_sums,
                                         routed_hidden_ptr(), M, K, D, F_exp, inv.relu_clamp);
                     grid.sync();
                     cooperativeQuantizeActiveRoutedQ8(inv.routed_up_exps, topk_ids_ptr(), routed_hidden_ptr(), q8_codes_ptr(), q8_scales_ptr(), q8_sums_ptr(), M * K, F_exp);

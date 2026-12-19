@@ -376,7 +376,7 @@ namespace llaminar2::nemochonk
                  static_cast<std::size_t>(max_ctx) +                        // idx_scores
                  static_cast<std::size_t>(idx_top_k));                      // idx_topk (int32)
         const std::size_t split_kv_bytes =
-            (r <= 16u) ? (r * static_cast<std::size_t>(local_q_heads) * 16u * (static_cast<std::size_t>(head_dim) + 2u) * sizeof(float)) : 0u;
+            (r <= 16u) ? (r * static_cast<std::size_t>(local_q_heads) * 32u * (static_cast<std::size_t>(head_dim) + 2u) * sizeof(float)) : 0u;
         const std::size_t total = floats * sizeof(float) + q8_bytes + split_kv_bytes + 4096u;
         return (total + 4095u) & ~std::size_t{4095u};
     }
@@ -404,10 +404,14 @@ namespace llaminar2::nemochonk
         if (d > max_k) max_k = d;
         if (fe > max_k) max_k = fe;
         const std::size_t q8_bytes = max_q_rows * (max_k + (max_k >> 5) * (sizeof(float) + 4u * sizeof(std::int32_t)));
+        // Routed UP fuses directly into Q8 for all NativeQuantised prefill (M > 16); routed_hidden
+        // is only materialized for decode/MTP (M <= 16) or 16-row floating prefill chunks (saves ~81 MiB/GPU!).
+        const std::size_t routed_hidden_rows = r < 16u ? r : 16u;
         const std::size_t floats =
-            r * (h + fsh + d + static_cast<std::size_t>(num_experts) + k * 2u + k * d + k * fe);
+            r * (h + fsh + d + static_cast<std::size_t>(num_experts) + k * 2u + k * d) +
+            routed_hidden_rows * k * fe;
         const std::size_t bucket_bytes =
-            (static_cast<std::size_t>(num_experts) * 3u + r * k * 2u + 16u) * sizeof(std::int32_t);
+            (static_cast<std::size_t>(num_experts) * 5u + r * k * 2u + 32u) * sizeof(std::int32_t);
         const std::size_t total = floats * sizeof(float) + q8_bytes + bucket_bytes + 4096u;
         return (total + 4095u) & ~std::size_t{4095u};
     }

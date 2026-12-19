@@ -737,7 +737,9 @@ namespace llaminar2
                     resolved_expert_intermediate = up_dst[e].rows;
                 if (!nemochonk::isFastQ8MXFP4Matrix(up_dst[e]) || !nemochonk::isFastQ8MXFP4Matrix(dn_dst[e]))
                     all_routed_fast = false;
-                if (!nemochonk::isFastCUDAHotMatrix(up_dst[e]) || !nemochonk::isFastCUDAHotMatrix(dn_dst[e]))
+                if ((up_dst[e].rows > 0 && up_dst[e].encoding != nemochonk::MatrixEncoding::NativeQuantised) ||
+                    (dn_dst[e].rows > 0 && dn_dst[e].encoding != nemochonk::MatrixEncoding::NativeQuantised) ||
+                    !nemochonk::isFastCUDAHotMatrix(up_dst[e]) || !nemochonk::isFastCUDAHotMatrix(dn_dst[e]))
                     all_routed_cuda_hot = false;
             }
             inv_.routed_fast_q8_mxfp4 = all_routed_fast;
