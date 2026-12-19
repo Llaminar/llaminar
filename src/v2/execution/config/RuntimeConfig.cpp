@@ -15,9 +15,14 @@
 #include <algorithm>
 #include <filesystem>
 #include <sstream>
+#include <type_traits>
 
 namespace llaminar2
 {
+    // Regression guard: MoERebalanceRuntimeConfig must remain a C++20 aggregate so
+    // designated initializers (e.g. ParityTestBase) continue to compile cleanly.
+    static_assert(std::is_aggregate_v<MoERebalanceRuntimeConfig>,
+                  "MoERebalanceRuntimeConfig must remain a C++20 aggregate");
 
     std::string defaultPrefixCacheDiskDirectory()
     {

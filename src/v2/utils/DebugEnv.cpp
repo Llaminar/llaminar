@@ -12,9 +12,13 @@
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 namespace llaminar2
 {
+    // Regression guard: DebugEnv::MoERebalanceConfig must remain a C++20 aggregate.
+    static_assert(std::is_aggregate_v<DebugEnv::MoERebalanceConfig>,
+                  "DebugEnv::MoERebalanceConfig must remain a C++20 aggregate");
 
     bool qfnGroupedHCUpShortKExperiment(bool qualified_default)
     {
