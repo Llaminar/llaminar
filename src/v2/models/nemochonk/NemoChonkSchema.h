@@ -29,6 +29,16 @@ namespace llaminar2
     public:
         std::string architectureName() const override { return "nemochonk"; }
 
+        /** @brief NemoChonk emits Mistral V15 [TOOL_CALLS]<name>[ARGS]<json> blocks. */
+        ToolCallFormat getToolCallFormat() const override { return ToolCallFormat::MISTRAL_V15; }
+
+        /** @brief Budget close for the Llaminar thinking-budget extension using Mistral V15 [/THINK]. */
+        std::string getStopThinkingPrompt() const override
+        {
+            return "\nConsidering the limited time by the user, I have to give the solution based on the "
+                   "thinking directly now.[/THINK]";
+        }
+
         std::vector<const char *> terminalInputWeightNames() const override
         {
             return {"hc_head_read.weight", "output_norm.weight"};

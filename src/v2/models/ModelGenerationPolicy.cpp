@@ -150,6 +150,16 @@ namespace llaminar2
             result.template_source_ = TemplateSource::DeepSeekV4Native;
             return result;
         }
+        if (modelCapabilitiesOf(architecture).chat_template == ModelChatTemplateSource::MistralV15Native)
+        {
+            result.template_source_ = TemplateSource::MistralV15Native;
+            // Captured ordinary GPU sampler requires bounded top_k > 0 for stochastic sampling.
+            result.thinking_.temperature = 0.7f;
+            result.thinking_.top_p = 0.95f;
+            result.thinking_.top_k = 40;
+            result.non_thinking_ = result.thinking_;
+            return result;
+        }
         for (const auto &candidate : candidates)
         {
             const auto identity = normalizeIdentity(candidate);
@@ -206,6 +216,8 @@ namespace llaminar2
                 std::string(qwen35::kCommunityChatTemplate), "", ""));
         else if (template_source_ == TemplateSource::DeepSeekV4Native)
             tokenizer.setChatTemplate(ChatTemplate::create(ChatTemplateType::DEEPSEEK_V4));
+        else if (template_source_ == TemplateSource::MistralV15Native)
+            tokenizer.setChatTemplate(ChatTemplate::create(ChatTemplateType::MISTRAL_V15));
     }
 
 }

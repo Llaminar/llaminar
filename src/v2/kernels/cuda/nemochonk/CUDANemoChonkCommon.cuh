@@ -53,8 +53,9 @@ namespace llaminar2::cuda::nemochonk
         rp::PrefillImma128Shared imma;
         FastFP32LdsCUDA f32;
         uint8_t raw_routed[21504]; // 8 x 2048B WarpRoutedSmem + 4096B s_iq2s_perm + 1024B s_iq2s_sign
+        uint8_t dsa_v3[24576];     // 128x32 ik + 32x64 iq transposed DSA scorer
     };
-    static_assert(sizeof(NemoChonkCUDAPrefillShared) >= 21504u && sizeof(NemoChonkCUDAPrefillShared) <= 23200u);
+    static_assert(sizeof(NemoChonkCUDAPrefillShared) >= 24576u && sizeof(NemoChonkCUDAPrefillShared) <= 25600u);
 
     template <typename T>
     __device__ __forceinline__ T *alignUp16Ptr(const void *p)

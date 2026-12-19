@@ -27,6 +27,7 @@ namespace llaminar2
         GraphSchema getSchema() const override;
         GraphResolverConfig getResolverConfig(int seq_len) const override;
         void setArena(BufferArena *arena) override;
+        void initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream) override;
 
         ComputeGraph buildAttentionGraph(
             const LayerWeights &layer,

@@ -981,3 +981,56 @@ TEST(Test__ChatTemplate, SamplingParamsFrequencyPenaltyTriggers)
     params.frequency_penalty = 0.5f;
     EXPECT_TRUE(params.has_penalties());
 }
+
+TEST(Test__ChatTemplate, MistralV15NativeMultiTurnToolsAndPrefixStability)
+{
+    auto tmpl = ChatTemplate::create(ChatTemplateType::MISTRAL_V15);
+    ASSERT_EQ(tmpl->type(), ChatTemplateType::MISTRAL_V15);
+    EXPECT_TRUE(tmpl->isThinkingModel());
+    EXPECT_EQ(tmpl->thinkingStartTag(), "[THINK]");
+    EXPECT_EQ(tmpl->thinkingEndTag(), "[/THINK]");
+
+    const std::string tools =
+        R"([{"type":"function","function":{"name":"read","strict":true,"parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}])";
+
+    ChatMessage sys("system", "You are a coding agent.");
+    ChatMessage u1("user", "Read foo.txt");
+    ChatMessage a1("assistant", "");
+    a1.reasoning_content = "Check foo.txt.";
+    a1.tool_calls.push_back(
+        R"({"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"foo.txt\"}"}})");
+    ChatMessage t1("tool", "hello world");
+    t1.tool_call_id = "call_1";
+    ChatMessage a2("assistant", "The file says hello world.");
+    ChatMessage u2("user", "Thanks!");
+
+    ChatEncodingOptions opts;
+    opts.add_generation_prompt = true;
+    opts.enable_thinking = true;
+    opts.tools_json = tools;
+
+    const std::string turn1 = tmpl->apply({sys, u1}, opts);
+    const std::string turn2 = tmpl->apply({sys, u1, a1, t1}, opts);
+    const std::string turn3 = tmpl->apply({sys, u1, a1, t1, a2, u2}, opts);
+
+    // Prefix stability: every later turn MUST start with the exact byte sequence of turn1!
+    EXPECT_EQ(turn2.compare(0, turn1.size(), turn1), 0) << "turn1:\n" << turn1 << "\nturn2:\n" << turn2;
+    EXPECT_EQ(turn3.compare(0, turn2.size(), turn2), 0) << "turn2:\n" << turn2 << "\nturn3:\n" << turn3;
+
+    // Exact Mistral V15 wire markers and sanitized tools ("strict" stripped, key order kept).
+    EXPECT_EQ(turn1.find("<s>[SYSTEM_PROMPT]You are a coding agent.[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"), 0u);
+    EXPECT_EQ(turn1.find("\"strict\""), std::string::npos);
+    EXPECT_NE(turn1.find("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Read foo.txt[/INST]"),
+              std::string::npos);
+    EXPECT_NE(turn2.find("[THINK]Check foo.txt.[/THINK][TOOL_CALLS]read[ARGS]{\"path\":\"foo.txt\"}</s>[TOOL_RESULTS]hello world[/TOOL_RESULTS]"),
+              std::string::npos);
+    EXPECT_NE(turn3.find("The file says hello world.</s>[INST]Thanks![/INST]"), std::string::npos);
+
+    // Reasoning effort overrides ("high", "max", and enable_thinking=false -> "none").
+    opts.reasoning_effort = "high";
+    EXPECT_NE(tmpl->apply({u1}, opts).find("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"),
+              std::string::npos);
+    opts.enable_thinking = false;
+    EXPECT_NE(tmpl->apply({u1}, opts).find("[MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS]"),
+              std::string::npos);
+}

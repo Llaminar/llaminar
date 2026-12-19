@@ -3,10 +3,15 @@
  * @brief Declarative persistent cooperative megakernel graph composition for NemoChonk.
  */
 #include "NemoChonkGraph.h"
+#include "NemoChonkAuxiliaryState.h"
 #include "NemoChonkBufferLayout.h"
 #include "NemoChonkConfig.h"
 #include "NemoChonkSchema.h"
 #include "NemoChonkSidecarManifest.h"
+#include "../../backends/BackendManager.h"
+#include "../../backends/ExplicitGPUStream.h"
+#include "../../kernels/IKVCache.h"
+#include "../../transfer/TransferEngine.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
 #include "../../execution/compute_stages/stages/LMHeadStage.h"
 #include "../../execution/compute_stages/stages/NativeVocabularyAllGatherStage.h"
@@ -19,6 +24,7 @@
 #include "../../loaders/WeightManager.h"
 
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -50,6 +56,84 @@ namespace llaminar2
     void NemoChonkGraph::setArena(BufferArena *arena)
     {
         QwenGraphBase::setArena(arena);
+    }
+
+    void NemoChonkGraph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
+    {
+        if (!config_.nemochonk)
+            throw std::invalid_argument("NemoChonkGraph::initializeCacheAuxiliaryState requires config_.nemochonk");
+        if (!arena_)
+            throw std::invalid_argument("NemoChonkGraph::initializeCacheAuxiliaryState requires bound BufferArena");
+        if (cache.auxiliaryState())
+            return;
+
+        auto requireBuf = [&](BufferId id) -> TensorBase * {
+            auto sp = arena_->getSharedTensor(id);
+            TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(arena_->getTensor(id));
+            if (!t)
+                throw std::invalid_argument("NemoChonk auxiliary state missing admitted arena buffer: " +
+                                            std::string(bufferIdName(id)));
+            return t;
+        };
+
+        TensorBase *gdp_conv = requireBuf(BufferId::NEMOCHONK_GDP_CONV_STATE);
+        TensorBase *gdp_rec = requireBuf(BufferId::NEMOCHONK_GDP_RECURRENCE_STATE);
+        TensorBase *mqa_k = requireBuf(BufferId::NEMOCHONK_MQA_K_CACHE);
+        TensorBase *mqa_v = requireBuf(BufferId::NEMOCHONK_MQA_V_CACHE);
+        TensorBase *idx_k = requireBuf(BufferId::NEMOCHONK_IDX_K_CACHE);
+
+        const DeviceId device = config_.default_device;
+        if (device.is_gpu())
+        {
+            (void)ExplicitGPUStream(publicationStream);
+            auto *backend = getBackendFor(device);
+            if (!backend)
+                throw std::runtime_error("NemoChonk auxiliary state initialization backend unavailable");
+            const int ordinal = device.gpu_ordinal();
+            for (TensorBase *t : {gdp_conv, gdp_rec})
+            {
+                TransferEngine::prepareDeviceOutput(t, device, publicationStream);
+                if (!backend->memset(t->gpu_data_ptr(), 0, t->size_bytes(), ordinal, publicationStream))
+                    throw std::runtime_error("NemoChonk auxiliary state failed to zero GDP state bank");
+                TransferEngine::publishDeviceWrite(t, device, publicationStream);
+            }
+            for (TensorBase *t : {mqa_k, mqa_v, idx_k})
+                TransferEngine::prepareDeviceOutput(t, device, publicationStream);
+        }
+        else
+        {
+            if (publicationStream)
+                throw std::invalid_argument("CPU NemoChonk auxiliary state has no GPU publication stream");
+            std::memset(gdp_conv->raw_mutable_data(), 0, gdp_conv->size_bytes());
+            std::memset(gdp_rec->raw_mutable_data(), 0, gdp_rec->size_bytes());
+        }
+
+        const auto &cfg = *config_.nemochonk;
+        std::vector<NemoChonkAuxiliaryState::MQALayerSlot> mqa_layers;
+        int mqa_ordinal = 0;
+        const int first_layer = config_.pp_layer_offset;
+        for (int local_l = 0; local_l < config_.n_layers; ++local_l)
+        {
+            const int layer = first_layer + local_l;
+            if (!cfg.isGDPLayer(static_cast<uint32_t>(layer)))
+                mqa_layers.push_back({layer, mqa_ordinal++});
+        }
+
+        cache.attachAuxiliaryState(
+            std::make_unique<NemoChonkAuxiliaryState>(NemoChonkAuxiliaryState::Params{
+                .cache = cache,
+                .device = device,
+                .max_seq_len = config_.max_seq_len,
+                .mqa_head_dim = static_cast<int>(cfg.mqa().head_dim),
+                .idx_head_dim = static_cast<int>(cfg.mqa().indexer_dim),
+                .gdp_conv_state = gdp_conv,
+                .gdp_rec_state = gdp_rec,
+                .mqa_k_cache = mqa_k,
+                .mqa_v_cache = mqa_v,
+                .idx_k_cache = idx_k,
+                .mqa_layers = std::move(mqa_layers),
+            }),
+            publicationStream);
     }
 
     PreparedWeightRef NemoChonkGraph::findPreparedRef(const std::string &name, DeviceId device) const

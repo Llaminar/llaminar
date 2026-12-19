@@ -967,9 +967,10 @@ int runQFNObserver(const json &workload, const std::filesystem::path &output,
 }
 
 
-/** @brief Observe exact DeepSeek-V4 histories on one admitted local rank (including hosted CPU experts). */
-int runDeepSeekV4Observer(const json &workload, const std::filesystem::path &output,
-                         int &engineArgc, char **&engineArgv, int argc, char **argv)
+/** @brief Observe exact DeepSeek-V4 or NemoChonk histories on one admitted local rank. */
+int runFrozenHistoryObserver(const json &workload, const std::filesystem::path &output,
+                             std::string_view expected_arch, std::string_view observation_schema,
+                             int &engineArgc, char **&engineArgv, int argc, char **argv)
 {
     auto config = OrchestrationConfigParser{}.parseArgs(engineArgc, engineArgv);
     const auto model = std::filesystem::path(workload.at("model").get<std::string>());
@@ -1004,17 +1005,17 @@ int runDeepSeekV4Observer(const json &workload, const std::filesystem::path &out
     if (!std::holds_alternative<AppContext>(startup)) throw std::runtime_error("DeepSeek-V4 runtime did not admit its model");
     auto context = std::move(std::get<AppContext>(startup));
     if (!context.runner || !context.mpi_ctx || context.mpi_ctx->world_size() != 1 ||
-        context.runner->architecture() != kDeepSeekV4Architecture || context.runner->vocabSize() != vocabulary)
-        throw std::runtime_error("DeepSeek-V4 observer lost its one-rank full-vocabulary authority");
+        context.runner->architecture() != expected_arch || context.runner->vocabSize() != vocabulary)
+        throw std::runtime_error("Frozen-history observer lost its one-rank full-vocabulary authority");
     auto &runner = *context.runner;
     runner.setSkipLogitsGatherDecode(false);
     runner.setSkipLogitsGatherPrefill(false);
-    if (!runner.prepareForInference()) throw std::runtime_error("DeepSeek-V4 production preparation failed");
-    json result = {{"schema", "llaminar.deepseek4-frozen-observation.v1"},
+    if (!runner.prepareForInference()) throw std::runtime_error("Frozen-history production preparation failed");
+    json result = {{"schema", std::string(observation_schema)},
         {"cases", json::array()}, {"actual_config", json::parse(serializeOrchestrationConfig(runner.config()))}};
     accuracy::observeQFNWithFinalOwner(context.runner, [&](const ModelContextReuseContract &owner) {
-        if (owner.context->architecture() != kDeepSeekV4Architecture || !std::filesystem::equivalent(model, owner.context->path()))
-            throw std::runtime_error("DeepSeek-V4 prepared source changed");
+        if (owner.context->architecture() != expected_arch || !std::filesystem::equivalent(model, owner.context->path()))
+            throw std::runtime_error("Frozen-history prepared source changed");
         result["actual_rank_plan"] = runner.executionPlan().toString();
         result["prepared_rank_plan"] = owner.prepared_weight_plan.toString();
         result["prefix_restore_enabled"] = runner.config().prefix_cache.enabled;
@@ -1516,7 +1517,16 @@ int main(int argc, char **argv)
         if (workload.value("schema", std::string{}) == "llaminar.deepseek4-frozen-history.v1")
         {
             failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
-            return runDeepSeekV4Observer(workload, output, engine_argc, engine_argv_pointer, argc, argv);
+            return runFrozenHistoryObserver(workload, output, kDeepSeekV4Architecture,
+                                            "llaminar.deepseek4-frozen-observation.v1",
+                                            engine_argc, engine_argv_pointer, argc, argv);
+        }
+        if (workload.value("schema", std::string{}) == "llaminar.nemochonk-frozen-history.v1")
+        {
+            failure_receipt = FailureReceipt::OnlyIntoExistingUnpublishedDirectory;
+            return runFrozenHistoryObserver(workload, output, kNemoChonkArchitecture,
+                                            "llaminar.nemochonk-frozen-observation.v1",
+                                            engine_argc, engine_argv_pointer, argc, argv);
         }
         if (workload.value("schema", std::string{}) == "llaminar.deepseek4-chunk-invariance.v1")
         {

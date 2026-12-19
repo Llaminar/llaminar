@@ -54,10 +54,10 @@ namespace llaminar2::cuda::nemochonk
 
         struct DSATileSmemCUDA
         {
-            float ik[16][132]; // 8,448 B (zero SMEM bank conflicts!)
-            float iq[16][132]; // 8,448 B
+            float ik[128][32]; // 16,384 B: transposed [d][k], loaded ONCE per 32-key tile across all idx_heads
+            float iq[32][64];  //  8,192 B: transposed [d][q], 32-dim slice of all 64 queries
         };
-        static_assert(sizeof(DSATileSmemCUDA) <= sizeof(NemoChonkCUDAPrefillShared));
+        static_assert(sizeof(DSATileSmemCUDA) == 24576u);
 
         template <bool kPrefill, bool kFastOnly>
         __device__ __forceinline__ void runNemoChonkMQADSABody(
@@ -647,80 +647,98 @@ namespace llaminar2::cuda::nemochonk
                         if (max_causal <= inv.idx_top_k)
                             continue;
 
-                        if (inv.idx_dim == 128 && s_gemm != nullptr)
+                        if (inv.idx_dim == 128 && inv.idx_heads <= 8 && s_gemm != nullptr)
                         {
+                            // 64x32 transposed register-tiled DSA scorer (4x2 micro-tile per thread):
+                            // loads ik[32][128] ONCE per kt tile across all idx_heads and uses 128-bit/64-bit SMEM loads.
                             auto *dsa_smem = reinterpret_cast<DSATileSmemCUDA *>(s_gemm);
-                            const int n_qtiles = (tb + 15) >> 4;
-                            const int n_ktiles = (max_causal + 15) >> 4;
-                            const int total_tiles = n_qtiles * n_ktiles;
-                            const int ti = tid_s >> 4;
-                            const int ki = tid_s & 15;
+                            const int n_ktiles = (max_causal + 31) >> 5;
+                            const int qg = tid_s >> 4;
+                            const int kg = tid_s & 15;
 
-                            for (int tile = static_cast<int>(blockIdx.x); tile < total_tiles; tile += static_cast<int>(gridDim.x))
+                            for (int kt = static_cast<int>(blockIdx.x); kt < n_ktiles; kt += static_cast<int>(gridDim.x))
                             {
-                                const int kt = tile / n_qtiles;
-                                const int qt = tile - kt * n_qtiles;
-                                const int tq0 = t0 + (qt << 4);
-                                const int ik0 = kt << 4;
-                                const int q_rows = min(16, (t0 + tb) - tq0);
-                                const int k_rows = min(16, max_causal - ik0);
-                                if (ik0 >= past + tq0 + q_rows)
-                                    continue;
+                                const int ik0 = kt << 5;
+                                const int k_rows = min(32, max_causal - ik0);
 
-                                for (int idx4 = tid_s; idx4 < 512; idx4 += 256)
+#pragma unroll
+                                for (int pass = 0; pass < 4; ++pass)
                                 {
-                                    const int kr = idx4 >> 5;
-                                    const int d4 = idx4 & 31;
-                                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                                    if (kr < k_rows)
-                                        v = __ldg(reinterpret_cast<const float4 *>(inv.idx_k_cache + static_cast<size_t>(ik0 + kr) * 128u) + d4);
-                                    reinterpret_cast<float4 *>(&dsa_smem->ik[kr][d4 * 4])[0] = v;
+                                    const int idx = tid_s + pass * 256;
+                                    const int kr = idx >> 5;
+                                    const int d4 = idx & 31;
+                                    const float4 v = (kr < k_rows)
+                                        ? __ldg(reinterpret_cast<const float4 *>(inv.idx_k_cache + static_cast<size_t>(ik0 + kr) * 128u) + d4)
+                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                    dsa_smem->ik[d4 * 4 + 0][kr] = v.x;
+                                    dsa_smem->ik[d4 * 4 + 1][kr] = v.y;
+                                    dsa_smem->ik[d4 * 4 + 2][kr] = v.z;
+                                    dsa_smem->ik[d4 * 4 + 3][kr] = v.w;
                                 }
-                                __syncthreads();
 
-                                float total_sc = 0.0f;
-                                const bool active_pair = (ti < q_rows) && (ki < k_rows) && ((ik0 + ki) < (past + tq0 + ti + 1));
-                                const float *iw_row = (ti < q_rows) ? (idx_w_ptr() + static_cast<size_t>(tq0 + ti) * inv.idx_heads) : nullptr;
-
+                                float tot00 = 0.0f, tot01 = 0.0f, tot10 = 0.0f, tot11 = 0.0f;
+                                float tot20 = 0.0f, tot21 = 0.0f, tot30 = 0.0f, tot31 = 0.0f;
                                 for (int h = 0; h < inv.idx_heads; ++h)
                                 {
-                                    for (int idx4 = tid_s; idx4 < 512; idx4 += 256)
+                                    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+                                    float a20 = 0.0f, a21 = 0.0f, a30 = 0.0f, a31 = 0.0f;
+                                    for (int d0 = 0; d0 < 128; d0 += 32)
                                     {
-                                        const int qr = idx4 >> 5;
-                                        const int d4 = idx4 & 31;
-                                        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                                        if (qr < q_rows)
-                                            v = __ldg(reinterpret_cast<const float4 *>(
-                                                idx_q_ptr() + (static_cast<size_t>(tq0 + qr) * inv.idx_heads + h) * 128u) + d4);
-                                        reinterpret_cast<float4 *>(&dsa_smem->iq[qr][d4 * 4])[0] = v;
-                                    }
-                                    __syncthreads();
-                                    if (active_pair)
-                                    {
-                                        const float4 *q4 = reinterpret_cast<const float4 *>(&dsa_smem->iq[ti][0]);
-                                        const float4 *k4 = reinterpret_cast<const float4 *>(&dsa_smem->ik[ki][0]);
-                                        float dot = 0.0f;
-#pragma unroll 4
-                                        for (int d4 = 0; d4 < 32; ++d4)
+#pragma unroll
+                                        for (int pass = 0; pass < 2; ++pass)
                                         {
-                                            const float4 qv = q4[d4];
-                                            const float4 kv = k4[d4];
-                                            dot = fmaf(qv.x, kv.x, dot);
-                                            dot = fmaf(qv.y, kv.y, dot);
-                                            dot = fmaf(qv.z, kv.z, dot);
-                                            dot = fmaf(qv.w, kv.w, dot);
+                                            const int idx = tid_s + pass * 256;
+                                            const int qr = idx >> 3;
+                                            const int d4 = idx & 7;
+                                            const float4 v = (qr < tb)
+                                                ? __ldg(reinterpret_cast<const float4 *>(
+                                                            idx_q_ptr() + (static_cast<size_t>(t0 + qr) * inv.idx_heads + h) * 128u + d0) + d4)
+                                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                            dsa_smem->iq[d4 * 4 + 0][qr] = v.x;
+                                            dsa_smem->iq[d4 * 4 + 1][qr] = v.y;
+                                            dsa_smem->iq[d4 * 4 + 2][qr] = v.z;
+                                            dsa_smem->iq[d4 * 4 + 3][qr] = v.w;
                                         }
-                                        total_sc = fmaf(fmaxf(dot, 0.0f), __ldg(iw_row + h), total_sc);
+                                        __syncthreads();
+#pragma unroll 4
+                                        for (int d = 0; d < 32; ++d)
+                                        {
+                                            const float4 qv = reinterpret_cast<const float4 *>(&dsa_smem->iq[d][qg * 4])[0];
+                                            const float2 kv = reinterpret_cast<const float2 *>(&dsa_smem->ik[d0 + d][kg * 2])[0];
+                                            a00 = fmaf(qv.x, kv.x, a00); a01 = fmaf(qv.x, kv.y, a01);
+                                            a10 = fmaf(qv.y, kv.x, a10); a11 = fmaf(qv.y, kv.y, a11);
+                                            a20 = fmaf(qv.z, kv.x, a20); a21 = fmaf(qv.z, kv.y, a21);
+                                            a30 = fmaf(qv.w, kv.x, a30); a31 = fmaf(qv.w, kv.y, a31);
+                                        }
+                                        __syncthreads();
                                     }
-                                    __syncthreads();
+                                    const int q0 = qg * 4;
+                                    const float w0 = (q0 + 0 < tb) ? __ldg(idx_w_ptr() + static_cast<size_t>(t0 + q0 + 0) * inv.idx_heads + h) : 0.0f;
+                                    const float w1 = (q0 + 1 < tb) ? __ldg(idx_w_ptr() + static_cast<size_t>(t0 + q0 + 1) * inv.idx_heads + h) : 0.0f;
+                                    const float w2 = (q0 + 2 < tb) ? __ldg(idx_w_ptr() + static_cast<size_t>(t0 + q0 + 2) * inv.idx_heads + h) : 0.0f;
+                                    const float w3 = (q0 + 3 < tb) ? __ldg(idx_w_ptr() + static_cast<size_t>(t0 + q0 + 3) * inv.idx_heads + h) : 0.0f;
+                                    tot00 = fmaf(fmaxf(a00, 0.0f), w0, tot00); tot01 = fmaf(fmaxf(a01, 0.0f), w0, tot01);
+                                    tot10 = fmaf(fmaxf(a10, 0.0f), w1, tot10); tot11 = fmaf(fmaxf(a11, 0.0f), w1, tot11);
+                                    tot20 = fmaf(fmaxf(a20, 0.0f), w2, tot20); tot21 = fmaf(fmaxf(a21, 0.0f), w2, tot21);
+                                    tot30 = fmaf(fmaxf(a30, 0.0f), w3, tot30); tot31 = fmaf(fmaxf(a31, 0.0f), w3, tot31);
                                 }
 
-                                if (ti < q_rows && ki < k_rows)
-                                {
-                                    const int local_t = (tq0 - t0) + ti;
-                                    idx_scores_ptr()[static_cast<size_t>(local_t) * total_kv + (ik0 + ki)] =
-                                        active_pair ? total_sc : -INFINITY;
-                                }
+                                const int c0 = ik0 + kg * 2;
+                                const auto store_row = [&](int r, float v0, float v1) {
+                                    const int qr = qg * 4 + r;
+                                    if (qr < tb)
+                                    {
+                                        const int causal = past + t0 + qr + 1;
+                                        if (c0 < max_causal)
+                                            idx_scores_ptr()[static_cast<size_t>(qr) * total_kv + c0] = (c0 < causal) ? v0 : -INFINITY;
+                                        if (c0 + 1 < max_causal)
+                                            idx_scores_ptr()[static_cast<size_t>(qr) * total_kv + c0 + 1] = (c0 + 1 < causal) ? v1 : -INFINITY;
+                                    }
+                                };
+                                store_row(0, tot00, tot01);
+                                store_row(1, tot10, tot11);
+                                store_row(2, tot20, tot21);
+                                store_row(3, tot30, tot31);
                             }
                         }
                         else

@@ -764,6 +764,197 @@ namespace llaminar2
     }
 
     // =========================================================================
+    // Mistral V15 format parser ([TOOL_CALLS]<name>(?:[CALL_ID]<id>)?[ARGS]<json_obj>)
+    // =========================================================================
+
+    std::vector<StreamingToolCallSplitter::Event>
+    StreamingToolCallSplitter::drainMistralV15(bool terminal)
+    {
+        static constexpr std::string_view kOpenMarker = "[TOOL_CALLS]";
+        static constexpr std::string_view kArgsMarker = "[ARGS]";
+        static constexpr std::string_view kCallIdMarker = "[CALL_ID]";
+
+        auto trimWs = [](std::string_view sv) -> std::string
+        {
+            const size_t first = sv.find_first_not_of(" \t\r\n");
+            if (first == std::string_view::npos)
+                return {};
+            const size_t last = sv.find_last_not_of(" \t\r\n");
+            return std::string(sv.substr(first, last - first + 1));
+        };
+
+        std::vector<Event> events;
+        while (!buffer_.empty())
+        {
+            if (phase_ == Phase::Content)
+            {
+                const size_t marker = buffer_.find(kOpenMarker);
+                if (marker == std::string::npos)
+                {
+                    const size_t held = terminal ? 0u : partialMarkerSuffixLength(buffer_, std::string(kOpenMarker));
+                    const size_t safe = buffer_.size() - held;
+                    if (safe > 0)
+                    {
+                        events.push_back(Event::contentEvent(buffer_.substr(0, safe)));
+                        buffer_.erase(0, safe);
+                    }
+                    break;
+                }
+                if (marker > 0)
+                {
+                    events.push_back(Event::contentEvent(buffer_.substr(0, marker)));
+                    buffer_.erase(0, marker);
+                }
+                phase_ = Phase::ToolBlock;
+                continue;
+            }
+
+            // Phase::ToolBlock — buffer_ starts with "[TOOL_CALLS]".
+            const size_t header_start = kOpenMarker.size();
+            const size_t args_pos = buffer_.find(kArgsMarker, header_start);
+            const size_t next_open = buffer_.find(kOpenMarker, header_start);
+            if (next_open != std::string::npos && (args_pos == std::string::npos || next_open < args_pos))
+            {
+                // Malformed block without [ARGS] before a subsequent [TOOL_CALLS]; fail closed.
+                events.push_back(Event::contentEvent(buffer_.substr(0, next_open)));
+                buffer_.erase(0, next_open);
+                continue;
+            }
+            if (args_pos == std::string::npos)
+            {
+                if (terminal)
+                {
+                    events.push_back(Event::contentEvent(std::move(buffer_)));
+                    buffer_.clear();
+                    phase_ = Phase::Content;
+                }
+                break;
+            }
+
+            const size_t after_args = args_pos + kArgsMarker.size();
+            const size_t json_start = buffer_.find_first_not_of(" \t\r\n", after_args);
+            if (json_start == std::string::npos)
+            {
+                if (terminal)
+                {
+                    events.push_back(Event::contentEvent(std::move(buffer_)));
+                    buffer_.clear();
+                    phase_ = Phase::Content;
+                }
+                break;
+            }
+            if (buffer_[json_start] != '{')
+            {
+                // Malformed non-object arguments; emit literal up to next opener (or all if terminal).
+                const size_t cut = (next_open != std::string::npos) ? next_open : (terminal ? buffer_.size() : std::string::npos);
+                if (cut == std::string::npos)
+                    break;
+                events.push_back(Event::contentEvent(buffer_.substr(0, cut)));
+                buffer_.erase(0, cut);
+                phase_ = Phase::Content;
+                continue;
+            }
+
+            // Scan for the balanced JSON object end respecting strings and backslash escapes.
+            int depth = 0;
+            bool in_string = false;
+            bool escape = false;
+            size_t json_end = std::string::npos;
+            for (size_t i = json_start; i < buffer_.size(); ++i)
+            {
+                const char ch = buffer_[i];
+                if (in_string)
+                {
+                    if (escape)
+                        escape = false;
+                    else if (ch == '\\')
+                        escape = true;
+                    else if (ch == '"')
+                        in_string = false;
+                }
+                else
+                {
+                    if (ch == '"')
+                        in_string = true;
+                    else if (ch == '{')
+                        ++depth;
+                    else if (ch == '}')
+                    {
+                        --depth;
+                        if (depth == 0)
+                        {
+                            json_end = i;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (json_end == std::string::npos)
+            {
+                if (terminal)
+                {
+                    // Truncated JSON arguments: fail closed as literal content.
+                    events.push_back(Event::contentEvent(std::move(buffer_)));
+                    buffer_.clear();
+                    phase_ = Phase::Content;
+                }
+                break;
+            }
+
+            const std::string_view header(buffer_.data() + header_start, args_pos - header_start);
+            std::string name;
+            std::string call_id;
+            const size_t cid_pos = header.find(kCallIdMarker);
+            if (cid_pos != std::string_view::npos)
+            {
+                name = trimWs(header.substr(0, cid_pos));
+                call_id = trimWs(header.substr(cid_pos + kCallIdMarker.size()));
+            }
+            else
+            {
+                name = trimWs(header);
+            }
+
+            const std::string raw_json = buffer_.substr(json_start, json_end - json_start + 1);
+            const auto parsed = parseJsonExact<nlohmann::ordered_json>(raw_json);
+            if (!name.empty() && !parsed.is_discarded() && parsed.is_object())
+            {
+                ToolCall call;
+                call.id = call_id.empty() ? generateToolCallId() : call_id;
+                call.name = std::move(name);
+                call.arguments = parsed.dump();
+                events.push_back(Event::toolCallEvent(std::move(call)));
+            }
+            else
+            {
+                // Fail closed: invalid JSON or empty name stays literal content.
+                events.push_back(Event::contentEvent(buffer_.substr(0, json_end + 1)));
+            }
+            buffer_.erase(0, json_end + 1);
+            phase_ = Phase::Content;
+        }
+        return events;
+    }
+
+    /** @brief Batch Mistral V15 parse through the exact streaming state machine. */
+    static ToolCallParseResult parseMistralV15(const std::string &text, const json &tools)
+    {
+        StreamingToolCallSplitter splitter(ToolCallFormat::MISTRAL_V15, tools);
+        ToolCallParseResult result;
+        auto fold = [&](std::vector<StreamingToolCallSplitter::Event> events) {
+            for (auto &event : events)
+                if (event.kind == StreamingToolCallSplitter::Event::Kind::ToolCall)
+                    result.tool_calls.push_back(std::move(event.tool_call));
+                else
+                    result.content += event.content;
+        };
+        fold(splitter.process(text));
+        fold(splitter.flush());
+        return result;
+    }
+
+    // =========================================================================
     // Generic format parser (fallback)
     // =========================================================================
     //
@@ -873,6 +1064,9 @@ namespace llaminar2
         case ToolCallFormat::DEEPSEEK_V4_DSML:
             return parseDeepSeekV4Dsml(text, tools);
 
+        case ToolCallFormat::MISTRAL_V15:
+            return parseMistralV15(text, tools);
+
         case ToolCallFormat::GENERIC:
             return parseGeneric(text);
 
@@ -907,6 +1101,7 @@ namespace llaminar2
             return text.find(kDsmlInvokePrefix) != std::string::npos;
 
         case ToolCallFormat::MISTRAL_NEMO:
+        case ToolCallFormat::MISTRAL_V15:
             return text.find("[TOOL_CALLS]") != std::string::npos;
 
         default:
@@ -973,6 +1168,8 @@ namespace llaminar2
     {
         if (format_ == ToolCallFormat::DEEPSEEK_V4_DSML)
             return drainDeepSeekV4(terminal);
+        if (format_ == ToolCallFormat::MISTRAL_V15)
+            return drainMistralV15(terminal);
         std::vector<Event> events;
         if (open_marker_.empty() || close_marker_.empty())
         {
@@ -1057,6 +1254,8 @@ namespace llaminar2
 
     std::vector<std::string> toolSectionReasoningExits(ToolCallFormat format)
     {
+        if (format == ToolCallFormat::MISTRAL_V15)
+            return {"[TOOL_CALLS]"};
         if (format != ToolCallFormat::DEEPSEEK_V4_DSML) return {};
         // vLLM's TOOL_START terminals: the canonical opener and the two
         // misspellings observed in production. A bare invoke is not a reasoning

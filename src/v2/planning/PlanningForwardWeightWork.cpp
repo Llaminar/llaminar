@@ -44,6 +44,7 @@ namespace llaminar2
         case WeightRole::GDNSsmParam: case WeightRole::SharedExpertInputGate:
         case WeightRole::HyperConnectionNorm: case WeightRole::SparseIndexerNorm:
         case WeightRole::PerLayerEmbeddingNorm: case WeightRole::PerLayerEmbeddingConvolution:
+        case WeightRole::DeepSeekV4Operator:
             return PlanningOrdinaryWeightKind::NonProjection;
         default: return PlanningOrdinaryWeightKind::Unclassified;
         }

@@ -44,6 +44,7 @@ namespace llaminar2::rocm::nemochonk
     {
         FastQ8Lds q8;
         FastFP32Lds f32;
+        std::uint8_t dsa_v3[24576];
         std::uint8_t univ[sizeof(pu::UniversalGemmShared)];
     };
 
