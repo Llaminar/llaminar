@@ -207,18 +207,21 @@ public:
 
     void prepareConsumer(FixedHeadPipelineConsensus args, void *stream) const override
     {
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         preparePipelineConsumer<<<1,1,0,exactStream(stream)>>>(consensus(args));
         check();
     }
 
     void sealConsumer(FixedHeadPipelineConsensus args, void *stream) const override
     {
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         sealPipelineConsumer<<<1,1,0,exactStream(stream)>>>(consensus(args), args.control, own_.count, table_.rowBytes());
         check();
     }
 
     void validateConsensus(FixedHeadPipelineConsensus args, void *stream) const override
     {
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         validatePipelineConsensus<<<1,1,0,exactStream(stream)>>>(consensus(args), args.control);
         check();
     }
@@ -227,6 +230,7 @@ public:
     {
         const auto native = exactStream(stream);
         if (!args.rows.exact) return;
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         projectPipelineIds<<<idGrid(args.rows.exact, args.heads.count),256,0,native>>>(args);
         check();
     }
@@ -235,6 +239,7 @@ public:
     {
         const auto native = exactStream(stream);
         if (!args.rows.exact) return;
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         packPipelineRange<<<rowGrid(args.rows.exact, own_.count),256,0,native>>>(args, own_,
             table_.nativeData(), table_.globalRowBegin(), table_.rowBytes(), bounds_);
         check();
@@ -242,6 +247,7 @@ public:
 
     void sealResponse(std::int32_t *rows, FixedHeadPipelineError control, void *stream) const override
     {
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         sealPipelineResponse<<<1,1,0,exactStream(stream)>>>(rows, control, own_.count, table_.rowBytes());
         check();
     }
@@ -249,6 +255,7 @@ public:
     void validateResponse(FixedHeadPipelineRows request, const std::int32_t *received,
         FixedHeadPipelineError control, void *stream) const override
     {
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         validatePipelineResponse<<<1,1,0,exactStream(stream)>>>(request, received, control);
         check();
     }
@@ -257,12 +264,14 @@ public:
     {
         const auto native = exactStream(stream);
         if (!args.rows.exact) return;
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         mergePipelineRange<<<rowGrid(args.rows.exact, args.heads),256,0,native>>>(args, table_.rowBytes());
         check();
     }
 
     void publishExtent(FixedHeadPipelineRows rows, int heads, std::uint64_t *extent, void *stream) const override
     {
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         publishPipelineExtent<<<1,1,0,exactStream(stream)>>>(rows, table_.rowBytes() * heads, extent);
         check();
     }
@@ -271,6 +280,7 @@ public:
     {
         const auto native = exactStream(stream);
         if (!args.rows.exact) return;
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         decodePipelinePackets<Format><<<rowGrid(args.rows.exact, kNgramHeads),128,0,native>>>(
             args, table_.rowBytes(), table_.rowElements(), tables_);
         check();

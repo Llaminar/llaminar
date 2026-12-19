@@ -13,6 +13,8 @@
 #include <cuda_fp16.h>
 #define QFN_RESIDENT_STREAM cudaStream_t
 #define QFN_RESIDENT_ERROR cudaGetLastError
+#define QFN_RESIDENT_GET_DEVICE cudaGetDevice
+#define QFN_RESIDENT_SET_DEVICE cudaSetDevice
 #define QFN_RESIDENT_SUCCESS cudaSuccess
 #define QFN_RESIDENT_ERROR_TEXT cudaGetErrorString
 #define QFN_RESIDENT_FACTORY createCUDAImmutableResidentLookupKernels
@@ -22,6 +24,8 @@
 #include <hip/hip_fp16.h>
 #define QFN_RESIDENT_STREAM hipStream_t
 #define QFN_RESIDENT_ERROR hipGetLastError
+#define QFN_RESIDENT_GET_DEVICE hipGetDevice
+#define QFN_RESIDENT_SET_DEVICE hipSetDevice
 #define QFN_RESIDENT_SUCCESS hipSuccess
 #define QFN_RESIDENT_ERROR_TEXT hipGetErrorString
 #define QFN_RESIDENT_FACTORY createROCmImmutableResidentLookupKernels
@@ -30,6 +34,7 @@
 #include "ImmutableResidentLookupKernels.h"
 #include "../common/SamplingMath.h"
 #include <algorithm>
+#include <exception>
 #include <stdexcept>
 #include <string>
 
@@ -106,6 +111,34 @@ void check()
     if(status!=QFN_RESIDENT_SUCCESS)
         throw std::runtime_error(std::string("Resident immutable lookup launch failed: ")+QFN_RESIDENT_ERROR_TEXT(status));
 }
+/** @brief Bind the table's owning GPU around direct resident kernel launches and restore caller state. */
+class ScopedDeviceGuard final
+{
+public:
+    explicit ScopedDeviceGuard(int targetDevice)
+    {
+        const auto getError=QFN_RESIDENT_GET_DEVICE(&previous_);
+        if(getError!=QFN_RESIDENT_SUCCESS)
+            throw std::runtime_error(std::string("Resident immutable lookup device query failed: ")+QFN_RESIDENT_ERROR_TEXT(getError));
+        if(previous_!=targetDevice)
+        {
+            const auto setError=QFN_RESIDENT_SET_DEVICE(targetDevice);
+            if(setError!=QFN_RESIDENT_SUCCESS)
+                throw std::runtime_error(std::string("Resident immutable lookup device select failed: ")+QFN_RESIDENT_ERROR_TEXT(setError));
+            switched_=true;
+        }
+    }
+    ~ScopedDeviceGuard() noexcept
+    {
+        if(switched_&&previous_>=0&&QFN_RESIDENT_SET_DEVICE(previous_)!=QFN_RESIDENT_SUCCESS)
+            std::terminate();
+    }
+    ScopedDeviceGuard(const ScopedDeviceGuard &)=delete;
+    ScopedDeviceGuard &operator=(const ScopedDeviceGuard &)=delete;
+private:
+    int previous_=-1;
+    bool switched_=false;
+};
 /** @brief Immutable source/codebook bundle; mutable execution state remains caller-owned. */
 template<TensorType Format> class Kernels final : public IImmutableResidentLookupKernels
 {
@@ -118,6 +151,7 @@ public:
     void gather(const ImmutableResidentGatherArgs &a,void *stream) const override
     {
         resident_lookup_detail::validate(table_,a,stream);
+        ScopedDeviceGuard deviceGuard(table_.device().ordinal);
         const auto ids=static_cast<std::uint64_t>(a.tokenRows.rows)*kNgramHeads;
         auto native=static_cast<QFN_RESIDENT_STREAM>(stream);
         validateIds<<<blocks((ids+255)/256),256,0,native>>>(a,table_.rowCount());
@@ -153,6 +187,8 @@ std::unique_ptr<IImmutableResidentLookupKernels> QFN_RESIDENT_FACTORY(ImmutableR
 } // namespace llaminar2::qwen4exp
 #undef QFN_RESIDENT_STREAM
 #undef QFN_RESIDENT_ERROR
+#undef QFN_RESIDENT_GET_DEVICE
+#undef QFN_RESIDENT_SET_DEVICE
 #undef QFN_RESIDENT_SUCCESS
 #undef QFN_RESIDENT_ERROR_TEXT
 #undef QFN_RESIDENT_FACTORY
