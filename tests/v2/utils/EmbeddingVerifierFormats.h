@@ -11,11 +11,15 @@
 
 #pragma once
 
+#include "CanonicalVerifierFormatLabels.h"
 #include "QuantizedVerifierFormats.h"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace llaminar2::test
@@ -62,6 +66,20 @@ namespace llaminar2::test
                     "native_quantized",
                     "prepared_device_native_quantized",
                     format.create});
+            }
+            if (result.size() != kCanonicalEmbeddingVerifierFormatLabels.size())
+            {
+                throw std::logic_error(
+                    "embeddingVerifierFormats() count diverged from CanonicalVerifierFormatLabels.h");
+            }
+            for (size_t idx = 0; idx < result.size(); ++idx)
+            {
+                if (std::string_view(result[idx].label) != kCanonicalEmbeddingVerifierFormatLabels[idx])
+                {
+                    throw std::logic_error(
+                        std::string("embeddingVerifierFormats() label diverged from CanonicalVerifierFormatLabels.h: ") +
+                        result[idx].label + " != " + kCanonicalEmbeddingVerifierFormatLabels[idx]);
+                }
             }
             return result;
         }();

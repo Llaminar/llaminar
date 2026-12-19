@@ -82,7 +82,11 @@ TEST(CPUProjectionWorkspace, MetadataMatchesPreparedRequirementsAllFormatsAndTPW
 /** @brief Ordinary and fused projections must borrow the declared Q8 bank without changing output bytes. */
 void proveQ8Workspace(cpu::native_quantised::CPUNativeQuantisedGemmKernel &kernel, int n, int k)
 {
+    WorkerScope workers_scope;
     constexpr int max_rows = 31;
+    // Admit workspace storage for the widest worker count exercised below so
+    // narrow-CPU hosts (e.g. 2-core CI VMs) still reserve partial buffers.
+    omp_set_num_threads(std::max(omp_get_max_threads(), 8));
     const size_t blocks = (size_t(k) + Q8_1Block::BLOCK_SIZE - 1) / Q8_1Block::BLOCK_SIZE;
     const auto requirements = kernel.getWorkspaceRequirements(max_rows);
     CPUProjectionTestWorkspace first(max_rows, k, requirements), second(max_rows, k, requirements), short_bank(1, k);
@@ -98,7 +102,6 @@ void proveQ8Workspace(cpu::native_quantised::CPUNativeQuantisedGemmKernel &kerne
     EXPECT_THROW(kernel.multiply_tensor(input.get(), output.get(), 2, n, k,
         true, 1.f, 0.f, nullptr, nullptr, -1, short_bank.get()), std::runtime_error);
 
-    WorkerScope workers_scope;
     for (int workers = 1; workers <= 8; ++workers)
     {
         omp_set_num_threads(workers);
@@ -135,11 +138,15 @@ void proveQ8Workspace(cpu::native_quantised::CPUNativeQuantisedGemmKernel &kerne
 /** @brief Prove exact serial/grouped output and arena isolation on one immutable engine. */
 void proveWorkspace(ITensorGemm &kernel, int n, int k)
 {
+    WorkerScope worker_scope;
     // Stages declare scratch through the public prepared-engine geometry, not
     // the test's known shape or a format-specific weight descriptor.
     ASSERT_EQ(kernel.get_n(), n);
     ASSERT_EQ(kernel.get_k(), k);
     constexpr int max_rows = 31;
+    // Admit workspace storage for the widest worker count exercised below so
+    // narrow-CPU hosts (e.g. 2-core CI VMs) still reserve partial buffers.
+    omp_set_num_threads(std::max(omp_get_max_threads(), 8));
     auto *consumer = dynamic_cast<IWorkspaceConsumer *>(&kernel);
     ASSERT_NE(consumer, nullptr);
     const auto requirements = consumer->getWorkspaceRequirements(max_rows, n, k);
@@ -157,7 +164,6 @@ void proveWorkspace(ITensorGemm &kernel, int n, int k)
     EXPECT_THROW(kernel.multiply_tensor_with_fused_swiglu(
         gate.get(), up.get(), output.get(), 2, n, k, 1.f, 0.f, short_tile.get()), std::runtime_error);
 
-    WorkerScope worker_scope;
     for (int workers = 1; workers <= 8; ++workers)
     {
         omp_set_num_threads(workers);

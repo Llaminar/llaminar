@@ -1683,6 +1683,22 @@ namespace llaminar2
          * consumer behind both the reset and controller initialization.
          */
 
+        // Keep admission state rollback exception-safe so a throwing
+        // beginRetainedStorageAdmission() cannot leave active_request_count > 0
+        // with an inactive DeviceGenerationStateReady handoff.
+        struct AdmissionRollbackGuard final
+        {
+            DeviceGraphOrchestrator &owner;
+            bool committed = false;
+            ~AdmissionRollbackGuard() noexcept
+            {
+                if (!committed)
+                {
+                    owner.device_generation_storage_.active_request_count = 0;
+                    owner.active_device_generation_admission_.reset();
+                }
+            }
+        } admission_guard{*this};
         device_generation_storage_.active_request_count =
             request.request_count;
         active_device_generation_admission_ = request;
@@ -1758,11 +1774,10 @@ namespace llaminar2
                 request.request_count,
                 DeviceGenerationStatePublicationKind::Admission))
         {
-            device_generation_storage_.active_request_count = 0;
-            active_device_generation_admission_.reset();
             LOG_ERROR("[DeviceGraphOrchestrator] Failed to initialize and publish the device-generation controller");
             return false;
         }
+        admission_guard.committed = true;
 
         last_device_generation_dispatch_ticket_.reset();
         hosted_device_generation_cursor_.reset();

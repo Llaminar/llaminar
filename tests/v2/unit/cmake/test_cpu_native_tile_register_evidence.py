@@ -49,7 +49,7 @@ CHECKER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECKER)
 
 # Tile::dispatch() programs per policy: (encoding, nibble map, with-minimum), written out independently.
-DISPATCHED = [(1, 0, 0), (2, 0, 0), (4, 2, 0), (0, 0, 0), (0, 2, 0), (0, 1, 1), (0, 3, 0), (6, 1, 1), (7, 0, 0), (7, 1, 1),
+DISPATCHED = [(1, 0, 0), (2, 0, 0), (4, 2, 0), (0, 0, 0), (0, 2, 0), (0, 1, 1), (0, 3, 0), (0, 4, 0), (6, 1, 1), (7, 0, 0), (7, 1, 1),
               # runCoded<Codebook>: CompactMultiScale (3), map = source codebook 7 (Q5_K, minimum) / 11 (IQ3_S).
               (3, 7, 1), (3, 11, 0)]
 def fixture_keys(mode: str = "NEON") -> list[tuple]:

@@ -10,7 +10,7 @@ name: Unit and host gate
 #
 # Execution topology:
 #   1. Cloud toolchain restore (AVX2 on ubuntu-24.04)
-#   2. Cloud compile fan-out (11 shards for AVX2: cuda:4, rocm:3, cpp:4 on ubuntu-24.04)
+#   2. Cloud compile fan-out (15 shards for AVX2: cuda:4, rocm:3, cpp:8 on ubuntu-24.04)
 #      compiling both Integration (model-free) and Release (llaminar2) objects
 #   3. Cloud test-runner assembly & digest-pinned GHCR staging (AVX2 on ubuntu-24.04)
 #   4. Parallel test execution (zero compilation on any test runner!):
@@ -132,10 +132,14 @@ jobs:
           - { id: rocm-0, kind: rocm, index: 0, count: 3 }
           - { id: rocm-1, kind: rocm, index: 1, count: 3 }
           - { id: rocm-2, kind: rocm, index: 2, count: 3 }
-          - { id: cpp-0, kind: cpp, index: 0, count: 4 }
-          - { id: cpp-1, kind: cpp, index: 1, count: 4 }
-          - { id: cpp-2, kind: cpp, index: 2, count: 4 }
-          - { id: cpp-3, kind: cpp, index: 3, count: 4 }
+          - { id: cpp-0, kind: cpp, index: 0, count: 8 }
+          - { id: cpp-1, kind: cpp, index: 1, count: 8 }
+          - { id: cpp-2, kind: cpp, index: 2, count: 8 }
+          - { id: cpp-3, kind: cpp, index: 3, count: 8 }
+          - { id: cpp-4, kind: cpp, index: 4, count: 8 }
+          - { id: cpp-5, kind: cpp, index: 5, count: 8 }
+          - { id: cpp-6, kind: cpp, index: 6, count: 8 }
+          - { id: cpp-7, kind: cpp, index: 7, count: 8 }
     concurrency:
       group: llaminar-pr-${{ github.event.pull_request.number }}-shard-${{ matrix.cpu_isa }}-${{ matrix.shard.id }}
       cancel-in-progress: true
@@ -288,7 +292,7 @@ jobs:
             --ccache-dir "$CCACHE_PATH" \
             --cpu-isa "$CPU_ISA" \
             --source-tree "$SOURCE_TREE" \
-            --expected "cuda:4,rocm:3,cpp:4" \
+            --expected "cuda:4,rocm:3,cpp:8" \
             --cleanup
       - name: Seed the BuildKit compiler cache mount
         continue-on-error: true
@@ -296,6 +300,15 @@ jobs:
         env:
           CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}
         run: bash scripts/ci/transfer_buildkit_ccache.sh restore "$CCACHE_PATH"
+      - name: Generate OCI labels from git context
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          labels: |
+            org.opencontainers.image.title=Llaminar test runner
+            org.opencontainers.image.description=Sealed Unit and ProductionTestPreflight runner
+            org.opencontainers.image.licenses=AGPL-3.0-only
       - name: Build and stage the sealed PR test-runner image
         id: stage-test-runner
         shell: bash
@@ -304,6 +317,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LLAMINAR_DOCKER_BUILD_CACHE_ACCESS: import-only
           LLAMINAR_DOCKER_CCACHE_MAXSIZE: 8G
+          LLAMINAR_OCI_LABELS: ${{ steps.meta.outputs.labels }}
         run: |
           set -euo pipefail
           export LLAMINAR_DOCKER_BUILD_CACHE_IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:build-cache-master"
@@ -312,10 +326,19 @@ jobs:
             --cpu-isa "$CPU_ISA" \
             --image "ghcr.io/${GITHUB_REPOSITORY,,}:pr-${PR_NUMBER}" \
             --output "$RUNNER_TEMP/llaminar-pr-stage-$CPU_ISA"
+      - name: Diagnose runner disk before the BuildKit ccache export
+        if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          df -h "$RUNNER_TEMP" "$(docker info --format '{{.DockerRootDir}}')"
+          docker system df
+          docker buildx du --verbose | tail -5 || true
       - name: Export the BuildKit compiler cache mount
         id: export-ccache
         if: ${{ !cancelled() && steps.stage-test-runner.outcome != 'skipped' && steps.ccache.outputs.cache-hit != 'true' }}
         continue-on-error: true
+        timeout-minutes: 15
         shell: bash
         env:
           CCACHE_PATH: ${{ steps.ccache-key.outputs.path }}

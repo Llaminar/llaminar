@@ -145,6 +145,43 @@ class NativeCodecDiscovery(unittest.TestCase):
         result, _ = self.discover(original, timeout='121')
         self.assertNotEqual(result.returncode, 0)
 
+    def test_host_portable_discovery_executable_registers_real_target_executable(self):
+        """Cross-ISA builds list codecs via DISCOVERY_EXECUTABLE while registering TEST_EXECUTABLE."""
+        with tempfile.TemporaryDirectory(prefix='native codec cross isa ') as directory:
+            root = Path(directory)
+            helper = Path(os.environ['LLAMINAR_TEST_MPI_SESSION_HELPER'])
+            self.assertTrue(helper.is_file())
+            target_binary = root / 'avx512_target_binary'
+            target_binary.write_text(f'#!{sys.executable}\nimport sys\nsys.exit(132)\n')
+            target_binary.chmod(0o755)
+            discovery_probe = root / 'portable_inventory'
+            discovery_probe.write_text(f'#!{sys.executable}\nprint({self.listing()!r})\n')
+            discovery_probe.chmod(0o755)
+            generated = root / 'cases.cmake'
+            result = subprocess.run([
+                self.cmake, '-DMODEL_FREE_NATIVE=TRUE', '-DNATIVE_BACKENDS=CUDA;ROCm',
+                '-DMPI_PROCS=1', '-DTIMEOUT=120', '-DCORES_PER_SOCKET=4',
+                f'-DTEST_EXECUTABLE={target_binary}',
+                f'-DDISCOVERY_EXECUTABLE={discovery_probe}',
+                f'-DMPI_SESSION_HELPER={helper}', f'-DMPI_SESSION_ROOT={root / "sessions"}',
+                f'-DCTEST_FILE={generated}', '-DTEST_PREFIX=V2_Integration_NativeFixedHeadPipeline',
+                '-DLABELS=V2;Integration;ProductionTestPreflight;HardwareOptional;Devices2;FullDeviceInventory',
+                f'-DWORKING_DIR={root}', '-P', str(SOURCE / 'tests/v2/cmake/V2ParityTestDiscovery.cmake'),
+            ], capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (root / 'CTestTestfile.cmake').write_text(f'include("{generated}")\n')
+            shown = subprocess.run([
+                str(Path(shutil.which(self.cmake)).with_name('ctest')),
+                '--test-dir', str(root), '--show-only=json-v1',
+            ], capture_output=True, text=True, check=True, timeout=10)
+            tests = json.loads(shown.stdout)['tests']
+            self.assertEqual({test['name'] for test in tests}, {
+                f'V2_Integration_NativeFixedHeadPipeline_{backend}2Formats_{codec}'
+                for backend in ('CUDA', 'ROCm') for codec in ('FP16', 'Q4_K')})
+            for test in tests:
+                self.assertEqual(Path(test['command'][4]), target_binary)
+                self.assertNotIn(str(discovery_probe), test['command'])
+
     def test_explicit_release_owner_controls_native_discovery(self):
         """Configure the real registration function without compiling any source."""
         source = (SOURCE / 'tests/v2/CMakeLists.txt').read_text()

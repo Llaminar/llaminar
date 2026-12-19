@@ -4377,6 +4377,26 @@ class CertificateTests(unittest.TestCase):
                 pipeline.require_image({"labels": {**labels, field: "wrong"}}, self.source,
                                        "AVX512", pipeline.ImageRole.RUNTIME)
 
+    def test_arm64_pr_images_declare_neon_without_rocm(self):
+        """The ARM64 PR image builds for linux/arm64 with CUDA sm_121 and is admitted with ROCm OFF."""
+        labels = {"org.opencontainers.image.revision": "revision", "org.llaminar.source_tree": "tree",
+                  "org.llaminar.build_type": "Release", "org.llaminar.cpu_isa": "NEON",
+                  "org.llaminar.cuda": "ON", "org.llaminar.rocm": "OFF", "org.llaminar.image_role": "test-runner",
+                  "org.llaminar.integration_skipped": "0", "org.llaminar.test_runner_inventory": "arm64-pr"}
+        pipeline.require_image({"labels": labels}, self.source, "NEON", pipeline.ImageRole.TEST_RUNNER,
+                               test_inventory=pipeline.TestRunnerInventory.ARM64_PR)
+        with self.assertRaises(ValueError):
+            pipeline.require_image({"labels": {**labels, "org.llaminar.rocm": "ON"}}, self.source, "NEON",
+                                   pipeline.ImageRole.TEST_RUNNER, test_inventory=pipeline.TestRunnerInventory.ARM64_PR)
+        self.assertEqual(pipeline.image_platform_arguments("NEON"),
+                         ["--platform", "linux/arm64", "--build-arg", "LLAMINAR_ENABLE_ROCM=OFF",
+                          "--build-arg", "LLAMINAR_CUDA_ARCHS=121"])
+        self.assertEqual(pipeline.image_platform_arguments("AVX512"), [])
+        self.assertTrue(pipeline.source_image_tag(
+            self.source, "NEON", pipeline.ImageRole.TEST_RUNNER,
+            test_inventory=pipeline.TestRunnerInventory.ARM64_PR).endswith("-neon-arm64-pr-test-runner"))
+        self.assertNotIn("NEON", pipeline.SHIPPING_ISAS)
+
     def test_test_runner_identity_is_required_before_certifying_complete_reports(self):
         """A matching runtime cannot excuse a stale or untested test runner."""
         self.write()

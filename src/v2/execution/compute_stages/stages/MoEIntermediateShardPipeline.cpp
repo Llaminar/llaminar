@@ -2336,7 +2336,9 @@ bool lowerROCmMappedContinuationRegion1Impl(
                    s->binding()->params.phase == MoEOverlayServicePhaseHint::Prefill &&
                    s->binding()->params.rows > 1)
                 : ((s->binding()->params.row_mode == MoEIntermediateShardRowMode::Grouped &&
-                    s->binding()->params.phase == MoEOverlayServicePhaseHint::GroupedVerifier &&
+                    (s->binding()->params.phase == MoEOverlayServicePhaseHint::GroupedVerifier ||
+                     (s->binding()->params.phase == MoEOverlayServicePhaseHint::Prefill &&
+                      s->binding()->params.rows == 1)) &&
                     s->binding()->params.rows >= 1 &&
                     s->binding()->params.rows <= rocm::grouped_verifier::kMaxRows) ||
                    (s->binding()->params.row_mode == MoEIntermediateShardRowMode::Decode &&
@@ -2591,10 +2593,13 @@ bool lowerROCmMappedContinuationRegion1Impl(
         member_names.push_back(region.injection);
 
     // Discover optional outbound mapped dispatch directly fed by `router_name` (and `read_node`):
-    //   - `MoEOverlayTicketPublishStage` (ROCm + CPU): absorb into Region 1 for zero-node inline publish!
-    //   - `MoEOverlayActivationDispatchPackBatchStage` (ROCm -> CUDA): absorb when capture-wave contract allows!
+    //   - `MoEOverlayTicketPublishStage` (colocated CPU): absorb into Region 1 for zero-node inline publish!
+    //   - `MoEOverlayActivationDispatchPackBatchStage` OR chained `MoEOverlayActivationDispatchPackStage`
+    //     (remote CPU NUMA / CUDA): absorb independently alongside `ticket_publish` when present!
     std::optional<MoEOverlayTicketPublishStage::Params> absorbed_ticket;
-    std::optional<MoEOverlayActivationDispatchPackBatchStage::Params> absorbed_dispatch_batch;
+    std::optional<ROCmMappedAbsorbedDispatchLanes> absorbed_dispatch_batch;
+    bool absorbed_dispatch_was_batch = false;
+    std::string last_single_dispatch_name;
     const auto in_members = [&](const std::string &n) {
         return std::find(member_names.begin(), member_names.end(), n) != member_names.end();
     };
@@ -2602,7 +2607,10 @@ bool lowerROCmMappedContinuationRegion1Impl(
     {
         const auto *node = graph.getNode(name);
         if (!node || node->device != read_node->device || in_members(name)) continue;
-        if (!depends(*node, router_name)) continue;
+        const bool feeds_from_router_or_chain =
+            depends(*node, router_name) ||
+            (!last_single_dispatch_name.empty() && depends(*node, last_single_dispatch_name));
+        if (!feeds_from_router_or_chain) continue;
         const bool all_deps_inside = std::all_of(
             node->dependencies.begin(), node->dependencies.end(),
             [&](const std::string &dep) { return in_members(dep); });
@@ -2614,7 +2622,7 @@ bool lowerROCmMappedContinuationRegion1Impl(
         if (const auto *tp = dynamic_cast<const MoEOverlayTicketPublishStage *>(node->stage.get()))
         {
             const auto &tpp = tp->params();
-            if (!absorbed_ticket && !absorbed_dispatch_batch &&
+            if (!absorbed_ticket &&
                 tpp.ticket_storage != nullptr &&
                 tpp.hidden == mixed.tensor &&
                 tpp.routing_indices == r.output_indices &&
@@ -2627,14 +2635,67 @@ bool lowerROCmMappedContinuationRegion1Impl(
         else if (const auto *db = dynamic_cast<const MoEOverlayActivationDispatchPackBatchStage *>(node->stage.get()))
         {
             const auto &dbp = db->getParams();
-            if (!absorbed_ticket && !absorbed_dispatch_batch &&
+            if (!absorbed_dispatch_batch &&
                 dbp.transaction != nullptr &&
+                !dbp.transaction->lanes().empty() &&
                 dbp.hidden == mixed.tensor &&
                 dbp.routing_indices == r.output_indices &&
                 dbp.routing_weights == r.output_weights)
             {
-                absorbed_dispatch_batch = dbp;
+                absorbed_dispatch_batch = ROCmMappedAbsorbedDispatchLanes{
+                    .lanes = dbp.transaction->lanes(),
+                    .hidden = dbp.hidden,
+                    .routing_indices = dbp.routing_indices,
+                    .routing_weights = dbp.routing_weights,
+                    .placement = dbp.placement,
+                    .joint_route_targets = dbp.joint_route_targets,
+                    .active_row_count_device = dbp.active_row_count_device,
+                    .physical_rows = dbp.transaction->physicalRows(),
+                    .stage_ordinal = dbp.transaction->stageOrdinal(),
+                    .model_layer_index = dbp.transaction->modelLayerIndex(),
+                    .transaction = dbp.transaction,
+                };
+                absorbed_dispatch_was_batch = true;
                 member_names.push_back(name);
+            }
+        }
+        else if (const auto *ds = dynamic_cast<const MoEOverlayActivationDispatchPackStage *>(node->stage.get()))
+        {
+            const auto &dsp = ds->getParams();
+            if (!absorbed_dispatch_was_batch &&
+                dsp.lane.valid() &&
+                dsp.physical_rows == rows &&
+                dsp.hidden == mixed.tensor &&
+                dsp.routing_indices == r.output_indices &&
+                dsp.routing_weights == r.output_weights)
+            {
+                if (!absorbed_dispatch_batch)
+                {
+                    absorbed_dispatch_batch = ROCmMappedAbsorbedDispatchLanes{
+                        .lanes = {dsp.lane},
+                        .hidden = dsp.hidden,
+                        .routing_indices = dsp.routing_indices,
+                        .routing_weights = dsp.routing_weights,
+                        .placement = dsp.placement,
+                        .joint_route_targets = {dsp.joint_route_target},
+                        .active_row_count_device = dsp.active_row_count_device,
+                        .physical_rows = dsp.physical_rows,
+                        .stage_ordinal = dsp.stage_ordinal,
+                        .model_layer_index = dsp.model_layer_index,
+                        .transaction = nullptr,
+                    };
+                    last_single_dispatch_name = name;
+                    member_names.push_back(name);
+                }
+                else if (dsp.stage_ordinal == absorbed_dispatch_batch->stage_ordinal &&
+                         dsp.model_layer_index == absorbed_dispatch_batch->model_layer_index &&
+                         dsp.active_row_count_device == absorbed_dispatch_batch->active_row_count_device)
+                {
+                    absorbed_dispatch_batch->lanes.push_back(dsp.lane);
+                    absorbed_dispatch_batch->joint_route_targets.push_back(dsp.joint_route_target);
+                    last_single_dispatch_name = name;
+                    member_names.push_back(name);
+                }
             }
         }
     }
@@ -2731,6 +2792,13 @@ bool lowerROCmMappedContinuationRegion1Impl(
             .replacement = std::move(replacement),
             .capture_policy = capture_policy,
         });
+    }
+    catch (const std::exception &e)
+    {
+        LOG_DEBUG("[lowerROCmMappedContinuationRegion1Impl] lower failed on "
+                  << device_label << " (layer=" << layer << ", prefill=" << (prefill ? 1 : 0)
+                  << ", terminal=" << compute_name << "): " << e.what());
+        return false;
     }
     catch (...)
     {
@@ -2887,10 +2955,12 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         return false;
 
     std::vector<std::string> members;
-    std::optional<MoEOverlayActivationReturnConsumeBatchStage::Params> remote_return;
+    std::optional<ROCmMappedAbsorbedReturnLanes> remote_return;
+    bool saw_remote_return_batch = false;
+    std::unordered_set<std::string> single_return_names;
     std::vector<MoEOverlayTicketConsumeStage::Params> canonical_tickets;
 
-    // Walk direct upstream Region-2 ingress chain (`stage_sparse`, `return_consume_batch`, `canonical_ticket_consume_*`).
+    // Walk direct upstream Region-2 ingress chain (`stage_sparse`, `return_consume[_batch]`, `canonical_ticket_consume_*`).
     std::unordered_set<std::string> visited;
     std::vector<std::string> worklist;
     for (const auto &dep : reduce_node->dependencies)
@@ -2915,10 +2985,33 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         }
         else if (const auto *rb = dynamic_cast<const MoEOverlayActivationReturnConsumeBatchStage *>(n->stage.get()))
         {
-            if (!remote_return && rb->getParams().transaction != nullptr &&
-                rb->getParams().canonical_route_contributions == rp.canonical_route_contributions)
+            const auto &rbp = rb->getParams();
+            if (!remote_return && single_return_names.empty() && rbp.transaction != nullptr &&
+                !rbp.transaction->lanes().empty() &&
+                rbp.canonical_route_contributions == rp.canonical_route_contributions)
             {
-                remote_return = rb->getParams();
+                remote_return = ROCmMappedAbsorbedReturnLanes{
+                    .lanes = rbp.transaction->lanes(),
+                    .canonical_route_contributions = rbp.canonical_route_contributions,
+                    .canonical_route_contributions_buffer_id = rbp.canonical_route_contributions_buffer_id,
+                    .physical_rows = rbp.transaction->physicalRows(),
+                    .stage_ordinal = rbp.transaction->stageOrdinal(),
+                    .model_layer_index = rbp.transaction->modelLayerIndex(),
+                    .transaction = rbp.transaction,
+                };
+                saw_remote_return_batch = true;
+                members.push_back(cur);
+                for (const auto &d : n->dependencies) worklist.push_back(d);
+            }
+        }
+        else if (const auto *rs = dynamic_cast<const MoEOverlayActivationReturnConsumeStage *>(n->stage.get()))
+        {
+            const auto &rsp = rs->getParams();
+            if (!saw_remote_return_batch && rsp.lane.valid() &&
+                rsp.physical_rows == rp.seq_len &&
+                rsp.canonical_route_contributions == rp.canonical_route_contributions)
+            {
+                single_return_names.insert(cur);
                 members.push_back(cur);
                 for (const auto &d : n->dependencies) worklist.push_back(d);
             }
@@ -2936,13 +3029,41 @@ bool lowerROCmMappedOverlayReturnFoldGate(ComputeGraph &graph, const std::string
         }
     }
 
-    // Reorder members in topological order (so region validation sees exact original sequence).
+    // Reorder members in topological order (so region validation and single-lane return fold preserve canonical order).
     std::unordered_set<std::string> member_set(members.begin(), members.end());
     members.clear();
     for (const auto &name : order)
     {
-        if (member_set.contains(name))
-            members.push_back(name);
+        if (!member_set.contains(name))
+            continue;
+        members.push_back(name);
+        if (single_return_names.contains(name))
+        {
+            const auto *rs = dynamic_cast<const MoEOverlayActivationReturnConsumeStage *>(
+                graph.getNode(name)->stage.get());
+            const auto &rsp = rs->getParams();
+            if (!remote_return)
+            {
+                remote_return = ROCmMappedAbsorbedReturnLanes{
+                    .lanes = {rsp.lane},
+                    .canonical_route_contributions = rsp.canonical_route_contributions,
+                    .canonical_route_contributions_buffer_id = rsp.canonical_route_contributions_buffer_id,
+                    .physical_rows = rsp.physical_rows,
+                    .stage_ordinal = rsp.stage_ordinal,
+                    .model_layer_index = rsp.model_layer_index,
+                    .transaction = nullptr,
+                };
+            }
+            else if (rsp.stage_ordinal == remote_return->stage_ordinal &&
+                     rsp.model_layer_index == remote_return->model_layer_index)
+            {
+                remote_return->lanes.push_back(rsp.lane);
+            }
+            else
+            {
+                return false;
+            }
+        }
     }
     members.push_back(ordered_reduce_name);
     member_set.insert(ordered_reduce_name);

@@ -400,7 +400,7 @@ include("{SOURCE}/tests/v2/cmake/V2TestTargetSelection.cmake")
             self.assertTrue(expected)
             self.assertEqual({test['name'] for test in inventories[selection]}, expected)
         self.assertEqual(inventories[False, False], [])
-        self.assertEqual(len(tests), 25)
+        self.assertEqual(len(tests), 29)
         filters = set()
         local_mixed = []
         return_cases = []

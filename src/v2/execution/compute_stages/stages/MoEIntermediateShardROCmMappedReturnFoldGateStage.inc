@@ -60,11 +60,23 @@ namespace
     }
 } // namespace
 
+/** @brief Unified absorbed mapped return lanes (batch OR chained single-lane stages). */
+struct ROCmMappedAbsorbedReturnLanes
+{
+    std::vector<MoEOverlayMappedActivationDeviceLane> lanes;
+    TensorBase *canonical_route_contributions = nullptr;
+    BufferId canonical_route_contributions_buffer_id = BufferId::MOE_CANONICAL_ROUTE_CONTRIBUTIONS;
+    std::int32_t physical_rows = 0;
+    std::uint32_t stage_ordinal = 0u;
+    std::int32_t model_layer_index = -1;
+    std::shared_ptr<MoEOverlayActivationLaneBatchState> transaction;
+};
+
 /** @brief Immutable declaration for one ROCm Region-2 ReturnFoldGate megakernel. */
 struct ROCmMappedOverlayReturnFoldGateDeclaration
 {
     MoECanonicalRouteReduceStage::Params reduce;
-    std::optional<MoEOverlayActivationReturnConsumeBatchStage::Params> remote_return;
+    std::optional<ROCmMappedAbsorbedReturnLanes> remote_return;
     std::vector<MoEOverlayTicketConsumeStage::Params> canonical_tickets;
     std::optional<SharedExpertGateStage::Params> shared_gate;
     bool fuse_mapped_dense_broadcast = false;
@@ -139,6 +151,12 @@ public:
         return isCollectiveStage()
                    ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                    : CollectiveGraphCaptureAuthority::RuntimeBackend;
+    }
+    StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+    {
+        return decl_.remote_return.has_value()
+                   ? StageOwnedActivationPacketRole::Return
+                   : StageOwnedActivationPacketRole::None;
     }
     bool isGraphCapturable() const override { return admission_.has_value(); }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
@@ -240,22 +258,20 @@ public:
         inv.routed_output = static_cast<float *>(decl_.reduce.output->gpu_data_ptr());
         inv.barrier_state = barrier_base;
 
-        // 1. Optional remote mapped GPU return lanes (ROCm -> CUDA)
-        if (decl_.remote_return && decl_.remote_return->transaction)
+        // 1. Optional remote mapped return lanes (ROCm -> remote CPU NUMA / CUDA)
+        if (decl_.remote_return && !decl_.remote_return->lanes.empty())
         {
-            const auto &tx = *decl_.remote_return->transaction;
-            const auto &lanes = tx.lanes();
-            if (lanes.empty())
-                throw std::runtime_error("ROCmMappedOverlayReturnFoldGateStage remote return has zero lanes");
-            const std::uint32_t bank = moeOverlayActivationBufferIndex(tx.stageOrdinal());
+            const auto &rr = *decl_.remote_return;
+            const auto &lanes = rr.lanes;
+            const std::uint32_t bank = moeOverlayActivationBufferIndex(rr.stage_ordinal);
             const std::uint64_t timeline =
-                moeOverlayActivationLeasedTimelineValue(moeOverlayActivationBufferVisit(tx.stageOrdinal()));
+                moeOverlayActivationLeasedTimelineValue(moeOverlayActivationBufferVisit(rr.stage_ordinal));
             std::vector<MoEOverlayActivationSingleRowReturnConsumeLaunch> lane_launches;
             lane_launches.reserve(lanes.size());
             bool final_stage = false;
             for (const auto &lane : lanes)
             {
-                const auto payload = lane.dispatchPayload(tx.physicalRows());
+                const auto payload = lane.dispatchPayload(rr.physical_rows);
                 if (!payload.valid())
                     throw std::runtime_error("ROCmMappedOverlayReturnFoldGateStage remote lane payload invalid");
                 const auto resolved_wait = TransferEngine::instance().bindMappedTimelineKernelWait64(
@@ -274,9 +290,9 @@ public:
                     .canonical_route_contributions_fp32 = inv.canonical_route_contributions,
                     .original_invocations = lane.original_invocations,
                     .retained_stage_count = lane.retained_stage_count,
-                    .physical_rows = tx.physicalRows(),
-                    .stage_ordinal = tx.stageOrdinal(),
-                    .model_layer_index = tx.modelLayerIndex(),
+                    .physical_rows = rr.physical_rows,
+                    .stage_ordinal = rr.stage_ordinal,
+                    .model_layer_index = rr.model_layer_index,
                     .prefill_wire_policy = rocmMappedLanePrefillWirePolicy(lane),
                 };
                 MoEOverlayActivationSingleRowReturnConsumeLaunch entry{
@@ -290,7 +306,7 @@ public:
                 if (!entry.packet.valid() || !entry.acquire.valid())
                     throw std::runtime_error("ROCmMappedOverlayReturnFoldGateStage remote lane entry invalid");
                 if (lane.retained_stage_count > 0u &&
-                    tx.stageOrdinal() + 1u == lane.retained_stage_count)
+                    rr.stage_ordinal + 1u == lane.retained_stage_count)
                 {
                     final_stage = true;
                 }

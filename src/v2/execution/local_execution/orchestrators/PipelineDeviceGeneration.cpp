@@ -1928,12 +1928,26 @@ bool PipelineDeviceGeneration::admitOriginalFollower(
                  .forward_failure_policy = stage.graph_builder_->deviceGenerationForwardFailurePolicy()})) return false;
     }
     stage.admitSparseQueryProgram(request);
+    // Keep active_request_count rollback exception-safe so a throwing retained-storage
+    // admission or publication failure never leaves active_request_count==1 with an
+    // inactive DeviceGenerationStateReady handoff (which aborts request reset).
+    struct FollowerAdmissionRollbackGuard final
+    {
+        DeviceGraphOrchestrator &target;
+        bool committed = false;
+        ~FollowerAdmissionRollbackGuard() noexcept
+        {
+            if (!committed)
+                target.device_generation_storage_.active_request_count = 0;
+        }
+    } admission_guard{stage};
     stage.device_generation_storage_.active_request_count = 1;
-    if(!stage.beginRetainedStorageAdmission(stream))return false;
+    if (!stage.beginRetainedStorageAdmission(stream)) return false;
     // Do not reset the received command. Arrival unconditionally replaces
     // a previous terminal command before the first follower predicate.
     if (!stage.publishDeviceGenerationStateReady(stream, 1, DeviceGenerationStatePublicationKind::Admission))
         return false;
+    admission_guard.committed = true;
     return true;
 }
 

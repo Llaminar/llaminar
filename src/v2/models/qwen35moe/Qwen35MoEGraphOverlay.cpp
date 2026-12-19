@@ -5114,24 +5114,27 @@ namespace llaminar2
                              fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16 &&
                              !ctx.mapped_intermediate_shards);
                         const bool rocm_mapped_shared_phase_ok =
-                            ((fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
-                              (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
-                               fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
-                              fwd_in.seq_len > 1) ||
-                             (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
-                              (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
-                               fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
-                               fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
-                              fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16)) &&
-                            !ctx.mapped_intermediate_shards;
+                            (fwd_in.execution_phase == ForwardExecutionPhase::Prefill &&
+                             (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                              fwd_in.execution_role == ForwardExecutionRole::MTPCondition) &&
+                             fwd_in.seq_len > 1) ||
+                            (fwd_in.execution_phase == ForwardExecutionPhase::Decode &&
+                             (fwd_in.execution_role == ForwardExecutionRole::MainInference ||
+                              fwd_in.execution_role == ForwardExecutionRole::MTPCondition ||
+                              fwd_in.execution_role == ForwardExecutionRole::GroupedMTPVerifier) &&
+                             fwd_in.seq_len >= 1 && fwd_in.seq_len <= 16);
+                        const bool cuda_mapped_shared_allowed =
+                            device.is_cuda() && cuda_mapped_shared_phase_ok &&
+                            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope());
+                        const bool rocm_mapped_shared_allowed =
+                            device.is_rocm() && rocm_mapped_shared_phase_ok &&
+                            (!mtp_sidecar_context || !ctx.mapped_intermediate_shards);
                         can_fuse_cuda_mapped_shared =
-                            ((device.is_cuda() && cuda_mapped_shared_phase_ok) ||
-                             (device.is_rocm() && rocm_mapped_shared_phase_ok)) &&
+                            (cuda_mapped_shared_allowed || rocm_mapped_shared_allowed) &&
                             fwd_in.batch_size == 1 &&
                             node_local_route_transport ==
                                 MoEOverlayNodeLocalRouteTransport::MappedSparse &&
                             config_.moe.node_local_route_exchange != nullptr &&
-                            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
                             rebalance_sidebands.empty() &&
                             !current_batch_llep_plan_params.has_value() &&
                             shared_device == device &&
@@ -5459,8 +5462,6 @@ namespace llaminar2
                             broadcast_params.count * sizeof(float)) ||
                         (fused_shared_into_node_local_route_exchange &&
                          device.is_rocm() &&
-                         !requiresHeterogeneousTicketSegmentation(
-                             graph.nativeCaptureEnvelope()) &&
                          config_.moe.node_local_route_exchange != nullptr))
                     {
                         broadcast_params

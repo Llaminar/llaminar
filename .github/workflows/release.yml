@@ -102,12 +102,23 @@ jobs:
             sudo apt-get install --yes --no-install-recommends gh
           fi
           gh --version
+      # `latest` names the newest certified release, never a master build. The
+      # release tag and source pins come from publish_master_release.py, which
+      # resolves the certified commit (github.sha may differ on dispatch).
+      - name: Generate OCI release aliases
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest
       - name: Authenticate certification evidence and promote the exact runtime bytes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MASTER_SHA: ${{ steps.target.outputs.master_sha }}
           RELEASE_TAG: ${{ steps.target.outputs.release_tag }}
           REPOSITORY: ${{ github.repository }}
+          OCI_TAGS: ${{ steps.meta.outputs.tags }}
         shell: bash
         run: |
           set -euo pipefail
@@ -116,6 +127,9 @@ jobs:
           if [[ -n "$RELEASE_TAG" ]]; then
             args+=(--tag "$RELEASE_TAG")
           fi
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] && args+=(--extra-tags "$tag")
+          done <<< "$OCI_TAGS"
           python3 scripts/ci/publish_master_release.py "${args[@]}"
       - name: Retain master release receipt and notes
         if: always()
