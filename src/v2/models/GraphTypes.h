@@ -45,6 +45,8 @@
 #include "../utils/DebugEnv.h"
 #include "../utils/ToolCallTypes.h"
 #include "qwen4exp/Qwen4ExpWeights.h"
+#include "nemochonk/NemoChonkWeights.h"
+#include "nemochonk/NemoChonkWeights.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -68,6 +70,7 @@ namespace llaminar2
     class TensorBase;
     class ReadAheadNativeResourceFamily;
     class Qwen4ExpConfig;
+    class NemoChonkConfig;
     class ResolvedImmutableRowTablePlacement;
     class IKVCache;
     class IMPIContext;
@@ -130,6 +133,9 @@ namespace llaminar2
 
         /// Exact Flash Next metadata contract. Null denotes the ordinary single residual stream.
         std::shared_ptr<const Qwen4ExpConfig> flash_next;
+
+        /// Exact NemoChonk metadata contract. Null for non-NemoChonk models.
+        std::shared_ptr<const NemoChonkConfig> nemochonk;
 
         /// Exact admitted attention program; graph construction must not re-read DebugEnv.
         qwen4exp::QwenSparseAttentionArithmetic attention_arithmetic =
@@ -1087,6 +1093,7 @@ namespace llaminar2
     struct LayerWeights
     {
         Qwen4ExpLayerWeights<TensorBase *> flash_next; ///< Typed branch, indexer and PLE views.
+        NemoChonkLayerWeights nemochonk;               ///< Typed GDP, MQA+DSA, Wide-Res, and Latent Shortcut MoE views.
         // Attention weights (Full Attention layers)
         TensorBase *wq = nullptr;        ///< Query projection
         TensorBase *wk = nullptr;        ///< Key projection
@@ -1206,7 +1213,8 @@ namespace llaminar2
      */
     struct MTPDepthWeights
     {
-        HyperConnectionWeights<TensorBase *> hyper_connection_head; ///< Predictor's terminal branch mixer.
+        HyperConnectionWeights<TensorBase *> hyper_connection_head;
+        TensorBase *nemochonk_hc_head_read = nullptr; ///< [3] NemoChonk trunk head wide-res readout weights. ///< Predictor's terminal branch mixer.
         int depth_index = 0;
         int source_layer_index = -1;
         bool nextn_block_layout = false;
@@ -1465,6 +1473,7 @@ namespace llaminar2
     struct ModelWeights
     {
         HyperConnectionWeights<TensorBase *> hyper_connection_head;
+        TensorBase *nemochonk_hc_head_read = nullptr; ///< [3] NemoChonk trunk head wide-res readout weights.
         TensorBase *embedding_table = nullptr; ///< [vocab_size, d_model]
         TensorBase *final_norm = nullptr;      ///< [d_model]
         TensorBase *lm_head = nullptr;         ///< [vocab_size, d_model]

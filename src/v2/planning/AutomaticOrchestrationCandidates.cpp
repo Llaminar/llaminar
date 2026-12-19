@@ -1013,7 +1013,8 @@ namespace llaminar2
             else
             {
                 const auto domain = domainFor(pool, membership, "compute");
-                if (model.memoryProfile().expert_count > 0)
+                if (model.memoryProfile().expert_count > 0 &&
+                    model.memoryProfile().architecture != "nemochonk")
                 {
                     /* MoE always enters through its sole ExpertOverlay
                      * authority before admission, including one rank-local
@@ -1038,7 +1039,9 @@ namespace llaminar2
             }
             publish({strategy, std::move(membership), std::move(config)});
         }
-        const bool routed_model = model.memoryProfile().expert_count > 0;
+        const bool routed_model =
+            model.memoryProfile().expert_count > 0 &&
+            model.memoryProfile().architecture != "nemochonk";
         // The installed resolver lowers each MoE PP stage into its own typed
         // expert authority. Parent PP remains declarative and owns no overlay.
         const bool pipelines = policy->allows(OrchestrationStrategy::PipelineParallel);

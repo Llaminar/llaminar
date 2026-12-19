@@ -343,8 +343,10 @@ namespace llaminar2
             int n_kv_heads = model.headCountKV();
             int tp_degree = config.tp_degree;
 
-            // KV heads divisibility (critical for K/V projection sharding)
-            if (n_kv_heads % tp_degree != 0)
+            // KV heads divisibility (critical for K/V projection sharding;
+            // MQA architectures such as NemoChonk replicate their single KV head across TP ranks).
+            const bool replicated_single_kv = (n_kv_heads == 1 && model.architecture() == "nemochonk");
+            if (!replicated_single_kv && n_kv_heads % tp_degree != 0)
             {
                 std::ostringstream oss;
                 oss << "TP degree " << tp_degree << " is incompatible with model: "
@@ -683,8 +685,9 @@ namespace llaminar2
                     continue;
                 }
 
-                // Check head divisibility for this domain
-                if (n_kv_heads % domain_tp_degree != 0)
+                // Check head divisibility for this domain (NemoChonk MQA replicates its single KV head)
+                const bool replicated_single_kv = (n_kv_heads == 1 && model.architecture() == "nemochonk");
+                if (!replicated_single_kv && n_kv_heads % domain_tp_degree != 0)
                 {
                     std::ostringstream oss;
                     oss << "Domain '" << domain.name << "' has " << domain_tp_degree

@@ -1365,6 +1365,25 @@ def dequantize_iq4_nl(data: bytes, n_elements: int) -> np.ndarray:
     return (scale[:, None] * _load_iq4nl_values()[codes]).reshape(-1)
 
 
+def dequantize_mxfp4(data: bytes, n_elements: int) -> np.ndarray:
+    """Decode OCP MXFP4 blocks (GGUF type 39): 1-byte E8M0 exponent + 16 nibble bytes.
+
+    Matches src/v2/tensors/MXFP4Format.h and GGML block_mxfp4 exactly:
+    low nibbles populate elements [0..15], high nibbles populate [16..31],
+    values are kvalues_mxfp4[code] * 2^(e - 128).
+    """
+    if n_elements % 32 or len(data) != n_elements // 32 * 17:
+        raise ValueError("MXFP4 requires complete, exact 32-element blocks")
+    blocks = np.frombuffer(data, dtype=np.uint8).reshape(-1, 17)
+    e = blocks[:, 0].astype(np.uint32)
+    scale_bits = np.where(e < 2, np.uint32(0x00200000) << e, (e - np.uint32(1)) << np.uint32(23))
+    scale = scale_bits.view(np.float32)
+    qs = blocks[:, 1:]
+    codes = np.concatenate((qs & 0x0F, qs >> 4), axis=1)
+    lut = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=np.float32)
+    return (scale[:, None] * lut[codes]).reshape(-1)
+
+
 def dequantize_q5_1(data: bytes, n_elements: int) -> np.ndarray:
     """Decode affine Q5_1 blocks using GGML's low-half/high-half nibble order."""
     if n_elements % 32 or len(data) != n_elements // 32 * 24:
@@ -1441,6 +1460,8 @@ def dequantize(data: bytes, tensor_type: GGUFTensorType, shape: Tuple[int, ...])
         result = dequantize_iq3_xxs(data, shape)
     elif tensor_type == GGUFTensorType.IQ4_XS:
         result = dequantize_iq4_xs(data, shape)
+    elif tensor_type == GGUFTensorType.MXFP4:
+        result = dequantize_mxfp4(data, n_elements)
     else:
         raise ValueError(f"Unsupported tensor type for dequantization: {tensor_type.name}")
     
@@ -1563,6 +1584,12 @@ def get_quantization_info(tensor_type: GGUFTensorType) -> dict:
             'block_bytes': 136,
             'bits_per_weight': 4.25,  # (136*8)/256
             'name': 'IQ4_XS (4-bit extra-small importance quantization)',
+        },
+        GGUFTensorType.MXFP4: {
+            'block_size': 32,
+            'block_bytes': 17,
+            'bits_per_weight': 4.25,  # (17*8)/32
+            'name': 'MXFP4 (OCP E8M0 + E2M1 4-bit)',
         },
     }
     

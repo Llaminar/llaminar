@@ -26,6 +26,7 @@
 #include "PreparedWeightRepresentationContract.h"
 #include "WeightIdentity.h"
 #include "../models/qwen4exp/Qwen4ExpSidecarManifest.h"
+#include "../models/nemochonk/NemoChonkSidecarManifest.h"
 #include "../tensors/Tensors.h"
 #include "../tensors/TensorFactory.h"
 #include "../utils/MPIContext.h"
@@ -811,6 +812,213 @@ namespace llaminar2
                      << " fused qwen4exp GGUF tensors into exact disjoint canonical row slices (total tensors="
                      << model.tensors.size() << ")");
         }
+
+        /**
+         * @brief Canonicalize GGML tensor dimensions from GGUF header storage.
+         *
+         * GGML tensors are 4D internally; exporters such as Unsloth/llama-quantize may emit
+         * 1D/2D/3D tensors with n_dims == 4 and trailing singleton dimensions (e.g.
+         * [3072, 262144, 1, 1], [3072, 1, 1, 1], [768, 4096, 512, 1]). Strip trailing 1s
+         * when exported as 4D, then swap 2D dimensions to row-major [rows, cols].
+         */
+        void normalizeGGUFTensorDimensions(std::vector<uint64_t> &dims, uint32_t raw_n_dims)
+        {
+            while (dims.size() > 2 && dims.back() == 1)
+            {
+                dims.pop_back();
+            }
+            if (raw_n_dims == 4 && dims.size() == 2 && dims[1] == 1)
+            {
+                dims.pop_back();
+            }
+            if (dims.size() == 2)
+            {
+                std::swap(dims[0], dims[1]);
+            }
+        }
+
+        /**
+         * @brief Split NemoChonk GDP step-grouped tensors into exact zero-copy per-step slices.
+         *
+         * In upstream PR #35028 NemoChonk GGUF exports, GDP layers store:
+         *   - attn_k.weight    [3 * H * d_k, d_model] -> gdp_k{0,1,2}.weight [H * d_k, d_model]
+         *   - attn_v.weight    [3 * H * d_v, d_model] -> gdp_v{0,1,2}.weight [H * d_v, d_model]
+         *   - ssm_beta.weight  [3 * H,       d_model] -> gdp_beta{0,1,2}.weight [H, d_model]
+         *   - ssm_conv1d.weight [H*(d_k + 3*(d_k+d_v)), 4] -> gdp_conv_{q,k0..2,v0..2}.weight
+         *
+         * Splitting into zero-copy offset slices allows standard ColumnParallel + ProportionalHeads
+         * sharding across any TP degree dividing H=24 without touching WeightManager or copying bytes.
+         */
+        void normalizeNemoChonkGDPTensors(GGUFModel &model)
+        {
+            if (model.architecture != "nemochonk")
+                return;
+
+            auto getPositiveMeta = [&](const std::string &key) -> uint64_t {
+                const auto it = model.metadata.find(key);
+                if (it == model.metadata.end())
+                    throw std::invalid_argument("[ModelLoader] nemochonk GDP normalization missing " + key);
+                const uint64_t v = it->second.asUInt64Checked();
+                if (v == 0)
+                    throw std::invalid_argument("[ModelLoader] nemochonk GDP normalization requires positive " + key);
+                return v;
+            };
+
+            const uint64_t h = getPositiveMeta("nemochonk.ssm.group_count");
+            const uint64_t d = getPositiveMeta("nemochonk.ssm.state_size");
+            const uint64_t inner = getPositiveMeta("nemochonk.ssm.inner_size");
+            const uint64_t r = 3u;
+            const uint64_t hd = h * d;
+            const uint64_t hv = inner;
+
+            auto parseBlock = [](std::string_view name, std::string_view &prefix, std::string_view &suffix) -> bool {
+                if (!name.starts_with("blk."))
+                    return false;
+                const size_t dot = name.find('.', 4);
+                if (dot == std::string_view::npos || dot == 4)
+                    return false;
+                for (size_t i = 4; i < dot; ++i)
+                    if (name[i] < '0' || name[i] > '9')
+                        return false;
+                prefix = name.substr(0, dot + 1);
+                suffix = name.substr(dot + 1);
+                return true;
+            };
+
+            auto appendRowSlices = [](std::vector<GGUFTensorInfo> &out,
+                                      const GGUFTensorInfo &src,
+                                      std::string_view prefix,
+                                      const std::vector<std::pair<const char *, uint64_t>> &slices) {
+                if (src.dimensions.size() != 2u)
+                    throw std::invalid_argument("[ModelLoader] nemochonk GDP tensor '" + src.name + "' must be 2D");
+                const uint64_t total_rows = src.dimensions[0];
+                const uint64_t cols = src.dimensions[1];
+                uint64_t sum_rows = 0;
+                for (const auto &s : slices)
+                    sum_rows += s.second;
+                if (sum_rows != total_rows || cols == 0)
+                    throw std::invalid_argument("[ModelLoader] nemochonk GDP tensor '" + src.name + "' row mismatch");
+                const uint64_t block_size = src.isQuantized() ? static_cast<uint64_t>(src.getBlockSize()) : 1u;
+                const uint64_t type_size = static_cast<uint64_t>(src.getTypeSize());
+                if (block_size == 0 || type_size == 0 || (cols % block_size) != 0)
+                    throw std::invalid_argument("[ModelLoader] nemochonk GDP tensor '" + src.name + "' block alignment mismatch");
+                const uint64_t row_bytes = (cols / block_size) * type_size;
+                uint64_t byte_off = 0;
+                for (const auto &[suffix, rows] : slices)
+                {
+                    const uint64_t slice_bytes = rows * row_bytes;
+                    GGUFTensorInfo part = src;
+                    part.name = std::string(prefix) + suffix;
+                    part.dimensions = {rows, cols};
+                    part.offset = src.offset + byte_off;
+                    part.size_bytes = slice_bytes;
+                    out.push_back(std::move(part));
+                    byte_off += slice_bytes;
+                }
+            };
+
+            std::vector<GGUFTensorInfo> expanded;
+            expanded.reserve(model.tensors.size() + 384u);
+            size_t split_count = 0;
+
+            for (const auto &t : model.tensors)
+            {
+                std::string_view prefix, suffix;
+                if (parseBlock(t.name, prefix, suffix) && t.dimensions.size() == 2u)
+                {
+                    if (suffix == "attn_k.weight" && t.dimensions[0] == r * hd)
+                    {
+                        appendRowSlices(expanded, t, prefix, {
+                            {"gdp_k0.weight", hd}, {"gdp_k1.weight", hd}, {"gdp_k2.weight", hd}});
+                        ++split_count;
+                        continue;
+                    }
+                    if (suffix == "attn_v.weight" && t.dimensions[0] == r * hv)
+                    {
+                        appendRowSlices(expanded, t, prefix, {
+                            {"gdp_v0.weight", hv}, {"gdp_v1.weight", hv}, {"gdp_v2.weight", hv}});
+                        ++split_count;
+                        continue;
+                    }
+                    if (suffix == "ssm_beta.weight" && t.dimensions[0] == r * h)
+                    {
+                        appendRowSlices(expanded, t, prefix, {
+                            {"gdp_beta0.weight", h}, {"gdp_beta1.weight", h}, {"gdp_beta2.weight", h}});
+                        ++split_count;
+                        continue;
+                    }
+                    if (suffix == "ssm_conv1d.weight" && t.dimensions[0] == hd + r * (hd + hv))
+                    {
+                        appendRowSlices(expanded, t, prefix, {
+                            {"gdp_conv_q.weight", hd},
+                            {"gdp_conv_k0.weight", hd}, {"gdp_conv_k1.weight", hd}, {"gdp_conv_k2.weight", hd},
+                            {"gdp_conv_v0.weight", hv}, {"gdp_conv_v1.weight", hv}, {"gdp_conv_v2.weight", hv}});
+                        ++split_count;
+                        continue;
+                    }
+                }
+                expanded.push_back(t);
+            }
+
+            if (split_count > 0)
+            {
+                model.tensors = std::move(expanded);
+                model.tensor_count = model.tensors.size();
+                LOG_INFO("[ModelLoader] Normalized " << split_count
+                         << " nemochonk GDP tensors into zero-copy per-step head-shardable slices (total tensors="
+                         << model.tensors.size() << ")");
+            }
+        }
+
+        bool isNemoChonkFP32ControlTensor(const std::string &name)
+        {
+            return name == "hc_head_read.weight" ||
+                   name.find(".hc_attn_") != std::string::npos ||
+                   name.find(".hc_ffn_") != std::string::npos ||
+                   name.find(".hc_moe_") != std::string::npos ||
+                   name.find(".gdp_conv_") != std::string::npos ||
+                   name.find(".ssm_a.weight") != std::string::npos ||
+                   name.find(".ssm_dt.bias") != std::string::npos ||
+                   name.find(".ssm_norm.weight") != std::string::npos ||
+                   name.find(".indexer.q_norm.") != std::string::npos ||
+                   name.find(".indexer.k_norm.") != std::string::npos ||
+                   name.find(".exp_probs_b.bias") != std::string::npos ||
+                   name.find(".ffn_routed_norm.weight") != std::string::npos ||
+                   name.find(".ffn_pre_exp_norm.weight") != std::string::npos;
+        }
+
+        float decodeF16Control(uint16_t h) noexcept
+        {
+            const uint32_t sign = static_cast<uint32_t>(h >> 15) << 31;
+            const uint32_t exp = (h >> 10) & 0x1Fu;
+            const uint32_t mant = h & 0x3FFu;
+            uint32_t bits = 0;
+            if (exp == 0)
+            {
+                if (mant == 0)
+                    bits = sign;
+                else
+                {
+                    const float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
+                    return sign ? -v : v;
+                }
+            }
+            else if (exp == 31)
+                bits = sign | 0x7F800000u | (mant << 13);
+            else
+                bits = sign | ((exp + 112u) << 23) | (mant << 13);
+            float out = 0.0f;
+            std::memcpy(&out, &bits, sizeof(float));
+            return out;
+        }
+
+        float decodeBF16Control(uint16_t b) noexcept
+        {
+            const uint32_t bits = static_cast<uint32_t>(b) << 16;
+            float out = 0.0f;
+            std::memcpy(&out, &bits, sizeof(float));
+            return out;
+        }
     } // namespace
 
     // =============================================================================
@@ -926,8 +1134,17 @@ namespace llaminar2
         candidate->setPayloadAccessPattern(payload_access_pattern_ == ModelPayloadAccessPattern::DenseCpuResident
             ? ModelPayloadAccessPattern::SparseSelection : payload_access_pattern_);
         candidate->loadModel(source.path());
-        auto manifest = std::make_unique<Qwen4ExpSidecarManifest>(model_, candidate->getModel());
         repacked_q4_0_tensor_infos_.clear();
+        if (model_.architecture == "nemochonk")
+        {
+            auto nc_manifest = std::make_unique<NemoChonkSidecarManifest>(model_, candidate->getModel());
+            predictor_materialization_ = materialization;
+            predictor_repack_q4_0_ = repack_q4_0;
+            nemochonk_predictor_manifest_ = std::move(nc_manifest);
+            predictor_loader_ = std::move(candidate);
+            return;
+        }
+        auto manifest = std::make_unique<Qwen4ExpSidecarManifest>(model_, candidate->getModel());
         if (repack_q4_0)
         {
             for (const auto &entry : manifest->sources())
@@ -1037,6 +1254,11 @@ namespace llaminar2
         return predictor_manifest_.get();
     }
 
+    const NemoChonkSidecarManifest *ModelLoader::nemoChonkPredictorManifest() const noexcept
+    {
+        return nemochonk_predictor_manifest_.get();
+    }
+
     std::vector<std::string> ModelLoader::artifactPaths() const
     {
         auto paths = model_.split_paths;
@@ -1132,6 +1354,7 @@ namespace llaminar2
             }
         }
         normalizeQwen4ExpFusedTensors(model_);
+        normalizeNemoChonkGDPTensors(model_);
         model_.rebuildTensorIndex();
 
         LOG_DEBUG("[ModelLoader] Loaded " << file_path);
@@ -1539,15 +1762,39 @@ namespace llaminar2
             break;
 
         case GGUFTensorType::F16:
-            tensor = factory_
-                ? std::shared_ptr<TensorBase>(factory_->createFP16Owned(shape, std::move(fp16_storage)))
-                : std::make_shared<FP16Tensor>(shape, std::move(fp16_storage));
+            if (isNemoChonkFP32ControlTensor(tensor_name))
+            {
+                AlignedVector<float> f32(fp16_storage.size());
+                for (size_t i = 0; i < fp16_storage.size(); ++i)
+                    f32[i] = decodeF16Control(fp16_storage[i]);
+                tensor = factory_
+                    ? std::shared_ptr<TensorBase>(factory_->createFP32Owned(shape, std::move(f32)))
+                    : std::make_shared<FP32Tensor>(shape, std::move(f32));
+            }
+            else
+            {
+                tensor = factory_
+                    ? std::shared_ptr<TensorBase>(factory_->createFP16Owned(shape, std::move(fp16_storage)))
+                    : std::make_shared<FP16Tensor>(shape, std::move(fp16_storage));
+            }
             break;
 
         case GGUFTensorType::BF16:
-            tensor = factory_
-                ? std::shared_ptr<TensorBase>(factory_->createBF16Owned(shape, std::move(bf16_storage)))
-                : std::make_shared<BF16Tensor>(shape, std::move(bf16_storage));
+            if (isNemoChonkFP32ControlTensor(tensor_name))
+            {
+                AlignedVector<float> f32(bf16_storage.size());
+                for (size_t i = 0; i < bf16_storage.size(); ++i)
+                    f32[i] = decodeBF16Control(bf16_storage[i]);
+                tensor = factory_
+                    ? std::shared_ptr<TensorBase>(factory_->createFP32Owned(shape, std::move(f32)))
+                    : std::make_shared<FP32Tensor>(shape, std::move(f32));
+            }
+            else
+            {
+                tensor = factory_
+                    ? std::shared_ptr<TensorBase>(factory_->createBF16Owned(shape, std::move(bf16_storage)))
+                    : std::make_shared<BF16Tensor>(shape, std::move(bf16_storage));
+            }
             break;
 
         // IQ formats (4-bit, 2-bit, 3-bit, 1-bit non-linear quantization)
@@ -2008,7 +2255,16 @@ namespace llaminar2
         {
             std::vector<uint16_t> fp16_data(raw.size() / 2);
             std::memcpy(fp16_data.data(), raw.data(), raw.size());
-            if (factory_)
+            if (isNemoChonkFP32ControlTensor(tensor_name))
+            {
+                AlignedVector<float> f32(fp16_data.size());
+                for (size_t i = 0; i < fp16_data.size(); ++i)
+                    f32[i] = decodeF16Control(fp16_data[i]);
+                tensor = factory_
+                    ? std::shared_ptr<TensorBase>(factory_->createFP32Owned(slice_shape, std::move(f32)))
+                    : std::make_shared<FP32Tensor>(slice_shape, std::move(f32));
+            }
+            else if (factory_)
             {
                 tensor = factory_->createFP16(slice_shape, fp16_data);
             }
@@ -2023,7 +2279,16 @@ namespace llaminar2
         {
             std::vector<uint16_t> bf16_data(raw.size() / 2);
             std::memcpy(bf16_data.data(), raw.data(), raw.size());
-            if (factory_)
+            if (isNemoChonkFP32ControlTensor(tensor_name))
+            {
+                AlignedVector<float> f32(bf16_data.size());
+                for (size_t i = 0; i < bf16_data.size(); ++i)
+                    f32[i] = decodeBF16Control(bf16_data[i]);
+                tensor = factory_
+                    ? std::shared_ptr<TensorBase>(factory_->createFP32Owned(slice_shape, std::move(f32)))
+                    : std::make_shared<FP32Tensor>(slice_shape, std::move(f32));
+            }
+            else if (factory_)
             {
                 tensor = factory_->createBF16(slice_shape, bf16_data);
             }
@@ -3200,7 +3465,16 @@ namespace llaminar2
         {
             std::vector<uint16_t> fp16_data(raw.size() / 2);
             std::memcpy(fp16_data.data(), raw.data(), raw.size());
-            if (factory_)
+            if (isNemoChonkFP32ControlTensor(tensor_name))
+            {
+                AlignedVector<float> f32(fp16_data.size());
+                for (size_t i = 0; i < fp16_data.size(); ++i)
+                    f32[i] = decodeF16Control(fp16_data[i]);
+                tensor = factory_
+                    ? std::shared_ptr<TensorBase>(factory_->createFP32Owned(slice_shape, std::move(f32)))
+                    : std::make_shared<FP32Tensor>(slice_shape, std::move(f32));
+            }
+            else if (factory_)
             {
                 tensor = factory_->createFP16(slice_shape, fp16_data);
             }
@@ -3215,7 +3489,16 @@ namespace llaminar2
         {
             std::vector<uint16_t> bf16_data(raw.size() / 2);
             std::memcpy(bf16_data.data(), raw.data(), raw.size());
-            if (factory_)
+            if (isNemoChonkFP32ControlTensor(tensor_name))
+            {
+                AlignedVector<float> f32(bf16_data.size());
+                for (size_t i = 0; i < bf16_data.size(); ++i)
+                    f32[i] = decodeBF16Control(bf16_data[i]);
+                tensor = factory_
+                    ? std::shared_ptr<TensorBase>(factory_->createFP32Owned(slice_shape, std::move(f32)))
+                    : std::make_shared<FP32Tensor>(slice_shape, std::move(f32));
+            }
+            else if (factory_)
             {
                 tensor = factory_->createBF16(slice_shape, bf16_data);
             }
@@ -3723,13 +4006,8 @@ namespace llaminar2
                 }
             }
 
-            // CRITICAL: GGUF dimension quirk - metadata is backwards from actual data
-            // For 2D tensors, swap dimensions to match actual file layout
-            // See V1 ModelLoader.cpp:1620 for detailed explanation
-            if (n_dims == 2)
-            {
-                std::swap(tensor.dimensions[0], tensor.dimensions[1]);
-            }
+            // Canonicalize GGML 4D trailing singleton dims and swap 2D to [rows, cols]
+            normalizeGGUFTensorDimensions(tensor.dimensions, n_dims);
 
             // Read tensor type
             uint32_t type_val;
@@ -3833,7 +4111,20 @@ namespace llaminar2
         model_.embedding_length = get_uint(arch_prefix + "embedding_length");
         model_.block_count = get_uint(arch_prefix + "block_count");
         model_.head_count = get_uint(arch_prefix + "attention.head_count");
-        model_.head_count_kv = get_uint(arch_prefix + "attention.head_count_kv");
+        {
+            const auto kv_it = model_.metadata.find(arch_prefix + "attention.head_count_kv");
+            if (kv_it != model_.metadata.end() && kv_it->second.type == GGUFValueType::ARRAY)
+            {
+                uint64_t max_kv = 0;
+                for (const uint64_t v : kv_it->second.asUInt64Array())
+                    max_kv = std::max(max_kv, v);
+                model_.head_count_kv = max_kv;
+            }
+            else
+            {
+                model_.head_count_kv = get_uint(arch_prefix + "attention.head_count_kv");
+            }
+        }
 
         // Optional: explicit head dimension (Qwen3, Llama3 etc. may have head_dim != d_model/n_heads)
         model_.key_length = get_uint(arch_prefix + "attention.key_length");
@@ -4138,13 +4429,9 @@ namespace llaminar2
                     stream.read(reinterpret_cast<char *>(&info.dimensions[d]), sizeof(uint64_t));
                 }
 
-                // CRITICAL: GGUF dimension quirk - metadata is backwards from actual data
-                // For 2D tensors, swap dimensions to match actual file layout
-                // Must match the swap in parseTensorInfo() above
-                if (n_dims == 2)
-                {
-                    std::swap(info.dimensions[0], info.dimensions[1]);
-                }
+                // Canonicalize GGML 4D trailing singleton dims and swap 2D to [rows, cols]
+                // Must match normalizeGGUFTensorDimensions() in parseTensorInfo() above
+                normalizeGGUFTensorDimensions(info.dimensions, n_dims);
 
                 // Read tensor type
                 uint32_t type_val;

@@ -136,13 +136,14 @@ namespace llaminar2
         std::map<Formats, std::map<Shape, std::vector<int>>> experts;
         for (const auto &[layer, triplet] : layers)
         {
-            if (layer < 0 || !triplet[0] || !triplet[1] || !triplet[2] || profile.expert_count <= 0)
+            const auto *gate_or_up = triplet[0] ? triplet[0] : (profile.architecture == "nemochonk" ? triplet[1] : nullptr);
+            if (layer < 0 || !gate_or_up || !triplet[1] || !triplet[2] || profile.expert_count <= 0)
                 throw std::invalid_argument("Planning samples require a complete main-layer expert triplet");
-            const auto *gate = triplet[0];
+            const auto *gate = gate_or_up;
             if (!gate->K || !gate->elements || gate->elements % gate->K ||
                 (gate->elements / gate->K) % profile.expert_count)
                 throw std::invalid_argument("Planning expert sample has invalid source geometry");
-            experts[{triplet[0]->quant_type, triplet[1]->quant_type, triplet[2]->quant_type}]
+            experts[{gate->quant_type, triplet[1]->quant_type, triplet[2]->quant_type}]
                 [{gate->elements / gate->K / profile.expert_count, gate->K}].push_back(layer);
         }
         for (const auto &[formats, shapes] : experts)
@@ -154,8 +155,9 @@ namespace llaminar2
                 return a.first > b.first;
             });
             const auto &triplet = layers.at(best->second.front());
+            const auto *gate_or_up = triplet[0] ? triplet[0] : triplet[1];
             result.emplace_back(PlanningExpertSampleRequest{
-                {triplet[0]->name, PlanningExpertMatrix{0}}, {triplet[1]->name, PlanningExpertMatrix{0}},
+                {gate_or_up->name, PlanningExpertMatrix{0}}, {triplet[1]->name, PlanningExpertMatrix{0}},
                 {triplet[2]->name, PlanningExpertMatrix{0}}});
         }
         if (result.empty()) throw std::invalid_argument("Model has no main-forward source service samples");

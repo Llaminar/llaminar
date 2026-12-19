@@ -46996,3 +46996,37 @@ add_test(NAME V2_Unit_NativePartitionPlanLinkAuthorityControls
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_native_partition_plan_link_authority.py")
 set_tests_properties(V2_Unit_NativePartitionPlanLinkAuthorityControls PROPERTIES
     LABELS "V2;Unit;DeviceFree;CPU;Build;CMake;Regression" TIMEOUT 30)
+
+# NemoChonk persistent cooperative megakernel replay + 0-ULP MTP verifier + captured graph tests
+add_executable(v2_integration_nemochonk_megakernel_replay
+    integration/nemochonk/Test__NemoChonk_Megakernel_Replay.cpp
+)
+target_link_libraries(v2_integration_nemochonk_megakernel_replay
+    llaminar2_core
+    GTest::gtest
+    GTest::gtest_main
+)
+if(HAVE_CUDA)
+    target_link_libraries(v2_integration_nemochonk_megakernel_replay CUDA::cudart)
+    add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_CUDA
+        COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
+        LABELS "V2;Integration;CUDA;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
+        MPI_PROCS 1 GPU_DEVICES 1 NO_MODELS
+    )
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_CUDA)
+elseif(HAVE_ROCM)
+    target_link_libraries(v2_integration_nemochonk_megakernel_replay hip::host)
+    add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_ROCm
+        COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
+        LABELS "V2;Integration;ROCm;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
+        MPI_PROCS 1 GPU_DEVICES 1 NO_MODELS
+    )
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_ROCm)
+else()
+    add_v2_test(V2_Integration_NemoChonk_MegakernelReplay_CPU
+        COMMAND $<TARGET_FILE:v2_integration_nemochonk_megakernel_replay>
+        LABELS "V2;Integration;CPU;NemoChonk;Megakernel;Replay;ProductionTestPreflight"
+        MPI_PROCS 1 NO_MODELS
+    )
+    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_NemoChonk_MegakernelReplay_CPU)
+endif()

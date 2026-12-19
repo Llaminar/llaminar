@@ -13,6 +13,7 @@
 #include "../qwen35/Qwen35GraphConfigBuilder.h"
 #include "../qwen35moe/Qwen35MoEGraphConfigBuilder.h"
 #include "../qwen4exp/Qwen4ExpGraphConfigBuilder.h"
+#include "../nemochonk/NemoChonkGraphConfigBuilder.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -47,6 +48,8 @@ namespace llaminar2
         }
         if (model_type == "qwen4exp")
             return std::make_unique<Qwen4ExpGraphConfigBuilder>();
+        if (model_type == "nemochonk")
+            return std::make_unique<NemoChonkGraphConfigBuilder>();
         return nullptr;
     }
 

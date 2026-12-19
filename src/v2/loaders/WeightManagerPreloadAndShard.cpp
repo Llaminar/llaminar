@@ -1556,8 +1556,9 @@ namespace llaminar2
             // every expert; its gate/up parents may cover only a sparse subset.
             for (auto &[layer_idx, tensors] : moe_layers)
             {
+                // Support both gated (gate+up+down, e.g. Qwen MoE) and non-gated (up+down, e.g. NemoChonk) MoE layers.
                 if (!overlay_preparation_plan &&
-                    (!tensors.gate.tensor || !tensors.up.tensor || !tensors.down.tensor))
+                    (!tensors.up.tensor || !tensors.down.tensor))
                 {
                     LOG_WARN("[WeightManager] GPU pipeline: incomplete MoE expert tensors for layer "
                              << layer_idx << " — skipping");
@@ -1565,8 +1566,8 @@ namespace llaminar2
                 }
 
                 if (!overlay_preparation_plan &&
-                    (tensors.gate.selection->experts() != tensors.up.selection->experts() ||
-                     tensors.gate.selection->experts() != tensors.down.selection->experts()))
+                    ((tensors.gate.tensor && tensors.gate.selection->experts() != tensors.up.selection->experts()) ||
+                     tensors.up.selection->experts() != tensors.down.selection->experts()))
                 {
                     throw std::runtime_error(
                         "[WeightManager] GPU pipeline found inconsistent MoE expert slices for layer " +
@@ -1580,11 +1581,11 @@ namespace llaminar2
                     const char *tag;
                     const MoERoleTensor *source;
                 };
-                RoleTensor roles[] = {
-                    {ExpertGemmRegistry::WeightRole::GATE, WeightRole::MoEExpertGate, "gate", &tensors.gate},
-                    {ExpertGemmRegistry::WeightRole::UP, WeightRole::MoEExpertUp, "up", &tensors.up},
-                    {ExpertGemmRegistry::WeightRole::DOWN, WeightRole::MoEExpertDown, "down", &tensors.down},
-                };
+                std::vector<RoleTensor> roles;
+                if (tensors.gate.tensor || overlay_preparation_plan)
+                    roles.push_back({ExpertGemmRegistry::WeightRole::GATE, WeightRole::MoEExpertGate, "gate", &tensors.gate});
+                roles.push_back({ExpertGemmRegistry::WeightRole::UP, WeightRole::MoEExpertUp, "up", &tensors.up});
+                roles.push_back({ExpertGemmRegistry::WeightRole::DOWN, WeightRole::MoEExpertDown, "down", &tensors.down});
 
                 for (const auto &rt : roles)
                 {
@@ -4884,6 +4885,61 @@ namespace llaminar2
             if (resolved_layer_idx < 0)
                 throw std::runtime_error(
                     "[WeightManager] Cannot derive a layer index for routed-expert weight " + name);
+            const bool nemochonk_tensor_sharded =
+                loader_.architecture() == "nemochonk" &&
+                local_ws > 1 &&
+                ((name.ends_with(".ffn_up_exps.weight") && dims[1] % static_cast<size_t>(local_ws) == 0u &&
+                  (dims[1] / static_cast<size_t>(local_ws)) % 256u == 0u) ||
+                 (name.ends_with(".ffn_down_exps.weight") && dims[0] % static_cast<size_t>(local_ws) == 0u &&
+                  (dims[0] / static_cast<size_t>(local_ws)) % 256u == 0u));
+
+            if (nemochonk_tensor_sharded)
+            {
+                std::vector<int> all_experts(ne2);
+                for (size_t e = 0; e < ne2; ++e)
+                    all_experts[e] = static_cast<int>(e);
+                recordRoutedExpertWeightSelection(
+                    all_experts,
+                    routed_expert_assignment_.owner_order,
+                    assignment.local_rank,
+                    resolved_layer_idx,
+                    device);
+
+                WeightSliceSpec expert_slice;
+                expert_slice.source_rows = dims[0];
+                expert_slice.source_cols = dims[1];
+                if (name.ends_with(".ffn_up_exps.weight"))
+                {
+                    const size_t local_n = dims[1] / static_cast<size_t>(local_ws);
+                    expert_slice.row_start = 0;
+                    expert_slice.row_count = dims[0];
+                    expert_slice.col_start = static_cast<size_t>(assignment.local_rank) * local_n;
+                    expert_slice.col_count = local_n;
+                }
+                else
+                {
+                    const size_t local_k = dims[0] / static_cast<size_t>(local_ws);
+                    expert_slice.row_start = static_cast<size_t>(assignment.local_rank) * local_k;
+                    expert_slice.row_count = local_k;
+                    expert_slice.col_start = 0;
+                    expert_slice.col_count = dims[1];
+                }
+                expert_slice.expert_start = 0;
+                expert_slice.expert_count = ne2;
+                expert_slice.expert_ids = all_experts;
+                expert_slice.inner_is_presliced = false;
+
+                result = loader_.loadTensorExpertProjectionSlice(
+                    name,
+                    expert_slice,
+                    device,
+                    WeightPrecision::NATIVE);
+                if (!result)
+                    throw std::runtime_error("[WeightManager] Failed to load F-sharded NemoChonk expert slice for: " + name);
+                registerDerivedMetadata(name, result, WeightDerivationKind::ExpertSlice, expert_slice, device);
+                break;
+            }
+
             const std::vector<int> selected_experts =
                 routed_expert_ownership::expertIdsForParticipant(
                     static_cast<int>(ne2),
@@ -5025,7 +5081,7 @@ namespace llaminar2
             }
             return false;
         }
-        if (name == "output_norm.weight" || name == "output.weight")
+        if (name == "output_norm.weight" || name == "output.weight" || name == "hc_head_read.weight")
         {
             return has_lm_head;
         }

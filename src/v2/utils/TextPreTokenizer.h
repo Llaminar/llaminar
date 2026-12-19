@@ -18,7 +18,7 @@
 namespace llaminar2
 {
     /** @brief Supported, distinct GGUF byte-BPE pre-tokenization contracts. */
-    enum class TextPreTokenizerProfile { GPT2, Qwen2, Qwen35, Llama3 };
+    enum class TextPreTokenizerProfile { GPT2, Qwen2, Qwen35, Llama3, TekkenNum3 };
 
     /**
      * @brief Resolve an exact tokenizer.ggml.pre value without guessing a model family.

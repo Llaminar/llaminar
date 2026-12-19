@@ -507,6 +507,10 @@ namespace llaminar2
         MTP_DIRECT_TOKEN_HISTORY_PUBLICATION, ///< Append-only diagnostic identity for direct history commit.
         QWEN4EXP_POOLED_DIRECTED_TRANSFER, ///< Exact participant-local endpoint of an explicit original pooled protocol edge.
         SHARD_LOCAL_ARGMAX, ///< Participant-local vocabulary-shard argmax packing (val, global_id) pairs before compact gather.
+        NEMOCHONK_GDP_MEGAKERNEL, ///< Persistent cooperative NemoChonk Gated DeltaProduct (P=3) megakernel.
+        NEMOCHONK_MQA_DSA_MEGAKERNEL, ///< Persistent cooperative NemoChonk NoPE Sparse MQA + DSA Lightning Indexer megakernel.
+        NEMOCHONK_FFN_MOE_MEGAKERNEL, ///< Persistent cooperative NemoChonk Dense FFN / Latent Shortcut MoE megakernel.
+        NEMOCHONK_HEAD_MTP_MEGAKERNEL, ///< Persistent cooperative NemoChonk Trunk/MTP readout & input-mix megakernel.
     };
 
     /**

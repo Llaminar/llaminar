@@ -507,6 +507,26 @@ namespace llaminar2
             const int32_t *lengths) const;
 
         /**
+         * @brief Optional model-owned persistent megakernel trunk + final norm hook.
+         *
+         * Models composed exclusively of persistent cooperative megakernels (such as
+         * NemoChonk) override this hook to emit all transformer layers plus terminal
+         * readout into `buffers_.layer_buffers.normalized`, bypassing the legacy
+         * per-op Qwen layer loop while reusing canonical Embedding, LMHead, AllGather,
+         * and MTP terminal publication stages.
+         */
+        virtual std::optional<std::string> buildCustomMegakernelTrunkAndFinalNorm(
+            ComputeGraph & /*graph*/,
+            const ForwardInput & /*input*/,
+            TensorBase * /*embed_output*/,
+            const std::string & /*prev_node*/,
+            int /*total_tokens*/,
+            DeviceId /*device*/)
+        {
+            return std::nullopt;
+        }
+
+        /**
          * @brief Resolve the semantic node prefix for one FFN subgraph.
          *
          * Ordinary transformer layers use their model-layer identity. Model

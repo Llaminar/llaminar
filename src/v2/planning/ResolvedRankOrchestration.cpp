@@ -460,7 +460,10 @@ namespace llaminar2
         auto rank_plan = builder.buildPlanForRank(config, geometry, inventory, rank);
         // Install authored output demand before immutable child rank projections.
         rank_plan.runtime.ordinary_terminal_projection = terminal_projection;
-        if (model.memoryProfile().expert_count > 0 && requiresNamedDomainGlobalGraph(config))
+        const bool overlay_routed_model =
+            model.memoryProfile().expert_count > 0 &&
+            model.memoryProfile().architecture != "nemochonk";
+        if (overlay_routed_model && requiresNamedDomainGlobalGraph(config))
         {
             if (config.moe_routed_expert_plan)
                 throw std::invalid_argument("MoE pipeline stages cannot inherit a model-wide expert authority");
@@ -568,7 +571,7 @@ namespace llaminar2
                 throw std::invalid_argument("MoE global pipeline rank owns no declared executable stage");
             return result;
         }
-        if (model.memoryProfile().expert_count > 0 && rank_plan.usesLocalPP())
+        if (overlay_routed_model && rank_plan.usesLocalPP())
         {
             if (rank_plan.usesGlobalTP() || rank_plan.usesPipelineParallel() || config.moe_routed_expert_plan)
                 throw std::invalid_argument("Local MoE pipeline stages cannot inherit a cross-rank or model-wide expert authority");
@@ -624,7 +627,7 @@ namespace llaminar2
         }
         const auto authority = normalizeMoEExpertOverlayAuthorityPlan({
             .requested_plan = config.moe_routed_expert_plan,
-            .model_has_routed_experts = model.memoryProfile().expert_count > 0,
+            .model_has_routed_experts = overlay_routed_model,
             .world_rank = rank,
             .local_tp_participants = rank_plan.local_tp_devices,
             .local_tp_weights = rank_plan.local_tp_weights,
