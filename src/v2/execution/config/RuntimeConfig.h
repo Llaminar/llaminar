@@ -31,6 +31,7 @@
 #include "MTPDepthPolicyScope.h"
 #include "../mtp/MTPConditionForwardPurpose.h"
 #include "../mtp/MTPVerifierGraphFamily.h"
+#include "../moe/DeviceMoERebalanceDefaults.h"
 #include "kernels/common/LMHeadShadowScreenContract.h"
 #include <algorithm>
 #include <bit>
@@ -2006,13 +2007,16 @@ namespace llaminar2
      */
     struct MoERebalanceRuntimeConfig
     {
-        MoERebalanceRuntimeConfig();
         MoERebalanceRuntimeMode mode = MoERebalanceRuntimeMode::Dynamic;
-        int window_size = 0;
-        int max_window_size = 0;
+        int window_size = static_cast<int>(
+            moe_rebalance_policy::kDefaultMaintenanceWindowTokens);
+        int max_window_size = static_cast<int>(
+            moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens);
         float window_growth_factor = 1.5f;
-        uint64_t migration_payoff_horizon_tokens = 0;
-        uint32_t migration_transfer_slots = 0;
+        uint64_t migration_payoff_horizon_tokens =
+            moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens;
+        uint32_t migration_transfer_slots =
+            moe_rebalance_policy::kDefaultMigrationTransferSlots;
         std::optional<uint32_t> migration_execution_streams;
         std::optional<uint32_t> migration_cycles_per_wave;
 
@@ -2025,14 +2029,26 @@ namespace llaminar2
 
         /** @return Exact setup-time GPU stream-pool width for migration. */
         [[nodiscard]] uint32_t
-        resolvedMigrationExecutionStreams() const noexcept;
-        uint32_t dynamic_imbalance_threshold_per_mille = 0;
-        uint32_t dynamic_min_improvement_per_mille = 0;
-        uint32_t dynamic_max_swaps_per_layer = 0;
-        uint32_t dynamic_max_plan_entries_per_wave = 0;
-        uint64_t dynamic_min_window_activations = 0;
+        resolvedMigrationExecutionStreams() const noexcept
+        {
+            return migration_execution_streams.value_or(
+                std::min(
+                    migration_transfer_slots,
+                    moe_rebalance_policy::kDefaultMigrationExecutionStreams));
+        }
+        uint32_t dynamic_imbalance_threshold_per_mille =
+            moe_rebalance_policy::kDefaultDynamicImbalanceThresholdPerMille;
+        uint32_t dynamic_min_improvement_per_mille =
+            moe_rebalance_policy::kDefaultDynamicMinImprovementPerMille;
+        uint32_t dynamic_max_swaps_per_layer =
+            moe_rebalance_policy::kDefaultDynamicMaxSwapsPerLayer;
+        uint32_t dynamic_max_plan_entries_per_wave =
+            moe_rebalance_policy::kDefaultDynamicMaxPlanEntriesPerWave;
+        uint64_t dynamic_min_window_activations =
+            moe_rebalance_policy::kDefaultDynamicMinWindowActivations;
         uint32_t device_min_load_spread_improvement = 0;
-        uint32_t device_min_load_spread_improvement_divisor = 0;
+        uint32_t device_min_load_spread_improvement_divisor =
+            moe_rebalance_policy::kDefaultDeviceMinLoadSpreadImprovementDivisor;
         uint32_t device_min_wave_spread_improvement_per_payload_slot = 256;
         uint32_t device_min_foreign_rows_per_critical_path_payload_slot = 0;
         uint32_t device_min_router_spread_improvement_per_payload_slot = 128;

@@ -8,7 +8,6 @@
  */
 
 #include "execution/config/RuntimeConfig.h"
-#include "execution/moe/DeviceMoERebalancePolicyShared.h"
 #include "utils/CPUFeatures.h"
 #include "utils/DebugEnv.h"
 #include "utils/Logger.h"
@@ -54,38 +53,6 @@ namespace llaminar2
         std::ostringstream oss;
         oss << percent << "%";
         return oss.str();
-    }
-
-    MoERebalanceRuntimeConfig::MoERebalanceRuntimeConfig()
-        : window_size(static_cast<int>(
-              moe_rebalance_policy::kDefaultMaintenanceWindowTokens)),
-          max_window_size(static_cast<int>(
-              moe_rebalance_policy::kDefaultMaintenanceMaxWindowTokens)),
-          migration_payoff_horizon_tokens(
-              moe_rebalance_policy::kDefaultMigrationPayoffHorizonTokens),
-          migration_transfer_slots(
-              moe_rebalance_policy::kDefaultMigrationTransferSlots),
-          dynamic_imbalance_threshold_per_mille(
-              moe_rebalance_policy::kDefaultDynamicImbalanceThresholdPerMille),
-          dynamic_min_improvement_per_mille(
-              moe_rebalance_policy::kDefaultDynamicMinImprovementPerMille),
-          dynamic_max_swaps_per_layer(
-              moe_rebalance_policy::kDefaultDynamicMaxSwapsPerLayer),
-          dynamic_max_plan_entries_per_wave(
-              moe_rebalance_policy::kDefaultDynamicMaxPlanEntriesPerWave),
-          dynamic_min_window_activations(
-              moe_rebalance_policy::kDefaultDynamicMinWindowActivations),
-          device_min_load_spread_improvement_divisor(
-              moe_rebalance_policy::kDefaultDeviceMinLoadSpreadImprovementDivisor)
-    {
-    }
-
-    uint32_t MoERebalanceRuntimeConfig::resolvedMigrationExecutionStreams() const noexcept
-    {
-        return migration_execution_streams.value_or(
-            std::min(
-                migration_transfer_slots,
-                moe_rebalance_policy::kDefaultMigrationExecutionStreams));
     }
 
     RuntimeConfig RuntimeConfig::fromOrchestrationConfig(

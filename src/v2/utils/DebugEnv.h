@@ -14,6 +14,7 @@
 #include "config/MoERouterArithmeticPolicy.h"
 #include "kernels/common/QuantizedActivationOperandPrecision.h"
 #include "kernels/qwen4exp/QwenSparseAttentionArithmetic.h"
+#include "execution/moe/DeviceMoERebalanceDefaults.h"
 #include "collective/AllreducePrecisionPolicy.h"
 #include "models/qwen4exp/Qwen4ExpSequenceParallelHCPolicy.h"
 
@@ -1476,7 +1477,6 @@ namespace llaminar2
         /// MoE expert rebalancing configuration
         struct MoERebalanceConfig
         {
-            MoERebalanceConfig();
             /// Rebalance mode: "off", "observe", "dynamic" (from LLAMINAR_MOE_REBALANCE)
             std::string mode = "dynamic";
             /// Histogram window size in decode tokens (from LLAMINAR_MOE_REBALANCE_WINDOW)
@@ -1488,21 +1488,26 @@ namespace llaminar2
             /// Shared Dynamic policy imbalance trigger, in permille max_load/min_load.
             /// 1300 means the overloaded participant must be at least 1.3x the underloaded
             /// participant. (env: LLAMINAR_MOE_DYNAMIC_IMBALANCE_THRESHOLD_PERMILLE)
-            int dynamic_imbalance_threshold_per_mille = 0;
+            int dynamic_imbalance_threshold_per_mille =
+                static_cast<int>(moe_rebalance_policy::kDefaultDynamicImbalanceThresholdPerMille);
             /// Shared Dynamic policy minimum ratio improvement for an ownership swap.
             /// 50 means the projected ratio must improve by at least 5%.
             /// (env: LLAMINAR_MOE_DYNAMIC_MIN_IMPROVEMENT_PERMILLE)
-            int dynamic_min_improvement_per_mille = 0;
+            int dynamic_min_improvement_per_mille =
+                static_cast<int>(moe_rebalance_policy::kDefaultDynamicMinImprovementPerMille);
             /// Shared Dynamic policy paired ownership swaps per layer.
             /// One accepted swap emits two expert movements.
             /// (env: LLAMINAR_MOE_DYNAMIC_MAX_SWAPS_PER_LAYER)
-            int dynamic_max_swaps_per_layer = 0;
+            int dynamic_max_swaps_per_layer =
+                static_cast<int>(moe_rebalance_policy::kDefaultDynamicMaxSwapsPerLayer);
             /// Shared Dynamic policy command entries per wave/cycle.
             /// (env: LLAMINAR_MOE_DYNAMIC_MAX_PLAN_ENTRIES_PER_WAVE)
-            int dynamic_max_plan_entries_per_wave = 0;
+            int dynamic_max_plan_entries_per_wave =
+                static_cast<int>(moe_rebalance_policy::kDefaultDynamicMaxPlanEntriesPerWave);
             /// Minimum routed activations in a window before Dynamic considers movement.
             /// (env: LLAMINAR_MOE_DYNAMIC_MIN_WINDOW_ACTIVATIONS)
-            uint64_t dynamic_min_window_activations = 0;
+            uint64_t dynamic_min_window_activations =
+                moe_rebalance_policy::kDefaultDynamicMinWindowActivations;
             /// Max experts to replicate per socket (0 = auto: 2×top_k) (from LLAMINAR_MOE_REBALANCE_REPLICAS)
             int max_replicas = 0;
             /// Routed experts per layer to cache on GPU in mixed CPU/GPU MoE domains.
@@ -1604,7 +1609,8 @@ namespace llaminar2
             /// Additional relative spread-improvement floor:
             /// required >= current_total / divisor. Set to 0 to disable.
             /// (env: LLAMINAR_MOE_DEVICE_REBALANCE_MIN_LOAD_SPREAD_IMPROVEMENT_DIVISOR)
-            int device_rebalance_min_load_spread_improvement_divisor = 0;
+            int device_rebalance_min_load_spread_improvement_divisor =
+                static_cast<int>(moe_rebalance_policy::kDefaultDeviceMinLoadSpreadImprovementDivisor);
             /// Optional wave-level transfer value gate. When nonzero, a
             /// transfer-backed maintenance wave must have at least this much
             /// accepted load-spread improvement per requested compact payload
