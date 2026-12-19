@@ -858,8 +858,7 @@ namespace llaminar2::rocm::nemochonk
                                 }
                                 const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc_cur);
                                 std::uint32_t w0, w1, w2, w3;
-                                fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.x, w0, w1);
-                                fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.y, w2, w3);
+                                fast_gemm_detail::fastMXFP4DecodeLo16B(raw_cur, w0, w1, w2, w3);
                                 int32_t dot_lo[RT_REG];
 #pragma unroll
                                 for (int r = 0; r < RT_REG; ++r)
@@ -876,8 +875,7 @@ namespace llaminar2::rocm::nemochonk
                                     }
                                     dot_lo[r] = d;
                                 }
-                                fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.z, w0, w1);
-                                fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.w, w2, w3);
+                                fast_gemm_detail::fastMXFP4DecodeHi16B(raw_cur, w0, w1, w2, w3);
 #pragma unroll
                                 for (int r = 0; r < RT_REG; ++r)
                                 {
@@ -1251,8 +1249,7 @@ namespace llaminar2::rocm::nemochonk
                                 }
                                 const float w_scale = ::llaminar2::native_quantised_scale::e8m0Scale(sc_cur);
                                 std::uint32_t w0, w1, w2, w3;
-                                fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.x, w0, w1);
-                                fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.y, w2, w3);
+                                fast_gemm_detail::fastMXFP4DecodeLo16B(raw_cur, w0, w1, w2, w3);
                                 int32_t dot_lo[RT_REG];
 #pragma unroll
                                 for (int r = 0; r < RT_REG; ++r)
@@ -1269,8 +1266,7 @@ namespace llaminar2::rocm::nemochonk
                                     }
                                     dot_lo[r] = d;
                                 }
-                                fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.z, w0, w1);
-                                fast_gemm_detail::fastMXFP4DecodeWord(raw_cur.w, w2, w3);
+                                fast_gemm_detail::fastMXFP4DecodeHi16B(raw_cur, w0, w1, w2, w3);
 #pragma unroll
                                 for (int r = 0; r < RT_REG; ++r)
                                 {

@@ -1030,6 +1030,9 @@ namespace llaminar2::nemochonk::test
         }
 
         // Construct genuine NativeQuantised MXFP4 (cb=25): 16B packed E2M1 nibbles + 1-byte E8M0 scale per block.
+        // Note: GGML block_mxfp4 stores elements 0..15 in the low nibbles of bytes 0..15 and elements 16..31 in the
+        // high nibbles of bytes 0..15 (non-interleaved). Use asymmetric lo/hi nibbles and realistic E8M0 scales
+        // (2^-5 .. 2^-3, e = 122..124) so any nibble-ordering or scale-width bug produces a large (> 0.5) error.
         QuantisedMatrixHost makeRandomMXFP4(int N, int K, std::mt19937 &rng)
         {
             QuantisedMatrixHost m{};
@@ -1040,14 +1043,18 @@ namespace llaminar2::nemochonk::test
             const std::size_t total_blocks = nb * static_cast<std::size_t>(N);
             m.payload.resize(total_blocks * 16u);
             m.scales_bytes.resize(total_blocks);
-            std::uniform_int_distribution<int> byte_dist(0, 255);
-            // Non-uniform E8M0 exponents (2^-11 .. 2^-7 -> e = 117..121) catch any uint16_t vs uint8_t scale bug immediately!
-            std::uniform_int_distribution<int> exp_dist(117, 121);
+            std::uniform_int_distribution<int> lo_dist(0, 7);   // positive E2M1 codes for elements 0..15
+            std::uniform_int_distribution<int> hi_dist(8, 15);  // negative E2M1 codes for elements 16..31
+            std::uniform_int_distribution<int> exp_dist(122, 124);
             for (std::size_t lin = 0; lin < total_blocks; ++lin)
             {
                 m.scales_bytes[lin] = static_cast<std::uint8_t>(exp_dist(rng));
                 for (int i = 0; i < 16; ++i)
-                    m.payload[lin * 16u + i] = static_cast<std::uint8_t>(byte_dist(rng));
+                {
+                    const std::uint8_t lo = static_cast<std::uint8_t>(lo_dist(rng));
+                    const std::uint8_t hi = static_cast<std::uint8_t>(hi_dist(rng));
+                    m.payload[lin * 16u + i] = static_cast<std::uint8_t>(lo | (hi << 4));
+                }
             }
             return m;
         }
@@ -1192,9 +1199,22 @@ namespace llaminar2::nemochonk::test
 #endif
         stream.sync();
         auto gpu_ar = d_ar.download<float>(M * (H + D));
-        // Q8_1 dynamic activation quantisation vs FP32 CPU reference stays tight (< 3e-2),
-        // while any E8M0 vs FP16 scale misread blows up by orders of magnitude!
-        EXPECT_LT(maxAbsDiff(cpu_ar, gpu_ar), 3e-2f);
+        // Prove routed MXFP4 latent slice [H .. H+D) has substantial signal AND tight parity
+        // (catches E8M0 scale misreads and interleaved-vs-split MXFP4 nibble-ordering bugs!).
+        float routed_max_abs = 0.0f;
+        float routed_max_diff = 0.0f;
+        for (int r = 0; r < M; ++r)
+        {
+            for (int c = H; c < H + D; ++c)
+            {
+                const std::size_t idx = static_cast<std::size_t>(r) * (H + D) + static_cast<std::size_t>(c);
+                routed_max_abs = std::max(routed_max_abs, std::fabs(cpu_ar[idx]));
+                routed_max_diff = std::max(routed_max_diff, std::fabs(cpu_ar[idx] - gpu_ar[idx]));
+            }
+        }
+        EXPECT_GT(routed_max_abs, 0.2f);
+        EXPECT_LT(routed_max_diff, std::max(3e-2f, 0.02f * routed_max_abs));
+        EXPECT_LT(maxAbsDiff(cpu_ar, gpu_ar), std::max(3e-2f, 0.02f * routed_max_abs));
 
         // Serial M=1 x4 -> strict 0-ULP bitwise equivalence on Q8_0 + MXFP4 Fast path!
         d_streams.upload(streams);
@@ -1364,7 +1384,23 @@ namespace llaminar2::nemochonk::test
 #endif
         stream.sync();
         auto gpu_ar1 = d_ar.download<float>(M * (H + D));
-        EXPECT_LT(maxAbsDiff(cpu_ar, gpu_ar1), 5e-2f);
+        // Verify BOTH heavy (cnt >= 9) and light (1 <= cnt < 9) routed MXFP4 experts produce
+        // substantial non-trivial latent output matching CPU FP32 reference (catches split-vs-interleaved
+        // MXFP4 nibble-order regressions in both heavy GEMM and light GEMV paths!).
+        float routed_max_abs = 0.0f;
+        float routed_max_diff = 0.0f;
+        for (int r = 0; r < M; ++r)
+        {
+            for (int c = H; c < H + D; ++c)
+            {
+                const std::size_t idx = static_cast<std::size_t>(r) * (H + D) + static_cast<std::size_t>(c);
+                routed_max_abs = std::max(routed_max_abs, std::fabs(cpu_ar[idx]));
+                routed_max_diff = std::max(routed_max_diff, std::fabs(cpu_ar[idx] - gpu_ar1[idx]));
+            }
+        }
+        EXPECT_GT(routed_max_abs, 0.2f);
+        EXPECT_LT(routed_max_diff, std::max(5e-2f, 0.02f * routed_max_abs));
+        EXPECT_LT(maxAbsDiff(cpu_ar, gpu_ar1), std::max(5e-2f, 0.02f * routed_max_abs));
 
         // Repeat replay with NaN-poisoned scratch must be 0-ULP bitwise identical!
         d_streams.upload(streams);
@@ -1570,6 +1606,8 @@ namespace llaminar2::nemochonk::test
     TEST(NemoChonkMegakernelReplay, GDP_Decode_SSMAlphaBeta_M1vsM4_0ULP_Parity)
     {
 #if defined(HAVE_CUDA) || defined(HAVE_ROCM)
+        if (!hasGpuDevice())
+            GTEST_SKIP() << "No GPU device available";
         constexpr int M = 4;
         constexpr int H = 256;
         constexpr int hl = 6;

@@ -2453,10 +2453,24 @@ namespace llaminar2
             device);
 
         bool terminal_layer_trimmed = false;
+        TensorBase *lm_head_input = buffers_.layer_buffers.normalized;
+        std::string lm_head_dependency;
         if (auto custom_trunk_terminal = buildCustomMegakernelTrunkAndFinalNorm(
                 graph, input, embed_output, prev_node, total_tokens, device))
         {
             prev_node = *custom_trunk_terminal;
+            lm_head_dependency = prev_node;
+            lm_head_input = maybeAddLMHeadRowSelect(
+                graph,
+                prev_node,
+                buffers_.layer_buffers.normalized,
+                total_tokens,
+                input.real_seq_len,
+                input.bucket_seq_len,
+                device,
+                lm_head_dependency,
+                input.sequence_lengths_device,
+                input.seq_len);
         }
         else
         {
@@ -2733,8 +2747,6 @@ namespace llaminar2
 
         // A trimmed terminal layer already reduced its FFN to the one live row.
         // Normalize only that row; every other terminal uses the shared helper.
-        TensorBase *lm_head_input = nullptr;
-        std::string lm_head_dependency;
         if (terminal_layer_trimmed)
         {
             TensorBase *final_norm_input = (config_.isHybridQ16() && buffers_.layer_buffers.residual)

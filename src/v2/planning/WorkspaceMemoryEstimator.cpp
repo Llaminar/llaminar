@@ -3049,6 +3049,37 @@ size_t WorkspaceMemoryEstimator::estimate(
         }
     }
 
+    // Account for TPAllreduceStage's canonical rank-order bank workspace on
+    // NemoChonk multi-GPU TP participants (fused [d_model | d_latent] AllReduce).
+    if (profile.architecture == "nemochonk" && geometry.device.is_gpu() &&
+        geometry.total_shards > 1)
+    {
+        size_t latent_width = 0u;
+        for (const auto& tensor : profile.tensors)
+        {
+            if (tensor.name.ends_with(".ffn_latent_down.weight") &&
+                tensor.K > 0 && tensor.elements >= tensor.K)
+            {
+                latent_width = std::max(latent_width, tensor.elements / tensor.K);
+            }
+        }
+        const size_t fused_width = checkedAdd(
+            static_cast<size_t>(std::max(1, profile.d_model)),
+            latent_width,
+            "NemoChonk fused AllReduce row width");
+        const size_t decode_rows = static_cast<size_t>(
+            std::max({1, geometry.batch_size, geometry.mtp_target_query_rows}));
+        const size_t raw_rank_bytes = checkedMultiply(
+            checkedMultiply(static_cast<size_t>(geometry.total_shards), decode_rows,
+                            "NemoChonk TP canonical rank rows"),
+            checkedMultiply(fused_width, sizeof(float),
+                            "NemoChonk TP canonical rank row bytes"),
+            "NemoChonk TP canonical rank-order AllReduce bytes");
+        const size_t canonical_rank_bytes = (raw_rank_bytes + 255u) & ~size_t{255u};
+        bytes = checkedAdd(
+            bytes, canonical_rank_bytes, "NemoChonk TP canonical rank-order AllReduce workspace");
+    }
+
     // Terminal storage follows authored ordinary output demand and the existing
     // retained verifier union. Resident rows bound demand; they never imply it.
     // This named scratch is disjoint from the projection's live output bank.

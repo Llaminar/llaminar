@@ -211,6 +211,26 @@ namespace llaminar2::rocm::nemochonk
                 w[g + 4] = static_cast<std::int32_t>(hi);
             }
         }
+
+        __device__ __forceinline__ void fastMXFP4DecodeLo16B(
+            uint4 raw, std::uint32_t &w0, std::uint32_t &w1, std::uint32_t &w2, std::uint32_t &w3) noexcept
+        {
+            std::uint32_t dummy = 0u;
+            fastMXFP4DecodeWord(raw.x, w0, dummy);
+            fastMXFP4DecodeWord(raw.y, w1, dummy);
+            fastMXFP4DecodeWord(raw.z, w2, dummy);
+            fastMXFP4DecodeWord(raw.w, w3, dummy);
+        }
+
+        __device__ __forceinline__ void fastMXFP4DecodeHi16B(
+            uint4 raw, std::uint32_t &w0, std::uint32_t &w1, std::uint32_t &w2, std::uint32_t &w3) noexcept
+        {
+            std::uint32_t dummy = 0u;
+            fastMXFP4DecodeWord(raw.x, dummy, w0);
+            fastMXFP4DecodeWord(raw.y, dummy, w1);
+            fastMXFP4DecodeWord(raw.z, dummy, w2);
+            fastMXFP4DecodeWord(raw.w, dummy, w3);
+        }
     } // namespace fast_gemm_detail
 
     /**
@@ -991,19 +1011,11 @@ namespace llaminar2::rocm::nemochonk
                     const int kg = bp_st * 8;
                     if constexpr (kIsMXFP4)
                     {
-                        std::uint32_t lo, hi;
-                        fastMXFP4DecodeWord(v0.x, lo, hi);
-                        sB32[buf][kg + 0][idx64] = static_cast<int32_t>(lo);
-                        sB32[buf][kg + 1][idx64] = static_cast<int32_t>(hi);
-                        fastMXFP4DecodeWord(v0.y, lo, hi);
-                        sB32[buf][kg + 2][idx64] = static_cast<int32_t>(lo);
-                        sB32[buf][kg + 3][idx64] = static_cast<int32_t>(hi);
-                        fastMXFP4DecodeWord(v0.z, lo, hi);
-                        sB32[buf][kg + 4][idx64] = static_cast<int32_t>(lo);
-                        sB32[buf][kg + 5][idx64] = static_cast<int32_t>(hi);
-                        fastMXFP4DecodeWord(v0.w, lo, hi);
-                        sB32[buf][kg + 6][idx64] = static_cast<int32_t>(lo);
-                        sB32[buf][kg + 7][idx64] = static_cast<int32_t>(hi);
+                        int32_t w8[8];
+                        fastMXFP4Decode16B(v0, w8);
+#pragma unroll
+                        for (int g = 0; g < 8; ++g)
+                            sB32[buf][kg + g][idx64] = w8[g];
                         sBsF[buf][bp_st][idx64] = ::llaminar2::native_quantised_scale::e8m0Scale(
                             static_cast<std::uint8_t>(sc));
                     }
