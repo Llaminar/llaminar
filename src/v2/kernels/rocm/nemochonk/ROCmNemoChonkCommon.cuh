@@ -350,6 +350,16 @@ namespace llaminar2::rocm::nemochonk
         }
     }
 
+    __device__ __forceinline__ int32_t xor1Int32(int32_t v) noexcept
+    {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+        // 1-cycle VALU DPP quad_perm:[1,0,3,2] (lane ^ 1) — zero ds_bpermute / lgkmcnt stall!
+        return __builtin_amdgcn_mov_dpp(v, 0xb1, 0xf, 0xf, true);
+#else
+        return __shfl_xor(v, 1, 64);
+#endif
+    }
+
     /**
      * @brief Zero-hole, ZERO-__syncthreads(), ZERO-LDS 1-wave64 Q8_0 decode GEMV!
      *
@@ -357,8 +367,11 @@ namespace llaminar2::rocm::nemochonk
      *   - `nb < 48` (e.g., latent_up 3072x24, wo_gdp 3072x12): `1w_8c4k` (8 cols x 4 K-split -> 397 GB/s)
      *   - `N <= 1024` (shared_up/down 1024x96, latent_down 768x96): `1w_2c16k` (2 cols x 16 K-split -> 354 GB/s)
      *   - `N > 1024 && nb >= 48` (Dense 3072x96, wo_mqa 3072x64): `1w_4c8k` (4 cols x 8 K-split -> 599 GB/s!)
+     *
+     * For M > 1 (MTP grouped verifier), batches RT=4 rows per weight read in registers (4x less HBM2 traffic)
+     * with identical per-row K-split & shuffle order -> strict 0-ULP serial==MTP equivalence.
      */
-    template <bool ACCUMULATE>
+    template <bool ACCUMULATE, bool INCLUDE_M1 = true>
     __device__ __forceinline__ void cooperativeMatmulQ8_0ZeroHole(
         const uint8_t *__restrict__ payload,
         const void *__restrict__ scales,
@@ -369,12 +382,14 @@ namespace llaminar2::rocm::nemochonk
         int N,
         int nb,
         int y_stride,
-        float alpha)
+        float alpha,
+        int wave_id_override = -1,
+        int total_waves_override = 0)
     {
         const int tid = static_cast<int>(threadIdx.x);
         const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
-        const int wave_id = gtid >> 6;
-        const int total_waves = (static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 6;
+        const int wave_id = (wave_id_override >= 0) ? wave_id_override : (gtid >> 6);
+        const int total_waves = (total_waves_override > 0) ? total_waves_override : ((static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 6);
         const int lane = tid & 63;
 
         // Choose optimal 1-wave64 (cols_shift, k_split) shape for the exact matrix geometry:
@@ -386,7 +401,6 @@ namespace llaminar2::rocm::nemochonk
         const int c = in_q >> 1;
         const int h = in_q & 1;
         const int n_col_tiles = (N + (1 << col_shift) - 1) >> col_shift;
-        const int total_tiles = M * n_col_tiles;
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
         const auto r_pay = fast_gemm_detail::makeNtBufRsrc(payload);
@@ -395,15 +409,93 @@ namespace llaminar2::rocm::nemochonk
         const auto *sc16 = static_cast<const std::uint16_t *>(scales);
         const std::uint32_t uN = static_cast<std::uint32_t>(N);
 
+        if constexpr (INCLUDE_M1)
+        if (M == 1)
+        {
+            for (int ct = wave_id; ct < n_col_tiles; ct += total_waves)
+            {
+                const int col = (ct << col_shift) + c;
+                float acc = 0.0f;
+                if (col < N && q < nb)
+                {
+                    const std::uint32_t init_lin = static_cast<std::uint32_t>(q) * uN + static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                    uint4 w4_cur = fast_gemm_detail::loadBufNt4(r_pay, init_lin * 32u + static_cast<std::uint32_t>(h) * 16u);
+                    std::uint16_t sc_cur = (h == 0) ? fast_gemm_detail::loadBufNt16(r_sc, init_lin * 2u) : std::uint16_t{0};
+#else
+                    uint4 w4_cur = pu::loadMaybeNTU4<true>(payload + static_cast<size_t>(init_lin) * 32u + static_cast<size_t>(h) * 16u);
+                    std::uint16_t sc_cur = (h == 0) ? sc16[init_lin] : std::uint16_t{0};
+#endif
+                    for (int kb = q; kb < nb; kb += k_split)
+                    {
+                        // Issue L1-resident activation loads BEFORE next-iter HBM2 NT prefetch so vmcnt stays non-zero!
+                        const uint4 a4 = fast_gemm_detail::loadSAddrU4(
+                            q8_codes, static_cast<std::uint32_t>(kb) * 32u + static_cast<std::uint32_t>(h) * 16u);
+                        const float a_sc = (h == 0) ? q8_scales[kb] : 0.0f;
+                        const int kb_nxt = kb + k_split;
+                        uint4 w4_nxt{};
+                        std::uint16_t sc_nxt = 0u;
+                        if (kb_nxt < nb)
+                        {
+                            const std::uint32_t nxt_lin = static_cast<std::uint32_t>(kb_nxt) * uN + static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            w4_nxt = fast_gemm_detail::loadBufNt4(r_pay, nxt_lin * 32u + static_cast<std::uint32_t>(h) * 16u);
+                            if (h == 0)
+                                sc_nxt = fast_gemm_detail::loadBufNt16(r_sc, nxt_lin * 2u);
+#else
+                            w4_nxt = pu::loadMaybeNTU4<true>(payload + static_cast<size_t>(nxt_lin) * 32u + static_cast<size_t>(h) * 16u);
+                            if (h == 0)
+                                sc_nxt = sc16[nxt_lin];
+#endif
+                        }
+                        int32_t dot = 0;
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.x), static_cast<int32_t>(a4.x), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.y), static_cast<int32_t>(a4.y), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.z), static_cast<int32_t>(a4.z), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.w), static_cast<int32_t>(a4.w), dot);
+                        dot += xor1Int32(dot);
+                        if (h == 0)
+                        {
+                            const float w_scale = __half2float(__ushort_as_half(sc_cur));
+                            const float contrib = ::llaminar2::device_fp32_contract::multiply(
+                                ::llaminar2::device_fp32_contract::multiply(w_scale, a_sc),
+                                static_cast<float>(dot));
+                            acc = ::llaminar2::device_fp32_contract::add(acc, contrib);
+                        }
+                        w4_cur = w4_nxt;
+                        sc_cur = sc_nxt;
+                    }
+                }
+                acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 32, 64));
+                acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 16, 64));
+                if (mode >= 1)
+                    acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 8, 64));
+                if (mode == 2)
+                    acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 4, 64));
+                if (q == 0 && h == 0 && col < N)
+                {
+                    const float val = acc * alpha;
+                    float &dst = y[col];
+                    dst = ACCUMULATE ? (dst + val) : val;
+                }
+            }
+            return;
+        }
+
+        // RT=4 register-batched multi-row weight reuse (4x less HBM2 traffic for M=4 MTP verifier, 0-ULP identical!)
+        constexpr int RT = 4;
+        const int n_row_tiles = (M + RT - 1) >> 2;
+        const int total_tiles = n_row_tiles * n_col_tiles;
         for (int tile = wave_id; tile < total_tiles; tile += total_waves)
         {
-            const int row = tile / n_col_tiles;
-            const int ct = tile - row * n_col_tiles;
+            const int rt = tile / n_col_tiles;
+            const int ct = tile - rt * n_col_tiles;
+            const int row_base = rt << 2;
+            const int row_count = min(RT, M - row_base);
             const int col = (ct << col_shift) + c;
-            float acc = 0.0f;
+            float acc[RT] = {0.0f, 0.0f, 0.0f, 0.0f};
             if (col < N && q < nb)
             {
-                const int row_blk_base = row * nb;
                 const std::uint32_t init_lin = static_cast<std::uint32_t>(q) * uN + static_cast<std::uint32_t>(col);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                 uint4 w4_cur = fast_gemm_detail::loadBufNt4(r_pay, init_lin * 32u + static_cast<std::uint32_t>(h) * 16u);
@@ -412,8 +504,14 @@ namespace llaminar2::rocm::nemochonk
                 uint4 w4_cur = pu::loadMaybeNTU4<true>(payload + static_cast<size_t>(init_lin) * 32u + static_cast<size_t>(h) * 16u);
                 std::uint16_t sc_cur = (h == 0) ? sc16[init_lin] : std::uint16_t{0};
 #endif
+#pragma unroll 1
                 for (int kb = q; kb < nb; kb += k_split)
                 {
+                    // Pre-issue all L1 activation scales BEFORE next-iter NT HBM2 prefetch!
+                    float a_sc[RT];
+#pragma unroll
+                    for (int r = 0; r < RT; ++r)
+                        a_sc[r] = (h == 0 && r < row_count) ? q8_scales[(row_base + r) * nb + kb] : 0.0f;
                     const int kb_nxt = kb + k_split;
                     uint4 w4_nxt{};
                     std::uint16_t sc_nxt = 0u;
@@ -430,38 +528,52 @@ namespace llaminar2::rocm::nemochonk
                             sc_nxt = sc16[nxt_lin];
 #endif
                     }
-                    const int ablk = row_blk_base + kb;
-                    const uint4 a4 = fast_gemm_detail::loadSAddrU4(
-                        q8_codes, static_cast<std::uint32_t>(ablk) * 32u + static_cast<std::uint32_t>(h) * 16u);
-                    int32_t dot = 0;
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.x), static_cast<int32_t>(a4.x), dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.y), static_cast<int32_t>(a4.y), dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.z), static_cast<int32_t>(a4.z), dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.w), static_cast<int32_t>(a4.w), dot);
-                    dot += __shfl_xor(dot, 1, 64);
-                    if (h == 0)
+                    const float w_scale = (h == 0) ? __half2float(__ushort_as_half(sc_cur)) : 0.0f;
+#pragma unroll
+                    for (int r = 0; r < RT; ++r)
                     {
-                        const float w_scale = __half2float(__ushort_as_half(sc_cur));
-                        const float contrib = ::llaminar2::device_fp32_contract::multiply(
-                            ::llaminar2::device_fp32_contract::multiply(w_scale, q8_scales[ablk]),
-                            static_cast<float>(dot));
-                        acc = ::llaminar2::device_fp32_contract::add(acc, contrib);
+                        if (r >= row_count)
+                            break;
+                        const int ablk = (row_base + r) * nb + kb;
+                        const uint4 a4 = fast_gemm_detail::loadSAddrU4(
+                            q8_codes, static_cast<std::uint32_t>(ablk) * 32u + static_cast<std::uint32_t>(h) * 16u);
+                        int32_t dot = 0;
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.x), static_cast<int32_t>(a4.x), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.y), static_cast<int32_t>(a4.y), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.z), static_cast<int32_t>(a4.z), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.w), static_cast<int32_t>(a4.w), dot);
+                        dot += xor1Int32(dot);
+                        if (h == 0)
+                        {
+                            const float contrib = ::llaminar2::device_fp32_contract::multiply(
+                                ::llaminar2::device_fp32_contract::multiply(w_scale, a_sc[r]),
+                                static_cast<float>(dot));
+                            acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
+                        }
                     }
                     w4_cur = w4_nxt;
                     sc_cur = sc_nxt;
                 }
             }
-            acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 32, 64));
-            acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 16, 64));
-            if (mode >= 1)
-                acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 8, 64));
-            if (mode == 2)
-                acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 4, 64));
-            if (q == 0 && h == 0 && col < N)
+#pragma unroll
+            for (int r = 0; r < RT; ++r)
             {
-                const float val = acc * alpha;
-                float &dst = y[static_cast<size_t>(row) * y_stride + col];
-                dst = ACCUMULATE ? (dst + val) : val;
+                if (r < row_count)
+                {
+                    float s = acc[r];
+                    s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 32, 64));
+                    s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 16, 64));
+                    if (mode >= 1)
+                        s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 8, 64));
+                    if (mode == 2)
+                        s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 4, 64));
+                    if (q == 0 && h == 0 && col < N)
+                    {
+                        const float val = s * alpha;
+                        float &dst = y[static_cast<size_t>(row_base + r) * y_stride + col];
+                        dst = ACCUMULATE ? (dst + val) : val;
+                    }
+                }
             }
         }
     }
@@ -627,7 +739,7 @@ namespace llaminar2::rocm::nemochonk
      *         - Decode / MTP Verifier -> Coalesced 8-col x 8-K-split wave64 GEMV (RT=4, hot Q8_0/MXFP4 NT + universal 20-cb, 0-ULP deterministic)
      *         - Floating FP32/FP16/BF16 -> 16-lane sub-wave K-split vectorized float4 GEMV
      */
-    template <bool ACCUMULATE = false, bool ALLOW_PREFILL_GEMM = false, bool FAST_ONLY = false>
+    template <bool ACCUMULATE = false, bool ALLOW_PREFILL_GEMM = false, bool FAST_ONLY = false, bool Q8_ONLY = false>
     __device__ __forceinline__ void cooperativeMatmul(
         ::llaminar2::NativeEmbeddingIQTables iq_tables,
         const float *__restrict__ x_fp32,
@@ -639,12 +751,22 @@ namespace llaminar2::rocm::nemochonk
         int M,
         int y_stride,
         float alpha = 1.0f,
-        void *smem_gemm = nullptr)
+        void *smem_gemm = nullptr,
+        int wave_id_override = -1,
+        int total_waves_override = 0)
     {
         const int N = w.rows;
         const int K = w.cols;
         if (N <= 0 || K <= 0 || M <= 0)
             return;
+
+        if constexpr (Q8_ONLY && !ALLOW_PREFILL_GEMM)
+        {
+            cooperativeMatmulQ8_0ZeroHole<ACCUMULATE>(
+                w.nq.payload, w.nq.scales, q8_codes, q8_scales, y, M, N, static_cast<int>(w.nq.blocks_per_row), y_stride, alpha,
+                wave_id_override, total_waves_override);
+            return;
+        }
 
         const int tid = static_cast<int>(threadIdx.x);
         const int gtid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
@@ -663,62 +785,157 @@ namespace llaminar2::rocm::nemochonk
                 }
             }
             // Wave64-per-row 1-ahead pipelined float4 NT GEMV for FP32 router (N=512 -> 1 wave, 0 __syncthreads!)
+            // For M > 1, batches RT=4 rows per weight read (4x less HBM2 traffic, 0-ULP serial==MTP identical!)
+            // Prefill kernels (ALLOW_PREFILL_GEMM=true) already dispatch FP32 M>=16 to phaseFastFP32Gemm64x64.
+            if constexpr (!ALLOW_PREFILL_GEMM)
             if (w.encoding == MatrixEncoding::FP32 && (K & 3) == 0 && (M * N) >= 128)
             {
                 const int gtid_f = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;
-                const int wave_id = gtid_f >> 6;
-                const int total_waves = (static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 6;
+                const int wave_id = (wave_id_override >= 0) ? wave_id_override : (gtid_f >> 6);
+                const int total_waves = (total_waves_override > 0) ? total_waves_override : ((static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) >> 6);
                 const int lane = tid & 63;
                 const int k4 = K >> 2;
-                const int total = M * N;
-                for (int idx = wave_id; idx < total; idx += total_waves)
+                if constexpr (!ALLOW_PREFILL_GEMM)
+                if (M == 1)
                 {
-                    const int m = idx / N;
-                    const int col = idx - m * N;
-                    const float4 *xm4 = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(m) * K);
+                    const float4 *xm4 = reinterpret_cast<const float4 *>(x_fp32);
+                    for (int col = wave_id; col < N; col += total_waves)
+                    {
+                        const float *wc_base = static_cast<const float *>(w.floating_data) + static_cast<size_t>(col) * K;
+                        float sum = 0.0f;
+                        if (lane < k4)
+                        {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            const auto r_w = fast_gemm_detail::makeNtBufRsrc(wc_base);
+                            uint4 bu_cur = fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(lane) * 16u);
+                            for (int k = lane; k < k4; k += 64)
+                            {
+                                // Load L1-resident activation BEFORE next-iter NT HBM2 prefetch (keeps vmcnt(1) non-blocking!)
+                                const float4 a = xm4[k];
+                                const int kn = k + 64;
+                                uint4 bu_nxt{};
+                                if (kn < k4)
+                                    bu_nxt = fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(kn) * 16u);
+                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, __uint_as_float(bu_cur.x)));
+                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, __uint_as_float(bu_cur.y)));
+                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, __uint_as_float(bu_cur.z)));
+                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, __uint_as_float(bu_cur.w)));
+                                bu_cur = bu_nxt;
+                            }
+#else
+                            for (int k = lane; k < k4; k += 64)
+                            {
+                                const float4 a = xm4[k];
+                                const uint4 bu = pu::loadMaybeNTU4<true>(wc_base + static_cast<size_t>(k) * 4u);
+                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, __uint_as_float(bu.x)));
+                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, __uint_as_float(bu.y)));
+                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, __uint_as_float(bu.z)));
+                                sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, __uint_as_float(bu.w)));
+                            }
+#endif
+                        }
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 32, 64));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 16, 64));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 8, 64));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 4, 64));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 2, 64));
+                        sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 1, 64));
+                        if (lane == 0)
+                        {
+                            const float val = sum * alpha;
+                            float &dst = y[col];
+                            dst = ACCUMULATE ? (dst + val) : val;
+                        }
+                    }
+                    return;
+                }
+                constexpr int RT = 4;
+                const int n_row_tiles = (M + RT - 1) >> 2;
+                const int total_rt = n_row_tiles * N;
+                for (int idx = wave_id; idx < total_rt; idx += total_waves)
+                {
+                    const int rt = idx / N;
+                    const int col = idx - rt * N;
+                    const int row_base = rt << 2;
+                    const int row_count = min(RT, M - row_base);
                     const float *wc_base = static_cast<const float *>(w.floating_data) + static_cast<size_t>(col) * K;
-                    float sum = 0.0f;
+                    float sum[RT] = {0.0f, 0.0f, 0.0f, 0.0f};
                     if (lane < k4)
                     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                         const auto r_w = fast_gemm_detail::makeNtBufRsrc(wc_base);
                         uint4 bu_cur = fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(lane) * 16u);
+#pragma unroll 1
                         for (int k = lane; k < k4; k += 64)
                         {
                             const int kn = k + 64;
+                            const float4 a0 = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base) * K)[k];
                             uint4 bu_nxt{};
                             if (kn < k4)
                                 bu_nxt = fast_gemm_detail::loadBufNt4(r_w, static_cast<std::uint32_t>(kn) * 16u);
-                            const float4 a = xm4[k];
-                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, __uint_as_float(bu_cur.x)));
-                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, __uint_as_float(bu_cur.y)));
-                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, __uint_as_float(bu_cur.z)));
-                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, __uint_as_float(bu_cur.w)));
+                            const float bx = __uint_as_float(bu_cur.x);
+                            const float by = __uint_as_float(bu_cur.y);
+                            const float bz = __uint_as_float(bu_cur.z);
+                            const float bw = __uint_as_float(bu_cur.w);
+                            sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.x, bx));
+                            sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.y, by));
+                            sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.z, bz));
+                            sum[0] = ::llaminar2::device_fp32_contract::add(sum[0], ::llaminar2::device_fp32_contract::multiply(a0.w, bw));
+#pragma unroll
+                            for (int r = 1; r < RT; ++r)
+                            {
+                                if (r >= row_count)
+                                    break;
+                                const float4 ar = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base + r) * K)[k];
+                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.x, bx));
+                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.y, by));
+                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.z, bz));
+                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(ar.w, bw));
+                            }
                             bu_cur = bu_nxt;
                         }
 #else
+#pragma unroll 1
                         for (int k = lane; k < k4; k += 64)
                         {
-                            const float4 a = xm4[k];
                             const uint4 bu = pu::loadMaybeNTU4<true>(wc_base + static_cast<size_t>(k) * 4u);
-                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.x, __uint_as_float(bu.x)));
-                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.y, __uint_as_float(bu.y)));
-                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.z, __uint_as_float(bu.z)));
-                            sum = ::llaminar2::device_fp32_contract::add(sum, ::llaminar2::device_fp32_contract::multiply(a.w, __uint_as_float(bu.w)));
+                            const float bx = __uint_as_float(bu.x);
+                            const float by = __uint_as_float(bu.y);
+                            const float bz = __uint_as_float(bu.z);
+                            const float bw = __uint_as_float(bu.w);
+#pragma unroll
+                            for (int r = 0; r < RT; ++r)
+                            {
+                                if (r >= row_count)
+                                    break;
+                                const float4 a = reinterpret_cast<const float4 *>(x_fp32 + static_cast<size_t>(row_base + r) * K)[k];
+                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.x, bx));
+                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.y, by));
+                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.z, bz));
+                                sum[r] = ::llaminar2::device_fp32_contract::add(sum[r], ::llaminar2::device_fp32_contract::multiply(a.w, bw));
+                            }
                         }
 #endif
                     }
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 32, 64));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 16, 64));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 8, 64));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 4, 64));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 2, 64));
-                    sum = ::llaminar2::device_fp32_contract::add(sum, __shfl_xor(sum, 1, 64));
-                    if (lane == 0)
+#pragma unroll
+                    for (int r = 0; r < RT; ++r)
                     {
-                        const float val = sum * alpha;
-                        float &dst = y[static_cast<size_t>(m) * y_stride + col];
-                        dst = ACCUMULATE ? (dst + val) : val;
+                        if (r < row_count)
+                        {
+                            float s = sum[r];
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 32, 64));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 16, 64));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 8, 64));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 4, 64));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 2, 64));
+                            s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 1, 64));
+                            if (lane == 0)
+                            {
+                                const float val = s * alpha;
+                                float &dst = y[static_cast<size_t>(row_base + r) * y_stride + col];
+                                dst = ACCUMULATE ? (dst + val) : val;
+                            }
+                        }
                     }
                 }
                 return;
@@ -847,7 +1064,7 @@ namespace llaminar2::rocm::nemochonk
             }
             if constexpr (FAST_ONLY)
             {
-                cooperativeMatmulQ8_0ZeroHole<ACCUMULATE>(
+                cooperativeMatmulQ8_0ZeroHole<ACCUMULATE, false>(
                     w.nq.payload, w.nq.scales, q8_codes, q8_scales, y, M, N, static_cast<int>(w.nq.blocks_per_row), y_stride, alpha);
                 return;
             }
@@ -857,18 +1074,26 @@ namespace llaminar2::rocm::nemochonk
         // - Q8_0 (19): 8-col x 2-half x 4-K (256B contiguous/quarter-wave via buffer_load_dwordx4 glc slc)
         // - MXFP4 (25): 16-col x 4-K (256B contiguous/quarter-wave + 6-op v_perm_b32 unpack)
         // - Other 18 codebooks: 4-col x 16-K universal decoder (strict 0-ULP serial equivalence)
+        // Note: PrefillUniversal (ALLOW_PREFILL_GEMM && !FAST_ONLY) already dispatches M>=16 Q8_0/MXFP4 to
+        // phaseFast{Q8_0,MXFP4}Gemm64x64 above; routing rare narrow/alpha!=1 tails to cooperativeMatmulUniversalDecode
+        // keeps PrefillUniversal .text well below 512 KB on gfx1100 with zero decode or prefill hot-path impact.
         const int nb = static_cast<int>(w.nq.blocks_per_row);
-        if (cb == 19u)
+        if constexpr (!ALLOW_PREFILL_GEMM)
         {
-            cooperativeMatmulQ8_0ZeroHole<ACCUMULATE>(
-                w.nq.payload, w.nq.scales, q8_codes, q8_scales, y, M, N, nb, y_stride, alpha);
+            if (cb == 19u)
+            {
+                cooperativeMatmulQ8_0ZeroHole<ACCUMULATE, true>(
+                    w.nq.payload, w.nq.scales, q8_codes, q8_scales, y, M, N, nb, y_stride, alpha);
+                return;
+            }
+            if (cb == kNativeQuantisedMXFP4Codebook)
+            {
+                cooperativeMatmulMXFP4ZeroHole<ACCUMULATE>(
+                    w.nq.payload, w.nq.scales, q8_codes, q8_scales, y, M, N, nb, y_stride, alpha);
+                return;
+            }
         }
-        else if (cb == kNativeQuantisedMXFP4Codebook)
-        {
-            cooperativeMatmulMXFP4ZeroHole<ACCUMULATE>(
-                w.nq.payload, w.nq.scales, q8_codes, q8_scales, y, M, N, nb, y_stride, alpha);
-        }
-        else if constexpr (!FAST_ONLY)
+        if constexpr (!FAST_ONLY)
         {
             cooperativeMatmulUniversalDecode<ACCUMULATE>(
                 iq_tables, w.nq, q8_codes, q8_scales, q8_sums, y, M, N, y_stride, alpha);
@@ -935,12 +1160,104 @@ namespace llaminar2::rocm::nemochonk
         const int c = in_q >> 1;        // 0..3 col
         const int h = in_q & 1;         // 0..1 half
         const int total_col_tiles4 = total_col_tiles8 << 1;
-        const int total_tiles = M * total_col_tiles4;
 
+        if (M == 1)
+        {
+            for (int gct4 = wave_id; gct4 < total_col_tiles4; gct4 += total_waves)
+            {
+                const int gct8 = gct4 >> 1;
+                const int sub = gct4 & 1;
+                int p = 0;
+                int p_start = 0;
+                for (int k = 0; k < num_projs; ++k)
+                {
+                    const int te = s_projs[k].tile_end;
+                    if (gct8 < te)
+                    {
+                        p = k;
+                        break;
+                    }
+                    p_start = te;
+                }
+                const int ct8 = gct8 - p_start;
+                const BatchQ8ProjSlot slot = s_projs[p];
+                const int col = (ct8 << 3) + (sub << 2) + c;
+                float acc = 0.0f;
+                if (col < slot.N && q < slot.nb)
+                {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                    const auto r_pay = fast_gemm_detail::makeNtBufRsrc(slot.payload);
+                    const auto r_sc = fast_gemm_detail::makeNtBufRsrc(slot.scales);
+#endif
+                    const auto *sc16 = static_cast<const std::uint16_t *>(slot.scales);
+                    const std::uint32_t uN = static_cast<std::uint32_t>(slot.N);
+                    const std::uint32_t init_lin = static_cast<std::uint32_t>(q) * uN + static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                    uint4 w4_cur = fast_gemm_detail::loadBufNt4(r_pay, init_lin * 32u + static_cast<std::uint32_t>(h) * 16u);
+                    std::uint16_t sc_cur = (h == 0) ? fast_gemm_detail::loadBufNt16(r_sc, init_lin * 2u) : std::uint16_t{0};
+#else
+                    uint4 w4_cur = pu::loadMaybeNTU4<true>(slot.payload + static_cast<size_t>(init_lin) * 32u + static_cast<size_t>(h) * 16u);
+                    std::uint16_t sc_cur = (h == 0) ? sc16[init_lin] : std::uint16_t{0};
+#endif
+                    for (int kb = q; kb < slot.nb; kb += 8)
+                    {
+                        // Issue L1-resident activation loads BEFORE next-iter NT HBM2 prefetch!
+                        const uint4 a4 = fast_gemm_detail::loadSAddrU4(
+                            q8_codes, static_cast<std::uint32_t>(kb) * 32u + static_cast<std::uint32_t>(h) * 16u);
+                        const float a_sc = (h == 0) ? q8_scales[kb] : 0.0f;
+                        const int kb_nxt = kb + 8;
+                        uint4 w4_nxt{};
+                        std::uint16_t sc_nxt = 0u;
+                        if (kb_nxt < slot.nb)
+                        {
+                            const std::uint32_t nxt_lin = static_cast<std::uint32_t>(kb_nxt) * uN + static_cast<std::uint32_t>(col);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
+                            w4_nxt = fast_gemm_detail::loadBufNt4(r_pay, nxt_lin * 32u + static_cast<std::uint32_t>(h) * 16u);
+                            if (h == 0)
+                                sc_nxt = fast_gemm_detail::loadBufNt16(r_sc, nxt_lin * 2u);
+#else
+                            w4_nxt = pu::loadMaybeNTU4<true>(slot.payload + static_cast<size_t>(nxt_lin) * 32u + static_cast<size_t>(h) * 16u);
+                            if (h == 0)
+                                sc_nxt = sc16[nxt_lin];
+#endif
+                        }
+                        int32_t dot = 0;
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.x), static_cast<int32_t>(a4.x), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.y), static_cast<int32_t>(a4.y), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.z), static_cast<int32_t>(a4.z), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.w), static_cast<int32_t>(a4.w), dot);
+                        dot += xor1Int32(dot);
+                        if (h == 0)
+                        {
+                            const float w_scale = __half2float(__ushort_as_half(sc_cur));
+                            const float contrib = ::llaminar2::device_fp32_contract::multiply(
+                                ::llaminar2::device_fp32_contract::multiply(w_scale, a_sc),
+                                static_cast<float>(dot));
+                            acc = ::llaminar2::device_fp32_contract::add(acc, contrib);
+                        }
+                        w4_cur = w4_nxt;
+                        sc_cur = sc_nxt;
+                    }
+                }
+                acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 32, 64));
+                acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 16, 64));
+                acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 8, 64));
+                if (q == 0 && h == 0 && col < slot.N)
+                    slot.y[col] = acc * slot.alpha;
+            }
+            return;
+        }
+
+        // RT=4 register-batched multi-row weight reuse for M > 1 (4x less HBM2 traffic, 0-ULP serial==MTP identical!)
+        constexpr int RT = 4;
+        const int n_row_tiles = (M + RT - 1) >> 2;
+        const int total_tiles = n_row_tiles * total_col_tiles4;
         for (int tile = wave_id; tile < total_tiles; tile += total_waves)
         {
-            const int row = tile / total_col_tiles4;
-            const int gct4 = tile - row * total_col_tiles4;
+            const int rt = tile / total_col_tiles4;
+            const int gct4 = tile - rt * total_col_tiles4;
+            const int row_base = rt << 2;
+            const int row_count = min(RT, M - row_base);
             const int gct8 = gct4 >> 1;
             const int sub = gct4 & 1;
             int p = 0;
@@ -958,7 +1275,7 @@ namespace llaminar2::rocm::nemochonk
             const int ct8 = gct8 - p_start;
             const BatchQ8ProjSlot slot = s_projs[p];
             const int col = (ct8 << 3) + (sub << 2) + c;
-            float acc = 0.0f;
+            float acc[RT] = {0.0f, 0.0f, 0.0f, 0.0f};
             if (col < slot.N && q < slot.nb)
             {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
@@ -967,7 +1284,6 @@ namespace llaminar2::rocm::nemochonk
 #endif
                 const auto *sc16 = static_cast<const std::uint16_t *>(slot.scales);
                 const std::uint32_t uN = static_cast<std::uint32_t>(slot.N);
-                const int row_blk_base = row * slot.nb;
                 const std::uint32_t init_lin = static_cast<std::uint32_t>(q) * uN + static_cast<std::uint32_t>(col);
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX9__)
                 uint4 w4_cur = fast_gemm_detail::loadBufNt4(r_pay, init_lin * 32u + static_cast<std::uint32_t>(h) * 16u);
@@ -976,8 +1292,13 @@ namespace llaminar2::rocm::nemochonk
                 uint4 w4_cur = pu::loadMaybeNTU4<true>(slot.payload + static_cast<size_t>(init_lin) * 32u + static_cast<size_t>(h) * 16u);
                 std::uint16_t sc_cur = (h == 0) ? sc16[init_lin] : std::uint16_t{0};
 #endif
+#pragma unroll 1
                 for (int kb = q; kb < slot.nb; kb += 8)
                 {
+                    float a_sc[RT];
+#pragma unroll
+                    for (int r = 0; r < RT; ++r)
+                        a_sc[r] = (h == 0 && r < row_count) ? q8_scales[(row_base + r) * slot.nb + kb] : 0.0f;
                     const int kb_nxt = kb + 8;
                     uint4 w4_nxt{};
                     std::uint16_t sc_nxt = 0u;
@@ -994,32 +1315,46 @@ namespace llaminar2::rocm::nemochonk
                             sc_nxt = sc16[nxt_lin];
 #endif
                     }
-                    const int ablk = row_blk_base + kb;
-                    const uint4 a4 = fast_gemm_detail::loadSAddrU4(
-                        q8_codes, static_cast<std::uint32_t>(ablk) * 32u + static_cast<std::uint32_t>(h) * 16u);
-                    int32_t dot = 0;
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.x), static_cast<int32_t>(a4.x), dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.y), static_cast<int32_t>(a4.y), dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.z), static_cast<int32_t>(a4.z), dot);
-                    dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.w), static_cast<int32_t>(a4.w), dot);
-                    dot += __shfl_xor(dot, 1, 64);
-                    if (h == 0)
+                    const float w_scale = (h == 0) ? __half2float(__ushort_as_half(sc_cur)) : 0.0f;
+#pragma unroll
+                    for (int r = 0; r < RT; ++r)
                     {
-                        const float w_scale = __half2float(__ushort_as_half(sc_cur));
-                        const float contrib = ::llaminar2::device_fp32_contract::multiply(
-                            ::llaminar2::device_fp32_contract::multiply(w_scale, q8_scales[ablk]),
-                            static_cast<float>(dot));
-                        acc = ::llaminar2::device_fp32_contract::add(acc, contrib);
+                        if (r >= row_count)
+                            break;
+                        const int ablk = (row_base + r) * slot.nb + kb;
+                        const uint4 a4 = fast_gemm_detail::loadSAddrU4(
+                            q8_codes, static_cast<std::uint32_t>(ablk) * 32u + static_cast<std::uint32_t>(h) * 16u);
+                        int32_t dot = 0;
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.x), static_cast<int32_t>(a4.x), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.y), static_cast<int32_t>(a4.y), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.z), static_cast<int32_t>(a4.z), dot);
+                        dot = ::llaminar2::rocm_integer_contract::signedDot4(static_cast<int32_t>(w4_cur.w), static_cast<int32_t>(a4.w), dot);
+                        dot += xor1Int32(dot);
+                        if (h == 0)
+                        {
+                            const float contrib = ::llaminar2::device_fp32_contract::multiply(
+                                ::llaminar2::device_fp32_contract::multiply(w_scale, a_sc[r]),
+                                static_cast<float>(dot));
+                            acc[r] = ::llaminar2::device_fp32_contract::add(acc[r], contrib);
+                        }
                     }
                     w4_cur = w4_nxt;
                     sc_cur = sc_nxt;
                 }
             }
-            acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 32, 64));
-            acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 16, 64));
-            acc = ::llaminar2::device_fp32_contract::add(acc, __shfl_xor(acc, 8, 64));
-            if (q == 0 && h == 0 && col < slot.N)
-                slot.y[static_cast<size_t>(row) * slot.y_stride + col] = acc * slot.alpha;
+#pragma unroll
+            for (int r = 0; r < RT; ++r)
+            {
+                if (r < row_count)
+                {
+                    float s = acc[r];
+                    s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 32, 64));
+                    s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 16, 64));
+                    s = ::llaminar2::device_fp32_contract::add(s, __shfl_xor(s, 8, 64));
+                    if (q == 0 && h == 0 && col < slot.N)
+                        slot.y[static_cast<size_t>(row_base + r) * slot.y_stride + col] = s * slot.alpha;
+                }
+            }
         }
     }
 
@@ -1324,7 +1659,7 @@ namespace llaminar2::rocm::nemochonk
         }
     }
 
-    template <bool ALLOW_PREFILL_GEMM = false, bool FAST_ONLY = false>
+    template <bool ALLOW_PREFILL_GEMM = false, bool FAST_ONLY = false, bool Q8_ONLY = false>
     __device__ __forceinline__ void cooperativePrevEpilogue(
         const ROCmGridSync &grid,
         ::llaminar2::NativeEmbeddingIQTables iq_tables,
@@ -1495,7 +1830,7 @@ namespace llaminar2::rocm::nemochonk
             grid.sync();
         }
 
-        cooperativeMatmul<false, ALLOW_PREFILL_GEMM, FAST_ONLY>(iq_tables, normed_lat, q8_codes, q8_scales, q8_sums, ep.latent_up, ffn_out, M, H, 1.0f, smem_gemm);
+        cooperativeMatmul<false, ALLOW_PREFILL_GEMM, FAST_ONLY, Q8_ONLY>(iq_tables, normed_lat, q8_codes, q8_scales, q8_sums, ep.latent_up, ffn_out, M, H, 1.0f, smem_gemm);
         grid.sync();
 
         if (defer)

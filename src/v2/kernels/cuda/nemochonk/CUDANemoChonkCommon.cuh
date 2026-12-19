@@ -462,7 +462,7 @@ namespace llaminar2::cuda::nemochonk
                         dot = __dp4a(static_cast<int32_t>(w4_cur.y), static_cast<int32_t>(a4.y), dot);
                         dot = __dp4a(static_cast<int32_t>(w4_cur.z), static_cast<int32_t>(a4.z), dot);
                         dot = __dp4a(static_cast<int32_t>(w4_cur.w), static_cast<int32_t>(a4.w), dot);
-                        dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                        dot += __shfl_xor_sync(__activemask(), dot, 1);
                         if (h == 0)
                         {
                             const float w_scale = __half2float(__ushort_as_half(sc_cur));
@@ -964,7 +964,7 @@ namespace llaminar2::cuda::nemochonk
                     dot = __dp4a(static_cast<int32_t>(w4_cur.y), static_cast<int32_t>(a4.y), dot);
                     dot = __dp4a(static_cast<int32_t>(w4_cur.z), static_cast<int32_t>(a4.z), dot);
                     dot = __dp4a(static_cast<int32_t>(w4_cur.w), static_cast<int32_t>(a4.w), dot);
-                    dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                    dot += __shfl_xor_sync(__activemask(), dot, 1);
                     if (h == 0)
                     {
                         const float w_scale = __half2float(__ushort_as_half(sc_cur));
