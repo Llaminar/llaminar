@@ -10,16 +10,15 @@
 #pragma once
 
 #include "../../nemochonk/NemoChonkMegakernelABI.h"
-#include <hip/hip_runtime.h>
 
 namespace llaminar2::rocm::nemochonk
 {
-    void launchNemoChonkGDP(const llaminar2::nemochonk::GDPMegakernelInvocation &inv, hipStream_t stream);
+    void launchNemoChonkGDP(const llaminar2::nemochonk::GDPMegakernelInvocation &inv, void *stream);
     void launchNemoChonkGDPRestoreSnapshotRow(
         float *conv_state, const float *conv_snap, std::size_t conv_elems,
         float *ssm_state, const float *ssm_snap, std::size_t ssm_elems,
-        int host_row, const int *device_row_ptr, int max_rows, hipStream_t stream);
-    void launchNemoChonkMQADSA(const llaminar2::nemochonk::MQADSAMegakernelInvocation &inv, hipStream_t stream);
-    void launchNemoChonkFFNMoE(const llaminar2::nemochonk::FFNMoEMegakernelInvocation &inv, hipStream_t stream);
-    void launchNemoChonkHeadMTP(const llaminar2::nemochonk::HeadMTPMegakernelInvocation &inv, hipStream_t stream);
+        int host_row, const int *device_row_ptr, int max_rows, void *stream);
+    void launchNemoChonkMQADSA(const llaminar2::nemochonk::MQADSAMegakernelInvocation &inv, void *stream);
+    void launchNemoChonkFFNMoE(const llaminar2::nemochonk::FFNMoEMegakernelInvocation &inv, void *stream);
+    void launchNemoChonkHeadMTP(const llaminar2::nemochonk::HeadMTPMegakernelInvocation &inv, void *stream);
 } // namespace llaminar2::rocm::nemochonk

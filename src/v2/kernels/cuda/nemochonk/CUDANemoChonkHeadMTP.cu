@@ -143,8 +143,9 @@ namespace llaminar2::cuda::nemochonk
         initialized_mask |= bit;
     }
 
-    void launchNemoChonkHeadMTP(const HeadMTPMegakernelInvocation &inv, cudaStream_t stream)
+    void launchNemoChonkHeadMTP(const HeadMTPMegakernelInvocation &inv, void *stream_ptr)
     {
+        const cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
         if (!stream)
             throw std::invalid_argument("launchNemoChonkHeadMTP requires an explicit non-null CUDA stream");
         int device = 0;

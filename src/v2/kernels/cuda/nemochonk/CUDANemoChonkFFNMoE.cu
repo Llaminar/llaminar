@@ -1559,8 +1559,9 @@ namespace llaminar2::cuda::nemochonk
         }
     } // namespace
 
-    void launchNemoChonkFFNMoE(const FFNMoEMegakernelInvocation &inv, cudaStream_t stream)
+    void launchNemoChonkFFNMoE(const FFNMoEMegakernelInvocation &inv, void *stream_ptr)
     {
+        const cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
         if (!stream)
             throw std::invalid_argument("launchNemoChonkFFNMoE requires an explicit non-null CUDA stream");
 

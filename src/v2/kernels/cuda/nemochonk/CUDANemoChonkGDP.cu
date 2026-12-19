@@ -916,8 +916,9 @@ namespace llaminar2::cuda::nemochonk
         }
     } // namespace
 
-    void launchNemoChonkGDP(const GDPMegakernelInvocation &inv, cudaStream_t stream)
+    void launchNemoChonkGDP(const GDPMegakernelInvocation &inv, void *stream_ptr)
     {
+        const cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
         if (!stream)
             throw std::invalid_argument("launchNemoChonkGDP requires an explicit non-null CUDA stream");
 
@@ -994,8 +995,9 @@ namespace llaminar2::cuda::nemochonk
     void launchNemoChonkGDPRestoreSnapshotRow(
         float *conv_state, const float *conv_snap, std::size_t conv_elems,
         float *ssm_state, const float *ssm_snap, std::size_t ssm_elems,
-        int host_row, const int *device_row_ptr, int max_rows, cudaStream_t stream)
+        int host_row, const int *device_row_ptr, int max_rows, void *stream_ptr)
     {
+        const cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
         if (!stream)
             throw std::invalid_argument("launchNemoChonkGDPRestoreSnapshotRow requires non-null CUDA stream");
         const std::size_t max_n = conv_elems > ssm_elems ? conv_elems : ssm_elems;

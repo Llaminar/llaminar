@@ -689,8 +689,9 @@ namespace llaminar2::cuda::nemochonk
         }
     } // namespace
 
-    void launchNemoChonkMQADSA(const MQADSAMegakernelInvocation &inv, cudaStream_t stream)
+    void launchNemoChonkMQADSA(const MQADSAMegakernelInvocation &inv, void *stream_ptr)
     {
+        const cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
         if (!stream)
             throw std::invalid_argument("launchNemoChonkMQADSA requires an explicit non-null CUDA stream");
 
