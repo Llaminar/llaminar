@@ -107,6 +107,10 @@
    "candidate": "0:3:0",
    "develop": "0:3:0"
   },
+  "Q2_0": {
+   "candidate": "0:4:0",
+   "develop": "new"
+  },
   "Q2_K": {
    "candidate": "compact",
    "develop": "compact"
@@ -189,6 +193,17 @@
     "MXFP4"
    ]
   },
+  "0:4:0": {
+   "develop": [
+    "0:0:0",
+    "0:1:1",
+    "0:2:0",
+    "0:3:0"
+   ],
+   "formats": [
+    "Q2_0"
+   ]
+  },
   "1:0:0": {
    "develop": [
     "1:0:0"
@@ -256,7 +271,7 @@
    ]
   }
  },
- "note": "Derived mechanically: CPUNativeTileStackFormats.cpp compiled against each tree prints preparedEncodingForSource(source) and source.is_asymmetric per catalogued source format (no rotation); each tree's dispatch() is transcribed as ordered rules over E (encoding), C (codebook), A (asymmetric), bound by the hash of its dispatch() text. A candidate tile key is compared with every develop tile program its formats ran on (strict minimum); a format with no develop tile path adds the zero-K rule.",
+ "note": "Derived mechanically: CPUNativeTileStackFormats.cpp compiled against each tree prints preparedEncodingForSource(source) and source.is_asymmetric per catalogued source format (no rotation); each tree's dispatch() is transcribed as ordered rules over E (encoding), C (codebook), A (asymmetric), bound by the hash of its dispatch() text. A candidate tile key is compared with every develop tile program its formats ran on (strict minimum); a format with no develop tile path adds the zero-K rule; a format (codebook) the develop tree does not catalogue at all is recorded with develop tail \"new\" and is compared with every develop tile program of its prepared encoding (strict minimum), or takes the zero-K rule when develop never tiled that encoding.",
  "probe_sha256": "8df16501e18b03fdc715e3f6cb5f03b2d53b11d288f2b1ef2047cf162c485eb6",
  "trees": {
   "candidate": {
@@ -312,6 +327,11 @@
      "when": "E == 0 and C == 25"
     },
     {
+     "source": "NibbleLUT codebook 26 (Q2_0): Q2_0 map",
+     "tail": "0:4:0",
+     "when": "E == 0 and C == 26"
+    },
+    {
      "source": "CompactMultiScale codebook 7: runCoded<7> (coded tile program; key map = codebook, minimum)",
      "tail": "3:7:1",
      "when": "E == 3 and C == 7"
@@ -327,7 +347,7 @@
      "when": "E == 3"
     }
    ],
-   "dispatch_sha256": "24af5d84fb42adcc758e1db05f3920806318a46fb4c81fc9f20fb4f0f4e40da4",
+   "dispatch_sha256": "a82e21c4df95f1f9ec54fe2497c67b20aec2a875e8eb6821e0d21b6b1d6c7ea7",
    "formats": {
     "IQ1_M": {
      "asymmetric": 1,
@@ -386,6 +406,12 @@
     "MXFP4": {
      "asymmetric": 0,
      "codebook": 25,
+     "encoding": 0,
+     "superblock": 0
+    },
+    "Q2_0": {
+     "asymmetric": 0,
+     "codebook": 26,
      "encoding": 0,
      "superblock": 0
     },
@@ -463,9 +489,9 @@
     }
    },
    "headers": {
-    "src/v2/kernels/cpu/gemm/CPUNativeQuantisedEncoding.h": "aeb07dad407e71c592fc7acaef7a9efa3b26cc40620b003d9bad4c09903a2130",
-    "src/v2/kernels/cpu/gemm/CPUNativeQuantisedPreparedFootprint.h": "3dedbb38fd6a7b1b219ff851093004bde51a08f7f86842fb36914a111ed8e6d2",
-    "src/v2/tensors/NativeQuantisedFormatInfo.h": "24ab4ba864ff917e093bef67f8ec84f32e7eb21e5deae77ab2713c39f8ded0e9"
+    "src/v2/kernels/cpu/gemm/CPUNativeQuantisedEncoding.h": "2ea2dd092c1179a31aa3af1f553ba6a111e0d02999168f05410a7131a008ae54",
+    "src/v2/kernels/cpu/gemm/CPUNativeQuantisedPreparedFootprint.h": "6cc9811d8222064c9c9864955edc60524846448300739c519b9321ad144e6904",
+    "src/v2/tensors/NativeQuantisedFormatInfo.h": "32ad68c31261c11366302898a0ab31d2a3055d4e7499571da44b2ea5b9606982"
    }
   },
   "develop": {

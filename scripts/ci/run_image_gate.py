@@ -28,12 +28,13 @@ import sys
 import uuid
 
 import docker_paths
-from run_pr_tests import PRTestScope
+import platform
+from run_pr_tests import ARM64_REPORT_SCOPE, PRTestScope
 from production_artifacts import CPUISA, digest, image_identity, write_json, validate_preflight_qualification
 from run_production_cross_host_e2e import CPU_ISA_FEATURES
 from run_production_pipeline import (
-    TestRunnerInventory, ImageRole, SHIPPING_ISAS, build, logged_container_command,
-    require_image, run, source_identity,
+    ARM64_PR_ISA, IMAGE_ISAS, TestRunnerInventory, ImageRole, SHIPPING_ISAS, build,
+    logged_container_command, require_image, run, source_identity,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,6 +52,18 @@ class PRGPUCoverage(str, Enum):
         return "unit-and-host" if self is PRGPUCoverage.NONE else "unit-and-hardware-preflight"
 
 
+def pr_test_inventory(isa: str) -> TestRunnerInventory:
+    """The PR test-runner inventory of one ISA: x86 runs model-free, ARM64 its arm64-pr scope."""
+    if isa not in IMAGE_ISAS:
+        raise ValueError(f"unknown image CPU ISA {isa!r}")
+    return TestRunnerInventory.ARM64_PR if isa == ARM64_PR_ISA else TestRunnerInventory.MODEL_FREE
+
+
+def pr_host_report_scope(isa: str) -> str:
+    """The scope a host shard's pr-tests.json declares for one ISA."""
+    return ARM64_REPORT_SCOPE if pr_test_inventory(isa) is TestRunnerInventory.ARM64_PR else PRTestScope.HOST.value
+
+
 def require_host_cpu_isa(isa: str) -> None:
     """Reject incompatible PR test execution before spending time compiling.
 
@@ -59,6 +72,14 @@ def require_host_cpu_isa(isa: str) -> None:
     image; a partial feature set cannot authorize unrestricted test workers.
     Build-only publication deliberately does not require native ISA support.
     """
+    if isa == ARM64_PR_ISA:
+        # AArch64 lists "Features" per CPU; NEON is the mandatory Advanced SIMD (asimd).
+        if platform.machine() != "aarch64":
+            raise ValueError(f"{isa} PR tests require a native AArch64 runner")
+        rows = re.findall(r"^Features[ \t]*:[ \t]*(.*)$", Path("/proc/cpuinfo").read_text(), re.M)
+        if not rows or any("asimd" not in row.split() for row in rows):
+            raise ValueError(f"{isa} PR tests require Advanced SIMD on every visible CPU")
+        return
     required = CPU_ISA_FEATURES[CPUISA(isa)]
     rows = re.findall(r"^flags[ \t]*:[ \t]*(.*)$", Path("/proc/cpuinfo").read_text(), re.M)
     if not rows:
@@ -70,12 +91,12 @@ def require_host_cpu_isa(isa: str) -> None:
 
 
 def runtime_tag(base: str, isa: str) -> str:
-    """Return the public tag for one explicitly named shipping ISA."""
-    if isa not in SHIPPING_ISAS:
-        raise ValueError("image publication requires an explicit shipping ISA")
+    """Return the tag for one explicitly named image ISA (ARM64 uses the master-arm64 suffix)."""
+    if isa not in IMAGE_ISAS:
+        raise ValueError("image publication requires an explicit image ISA")
     if not isinstance(base, str) or not base or any(character.isspace() for character in base):
         raise ValueError("image tag must be a nonempty Docker reference without whitespace")
-    return base + ("-avx2" if isa == "AVX2" else "")
+    return base + {"AVX2": "-avx2", ARM64_PR_ISA: "-arm64"}.get(isa, "")
 
 
 def revision_tag(base: str, isa: str, revision: str) -> str:
@@ -83,6 +104,56 @@ def revision_tag(base: str, isa: str, revision: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("image publication requires a full Git revision")
     return runtime_tag(f"{base}-{revision}", isa)
+
+
+OCI_TAGS_ENV = "LLAMINAR_OCI_TAGS"
+SHA_TAG = re.compile(r"sha-([0-9a-f]{40})")
+
+
+def extra_runtime_tags(extra_tags: list[str], base: str, revision: str) -> list[str]:
+    """Admit docker/metadata-action references published beside the master tags.
+
+    ``--extra-tags`` and ``LLAMINAR_OCI_TAGS`` (one full reference per line, as
+    emitted by ``docker/metadata-action``) are merged. Each must name the
+    master repository with a valid OCI tag, must not shadow the gate's own
+    ``master`` grammar, and a ``sha-<revision>`` tag must name the admitted
+    source revision. The tags name the default (AVX512) image; the AVX2
+    sibling receives the same ``-avx2`` suffix as every other public tag.
+    """
+    repository, _, master = base.rpartition(":")
+    tags = [*extra_tags, *(line.strip() for line in os.environ.get(OCI_TAGS_ENV, "").splitlines())]
+    admitted: list[str] = []
+    for reference in filter(None, tags):
+        prefix, _, tag = reference.rpartition(":")
+        if prefix != repository or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,122}", tag):
+            raise ValueError(f"extra tag {reference!r} is not a valid tag of {repository!r}")
+        if tag == master or tag.startswith(master + "-") or tag.endswith("-staging"):
+            raise ValueError(f"extra tag {reference!r} shadows the master publication grammar")
+        if (match := SHA_TAG.fullmatch(tag)) is None and tag.startswith("sha-"):
+            raise ValueError(f"extra tag {reference!r} is not a full-revision sha-<sha> tag")
+        if match is not None and match.group(1) != revision:
+            raise ValueError(f"extra tag {reference!r} does not name the admitted revision {revision}")
+        if reference not in admitted:
+            admitted.append(reference)
+    return admitted
+
+
+def admit_extra_aliases(extra_tags: list[str], isa: str, runtime: str) -> list[tuple[str, bool, str | None]]:
+    """Resolve one ISA's aliases and reject a conflicting immutable source pin.
+
+    ``sha-<revision>`` aliases are source pins like ``master-<revision>``: an
+    existing alias naming different bytes is fatal. Other aliases are movable.
+    Returns ``(alias, immutable, existing_image_id)`` in publication order.
+    """
+    aliases = []
+    for reference in extra_tags:
+        alias = runtime_tag(reference, isa)
+        immutable = SHA_TAG.fullmatch(reference.rpartition(":")[2]) is not None
+        existing = remote_image_id(alias)
+        if immutable and existing is not None and existing != runtime:
+            raise ValueError(f"source-pinned tag {alias} already names different image bytes")
+        aliases.append((alias, immutable, existing))
+    return aliases
 
 
 def remote_image_id(tag: str) -> str | None:
@@ -138,6 +209,13 @@ def _run_pr_scope(
                "--build-dir", "build_v2_integration",
                "--installed-build-receipt", "/src/installed-tests.json",
                "--output", f"/ci-results/{prefix}"]
+    # The authenticated image label selects the inventory; ARM64 admits Unit + host only.
+    arm64 = ((images[ImageRole.TEST_RUNNER.value].get("labels") or {}).get(
+        "org.llaminar.test_runner_inventory") == TestRunnerInventory.ARM64_PR.value)
+    if arm64:
+        if scope is not PRTestScope.HOST:
+            raise ValueError("the ARM64 PR test-runner admits only the Unit + host scope")
+        command.append("--arm64")
     if scope is PRTestScope.GPU:
         command += ["--scope", scope.value]
     elif shard_count > 1:
@@ -147,14 +225,16 @@ def _run_pr_scope(
     # vendors through the same Docker device/group authority as production.
     # Death tests intentionally trap in subprocesses. A core dump for each trap
     # can exhaust the replay deadline on hosts with a crash-reporting service.
-    # Mount a writable tmpfs on CTest's Testing/ directory and give each
-    # container an isolated writable HOME under /ci-results so a cloud-built
-    # test-runner image executes cleanly across runners with different host UIDs
-    # and across concurrent single-vendor GPU containers.
+    # Mount writable tmpfs volumes on CTest's Testing/ and mpi-sessions/
+    # directories and give each container an isolated writable HOME under
+    # /ci-results so a cloud-built test-runner image executes cleanly across
+    # runners with different host UIDs and across concurrent single-vendor GPU
+    # containers.
     home_rel = f"{prefix}-home"
     (directory / home_rel).mkdir(parents=True, exist_ok=True)
     launch = ["docker", "run", "--rm", "--name", name, "--ulimit", "core=0:0",
               "--tmpfs", "/src/build_v2_integration/Testing:rw,mode=1777",
+              "--tmpfs", "/src/build_v2_integration/tests/v2/mpi-sessions:rw,exec,mode=1777",
               "-e", f"HOME=/ci-results/{home_rel}",
               "-e", "PYTHONDONTWRITEBYTECODE=1",
               *docker_paths.device_args(image, backends, user=f"{os.getuid()}:{os.getgid()}"),
@@ -174,7 +254,7 @@ def _run_pr_scope(
     report_path = directory / prefix / "pr-tests.json"
     report = json.loads(report_path.read_text())
     lanes_expected = expected_lanes if expected_lanes is not None else scope.lanes
-    if (report.get("scope") != scope.value or report.get("complete") is not True
+    if (report.get("scope") != (ARM64_REPORT_SCOPE if arm64 else scope.value) or report.get("complete") is not True
             or report.get("return_code") != 0
             or set(report.get("lanes", {})) != set(lanes_expected)):
         raise ValueError(f"PR {scope.value} receipt is incomplete or unsuccessful")
@@ -273,7 +353,7 @@ def pull_and_authenticate_staged_test_runner(
     run(["docker", "pull", registry_ref], directory / "pull-test-runner.log")
     identity = image_identity(registry_ref)
     require_image(identity, source, isa, ImageRole.TEST_RUNNER,
-                  test_inventory=TestRunnerInventory.MODEL_FREE)
+                  test_inventory=pr_test_inventory(isa))
     return {ImageRole.TEST_RUNNER.value: identity}
 
 
@@ -291,6 +371,7 @@ def aggregate_pr_shards(
     unit_tests: list[str] = []
     host_tests: list[str] = []
     expected_image_id: str | None = None
+    expected_staged_ref: str | None = None
     expected_totals: dict | None = None
     shard_digests: dict[str, str] = {}
 
@@ -306,13 +387,24 @@ def aggregate_pr_shards(
         img_id = variant.get("test_runner_image")
         if not isinstance(img_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", img_id):
             raise ValueError(f"host shard {idx} missing immutable test-runner image ID")
-        if expected_image_id is None:
+        staged_ref = variant.get("staged_ref")
+        if staged_ref is not None and (
+            not isinstance(staged_ref, str)
+            or not re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", staged_ref)
+        ):
+            raise ValueError(f"host shard {idx} invalid staged_ref: {staged_ref!r}")
+        if idx == 0:
             expected_image_id = img_id
-        elif expected_image_id != img_id:
-            raise ValueError(f"host shard {idx} used a different test-runner image ID")
+            expected_staged_ref = staged_ref
+        elif expected_staged_ref is not None:
+            if staged_ref != expected_staged_ref:
+                raise ValueError(f"host shard {idx} used a different staged_ref")
+        else:
+            if staged_ref is not None or expected_image_id != img_id:
+                raise ValueError(f"host shard {idx} used a different test-runner image ID")
         pr_path = shards_root / f"host-shard-{idx}" / isa.lower() / "pr-tests" / "pr-tests.json"
         pr_doc = json.loads(pr_path.read_text(encoding="utf-8"))
-        if (pr_doc.get("scope") != PRTestScope.HOST.value or pr_doc.get("complete") is not True
+        if (pr_doc.get("scope") != pr_host_report_scope(isa) or pr_doc.get("complete") is not True
                 or pr_doc.get("return_code") != 0):
             raise ValueError(f"host shard {idx} did not complete cleanly")
         if expected_host_shards > 1:
@@ -353,9 +445,21 @@ def aggregate_pr_shards(
             raise ValueError(f"missing PR GPU preflight gate receipt: {gpu_gate_path}")
         gpu_gate = json.loads(gpu_gate_path.read_text(encoding="utf-8"))
         gpu_variant = (gpu_gate.get("variants") or {}).get(isa)
+        gpu_img_id = gpu_variant.get("test_runner_image") if isinstance(gpu_variant, dict) else None
+        gpu_img_valid = isinstance(gpu_img_id, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", gpu_img_id))
+        # Match on digest-pinned staged_ref when present: Docker's local image.Id is
+        # the OCI config digest on classic graphdriver runners (GitHub ubuntu-latest)
+        # and the OCI manifest/index digest on containerd-store runners (self-hosted
+        # GPU), whereas staged_ref is the exact immutable manifest digest pulled and
+        # label-authenticated by every shard.
+        gpu_image_matches = (
+            gpu_variant.get("staged_ref") == expected_staged_ref
+            if expected_staged_ref is not None
+            else gpu_img_id == expected_image_id
+        ) if isinstance(gpu_variant, dict) else False
         if (gpu_gate.get("schema") != 1 or gpu_gate.get("source") != source
                 or gpu_gate.get("complete") is not True or not isinstance(gpu_variant, dict)
-                or gpu_variant.get("test_runner_image") != expected_image_id):
+                or not gpu_img_valid or not gpu_image_matches):
             raise ValueError("PR GPU preflight receipt source or image ID disagrees with host shards")
         gpu_pr = json.loads((shards_root / "gpu" / isa.lower() / "pr-tests/gpu/pr-tests.json").read_text(encoding="utf-8"))
         if (gpu_pr.get("scope") != PRTestScope.GPU.value or gpu_pr.get("complete") is not True
@@ -387,6 +491,8 @@ def aggregate_pr_shards(
         "lanes": lanes,
         "scope_digests": shard_digests,
     }
+    if expected_staged_ref is not None:
+        validation["staged_ref"] = expected_staged_ref
     if qualification is not None:
         validation["qualification"] = qualification
     write_json(output / "pr-validation.json", validation)
@@ -424,7 +530,7 @@ def run_pr_tests(images: dict, directory: Path,
 
 
 def publish_runtime(images: dict, isa: str, base: str, revision: str,
-                    directory: Path) -> dict:
+                    directory: Path, extra_tags: list[str] | None = None) -> dict:
     """Publish an authenticated source-ref alias before moving its branch alias."""
     runtime = images[ImageRole.RUNTIME.value]
     tag = runtime_tag(base, isa)
@@ -432,12 +538,21 @@ def publish_runtime(images: dict, isa: str, base: str, revision: str,
     existing = remote_image_id(pinned)
     if existing is not None and existing != runtime["id"]:
         raise ValueError("source-pinned master tag already names different image bytes")
-    for alias in (pinned, tag):
+    extras = admit_extra_aliases(extra_tags or [], isa, runtime["id"])
+    # Source pins first, then movable aliases, mirroring the staged publisher.
+    pins = [(pinned, existing)] + [(alias, present) for alias, immutable, present in extras if immutable]
+    movable = [tag] + [alias for alias, immutable, _ in extras if not immutable]
+    for alias, present in pins:
+        if present is None:
+            run(["docker", "tag", runtime["id"], alias], directory / "publish.log")
+            if image_identity(alias)["id"] != runtime["id"]:
+                raise ValueError("master publication tag no longer names its admitted runtime image")
+            run(["docker", "push", alias], directory / "publish.log")
+    for alias in movable:
         run(["docker", "tag", runtime["id"], alias], directory / "publish.log")
         if image_identity(alias)["id"] != runtime["id"]:
             raise ValueError("master publication tag no longer names its admitted runtime image")
-        if alias != pinned or existing is None:
-            run(["docker", "push", alias], directory / "publish.log")
+        run(["docker", "push", alias], directory / "publish.log")
     return {"tag": tag, "ref_tag": pinned, "image": runtime["id"]}
 
 
@@ -456,7 +571,8 @@ def stage_runtime(runtime: str, isa: str, base: str, directory: Path) -> str:
     return manifest
 
 
-def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path) -> dict:
+def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path,
+                        extra_tags: list[str] | None = None) -> dict:
     """Admit both immutable registry images before writing any public master alias."""
     images = {}
     repository = base.rsplit(":", 1)[0]
@@ -484,7 +600,9 @@ def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path)
         present = remote_image_id(pinned)
         if present is not None and present != runtime:
             raise ValueError("source-pinned master tag already names different image bytes")
-        images[isa] = (ref, runtime, pinned, present)
+        # Every conflict is rejected here, before the first registry write.
+        extras = admit_extra_aliases(extra_tags or [], isa, runtime)
+        images[isa] = (ref, runtime, pinned, present, extras)
     if source_identity() != source:
         raise ValueError("source changed before master image publication")
 
@@ -494,15 +612,23 @@ def publish_staged_pair(staging: Path, source: dict, base: str, directory: Path)
         if remote_image_id(alias) != runtime:
             raise ValueError(f"master publication tag {alias} names unexpected image bytes")
 
-    for ref, runtime, pinned, present in images.values():
+    # Immutable source pins (master-<sha>, sha-<sha>) precede every movable alias.
+    for ref, runtime, pinned, present, extras in images.values():
         if present is None:
             copy(ref, pinned, runtime)
+        for alias, immutable, existing in extras:
+            if immutable and existing is None:
+                copy(ref, alias, runtime)
     result = {}
-    for isa, (ref, runtime, pinned, _) in images.items():
+    for isa, (ref, runtime, pinned, _, extras) in images.items():
         tag = runtime_tag(base, isa)
         copy(ref, tag, runtime)
+        for alias, immutable, _ in extras:
+            if not immutable:
+                copy(ref, alias, runtime)
         result[isa] = {"runtime_image": runtime,
-                       "publication": {"tag": tag, "ref_tag": pinned, "image": runtime}}
+                       "publication": {"tag": tag, "ref_tag": pinned, "image": runtime,
+                                       "aliases": [alias for alias, _, _ in extras]}}
     return result
 
 
@@ -527,8 +653,12 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
                              help="pull and execute PR tests from a digest-pinned staged test-runner")
     publication.add_argument("--aggregate-pr-shards", type=Path,
                              help="verify disjoint union across fanned-out PR host shard and GPU receipts")
-    parser.add_argument("--cpu-isa", choices=SHIPPING_ISAS, action="append", dest="cpu_isas",
-                        help="explicit local diagnostic ISA subset; publication requires both")
+    parser.add_argument("--cpu-isa", choices=IMAGE_ISAS, action="append", dest="cpu_isas",
+                        help="explicit local diagnostic ISA subset; publication requires both x86 ISAs; "
+                             "NEON only stages, tests and aggregates the ARM64 PR test-runner")
+    parser.add_argument("--extra-tags", action="append", dest="extra_tags", default=[],
+                        help="with --publish or --publish-staged: docker/metadata-action reference "
+                             "to alias beside the master tags (repeatable); merged with LLAMINAR_OCI_TAGS")
     parser.add_argument("--pr-gpus", type=PRGPUCoverage,
                         choices=[coverage.value for coverage in PRGPUCoverage],
                         default=None,
@@ -547,7 +677,10 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
     requested = args.cpu_isas or list(SHIPPING_ISAS)
     if len(set(requested)) != len(requested):
         parser.error("duplicate CPU ISA selection")
-    args.cpu_isas = [isa for isa in SHIPPING_ISAS if isa in requested]
+    args.cpu_isas = [isa for isa in IMAGE_ISAS if isa in requested]
+    if ARM64_PR_ISA in args.cpu_isas and not (
+            args.stage_test_runner or args.test_staged_image or args.aggregate_pr_shards):
+        parser.error("NEON requires --stage-test-runner, --test-staged-image or --aggregate-pr-shards")
     if args.pr_gpus is None:
         # The protected reusable workflow selects one ISA per runner.
         args.pr_gpus = (PRGPUCoverage.CUDA_ROCM if args.cpu_isas == ["AVX2"] and not args.build_only
@@ -569,6 +702,10 @@ def parse_arguments(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--publish-staged requires --image and both ISA receipts without a build")
     if (args.build_only or args.publish_staged or args.stage_test_runner) and args.pr_gpus is not PRGPUCoverage.NONE:
         parser.error("--pr-gpus requires a PR validation run")
+    if ((args.extra_tags or os.environ.get(OCI_TAGS_ENV, "").strip())
+            and not (args.publish or args.publish_staged)):
+        parser.error(f"--extra-tags and {OCI_TAGS_ENV} require --publish or --publish-staged; "
+                     "staging never writes public aliases")
     if args.shard_count <= 0 or not (0 <= args.shard_index < args.shard_count):
         parser.error("invalid --shard-index / --shard-count")
     args.output = args.output.resolve()
@@ -591,6 +728,10 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("image gate output already exists; preserve prior evidence and choose a new directory")
     args.output.mkdir(parents=True)
     source = source_identity()
+    # Public aliases are admitted only by the publishing modes; staging,
+    # PR testing and aggregation never write a public tag.
+    extra_tags = (extra_runtime_tags(args.extra_tags, args.image, source["revision"])
+                  if args.publish or args.publish_staged else [])
     validation_label = (
         "build-only" if args.build_only or args.publish_staged
         else "pr-stage-test-runner" if args.stage_test_runner
@@ -601,7 +742,8 @@ def main(argv: list[str] | None = None) -> int:
                "validation": validation_label}
     write_json(args.output / "image-gate.json", receipt)
     if args.publish_staged:
-        receipt["variants"] = publish_staged_pair(args.publish_staged, source, args.image, args.output)
+        receipt["variants"] = publish_staged_pair(args.publish_staged, source, args.image, args.output,
+                                                  extra_tags)
         receipt["complete"] = receipt["published"] = True
         write_json(args.output / "image-gate.json", receipt)
         return 0
@@ -617,11 +759,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         variant = {
             "test_runner_image": agg["test_runner_image"],
-            "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+            "test_runner_inventory": pr_test_inventory(isa).value,
             "pr_tests_digest": digest(agg),
             "unit_test_count": agg["lanes"]["unit"]["test_count"],
             "host_test_count": agg["lanes"]["host"]["test_count"],
         }
+        if "staged_ref" in agg:
+            variant["staged_ref"] = agg["staged_ref"]
         if args.pr_gpus is PRGPUCoverage.CUDA_ROCM:
             variant["gpu_test_counts"] = {
                 lane: agg["lanes"][lane]["test_count"] for lane in PRTestScope.GPU.lanes
@@ -647,15 +791,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.stage_test_runner:
             images = build(build_args, source, directory,
                            roles=(ImageRole.TEST_RUNNER,),
-                           test_inventory=TestRunnerInventory.MODEL_FREE)
+                           test_inventory=pr_test_inventory(isa))
             require_image(images[ImageRole.TEST_RUNNER.value], source, isa, ImageRole.TEST_RUNNER,
-                          test_inventory=TestRunnerInventory.MODEL_FREE)
+                          test_inventory=pr_test_inventory(isa))
             test_id = images[ImageRole.TEST_RUNNER.value]["id"]
             manifest = stage_runtime(test_id, isa, args.image, directory)
             repo_base = args.image.rsplit(":", 1)[0]
             variant = {
                 "test_runner_image": test_id,
-                "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+                "test_runner_inventory": pr_test_inventory(isa).value,
                 "staged_manifest": manifest,
                 "staged_ref": f"{repo_base}@{manifest}",
             }
@@ -664,7 +808,7 @@ def main(argv: list[str] | None = None) -> int:
             test_id = images[ImageRole.TEST_RUNNER.value]["id"]
             variant = {
                 "test_runner_image": test_id,
-                "test_runner_inventory": TestRunnerInventory.MODEL_FREE.value,
+                "test_runner_inventory": pr_test_inventory(isa).value,
                 "staged_ref": args.test_staged_image,
             }
             if args.pr_scope == "host":
@@ -725,7 +869,7 @@ def main(argv: list[str] | None = None) -> int:
         for isa in args.cpu_isas:
             images = {ImageRole.RUNTIME.value: {"id": receipt["variants"][isa]["runtime_image"]}}
             receipt["variants"][isa]["publication"] = publish_runtime(
-                images, isa, args.image, source["revision"], args.output / isa.lower())
+                images, isa, args.image, source["revision"], args.output / isa.lower(), extra_tags)
             write_json(args.output / "image-gate.json", receipt)
         receipt["published"] = True
     write_json(args.output / "image-gate.json", receipt)

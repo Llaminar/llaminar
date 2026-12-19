@@ -54,9 +54,11 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#endif // HAVE_CUDA
 
 namespace llaminar2
 {
+#ifdef HAVE_CUDA
 namespace
 {
     namespace mapped_gv = cuda::mapped_grouped_verifier_hc_ffn;
@@ -309,6 +311,12 @@ namespace
             return decl_.dispatch.has_value()
                        ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                        : CollectiveGraphCaptureAuthority::RuntimeBackend;
+        }
+        StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+        {
+            return decl_.dispatch.has_value()
+                       ? StageOwnedActivationPacketRole::Dispatch
+                       : StageOwnedActivationPacketRole::None;
         }
 
         StageBufferContract bufferContract() const override

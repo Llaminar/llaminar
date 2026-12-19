@@ -390,6 +390,7 @@ namespace llaminar2
         std::vector<int32_t> tokens; ///< Generated tokens
         std::vector<float> logprobs; ///< Log probabilities (optional)
         bool is_complete{false};     ///< Whether generation is complete (EOS reached)
+        bool reached_context_limit{false}; ///< Whether generation hit the admitted context/KV ceiling (finish_reason="length")
         std::string error;           ///< Error message if failed (empty on success)
         /** Typed state effect populated by forced-continuation operations. */
         ReturnedTokenCommitState returned_token_commit =

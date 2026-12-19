@@ -221,6 +221,12 @@ public:
                    ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                    : CollectiveGraphCaptureAuthority::RuntimeBackend;
     }
+    StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+    {
+        return decl_.return_lanes.has_value()
+                   ? StageOwnedActivationPacketRole::Return
+                   : StageOwnedActivationPacketRole::None;
+    }
     CoherencePolicy coherencePolicy() const override { return CoherencePolicy::FULL; }
 
     StageBufferContract bufferContract() const override

@@ -53,9 +53,7 @@
 #include "utils/PerfStatsCollector.h"
 #include "utils/StackTrace.h"
 
-#if defined(HAVE_CUDA)
-#include <cuda_runtime_api.h>
-#endif
+#include "TransferEnginePrefixArchiveCUDA.h"
 #ifdef HAVE_ROCM
 #include <hip/hip_runtime.h>
 #endif
@@ -64,18 +62,14 @@ namespace llaminar2
 {
     bool TransferEngine::supportsPrefixArchiveCopyBatch(DeviceId device) noexcept
     {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-        return device.is_cuda();
-#else
-        (void)device;
-        return false;
-#endif
+        return detail::prefixArchiveCopyBatchCUDACompiled() && device.is_cuda();
     }
 
     void TransferEngine::submitPrefixArchiveCopyBatch(DeviceId device, std::span<void *const> destinations,
         std::span<const void *const> sources, std::span<const size_t> bytes, void *stream)
     {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+        if (!detail::prefixArchiveCopyBatchCUDACompiled())
+            throw std::logic_error("CUDA prefix archive copy batching is not compiled");
         if (!supportsPrefixArchiveCopyBatch(device) || isGraphCaptureActive() ||
             reinterpret_cast<std::uintptr_t>(stream) <= 2 || destinations.size() != bytes.size() ||
             sources.size() != bytes.size())
@@ -84,19 +78,7 @@ namespace llaminar2
         auto *backend = getBackendFor(device);
         if (!backend || !backend->setDevice(device.gpu_ordinal()))
             throw std::runtime_error("Prefix archive copy batch device selection failed");
-        // The leased destinations are disjoint; all source pools remain
-        // immutable until this stream has consumed the entire batch.
-        cudaMemcpyAttributes attributes{};
-        attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-        size_t attributeIndex = 0;
-        const auto status = cudaMemcpyBatchAsync(destinations.data(), sources.data(), bytes.data(), bytes.size(),
-                                                &attributes, &attributeIndex, 1, static_cast<cudaStream_t>(stream));
-        if (status != cudaSuccess)
-            throw std::runtime_error(std::string("Prefix archive copy batch failed: ") + cudaGetErrorString(status));
-#else
-        (void)device; (void)destinations; (void)sources; (void)bytes; (void)stream;
-        throw std::logic_error("CUDA prefix archive copy batching is not compiled");
-#endif
+        detail::submitPrefixArchiveCopyBatchCUDA(destinations, sources, bytes, stream);
     }
 
     void TransferEngine::initializeWorkspaceMetadata(const WorkspaceBufferLease &destination,

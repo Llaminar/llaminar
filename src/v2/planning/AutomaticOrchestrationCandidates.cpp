@@ -645,9 +645,9 @@ namespace llaminar2
          * @param single_domain Whether this is a complete local main-model domain.
          * @return True when every participant has positive Q/KV/FFN/vocabulary
          *         slices and every present GDN slice has integral key-head boundaries.
-         *         Always false for a multi-participant DeepSeek-V4 pool: its graph
-         *         has no dense tensor-parallel form (DeepSeekV4TopologySupport.h),
-         *         so such a pool can never own dense work.
+         *         Always false for a multi-participant DeepSeek-V4 pool: automatic
+         *         planning does not generate DeepSeek-V4 dense TP yet (#100); authored
+         *         dense TP is admitted by DenseCUDADomain.
          * @throws std::invalid_argument for incomplete or invalid GDN geometry.
          */
         bool preservesModelShardOwnership(const ModelMemoryProfile &profile, const Pool &pool,

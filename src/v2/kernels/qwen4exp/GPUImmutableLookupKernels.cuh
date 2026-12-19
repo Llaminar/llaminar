@@ -16,6 +16,8 @@
 #include <cuda/atomic>
 #define QFN_LOOKUP_STREAM cudaStream_t
 #define QFN_LOOKUP_ERROR cudaGetLastError
+#define QFN_LOOKUP_GET_DEVICE cudaGetDevice
+#define QFN_LOOKUP_SET_DEVICE cudaSetDevice
 #define QFN_LOOKUP_SUCCESS cudaSuccess
 #define QFN_LOOKUP_ERROR_TEXT cudaGetErrorString
 #define QFN_LOOKUP_FACTORY createCUDAImmutableLookupKernels
@@ -26,6 +28,8 @@
 #include <hip/hip_fp16.h>
 #define QFN_LOOKUP_STREAM hipStream_t
 #define QFN_LOOKUP_ERROR hipGetLastError
+#define QFN_LOOKUP_GET_DEVICE hipGetDevice
+#define QFN_LOOKUP_SET_DEVICE hipSetDevice
 #define QFN_LOOKUP_SUCCESS hipSuccess
 #define QFN_LOOKUP_ERROR_TEXT hipGetErrorString
 #define QFN_LOOKUP_FACTORY createROCmImmutableLookupKernels
@@ -35,6 +39,7 @@
 #include "ImmutableLookupDecode.h"
 #include "../common/SamplingMath.h"
 #include <algorithm>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -349,6 +354,41 @@ void check()
     const auto error=QFN_LOOKUP_ERROR();
     if(error!=QFN_LOOKUP_SUCCESS)throw std::runtime_error(std::string("Immutable lookup GPU launch failed: ")+QFN_LOOKUP_ERROR_TEXT(error));
 }
+/**
+ * @brief Ensure the thread's active GPU matches the stream's owning device before launch.
+ * @details Non-pooled admission and reset-close may run from a coordinator thread
+ * whose active device belongs to another pipeline stage (e.g. tail stage 0 vs
+ * head stage 2 on a full prefix-cache hit). Restoring the caller's device keeps
+ * multi-device orchestration side-effect-free while avoiding redundant switches
+ * on already-pinned worker threads.
+ */
+class ScopedDeviceGuard final
+{
+public:
+    explicit ScopedDeviceGuard(int targetDevice)
+    {
+        const auto getError=QFN_LOOKUP_GET_DEVICE(&previous_);
+        if(getError!=QFN_LOOKUP_SUCCESS)
+            throw std::runtime_error(std::string("Immutable lookup GPU device query failed: ")+QFN_LOOKUP_ERROR_TEXT(getError));
+        if(previous_!=targetDevice)
+        {
+            const auto setError=QFN_LOOKUP_SET_DEVICE(targetDevice);
+            if(setError!=QFN_LOOKUP_SUCCESS)
+                throw std::runtime_error(std::string("Immutable lookup GPU device select failed: ")+QFN_LOOKUP_ERROR_TEXT(setError));
+            switched_=true;
+        }
+    }
+    ~ScopedDeviceGuard() noexcept
+    {
+        if(switched_&&previous_>=0&&QFN_LOOKUP_SET_DEVICE(previous_)!=QFN_LOOKUP_SUCCESS)
+            std::terminate();
+    }
+    ScopedDeviceGuard(const ScopedDeviceGuard &)=delete;
+    ScopedDeviceGuard &operator=(const ScopedDeviceGuard &)=delete;
+private:
+    int previous_=-1;
+    bool switched_=false;
+};
 /** @brief Bounded grid independent of live count; every lane guards against exact device extent. */
 unsigned blocks(std::uint64_t count)
 {
@@ -358,8 +398,9 @@ unsigned blocks(std::uint64_t count)
 template<TensorType Format> class Kernels final : public IImmutableLookupKernels
 {
 public:
-    /** @brief Freeze source codebooks, exact output width and backend wall-clock deadline. */
-    Kernels(int width,std::size_t bytes,NativeEmbeddingIQTables tables,std::uint64_t timeout):width_(width),rowBytes_(bytes),tables_(tables),timeout_(timeout) {}
+    /** @brief Freeze owning device, source codebooks, exact output width and backend wall-clock deadline. */
+    Kernels(int deviceOrdinal,int width,std::size_t bytes,NativeEmbeddingIQTables tables,std::uint64_t timeout)
+        :deviceOrdinal_(deviceOrdinal),width_(width),rowBytes_(bytes),tables_(tables),timeout_(timeout) {}
     /** @copydoc IImmutableLookupKernels::admit */
     void admit(const ImmutableLookupAdmissionArgs &a,void *stream) const override
     {
@@ -369,6 +410,7 @@ public:
             a.initialization!=ImmutableLookupAdmissionArgs::ProtocolInitialization::InitializeOnce)||
            reinterpret_cast<std::uintptr_t>(a.deviceGeneration)%8)
             throw std::invalid_argument("Immutable lookup admission requires positive identity and exact stream/aligned device word");
+        ScopedDeviceGuard deviceGuard(deviceOrdinal_);
         admission<<<1,1,0,static_cast<QFN_LOOKUP_STREAM>(stream)>>>(a);check();
     }
     /** @copydoc IImmutableLookupKernels::publish */
@@ -377,6 +419,7 @@ public:
         validate(a.channel,stream);
         if(a.tokenRows.rows<=0||static_cast<std::uint64_t>(a.tokenRows.rows)>a.channel.maximumIds/16||!a.ids||!a.generation||!a.state||a.channel.rowBytes!=rowBytes_)
             throw std::invalid_argument("Immutable lookup ID publication exceeds admitted token geometry");
+        ScopedDeviceGuard deviceGuard(deviceOrdinal_);
         auto native=static_cast<QFN_LOOKUP_STREAM>(stream);
         const std::uint64_t maxLiveIds=static_cast<std::uint64_t>(a.tokenRows.rows)*16;
         if(maxLiveIds<=1024)
@@ -395,6 +438,7 @@ public:
            reinterpret_cast<std::uintptr_t>(a.nativeScratch)%4||
            a.channel.maximumIds>std::numeric_limits<std::uint64_t>::max()/static_cast<unsigned>(width_))
             throw std::invalid_argument("Immutable lookup response requires persistent scratch, output and canonical error bindings");
+        ScopedDeviceGuard deviceGuard(deviceOrdinal_);
         auto native=static_cast<QFN_LOOKUP_STREAM>(stream);
         const std::uint64_t maxLiveIds=a.maxTokenRows>0
             ?std::min<std::uint64_t>(a.channel.maximumIds,static_cast<std::uint64_t>(a.maxTokenRows)*16)
@@ -414,10 +458,11 @@ public:
     {
         validate(a.channel,stream);
         if(!a.generation||!a.state||bool(a.healthy)!=bool(a.complete))throw std::invalid_argument("Immutable lookup close requires canonical generation/state and paired terminal predicates");
+        ScopedDeviceGuard deviceGuard(deviceOrdinal_);
         terminalClose<<<1,1,0,static_cast<QFN_LOOKUP_STREAM>(stream)>>>(a);check();
     }
 private:
-    int width_;std::size_t rowBytes_;NativeEmbeddingIQTables tables_;std::uint64_t timeout_;
+    int deviceOrdinal_;int width_;std::size_t rowBytes_;NativeEmbeddingIQTables tables_;std::uint64_t timeout_;
 };
 } // namespace QFN_LOOKUP_NAMESPACE
 std::unique_ptr<IImmutableLookupKernels> QFN_LOOKUP_FACTORY(DeviceId device,TensorType format,int width,std::size_t rowBytes)
@@ -435,7 +480,7 @@ std::unique_ptr<IImmutableLookupKernels> QFN_LOOKUP_FACTORY(DeviceId device,Tens
     using namespace QFN_LOOKUP_NAMESPACE;
     switch(format)
     {
-#define QFN_LOOKUP_CASE(F) case TensorType::F:return std::make_unique<Kernels<TensorType::F>>(width,rowBytes,tables,timeout);
+#define QFN_LOOKUP_CASE(F) case TensorType::F:return std::make_unique<Kernels<TensorType::F>>(device.ordinal,width,rowBytes,tables,timeout);
         QFN_LOOKUP_CASE(FP32) QFN_LOOKUP_CASE(FP16) QFN_LOOKUP_CASE(BF16)
         QFN_LOOKUP_QUANT_FORMATS(QFN_LOOKUP_CASE)
 #undef QFN_LOOKUP_CASE
@@ -445,6 +490,8 @@ std::unique_ptr<IImmutableLookupKernels> QFN_LOOKUP_FACTORY(DeviceId device,Tens
 } // namespace llaminar2::qwen4exp
 #undef QFN_LOOKUP_STREAM
 #undef QFN_LOOKUP_ERROR
+#undef QFN_LOOKUP_GET_DEVICE
+#undef QFN_LOOKUP_SET_DEVICE
 #undef QFN_LOOKUP_SUCCESS
 #undef QFN_LOOKUP_ERROR_TEXT
 #undef QFN_LOOKUP_FACTORY

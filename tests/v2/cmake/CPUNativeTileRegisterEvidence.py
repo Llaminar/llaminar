@@ -268,6 +268,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import concurrent.futures
 import contextlib
 import time
 import threading
@@ -307,7 +308,7 @@ CODED_ENCODING = 3
 CODED_DISPATCH = ((7, 1), (11, 0))  # dispatch(): CompactMultiScale codebooks 7 (Q5_K) and 11 (IQ3_S).
 INVENTORY = re.compile(r"llaminar-native-neon-tile-probe:([A-Za-z0-9,:]*)")
 # (encoding, nibble map, with-minimum) dispatched per policy by Tile::dispatch().
-DISPATCH = ((1, 0, 0), (2, 0, 0), (4, 2, 0), (0, 0, 0), (0, 2, 0), (0, 1, 1), (0, 3, 0), (6, 1, 1), (7, 0, 0), (7, 1, 1))
+DISPATCH = ((1, 0, 0), (2, 0, 0), (4, 2, 0), (0, 0, 0), (0, 2, 0), (0, 1, 1), (0, 3, 0), (0, 4, 0), (6, 1, 1), (7, 0, 0), (7, 1, 1))
 DOTS = {"ASIMD": 0, "DotProd": 1, "I8MM": 2}
 # The one never-returning diagnostic a tile may call, and abort. Both must also be proven never to return.
 FATAL_DIAGNOSTIC = "_ZN9llaminar23cpu16native_quantised28CPUNativeQuantisedWeightView32rejectOutsideAdmittedPublicationEv"
@@ -4496,6 +4497,8 @@ ORDERED_ADD = re.compile(r"^fadd\s+v(\d+)\.4s,\s*v\1\.4s,\s*v(\d+)\.4s$")
 
 ASM_FILE = re.compile(r'^\.file\s+(\d+)\s+"([^"]*)"(?:\s+"([^"]*)")?')
 ASM_LOC = re.compile(r"^\.loc\s+(\d+)\s+(\d+)")
+# ASM_LOC at a given position (Pattern.match(text, pos) anchors there; "^" would not match after pos 0).
+ASM_LOC_AT = re.compile(r"\.loc\s+(\d+)\s+(\d+)")
 SOURCE_ROOTS = ("src/v2/", "tests/v2/")
 
 
@@ -4526,6 +4529,44 @@ def assembly_functions(assembly: str, names: set[str], macho: bool = False,
     return {name: list(lines) for name, lines in functions.items()}, list(stray)
 
 
+# Line separators str.splitlines() honours besides "\n": a suffix containing one is never cut (it would start a line
+# the "\n"-based scan below does not see).
+_ASM_OTHER_LINE_SEPARATORS = "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+# The "\n" before every line of a suffix that is neither a tab + "." directive, a column-0 "." line, a blank line nor
+# a tab-only line (a literal-prefix scan, far cheaper than a per-line pass).
+_ASM_OTHER_LINE_START = re.compile(r"\n(?:[^\t.\n]|\t[^.\n])")
+_ASM_DEBUG_SECTIONS = "\n\t.section\t.debug_"
+# More such lines than this in a debug suffix: process the whole text instead of checking them one by one.
+_ASM_OTHER_SUFFIX_LINES = 1024
+
+
+def _effective_assembly_end(assembly: str, names: set[str], dotted_names: bool) -> int:
+    """Length of the assembly prefix whose lines decide _assembly_functions(): the whole text, or the start of the
+    first debug section when every line from there on is a no-op there. No-op lines are tab + "." directives,
+    column-0 "." lines other than .file/.loc (when no name starts with "."), blank and tab-only lines, and column-0
+    labels naming no function of `names` (DW.ref.* data); any other line keeps the whole text. Such a suffix changes
+    neither a body, the stray list, a location read by an instruction, nor the inline-asm state, so cutting it is
+    exact. The line-located probe assembly ends in ~9 million such debug lines (DWARF data after the last function).
+    """
+    start = assembly.find(_ASM_DEBUG_SECTIONS)
+    if start < 0 or dotted_names or any(assembly.find(separator, start) >= 0
+                                        for separator in _ASM_OTHER_LINE_SEPARATORS) or \
+            assembly.find("\n.file", start) >= 0 or assembly.find("\n.loc", start) >= 0:
+        return len(assembly)
+    for count, match in enumerate(_ASM_OTHER_LINE_START.finditer(assembly, start)):
+        end = assembly.find("\n", match.start() + 1)
+        raw = assembly[match.start() + 1:end if end >= 0 else len(assembly)]
+        # As _assembly_functions() reads a line whose first character is no space and no inline-asm marker start.
+        first = raw[:1]
+        if count >= _ASM_OTHER_SUFFIX_LINES or first.isspace() or first in "#/;":
+            return len(assembly)
+        line = raw.split("\t//", 1)[0].rstrip() if "\t//" in raw else raw.rstrip()
+        label = ASM_LABEL_LINE.match(line.strip())
+        if not label or label.group(1) in names:
+            return len(assembly)
+    return start + 1
+
+
 def _assembly_functions(assembly: str, names: set[str], macho: bool = False,
                         locations: dict[str, list[str]] | None = None) -> tuple[dict[str, list[tuple[str, int]]],
                                                                                 list[str]]:
@@ -4545,26 +4586,46 @@ def _assembly_functions(assembly: str, names: set[str], macho: bool = False,
     # never seen resolves as source_name("?") == "?", exactly as files.get(number, "?") did).
     resolved: dict[str, str] = {}
     location = "?"
+    # The last matching tab-indented .loc directive not yet resolved into `location`: resolving every one of the
+    # probe's ~10^6 .loc lines dominated this pass, while only those followed by a named function's instruction
+    # are read. It is resolved before any instruction records its location and before any .file directive can
+    # change the file table it reads, so `location` always equals the eager value at each point it is read.
+    pending = None
     start_match, end_match, label_match = ASM_BLOCK_START.match, ASM_BLOCK_END.match, ASM_LABEL_LINE.match
-    file_match, loc_match = ASM_FILE.match, ASM_LOC.match
-    for raw in assembly.splitlines():
+    file_match, loc_match, loc_at = ASM_FILE.match, ASM_LOC.match, ASM_LOC_AT.match
+    # A column-0 line starting with "." (other than .file/.loc) has no effect unless it labels a named function:
+    # it is no inline-asm marker (first character ".") and its text is skipped as a directive. Local labels
+    # (.LVL*, .LBB*, ...) are millions of such lines; when no name starts with ".", none of them can label one.
+    dotted_names = any(name.startswith(".") for name in names)
+    for raw in assembly[:_effective_assembly_end(assembly, names, dotted_names)].splitlines():
         # Fast path (exact): a line starting with tab + "." is a directive. No inline-asm marker can match it (its
         # first non-space character is "."), it is no label (it starts with a tab), and its text starts with ".",
         # so after the .file/.loc bookkeeping the full path below would skip it. Only .file/.loc lines are read.
         if raw.startswith("\t."):
-            if raw.startswith(("\t.file", "\t.loc")):
+            if raw.startswith("\t.loc"):
+                # ASM_LOC is an anchored prefix match of digits and whitespace: the stripped, comment-free text
+                # and the line after its tab match identically (a "\t//" comment cannot start inside the match),
+                # and no .loc line can match ASM_FILE.
+                directive = loc_at(raw, 1)
+                if directive:
+                    pending = directive
+            elif raw.startswith("\t.file"):
+                if pending is not None:
+                    location = f"{resolved.get(pending.group(1), '?')}:{pending.group(2)}"
+                    pending = None
                 line = raw.split("\t//", 1)[0].rstrip() if "\t//" in raw else raw.rstrip()
-                text = line.strip()
-                directive = file_match(text)
+                directive = file_match(line.strip())
                 if directive:
                     files[directive.group(1)] = directive.group(3) if directive.group(3) is not None \
                         else directive.group(2)
                     resolved[directive.group(1)] = source_name(files[directive.group(1)])
-                directive = loc_match(text)
-                if directive:
-                    location = f"{resolved.get(directive.group(1), '?')}:{directive.group(2)}"
             continue
         first = raw[:1]
+        if first == "." and not dotted_names and not raw.startswith((".file", ".loc")):
+            continue
+        if pending is not None:
+            location = f"{resolved.get(pending.group(1), '?')}:{pending.group(2)}"
+            pending = None
         # An inline-asm marker needs optional whitespace then '#', '//' or ';' (re \s is str.isspace()).
         marker = not first or first.isspace() or first in "#/;"
         if "\t//" in raw and not (marker and start_match(raw)):
@@ -6930,6 +6991,20 @@ def bind_document(args: argparse.Namespace, document: dict, document_path: Path)
     records: the tool and committed-count hashes, the dependency closure (sources included), the target command,
     the object, the driver plan and its programs, the disassembler and the re-disassembly, the translation unit
     and the retained assembly."""
+    # The re-disassembly of the bound object (objdump: seconds) and the translation unit's inline-assembly scan
+    # (seconds of tokenizing) are the slow parts of this binding. objdump runs on a thread from the start and the
+    # scan runs while it does; each result, or its error, is consumed exactly where its serial check stands, so the
+    # checks and their order (which failure is reported) are unchanged. The thread ends before this returns, so no
+    # analysis worker is ever forked beside it.
+    obj = document_path.with_suffix(".o")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        redisassembly = pool.submit(disassemble, args.disassembler, obj)
+        return _bind_document(args, document, document_path, obj, redisassembly)
+
+
+def _bind_document(args: argparse.Namespace, document: dict, document_path: Path, obj: Path,
+                   redisassembly: concurrent.futures.Future) -> tuple[bytes, str, str]:
+    """bind_document() with the bound object's re-disassembly already running in `redisassembly`."""
     if compiler_identity(str(document.get("compiler_version", ""))) != args.identity:
         raise ValueError("recorded compiler identity does not match the configured budget identity")
     for key, path in (("checker_sha256", Path(__file__)), ("envelope_sha256", _ENVELOPE),
@@ -6948,7 +7023,6 @@ def bind_document(args: argparse.Namespace, document: dict, document_path: Path)
     command, directory = envelope.target_command(args)
     if document.get("target_command_sha256") != envelope.command_digest(command, directory):
         raise ValueError("actual target compile command changed after the register witness")
-    obj = document_path.with_suffix(".o")
     if document.get("object_file") != obj.name or document.get("executed_directory") != directory or \
             document.get("executed_command") != executed_command(command, args.source, obj, document_path.with_suffix(".deps")):
         raise ValueError("recorded witness invocation is not the target command over the probe")
@@ -6979,22 +7053,57 @@ def bind_document(args: argparse.Namespace, document: dict, document_path: Path)
     if document.get("disassembler") != args.disassembler or \
             document.get("disassembler_sha256") != envelope.digest(Path(os.path.realpath(args.disassembler))):
         raise ValueError("configured disassembler changed after the register witness")
-    disassembly, disassembly_command, tool_version = disassemble(args.disassembler, obj)
+    unit = document_path.with_suffix(".i")
+    inline_scan = _inline_assembly_scan(unit) if unit.is_file() else None
+    _warm_analysis(document, document_path, obj)
+    disassembly, disassembly_command, tool_version = redisassembly.result()
     if disassembly_command != document.get("disassembly_command") or tool_version != document.get("disassembler_version"):
         raise ValueError("disassembler invocation changed after the register witness")
     retained = document_path.with_suffix(".dis")
     if not retained.is_file() or retained.read_text() != disassembly or \
             document.get("disassembly_sha256") != envelope.digest(retained):
         raise ValueError(f"retained disassembly does not match the bound object: {retained.name}")
-    unit = document_path.with_suffix(".i")
     if not unit.is_file() or document.get("translation_unit_sha256") != envelope.digest(unit) or \
-            inline_assembly_violations(unit.read_text(errors="replace")):
+            _inline_assembly_result(inline_scan if inline_scan is not None else _inline_assembly_scan(unit)):
         raise ValueError("retained translation unit is missing, changed or has unproved inline assembly")
     assembly = document_path.with_suffix(".asm")
     if not assembly.is_file() or document.get("assembly_sha256") != envelope.digest(assembly):
         raise ValueError("retained probe assembly or its ordered-add sites changed")
     located = bind_line_witness(args, document, document_path, command, paths)
     return obj.read_bytes(), disassembly, (located or assembly).read_text(errors="replace")
+
+
+def _warm_analysis(document: dict, document_path: Path, obj: Path) -> None:
+    """While objdump re-disassembles the object, fill the content-keyed memos of the analysis's two serial passes
+    (normalize_disassembly() of the retained disassembly, assembly_functions() of the located assembly) from the
+    retained files. Every memo key is the content digest of its inputs, so the analysis reuses an entry only when
+    the re-disassembly and the bound assembly equal these files byte for byte, and then the entry is exactly what
+    it would compute; any other content is computed afresh. Nothing is checked here: errors are left to the
+    binding and the analysis, which raise them where they stand."""
+    try:
+        image = read_object(obj.read_bytes())
+        names = set(normalize_disassembly(document_path.with_suffix(".dis").read_text(), image))
+        assembly_functions(located_assembly(document_path, document)[0].read_text(errors="replace"), names,
+                           image.macho, {})
+    except Exception:  # Warming only: the binding and the analysis report every failure themselves.
+        pass
+
+
+def _inline_assembly_scan(unit: Path) -> tuple[list[str] | None, Exception | None]:
+    """inline_assembly_violations() of a translation unit file, or the error reading or scanning it raises (consumed
+    later, where the serial call stood)."""
+    try:
+        return inline_assembly_violations(unit.read_text(errors="replace")), None
+    except (ValueError, OSError) as error:
+        return None, error
+
+
+def _inline_assembly_result(scan: tuple[list[str] | None, Exception | None]) -> list[str]:
+    """The violations of an _inline_assembly_scan(), raising its error where the serial call would have."""
+    violations, error = scan
+    if error is not None:
+        raise error
+    return violations
 
 
 def check_analysis_record(args: argparse.Namespace) -> dict:

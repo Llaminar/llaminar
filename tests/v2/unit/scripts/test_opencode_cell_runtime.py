@@ -248,8 +248,20 @@ class EvidenceCollectionTests(unittest.TestCase):
         self.assertNotIn('cpu_moe_grouped_rows', runtime.PERF_STATS_FAMILIES)
         self.assertNotIn('moe_overlay_participant_graph', runtime.PERF_STATS_FAMILIES)
         self.assertIn('kernel.cpu_fa2_parallel_plan_executions', runtime.PERF_STATS_FAMILIES)
+        self.assertIn('collective.native_vocabulary_allgather_graph_nodes', runtime.PERF_STATS_FAMILIES)
+        self.assertIn('collective.native_shard_argmax_allgather_graph_nodes', runtime.PERF_STATS_FAMILIES)
         self.assertIn('physical_memory', runtime.PERF_STATS_FAMILIES)
         self.assertIn('forward_graph', runtime.PERF_STATS_FAMILIES)
+
+    def test_coding_cell_emits_cpuset_cpus_when_declared(self):
+        cell = runtime.CodingCell('sha256:' + 'a' * 64, configuration(), 'ROCm',
+                                  Path('/models/model.gguf'), Path('/tmp/out'),
+                                  env=(('ROCR_VISIBLE_DEVICES', '1,2,3,4'),),
+                                  cpuset_cpus='28-55')
+        self.assertEqual(cell.env_arguments(), ['--cpuset-cpus', '28-55', '--env', 'ROCR_VISIBLE_DEVICES=1,2,3,4'])
+        with self.assertRaisesRegex(ValueError, 'immutable image'):
+            runtime.CodingCell('sha256:' + 'a' * 64, configuration(), 'ROCm',
+                               Path('/models/model.gguf'), Path('/tmp/out'), cpuset_cpus='bad;cpu')
 
 
 class CellLifetimeTests(unittest.TestCase):
@@ -383,7 +395,7 @@ class CellLifetimeTests(unittest.TestCase):
             directory = self.output / 'native-audit'
             directory.mkdir()
             (directory / 'result.json').write_text(json.dumps({
-                'complete': True, 'passed': True, 'joined_responses': 15,
+                'complete': True, 'passed': True, 'joined_responses': 30,
                 'verified_native_calls': 21, 'changed_responses': 0, 'changes': []}))
         self.assertNotIn('timeout', kwargs)
         return SimpleNamespace(returncode=0)
@@ -425,7 +437,7 @@ class CellLifetimeTests(unittest.TestCase):
         result = runtime.run_app(self.cell)
         self.assertTrue(result['passed'], result['errors'])
         self.assertTrue(result['complete'])
-        self.assertEqual(result['app']['completed_phases'], 5)
+        self.assertEqual(result['app']['completed_phases'], 10)
         self.assertTrue(all(not state['Running'] for state in self.containers.values()))
         serving_commands = [args for args in result['command']
                             if isinstance(args, str) and args.startswith('LLAMINAR_PERF_STATS_FILTER=')]
@@ -516,6 +528,22 @@ class CellLifetimeTests(unittest.TestCase):
         self.assertFalse(result['passed'])
         self.assertTrue(result['owned_containers']['passed'])
         self.assertEqual(len(result['owned_containers']['retired']), 1)
+
+    def test_mpi_session_guardian_parent_is_excluded_from_collective_binding_observation(self):
+        base_observation = self.observation
+
+        def observation_with_guardian(output, identity, **kwargs):
+            obs = base_observation(output, identity, **kwargs)
+            obs['cells']['app']['processes'] = [
+                {'comm': 'llaminar2', 'pid': 90, 'start_ticks': 40, 'drm_clients': []},
+                {'comm': 'llaminar_mpi_se', 'pid': 95, 'ppid': 90, 'start_ticks': 42},
+                *obs['cells']['app']['processes'],
+            ]
+            return obs
+
+        with patch.object(runtime, 'fresh_observation', side_effect=observation_with_guardian):
+            result = runtime.run_app(self.cell)
+        self.assertTrue(result['passed'], result.get('errors'))
 
 
 class RetiredArchiveTests(unittest.TestCase):

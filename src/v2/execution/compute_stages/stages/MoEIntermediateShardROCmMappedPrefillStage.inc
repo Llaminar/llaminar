@@ -19,6 +19,22 @@
 
 #ifdef HAVE_ROCM
 
+/** @brief Unified absorbed mapped outbound dispatch lanes (batch OR chained single-lane stages). */
+struct ROCmMappedAbsorbedDispatchLanes
+{
+    std::vector<MoEOverlayMappedActivationDeviceLane> lanes;
+    TensorBase *hidden = nullptr;
+    TensorBase *routing_indices = nullptr;
+    TensorBase *routing_weights = nullptr;
+    MoEOverlayRoutePlacementDeviceBinding placement{};
+    std::vector<MoEOverlayJointRouteTarget> joint_route_targets;
+    const std::int32_t *active_row_count_device = nullptr;
+    std::int32_t physical_rows = 0;
+    std::uint32_t stage_ordinal = 0u;
+    std::int32_t model_layer_index = -1;
+    std::shared_ptr<MoEOverlayActivationLaneBatchState> transaction;
+};
+
 /** @brief Immutable declaration of one ROCm mapped continuation Region-1 prefill megakernel. */
 struct ROCmMappedPrefillHCFFNDeclaration
 {
@@ -51,26 +67,24 @@ struct ROCmMappedPrefillHCFFNDeclaration
     Qwen4ExpPrimitiveStage::ResidualRead read;
 
     std::optional<MoEOverlayTicketPublishStage::Params> ticket_publish;
-    std::optional<MoEOverlayActivationDispatchPackBatchStage::Params> dispatch_pack_batch;
+    std::optional<ROCmMappedAbsorbedDispatchLanes> dispatch_pack_batch;
     std::string terminal_name;
 };
 
-/** @brief Helper to prepare & launch 1-kernel O(1)-in-lanes ROCm -> CUDA mapped dispatch pack batch. */
+/** @brief Helper to prepare & launch 1-kernel O(1)-in-lanes ROCm mapped dispatch pack batch. */
 struct ROCmMappedDispatchBatchRunner
 {
     bool prepare(
         DeviceId device,
-        const MoEOverlayActivationDispatchPackBatchStage::Params &params,
+        const ROCmMappedAbsorbedDispatchLanes &params,
         DeviceWorkspaceManager *workspace,
         void *stream)
     {
-        if (!params.transaction || !params.hidden || !params.routing_indices || !params.routing_weights ||
+        if (params.lanes.empty() || params.physical_rows <= 0 ||
+            !params.hidden || !params.routing_indices || !params.routing_weights ||
             !workspace || !stream)
             return false;
-        const auto &tx = *params.transaction;
-        const auto &lanes = tx.lanes();
-        if (lanes.empty())
-            return false;
+        const auto &lanes = params.lanes;
 
         constexpr std::size_t kBarrierBytes = rocm_rfg::kBarrierStateBytes;
         auto *barrier_base = static_cast<std::uint32_t *>(workspace->getPersistentSlotBuffer(
@@ -86,16 +100,16 @@ struct ROCmMappedDispatchBatchRunner
         TransferEngine::instance().initializeWorkspaceMetadata(
             *barrier_lease, std::vector<std::byte>(kBarrierBytes, std::byte{0}), stream);
 
-        const std::uint32_t bank = moeOverlayActivationBufferIndex(tx.stageOrdinal());
+        const std::uint32_t bank = moeOverlayActivationBufferIndex(params.stage_ordinal);
         const std::uint64_t timeline =
-            moeOverlayActivationLeasedTimelineValue(moeOverlayActivationBufferVisit(tx.stageOrdinal()));
+            moeOverlayActivationLeasedTimelineValue(moeOverlayActivationBufferVisit(params.stage_ordinal));
 
         std::vector<rocm_rfg::MappedOverlayDispatchBatchLane> batch_lanes;
         batch_lanes.reserve(lanes.size());
         std::vector<MoEOverlayOriginalNativeBeginLaunch> stage0_begins;
 
         const bool single_row_shared_hidden =
-            tx.physicalRows() == 1 && lanes.size() > 1u && lanes.size() <= 32u &&
+            params.physical_rows == 1 && lanes.size() > 1u && lanes.size() <= 32u &&
             lanes.front().shared_dispatch_hidden_rows_fp32 != nullptr &&
             lanes.front().shared_dispatch_controls_device != nullptr &&
             moeOverlayWirePolicyUsesSharedSingleRowHidden(rocmMappedLanePrefillWirePolicy(lanes.front())) &&
@@ -111,7 +125,7 @@ struct ROCmMappedDispatchBatchRunner
         for (std::size_t lane_idx = 0u; lane_idx < lanes.size(); ++lane_idx)
         {
             const auto &lane = lanes[lane_idx];
-            const auto payload = lane.dispatchPayload(tx.physicalRows());
+            const auto payload = lane.dispatchPayload(params.physical_rows);
             if (!payload.valid())
                 return false;
 
@@ -126,7 +140,7 @@ struct ROCmMappedDispatchBatchRunner
 
             MoEOverlayActivationTimelineWaitDeviceBinding admission_wait{};
             bool wait_stage0 = false;
-            if (tx.stageOrdinal() == 0u)
+            if (params.stage_ordinal == 0u)
             {
                 const auto wait_res = TransferEngine::instance().bindMappedTimelineKernelWait64(
                     *lane.mapped_region, lane.admission_signal_offset,
@@ -145,7 +159,7 @@ struct ROCmMappedDispatchBatchRunner
                         .original_invocations = lane.original_invocations,
                         .control = lane.control_device,
                         .grant = lane.grant_device,
-                        .physical_rows = tx.physicalRows(),
+                        .physical_rows = params.physical_rows,
                         .retained_stage_count = lane.retained_stage_count,
                     });
                 }
@@ -157,9 +171,12 @@ struct ROCmMappedDispatchBatchRunner
 
             auto pkt_view = payload.packet;
             auto hidden_layout = payload.selection.layout;
-            bool shared_group = tx.lanePublishesSharedDispatchPayload(lane_idx);
-            std::uint32_t shared_target_count =
-                shared_group ? static_cast<std::uint32_t>(tx.sharedDispatchPayloadLaneCount(lane_idx)) : 0u;
+            bool shared_group = params.transaction
+                ? params.transaction->lanePublishesSharedDispatchPayload(lane_idx)
+                : payload.requiresBulkPublication();
+            std::uint32_t shared_target_count = (params.transaction && shared_group)
+                ? static_cast<std::uint32_t>(params.transaction->sharedDispatchPayloadLaneCount(lane_idx))
+                : 0u;
             if (!payload.selection.usesSharedPhysicalRows() && single_row_shared_hidden)
             {
                 // Paired GPU followers (`CUDA:0..1`) read `shared_dispatch_hidden_rows_fp32` on M=1
@@ -184,10 +201,10 @@ struct ROCmMappedDispatchBatchRunner
                 .target_participant_id = lane.target_participant_id,
                 .original_invocations = lane.original_invocations,
                 .retained_stage_count = lane.retained_stage_count,
-                .physical_rows = tx.physicalRows(),
-                .stage_ordinal = tx.stageOrdinal(),
-                .model_layer_index = tx.modelLayerIndex(),
-                .shared_row_controls = shared_group ? lane.shared_dispatch_controls_device : nullptr,
+                .physical_rows = params.physical_rows,
+                .stage_ordinal = params.stage_ordinal,
+                .model_layer_index = params.model_layer_index,
+                .shared_row_controls = (shared_group && shared_target_count > 0u) ? lane.shared_dispatch_controls_device : nullptr,
                 .shared_row_target_count = shared_target_count,
                 .shared_row_writer = shared_group,
                 .prefill_wire_policy = rocmMappedLanePrefillWirePolicy(lane),
@@ -221,7 +238,7 @@ struct ROCmMappedDispatchBatchRunner
             device,
             static_cast<const rocm_rfg::MappedOverlayDispatchBatchLane *>(lanes_storage_->deviceData()),
             static_cast<std::uint32_t>(batch_lanes.size()),
-            static_cast<std::uint32_t>(tx.physicalRows()),
+            static_cast<std::uint32_t>(params.physical_rows),
             barrier_base,
             workspace->id());
 
@@ -367,6 +384,12 @@ public:
                    ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                    : CollectiveGraphCaptureAuthority::RuntimeBackend;
     }
+    StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+    {
+        return decl_.dispatch_pack_batch
+                   ? StageOwnedActivationPacketRole::Dispatch
+                   : StageOwnedActivationPacketRole::None;
+    }
     bool isGraphCapturable() const override { return admission_.has_value(); }
     bool supportsGraphCaptureAfterLaunchPreparation() const override { return true; }
     bool supportsPaddedPrefillGraphCapturePreflight() const override { return true; }
@@ -374,7 +397,9 @@ public:
     bool supportsPaddedPrefillRealLengthContract() const override { return true; }
     GraphLaunchPreparationPolicy graphLaunchPreparationPolicy() const override
     {
-        return GraphLaunchPreparationPolicy::CaptureOnly;
+        return decl_.ticket_publish
+                   ? GraphLaunchPreparationPolicy::CaptureAndReplay
+                   : GraphLaunchPreparationPolicy::CaptureOnly;
     }
     CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
 
@@ -447,6 +472,14 @@ public:
             isGraphCaptureActive())
             throw std::logic_error("ROCmMappedRetainedPrefillHCFFNStage requires cold preparation on exact ROCm stream");
 
+        if (decl_.ticket_publish && decl_.ticket_publish->ticket_storage)
+        {
+            std::string publication_error;
+            if (!decl_.ticket_publish->ticket_storage->armCapturedPublication(&publication_error))
+                throw std::runtime_error(
+                    "ROCmMappedRetainedPrefillHCFFNStage failed to arm captured ticket publication: " +
+                    publication_error);
+        }
         if (admission_)
         {
             validateStorage(stream);

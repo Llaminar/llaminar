@@ -17,7 +17,8 @@
  * participant (routed experts may live on ExpertOverlay tiers) or a rank-local
  * CUDA tensor-parallel domain; see DeepSeekV4TopologySupport.h. Model-owned
  * banks are archived through DeepSeekV4AuxiliaryState. A DSpark sidecar runs
- * only on one CPU continuation; learned MTP and pipeline parallelism are not
+ * on one CPU continuation or a dedicated CUDA verifier pair but is not
+ * admitted (issue #94); learned MTP and pipeline parallelism are not
  * admitted.
  */
 #pragma once

@@ -137,8 +137,10 @@ PreparedMoEFFNProgram prepareFullNativeHCFFN(DeviceId device,FullNativeHCFFNArgs
     const std::uint64_t up=(std::uint64_t(hc.norm.hidden)+Geometry::up_channels-1)/Geometry::up_channels;
     const std::uint64_t useful=std::max({std::uint64_t{4},down,quant,publish,up,suffix.useful_ctas});
     unsigned bound=admission.maximumGrid();
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) CWSR 59/60 SE-saturation deadlock guard:
+    // keep 1-WG/CU persistent grids <= `rocmSafe1WGPerCUPersistentCUs` (56 = 4 x 14) on MI50.
     if(hc.grid_policy==PersistentHCGridPolicy::OnePerProcessor)
-        bound=std::min(bound,static_cast<unsigned>(rocmHardwareMetadata().at(device.ordinal).compute_units));
+        bound=std::min(bound,static_cast<unsigned>(rocmSafe1WGPerCUPersistentCUs(rocmHardwareMetadata().at(device.ordinal))));
     else if(hc.grid_policy!=PersistentHCGridPolicy::MaximumResident)
         throw std::invalid_argument("Full native HC/FFN requires a declared HC grid policy");
     const unsigned grid=static_cast<unsigned>(std::min(useful,std::uint64_t(bound)));

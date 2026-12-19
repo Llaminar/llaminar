@@ -576,21 +576,21 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
 #if defined(__GFX9__)
             const bool lds_fast =
                 (pair_count == 1280) && (part_pairs == 160) && (E > 0) &&
-                (((E + gdim - 1) / gdim) <= 9) && (live <= 16);
+                (((E + gdim - 1) / gdim) <= 10) && (live <= 16);
             if (__builtin_expect(lds_fast, 1))
             {
                 // Single-pass 1.000x-weight 2-stage K-split FP16 router for M = 1..16 (H = 2560):
                 //   - Stage 0: c = 0..2 (24 uint4/part * 8 parts = 192 uint4/row -> 49,152 B lds_h2)
-                //              + 9 * 64 * 16 B = 9,216 B swizzled lds_w + 20 B lds_aux = 58,388 B <= 64,000 B.
+                //              + 10 * 64 * 16 B = 10,240 B swizzled lds_w + 20 B lds_aux = 59,412 B <= 64,000 B.
                 //   - Stage 1: c = 3..4 (16 uint4/part * 8 parts = 128 uint4/row -> 32,768 B lds_h2).
                 //   - 128 B coalesced `slc` weight bursts pre-issued before each LDS barrier, bank-conflict-free
                 //     swizzled LDS reads, exact ascending per-partition fdot2 + p = 0..7 __fadd_rn (0-ULP!).
                 //   - Overlaps SharedGateDot (`bid < live`, waves 12..15) and FP32 mixed_q8 quantization
-                //     across ALL free waves `9..15` on every CTA during Stage 0!
+                //     across ALL free waves `10..15` on every CTA during Stage 0!
                 auto *lds_raw = reinterpret_cast<std::uint8_t *>(lds_red);
                 auto *lds_h2 = reinterpret_cast<uint4 *>(lds_raw);
                 auto *lds_w = reinterpret_cast<uint4 *>(lds_raw + 49152u);
-                float *lds_aux = reinterpret_cast<float *>(lds_raw + 58368u);
+                float *lds_aux = reinterpret_cast<float *>(lds_raw + 59392u);
                 const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
                 const int wlane = tid & 63;
                 const int p_loc = wlane >> 3; // 0..7
@@ -703,7 +703,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         w3 = fast_cb::loadBufSlc4(r_wbuf, wb + 384u);
                         w4 = fast_cb::loadBufSlc4(r_wbuf, wb + 512u);
                     }
-                    else if (overlap_aux && wave >= 9)
+                    else if (overlap_aux && wave >= 10)
                     {
                         if (bid < live && wave >= 12)
                         {
@@ -713,10 +713,10 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                         }
                         else
                         {
-                            const int tot_sw = live * 6 + (gdim - live) * 14;
+                            const int tot_sw = live * 4 + (gdim - live) * 12;
                             const int w_off = (bid < live)
-                                ? (bid * 3 + (wave - 9))
-                                : (live * 3 + (bid - live) * 7 + (wave - 9));
+                                ? (bid * 2 + (wave - 10))
+                                : (live * 2 + (bid - live) * 6 + (wave - 10));
                             const int sw_id = w_off * 2 + (wlane >> 5);
                             const int wl32 = wlane & 31;
                             const int total_h_blks = live * 80;
@@ -4828,7 +4828,7 @@ namespace llaminar2::rocm::grouped_verifier_hc_ffn::detail
                 (__builtin_amdgcn_readfirstlane(
                      static_cast<std::uint32_t>(H ^ 2560) |
                      static_cast<std::uint32_t>(R ^ 320) |
-                     static_cast<std::uint32_t>(gdim ^ 60) |
+                     static_cast<std::uint32_t>(gdim ^ 56) |
                      static_cast<std::uint32_t>(inv.hc.hc_down.k_partitions ^ 16) |
                      ((static_cast<std::uint32_t>(live - 1) >= 16u) ? 1u : 0u)) == 0u);
             if (__builtin_expect(is_fast_q8_pre, 1))

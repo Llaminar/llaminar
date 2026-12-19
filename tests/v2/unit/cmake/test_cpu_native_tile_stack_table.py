@@ -1076,6 +1076,35 @@ class KeyMapTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed identity"):
             GATE.derive_keys(changed)
 
+    def test_new_format_is_held_to_every_develop_program_of_its_encoding(self) -> None:
+        # Q2 (codebook 26) is not catalogued by develop: it is keyed "new" and compared with every develop tile
+        # program of its prepared encoding (NibbleLUT 0:*: the 0:0:0 rule here), never with nothing.
+        rules = [{"when": "E == 1", "tail": "1:0:0"}, {"when": "E == 0 and C == 4", "tail": "0:2:0"},
+                 {"when": "E == 0 and C == 26", "tail": "0:4:0"}, {"when": "E == 0", "tail": "0:0:0"}]
+        added = keymap({"Q8_0": (19, 0, 1, 0), "Q4_0": (0, 0, 0, 0), "IQ4_NL": (4, 0, 0, 0)},
+                       {"Q8_0": (19, 0, 1, 0), "Q4_0": (0, 0, 0, 0), "IQ4_NL": (4, 0, 0, 0), "Q2": (26, 0, 0, 0)})
+        for tree in ("develop", "candidate"):
+            added["trees"][tree]["dispatch"] = rules
+        added["formats"], added["keys"] = GATE.derive_keys(added)
+        added["compact"] = GATE.derive_compact(added)
+        self.assertEqual(added["formats"]["Q2"], {"develop": GATE.NEW_FORMAT_TAIL, "candidate": "0:4:0"})
+        # Develop's own rule for codebook 26 is reached by no develop format, so it names no develop program.
+        self.assertEqual(added["keys"]["0:4:0"], {"formats": ["Q2"], "develop": ["0:0:0", "0:2:0"]})
+        GATE.check_keymap(added)
+        # An encoding develop never tiled leaves no sibling: the zero-K rule ("new" stays the develop tail).
+        self.assertEqual(GATE.encoding_siblings(added, "7:0:0"), [])
+        # Dropping a develop format, or reusing a catalogued codebook under a new name, still fails closed.
+        dropped = json.loads(json.dumps(added))
+        del dropped["trees"]["candidate"]["formats"]["Q4_0"]
+        with self.assertRaisesRegex(ValueError, "format lists differ"):
+            GATE.derive_keys(dropped)
+        renamed = json.loads(json.dumps(added))
+        renamed["trees"]["candidate"]["formats"]["Q4_0_renamed"] = renamed["trees"]["candidate"]["formats"]["Q4_0"]
+        with self.assertRaisesRegex(ValueError, "codebook 0 is"):
+            GATE.derive_keys(renamed)
+        committed = json.loads(TOOL.with_name("CPUNativeTileStackKeyMap.json").read_text())
+        self.assertEqual(committed["keys"]["0:4:0"], {"formats": ["Q2_0"], "develop": ["0:0:0", "0:1:1", "0:2:0", "0:3:0"]})
+
     def test_compact_program_keys_are_derived_per_source_format(self) -> None:
         # IQ2 runs the compact program of its codebook on both trees; IQ1 moved from a develop tile path to it.
         compact = keymap({"IQ2": (15, 1, 3, 0), "IQ1": (16, 1, 1, 1), "Q8_0": (19, 0, 1, 0)},

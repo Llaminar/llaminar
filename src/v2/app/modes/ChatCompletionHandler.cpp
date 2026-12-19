@@ -1551,11 +1551,19 @@ namespace llaminar2
 
         int max_context = runner_.config().max_seq_len;
 
-        // Resolve effective max_tokens: if client did not specify a positive value,
-        // default to the remaining context window (max_seq_len - prompt_tokens).
-        int effective_max_tokens = (request.max_tokens > 0)
-                                       ? request.max_tokens
-                                       : std::max(1, max_context - prompt_tokens);
+        // Resolve effective max_tokens bounded by remaining context capacity
+        // (max_seq_len - prompt_tokens, minimum 1 when a prompt exactly fills
+        // the context window so the prefill terminal logits can still emit one
+        // token) so explicit max_tokens == context_length terminates cleanly
+        // with finish_reason="length".
+        const int remaining_context =
+            (max_context > 0) ? std::max(1, max_context - prompt_tokens) : 0;
+        int effective_max_tokens =
+            (request.max_tokens > 0)
+                ? (remaining_context > 0
+                       ? std::min(request.max_tokens, remaining_context)
+                       : request.max_tokens)
+                : std::max(1, remaining_context);
 
         // Decode loop
         std::string content;
@@ -1638,6 +1646,7 @@ namespace llaminar2
         {
             std::vector<int32_t> step_tokens;
             bool step_complete = false;
+            bool step_context_limit = false;
             bool step_forced = false;
 
             // Check if we're injecting stop-thinking tokens.
@@ -1702,6 +1711,7 @@ namespace llaminar2
 
                 step_tokens = result.tokens;
                 step_complete = result.is_complete;
+                step_context_limit = result.reached_context_limit;
             }
 
             committed_tokens += static_cast<int>(step_tokens.size());
@@ -1784,6 +1794,11 @@ namespace llaminar2
                 if (!runChatMoERebalanceMaintenance(
                         runner_, step_tokens.size()))
                     return rebalance_error();
+            }
+            if (step_context_limit && !stop_generation)
+            {
+                finish_reason = "length";
+                stop_generation = true;
             }
         }
 
@@ -1931,12 +1946,20 @@ namespace llaminar2
             return response;
         }
 
-        // Resolve effective max_tokens: if client did not specify a positive value,
-        // default to the remaining context window (max_seq_len - prompt_tokens).
+        // Resolve effective max_tokens bounded by remaining context capacity
+        // (max_seq_len - prompt_tokens, minimum 1 when a prompt exactly fills
+        // the context window so the prefill terminal logits can still emit one
+        // token) so explicit max_tokens == context_length terminates cleanly
+        // with finish_reason="length".
         int max_context = runner_.config().max_seq_len;
-        int effective_max_tokens = (request.max_tokens > 0)
-                                       ? request.max_tokens
-                                       : std::max(1, max_context - prompt_tokens);
+        const int remaining_context =
+            (max_context > 0) ? std::max(1, max_context - prompt_tokens) : 0;
+        int effective_max_tokens =
+            (request.max_tokens > 0)
+                ? (remaining_context > 0
+                       ? std::min(request.max_tokens, remaining_context)
+                       : request.max_tokens)
+                : std::max(1, remaining_context);
 
         // Generate consistent metadata for all chunks
         std::string request_id = generateRequestId();
@@ -2131,6 +2154,7 @@ namespace llaminar2
         {
             std::vector<int32_t> step_tokens;
             bool step_complete = false;
+            bool step_context_limit = false;
             bool step_forced = false;
 
             // Check if we're injecting stop-thinking tokens.
@@ -2212,6 +2236,7 @@ namespace llaminar2
 
                 step_tokens = result.tokens;
                 step_complete = result.is_complete;
+                step_context_limit = result.reached_context_limit;
             }
 
             if (!runChatMoERebalanceMaintenance(
@@ -2313,6 +2338,11 @@ namespace llaminar2
                         break;
                     }
                 }
+            }
+            if (step_context_limit && !stop_generation)
+            {
+                finish_reason = "length";
+                stop_generation = true;
             }
         }
 

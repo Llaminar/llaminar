@@ -1683,10 +1683,37 @@ namespace llaminar2
          * consumer behind both the reset and controller initialization.
          */
 
+        // Keep admission state rollback exception-safe so a throwing
+        // beginRetainedStorageAdmission() cannot leave active_request_count > 0
+        // with an inactive DeviceGenerationStateReady handoff.
+        struct AdmissionRollbackGuard final
+        {
+            DeviceGraphOrchestrator &owner;
+            bool committed = false;
+            ~AdmissionRollbackGuard() noexcept
+            {
+                if (!committed)
+                {
+                    owner.device_generation_storage_.active_request_count = 0;
+                    owner.active_device_generation_admission_.reset();
+                }
+            }
+        } admission_guard{*this};
         device_generation_storage_.active_request_count =
             request.request_count;
         active_device_generation_admission_ = request;
         active_device_generation_admission_->depth_policy = depth_policy;
+        int initial_kv_headroom = -1;
+        if (state_.max_seq_len > 0 && request.initial_target_counts)
+        {
+            int min_headroom = state_.max_seq_len;
+            for (const int initial_tokens : request.initial_target_counts->values())
+            {
+                const int headroom = std::max(0, state_.max_seq_len - initial_tokens);
+                min_headroom = std::min(min_headroom, headroom);
+            }
+            initial_kv_headroom = min_headroom;
+        }
         const bool bind_prompt_suffix =
             speculative && request.request_count == 1 && mtp_prompt_suffix_dev_ != nullptr;
         const uint32_t *const ticket_suffix_active_device =
@@ -1716,7 +1743,8 @@ namespace llaminar2
                  .session_epoch = session_epoch_,
                  .workspace_generation = generation,
                  .prior_tickets = device_generation_storage_.dispatch_tickets_device,
-                 .forward_failure_policy = forward_failure_policy}) ||
+                 .forward_failure_policy = forward_failure_policy,
+                 .initial_kv_headroom = initial_kv_headroom}) ||
             (bind_prompt_suffix &&
              !publishMTPPromptSuffixAutomatonOnDevice(
                  stream, request, "device_generation_admission")) ||
@@ -1746,11 +1774,10 @@ namespace llaminar2
                 request.request_count,
                 DeviceGenerationStatePublicationKind::Admission))
         {
-            device_generation_storage_.active_request_count = 0;
-            active_device_generation_admission_.reset();
             LOG_ERROR("[DeviceGraphOrchestrator] Failed to initialize and publish the device-generation controller");
             return false;
         }
+        admission_guard.committed = true;
 
         last_device_generation_dispatch_ticket_.reset();
         hosted_device_generation_cursor_.reset();

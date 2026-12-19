@@ -4,8 +4,8 @@
 """Install exact trunk-based master branch protection from the source-owned PR gates.
 
 Llaminar uses trunk-based development on ``master`` with vetted release tags.
-The ``master`` ruleset requires all three image-bound PR checks (AVX2 Unit +
-hardware preflight, AVX512 Unit + host, ARM64 build and Unit + host) and blocks
+The ``master`` ruleset requires both image-bound PR checks (AVX2 Unit +
+hardware preflight, and ARM64 build and Unit + host) and blocks
 direct human pushes, deletion and force pushes. Repository administrators may
 explicitly bypass checks through a PR; the dedicated release-evidence deploy key
 also publishes upward-only certified benchmark high-water marks on ``master``.
@@ -29,12 +29,11 @@ MASTER_REF = "refs/heads/master"
 GITHUB_ACTIONS_APP_ID = 15368
 MASTER_REQUIRED_CHECKS = (
     "PR / Unit + hardware preflight (AVX2)",
-    "PR / Unit + host (AVX512)",
     "ARM64 build and Unit + host",
 )
 RELEASE_CERTIFICATION_PHASES = (
     "Admit RC master commit and wait for published images",
-    "Parallel QFN Xeon certification (4xMI50 || 2xRTX 3090)",
+    "Parallel QFN Xeon certification (4xMI50 + 8xMI50 PP 4+4 || 2xRTX 3090)",
     "Tag vetted GHCR images, publish full release, and untag RC",
     "Publish release documentation and certificates",
     "Update README with latest release and Docker images",

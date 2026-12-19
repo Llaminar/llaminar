@@ -204,6 +204,23 @@ namespace llaminar2
                     }),
                 },
                 {
+                    .point = DeviceTimelinePoint::PrefixHarvestArchiveReady,
+                    .name = "prefix_harvest_archive_ready",
+                    .producer = DeviceTimelineRole::PrefixCheckpointArchive,
+                    .consumers = roles({
+                        DeviceTimelineRole::DeviceGenerationController,
+                        DeviceTimelineRole::MainForwardGraph,
+                        DeviceTimelineRole::MTPSidecarGraph,
+                        DeviceTimelineRole::PrefixCheckpointArchive,
+                        DeviceTimelineRole::PrefixRestoreMutation,
+                        DeviceTimelineRole::MoERebalanceMaintenance,
+                        DeviceTimelineRole::TargetSampler,
+                        DeviceTimelineRole::HostResultBridge,
+                        DeviceTimelineRole::RequestStateReset,
+                        DeviceTimelineRole::Diagnostics,
+                    }),
+                },
+                {
                     .point = DeviceTimelinePoint::PrefixPayloadReady,
                     .name = "prefix_payload_ready",
                     .producer = DeviceTimelineRole::PrefixPayloadTransfer,

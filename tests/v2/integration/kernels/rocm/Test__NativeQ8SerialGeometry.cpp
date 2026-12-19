@@ -616,7 +616,13 @@ TEST(NativeQ8SerialGeometry, WideSlabCapturedReplayMatchesSerialAcrossPartitions
                 EXPECT_NE(std::string(slab_receipt.producer.specialization).find("gemv_native_q8_wide_slab_kernel_t"),
                           std::string::npos) << "actual=" << slab_receipt.producer.specialization;
                 EXPECT_GT(slab_receipt.producer.grid_x, 0);
-                EXPECT_EQ(slab_receipt.producer.grid_x % cu_count, 0);
+                // On 60-CU MI50 (gfx906), 1-WG/CU wide-slab grids cap at 56 CUs (kROCmMI50Safe1WGPerCUPersistentGrid)
+                // to avoid the Vega20 KFD CWSR 59/60 deadlock, while multi-WG/CU grids remain multiples of cu_count.
+                const int safe_1wg_cus = rocmSafe1WGPerCUPersistentCUs(hw);
+                EXPECT_TRUE((slab_receipt.producer.grid_x % cu_count) == 0 ||
+                            slab_receipt.producer.grid_x == safe_1wg_cus)
+                    << "grid_x=" << slab_receipt.producer.grid_x
+                    << " cu_count=" << cu_count << " safe_1wg_cus=" << safe_1wg_cus;
                 EXPECT_GE(slab_receipt.producer.block_x, 256);
                 EXPECT_LE(slab_receipt.producer.block_x, 1024);
                 EXPECT_EQ(slab_receipt.producer.block_x % 64, 0);

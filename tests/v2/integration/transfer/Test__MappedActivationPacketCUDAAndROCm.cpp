@@ -1426,20 +1426,35 @@ namespace
         }
     }
 
-    /** @brief One actual original source covers the full existing ticket geometry/policy roster. */
-    void originalCanonicalTicketReplay(DeviceType family) {
+    /** @brief Partition the ticket geometry/policy roster so each MPI process stays <= 4 GiB host graph budget. */
+    enum class CanonicalTicketCohort { Full, Varying, HighAndCompletion };
+    /** @brief One actual original source covers one disjoint slice of the ticket geometry/policy roster. */
+    void originalCanonicalTicketReplay(DeviceType family, CanonicalTicketCohort cohort) {
         originalRankLocalReplay(family,1,[&](const auto& devices) {
             std::vector<OriginalMappedComponentProgram> programs;
-            for(const auto [slots,width]:std::array<std::pair<std::size_t,std::size_t>,11>{{
-                {8,3072},{512,3072},{4800,3072},{19,67},{128,3072},{19,67},{19,257},{19,513},
-                {640,2560},{4480,2560},{6,4096}}})
-                programs.push_back({OriginalMappedComponentProgram::Kind::Ticket,slots,width,20,true});
-            programs.push_back({OriginalMappedComponentProgram::Kind::TicketCompletion,4480,2560,4,true});
+            if (cohort == CanonicalTicketCohort::Full) {
+                for(const auto [slots,width]:std::array<std::pair<std::size_t,std::size_t>,5>{{
+                    {8,3072},{512,3072},{4800,3072},{19,67},{6,4096}}})
+                    programs.push_back({OriginalMappedComponentProgram::Kind::Ticket,slots,width,20,true});
+            } else if (cohort == CanonicalTicketCohort::Varying) {
+                for(const auto [slots,width]:std::array<std::pair<std::size_t,std::size_t>,4>{{
+                    {128,3072},{19,67},{19,257},{19,513}}})
+                    programs.push_back({OriginalMappedComponentProgram::Kind::Ticket,slots,width,20,true});
+            } else {
+                for(const auto [slots,width]:std::array<std::pair<std::size_t,std::size_t>,2>{{
+                    {640,2560},{4480,2560}}})
+                    programs.push_back({OriginalMappedComponentProgram::Kind::Ticket,slots,width,20,true});
+                programs.push_back({OriginalMappedComponentProgram::Kind::TicketCompletion,4480,2560,4,true});
+            }
             OriginalMappedComponentSource original(devices,programs);
-            runCanonicalContributorCompletionReplay(original,devices[0],programs.back());
-            for(std::size_t profile=0;profile+1<programs.size();++profile)
-                runCanonicalRouteTicketReuseProof(original,devices[0],programs[profile].rows,programs[profile].width,
-                    profile<4?TicketRoutePattern::Full:TicketRoutePattern::Varying);
+            const std::size_t ticketCount = cohort == CanonicalTicketCohort::HighAndCompletion
+                ? programs.size() - 1 : programs.size();
+            if (cohort == CanonicalTicketCohort::HighAndCompletion)
+                runCanonicalContributorCompletionReplay(original,devices[0],programs.back());
+            const auto pattern = cohort == CanonicalTicketCohort::Full
+                ? TicketRoutePattern::Full : TicketRoutePattern::Varying;
+            for(std::size_t profile=0;profile<ticketCount;++profile)
+                runCanonicalRouteTicketReuseProof(original,devices[0],programs[profile].rows,programs[profile].width,pattern);
         });
     }
     /** @brief Original sparse row/stride record; runtime ownership still comes from real discovery. */
@@ -1476,15 +1491,39 @@ namespace
 
 
 TEST(Test__MappedActivationPacketCUDAAndROCm,
-     CPUCanonicalRouteTicketReusesSafelyOnCUDA)
+     CPUCanonicalRouteTicketFullReusesSafelyOnCUDA)
 {
-    originalCanonicalTicketReplay(DeviceType::CUDA);
+    originalCanonicalTicketReplay(DeviceType::CUDA, CanonicalTicketCohort::Full);
 }
 
 TEST(Test__MappedActivationPacketCUDAAndROCm,
-     CPUCanonicalRouteTicketReusesSafelyOnROCm)
+     CPUCanonicalRouteTicketVaryingReusesSafelyOnCUDA)
 {
-    originalCanonicalTicketReplay(DeviceType::ROCm);
+    originalCanonicalTicketReplay(DeviceType::CUDA, CanonicalTicketCohort::Varying);
+}
+
+TEST(Test__MappedActivationPacketCUDAAndROCm,
+     CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnCUDA)
+{
+    originalCanonicalTicketReplay(DeviceType::CUDA, CanonicalTicketCohort::HighAndCompletion);
+}
+
+TEST(Test__MappedActivationPacketCUDAAndROCm,
+     CPUCanonicalRouteTicketFullReusesSafelyOnROCm)
+{
+    originalCanonicalTicketReplay(DeviceType::ROCm, CanonicalTicketCohort::Full);
+}
+
+TEST(Test__MappedActivationPacketCUDAAndROCm,
+     CPUCanonicalRouteTicketVaryingReusesSafelyOnROCm)
+{
+    originalCanonicalTicketReplay(DeviceType::ROCm, CanonicalTicketCohort::Varying);
+}
+
+TEST(Test__MappedActivationPacketCUDAAndROCm,
+     CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnROCm)
+{
+    originalCanonicalTicketReplay(DeviceType::ROCm, CanonicalTicketCohort::HighAndCompletion);
 }
 
 #ifdef HAVE_CUDA

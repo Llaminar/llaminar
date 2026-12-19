@@ -48,7 +48,12 @@ class TestKVStateLifecyclePolicy(unittest.TestCase):
         paths=re.findall(r'"([^"\n]+)"',required)
         cases=[('one.cu','kernel<<<grid,block,0>>>();'),
             ('shard.cu.inc','kernel<<<grid,block,0>>>();'),
+            ('multiline.cuh','kernel<<<\n  grid,\n  block,\n  0\n>>>();'),
+            ('default_stream_token.cuh','kernel<<<grid,block,0,cudaStreamDefault>>>();'),
+            ('hip_multiline.hip.inc','hipLaunchKernelGGL(\n  HIP_KERNEL_NAME(k<1,2>),\n  grid,block,0,\n  0,pointer);'),
+            ('hip_default_token.hip','hipLaunchKernelGGL(kernel,grid,block,0,hipStreamDefault,pointer);'),
             ('shard_async.cu.inc','cudaMemcpyAsync(dst,src,bytes,kind,nullptr);'),
+            ('multiline_async.cuh','cudaMemcpyAsync(dst,src,bytes,\n  kind,\n  nullptr);'),
             ('two.cpp','hipLaunchKernelGGL(kernel,grid,block,0,0,pointer);'),
             ('three.cpp','cudaMemcpyAsync(dst,src,bytes,kind,nullptr);'),
             ('four.h','void f(cudaStream_t stream = nullptr);'),

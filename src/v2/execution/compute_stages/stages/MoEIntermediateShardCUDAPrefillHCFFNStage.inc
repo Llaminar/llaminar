@@ -197,6 +197,12 @@ public:
                    ? CollectiveGraphCaptureAuthority::ParticipantLocalCapturedTransfer
                    : CollectiveGraphCaptureAuthority::RuntimeBackend;
     }
+    StageOwnedActivationPacketRole stageOwnedActivationPacketRole() const noexcept override
+    {
+        return decl_.mapped_dispatch
+                   ? StageOwnedActivationPacketRole::Dispatch
+                   : StageOwnedActivationPacketRole::None;
+    }
     CoherencePolicy coherencePolicy() const override { return CoherencePolicy::OUTPUT; }
 
     StageBufferContract bufferContract() const override

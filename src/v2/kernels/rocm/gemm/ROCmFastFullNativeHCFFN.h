@@ -186,9 +186,12 @@ inline std::size_t fastFullNativeHCFFNDynamicBytes(
     const std::size_t pair_count = H >> 1;
     const std::size_t part_pairs = (pair_count + 7u) >> 3;
     const std::size_t part_q4 = part_pairs >> 2;
+    // Size single-batch router LDS for up to 10 experts/CTA (`ceil(512/56) = 10` -> 61,568 B)
+    // so MI50's Vega20 (gfx906) CWSR 59/60 deadlock cap (`kROCmMI50Safe1WGPerCUPersistentGrid = 56`)
+    // keeps CompactFastPath active without falling back to multi-batch or compat.
     const std::size_t router_1b_bytes =
         (part_q4 > 0u && ((part_pairs & 3u) == 0u) && (part_pairs * 8u == pair_count))
-            ? (hidden_bytes + (1u + 9u) * 8u * (part_q4 + 1u) * 16u)
+            ? (hidden_bytes + (1u + 10u) * 8u * (part_q4 + 1u) * 16u)
             : 0u;
     const std::size_t down_bytes = (((routes * F + S) / 32u) * 48u + (routes + 1u) * 64u * sizeof(float) + 15u) & ~std::size_t(15u);
     const std::size_t desired = std::max({baseline_dynamic_bytes, hidden_bytes + panel_bytes, hidden_bytes + h2_bytes, router_1b_bytes, norm_bytes, down_bytes});
@@ -324,8 +327,10 @@ inline bool fastFullNativeHCFFNCompactEligible(
     const unsigned min_nl = experts / grid;
     const unsigned max_nl = (experts + grid - 1u) / grid;
     const unsigned h2_bytes_pad = 8u * part_stride * 16u;
+    // `max_nl * row_q4 <= 4096u` accommodates 10 experts/CTA (`10 * 320 = 3200`) at MI50's
+    // 56-CTA CWSR-safe grid (`kROCmMI50Safe1WGPerCUPersistentGrid`).
     if (min_nl == 0u || max_nl > 12u || part_q4 != 40u || (part_pairs & 3u) != 0u ||
-        part_pairs * 8u != pair_count || max_nl * row_q4 > 3072u ||
+        part_pairs * 8u != pair_count || max_nl * row_q4 > 4096u ||
         (reinterpret_cast<std::uintptr_t>(args.suffix.router_weights) & 15u) != 0u ||
         avail_after_hidden < h2_bytes_pad + max_nl * 8u * part_stride * 16u)
         return false;

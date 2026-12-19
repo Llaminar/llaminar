@@ -17,6 +17,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -87,6 +89,7 @@ def _synthetic_proof_bundle(
     revision: str = "a" * 40,
     tree: str = "b" * 40,
     rc_tag: str = "2026-12-15.1-rc.1",
+    lane_specs: tuple[contract.RCLaneSpec, ...] = contract.RC_QFN_LANES,
 ) -> tuple[dict, dict, dict, dict]:
     """Write a complete, cryptographically linked synthetic RC proof directory."""
     proof_dir.mkdir(parents=True, exist_ok=True)
@@ -106,7 +109,7 @@ def _synthetic_proof_bundle(
     lanes = {}
     cert_lanes = {}
     benchmarks_by_lane = {}
-    for idx, lane in enumerate(contract.RC_QFN_LANES):
+    for idx, lane in enumerate(lane_specs):
         lid = lane.lane_id
         rows_csv = proof_dir / f"kld-{lid}-rows.csv"
         summary_csv = proof_dir / f"kld-{lid}-summary.csv"
@@ -160,6 +163,52 @@ def _synthetic_proof_bundle(
             "complete": True,
             "passed": True,
         }
+        bench_modes = {
+            "mtp_off": {
+                "mode_id": "mtp_off",
+                "label": "MTP Off",
+                "mtp_enabled": False,
+                "prompt_kind": "prose",
+                "prompt_sha256": contract.RC_BENCHMARK_WORKLOAD["prompts"]["prose"]["sha256"],
+                "prefill_tokens": 437,
+                "decode_tokens": 256,
+                "tokens_per_second": {
+                    "prefill": 2400.0 + idx * 700.0,
+                    "decode": 148.0 - idx * 18.0,
+                },
+                "samples": {"prefill": [2400.0 + idx * 700.0] * 3, "decode": [148.0 - idx * 18.0] * 3},
+            },
+            "mtp_dynamic_prose": {
+                "mode_id": "mtp_dynamic_prose",
+                "label": "Dynamic MTP (Prose)",
+                "mtp_enabled": True,
+                "prompt_kind": "prose",
+                "prompt_sha256": contract.RC_BENCHMARK_WORKLOAD["prompts"]["prose"]["sha256"],
+                "prefill_tokens": 437,
+                "decode_tokens": 256,
+                "tokens_per_second": {
+                    "prefill": 2350.0 - idx * 420.0,
+                    "decode": 201.5 + idx * 8.0,
+                },
+                "samples": {"prefill": [2350.0 - idx * 420.0] * 3, "decode": [201.5 + idx * 8.0] * 3},
+                "mtp_acceptance_rate": 0.35 + idx * 0.03,
+            },
+            "mtp_dynamic_code": {
+                "mode_id": "mtp_dynamic_code",
+                "label": "Dynamic MTP (Code)",
+                "mtp_enabled": True,
+                "prompt_kind": "code",
+                "prompt_sha256": contract.RC_BENCHMARK_WORKLOAD["prompts"]["code"]["sha256"],
+                "prefill_tokens": 743,
+                "decode_tokens": 256,
+                "tokens_per_second": {
+                    "prefill": 2340.0 - idx * 400.0,
+                    "decode": 220.5 + idx * 60.0,
+                },
+                "samples": {"prefill": [2340.0 - idx * 400.0] * 3, "decode": [220.5 + idx * 60.0] * 3},
+                "mtp_acceptance_rate": 0.42 + idx * 0.03,
+            },
+        }
         bench = {
             "schema": contract.RC_BENCHMARK_REPORT_SCHEMA,
             "lane_id": lid,
@@ -169,12 +218,13 @@ def _synthetic_proof_bundle(
             "runtime_image": avx512_id,
             "context_length": lane.benchmark_context,
             "workload": contract.RC_BENCHMARK_WORKLOAD,
-            "prefill_tokens": 512,
+            "modes": bench_modes,
             "tokens_per_second": {
-                "prefill": 1250.0 + idx * 350.0,
-                "decode": 75.0 + idx * 25.0,
+                "prefill": bench_modes["mtp_off"]["tokens_per_second"]["prefill"],
+                "decode_mtp_off": bench_modes["mtp_off"]["tokens_per_second"]["decode"],
+                "decode_mtp_dynamic_prose": bench_modes["mtp_dynamic_prose"]["tokens_per_second"]["decode"],
+                "decode_mtp_dynamic_code": bench_modes["mtp_dynamic_code"]["tokens_per_second"]["decode"],
             },
-            "samples": [{"prefill": 1250.0, "decode": 75.0}],
             "complete": True,
             "passed": True,
         }
@@ -196,6 +246,10 @@ def _synthetic_proof_bundle(
                 "native_retired": True,
                 "observer_retired": True,
                 "workload_returncode": 0,
+                "context_admission": {
+                    "context_tokens": lane.benchmark_context,
+                    "model_maximum_admitted": lane.require_full_context,
+                },
                 "app": {"request_count": 42},
             },
         }
@@ -269,19 +323,25 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                     contract.parse_rc_tag(bad)
 
     def test_parallel_lanes_have_disjoint_hardware_ports_and_valid_coding_cells(self):
-        self.assertEqual(contract.RC_LANE_IDS, ("4xmi50", "2x3090"))
+        self.assertEqual(contract.RC_LANE_IDS, ("4xmi50", "8xmi50", "2x3090"))
         ports = {lane.port for lane in contract.RC_QFN_LANES}
         backends = {lane.backends for lane in contract.RC_QFN_LANES}
         cpus = {lane.numa_cpus for lane in contract.RC_QFN_LANES}
-        self.assertEqual(len(ports), 2)
+        groups = contract.rc_execution_groups()
+        self.assertEqual(len(ports), 3)
         self.assertEqual(backends, {"ROCm", "CUDA"})
         self.assertEqual(cpus, {"28-55", "0-27"})
+        self.assertEqual(
+            [(name, tuple(m.lane_id for m in members)) for name, members in groups],
+            [("rocm-numa1", ("4xmi50", "8xmi50")), ("cuda-numa0", ("2x3090",))],
+        )
         for lane in contract.RC_QFN_LANES:
             model = Path("/opt/llaminar-models") / lane.model_relpath
             mtp = Path("/opt/llaminar-models") / lane.mtp_relpath
+            cfg = lane.coding_configuration(model)
             cell = CodingCell(
                 image="sha256:" + "a" * 64,
-                configuration=lane.coding_configuration(model),
+                configuration=cfg,
                 backends=lane.backends,
                 model=model,
                 output=Path(f"/tmp/rc-{lane.lane_id}"),
@@ -294,11 +354,62 @@ class RCQFNReleaseContractTests(unittest.TestCase):
             self.assertIn("/mtp/" + mtp.name, args)
             self.assertIn(str(lane.port), args)
             if lane.lane_id == "4xmi50":
+                self.assertEqual(cfg["e2e"]["planning"]["strategy"], "tp")
                 self.assertEqual(cell.env_arguments(), ["--env", "ROCR_VISIBLE_DEVICES=1,2,3,4"])
+            elif lane.lane_id == "8xmi50":
+                self.assertEqual(lane.quant_name, "Q8_0")
+                self.assertEqual(lane.benchmark_context, 262144)
+                self.assertTrue(lane.require_full_context)
+                self.assertEqual(cfg["e2e"]["planning"]["strategy"], "pp")
+                self.assertEqual(
+                    cfg["e2e"]["planning"]["pipeline_domains"],
+                    [{"backend": "rocm", "devices": 4}, {"backend": "rocm", "devices": 4}],
+                )
+                self.assertEqual(cfg["e2e"]["planning"]["pipeline_layers"], 48)
+                self.assertEqual(cell.env_arguments(), ["--env", "ROCR_VISIBLE_DEVICES=1,2,3,4,6,7,8,9"])
+                self.assertIn("--only-strategies", args)
+                self.assertIn("pp", args)
+                self.assertIn("--auto-pipeline-stage-widths", args)
+                self.assertIn("4,4", args)
+                self.assertIn("--kv-cache-precision", args)
+                self.assertIn("fp16", args)
+                self.assertIn("262144", args)
             else:
+                self.assertEqual(cfg["e2e"]["planning"]["strategy"], "tp")
                 self.assertIn("--kv-cache-precision", args)
                 self.assertIn("q8_1", args)
                 self.assertEqual(cell.env_arguments(), [])
+
+    def test_execution_group_scheduler_serializes_shared_mi50_lanes_and_parallelizes_cuda(self):
+        groups = contract.rc_execution_groups()
+        barrier = threading.Barrier(2, timeout=5.0)
+        lock = threading.Lock()
+        active_rocm: set[str] = set()
+        rocm_order: list[str] = []
+        overlap_detected = False
+
+        def fake_lane_runner(lane: contract.RCLaneSpec) -> dict:
+            nonlocal overlap_detected
+            if lane.lane_id in ("4xmi50", "2x3090"):
+                # Prove rocm-numa1 and cuda-numa0 execute concurrently.
+                barrier.wait()
+            if lane.execution_group == "rocm-numa1":
+                with lock:
+                    if active_rocm:
+                        overlap_detected = True
+                    active_rocm.add(lane.lane_id)
+                    rocm_order.append(f"start:{lane.lane_id}")
+                time.sleep(0.05)
+                with lock:
+                    rocm_order.append(f"end:{lane.lane_id}")
+                    active_rocm.remove(lane.lane_id)
+            return {"lane": lane.lane_id}
+
+        results, errors = runner.execute_lane_groups(groups, fake_lane_runner)
+        self.assertEqual(errors, {})
+        self.assertEqual(set(results), {"4xmi50", "8xmi50", "2x3090"})
+        self.assertFalse(overlap_detected)
+        self.assertEqual(rocm_order, ["start:4xmi50", "end:4xmi50", "start:8xmi50", "end:8xmi50"])
 
     def test_image_triad_authenticates_all_three_shipping_isas_and_rejects_mismatches(self):
         rev, tree = "a" * 40, "b" * 40
@@ -361,10 +472,12 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 expected_rc_tag="2026-12-15.1-rc.1",
                 expected_release_tag="2026-12-15.1",
             )
-            # Valid SVG chart and release notes.
+            # Valid SVG chart and release notes must clearly label MTP Off and Dynamic MTP (Prose & Code).
             svg = (root / "benchmarks.svg").read_text(encoding="utf-8")
             svg_root = ET.fromstring(svg)
             self.assertEqual(svg_root.tag, "{http://www.w3.org/2000/svg}svg")
+            for svg_label in ("Decode · MTP Off", "Decode · Dynamic MTP (Prose)", "Decode · Dynamic MTP (Code)"):
+                self.assertIn(svg_label, svg)
             notes = contract.render_rc_release_notes(
                 release_tag="2026-12-15.1",
                 rc_tag="2026-12-15.1-rc.1",
@@ -380,14 +493,54 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                 "ghcr.io/llaminar/llaminar:2026-12-15.1",
                 "ghcr.io/llaminar/llaminar:2026-12-15.1-avx2",
                 "ghcr.io/llaminar/llaminar:2026-12-15.1-arm64",
+                "Decode · MTP Off (tok/s)",
+                "Decode · Dynamic MTP Prose (tok/s)",
+                "Decode · Dynamic MTP Code (tok/s)",
                 "UD-Q4_K_XL",
+                "Q8_0",
                 "UD-IQ1_M",
                 "kld-4xmi50-rows.csv",
+                "kld-8xmi50-rows.csv",
                 "kld-2x3090-rows.csv",
                 "opencode-4xmi50.json",
+                "opencode-8xmi50.json",
                 "opencode-2x3090.json",
             ):
                 self.assertIn(expected, notes)
+
+            # Reject missing or mismatched benchmark modes (e.g. omitting MTP Off or Code).
+            bad_bench = deepcopy(lanes)
+            del bad_bench["4xmi50"]["benchmark"]["modes"]["mtp_dynamic_code"]
+            with self.assertRaisesRegex(ValueError, "must declare modes"):
+                contract.validate_benchmark_report(bad_bench["4xmi50"]["benchmark"], "4xmi50", "a" * 40, triad["images"]["AVX512"]["id"])
+
+            # Verify realistic prompts are non-repetitive and validate_rc_benchmark_measurement enforces MTP flag.
+            for kind, text in contract.RC_BENCHMARK_PROMPTS.items():
+                self.assertNotIn(" test test test", text)
+                self.assertGreater(len(text), 1500)
+            mode_off = contract.RC_BENCHMARK_MODES[0]
+            prompt_bytes = contract.RC_BENCHMARK_PROMPTS[mode_off.prompt_kind].encode("utf-8")
+            raw_sample = {
+                "schema": "llaminar.benchmark.v1",
+                "success": True,
+                "prefill_success": True,
+                "decode_success": True,
+                "warmup_iterations": 1,
+                "measurement_iterations": 3,
+                "prompt": {"bytes": len(prompt_bytes), "sha256": hashlib.sha256(prompt_bytes).hexdigest()},
+                "mtp": {"config_enabled": False},
+                "iterations": [
+                    {"tokens": {"prefill": 437, "decode": 256}, "throughput_tokens_per_sec": {"prefill": 2400.0, "decode_after_prefill": 148.0}},
+                    {"tokens": {"prefill": 437, "decode": 256}, "throughput_tokens_per_sec": {"prefill": 2410.0, "decode_after_prefill": 149.0}},
+                    {"tokens": {"prefill": 437, "decode": 256}, "throughput_tokens_per_sec": {"prefill": 2405.0, "decode_after_prefill": 148.5}},
+                ],
+            }
+            validated = contract.validate_rc_benchmark_measurement(raw_sample, mode=mode_off)
+            self.assertEqual(validated["tokens_per_second"]["decode"], 148.5)
+            wrong_mtp = deepcopy(raw_sample)
+            wrong_mtp["mtp"]["config_enabled"] = True
+            with self.assertRaisesRegex(ValueError, "mtp.config_enabled"):
+                contract.validate_rc_benchmark_measurement(wrong_mtp, mode=mode_off)
 
             # Mutated KLD reset_byte_equal=False must fail.
             bad_kld = deepcopy(lanes)
@@ -426,6 +579,33 @@ class RCQFNReleaseContractTests(unittest.TestCase):
                     tree="b" * 40,
                     triad=triad,
                     lanes=bad_oc,
+                )
+
+            # 8xmi50 OpenCode report admitting less than 256K context must fail.
+            short_ctx = deepcopy(lanes)
+            short_ctx["8xmi50"]["opencode"]["controller"]["context_admission"]["context_tokens"] = 131072
+            with self.assertRaisesRegex(ValueError, "required full context 262144"):
+                contract.validate_rc_certificate(
+                    cert,
+                    repository="Llaminar/llaminar",
+                    revision="a" * 40,
+                    tree="b" * 40,
+                    triad=triad,
+                    lanes=short_ctx,
+                )
+
+            # Current certificate validation must strictly reject a 2-lane bundle missing 8xmi50.
+            legacy_cert = deepcopy(cert)
+            del legacy_cert["lanes"]["8xmi50"]
+            legacy_lanes = {k: v for k, v in lanes.items() if k != "8xmi50"}
+            with self.assertRaisesRegex(ValueError, "must cover all required lanes"):
+                contract.validate_rc_certificate(
+                    legacy_cert,
+                    repository="Llaminar/llaminar",
+                    revision="a" * 40,
+                    tree="b" * 40,
+                    triad=triad,
+                    lanes=legacy_lanes,
                 )
 
 
@@ -560,8 +740,37 @@ class RCPromoterAndDocsTests(unittest.TestCase):
             bench_md = (dest / "benchmarks.md").read_text(encoding="utf-8")
             self.assertIn("2026-12-15.1-arm64", index_md)
             self.assertIn("UD-Q4_K_XL", e2e_md)
+            self.assertIn("Q8_0", e2e_md)
             self.assertIn("UD-IQ1_M", e2e_md)
             self.assertIn("assets/benchmarks.svg", bench_md)
+            self.assertIn("Decode · MTP Off (tok/s)", bench_md)
+            self.assertIn("Decode · Dynamic MTP Prose (tok/s)", bench_md)
+            self.assertIn("Decode · Dynamic MTP Code (tok/s)", bench_md)
+
+    def test_public_docs_preserves_historical_two_lane_rc_qfn_release_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            legacy_specs = tuple(l for l in contract.RC_QFN_LANES if l.lane_id in contract.RC_LEGACY_TWO_LANE_IDS)
+            _synthetic_proof_bundle(assets, rc_tag="2026-12-15.1-rc.1", lane_specs=legacy_specs)
+            write_json(assets / "test-run.json", {"schema": 3, "tag": "2026-12-15.1"})
+            metadata = {
+                "tag_name": "2026-12-15.1",
+                "draft": False,
+                "prerelease": False,
+                "published_at": "2026-12-17T01:16:20Z",
+                "body": "# Llaminar 2026-12-15.1\n\nArchived 2-lane RC QFN release.",
+                "assets": [{"name": name} for name in contract.rc_release_asset_names(contract.RC_LEGACY_TWO_LANE_IDS)],
+            }
+            ev = public_docs.load_evidence("Llaminar/llaminar", metadata, assets)
+            self.assertIsNotNone(ev.rc_qfn)
+            self.assertEqual(ev.rc_qfn["lane_ids"], contract.RC_LEGACY_TWO_LANE_IDS)
+            dest = root / "rendered"
+            public_docs.render_release(ev, dest)
+            e2e_md = (dest / "e2e.md").read_text(encoding="utf-8")
+            self.assertIn("UD-Q4_K_XL", e2e_md)
+            self.assertIn("UD-IQ1_M", e2e_md)
+            self.assertNotIn("8xmi50", e2e_md)
 
     def test_readme_latest_release_markers_and_fast_forward_publication(self):
         repo_readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -622,7 +831,11 @@ class RCPromoterAndDocsTests(unittest.TestCase):
                 "ghcr.io/llaminar/llaminar:2026-12-15.1",
                 "ghcr.io/llaminar/llaminar:2026-12-15.1-avx2",
                 "ghcr.io/llaminar/llaminar:2026-12-15.1-arm64",
+                "Decode · MTP Off (tok/s)",
+                "Decode · Dynamic MTP Prose (tok/s)",
+                "Decode · Dynamic MTP Code (tok/s)",
                 "UD-Q4_K_XL",
+                "Q8_0",
                 "UD-IQ1_M",
             ):
                 self.assertIn(expected, updated)

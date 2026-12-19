@@ -2016,6 +2016,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     execution/local_execution/device/WorkspaceAllocator.cpp
     # Unified transfer engine (explicit coherence state machine + centralized data movement)
     transfer/TransferEngine.cpp
+    transfer/TransferEnginePrefixArchiveCUDA.cpp
     transfer/PreparedDevicePeerCopy.cpp
     transfer/ImmutableNativeDeviceStorage.cpp
     transfer/CapturedTransferChannel.cpp
@@ -2641,6 +2642,13 @@ endif()
 # =============================================================================
 # Link GPU Backend Libraries (Phase 3)
 # =============================================================================
+if((HAVE_CUDA OR HAVE_ROCM) AND LLAMINAR_SHARED_CORE AND UNIX AND NOT APPLE)
+    set(LLAMINAR_FATBIN_LAYOUT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/llaminar-fatbin-layout.lds")
+    target_link_options(llaminar2_core PRIVATE "LINKER:-T,${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+    set_property(TARGET llaminar2_core APPEND PROPERTY LINK_DEPENDS "${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+    message(STATUS "V2: Placing CUDA/ROCm fatbin sections after .bss via ${LLAMINAR_FATBIN_LAYOUT_SCRIPT}")
+endif()
+
 if(HAVE_CUDA)
     # CUTLASS 3.6 first provides CuTe's SM90::GMMA layouts and MMA types.
     # This requirement is specific to the split objects, not generic CUTLASS GEMM.
@@ -2898,6 +2906,22 @@ if(HAVE_ROCM)
         target_include_directories(llaminar2_core PUBLIC ${RCCL_INCLUDE_DIR})
         # DO NOT link RCCL library here - it comes via rocm_backend to prevent symbol conflicts
         message(STATUS "V2: RCCL headers available (library linked via rocm_backend)")
+    endif()
+endif()
+
+# The combined CUDA+HIP device images are referenced only through absolute
+# 64-bit pointers (fatbin registration control structs), never through
+# PC32-relative relocations, so the host linker may hoist them outside the
+# host code<->data window. See cmake/CoreDeviceImageSections.ld; the
+# post-link verifier prints the measured layout, the image segment flags
+# and the host span, and fails on an executable image segment or a
+# 1.9 GiB host span (cmake/CoreLinkLayout.py).
+if(LLAMINAR_SHARED_CORE AND (HAVE_CUDA OR HAVE_ROCM))
+    target_link_options(llaminar2_core PRIVATE
+        "LINKER:-T,${REPO_ROOT}/cmake/CoreDeviceImageSections.ld")
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set_property(TARGET llaminar2_core PROPERTY RULE_LAUNCH_LINK
+            "\"${Python3_EXECUTABLE}\" \"${REPO_ROOT}/cmake/CoreLinkLayout.py\"")
     endif()
 endif()
 

@@ -62,6 +62,13 @@ float replaySingleTermDot(const float *a,const std::uint16_t *w,int k)
 }
 }
 
+// The split output entry and its counted Wo kernel are sm_90a members that
+// exist only in the Hopper split build (CUDA >= 13.0 + CUTLASS >= 3.6).
+// Without it the replays cannot link (prepareEntry is TU-local to the split
+// object library), so they are excluded here like DeepSeekV4PrefillK64Replay
+// and compile only when the split is ON; the runtime hardware skip below
+// still decides on the device.
+#if CUDART_VERSION >= 13000 && defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)
 TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputReplay)
 {
     namespace backend = llaminar2::deepseek4::cuda;
@@ -344,3 +351,4 @@ TEST_F(DeepSeekV4CUDAKernels, CountedPrefillSplitOutputModelRawRingReplay)
         first+=137;
     }
 }
+#endif // CUDART_VERSION >= 13000 && defined(LLAMINAR_CUDA_DSV4_HOPPER_SPLIT)

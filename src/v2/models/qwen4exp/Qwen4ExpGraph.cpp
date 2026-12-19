@@ -167,7 +167,18 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
                 (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
             if (!lowered_post)
                 (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
-            if (lowered_pre && lowered_mapped_post)
+            if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+            {
+                if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                    ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+                {
+                    throw std::logic_error(
+                        "Qwen4ExpGraph ROCm fused node-local shared-expert reduction was not lowered for " +
+                        layer_prefix + " on " + composition.device.toString());
+                }
+            }
+            if (lowered_pre && lowered_mapped_post &&
+                !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
                 graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
             return;
         }
@@ -293,7 +304,19 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.input_boundary);
         if (!lowered_post)
             (void)Qwen4ExpHyperconnectionBuilder::tryLowerAdjacentWriteNorm(graph, composition.attention_terminal);
-        if (lowered_pre && lowered_mapped_post)
+        const std::string gv_layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        if (const auto *ord_node = graph.getNode(gv_layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+        {
+            if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+            {
+                throw std::logic_error(
+                    "Qwen4ExpGraph ROCm fused node-local shared-expert reduction was not lowered for " +
+                    gv_layer_prefix + " on " + composition.device.toString());
+            }
+        }
+        if (lowered_pre && lowered_mapped_post &&
+            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()))
             graph.setExecutableMemoryClass(GPUGraphExecutableClass::BoundedMegakernel);
         return;
     }
@@ -439,6 +462,7 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
             !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope()) &&
             !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan);
         if (mapped_cuda_overlay && !full_graph_mapped_overlay &&
+            !config_.live_mtp_request_batch_condition &&
             qfnCUDAMappedRetainedM1HCFFNCandidate())
         {
             lowerCUDAMappedRetainedM1HCFFN(graph, internalBoundary);
@@ -487,12 +511,25 @@ void Qwen4ExpGraph::postLayerComposition(ComputeGraph &graph, const LayerComposi
     }
 #endif
 #ifdef HAVE_ROCM
-    if(composition.device.is_rocm() && config_.moe.routed_expert_plan &&
-        hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-        qualified_mi50_gdn && qfnROCmMappedRetainedM1HCFFNCandidate())
+    if (composition.device.is_rocm() && config_.moe.routed_expert_plan &&
+        hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan))
     {
-        lowerROCmMappedRetainedM1HCFFN(graph,internalBoundary);
-        return;
+        const std::string layer_prefix = "layer" + std::to_string(composition.layer) + "_";
+        if (lowerROCmMappedRetainedGroupedVerifierHCFFN(graph, internalBoundary))
+        {
+            (void)lowerROCmMappedOverlayReturnFoldGate(graph, layer_prefix);
+            if (const auto *ord_node = graph.getNode(layer_prefix + "moe_overlay_continuation_routes_ordered_reduce"))
+            {
+                if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                    ord_stage && ord_stage->params().node_local_shared_expert_output != nullptr)
+                {
+                    throw std::logic_error(
+                        "Qwen4ExpGraph ROCm fused node-local shared-expert reduction was not lowered for " +
+                        layer_prefix + " on " + composition.device.toString());
+                }
+            }
+            return;
+        }
     }
     if (composition.device.is_rocm() && config_.moe.routed_expert_plan &&
         config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
@@ -1264,6 +1301,7 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
             prior?prior->convolution():history.acceptedConvolution,qwen4ExpTrunkBinding(buffers_.layer_buffers)},storage,
         dependencies,early?early->frame.get():nullptr,residentEarly?residentEarly->frame.get():nullptr,
         pooledEarly?pooledEarly->frame.get():nullptr);
+#ifdef HAVE_ROCM
     if (!prior && !residentEarly && device.is_rocm() &&
         input.execution_phase == ForwardExecutionPhase::Prefill &&
         input.seq_len > 1 && input.batch_size == 1)
@@ -1279,6 +1317,7 @@ std::string Qwen4ExpGraph::addModelLayerInput(ComputeGraph &graph,const ForwardI
         (void)reserve_rocm_ple_coresidency;
 #endif
     }
+#endif
     if(prior)
         return owner.appendVerifierPLERetain(graph,prefix,std::move(*prior),tokenRows,normalized,{terminal,prefix+"conv_norm"});
     return owner.appendAcceptedPLECommit(graph,prefix,0,rows,{rows.liveRows,rows.capacity},tokenRows,

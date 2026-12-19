@@ -4,28 +4,38 @@
 """Pure schema, tag grammar, lane definitions, and certificate verification for RC QFN releases.
 
 Tagging a protected ``master`` commit with an RC tag (``YYYY-MM-DD.N-rc.M`` or
-``vX.Y.Z-rc.M``) triggers parallel QFN certification on the self-hosted Xeon
-runner (``4xmi50`` on NUMA 1 in parallel with ``2x3090`` on NUMA 0) against the
-exact already-published immutable GHCR runtime image. Once both lanes pass all
-three gates (KLD report, benchmark, and 5-phase OpenCode stress), the promoter
-tags the already-published AVX512, AVX2, and ARM64 Docker images, tags and
-publishes the full GitHub release, and untags the RC.
+``vX.Y.Z-rc.M``) triggers QFN certification on the self-hosted Xeon runner
+against the exact already-published immutable GHCR runtime image:
+
+- NUMA 1 ROCm group (``rocm-numa1``, sequential to avoid MI50 overlap):
+  ``4xmi50`` (ROCm TP=4, ``UD-Q4_K_XL``) followed by ``8xmi50`` (ROCm PP 4+4,
+  ``Q8_0``, 256K context, ``FP16`` KV)
+- NUMA 0 CUDA group (``cuda-numa0``, concurrent in parallel with NUMA 1):
+  ``2x3090`` (CUDA TP=2, ``UD-IQ1_M``)
+
+Once all lanes pass all three gates (KLD report, benchmark, and 10-phase
+OpenCode stress), the promoter tags the already-published AVX512, AVX2, and
+ARM64 Docker images, tags and publishes the full GitHub release, and untags
+the RC.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from html import escape
 import math
 from pathlib import Path
 import re
-from typing import Any, Mapping
+import statistics
+from typing import Any, Iterable, Mapping, Sequence
 
 from production_artifacts import digest, positive
 
 RC_CERTIFICATE_SCHEMA = "llaminar.rc-qfn-parallel-certificate.v1"
 RC_IMAGE_TRIAD_SCHEMA = "llaminar.rc-image-triad.v1"
 RC_KLD_REPORT_SCHEMA = "llaminar.rc-qfn-kld-report.v1"
-RC_BENCHMARK_REPORT_SCHEMA = "llaminar.rc-qfn-benchmark-report.v1"
+RC_BENCHMARK_REPORT_SCHEMA = "llaminar.rc-qfn-benchmark-report.v2"
+RC_BENCHMARK_REPORT_LEGACY_SCHEMA = "llaminar.rc-qfn-benchmark-report.v1"
 RC_OPENCODE_REPORT_SCHEMA = "llaminar.rc-qfn-opencode-report.v1"
 
 README_RELEASE_BEGIN = "<!-- latest-release:begin -->"
@@ -43,11 +53,158 @@ QFN_KLD_MIN_TOP5_OVERLAP = 0.80
 QFN_KLD_PREFILL_MIN_TOP1 = 0.75
 QFN_KLD_DECODE_MIN_TOP1 = 0.875
 
-# Canonical production benchmark workload matching scripts/ci/run_model_parity_benchmarks.py.
+# Realistic, non-repetitive benchmark prompts so speculative decoding (Dynamic MTP)
+# measures genuine real-world acceptance rates instead of synthetic token-loop inflation.
+RC_BENCHMARK_PROSE_PROMPT: str = (
+    "Modern distributed inference engines face a fundamental tension between memory bandwidth, "
+    "interconnect latency, and scheduling predictability. When serving mixture-of-experts models "
+    "across multiple accelerators, each decoding step reads billions of quantized parameters while "
+    "producing only a handful of new tokens. Naive kernel pipelines that launch dozens of tiny "
+    "operators per transformer block lose substantial wall-clock time to host dispatch overhead, "
+    "unnecessary global memory round-trips, and pipeline bubbles around cross-device collectives.\n\n"
+    "Persistent cooperative megakernels address these bottlenecks by collapsing participant-local "
+    "computation between mandatory collective and attention boundaries into long-lived device "
+    "launches. Instead of spilling intermediate activations back to high-bandwidth memory between "
+    "normalization, projection, activation, and routing stages, thread blocks exchange tiles "
+    "through shared scratchpad memory and on-chip registers. This layout reduces memory traffic "
+    "and stabilizes execution timing when captured inside whole-graph GPU command streams.\n\n"
+    "Equally important is deterministic resource admission. Before the first prompt arrives, "
+    "a memory authority must reserve every activation arena, key-value cache page, collective "
+    "staging buffer, and expert overlay slot so hot-path execution never performs dynamic "
+    "allocations or synchronous host fallbacks. When hardware topologies span heterogeneous "
+    "PCIe switches or dual-socket NUMA hosts, binding each rank to local accelerators prevents "
+    "cross-socket snooping traffic from starving tensor-parallel reductions.\n\n"
+    "Quantized key-value caches further expand usable context windows without sacrificing "
+    "numerical stability. Applying an orthogonal Hadamard rotation prior to symmetric eight-bit "
+    "quantization spreads activation outliers evenly across channels, preserving attention logits "
+    "at long sequence lengths while halving memory footprint relative to sixteen-bit floating "
+    "point. Combined with prefix caching across multi-turn sessions, long coding conversations "
+    "avoid recomputing unchanged system instructions and repository context.\n\n"
+    "Finally, speculative decoding via multi-token prediction shifts single-request generation "
+    "from strictly memory-bound matrix-vector products toward higher arithmetic intensity. "
+    "A lightweight draft predictor proposes candidate continuations that the main model verifies "
+    "in one batched forward pass, accepting every prefix token that matches the target distribution. "
+    "Write a detailed technical analysis explaining how adaptive speculation depth controllers "
+    "balance draft overhead, verification batch cost, and acceptance probability across varying "
+    "workloads such as free-form prose, structured JSON, and source code:\n\n"
+)
+
+RC_BENCHMARK_CODE_PROMPT: str = (
+    "// Lock-free single-producer single-consumer ring buffer and WAL segment writer in C++20.\n"
+    "#pragma once\n\n"
+    "#include <atomic>\n"
+    "#include <bit>\n"
+    "#include <cstddef>\n"
+    "#include <cstdint>\n"
+    "#include <cstring>\n"
+    "#include <optional>\n"
+    "#include <span>\n"
+    "#include <stdexcept>\n"
+    "#include <string>\n"
+    "#include <vector>\n\n"
+    "namespace storage {\n\n"
+    "struct RecordHeader {\n"
+    "    uint64_t lsn;\n"
+    "    uint32_t payload_bytes;\n"
+    "    uint32_t crc32c;\n"
+    "    uint16_t record_type;\n"
+    "    uint16_t flags;\n"
+    "    uint32_t reserved;\n"
+    "};\n\n"
+    "static_assert(sizeof(RecordHeader) == 24);\n\n"
+    "constexpr uint32_t kWalSegmentMagic = 0x57414C32u;\n"
+    "constexpr uint16_t kWalFormatVersion = 2;\n\n"
+    "struct SegmentFooter {\n"
+    "    uint32_t magic;\n"
+    "    uint16_t version;\n"
+    "    uint16_t flags;\n"
+    "    uint64_t first_lsn;\n"
+    "    uint64_t last_lsn;\n"
+    "    uint64_t record_count;\n"
+    "    uint32_t footer_crc32c;\n"
+    "    uint32_t padding;\n"
+    "};\n\n"
+    "class ByteRingBuffer {\n"
+    "public:\n"
+    "    explicit ByteRingBuffer(std::size_t capacity_pow2)\n"
+    "        : mask_(capacity_pow2 - 1), storage_(capacity_pow2) {\n"
+    "        if (capacity_pow2 < 64 || !std::has_single_bit(capacity_pow2)) {\n"
+    '            throw std::invalid_argument("capacity must be a power of two >= 64");\n'
+    "        }\n"
+    "    }\n\n"
+    "    std::size_t capacity() const noexcept { return storage_.size(); }\n\n"
+    "    std::size_t readable_bytes() const noexcept {\n"
+    "        const auto head = head_.load(std::memory_order_acquire);\n"
+    "        const auto tail = tail_.load(std::memory_order_relaxed);\n"
+    "        return head - tail;\n"
+    "    }\n\n"
+    "    std::size_t writable_bytes() const noexcept {\n"
+    "        const auto head = head_.load(std::memory_order_relaxed);\n"
+    "        const auto tail = tail_.load(std::memory_order_acquire);\n"
+    "        return storage_.size() - (head - tail);\n"
+    "    }\n\n"
+    "    bool try_write(std::span<const std::byte> data) noexcept {\n"
+    "        const auto tail = tail_.load(std::memory_order_acquire);\n"
+    "        const auto head = head_.load(std::memory_order_relaxed);\n"
+    "        const std::size_t free_space = storage_.size() - (head - tail);\n"
+    "        if (data.size() > free_space) {\n"
+    "            return false;\n"
+    "        }\n"
+    "        const std::size_t pos = head & mask_;\n"
+    "        const std::size_t first = std::min(data.size(), storage_.size() - pos);\n"
+    "        std::memcpy(storage_.data() + pos, data.data(), first);\n"
+    "        if (first < data.size()) {\n"
+    "            std::memcpy(storage_.data(), data.data() + first, data.size() - first);\n"
+    "        }\n"
+    "        head_.store(head + data.size(), std::memory_order_release);\n"
+    "        return true;\n"
+    "    }\n\n"
+    "    // Complete try_read(), WalSegmentWriter::append_record(), and crash-recovery\n"
+    "    // WalSegmentReader::scan_valid_records() below with CRC32C verification,\n"
+    "    // wrap-around handling, and partial-tail truncation safety:\n"
+)
+
+RC_BENCHMARK_PROMPTS: dict[str, str] = {
+    "prose": RC_BENCHMARK_PROSE_PROMPT,
+    "code": RC_BENCHMARK_CODE_PROMPT,
+}
+
+
+@dataclass(frozen=True)
+class RCBenchmarkModeSpec:
+    """Typed declaration for one clearly labelled RC benchmark mode."""
+
+    mode_id: str
+    label: str
+    mtp_enabled: bool
+    prompt_kind: str
+
+
+RC_BENCHMARK_MODES: tuple[RCBenchmarkModeSpec, ...] = (
+    RCBenchmarkModeSpec(
+        mode_id="mtp_off",
+        label="MTP Off",
+        mtp_enabled=False,
+        prompt_kind="prose",
+    ),
+    RCBenchmarkModeSpec(
+        mode_id="mtp_dynamic_prose",
+        label="Dynamic MTP (Prose)",
+        mtp_enabled=True,
+        prompt_kind="prose",
+    ),
+    RCBenchmarkModeSpec(
+        mode_id="mtp_dynamic_code",
+        label="Dynamic MTP (Code)",
+        mtp_enabled=True,
+        prompt_kind="code",
+    ),
+)
+
+RC_BENCHMARK_MODE_IDS: tuple[str, ...] = tuple(m.mode_id for m in RC_BENCHMARK_MODES)
+
 RC_BENCHMARK_WORKLOAD: dict[str, Any] = {
-    "schema": 1,
-    "prompt_unit": " test",
-    "prompt_repetitions": 512,
+    "schema": 2,
     "decode_tokens": 256,
     "warmup_iterations": 1,
     "measurement_iterations": 3,
@@ -55,6 +212,21 @@ RC_BENCHMARK_WORKLOAD: dict[str, Any] = {
     "temperature": 0,
     "top_k": 1,
     "top_p": 1,
+    "prompts": {
+        kind: {
+            "bytes": len(text.encode("utf-8")),
+            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        }
+        for kind, text in RC_BENCHMARK_PROMPTS.items()
+    },
+    "modes": {
+        mode.mode_id: {
+            "label": mode.label,
+            "mtp_enabled": mode.mtp_enabled,
+            "prompt_kind": mode.prompt_kind,
+        }
+        for mode in RC_BENCHMARK_MODES
+    },
 }
 
 # Shipping GHCR image variants authenticated and promoted atomically without rebuild.
@@ -83,7 +255,7 @@ REGISTRY_REF_RE = re.compile(r"^ghcr\.io/[^@\s]+@sha256:[0-9a-f]{64}$")
 
 @dataclass(frozen=True)
 class RCLaneSpec:
-    """Typed hardware and model declaration for one parallel Xeon RC lane."""
+    """Typed hardware and model declaration for one Xeon RC certification lane."""
 
     lane_id: str
     display_name: str
@@ -98,12 +270,29 @@ class RCLaneSpec:
     serving_args: tuple[str, ...]
     benchmark_context: int
     kld_plan_args: tuple[str, ...]
+    strategy: str = "tp"
+    execution_group: str = ""
+    pipeline_domains: tuple[tuple[str, int], ...] = ()
+    pipeline_layers: int | None = None
+    require_full_context: bool = False
 
     def device_counts_dict(self) -> dict[str, int]:
         return dict(self.device_counts)
 
     def coding_configuration(self, model_path: Path) -> dict[str, Any]:
         """Build the canonical CodingCell configuration contract for this lane."""
+        planning: dict[str, Any] = {
+            "mode": "auto",
+            "strategy": self.strategy,
+            "device_counts": self.device_counts_dict(),
+            "mpi_ranks": 1,
+        }
+        if self.pipeline_domains:
+            planning["pipeline_domains"] = [
+                {"backend": backend, "devices": devices}
+                for backend, devices in self.pipeline_domains
+            ]
+            planning["pipeline_layers"] = self.pipeline_layers
         return {
             "id": f"rc_qfn_{self.lane_id}",
             "model": str(model_path),
@@ -117,12 +306,7 @@ class RCLaneSpec:
                 "context_length": self.benchmark_context,
                 "readiness_timeout_seconds": 1800,
                 "cell_timeout_seconds": {"AVX512": 7200, "AVX2": 7200},
-                "planning": {
-                    "mode": "auto",
-                    "strategy": "tp",
-                    "device_counts": self.device_counts_dict(),
-                    "mpi_ranks": 1,
-                },
+                "planning": planning,
             },
             "runtime": {
                 "generation": {
@@ -163,6 +347,46 @@ RC_QFN_LANES: tuple[RCLaneSpec, ...] = (
             "--ngram-storage", "ram",
             "--context-length", "4096",
         ),
+        strategy="tp",
+        execution_group="rocm-numa1",
+    ),
+    RCLaneSpec(
+        lane_id="8xmi50",
+        display_name="8xMI50 (ROCm PP 4+4) · QFN Q8_0 (256K FP16 KV)",
+        quant_name="Q8_0",
+        model_relpath="Qwen3.8-Flash-Next-GGUF/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf",
+        mtp_relpath="Qwen3.8-Flash-Next-GGUF/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+        backends="ROCm",
+        device_counts=(("rocm", 8),),
+        port=19082,
+        numa_cpus="28-55",
+        env=(("ROCR_VISIBLE_DEVICES", "1,2,3,4,6,7,8,9"),),
+        serving_args=(
+            "--only-backends", "rocm",
+            "--only-strategies", "pp",
+            "--auto-device-counts", "rocm=8",
+            "--auto-pipeline-stage-widths", "4,4",
+            "--kv-cache-precision", "fp16",
+            "--ngram-storage", "ram",
+        ),
+        benchmark_context=262144,
+        kld_plan_args=(
+            "--only-backends", "rocm",
+            "--only-strategies", "pp",
+            "--auto-device-counts", "rocm=8",
+            "--auto-pipeline-stage-widths", "4,4",
+            "--no-mtp",
+            "--no-prefix-cache",
+            "--activation-precision", "fp32",
+            "--kv-cache-precision", "fp16",
+            "--ngram-storage", "ram",
+            "--context-length", "4096",
+        ),
+        strategy="pp",
+        execution_group="rocm-numa1",
+        pipeline_domains=(("rocm", 4), ("rocm", 4)),
+        pipeline_layers=48,
+        require_full_context=True,
     ),
     RCLaneSpec(
         lane_id="2x3090",
@@ -194,10 +418,42 @@ RC_QFN_LANES: tuple[RCLaneSpec, ...] = (
             "--ngram-storage", "ram",
             "--context-length", "4096",
         ),
+        strategy="tp",
+        execution_group="cuda-numa0",
     ),
 )
 
 RC_LANE_IDS: tuple[str, ...] = tuple(lane.lane_id for lane in RC_QFN_LANES)
+RC_LANES_BY_ID: Mapping[str, RCLaneSpec] = {lane.lane_id: lane for lane in RC_QFN_LANES}
+# Historical two-lane RC QFN releases (e.g. 2026-12-15.1) remain archivable by
+# build_public_docs.py; current certifications strictly require all RC_LANE_IDS.
+RC_LEGACY_TWO_LANE_IDS: tuple[str, ...] = ("4xmi50", "2x3090")
+
+
+def rc_execution_groups(
+    lanes: Sequence[RCLaneSpec] = RC_QFN_LANES,
+) -> tuple[tuple[str, tuple[RCLaneSpec, ...]], ...]:
+    """Partition lanes into disjoint hardware execution groups preserving lane order.
+
+    Distinct execution groups run concurrently across disjoint NUMA nodes and GPU
+    vendors (``rocm-numa1`` in parallel with ``cuda-numa0``), while lanes sharing
+    accelerators within the same group (``4xmi50`` then ``8xmi50`` on NUMA 1)
+    execute strictly sequentially so MI50s 1..4 are never contended.
+    """
+    grouped: dict[str, list[RCLaneSpec]] = {}
+    for lane in lanes:
+        group = lane.execution_group or lane.lane_id
+        grouped.setdefault(group, []).append(lane)
+    return tuple((group, tuple(members)) for group, members in grouped.items())
+
+
+def archived_rc_lane_ids(asset_names: Iterable[str]) -> tuple[str, ...]:
+    """Resolve the exact sealed lane set for an archived RC release asset list."""
+    names = set(asset_names)
+    for candidate in (RC_LANE_IDS, RC_LEGACY_TWO_LANE_IDS):
+        if set(rc_release_asset_names(candidate)) <= names:
+            return candidate
+    raise ValueError("Archived RC release assets do not match a known sealed lane set")
 
 
 def is_rc_tag(tag: str) -> bool:
@@ -288,7 +544,7 @@ def validate_image_triad(triad: Mapping[str, Any], repository: str, revision: st
         seen_ids.add(entry["id"])
 
 
-def rc_release_asset_names() -> list[str]:
+def rc_release_asset_names(lane_ids: Sequence[str] = RC_LANE_IDS) -> list[str]:
     """Return the exact compact release asset inventory attached to a promoted RC release."""
     names = [
         "rc-certificate.json",
@@ -297,7 +553,7 @@ def rc_release_asset_names() -> list[str]:
         "benchmarks.svg",
         "test-run.json",
     ]
-    for lane_id in RC_LANE_IDS:
+    for lane_id in lane_ids:
         names.extend([
             f"kld-{lane_id}.json",
             f"kld-{lane_id}-rows.csv",
@@ -356,9 +612,81 @@ def validate_kld_report(report: Mapping[str, Any], lane_id: str, revision: str, 
         raise ValueError(f"KLD report failed for {lane_id}: summary={summary!r} proofs={proofs!r}")
 
 
-def validate_benchmark_report(report: Mapping[str, Any], lane_id: str, revision: str, image_id: str) -> None:
+def validate_rc_benchmark_measurement(
+    data: Mapping[str, Any],
+    *,
+    mode: RCBenchmarkModeSpec,
+    workload: Mapping[str, Any] = RC_BENCHMARK_WORKLOAD,
+) -> dict[str, Any]:
+    """Validate one raw llaminar2 benchmark JSON against a realistic non-repetitive prompt."""
+    prompt_text = RC_BENCHMARK_PROMPTS[mode.prompt_kind]
+    prompt_bytes = prompt_text.encode("utf-8")
+    if (data.get("schema") != "llaminar.benchmark.v1"
+            or data.get("success") is not True
+            or data.get("prefill_success") is not True
+            or data.get("decode_success") is not True):
+        raise ValueError(f"Benchmark {mode.mode_id} did not complete production prefill and decode")
+    prompt_meta = data.get("prompt") or {}
+    if (prompt_meta.get("sha256") != hashlib.sha256(prompt_bytes).hexdigest()
+            or prompt_meta.get("bytes") != len(prompt_bytes)):
+        raise ValueError(f"Benchmark {mode.mode_id} prompt identity mismatch")
+    mtp_meta = data.get("mtp") or {}
+    if bool(mtp_meta.get("config_enabled")) is not mode.mtp_enabled:
+        raise ValueError(
+            f"Benchmark {mode.mode_id} expected mtp.config_enabled={mode.mtp_enabled}, "
+            f"got {mtp_meta.get('config_enabled')!r}"
+        )
+    count = int(workload["measurement_iterations"])
+    rows = data.get("iterations") or []
+    if (data.get("measurement_iterations") != count
+            or len(rows) != count
+            or data.get("warmup_iterations") != int(workload["warmup_iterations"])):
+        raise ValueError(f"Benchmark {mode.mode_id} omitted warmup or measured iterations")
+    samples: dict[str, list[float]] = {"prefill": [], "decode": []}
+    prefill_counts: set[int] = set()
+    for row in rows:
+        tokens = row.get("tokens") or {}
+        if tokens.get("decode") != int(workload["decode_tokens"]):
+            raise ValueError(f"Benchmark {mode.mode_id} decode truncated (got {tokens.get('decode')})")
+        prefill_counts.add(int(positive(tokens.get("prefill"))))
+        rates = row.get("throughput_tokens_per_sec") or {}
+        samples["prefill"].append(positive(rates.get("prefill")))
+        samples["decode"].append(positive(rates.get("decode_after_prefill")))
+    if len(prefill_counts) != 1:
+        raise ValueError(f"Benchmark {mode.mode_id} prefill token count varied across iterations")
+    result: dict[str, Any] = {
+        "mode_id": mode.mode_id,
+        "label": mode.label,
+        "mtp_enabled": mode.mtp_enabled,
+        "prompt_kind": mode.prompt_kind,
+        "prompt_sha256": prompt_meta["sha256"],
+        "prefill_tokens": next(iter(prefill_counts)),
+        "decode_tokens": int(workload["decode_tokens"]),
+        "tokens_per_second": {
+            "prefill": float(statistics.median(samples["prefill"])),
+            "decode": float(statistics.median(samples["decode"])),
+        },
+        "samples": samples,
+    }
+    if mode.mtp_enabled:
+        acc = mtp_meta.get("acceptance_rate")
+        if isinstance(acc, (int, float)) and math.isfinite(float(acc)):
+            result["mtp_acceptance_rate"] = float(acc)
+    return result
+
+
+def validate_benchmark_report(
+    report: Mapping[str, Any],
+    lane_id: str,
+    revision: str,
+    image_id: str,
+    *,
+    allow_legacy_v1: bool = False,
+) -> None:
     """Validate one lane's production benchmark measurement."""
-    if (report.get("schema") != RC_BENCHMARK_REPORT_SCHEMA
+    schema = report.get("schema")
+    is_legacy = allow_legacy_v1 and schema == RC_BENCHMARK_REPORT_LEGACY_SCHEMA
+    if ((schema != RC_BENCHMARK_REPORT_SCHEMA and not is_legacy)
             or report.get("lane_id") != lane_id
             or report.get("source_revision") != revision
             or report.get("runtime_image") != image_id
@@ -368,12 +696,54 @@ def validate_benchmark_report(report: Mapping[str, Any], lane_id: str, revision:
     rates = report.get("tokens_per_second")
     if not isinstance(rates, Mapping):
         raise ValueError(f"Benchmark report missing throughput rates for {lane_id}")
+    if is_legacy:
+        positive(rates.get("prefill"))
+        positive(rates.get("decode"))
+        return
+    modes = report.get("modes")
+    if not isinstance(modes, Mapping) or set(modes) != set(RC_BENCHMARK_MODE_IDS):
+        raise ValueError(
+            f"Benchmark report for {lane_id} must declare modes {RC_BENCHMARK_MODE_IDS}"
+        )
+    for spec in RC_BENCHMARK_MODES:
+        entry = modes[spec.mode_id]
+        if (not isinstance(entry, Mapping)
+                or entry.get("mtp_enabled") is not spec.mtp_enabled
+                or entry.get("prompt_kind") != spec.prompt_kind):
+            raise ValueError(f"Benchmark mode {spec.mode_id} metadata mismatch for {lane_id}")
+        positive(entry.get("prefill_tokens"))
+        mode_rates = entry.get("tokens_per_second")
+        if not isinstance(mode_rates, Mapping):
+            raise ValueError(f"Benchmark mode {spec.mode_id} missing throughput rates for {lane_id}")
+        positive(mode_rates.get("prefill"))
+        positive(mode_rates.get("decode"))
     positive(rates.get("prefill"))
-    positive(rates.get("decode"))
+    positive(rates.get("decode_mtp_off"))
+    positive(rates.get("decode_mtp_dynamic_prose"))
+    positive(rates.get("decode_mtp_dynamic_code"))
+
+
+def benchmark_summary_rates(report: Mapping[str, Any]) -> dict[str, float | None]:
+    """Extract normalized throughput rates for both v2 multi-mode and legacy v1 reports."""
+    if report.get("schema") == RC_BENCHMARK_REPORT_SCHEMA and isinstance(report.get("modes"), Mapping):
+        modes = report["modes"]
+        return {
+            "prefill": float(modes["mtp_off"]["tokens_per_second"]["prefill"]),
+            "decode_mtp_off": float(modes["mtp_off"]["tokens_per_second"]["decode"]),
+            "decode_mtp_dynamic_prose": float(modes["mtp_dynamic_prose"]["tokens_per_second"]["decode"]),
+            "decode_mtp_dynamic_code": float(modes["mtp_dynamic_code"]["tokens_per_second"]["decode"]),
+        }
+    rates = report["tokens_per_second"]
+    return {
+        "prefill": float(rates["prefill"]),
+        "decode_mtp_off": None,
+        "decode_mtp_dynamic_prose": float(rates["decode"]),
+        "decode_mtp_dynamic_code": None,
+    }
 
 
 def validate_opencode_report(report: Mapping[str, Any], lane_id: str, revision: str, image_id: str) -> None:
-    """Validate one lane's five-phase OpenCode stress proof."""
+    """Validate one lane's ten-phase OpenCode stress proof."""
     if (report.get("schema") != RC_OPENCODE_REPORT_SCHEMA
             or report.get("lane_id") != lane_id
             or report.get("source_revision") != revision
@@ -391,6 +761,16 @@ def validate_opencode_report(report: Mapping[str, Any], lane_id: str, revision: 
             or controller.get("observer_retired") is not True
             or controller.get("workload_returncode") != 0):
         raise ValueError(f"OpenCode controller lifecycle incomplete for {lane_id}")
+    lane = RC_LANES_BY_ID.get(lane_id)
+    if lane is not None and lane.require_full_context:
+        admission = controller.get("context_admission")
+        if (not isinstance(admission, Mapping)
+                or admission.get("context_tokens") != lane.benchmark_context
+                or admission.get("model_maximum_admitted") is not True):
+            raise ValueError(
+                f"OpenCode lane {lane_id} did not admit required full context "
+                f"{lane.benchmark_context}: {admission!r}"
+            )
 
 
 def validate_rc_certificate(
@@ -403,8 +783,10 @@ def validate_rc_certificate(
     lanes: Mapping[str, Mapping[str, Mapping[str, Any]]],
     expected_rc_tag: str | None = None,
     expected_release_tag: str | None = None,
+    allow_legacy_v1_benchmark: bool = False,
+    allow_legacy_two_lane: bool = False,
 ) -> None:
-    """Revalidate the sealed RC certificate against its image triad and all 6 lane reports."""
+    """Revalidate the sealed RC certificate against its image triad and all lane reports."""
     if (certificate.get("schema") != RC_CERTIFICATE_SCHEMA
             or certificate.get("complete") is not True
             or certificate.get("passed") is not True
@@ -427,14 +809,32 @@ def validate_rc_certificate(
         raise ValueError("RC certificate image triad digest mismatch")
     avx512_id = triad["images"]["AVX512"]["id"]
     cert_lanes = certificate.get("lanes")
-    if not isinstance(cert_lanes, Mapping) or set(cert_lanes) != set(RC_LANE_IDS):
-        raise ValueError("RC certificate must cover both 4xmi50 and 2x3090 lanes")
-    if set(lanes) != set(RC_LANE_IDS):
-        raise ValueError("Provided lane reports do not cover both 4xmi50 and 2x3090")
-    for lane_id in RC_LANE_IDS:
+    allowed_lane_sets = [RC_LANE_IDS]
+    if allow_legacy_two_lane:
+        allowed_lane_sets.append(RC_LEGACY_TWO_LANE_IDS)
+    expected_lane_ids: tuple[str, ...] | None = None
+    if isinstance(cert_lanes, Mapping):
+        for candidate in allowed_lane_sets:
+            if set(cert_lanes) == set(candidate):
+                expected_lane_ids = candidate
+                break
+    if expected_lane_ids is None:
+        raise ValueError(
+            f"RC certificate must cover all required lanes {RC_LANE_IDS}; got "
+            f"{sorted(cert_lanes) if isinstance(cert_lanes, Mapping) else cert_lanes!r}"
+        )
+    if set(lanes) != set(expected_lane_ids):
+        raise ValueError(f"Provided lane reports do not cover required lanes {expected_lane_ids}")
+    for lane_id in expected_lane_ids:
         lane_reports = lanes[lane_id]
         validate_kld_report(lane_reports["kld"], lane_id, revision, avx512_id)
-        validate_benchmark_report(lane_reports["benchmark"], lane_id, revision, avx512_id)
+        validate_benchmark_report(
+            lane_reports["benchmark"],
+            lane_id,
+            revision,
+            avx512_id,
+            allow_legacy_v1=allow_legacy_v1_benchmark,
+        )
         validate_opencode_report(lane_reports["opencode"], lane_id, revision, avx512_id)
         recorded = cert_lanes[lane_id]
         if (recorded.get("passed") is not True
@@ -448,48 +848,69 @@ def render_rc_benchmarks_svg(
     certificate: Mapping[str, Any],
     benchmarks: Mapping[str, Mapping[str, Any]],
 ) -> str:
-    """Render a compact deterministic SVG throughput chart for the certified RC lanes."""
-    width, row_height, header = 760, 84, 72
-    height = header + row_height * len(RC_QFN_LANES) + 32
-    max_prefill = max(float(benchmarks[l.lane_id]["tokens_per_second"]["prefill"]) for l in RC_QFN_LANES)
-    max_decode = max(float(benchmarks[l.lane_id]["tokens_per_second"]["decode"]) for l in RC_QFN_LANES)
+    """Render a clearly labelled deterministic SVG throughput chart across MTP Off and Dynamic MTP (Prose/Code)."""
+    selected_lanes = tuple(lane for lane in RC_QFN_LANES if lane.lane_id in benchmarks)
+    if not selected_lanes:
+        raise ValueError("Cannot render RC benchmark chart without lane data")
+    width, row_height, header = 840, 138, 76
+    height = header + row_height * len(selected_lanes) + 28
+    parsed = {lane.lane_id: benchmark_summary_rates(benchmarks[lane.lane_id]) for lane in selected_lanes}
+    max_prefill = max(float(parsed[l.lane_id]["prefill"]) for l in selected_lanes)
+    decode_vals = [
+        float(val)
+        for l in selected_lanes
+        for key in ("decode_mtp_off", "decode_mtp_dynamic_prose", "decode_mtp_dynamic_code")
+        for val in (parsed[l.lane_id][key],)
+        if val is not None
+    ]
+    max_decode = max(decode_vals)
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#0f172a"/>',
-        '<text x="24" y="34" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" '
+        '<text x="24" y="32" fill="#f8fafc" font-family="ui-sans-serif,system-ui,sans-serif" '
         f'font-size="18" font-weight="600">Llaminar {escape(str(certificate["release_tag"]))} — '
         'Certified QFN Throughput (AVX512 Runtime)</text>',
-        '<text x="24" y="54" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="12">'
-        f'commit {escape(str(certificate["source_revision"])[:12])} · parallel Xeon RC certification (4xMI50 || 2xRTX 3090)</text>',
+        '<text x="24" y="54" fill="#94a3b8" font-family="ui-monospace,monospace" font-size="11.5">'
+        f'commit {escape(str(certificate["source_revision"])[:12])} · non-repetitive prose &amp; C++20 code prompts · '
+        '256-tok decode · median of 3 runs</text>',
     ]
-    bar_x, bar_max = 260, 380
-    for idx, lane in enumerate(RC_QFN_LANES):
+    bar_x, bar_max = 264, 340
+    for idx, lane in enumerate(selected_lanes):
         y = header + idx * row_height
-        rates = benchmarks[lane.lane_id]["tokens_per_second"]
-        pf = float(rates["prefill"])
-        dec = float(rates["decode"])
-        pf_w = max(4.0, bar_max * (pf / max_prefill))
-        dec_w = max(4.0, bar_max * (dec / max_decode))
+        rates = parsed[lane.lane_id]
         lines.append(
-            f'<text x="24" y="{y + 24}" fill="#e2e8f0" font-family="ui-sans-serif,system-ui,sans-serif" '
-            f'font-size="13" font-weight="600">{escape(lane.display_name)}</text>'
+            f'<text x="24" y="{y + 18}" fill="#f1f5f9" font-family="ui-sans-serif,system-ui,sans-serif" '
+            f'font-size="13.5" font-weight="600">{escape(lane.display_name)}</text>'
         )
-        lines.append(
-            f'<rect x="{bar_x}" y="{y + 10}" width="{pf_w:.1f}" height="18" rx="4" fill="#38bdf8"/>'
-        )
-        lines.append(
-            f'<text x="{bar_x + pf_w + 8:.1f}" y="{y + 24}" fill="#bae6fd" font-family="ui-monospace,monospace" '
-            f'font-size="12">Prefill {pf:,.1f} tok/s</text>'
-        )
-        lines.append(
-            f'<rect x="{bar_x}" y="{y + 36}" width="{dec_w:.1f}" height="18" rx="4" fill="#34d399"/>'
-        )
-        lines.append(
-            f'<text x="{bar_x + dec_w + 8:.1f}" y="{y + 50}" fill="#a7f3d0" font-family="ui-monospace,monospace" '
-            f'font-size="12">Decode {dec:,.1f} tok/s</text>'
-        )
+        bars: list[tuple[str, float, float, str, str]] = [
+            ("Prefill (MTP Off)", float(rates["prefill"]), max_prefill, "#38bdf8", "#bae6fd"),
+        ]
+        if rates["decode_mtp_off"] is not None:
+            bars.append(("Decode · MTP Off", float(rates["decode_mtp_off"]), max_decode, "#fbbf24", "#fde68a"))
+        if rates["decode_mtp_dynamic_prose"] is not None:
+            bars.append(("Decode · Dynamic MTP (Prose)", float(rates["decode_mtp_dynamic_prose"]), max_decode, "#34d399", "#a7f3d0"))
+        if rates["decode_mtp_dynamic_code"] is not None:
+            bars.append(("Decode · Dynamic MTP (Code)", float(rates["decode_mtp_dynamic_code"]), max_decode, "#a78bfa", "#ddd6fe"))
+        for b_idx, (label, val, scale, fill, text_fill) in enumerate(bars):
+            by = y + 28 + b_idx * 24
+            bw = max(4.0, bar_max * (val / scale))
+            lines.append(
+                f'<text x="24" y="{by + 13}" fill="#cbd5e1" font-family="ui-sans-serif,system-ui,sans-serif" '
+                f'font-size="11.5">{escape(label)}</text>'
+            )
+            lines.append(
+                f'<rect x="{bar_x}" y="{by}" width="{bw:.1f}" height="16" rx="4" fill="{fill}"/>'
+            )
+            lines.append(
+                f'<text x="{bar_x + bw + 8:.1f}" y="{by + 13}" fill="{text_fill}" font-family="ui-monospace,monospace" '
+                f'font-size="11.5">{val:,.1f} tok/s</text>'
+            )
     lines.append("</svg>\n")
     return "\n".join(lines)
+
+
+def _format_tps(value: float | None) -> str:
+    return f"{value:,.1f}" if value is not None else "—"
 
 
 def render_rc_release_notes(
@@ -519,28 +940,35 @@ def render_rc_release_notes(
         "## Parallel Xeon QFN Certification",
         "",
         f"Promoted automatically from RC tag `{rc_tag}` after [certification run]({run_url}) "
-        "passed **KLD accuracy**, **production benchmarks**, and **5-phase OpenCode stress** "
-        "in parallel across `4xMI50` (NUMA 1, ROCm TP=4) and `2xRTX 3090` (NUMA 0, CUDA TP=2).",
+        "passed **KLD accuracy**, **production benchmarks** (MTP Off + Dynamic MTP on realistic "
+        "non-repetitive prose and C++20 code prompts), and **10-phase OpenCode stress** "
+        "across `4xMI50` (NUMA 1, ROCm TP=4), `8xMI50` (NUMA 1, ROCm PP 4+4, Q8_0 256K FP16 KV), "
+        "and `2xRTX 3090` (NUMA 0, CUDA TP=2).",
         "",
-        "| Lane | Quant | Prefill tok/s | Decode tok/s | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 5-Phase |",
-        "|---|---|---:|---:|---|---|---:|---:|",
+        "| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | KLD Prefill (mean / max) | KLD Decode (mean / max) | Reset Replay | OpenCode 10-Phase |",
+        "|---|---|---:|---:|---:|---:|---|---|---:|---:|",
     ])
     for lane in RC_QFN_LANES:
         kld = lanes[lane.lane_id]["kld"]
-        bench = lanes[lane.lane_id]["benchmark"]
+        rates = benchmark_summary_rates(lanes[lane.lane_id]["benchmark"])
         oc = lanes[lane.lane_id]["opencode"]
         pf_kld = kld["summary"]["prefill"]
         dec_kld = kld["summary"]["decode"]
-        pf_tps = bench["tokens_per_second"]["prefill"]
-        dec_tps = bench["tokens_per_second"]["decode"]
         oc_reqs = oc.get("controller", {}).get("app", {}).get("request_count", "?")
         lines.append(
-            f"| {lane.display_name} | `{lane.quant_name}` | {pf_tps:,.1f} | {dec_tps:,.1f} "
+            f"| {lane.display_name} | `{lane.quant_name}` "
+            f"| {_format_tps(rates['prefill'])} "
+            f"| {_format_tps(rates['decode_mtp_off'])} "
+            f"| {_format_tps(rates['decode_mtp_dynamic_prose'])} "
+            f"| {_format_tps(rates['decode_mtp_dynamic_code'])} "
             f"| `{pf_kld['mean_kl_nats']:.6f}` / `{pf_kld['max_kl_nats']:.6f}` "
             f"| `{dec_kld['mean_kl_nats']:.6f}` / `{dec_kld['max_kl_nats']:.6f}` "
             f"| Byte-identical | PASS ({oc_reqs} reqs) |"
         )
     lines.extend([
+        "",
+        "_Benchmarks report median tok/s of 3 measured runs (1 warmup, 256 decode tokens, greedy `temp=0`) "
+        "on realistic non-repetitive prose (437 tok) and C++20 code (743 tok) prompts._",
         "",
         "### Attached Evidence",
         "",
@@ -607,26 +1035,35 @@ def render_readme_latest_release(
         cert_link = f" ([certification run]({run_url}))" if run_url else ""
         lines.extend([
             "",
-            f"Certified in parallel on `llaminar-xeon`{cert_link} across `4xMI50` (ROCm TP=4) "
-            "and `2xRTX 3090` (CUDA TP=2) for full-vocabulary PyTorch/HF KLD accuracy, production "
-            "benchmarks, and 5-phase OpenCode stress:",
+            f"Certified on `llaminar-xeon`{cert_link} across `4xMI50` (ROCm TP=4), "
+            "`8xMI50` (ROCm PP 4+4, Q8_0 256K FP16 KV), and `2xRTX 3090` (CUDA TP=2) "
+            "for full-vocabulary PyTorch/HF KLD accuracy, production "
+            "benchmarks (MTP Off + Dynamic MTP on realistic prose & C++20 code prompts), and "
+            "10-phase OpenCode stress:",
             "",
-            "| Lane | Quant | Prefill tok/s | Decode tok/s | KLD Prefill (mean) | KLD Decode (mean) | OpenCode 5-Phase |",
-            "|---|---|---:|---:|---:|---:|---:|",
+            "| Lane | Quant | Prefill · MTP Off (tok/s) | Decode · MTP Off (tok/s) | Decode · Dynamic MTP Prose (tok/s) | Decode · Dynamic MTP Code (tok/s) | KLD Prefill (mean) | KLD Decode (mean) | OpenCode 10-Phase |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for lane in RC_QFN_LANES:
             kld = lanes[lane.lane_id]["kld"]
-            bench = lanes[lane.lane_id]["benchmark"]
+            rates = benchmark_summary_rates(lanes[lane.lane_id]["benchmark"])
             oc = lanes[lane.lane_id]["opencode"]
-            pf_tps = bench["tokens_per_second"]["prefill"]
-            dec_tps = bench["tokens_per_second"]["decode"]
             pf_kl = kld["summary"]["prefill"]["mean_kl_nats"]
             dec_kl = kld["summary"]["decode"]["mean_kl_nats"]
             oc_reqs = oc.get("controller", {}).get("app", {}).get("request_count", "?")
             lines.append(
-                f"| {lane.display_name} | `{lane.quant_name}` | {pf_tps:,.1f} | {dec_tps:,.1f} "
+                f"| {lane.display_name} | `{lane.quant_name}` "
+                f"| {_format_tps(rates['prefill'])} "
+                f"| {_format_tps(rates['decode_mtp_off'])} "
+                f"| {_format_tps(rates['decode_mtp_dynamic_prose'])} "
+                f"| {_format_tps(rates['decode_mtp_dynamic_code'])} "
                 f"| `{pf_kl:.6f}` | `{dec_kl:.6f}` | PASS ({oc_reqs} reqs) |"
             )
+        lines.extend([
+            "",
+            "_Benchmarks report median tok/s of 3 measured runs (1 warmup, 256 decode tokens, greedy `temp=0`) "
+            "on realistic non-repetitive prose (437 tok) and C++20 code (743 tok) prompts._",
+        ])
 
     lines.extend([
         "",

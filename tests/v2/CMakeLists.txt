@@ -505,6 +505,12 @@ function(add_v2_test TEST_NAME)
     set(TEST_MPI_PLACEMENT --bind-to socket --map-by socket)
     if("${ARG_LABELS}" MATCHES "Unit" AND ARG_MPI_PROCS EQUAL 1)
         set(TEST_MPI_PLACEMENT --bind-to none --map-by slot)
+    elseif(V2_TEST_SOCKETS LESS ARG_MPI_PROCS)
+        # Cloud test VMs can have fewer logical CPUs per socket (e.g. 2 CPUs)
+        # than multi-rank protocol tests (e.g. -np 3/4/8). OpenMPI's
+        # --oversubscribe permits extra slots, but --bind-to socket still fails
+        # unless overload-allowed is declared on the binding directive.
+        set(TEST_MPI_PLACEMENT --bind-to socket:overload-allowed --map-by socket)
     endif()
 
     # MPI selects its native shared-memory copy mechanism; explicit operator
@@ -796,7 +802,7 @@ function(discover_v2_parity_tests TARGET)
     cmake_parse_arguments(
         ARG
         "MODEL_FREE_NATIVE"
-        "MPI_PROCS;TEST_PREFIX;TIMEOUT;PRODUCTION_PERF_STATS_FILTER;SOURCE_ADMISSION_MTP_SOURCE_KIND;SOURCE_ADMISSION_TIMEOUT"
+        "MPI_PROCS;TEST_PREFIX;TIMEOUT;PRODUCTION_PERF_STATS_FILTER;SOURCE_ADMISSION_MTP_SOURCE_KIND;SOURCE_ADMISSION_TIMEOUT;DISCOVERY_EXECUTABLE"
         "NATIVE_BACKENDS;LABELS;MODEL_FILES;CPU_MODEL_FILES;CUDA_MODEL_FILES;ROCM_MODEL_FILES;PRODUCTION_ISOLATED_TESTS;SOURCE_ADMISSION_MTP_MODEL_FILES;ENVIRONMENT"
         ${ARGN})
     # Native discovery retains the explicitly selected original Release owner;
@@ -819,6 +825,17 @@ function(discover_v2_parity_tests TARGET)
         message(FATAL_ERROR "Parity discovery requires the original MPI session helper target")
     endif()
     add_dependencies(${TARGET} llaminar_mpi_session)
+
+    set(_discovery_executable_arg "")
+    set(_discovery_executable_identity "")
+    if(ARG_DISCOVERY_EXECUTABLE)
+        if(NOT TARGET ${ARG_DISCOVERY_EXECUTABLE})
+            message(FATAL_ERROR "Parity discovery DISCOVERY_EXECUTABLE target does not exist: ${ARG_DISCOVERY_EXECUTABLE}")
+        endif()
+        add_dependencies(${TARGET} ${ARG_DISCOVERY_EXECUTABLE})
+        set(_discovery_executable_arg "$<TARGET_FILE:${ARG_DISCOVERY_EXECUTABLE}>")
+        set(_discovery_executable_identity "discovery_executable=$<TARGET_FILE:${ARG_DISCOVERY_EXECUTABLE}>\n")
+    endif()
 
     # The same executable inventory serves numerical and tagged HTTP discovery.
     # No runner or CI adapter maintains a second list of model binaries.
@@ -898,6 +915,7 @@ function(discover_v2_parity_tests TARGET)
     endif()
     string(CONCAT _discovery_identity
         "${_native_identity}"
+        "${_discovery_executable_identity}"
         "target=${TARGET}\n"
         "mpi_session_helper=$<TARGET_FILE:llaminar_mpi_session>\n"
         "mpi_session_root=${CMAKE_CURRENT_BINARY_DIR}/mpi-sessions/parity\n"
@@ -923,6 +941,10 @@ function(discover_v2_parity_tests TARGET)
     file(GENERATE OUTPUT "${_discovery_identity_file}" CONTENT "${_discovery_identity}")
     set_property(TARGET ${TARGET} APPEND PROPERTY
         LINK_DEPENDS "${_discovery_identity_file}" "$<TARGET_FILE:llaminar_mpi_session>")
+    if(ARG_DISCOVERY_EXECUTABLE)
+        set_property(TARGET ${TARGET} APPEND PROPERTY
+            LINK_DEPENDS "$<TARGET_FILE:${ARG_DISCOVERY_EXECUTABLE}>")
+    endif()
 
     # Working directory: project root (CMAKE_SOURCE_DIR is src/v2, go up two levels)
     get_filename_component(_working_dir "${CMAKE_SOURCE_DIR}/../.." ABSOLUTE)
@@ -934,6 +956,7 @@ function(discover_v2_parity_tests TARGET)
             -D "MODEL_FREE_NATIVE=${ARG_MODEL_FREE_NATIVE}"
             -D "NATIVE_BACKENDS=${ARG_NATIVE_BACKENDS}"
             -D "TEST_EXECUTABLE=$<TARGET_FILE:${TARGET}>"
+            -D "DISCOVERY_EXECUTABLE=${_discovery_executable_arg}"
             -D "CTEST_FILE=${_ctest_file}"
             -D "MPI_SESSION_HELPER=$<TARGET_FILE:llaminar_mpi_session>"
             -D "MPI_SESSION_ROOT=${CMAKE_CURRENT_BINARY_DIR}/mpi-sessions/parity"
@@ -1326,15 +1349,19 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 90)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4ResidentNativeAttentionRoleReplay)
-    foreach(depth IN ITEMS 256K 1M Shape)
-        add_v2_test(V2_Integration_CUDA_DeepSeekV4PartitionedIndexer${depth}Replay
-            COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-                --gtest_filter=DeepSeekV4CUDAKernels.PartitionedIndexer${depth}Replay
-            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression;ByteExact"
-            ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
-            MPI_PROCS 1 NO_MODELS TIMEOUT 90)
-        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PartitionedIndexer${depth}Replay)
-    endforeach()
+    # The counted Hopper prefill roster exists only in a decoded-sparse sm_90
+    # image and runs only on an sm_90 ordinal; the scheduler owns that skip.
+    if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
+        foreach(depth IN ITEMS 256K 1M Shape)
+            add_v2_test(V2_Integration_CUDA_DeepSeekV4PartitionedIndexer${depth}Replay
+                COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                    --gtest_filter=DeepSeekV4CUDAKernels.PartitionedIndexer${depth}Replay
+                LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression;ByteExact;NativeISA-sm_90;LocalHostOrdinal0"
+                ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+                CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 90)
+            list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PartitionedIndexer${depth}Replay)
+        endforeach()
+    endif()
     add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedSparseAttentionTileReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.CountedSparseAttentionTileReplay
@@ -1346,7 +1373,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedHopperTPDecodedKVReplay
             COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                 --gtest_filter=DeepSeekV4CUDAKernels.CountedHopperTPDecodedKVReplay
-            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;ByteExact;Regression"
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;ByteExact;Regression;NativeISA-sm_90;LocalHostOrdinal0"
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
             CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedHopperTPDecodedKVReplay)
@@ -1384,7 +1411,7 @@ if(HAVE_CUDA)
         add_v2_test(V2_Integration_CUDA_DeepSeekV4CountedPairedSharedReplay
             COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
                 --gtest_filter=DeepSeekV4CUDAKernels.CountedPairedSharedReplay
-            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;Regression"
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;GraphCapture;Regression;NativeISA-sm_90;LocalHostOrdinal0"
             ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=0;LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
             CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 120)
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4CountedInlinePostReplay
@@ -1489,13 +1516,15 @@ if(HAVE_CUDA)
         ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
         MPI_PROCS 1 NO_MODELS TIMEOUT 120)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4PackedPrefillRoutedChunkReplay)
-    add_v2_test(V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay
-        COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
-            --gtest_filter=DeepSeekV4CUDAKernels.JoinedPrefillGridReplay
-        LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression"
-        ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
-        MPI_PROCS 1 NO_MODELS TIMEOUT 60)
-    list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay)
+    if(LLAMINAR_DSV4_DECODED_SPARSE_COMPILED)
+        add_v2_test(V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay
+            COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
+                --gtest_filter=DeepSeekV4CUDAKernels.JoinedPrefillGridReplay
+            LABELS "V2;Integration;ProductionTestPreflight;CUDA;DeepSeekV4;Replay;Regression;NativeISA-sm_90;LocalHostOrdinal0"
+            ENVIRONMENT "LLAMINAR_SKIP_CUDA_STARTUP=0;LLAMINAR_SKIP_ROCM_STARTUP=1"
+            CUDA_DEVICES 1 MPI_PROCS 1 NO_MODELS NO_MPI TIMEOUT 60)
+        list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDA_DeepSeekV4JoinedPrefillGridReplay)
+    endif()
     add_v2_test(V2_Integration_CUDA_DeepSeekV4PackedPrefillRouterTileReplay
         COMMAND $<TARGET_FILE:v2_test_deepseek4_cuda_kernels>
             --gtest_filter=DeepSeekV4CUDAKernels.PackedPrefillRouterTileReplay
@@ -6595,7 +6624,7 @@ list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_ImageGateCancellat
 add_test(NAME V2_Integration_PRGateContract
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_image_gate.py
-            ImageGateTests.test_pr_runs_both_isas_on_separate_dedicated_runners
+            ImageGateTests.test_pr_fans_out_cloud_compilation_host_shards_and_parallel_gpu_preflight
             ImageGateTests.test_pr_executes_in_exact_test_image_without_devices_or_models
             ImageGateTests.test_arm64_pr_driver_runs_only_scoped_unit_and_host_tests
             ImageGateTests.test_auto_merge_waits_for_protected_pr_gate
@@ -7096,6 +7125,22 @@ add_test(NAME V2_Integration_GeneralCompatDispatchWarningsPolicy
 )
 set_tests_properties(V2_Integration_GeneralCompatDispatchWarningsPolicy PROPERTIES
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GPU;CUDA;ROCm;Logging;SourcePolicy;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Unit_Static_ROCmMI50SafePersistentGrid
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_rocm_mi50_safe_persistent_grid.py
+)
+set_tests_properties(V2_Unit_Static_ROCmMI50SafePersistentGrid PROPERTIES
+    LABELS "V2;Unit;StaticAnalysis;GPU;ROCm;SourcePolicy;DeviceFree;Regression"
+    TIMEOUT 30
+)
+add_test(NAME V2_Integration_ROCmMI50SafePersistentGridPolicy
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/unit/scripts/test_rocm_mi50_safe_persistent_grid.py
+)
+set_tests_properties(V2_Integration_ROCmMI50SafePersistentGridPolicy PROPERTIES
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;GPU;ROCm;SourcePolicy;Regression"
     TIMEOUT 30
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_GeneralCompatDispatchWarningsPolicy)
@@ -18800,6 +18845,13 @@ add_v2_test(V2_Integration_MTPBellmanDinkelbachStopping
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPBellmanDinkelbachStopping)
+add_v2_test(V2_Integration_MTPContextHeadroomBoundsVerifierAndSidecar
+    COMMAND $<TARGET_FILE:v2_test_mtp_bellman_dinkelbach_stopping>
+        --gtest_filter=MTPBellmanDinkelbachStopping.ContextHeadroomBoundsDynamicRegimeARegimeBAndFixedDepthWithoutTrap
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;MTP;KVCache;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+    ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_MTPContextHeadroomBoundsVerifierAndSidecar)
 
 # Batch 31 Tracks 104-107 Unified Dynamic MTP 2.0 proofs and host/device replay (device-free).
 add_executable(v2_test_mtp_dynamic_policy2
@@ -30473,7 +30525,7 @@ if(HAVE_CUDA)
             ${CMAKE_CURRENT_SOURCE_DIR}/integration/execution/graph/test_native_graph_stage_timing.py
             --observer $<TARGET_FILE:v2_cuda_native_graph_event_observer>
             --gpu-test $<TARGET_FILE:v2_test_gpu_graph_capture_execution_cuda>
-            --output-root ${CMAKE_CURRENT_BINARY_DIR}/native-stage-timing-preflight
+            --output-root ${CMAKE_BINARY_DIR}/Testing/native-stage-timing-preflight
         LABELS "V2;Integration;ProductionTestPreflight;CUDA;GraphCapture;Observability;Timing;Regression"
         MPI_PROCS 1 NO_MODELS RESOURCE_LOCK cuda_gpu_0 TIMEOUT 60)
     list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_CUDANativeGraphStageTiming)
@@ -34129,6 +34181,14 @@ add_v2_test(V2_Integration_OriginalPipelineProducerReceiptOwnership
     MPI_PROCS 1 NO_MPI NO_MODELS
 )
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_OriginalPipelineProducerReceiptOwnership)
+
+add_v2_test(V2_Integration_PrefixHarvestArchiveOrdersDeviceTimeline
+    COMMAND $<TARGET_FILE:v2_test_device_execution_timeline>
+        --gtest_filter=Test__DeviceExecutionTimeline.PrefixHarvestArchiveOrdersSidecarAndMainForwardWithoutHostSync
+    LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;PrefixCache;GraphCapture;Synchronization;Regression"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
+)
+list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_PrefixHarvestArchiveOrdersDeviceTimeline)
 
 add_executable(v2_test_prefill_graph_capture_dynamic_params unit/stages/Test__PrefillGraphCaptureDynamicParams.cpp)
 target_include_directories(v2_test_prefill_graph_capture_dynamic_params PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -45019,6 +45079,11 @@ if(TEST V2_Integration_MPIBootstrapNativeApplicationBoundary)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/V2CPUArchitectureTests.cmake")
+if(TARGET v2_integration_captured_transfer_channel AND
+   ((HAVE_CUDA AND HAVE_NCCL) OR (HAVE_ROCM AND HAVE_RCCL)))
+    add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/native_codec_inventory"
+        "${CMAKE_CURRENT_BINARY_DIR}/native_codec_inventory")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/V2CPUHostCompilerTests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/V2ARMEnvelopeWorkflowTests.cmake")
 
@@ -45330,14 +45395,16 @@ foreach(QFN_PROVIDER_BACKEND IN ITEMS CUDA ROCm)
             set(QFN_PROVIDER_LOCK rocm_gpu_0)
         endif()
         add_v2_test(V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderSourceReplay
-            COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
-                --gtest_filter=PooledImmutableProviderSourceDevice.${QFN_PROVIDER_BACKEND}CapturedRealProviderResetReplay
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py
+                $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
+                --gtest_filter=Capacity/ProviderCapacityReplay.${QFN_PROVIDER_BACKEND}CapturedRealProviderResetReplay/*
             LABELS "V2;Integration;ProductionTestPreflight;${QFN_PROVIDER_BACKEND};Ngram;Source;Ownership;TraceReplay;Capture;Component;Regression"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_PROVIDER_LOCK} ENVIRONMENT ${QFN_PROVIDER_ENV})
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderSourceReplay)
         add_v2_test(V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderFailureReplay
-            COMMAND $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
-                --gtest_filter=PooledImmutableProviderSourceDevice.${QFN_PROVIDER_BACKEND}CapturedRealProviderFailureReplay
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py
+                $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
+                --gtest_filter=Capacity/ProviderCapacityReplay.${QFN_PROVIDER_BACKEND}CapturedRealProviderFailureReplay/*
             LABELS "V2;Integration;ProductionTestPreflight;${QFN_PROVIDER_BACKEND};Ngram;Source;Ownership;TraceReplay;Capture;Component;Regression"
             MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30 RESOURCE_LOCK ${QFN_PROVIDER_LOCK} ENVIRONMENT ${QFN_PROVIDER_ENV})
         list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_${QFN_PROVIDER_BACKEND}_PooledImmutableRealProviderFailureReplay)
@@ -45427,6 +45494,9 @@ foreach(QFN_POOLED_PRODUCTION_BACKEND IN ITEMS CUDA ROCm)
             if(QFN_POOLED_PRODUCTION_CASE STREQUAL "ProductionColdArenaSealReplay")
                 set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
                 set(_provider_filter Capacity/ProviderColdArenaSeal.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
+            elseif(QFN_POOLED_PRODUCTION_CASE STREQUAL "ACKReadyCancellationReplay")
+                set(_provider_launcher ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_cohort_original_cases.py)
+                set(_provider_filter ACKCase/ProviderACKReadyCancellation.${QFN_POOLED_PRODUCTION_BACKEND}${QFN_POOLED_PRODUCTION_CASE}/*)
             endif()
             add_v2_test(V2_Integration_${QFN_POOLED_PRODUCTION_BACKEND}_PooledImmutable${QFN_POOLED_PRODUCTION_CASE}
                 COMMAND ${_provider_launcher} $<TARGET_FILE:v2_test_qwen4exp_device_primitives>
@@ -47617,8 +47687,12 @@ if(TARGET v2_integration_captured_transfer_channel)
         list(APPEND _fixed_native_backends ROCm)
     endif()
     if(_fixed_native_backends)
+        # v2_native_fixed_head_pipeline_inventory is declared in tests/v2/native_codec_inventory
+        # under the SCALAR secondary CPU envelope on x86-64 (before V2CPUHostCompilerTests.cmake
+        # seals the contract inventory) so cross-ISA builds never run AVX-512 code at POST_BUILD.
         discover_v2_parity_tests(v2_integration_captured_transfer_channel
             MODEL_FREE_NATIVE NATIVE_BACKENDS ${_fixed_native_backends}
+            DISCOVERY_EXECUTABLE v2_native_fixed_head_pipeline_inventory
             TEST_PREFIX V2_Integration_NativeFixedHeadPipeline
             LABELS "V2;Integration;ProductionTestPreflight;HardwareOptional;Devices2;FullDeviceInventory;Qwen4Exp;Pipeline;Collective;LiveExtent;ByteExact;GraphCapture;Component;Regression"
             MPI_PROCS 1 TIMEOUT 120)
@@ -48322,10 +48396,14 @@ if((HAVE_CUDA OR HAVE_ROCM) AND TARGET v2_integration_captured_transfer_channel)
     target_sources(v2_integration_captured_transfer_channel PRIVATE
         integration/transfer/Test__MappedActivationPacketCUDAAndROCm.cpp)
     set(_original_component_cases
-        "V2_Integration_CanonicalRouteTicketAckRace_CUDA|CPUCanonicalRouteTicketReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_Full|CPUCanonicalRouteTicketFullReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_Varying|CPUCanonicalRouteTicketVaryingReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_CUDA_HighAndCompletion|CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnCUDA|CUDA|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_Full|CPUCanonicalRouteTicketFullReusesSafelyOnROCm|ROCm|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_Varying|CPUCanonicalRouteTicketVaryingReusesSafelyOnROCm|ROCm|1"
+        "V2_Integration_CanonicalRouteTicketAckRace_ROCm_HighAndCompletion|CPUCanonicalRouteTicketHighAndCompletionReusesSafelyOnROCm|ROCm|1"
         "V2_Integration_CUDARetainedHostedDispatchLivePayloadReplay|CUDARetainedHostedDispatchPublishesOnlyDemandedRows|CUDA|1"
         "V2_Integration_CUDACountedCanonicalReturnReplay|CUDACountedCanonicalReturnReplay|CUDA|1"
-        "V2_Integration_CanonicalRouteTicketAckRace_ROCm|CPUCanonicalRouteTicketReusesSafelyOnROCm|ROCm|1"
         "V2_Integration_CanonicalRoutes_CUDA2_Async|SparseCanonicalRoutesAcrossTwoCUDADevicesAreExactAndAsync|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_OrnithPrefill|SparseCanonicalRoutesAcrossTwoCUDADevicesMatchOrnithQ4KPrefillGeometry|CUDA|2"
         "V2_Integration_CanonicalRoutes_CUDA2_ModelEpochs|SparseCanonicalRoutesAcrossTwoCUDADevicesSurviveOrnithModelEpochCount|CUDA|2"

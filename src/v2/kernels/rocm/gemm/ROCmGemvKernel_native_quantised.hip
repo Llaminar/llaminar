@@ -2704,8 +2704,14 @@ inline BalancedWideSlabGrid pickBalancedWideSlabGrid(
 
     BalancedWideSlabGrid best{};
     double best_fill = -1.0;
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs = 60 CUs) MEC/SPI CWSR wave-restore 59/60 deadlock guard:
+    // never schedule a 60-CTA 1-WG/CU persistent grid on MI50; cap to 56 = 4 x 14 (1 free CU/SE).
+    const int safe_1wg_cus = (cu_count == 60)
+        ? llaminar2::kROCmMI50Safe1WGPerCUPersistentGrid
+        : cu_count;
     for (int i = 0; i < count; ++i) {
-        const int g_raw = cu_count * cands[i].ctas_per_cu;
+        const int eff_cus = (cands[i].ctas_per_cu == 1) ? safe_1wg_cus : cu_count;
+        const int g_raw = eff_cus * cands[i].ctas_per_cu;
         const int t = cands[i].waves_per_cta * 64;
         if (g_raw <= 0 || g_raw > max_ctas || t > max_threads)
             continue;
@@ -2728,7 +2734,7 @@ inline BalancedWideSlabGrid pickBalancedWideSlabGrid(
         const int max_w = std::min(is_q6k_64x1 ? 9 : 16, max_threads / 64);
         const int w = std::max(1, max_w);
         const int live_ctas = (total_tiles + w - 1) / w;
-        best = {std::min(std::min(cu_count, max_ctas), live_ctas), w * 64};
+        best = {std::min(std::min(safe_1wg_cus, max_ctas), live_ctas), w * 64};
     }
     return best;
 }

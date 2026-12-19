@@ -1526,8 +1526,9 @@ namespace llaminar2::rocm::grouped_verifier
         // Pass 2: Coalesced 4-col-contiguous remainder (`256` cols = `4..5` cols/CTA x `16` K-parts -> <= 2 waves)!
         // Wave 0 puts 4 contiguous cols in `lane & 3` (128B coalesced bursts!), wave 1 handles optional 5th col!
         {
-            const int tc0 = __builtin_amdgcn_readfirstlane(p2_col_base + (bid * p2_rem_n) / 60);
-            const int tc1 = __builtin_amdgcn_readfirstlane(p2_col_base + ((bid + 1) * p2_rem_n) / 60);
+            const int gdim = __builtin_amdgcn_readfirstlane(static_cast<int>(gridDim.x));
+            const int tc0 = __builtin_amdgcn_readfirstlane(p2_col_base + (bid * p2_rem_n) / gdim);
+            const int tc1 = __builtin_amdgcn_readfirstlane(p2_col_base + ((bid + 1) * p2_rem_n) / gdim);
             const int tnc = tc1 - tc0;
             const bool active_w0 = (wave == 0 && (lane & 3) < tnc);
             const bool active_w1 = (wave == 1 && tnc > 4 && lane < (tnc - 4) * 16);

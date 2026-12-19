@@ -43,7 +43,24 @@ namespace llaminar2::rocm::decode_equivalent
  * @param up The corresponding up-projection value.
  * @return `silu(gate) * up` with the serial-decode operation sequence.
  */
-__device__ __forceinline__ float swigluValue(float gate, float up, float limit = 0.0f)
+__device__ __forceinline__ float swigluValue(float gate, float up)
+{
+    return llaminar2::device_swiglu_contract::swigluValue(gate, up);
+}
+
+/**
+ * @brief Clamped SwiGLU element for experts with a model operand limit.
+ *
+ * A separate overload, not a defaulted limit, so that unclamped callers keep
+ * the exact two-operand program above (register-capped gfx906 megakernels
+ * certify spill-free against it).
+ *
+ * @param gate One gate-projection value.
+ * @param up The corresponding up-projection value.
+ * @param limit Model operand clamp, or <= 0 for the unclamped value.
+ * @return `silu(min(gate, limit)) * clamp(up, -limit, limit)`.
+ */
+__device__ __forceinline__ float swigluValue(float gate, float up, float limit)
 {
     return llaminar2::device_swiglu_contract::swigluValue(gate, up, limit);
 }

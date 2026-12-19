@@ -536,20 +536,61 @@ namespace llaminar2::cpu::native_quantised
                 return vreinterpretq_s8_u8(index);
         }
 
-        /** @brief Decode one 4-element K group for four columns of 2-bit packed Q2_0 ({-1, 0, +1, +2}). */
-        static int8x16_t q2_0Group(const std::uint8_t *unit, int column, int group) noexcept
+        /**
+         * @brief A codebook with the prepared payload width of a per-block program of nibble map Map.
+         * @details dispatch() selects NibbleMap::Q2_0 exactly for codebook 26, the only per-block payload of
+         *          another width (preparedDataStride()); every other per-block program's payload width is
+         *          codebook independent. The scale offset is therefore a compile-time constant per program.
+         */
+        template <NibbleMap Map> static constexpr int payloadCodebook() noexcept
+        { return Map == NibbleMap::Q2_0 ? kNativeQuantisedQ2_0Codebook : 0; }
+
+        /** @brief Decode one 4-element K group for four columns of 2-bit packed Q2_0 ({-1, 0, +1, +2}).
+         * @tparam Group Four-value K group inside one 16-byte half, in [0,3].
+         * @param packed The half's sixteen payload bytes (q2_0Half()): four columns' four-byte words.
+         * @details One 16-byte load covers the four columns' payload words (one 32-bit lane
+         *          per column). Immediate shifts isolate the group's byte and spread its four
+         *          two-bit codes into the low bits of the lane's four bytes; a mask and a
+         *          subtract map them onto the canonical domain {-1, 0, +1, +2}. Every operand is
+         *          an immediate or a movi constant and nothing is staged on the stack, so the
+         *          register-proof tiles keep their accumulators resident. The load spans
+         *          exactly the four column words the scalar walk read, inside the prepared
+         *          unit's 256-byte group half.
+         */
+        template <int Group> static int8x16_t q2_0Decode(uint8x16_t packed) noexcept
         {
-            const std::uint8_t *base = unit + (group / 4) * 256 + column * 4 + (group % 4);
-            alignas(16) std::int8_t out[16];
-            for (int c = 0; c < 4; ++c)
-            {
-                const std::uint8_t b = base[c * 4];
-                out[c * 4 + 0] = static_cast<std::int8_t>((b & 3u) - 1);
-                out[c * 4 + 1] = static_cast<std::int8_t>(((b >> 2) & 3u) - 1);
-                out[c * 4 + 2] = static_cast<std::int8_t>(((b >> 4) & 3u) - 1);
-                out[c * 4 + 3] = static_cast<std::int8_t>(((b >> 6) & 3u) - 1);
-            }
-            return vld1q_s8(out);
+            static_assert(Group >= 0 && Group < 4);
+            // One column's four payload bytes are one 32-bit lane (stride 4 in memory). Isolate
+            // the group's byte b in each lane, then x | x<<6 | x<<12 | x<<18 places code k
+            // (bits 2k+1:2k of b) in bits 1:0 of byte k; the other bits are masked off.
+            // Immediate shifts only: the two constants are movi immediates GCC rematerializes.
+            uint32x4_t isolated = vreinterpretq_u32_u8(packed);
+            if constexpr (Group != 3)
+                isolated = vshlq_n_u32(isolated, 24 - 8 * Group);
+            isolated = vshrq_n_u32(isolated, 24);
+            auto spread = vorrq_u32(isolated, vshlq_n_u32(isolated, 6));
+            spread = vorrq_u32(spread, vshlq_n_u32(spread, 12));
+            const auto code = vandq_u8(vreinterpretq_u8_u32(spread), vdupq_n_u8(3));
+            return vreinterpretq_s8_u8(vsubq_u8(code, vdupq_n_u8(1)));
+        }
+
+        /** @brief Load the 16 payload bytes holding K groups [4 * Half, 4 * Half + 4) of four columns. */
+        static uint8x16_t q2_0Half(const std::uint8_t *unit, int column, int half) noexcept
+        { return vld1q_u8(unit + half * 256 + column * 4); }
+
+        /** @brief Decode one compile-time K group for four columns (q2_0Half() + q2_0Decode()). */
+        template <int Group> static int8x16_t q2_0Group(const std::uint8_t *unit, int column) noexcept
+        { return q2_0Decode<Group % 4>(q2_0Half(unit, column, Group / 4)); }
+
+        /** @brief q2_0Decode() for a runtime group in [0,3]: one register shift count, no branch. */
+        static int8x16_t q2_0DecodeAt(uint8x16_t packed, int group) noexcept
+        {
+            const auto front = vshlq_u32(vreinterpretq_u32_u8(packed), vdupq_n_s32(-8 * group));
+            const auto isolated = vshrq_n_u32(vshlq_n_u32(front, 24), 24);
+            auto spread = vorrq_u32(isolated, vshlq_n_u32(isolated, 6));
+            spread = vorrq_u32(spread, vshlq_n_u32(spread, 12));
+            const auto code = vandq_u8(vreinterpretq_u8_u32(spread), vdupq_n_u8(3));
+            return vreinterpretq_s8_u8(vsubq_u8(code, vdupq_n_u8(1)));
         }
 
         /** @brief Add one shared signed-byte weight vector to every independent row dot.
@@ -1233,10 +1274,24 @@ namespace llaminar2::cpu::native_quantised
             }
             else if constexpr (Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0)
             {
-#pragma GCC unroll 4
-                for (int group = 0; group < 8; group += 2)
-                    consumePair<Ops>(q2_0Group(unit, column, group), q2_0Group(unit, column, group + 1),
-                        block, group, low01, low23, low);
+                // One 16-byte load per half feeds its two group pairs; compile-time group
+                // shifts keep the walk free of runtime selects and address arithmetic.
+                // One column base serves both halves through an immediate offset (two
+                // hoisted half pointers spill a loop counter in the ordered 3/4-row tiles).
+                // Retiring each pair's dots through that base keeps the next decode behind
+                // them (a plain unroll hoists all eight and spills the pair dots). Fully
+                // unrolled, so the walk forms no machine loop.
+                const std::uint8_t *base = unit + column * 4;
+                forEachGroup<4>([&]<int Pair>() __attribute__((always_inline)) {
+                    const auto raw = vld1q_u8(base + (Pair / 2) * 256);
+                    consumePair<Ops>(q2_0Decode<(2 * Pair) % 4>(raw), q2_0Decode<(2 * Pair + 1) % 4>(raw),
+                        block, 2 * Pair, low01, low23, low);
+#pragma GCC unroll 2
+                    for (std::size_t pair = 0; pair < Pairs; ++pair)
+                        asm("" : "+w"(low01[pair]), "+w"(low23[pair]), "+r"(base));
+                    if constexpr (Rows % 2 != 0)
+                        asm("" : "+w"(low[Rows - 1]));
+                });
             }
             else if constexpr (Physical == Encoding::NibbleLUT || Physical == Encoding::NibbleLUTSourceScale ||
                                Physical == Encoding::Q4KSuperblockCoded)
@@ -1939,6 +1994,8 @@ namespace llaminar2::cpu::native_quantised
                 return !((Rows == 1 && sdot && ordered) || (pairs && !ordered && (Rows == 2 || Rows == 3)));
             else if constexpr (Coded == 7)
                 return !(ordered && ((Rows == 1 && sdot) || (Rows == 2 && pairs) || (Rows == 3 && sdot)));
+            else if constexpr (Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0)
+                return false; // Its walks derive one base per block already; the barrier costs a register.
             else if constexpr (Physical == Encoding::NibbleLUT)
                 return (Map == NibbleMap::Unsigned && (Rows == 2 || (Rows == 3 && pairs))) || (pairs && Rows == 4 && ordered);
             else if constexpr (Physical == Encoding::SignedInt8SingleScale)
@@ -1992,9 +2049,12 @@ namespace llaminar2::cpu::native_quantised
                 // Q5_K SMMLA retires each row's scalar half conversion at its
                 // contribution. Widening four scales together keeps the portable
                 // conversion's masks live across the decode and spills two vectors.
+                // ASIMD Q2_0 4-row widens its four row scales as one vector too: the widened
+                // products leave no general register for four separate row-scale loads.
                 constexpr bool widen_activation_rows =
-                    Coded != 0 && Rows == 4 && ordered && Ops::instruction != Dot::ASIMD &&
-                    !(Coded == 7 && multi_scale::usesRowPairs<Ops>);
+                    (Coded != 0 && Rows == 4 && ordered && Ops::instruction != Dot::ASIMD &&
+                     !(Coded == 7 && multi_scale::usesRowPairs<Ops>)) ||
+                    (Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0 && Rows == 4 && Ops::instruction == Dot::ASIMD);
                 constexpr bool nibble = Physical == Encoding::NibbleLUT || Physical == Encoding::NibbleLUTSourceScale;
                 for (int column = 0; column < columns_; column += 4)
                 {
@@ -2042,6 +2102,17 @@ namespace llaminar2::cpu::native_quantised
                                 else
                                     asm("" : "+r"(strip));
                             }
+                            // ASIMD Q2_0 4-row (GCC strip walk): the group walk reads each row's words
+                            // through one block pointer per row and gathers the row scales through the
+                            // same pointers, so no row pointer is reloaded for the scale program. Clang
+                            // takes its own wide-ASIMD walk below, which never sets early_halves.
+#if defined(__clang__)
+                            constexpr bool early_scales = false;
+#else
+                            constexpr bool early_scales = Physical == Encoding::NibbleLUT && Map == NibbleMap::Q2_0 &&
+                                Rows == 4 && Ops::instruction == Dot::ASIMD;
+#endif
+                            [[maybe_unused]] uint16x4_t early_halves{};
                             I low[Rows]{}, high[Rows]{};
                             if constexpr (Coded == 7)
                             {
@@ -2106,7 +2177,8 @@ namespace llaminar2::cpu::native_quantised
                                 for (int group = 0; group < 8; ++group)
                                 {
                                     if constexpr (nibble && Map == NibbleMap::Q2_0)
-                                        consume<Ops>(q2_0Group(unit, strip, group), block, group, low);
+                                        consume<Ops>(q2_0DecodeAt(vld1q_u8(unit + ((group & 4) << 6) + strip * 4), group & 3),
+                                            block, group, low);
                                     else if constexpr (nibble)
                                     {
                                         const auto raw = vld1q_u8(unit + (group % 4) * 256 + strip * 4);
@@ -2149,9 +2221,65 @@ namespace llaminar2::cpu::native_quantised
                             }
                             else if constexpr (nibble && Map == NibbleMap::Q2_0)
                             {
-#pragma GCC unroll 8
-                                for (int group = 0; group < 8; ++group)
-                                    consume<Ops>(q2_0Group(unit, strip, group), block, group, low);
+                                if constexpr (Ops::instruction == Dot::ASIMD)
+                                {
+                                    // ASIMD widens every product, so the wide tiles have no vector
+                                    // room for loaded activation blocks: one decoded group is live per
+                                    // rolled iteration, decoded branch-free (a runtime shift count, no
+                                    // jump table) at an `and`-derived half offset (no multiplier
+                                    // register). Unrolled walks spill the accumulators; the switch and
+                                    // the 256 multiplier each cost the last free general register.
+                                    if constexpr (early_scales)
+                                    {
+                                        // One block pointer per row serves the group words and, after
+                                        // the walk, the row scales: no row pointer reload for the scales.
+                                        decltype(&activation_[0][block]) rows[Rows];
+#pragma GCC unroll 4
+                                        for (std::size_t row = 0; row < Rows; ++row)
+                                            rows[row] = &activation_[row][block];
+#pragma GCC unroll 1
+                                        for (int group = 0; group < 8; ++group)
+                                        {
+                                            const auto weights = std::bit_cast<I>(
+                                                q2_0DecodeAt(vld1q_u8(unit + ((group & 4) << 6) + strip * 4), group & 3));
+#pragma GCC unroll 4
+                                            for (std::size_t row = 0; row < Rows; ++row)
+                                            {
+                                                int word = 0;
+                                                std::memcpy(&word, rows[row]->qs + group * 4, sizeof(word));
+                                                low[row] = Ops::dot(low[row], weights, I{} + word);
+                                            }
+                                        }
+                                        forEachGroup<Rows>([&]<int Row>() __attribute__((always_inline)) {
+                                            early_halves = vset_lane_u16(rows[Row]->d, early_halves, Row);
+                                        });
+                                    }
+                                    else
+                                    {
+#pragma GCC unroll 1
+                                        for (int group = 0; group < 8; ++group)
+                                            consume<Ops>(q2_0DecodeAt(vld1q_u8(unit + ((group & 4) << 6) + strip * 4), group & 3),
+                                                block, group, low);
+                                    }
+                                }
+                                else
+                                {
+                                    // Lane-indexed SDOT on each row's once-loaded block (the MXFP4
+                                    // walk): no per-group activation broadcasts. Each group's decode
+                                    // waits for the previous group's dots, so GCC cannot hoist all
+                                    // eight decodes and evict accumulators. Integer dots are exact
+                                    // in any order.
+                                    const auto blocks = activationBlocks<Ops>(block);
+                                    forEachGroup<8>([&]<int Group>() __attribute__((always_inline)) {
+                                        const auto weights = std::bit_cast<I>(q2_0Group<Group>(unit, strip));
+#pragma GCC unroll 4
+                                        for (std::size_t row = 0; row < Rows; ++row)
+                                            low[row] = Ops::template dotLane<Group>(low[row], weights, blocks[row]);
+#pragma GCC unroll 4
+                                        for (std::size_t row = 0; row < Rows; ++row)
+                                            asm("" : "+w"(low[row]), "+r"(unit));
+                                    });
+                                }
                             }
                             else if constexpr (nibble)
                             {
@@ -2212,9 +2340,9 @@ namespace llaminar2::cpu::native_quantised
                             {
                                 scale0 = kE8M0Scales<Map>
                                     ? Ops::e8m0(weights_.admittedE8M0Scales(chunk_, block) + strip)
-                                    : Ops::half(weights_.admittedPerBlockPrimary<Physical, WithMinimum>(chunk_, block) + strip);
+                                    : Ops::half(weights_.admittedPerBlockPrimary<Physical, WithMinimum, payloadCodebook<Map>()>(chunk_, block) + strip);
                                 if constexpr (WithMinimum)
-                                    scale1 = Ops::half(weights_.admittedPerBlockSecondary<Physical>(chunk_, block) + strip);
+                                    scale1 = Ops::half(weights_.admittedPerBlockSecondary<Physical, payloadCodebook<Map>()>(chunk_, block) + strip);
                             }
                             [[maybe_unused]] float32x4_t activation_scales;
                             if constexpr (widen_activation_rows)
@@ -2222,9 +2350,12 @@ namespace llaminar2::cpu::native_quantised
                                 // Widen the row scales as one vector with the same half-word
                                 // payload bits, rather than branching after each row's dot.
                                 uint16x4_t halves{};
-                                forEachGroup<Rows>([&]<int Row>() __attribute__((always_inline)) {
-                                    halves = vset_lane_u16(activation_[Row][block].d, halves, Row);
-                                });
+                                if constexpr (early_scales)
+                                    halves = early_halves;
+                                else
+                                    forEachGroup<Rows>([&]<int Row>() __attribute__((always_inline)) {
+                                        halves = vset_lane_u16(activation_[Row][block].d, halves, Row);
+                                    });
                                 activation_scales = neon_fp16::widen(halves);
                             }
 #pragma GCC unroll 4
@@ -2417,17 +2548,28 @@ namespace llaminar2::cpu::native_quantised
                     }
                     else if constexpr (nibble && Map == NibbleMap::Q2_0)
                     {
+                        // Strip-outer: one strip's decoded groups are live at a time. GCC's
+                        // pre-RA scheduler otherwise hoists all strips' decodes ahead of the
+                        // first dot and evicts the partition fold; retiring each strip's dots
+                        // through the panel base keeps the next strip's loads behind them. Every
+                        // strip and half is an immediate offset of that one base: per-strip
+                        // pointers spill a loop counter in the ordered single-row tile.
+                        // Integer dots are exact in any order.
                         const auto blocks = activationBlocks<Ops>(block);
-                        forEachGroup<8>([&]<int Group>() __attribute__((always_inline)) {
+                        const std::uint8_t *panel_base = unit + column0 * 4;
 #pragma GCC unroll 4
-                            for (int strip = 0; strip < S; ++strip)
-                            {
-                                const auto weights = std::bit_cast<I>(q2_0Group(unit, column0 + 4 * strip, Group));
+                        for (int strip = 0; strip < S; ++strip)
+                        {
+                            forEachGroup<8>([&]<int Group>() __attribute__((always_inline)) {
+                                const auto weights = std::bit_cast<I>(q2_0Decode<Group % 4>(vld1q_u8(panel_base + 16 * strip + (Group / 4) * 256)));
 #pragma GCC unroll 4
                                 for (std::size_t row = 0; row < Rows; ++row)
                                     low[row][strip] = Ops::template dotLane<Group>(low[row][strip], weights, blocks[row]);
-                            }
-                        });
+                            });
+#pragma GCC unroll 4
+                            for (std::size_t row = 0; row < Rows; ++row)
+                                asm("" : "+w"(low[row][strip]), "+r"(panel_base));
+                        }
                     }
                     else if constexpr (nibble)
                     {
@@ -2498,9 +2640,9 @@ namespace llaminar2::cpu::native_quantised
                         {
                             scale0 = kE8M0Scales<Map>
                                 ? Ops::e8m0(weights_.admittedE8M0Scales(chunk_, block) + column)
-                                : Ops::half(weights_.admittedPerBlockPrimary<Physical, WithMinimum>(chunk_, block) + column);
+                                : Ops::half(weights_.admittedPerBlockPrimary<Physical, WithMinimum, payloadCodebook<Map>()>(chunk_, block) + column);
                             if constexpr (WithMinimum)
-                                scale1 = Ops::half(weights_.admittedPerBlockSecondary<Physical>(chunk_, block) + column);
+                                scale1 = Ops::half(weights_.admittedPerBlockSecondary<Physical, payloadCodebook<Map>()>(chunk_, block) + column);
                         }
 #pragma GCC unroll 4
                         for (std::size_t row = 0; row < Rows; ++row)

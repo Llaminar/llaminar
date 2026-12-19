@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include <algorithm>
 #include <array>
@@ -3016,9 +3017,51 @@ namespace llaminar2
     }
 }
 
+namespace
+{
+    /**
+     * @brief Parent-side environment inherited by re-executed death-test children.
+     *
+     * Only the archive path crosses the process boundary. The arithmetic
+     * family is typed and selected locally in each child. Re-exec rather
+     * than inheriting the parent's initialized runtime and restore the
+     * environment on every exit path, including fatal assertions.
+     */
+    class ScopedChildEnvironment final
+    {
+    public:
+        explicit ScopedChildEnvironment(const char *name) : name_(name)
+        {
+            if (const char *value = std::getenv(name_))
+                previous_ = value;
+            GTEST_FLAG_SET(death_test_style, "threadsafe");
+        }
+        ~ScopedChildEnvironment() { select(previous_ ? previous_->c_str() : nullptr); }
+        ScopedChildEnvironment(const ScopedChildEnvironment &) = delete;
+        ScopedChildEnvironment &operator=(const ScopedChildEnvironment &) = delete;
+
+        /** @brief Set, or with nullptr remove, the value the next child starts with. */
+        void select(const char *value) const
+        {
+            if (value)
+                setenv(name_, value, 1);
+            else
+                unsetenv(name_);
+        }
+
+    private:
+        const char *name_;
+        std::optional<std::string> previous_;
+    };
+
+    /** @brief Test-only handoff of the parent's archive root to its re-executed children. */
+    constexpr const char *kIndexerArchiveRoot = "LLAMINAR_TEST_DSV4_INDEXER_ARCHIVE_ROOT";
+}
+
 TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionCaptureSeparatesArithmetic)
 {
     using Grid = deepseek4::cuda::DenseTPPrefillGridControl;
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
     for (const bool fp8 : {false, true})
     {
         ASSERT_EXIT(([&] {
@@ -3038,7 +3081,14 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionCaptureSeparates
 
 TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionPrefixRejectsCrossArithmetic)
 {
-    const auto directory = tempDir();
+    // A re-executed child runs this body again. It must open the parent's
+    // archive, so the FP8 child probes the block the exact child published
+    // rather than an empty archive that would miss trivially.
+    const char *inherited_root = std::getenv(kIndexerArchiveRoot);
+    const bool child = inherited_root != nullptr;
+    const auto directory = child ? std::filesystem::path(inherited_root) : tempDir();
+    const ScopedChildEnvironment root(kIndexerArchiveRoot);
+    root.select(directory.c_str());
     const auto archive = archivePath(directory);
     const auto layout = makeLayout();
     const auto capacity = 4 * layout.totalBytes();
@@ -3083,7 +3133,8 @@ TEST(Test__DiskPrefixStorageBackend, DeepSeekV4IndexerProductionPrefixRejectsCro
             std::exit(0);
         }()), ::testing::ExitedWithCode(0), "");
     }
-    std::filesystem::remove_all(directory);
+    if (!child)
+        std::filesystem::remove_all(directory);
 }
 #endif
 

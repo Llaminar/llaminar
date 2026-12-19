@@ -41,7 +41,7 @@ from opencode_tool_stress import wait_for_client
 from prefix_reuse_measurement import integer
 from ranked_perf_artifacts import collect_and_publish_ranked_perf_stats, validate_memory_authority
 from resource_growth_evidence import (WorkloadWindow, assess_observations, bind_discovery_membership,
-                                      bind_native_ranks)
+                                      bind_native_ranks, serving_processes)
 from runtime_feature_perf_policy import MovementEvidence, validate_runtime_feature_policy
 from runtime_stats_observer import RuntimeStatsObserver
 from server_execution_contract import (automatic_selection_policy, validate_automatic_selection,
@@ -59,7 +59,9 @@ DISK_MIB = 32768
 PERF_STATS_FAMILIES = (
     'server', 'physical_memory', 'forward_graph', 'gpu_graph_inventory', 'qsa',
     'kernel.cpu_fa2_parallel_plan_executions', 'mtp', 'sampling', 'transfer',
-    'backend', 'heterogeneous_collective', 'prefix_cache', 'prefix_archive',
+    'backend', 'collective.native_vocabulary_allgather_graph_nodes',
+    'collective.native_shard_argmax_allgather_graph_nodes',
+    'heterogeneous_collective', 'prefix_cache', 'prefix_archive',
     'moe_rebalance', 'moe_overlay_controller', 'moe_overlay_residency',
     'moe_overlay_activation_epoch', 'moe_routed_execution', 'moe_placement',
     *(domain + '.calls' for domain in sorted(NATIVE_CALL_DOMAINS)),
@@ -79,13 +81,15 @@ class CodingCell:
     opencode: str = '/usr/local/bin/opencode'
     mtp_model: Path | None = None
     env: tuple[tuple[str, str], ...] = ()
+    cpuset_cpus: str | None = None
 
     def __post_init__(self) -> None:
         """Reject stale discovery and invalid geometry before touching Docker."""
         if (not re.fullmatch(r'sha256:[0-9a-f]{64}', self.image)
                 or type(self.port) is not int or not 1 <= self.port <= 65535
                 or not self.model.is_absolute() or not self.output.is_absolute()
-                or (self.mtp_model is not None and not self.mtp_model.is_absolute())):
+                or (self.mtp_model is not None and not self.mtp_model.is_absolute())
+                or (self.cpuset_cpus is not None and not re.fullmatch(r'[0-9,-]+', self.cpuset_cpus))):
             raise ValueError('Coding cell requires an immutable image and absolute owned paths')
         for key, value in self.env:
             if not isinstance(key, str) or not key or '=' in key or not isinstance(value, str):
@@ -101,8 +105,10 @@ class CodingCell:
         generation_policy(self.configuration)
 
     def env_arguments(self) -> list[str]:
-        """Return explicit Docker --env flags declared by this cell."""
+        """Return explicit Docker --env and optional CPU affinity flags declared by this cell."""
         arguments: list[str] = []
+        if self.cpuset_cpus is not None:
+            arguments.extend(['--cpuset-cpus', self.cpuset_cpus])
         for key, value in self.env:
             arguments.extend(['--env', f'{key}={value}'])
         return arguments
@@ -543,7 +549,7 @@ def run_app(cell: CodingCell) -> dict:
             baseline = fresh_observation(cell.output, state['container_id'])
             write_json(cell.output / 'sealed-baseline.json', baseline)
             processes = [{key: row[key] for key in ('pid', 'start_ticks')}
-                         for row in baseline['cells']['app']['processes'] if row['comm'] == 'llaminar2']
+                         for row in serving_processes(baseline, 'app')]
             collective_binding = json.loads(command(['docker', 'exec', observer_name, 'python3',
                 '/scripts/collective_runtime_binding.py', json.dumps(processes)]))
             write_json(cell.output / 'collective-runtime-binding.json', collective_binding)

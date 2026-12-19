@@ -1278,4 +1278,152 @@ TEST(ModelKLDQFNContract, MultiShardSourceInventoryAcceptsOneThroughSixteenShard
     EXPECT_THROW((void)QFNObserverRequest::parse(makeWorkload(0), config), std::invalid_argument);
     EXPECT_THROW((void)QFNObserverRequest::parse(makeWorkload(17), config), std::invalid_argument);
 }
+
+/** @test Materialized rank-local homogeneous GPU PP (e.g. PP(4xMI50, 4xMI50)) is strictly authenticated. */
+TEST(ModelKLDQFNContract, HomogeneousLocalGPUPipelineIntentAndSurfaceContract)
+{
+    auto makeLocalPP = [](DeviceType backend, const std::vector<std::vector<int>> &stage_ordinals) {
+        auto cfg = OrchestrationConfig::defaults();
+        cfg.planning_mode = OrchestrationPlanningMode::Apply;
+        cfg.model_path = "/opt/llaminar-models/Qwen3.8-Flash-Next-GGUF/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf";
+        cfg.mpi_procs = 1;
+        cfg.execution_rank_selection = ExecutionRankSelection::all(1);
+        cfg.mtp_activation_policy = MTPActivationPolicy::Disabled;
+        cfg.mtp.enabled = false;
+        cfg.prefix_cache.enabled = false;
+        cfg.activation_precision = "fp32";
+        cfg.kv_cache_precision = "fp16";
+        cfg.ngram_table_policy.storage = ImmutableRowStoragePreference::RAM;
+        cfg.prefill_max_bucket_size = 512;
+        cfg.max_seq_len = 4096;
+        const int stages = static_cast<int>(stage_ordinals.size());
+        const int base = 48 / stages;
+        int first = 0;
+        for (int s = 0; s < stages; ++s)
+        {
+            DomainDefinition dom;
+            dom.name = "stage_" + std::to_string(s);
+            dom.scope = TPScope::RANK_LOCAL;
+            dom.owner_rank = 0;
+            dom.routed_compute_policy = RoutedExpertComputePolicy::TensorSharded;
+            for (int ord : stage_ordinals[static_cast<std::size_t>(s)])
+            {
+                dom.devices.push_back(backend == DeviceType::ROCm
+                    ? GlobalDeviceAddress::rocm(ord)
+                    : GlobalDeviceAddress::cuda(ord));
+            }
+            cfg.domain_definitions.push_back(std::move(dom));
+            PPStageDefinition st;
+            st.stage_id = s;
+            st.domain_name = "stage_" + std::to_string(s);
+            st.first_layer = first;
+            st.last_layer = (s + 1 == stages) ? 47 : (first + base - 1);
+            first = st.last_layer + 1;
+            cfg.pp_stage_definitions.push_back(std::move(st));
+        }
+        return cfg;
+    };
+
+    // Valid PP(4xMI50, 4xMI50) with execution_rank_selection={0} as emitted by llaminar2 plan, plus without it.
+    const auto rocm_pp44 = makeLocalPP(DeviceType::ROCm, {{4, 5, 6, 7}, {0, 1, 2, 3}});
+    EXPECT_TRUE(qfnHomogeneousLocalGPUPipelineIntent(rocm_pp44));
+    EXPECT_FALSE(isObservedFixedNativePipeline(rocm_pp44));
+    EXPECT_FALSE(qfnAutoGPUPipelineIntent(rocm_pp44));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(descriptor(rocm_pp44), rocm_pp44));
+
+    auto rocm_pp44_no_sel = rocm_pp44;
+    rocm_pp44_no_sel.execution_rank_selection.reset();
+    EXPECT_TRUE(qfnHomogeneousLocalGPUPipelineIntent(rocm_pp44_no_sel));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(descriptor(rocm_pp44_no_sel), rocm_pp44_no_sel));
+
+    // Arbitrary valid stage counts and unequal widths (Topology Flexibility): 3-stage CUDA PP(2,3,1).
+    const auto cuda_pp231 = makeLocalPP(DeviceType::CUDA, {{0, 1}, {2, 3, 4}, {5}});
+    EXPECT_TRUE(qfnHomogeneousLocalGPUPipelineIntent(cuda_pp231));
+    EXPECT_NO_THROW((void)QFNObserverRequest::parse(descriptor(cuda_pp231), cuda_pp231));
+
+    // Negative intent rejections.
+    for (int mutation = 0; mutation < 9; ++mutation)
+    {
+        SCOPED_TRACE(mutation);
+        auto bad = rocm_pp44;
+        switch (mutation)
+        {
+        case 0: bad.planning_mode = OrchestrationPlanningMode::Automatic; break;
+        case 1: bad.mpi_procs = 2; break;
+        case 2: bad.domain_definitions[1].devices[0] = GlobalDeviceAddress::cuda(0); break; // mixed vendor
+        case 3: bad.domain_definitions[1].devices[0] = GlobalDeviceAddress::cpu(0); break;  // CPU device
+        case 4: bad.domain_definitions[1].devices[0] = GlobalDeviceAddress::rocm(4); break; // duplicate GPU across stages
+        case 5: bad.pp_stage_definitions[0].last_layer = 22; break;                         // layer gap
+        case 6: bad.pp_stage_definitions[1].last_layer = 46; break;                         // missing layer 47
+        case 7: bad.domain_definitions[0].owner_rank = 1; break;                            // foreign rank owner
+        case 8: bad.domain_definitions.pop_back(); bad.pp_stage_definitions.pop_back(); bad.pp_stage_definitions[0].last_layer = 47; break; // <2 stages
+        }
+        EXPECT_FALSE(qfnHomogeneousLocalGPUPipelineIntent(bad));
+        if (mutation != 3)
+            EXPECT_THROW((void)QFNObserverRequest::parse(descriptor(bad), bad), std::invalid_argument);
+    }
+
+    // Surface classification requires original_config and validates all stage TP rosters.
+    RankExecutionPlan plan;
+    plan.rank = 0;
+    plan.hostname = "xeon-numa1";
+    plan.primary_device = GlobalDeviceAddress::rocm(4);
+    plan.primary_device.hostname = plan.hostname;
+    plan.local_pp_devices = {GlobalDeviceAddress::rocm(4), GlobalDeviceAddress::rocm(0)};
+    for (auto &d : plan.local_pp_devices) d.hostname = plan.hostname;
+    RankExecutionPlan::LocalPPStageTPInfo s0;
+    s0.domain_name = "stage_0";
+    for (int i : {4, 5, 6, 7}) { auto a = GlobalDeviceAddress::rocm(i); a.hostname = plan.hostname; s0.devices.push_back(a); }
+    RankExecutionPlan::LocalPPStageTPInfo s1;
+    s1.domain_name = "stage_1";
+    for (int i : {0, 1, 2, 3}) { auto a = GlobalDeviceAddress::rocm(i); a.hostname = plan.hostname; s1.devices.push_back(a); }
+    plan.local_pp_stage_tp_info = {s0, s1};
+
+    EXPECT_EQ(qfnObservationSurface(plan, &rocm_pp44), QFNObservationSurface::HomogeneousLocalPP);
+    // Without original_config, GPU-only LocalPP remains strictly rejected.
+    EXPECT_THROW((void)qfnObservationSurface(plan), std::invalid_argument);
+
+    // Reject duplicate device across stages, mixed vendor, or primary mismatch.
+    auto bad_plan = plan;
+    bad_plan.local_pp_stage_tp_info[1].devices[3] = bad_plan.local_pp_stage_tp_info[0].devices[0];
+    EXPECT_THROW((void)qfnObservationSurface(bad_plan, &rocm_pp44), std::invalid_argument);
+    bad_plan = plan;
+    bad_plan.local_pp_stage_tp_info[1].devices[2] = GlobalDeviceAddress::cuda(2);
+    bad_plan.local_pp_stage_tp_info[1].devices[2].hostname = plan.hostname;
+    EXPECT_THROW((void)qfnObservationSurface(bad_plan, &rocm_pp44), std::invalid_argument);
+    bad_plan = plan;
+    bad_plan.local_pp_stage_tp_info[0].devices[0] = GlobalDeviceAddress::rocm(5);
+    bad_plan.local_pp_stage_tp_info[0].devices[0].hostname = plan.hostname;
+    EXPECT_THROW((void)qfnObservationSurface(bad_plan, &rocm_pp44), std::invalid_argument);
+
+    // Graph-path proof certifies strict unsegmented captured execution on all 8 GPUs.
+    std::vector<PerfStatRecord> records;
+    const auto add = [&](const char *name, const std::string &device, const char *phase, PerfStatsCollector::Tags tags = {}) {
+        PerfStatRecord record;
+        record.domain = "forward_graph";
+        record.name = name;
+        record.device = device;
+        record.phase = phase;
+        record.tags = std::move(tags);
+        record.count = 1;
+        record.value = 1;
+        records.push_back(std::move(record));
+    };
+    std::set<std::string> all8;
+    for (int i = 0; i < 8; ++i)
+    {
+        const std::string dev = "ROCm:" + std::to_string(i);
+        all8.insert(dev);
+        add("full_graph_capture_executable_nodes", dev, "decode");
+        add("full_graph_replay_calls", dev, "decode");
+        add("decode_graph_phase", dev, "decode", {{"phase", "replay"}});
+        add("prefill_graph_phase", dev, "prefill", {{"capture_phase", "capture"}});
+    }
+    EXPECT_NO_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::HomogeneousLocalPP, all8));
+    auto with_extra = all8;
+    with_extra.insert("ROCm:8");
+    EXPECT_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::HomogeneousLocalPP, with_extra), std::invalid_argument);
+    add("segmented_plan_segments", "ROCm:7", "decode");
+    EXPECT_THROW(qfnRequireGraphPathRecords(records, QFNObservationSurface::HomogeneousLocalPP, all8), std::invalid_argument);
+}
 } // namespace llaminar2::accuracy

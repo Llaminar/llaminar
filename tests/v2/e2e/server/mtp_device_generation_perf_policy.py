@@ -227,14 +227,28 @@ def _terminal_vocabulary_family_error(
         return None
     if head != "vocabulary-sharded":
         return f"MTP native vocabulary publication disagrees with head ownership on {device}"
-    captures = _records_by_device(records, "native_vocabulary_allgather_graph_nodes")
-    device_captures = captures.get(device, ())
+    full_captures = _records_by_device(records, "native_vocabulary_allgather_graph_nodes").get(device, ())
+    compact_captures = _records_by_device(records, "native_shard_argmax_allgather_graph_nodes").get(device, ())
+    distributed_stochastic = _records_by_device(
+        records, "distributed_stochastic_target_distribution_graph_nodes"
+    ).get(device, ())
+    device_captures = (*full_captures, *compact_captures)
+    sampling_mode = str(tags.get("sampling_mode", ""))
     for rows in {1, verifier_rows}:
-        if not any(
+        has_allgather = any(
             _integer((record.get("tags") or {}).get("rows_capacity")) == rows
             and (rows == 1 or (record.get("tags") or {}).get("live_rows") == "device")
             for record in device_captures
-        ):
+        )
+        has_distributed_stochastic = (
+            rows == verifier_rows
+            and sampling_mode == "stochastic"
+            and any(
+                _integer((record.get("tags") or {}).get("rows")) == rows
+                for record in distributed_stochastic
+            )
+        )
+        if not (has_allgather or has_distributed_stochastic):
             return f"MTP native vocabulary family lacks its {rows}-row capture on {device}"
     return None
 

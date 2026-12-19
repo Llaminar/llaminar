@@ -187,7 +187,7 @@ TEST(QwenAdaptiveTerminalCounters, ReportingExtentPreservesImmutableScopeAndReje
     static_assert(kDeviceGenerationControlLearnedScopeComputeCapabilityMinor + 1 ==
                   kDeviceGenerationControlDepthUtilityPhase);
     static_assert(kDeviceGenerationControlDepthUtilityReturns + 1 == kDeviceGenerationControlMtp2PrefixHist0);
-    static_assert(kDeviceGenerationControlMtp2ReservedPad + 1 == kDeviceGenerationControlCount);
+    static_assert(kDeviceGenerationControlRemainingKVHeadroom + 1 == kDeviceGenerationControlCount);
     static_assert(kDeviceGenerationControlCount == 132);
     Row row;
     for (std::size_t word = 0; word < row.words.size(); ++word)
