@@ -59,6 +59,45 @@ namespace llaminar2
         QwenGraphBase::setArena(arena);
     }
 
+    bool NemoChonkGraph::validateCoreActivationRoots(
+        const std::function<bool(BufferId)> &has_root) const
+    {
+        return has_root(BufferId::HIDDEN_STATE) &&
+               has_root(BufferId::LOGITS) &&
+               has_root(BufferId::NORMALIZED) &&
+               has_root(BufferId::NEMOCHONK_STREAMS) &&
+               has_root(BufferId::NEMOCHONK_SHORTCUT) &&
+               has_root(BufferId::NEMOCHONK_MIXER_OUT) &&
+               has_root(BufferId::NEMOCHONK_MOE_FUSED_AR) &&
+               has_root(BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH) &&
+               has_root(BufferId::NEMOCHONK_GDP_CONV_STATE) &&
+               has_root(BufferId::NEMOCHONK_GDP_RECURRENCE_STATE) &&
+               has_root(BufferId::NEMOCHONK_MQA_K_CACHE) &&
+               has_root(BufferId::NEMOCHONK_MQA_V_CACHE) &&
+               has_root(BufferId::NEMOCHONK_IDX_K_CACHE);
+    }
+
+    bool NemoChonkGraph::validateMTPSidecarBuffers(
+        bool kv_cache_only,
+        const std::function<bool(BufferId)> &has_root) const
+    {
+        const bool has_common =
+            has_root(BufferId::MTP_EMBEDDING) &&
+            has_root(BufferId::MTP_PROJECTED) &&
+            has_root(BufferId::NEMOCHONK_MIXER_OUT) &&
+            has_root(BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH) &&
+            has_root(BufferId::NEMOCHONK_MQA_K_CACHE) &&
+            has_root(BufferId::NEMOCHONK_MQA_V_CACHE) &&
+            has_root(BufferId::NEMOCHONK_IDX_K_CACHE);
+        if (!has_common)
+            return false;
+        if (kv_cache_only)
+            return true;
+        return has_root(BufferId::MTP_HIDDEN) &&
+               has_root(BufferId::MTP_LOGITS) &&
+               has_root(BufferId::NEMOCHONK_MOE_FUSED_AR);
+    }
+
     NemoChonkStageResidency &NemoChonkGraph::stageResidency(DeviceId device)
     {
         // One participant-local binder: stages never allocate or upload, so all

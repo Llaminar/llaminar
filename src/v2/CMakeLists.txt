@@ -2229,7 +2229,10 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     loaders/gpu_pipeline/DeviceLoadPipeline.cpp
     # Layer device placement (Phase 2 - multi-device graph building)
     execution/local_execution/device/LayerDevicePlacement.cpp
-    # Qwen2 model and graph configuration
+    # Model registrations and neutral graph/config services
+    models/GraphTypes.cpp
+    models/GraphConfigBuilderRegistry.cpp
+    models/common/RankPlanGraphConfigProjector.cpp
     models/ModelRegistrations.cpp
     models/qwen/QwenGraphBase.cpp
     models/qwen/QwenGraphBaseResidual.cpp

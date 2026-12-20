@@ -303,6 +303,20 @@ TEST(ModelGraphDecouplingBaseline, NemoChonkSchemaShardingAndLiveBuffersPinned)
     NemoChonkGraph graph_builder(cfg);
     const auto schema = graph_builder.getSchema();
     EXPECT_EQ(schema.name, "nemochonk");
+    // NemoChonk must declare ONLY live buffers (no dead 1x1 Qwen2 or 1-col MTP/MoE placeholders).
+    for (const auto &spec : schema.layer_buffers)
+    {
+        for (const char *dead : {"residual", "Q", "K", "V", "attn_output", "attn_proj",
+                                 "gate", "up", "ffn_output", "workspace_scores",
+                                 "workspace_context", "workspace_mask",
+                                 "mtp_norm_hidden", "mtp_norm_embedding", "mtp_concat",
+                                 "mtp_q_raw", "mtp_q_gate", "mtp_q", "mtp_k", "mtp_v",
+                                 "mtp_attn_output", "mtp_attn_proj", "mtp_gate", "mtp_up", "mtp_ffn_output",
+                                 "moe_expert_indices", "moe_expert_weights", "moe_combined_output"})
+        {
+            EXPECT_NE(spec.name, dead) << "NemoChonk schema still carries dead placeholder buffer: " << dead;
+        }
+    }
 
     const auto resolver_cfg = graph_builder.getResolverConfig(8);
     EXPECT_EQ(resolver_cfg.custom_formulas.at("nemochonk_fused_ar_width"), 128u + 32u);

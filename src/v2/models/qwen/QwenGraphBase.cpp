@@ -1800,39 +1800,6 @@ namespace llaminar2
     }
 
     // =============================================================================
-    // GraphConfig Helper Methods
-    // =============================================================================
-
-    bool GraphConfig::requiresEagerWorkspaceFamilyManifest() const noexcept
-    {
-        const bool phase_split_dense_graphs =
-            dense_tp_enabled &&
-            (dense_tp_decode_replicated ||
-             dense_tp_decode_mirrored_embedding);
-        const bool tiered_overlay_graphs =
-            moe.routed_expert_plan &&
-            moe.routed_expert_plan->usesExpertOverlayAuthority();
-        return retainsMTPGraphCapacity(mtp) || phase_split_dense_graphs ||
-               tiered_overlay_graphs || (ordinary_terminal_projection.hasExplicitRows() &&
-                   lm_head_column_parallel && mtp.terminal_head_policy == MTPTerminalHeadPolicy::VocabularySharded &&
-                   hasNativeLocalVocabularyGather());
-    }
-
-    bool GraphConfig::hasUnifiedPP() const
-    {
-        return pipeline_config != nullptr && pipeline_config->hasPP();
-    }
-
-    DeviceId GraphConfig::getDeviceForLayer(int layer_idx) const
-    {
-        if (pipeline_config)
-        {
-            return pipeline_config->getDeviceForLayer(layer_idx);
-        }
-        return default_device;
-    }
-
-    // =============================================================================
     // IGraphBuilder Interface Implementation
     // =============================================================================
 

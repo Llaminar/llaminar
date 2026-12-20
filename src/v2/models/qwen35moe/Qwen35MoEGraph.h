@@ -354,11 +354,7 @@ namespace llaminar2
          * copies checkpoint data to the host; the mirrored-MTP failure path
          * reads these tensors only after participant tokens disagree.
          */
-        struct MirroredLayerCheckpoint
-        {
-            std::string name;       ///< Stable backend-neutral graph boundary name.
-            const TensorBase *tensor = nullptr; ///< One-row device checkpoint.
-        };
+        using MirroredLayerCheckpoint = IGraphBuilder::MirroredLayerCheckpoint;
 
         /**
          * @brief Return all graph variants whose checkpoint tensors were built.
@@ -368,7 +364,7 @@ namespace llaminar2
          * participant diagnostics compare identical boundaries by index.
          */
         std::vector<MirroredLayerCheckpoint>
-        mirroredLayerCheckpoints() const;
+        mirroredLayerCheckpoints() const override;
 
     protected:
         /**

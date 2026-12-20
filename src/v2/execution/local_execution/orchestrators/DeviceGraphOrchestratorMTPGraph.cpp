@@ -3138,18 +3138,15 @@ namespace llaminar2
         TensorBase *mtp_up = get_extension(BufferId::MTP_UP_PROJ);
         TensorBase *mtp_ffn_output = get_extension(BufferId::MTP_FFN_OUTPUT);
 
-        const bool missing_common_buffers =
-            !terminal_hidden ||
-            !mtp_embedding || !mtp_norm_hidden || !mtp_norm_embedding ||
-            !mtp_concat || !mtp_projected ||
-            !mtp_q || !mtp_k || !mtp_v || !mtp_q_raw || !mtp_q_gate;
-        const bool missing_full_sidecar_buffers =
-            !mtp_logits || !mtp_hidden ||
-            !mtp_attn_output || !mtp_attn_proj || !mtp_gate || !mtp_up ||
-            !mtp_ffn_output;
+        const bool valid_sidecar_buffers =
+            terminal_hidden != nullptr &&
+            graph_builder_ &&
+            graph_builder_->validateMTPSidecarBuffers(
+                kv_cache_only,
+                [&](BufferId id) { return get_extension(id) != nullptr; });
         const bool requires_mtp_logits_gather =
             mtpSidecarRequiresLogitsGather(kv_cache_only);
-        if (missing_common_buffers || (!kv_cache_only && missing_full_sidecar_buffers))
+        if (!valid_sidecar_buffers)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] MTP sidecar missing required buffers");
             return false;
@@ -4192,33 +4189,28 @@ namespace llaminar2
              * and FFN-delta rows per layer identifies the first producer that
              * changes before the MTP sidecar sees its terminal hidden input.
              */
-            if (terminal_hidden_buffer_id != BufferId::MTP_HIDDEN)
+            if (terminal_hidden_buffer_id != BufferId::MTP_HIDDEN && graph_builder_)
             {
-                if (const auto *qwen_moe =
-                        dynamic_cast<const Qwen35MoEGraph *>(
-                            graph_builder_.get()))
+                const auto checkpoints =
+                    graph_builder_->mirroredLayerCheckpoints();
+                diagnostic_sources.reserve(
+                    diagnostic_sources.size() + checkpoints.size());
+                for (const auto &checkpoint : checkpoints)
                 {
-                    const auto checkpoints =
-                        qwen_moe->mirroredLayerCheckpoints();
-                    diagnostic_sources.reserve(
-                        diagnostic_sources.size() + checkpoints.size());
-                    for (const auto &checkpoint : checkpoints)
+                    if (!checkpoint.tensor ||
+                        last_mirrored_layer_checkpoint_prefix_.empty() ||
+                        !checkpoint.name.starts_with(
+                            last_mirrored_layer_checkpoint_prefix_))
                     {
-                        if (!checkpoint.tensor ||
-                            last_mirrored_layer_checkpoint_prefix_.empty() ||
-                            !checkpoint.name.starts_with(
-                                last_mirrored_layer_checkpoint_prefix_))
-                        {
-                            continue;
-                        }
-                        diagnostic_sources.push_back({
-                            checkpoint.name,
-                            checkpoint.tensor->deviceValid()
-                                ? checkpoint.tensor->gpu_data_ptr()
-                                : nullptr,
-                            mtpDiagnosticTensorRowBytes(checkpoint.tensor),
-                        });
+                        continue;
                     }
+                    diagnostic_sources.push_back({
+                        checkpoint.name,
+                        checkpoint.tensor->deviceValid()
+                            ? checkpoint.tensor->gpu_data_ptr()
+                            : nullptr,
+                        mtpDiagnosticTensorRowBytes(checkpoint.tensor),
+                    });
                 }
             }
 

@@ -58,6 +58,16 @@ namespace llaminar2
             };
         }
 
+        bool validateCoreActivationRoots(
+            const std::function<bool(BufferId)> &has_root) const override;
+        bool validateMTPSidecarBuffers(
+            bool kv_cache_only,
+            const std::function<bool(BufferId)> &has_root) const override;
+        bool usesFragmentedMTPSidecarDiagnosticBuffers() const noexcept override
+        {
+            return false;
+        }
+
     protected:
         std::optional<std::string> buildCustomMegakernelTrunkAndFinalNorm(
             ComputeGraph &graph,
