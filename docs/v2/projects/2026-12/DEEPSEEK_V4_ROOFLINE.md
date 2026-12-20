@@ -3,7 +3,8 @@
 Two H100 NVLs, local TP2, `UD-Q8_K_XL`, text only, 1,048,576 positions, no MTP.
 The [prefill](DEEPSEEK_V4_PREFILL.md) and [ordinary decode](DEEPSEEK_V4_DECODE.md)
 targets are independent. For each phase divide the useful resource time by the matched,
-exclusive Release wall time. Neither phase is at 90%.
+exclusive Release wall time. Neither phase is at 90%. The tensor and HBM rates behind
+these bounds are burst rates; see [held for 15–30 s](#the-same-resources-held-for-1530-s).
 
 | Phase | Useful time | 90% requires | Pairs1601 | Fraction |
 |---|---:|---:|---:|---:|
@@ -107,7 +108,7 @@ with FP32 accumulation per precision, counting an FMA as two operations. Opposin
 copies: eleven samples at each of 128 MiB and 1 GiB. Separate latency proxy: half the
 dependent word round trip, including polling, with directions reversed.
 
-| Sustained rate | CUDA:0 | CUDA:1 |
+| Rate over ≤20 ms | CUDA:0 | CUDA:1 |
 |---|---:|---:|
 | HBM GB/s | 3,588.373 | 3,589.141 |
 | BF16 TFLOP/s | 801.262 | 791.152 |
@@ -116,6 +117,31 @@ dependent word round trip, including polling, with directions reversed.
 | DP4A TOP/s | 120.019 | 119.768 |
 | Peer GB/s per direction | 264.963 | 264.928 |
 | One exchange, ns | 690.828 | 690.844 |
+
+### The same resources held for 15–30 s
+
+The table above comes from runs of about 20 ms. Keeping each stream non-empty for 15–30 s
+on both cards (same products and kernels, `nvidia-smi` sampled every 0.5 s, no clock or
+power setting touched) shows that the tensor and HBM figures are burst rates:
+
+| Slower card | ≤20 ms (above) | Second 1 | 20–30 s tail | Observed |
+|---|---:|---:|---:|---|
+| BF16 TFLOP/s | 791.2 | 614.5 | 612.4 | clock 1785 → 1350 MHz after ≈50 ms, 305 W |
+| E4M3 TFLOP/s | 1,541.6 | 1,172.0 | 1,154.4 | clock 1785 → 1275 MHz after ≈36 ms, 320 W |
+| HBM read GB/s | 3,588.4 | 3,530.7 | 3,165.8 | full rate for ≈1 s, then the 400 W cap |
+| Scalar FP32 TFLOP/s | 54.6 | 54.4 | 54.4 | unchanged |
+| Peer GB/s per direction | 264.9 | 265.1 | 265.1 | unchanged |
+
+The first tensor batches reproduce the burst figures (796 and 1,575 TFLOP/s). With the
+same useful work divided by the rates a run of that length can hold, the bounds become:
+
+| Phase | Useful time | 90% requires | Pairs1601 fraction |
+|---|---:|---:|---:|
+| Cold prefill, second-1 tensor rates | 564.4 ms | ≤627.1 ms | 28.38% |
+| Sustained decode, tail HBM rate | 2.8085 ms/step | ≤3.1206 ms/step | 26.39% |
+
+The headline table keeps the burst-rate bounds, which are the stricter target; the
+correction would raise both fractions, so it is shown separately and changes no claim.
 
 ## Cold prefill: tensor engines limit useful work
 
