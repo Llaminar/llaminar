@@ -179,11 +179,11 @@ namespace llaminar2::deepseek4::cuda
                         bottleneck_lookahead::projectColumns(args.bottleneck, reserved, gridDim.x - reserved);
                     grid.sync();
                 }
-                if (args.queryFinish.heads != 32 || args.queryFinish.headDim != 512 ||
+                if (args.queryFinish.heads != a.attention.heads || args.queryFinish.headDim != 512 ||
                     args.queryFinish.data != a.attention.query || !a.attention.partial)
                     backend::invalidDeviceState();
-                constexpr unsigned primaryHeads = 32;
-                static_assert(10 * 256 + 2 * 1536 <= 16 * 514 && kDeepSeekV4SparseAttentionChunks == 4);
+                const unsigned primaryHeads = unsigned(a.attention.heads);
+                static_assert(kDeepSeekV4SparseAttentionChunks == 4);
                 const auto heads = primaryHeads + static_cast<unsigned>(args.indexFinish.heads);
                 for (auto task = blockIdx.x; task < heads; task += gridDim.x)
                 {
@@ -229,11 +229,16 @@ namespace llaminar2::deepseek4::cuda
                                        i = ((task >> 3) & 1) + 2 * ((pair >> 2) & 1);
                         std::uint32_t limb[3];
                         backend::splitBF16(scratch.head.head[2 * pair], scratch.head.head[2 * pair + 1], limb);
-                        float *dst =
-                            a.attention.partial + stripe * 8224 + 2560 + (task >> 4) * 1536 + k * 384 + i * 32 + lane;
+                        float *dst = a.attention.partial + backend::pre_sum::kFragments +
+                                     ((task >> 4) * 8 + stripe) * 1536 + k * 384 + i * 32 + lane;
 #pragma unroll
                         for (unsigned z = 0; z < 3; z++)
+                        {
                             dst[z * 128] = __uint_as_float(limb[z]);
+                            // A physical final half-tile has no second set of
+                            // eight heads. Initialize only the private MMA lanes.
+                            if ((task & 8u) == 0 && task + 8 >= primaryHeads) dst[z * 128 + 32] = 0.f;
+                        }
                         __syncthreads();
                     }
                 }
@@ -244,8 +249,8 @@ namespace llaminar2::deepseek4::cuda
             const auto start = checkedStart(a.attention.positions, 1u);
             static_assert(backend::kThreads == 256);
             if (gridDim.x != resident || resident > 512 || a.attention.format.headDim != 512 ||
-                a.attention.format.ropeDim != 64 || a.attention.rope.ropeDim != 64 || a.attention.heads != 32 ||
-                a.groups != 2)
+                a.attention.format.ropeDim != 64 || a.attention.rope.ropeDim != 64 ||
+                a.attention.heads != after.a.groups * 8 || a.groups != (unsigned(a.attention.heads) + 15u) / 16u)
                 backend::invalidDeviceState();
             const auto grid = cooperative_groups::this_grid();
             auto *scratch = storage;
@@ -260,7 +265,7 @@ namespace llaminar2::deepseek4::cuda
                               (a.attention.access == CompressedAccess::All && a.attention.ratio == 128))))
                 backend::invalidDeviceState();
 
-            const backend::pre_sum::QKWave wave{a.attention.output, after.a.output};
+            const backend::pre_sum::QKWave wave{a.attention.output, after.a.output, unsigned(a.attention.heads)};
             unsigned completedRaw = 0;
             if constexpr (Selected)
             {
@@ -302,12 +307,12 @@ namespace llaminar2::deepseek4::cuda
                 // retains the score prefix and exclusively publishes the shortlist.
                 if (tiles)
                 {
-                    const backend::pre_sum::StripPlan strip(a.attention, start, 1, 2);
-                    completedRaw = min(gridDim.x - 1u, static_cast<unsigned>(strip.raw / 16) * 2u);
+                    const backend::pre_sum::StripPlan strip(a.attention, start, 1, a.groups);
+                    completedRaw = min(gridDim.x - 1u, static_cast<unsigned>(strip.raw / 16) * a.groups);
                     if (blockIdx.x && blockIdx.x <= completedRaw)
                         backend::pre_sum::qkStrip(a.attention, start, strip, blockIdx.x - 1u,
-                                                  *reinterpret_cast<backend::SparsePartitionScratch *>(scratch),
-                                                  wave.tile(blockIdx.x - 1u));
+                                                  *reinterpret_cast<backend::SparsePartitionScratch *>(scratch), wave,
+                                                  blockIdx.x - 1u);
                 }
                 if (!blockIdx.x)
                 {
@@ -328,7 +333,7 @@ namespace llaminar2::deepseek4::cuda
                                                                                : (position + 1) / 128;
             const int per = (liveRaw + (Selected ? 512 : compact) + 63) / 64;
             const unsigned chunks = 1 + (unsigned(liveRaw + compact) - 1) / (16 * per);
-            const backend::pre_sum::StripPlan strip(a.attention, position, chunks, 2);
+            const backend::pre_sum::StripPlan strip(a.attention, position, chunks, a.groups);
             if (position != int(start) || strip.pv > resident || strip.per != per || (Selected && per > 10))
                 backend::invalidDeviceState();
             const backend::ResidentSparseDecodeRow row{static_cast<int>(start), static_cast<int>(chunks)};
@@ -341,14 +346,13 @@ namespace llaminar2::deepseek4::cuda
             {
                 const int width = Selected ? strip.per : min(10, strip.per - base);
                 const int last = min(width, max(0, strip.tiles - (int(chunks) - 1) * strip.per - base));
-                const unsigned tasks = Selected ? strip.qk : ((int(chunks) - 1) * width + last) * 2;
+                const unsigned tasks = Selected ? strip.qk : ((int(chunks) - 1) * width + last) * a.groups;
                 for (unsigned job = completedRaw + blockIdx.x; job < tasks; job += gridDim.x)
                 {
-                    const int chunk = job / (width * 2);
-                    const unsigned task = Selected ? job : job + (chunk * (strip.per - width) + base) * 2;
+                    const int chunk = job / (width * a.groups);
+                    const unsigned task = Selected ? job : job + (chunk * (strip.per - width) + base) * a.groups;
                     backend::pre_sum::qkStrip(a.attention, position, strip, task,
-                                              *reinterpret_cast<backend::SparsePartitionScratch *>(scratch),
-                                              wave.tile(job));
+                                              *reinterpret_cast<backend::SparsePartitionScratch *>(scratch), wave, job);
                     __syncthreads();
                 }
                 grid.sync();
@@ -366,7 +370,7 @@ namespace llaminar2::deepseek4::cuda
         }
         cooperative_groups::this_grid().sync(); // All merged heads precede Wo-A.
         projectPairsA(after);
-        cooperative_groups::this_grid().sync(); // Every Wo-B CTA reads all 4096 low-rank outputs.
+        cooperative_groups::this_grid().sync(); // Every Wo-B CTA reads all local low-rank outputs.
         auto &scratch = *reinterpret_cast<PreSumOutputScratch *>(storage);
         projectFan16(after, scratch.pairs);
         // The last CTA has released its pair bank and every raw reader has
@@ -445,11 +449,11 @@ namespace llaminar2::deepseek4::cuda
             const bool selected = a.access == CompressedAccess::Selected;
             const bool compressed = selected || a.access == CompressedAccess::All;
             if (!in.lookahead || in.general || h.read.hidden != 4096 || h.read.hc != 4 || h.read.mixed ||
-                h.mix.projections[0].kind != Program::F32 || h.queryFinish.heads != 32 ||
+                h.mix.projections[0].kind != Program::F32 || h.queryFinish.heads != a.heads ||
                 h.queryFinish.headDim != 512 || h.queryFinish.positions != a.positions ||
                 h.queryFinish.data != a.query || h.rawFinish.data != a.chunkKV || h.rawFinish.headDim != 512 ||
                 h.rawFinish.positions != a.positions || h.rawFinish.quant != ActivationQuant::FP8NopeBF16Rope ||
-                a.heads != 32 || a.format.headDim != 512 || a.format.ropeDim != 64 || a.window != 128 ||
+                a.heads < 8 || (a.heads % 8) || a.format.headDim != 512 || a.format.ropeDim != 64 || a.window != 128 ||
                 a.ratio != (selected     ? 4
                             : compressed ? 128
                                          : 0) ||
@@ -478,15 +482,13 @@ namespace llaminar2::deepseek4::cuda
                         "DeepSeek-V4 pre-sum requires original Hopper CSA keys, weights and score row");
             }
             if (out.arithmetic != Program::BF16 || w.columns != 4096 || w.a.format != WeightFormat::BF16 ||
-                w.a.groups != 4 || w.a.rank != 1024 || w.a.groupWidth != 4096 || w.a.input != a.output ||
+                w.a.groups != a.heads / 8 || w.a.rank != 1024 || w.a.groupWidth != 4096 || w.a.input != a.output ||
                 w.raw.ring != a.rawRing || w.raw.kv != a.chunkKV || w.raw.positions != a.positions ||
                 w.raw.window != 128 || w.raw.format.headDim != 512 || w.raw.format.ropeDim != 64)
                 throw std::invalid_argument(
                     "DeepSeek-V4 pre-sum requires a local FP32 Wo partial and the matching raw-ring retirement");
-            // The final head transformation publishes three exact BF16 terms per query
-            // channel into the unused suffix of each QK slot. Keep them disjoint from
-            // every concurrent query, state, selection and attention operand. The final
-            // QK join retires ALL suffix readers before PV replaces the partial image.
+            // Query and index fragments retire at the last QK join. Only
+            // then can the PV owners overwrite their original partial planes.
             // These three mutable banks have overlapping lifetimes, even
             // when only the last HCA wave fills the low-rank destination.
             struct Bank
@@ -494,9 +496,9 @@ namespace llaminar2::deepseek4::cuda
                 const void *ptr;
                 std::size_t bytes;
             };
-            const Bank banks[] = {{a.partial, deepSeekV4SparseAttentionPartialElements(32, 512) * sizeof(float)},
-                                  {a.output, 32 * 512 * sizeof(float)},
-                                  {w.a.output, 4 * 1024 * sizeof(float)}};
+            const Bank banks[] = {{a.partial, deepSeekV4SparseAttentionPartialElements(a.heads, 512) * sizeof(float)},
+                                  {a.output, std::size_t(a.heads) * 512 * sizeof(float)},
+                                  {w.a.output, std::size_t(w.a.groups) * 1024 * sizeof(float)}};
             const auto exclude = [](Bank x, Bank y) {
                 const auto p = reinterpret_cast<std::uintptr_t>(x.ptr);
                 const auto q = reinterpret_cast<std::uintptr_t>(y.ptr);
@@ -510,12 +512,12 @@ namespace llaminar2::deepseek4::cuda
                 for (auto bank : banks)
                     exclude(bank, {ptr, n});
             };
-            disjoint(w.a.weight, 4096u * 4096u * sizeof(std::uint16_t));
-            disjoint(w.floatingWeights, 4096u * 4096u * sizeof(std::uint16_t));
+            disjoint(w.a.weight, std::size_t(w.a.groups) * 1024 * 4096 * sizeof(std::uint16_t));
+            disjoint(w.floatingWeights, std::size_t(w.a.groups) * 1024 * 4096 * sizeof(std::uint16_t));
             disjoint(w.projection, 4096u * sizeof(float));
-            disjoint(a.query, 32 * 512 * sizeof(float));
+            disjoint(a.query, std::size_t(a.heads) * 512 * sizeof(float));
             disjoint(a.chunkKV, 512 * sizeof(float));
-            disjoint(a.sinks, 32 * sizeof(float));
+            disjoint(a.sinks, std::size_t(a.heads) * sizeof(float));
             disjoint(a.positions, sizeof(std::int32_t));
             disjoint(a.rawRing, 128u * a.format.entryBytes());
             if (compressed) disjoint(a.pool, std::size_t(pool.geometry.poolRows) * a.format.entryBytes());

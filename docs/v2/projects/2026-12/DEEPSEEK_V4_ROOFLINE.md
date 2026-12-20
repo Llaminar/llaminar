@@ -5,15 +5,48 @@ The [prefill](DEEPSEEK_V4_PREFILL.md) and [ordinary decode](DEEPSEEK_V4_DECODE.m
 targets are independent. For each phase divide the useful resource time by the matched,
 exclusive Release wall time. Neither phase is at 90%.
 
-| Phase | Useful time | 90% requires | Historical measurement | Fraction |
+| Phase | Useful time | 90% requires | Shards1381 | Fraction |
 |---|---:|---:|---:|---:|
-| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | TC8 2,003.509 ms | 21.65% |
-| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | Pre110 10.69640 ms/step | 23.16% |
+| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 2,022.434 ms | 21.45% |
+| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.63400 ms/step | 23.30% |
 
-These are different builds, **not** a qualification of the branch head. The reference prefill
-includes cache harvest, not tokenization. The decode slope uses restored 32K prompts, not
-speculative throughput or a short-generation average. See the linked reports for trial order,
-endpoints and HTTP TTFT. No application profiling in the timing runs.
+The first request measures uncached engine prefill including cache harvest, not
+tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
+for order, endpoints, TTFT and replay scope. No profiling during timing.
+
+## Why the gap is large
+
+The ratios measure useful work per elapsed second, **not GPU busy time**. The build
+must remove 1,540.4 ms of prefill and 7.881 ms per ordinary forward to reach 90%.
+The matrix reference uses large regular products. Selection, uneven expert batches,
+packing, deterministic folds and grid joins consume time without adding useful FLOPs.
+The decode reference assumes one streaming read per useful operand. Reading a mirrored
+vocabulary head, revisiting sparse keys and synchronizing across layers do not earn
+additional bandwidth credit. At 90% only 0.275 ms remains above the ideal HBM time.
+
+Fusion alone is not enough. In earlier block-zero device traces, combining ingress,
+sparse attention and Wo saved 0.320 ms of gaps but added 1.183 ms inside those phases
+on GPU 0 (Clock74 vs Clock104, restored history). These are diagnostic builds, **not**
+a breakdown of Shards1381. The traces do not distinguish bandwidth from stalls.
+
+## Same-input vLLM comparison, not a roofline calibration
+
+Request 18 used the archived D96 narrative, identical 32,768 prompt IDs, no cache
+hit, 256 greedy outputs, no speculation. Both engines used TP2 on these H100s at
+1M capacity. The first 16 generated IDs agreed; subsequent histories and routing
+can differ. Report full decode span divided by 255, not the restored slope above.
+
+| Engine | Cold prefill (s) | Decode ms/interval | Intervals/s |
+|---|---:|---:|---:|
+| TC8, four-service median | 2.045981 | 19.914519 | 50.21 |
+| Shards1381, four-service median | 2.042624 | 10.658460 | 93.82 |
+| vLLM 0.34.0, one archived request | 2.004840 | 8.330262 | 120.04 |
+
+Shards1381 decode took 27.95% longer per interval. Llaminar measures prefill
+return to decode completion, including initial sampling. vLLM measures scheduled
+to first token, then first to last token. Its safetensors deployment used a 4,096-token
+batch budget and different arithmetic. This is not a simultaneous A/B or a claim
+about vLLM hardware efficiency. Archived counter and stream recount `b688996fec64f680`.
 
 ## Isolated calibration
 

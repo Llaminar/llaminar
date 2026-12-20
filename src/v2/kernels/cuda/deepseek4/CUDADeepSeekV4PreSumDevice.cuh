@@ -215,7 +215,7 @@ namespace llaminar2::deepseek4::cuda
             const auto &a = args.a;
             const auto *w = static_cast<const std::uint16_t *>(a.weight);
             const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-            for (unsigned tile = blockIdx.x; tile < 256; tile += gridDim.x)
+            for (unsigned tile = blockIdx.x; tile < unsigned(a.groups) * 64; tile += gridDim.x)
             {
                 const unsigned col = 16u * tile + 2u * warp;
                 const float *x = a.input + (col >> 10) * 4096;
@@ -246,17 +246,18 @@ namespace llaminar2::deepseek4::cuda
             const unsigned t = threadIdx.x, leaf = t & 127u, halfBase = (t >> 7) * 8;
             const auto *w = static_cast<const std::uint16_t *>(args.floatingWeights);
             const auto *x = args.a.output;
+            const unsigned reduction = unsigned(args.a.groups) * 1024u;
             for (unsigned tile = blockIdx.x; tile < 256; tile += gridDim.x)
             {
                 float low[8] = {}, high[8] = {};
 #pragma unroll 1
-                for (unsigned base = leaf; base < 4096; base += 256)
+                for (unsigned base = leaf; base < reduction; base += 256)
                 {
                     const float a = x[base], b = x[base + 128u];
 #pragma unroll
                     for (unsigned j = 0; j < 8; ++j)
                     {
-                        const unsigned i = (tile * 16 + halfBase + j) * 4096 + base;
+                        const unsigned i = (tile * 16 + halfBase + j) * reduction + base;
                         low[j] = fmaf(a, math::bf16ToFloat(w[i]), low[j]);
                         high[j] = fmaf(b, math::bf16ToFloat(w[i + 128u]), high[j]);
                     }
@@ -333,10 +334,11 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
         a.output[static_cast<std::size_t>(h) * 512 + d] = value;
     }
 #endif
-    // Use 2112 (E4M3) or 2304 (MXFP4) of the last 2592 FP32 words
-    // in stripe zero. Readers retire before PV overwrites this loan.
-    // The partial view guarantees word alignment, not uint2 alignment.
-    static constexpr unsigned kQueryCodes = 2560 + 2 * 1536, kQueryScales = kQueryCodes + 64 * 32;
+    // Head fragments grow by 12288 words per (possibly partial) 16-head
+    // tile. The first 2304 words hold independent index codes and scales.
+    // The four 8224-word PV stripes per group cover both, even at 8 heads.
+    static constexpr unsigned kQueryCodes = 0, kQueryScales = 64 * 32, kFragments = kQueryScales + 64 * 4;
+    static_assert(kFragments + 8 * 1536 <= 4 * 16 * 514);
     static_assert(kQueryScales + 64 <= 16 * 514);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
     /** @brief Save one post-QAT query head as four exact integer blocks.
@@ -563,30 +565,31 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
             return chosen;
         }
     };
-    /** @brief Bounded transient QK image, retired before the first merged output.
-     * Each CTA publishes a 16-key by 16-head tile. Two head groups, four
-     * partitions and ten tiles per partition need exactly 80 such tiles.
-     * The final 16 occupy Wo-A's FP32 destination, not a second score row.
-     * Only scalar alignment is guaranteed and neither view is read across
-     * its physical endpoint. All ranks use their own participant-local banks.
+    /** @brief Tile-major QK scratch in unpublished attention and Wo-A.
+     * Each key tile consumes exactly heads*16 words. 32 full tiles fit in
+     * the attention view, 8 more in the low-rank view. The final head group
+     * can have just eight rows: no public padding and no cross-bank accesses.
      */
     struct QKWave
     {
         float *attention;
         float *lowRank;
-        static constexpr unsigned tileWords = 16 * 16;
-        static constexpr unsigned firstTiles = 32 * 512 / tileWords;
-        static_assert((2 * 4 * 10 - firstTiles) * tileWords == 4 * 1024);
-        __device__ __forceinline__ float *tile(unsigned job) const
+        unsigned heads;
+        __device__ __forceinline__ float *tile(unsigned keyTile, unsigned group) const
         {
-            return job < firstTiles ? attention + job * tileWords : lowRank + (job - firstTiles) * tileWords;
+            const unsigned row = (keyTile < 32 ? keyTile : keyTile - 32) * heads + group * 16;
+            return (keyTile < 32 ? attention : lowRank) + row * 16;
+        }
+        __device__ __forceinline__ bool live(unsigned group, unsigned tid) const
+        {
+            return group * 16 + tid / 16 < heads;
         }
     };
     __device__ __forceinline__ void qkStrip(const SparseAttentionArgs &a, int pos, StripPlan plan, unsigned task,
-                                            SparsePartitionScratch &s, float *logits)
+                                            SparsePartitionScratch &s, QKWave wave, unsigned job)
     {
         const int lane = stripTid() & 31, w = stripTid() / 32, g = lane / 4, t = lane % 4;
-        const int tile = task / 2, group = task % 2, k0 = tile * 16;
+        const int tile = task / plan.groups, group = task % plan.groups, k0 = tile * 16;
         const int id = plan.slot(a, pos, k0 + (lane & 15));
         readPreSumKeys(a, id, s.keys[w]);
         __syncwarp();
@@ -594,7 +597,7 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
 #pragma unroll 1
         for (int k = 0; k < 4; ++k)
         {
-            const auto *fragments = a.partial + w * 8224 + 2560 + group * 1536 + k * 384 + lane;
+            const auto *fragments = a.partial + kFragments + (group * 8 + w) * 1536 + k * 384 + lane;
 #pragma unroll 1
             for (int z = 0; z < 3; ++z)
             {
@@ -621,7 +624,7 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
 #pragma unroll
         for (int z = 0; z < 8; ++z)
             sum += s.partial[z][stripTid() / 16][lane & 15];
-        logits[stripTid()] = sum * a.scale;
+        if (wave.live(group, stripTid())) wave.tile(job / plan.groups, group)[stripTid()] = sum * a.scale;
     }
 #endif
 
@@ -645,21 +648,19 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
                                             StripPV &s, QKWave wave, int base, float &m, float &l, float (&o)[4])
     {
         const int task = blockIdx.x;
-        const int slice = task & 7, group = (task / 8) % 2, chunk = task / (8 * 2);
+        const int slice = task & 7, group = (task / 8) % plan.groups, chunk = task / (8 * plan.groups);
         const int first = chunk * plan.per + base, count = min(10, min(plan.per - base, plan.tiles - first));
         const int w = stripTid() / 32, lane = stripTid() & 31, i = stripTid() / 16, j = stripTid() & 15;
         const int d = slice * 64 + 4 * j;
 
         if (task < plan.pv)
         {
+            const unsigned width = min(10, plan.per - base);
 #pragma unroll 1
             for (int k = 0; k < count; ++k)
             {
-                if (k < count)
-                {
-                    const unsigned width = min(10, plan.per - base);
-                    s.logits[k][stripTid()] = wave.tile((chunk * width + k) * 2 + group)[stripTid()];
-                }
+                s.logits[k][stripTid()] =
+                    wave.live(group, stripTid()) ? wave.tile(chunk * width + k, group)[stripTid()] : 0.f;
             }
 #pragma unroll 1
             for (int k = 0; k < count; ++k)
@@ -705,7 +706,9 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
         if (task >= plan.pv) return;
         if (!base)
         {
-            m = chunk == 0 ? a.sinks[group * 16 + i] : -FLT_MAX;
+            // Preserve the standalone split header, including the zero-logit
+            // identity rows of the final half-filled MMA tile.
+            m = wave.live(group, stripTid()) ? (chunk == 0 ? a.sinks[group * 16 + i] : -FLT_MAX) : 0.f;
             l = chunk == 0 ? 1.f : 0.f;
         }
 #pragma unroll 1
@@ -777,6 +780,9 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
 #pragma unroll
         for (int half = 0; half < 2; ++half)
         {
+            // Nonexistent heads have no vector payload. The unused tail
+            // may still hold retired query fragments, never a public value.
+            if (group * 16 + g + 8 * half >= a.heads) continue;
             const int offset = 32 + (g + 8 * half) * 512 + slice * 64 + 8 * w + 2 * t;
             out[offset] = o[half * 2];
             out[offset + 1] = o[half * 2 + 1];

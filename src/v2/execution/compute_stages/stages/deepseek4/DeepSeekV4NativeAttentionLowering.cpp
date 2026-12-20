@@ -442,7 +442,7 @@ namespace
             }
             if (ingress_)
             {
-                mix(0x50524553554d0002ull);
+                mix(0x50524553554d0003ull);
                 mix(ingress_->graphCaptureVariantSignature());
             }
             if (fused_) mix(fused_->graphCaptureVariantSignature());

@@ -6,7 +6,7 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. The measured TC8 median below reaches 21.65%. Counted prefill still has
+at 90%. Shards1381 reached 21.45% (2,022.434 ms). Counted prefill still has
 separate ingress and attention work; the fixed decode cut does not change it.
 
 ## Historical vLLM comparison
@@ -158,8 +158,8 @@ The default cap stays 512 (`src/v2/utils/PrefillGraphBucketDefaults.h`).
 
 ## Kernel architecture and limits
 
-Prefill and decode use two persistent cooperative megakernels per layer, before attention and after
-the attention sum. Attention/KV, TP output projection and collectives still have explicit launches.
+The historical ingress and post grids did not include all attention and projection work.
+Counting those two owners does not prove only two compute grids executed.
 A separate instrumented build **before** the Down change recorded 43 ordered pairs per GPU per chunk
 and decode step: 301 pairs on TP2, 1,978 on each mixed run (static and dynamic). These are actual
 owner grids, not graph nodes or total launches. The grouped post needs 200,704 B dynamic shared

@@ -5,7 +5,9 @@
  *
  * Continue across compact carry boundaries and reset without recapture. Compare
  * every public word, including issued split partitions, but not scratch in the
- * unused suffix of a score row or a partition that was never published.
+ * unused suffix of a score row, channel payloads for absent head lanes, or
+ * a partition that was never published. Check every issued split header,
+ * including the zero-logit identities for a final eight-head half-tile.
  */
 #if CUDART_VERSION >= 13000
 #include "backends/BackendManager.h"
@@ -23,8 +25,9 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
     CUDA_OK(cudaGetDeviceProperties(&hardware, ordinal));
     if (hardware.major != 9 || hardware.minor != 0) GTEST_SKIP() << "Requires the Hopper pre-sum";
     llaminar2::initializeCUDAHardwareMetadata();
-    const auto replay = [&](int guard, IndexerStorage storage) {
+    const auto replay = [&](int groups, int guard, IndexerStorage storage) {
         constexpr int rank = 1024;
+        SCOPED_TRACE(groups);
         SCOPED_TRACE(guard);
         SCOPED_TRACE(static_cast<int>(storage));
         namespace backend = llaminar2::deepseek4::cuda;
@@ -32,7 +35,8 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
         const auto device = llaminar2::DeviceId::cuda(ordinal);
         ASSERT_NE(llaminar2::getBackendFor(device), nullptr);
         ASSERT_TRUE(llaminar2::cuda::prepareNativeIQGridTablesCUDA(ordinal));
-        constexpr int hidden = 4096, hc = 4, mixWidth = (2 + hc) * hc, heads = 32, dim = 512;
+        constexpr int hidden = 4096, hc = 4, mixWidth = (2 + hc) * hc, dim = 512;
+        const int heads = groups * 8, reduction = groups * rank;
         constexpr int idxHeads = 64, idxDim = 128, wide = 2 * dim;
         SCOPED_TRACE(rank);
         constexpr RowExtent row{1, nullptr};
@@ -63,7 +67,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
         DeviceBuffer<float> trunk(hc * hidden), scale(3), base(mixWidth), gain(hidden), queryGain(rank), rawGain(dim);
         DeviceBuffer<std::int32_t> positions(1);
         DeviceBuffer<float> matrix(mixWidth * hc * hidden);
-        DeviceBuffer<std::uint16_t> halfMatrix(heads * dim * rank);
+        DeviceBuffer<std::uint16_t> halfMatrix(std::max(heads * dim, idxHeads * idxDim) * rank);
         upload(matrix, randomVector(matrix.count, 942, 0.02f));
         std::vector<std::uint16_t> half(halfMatrix.count);
         const auto halfReference = randomVector(half.size(), 921, 0.03f);
@@ -192,7 +196,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
             const PackedIndexerKeyFormat keyFmt{idxDim, storage};
             const int pitch = ratio ? context / ratio : 1;
             DeviceBuffer<float> sinks(heads), attention(heads * dim + 4), scores(scoreRows * pitch + 2),
-                partial(deepSeekV4SparseAttentionPartialElements(heads, dim) + 2), low(hidden + 2), sum(hidden + 2);
+                partial(deepSeekV4SparseAttentionPartialElements(heads, dim) + 2), low(reduction + 2), sum(hidden + 2);
             DeviceBuffer<std::uint8_t> ring(window * fmt.entryBytes() + 32);
             DeviceBuffer<std::int32_t> ids(topK + 2);
             upload(sinks, randomVector(heads, 907, 0.1f));
@@ -227,9 +231,9 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
                 sparse.admittedContext = context;
             }
             backend::AttentionOutputPartialBinding output{
-                {row, 4, rank, hidden, WeightFormat::BF16, halfMatrix.data, attention.data + 2, low.data + 1},
+                {row, groups, rank, hidden, WeightFormat::BF16, halfMatrix.data, attention.data + 2, low.data + 1},
                 backend::FloatingDecodeProjection{backend::FloatingDecodeProjection::Encoding::BF16, halfMatrix.data,
-                                                  hidden, hidden},
+                                                  hidden, reduction},
                 {sum.data + 1, hidden},
                 hidden,
                 {},
@@ -281,7 +285,7 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
             unpaired.lowRank.rank = 2048;
             unpaired.lowRank.groupWidth = 8192;
             ASSERT_THROW((void)prepare(inv, sparse, unpaired), std::invalid_argument);
-            // The final 16 QK tiles reuse the original Wo-A output. Reject
+            // The final eight key tiles reuse the original Wo-A output. Reject
             // even shifted, partial overlaps before admitting a graph node.
             for (float *alias : {partial.data + 2, attention.data + 3, reinterpret_cast<float *>(ring.data + 20), ptr(QueryB) + 1,
                                  sum.data + 2, ptr(RawKV) + 1})
@@ -487,8 +491,12 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
                     auto words = download(partial);
                     ASSERT_EQ(words.front(), poison);
                     ASSERT_EQ(words.back(), poison);
-                    for (int g = 0; g < 2; ++g)
-                        save(words.data() + 1 + g * 4 * 8224, issued * 8224);
+                    for (int g = 0; g < (heads + 15) / 16; ++g)
+                        for (int split = 0; split < issued; ++split)
+                        {
+                            const auto payload = std::min(16, heads - 16 * g) * dim;
+                            save(words.data() + 1 + (g * 4 + split) * 8224, 32 + payload);
+                        }
                     for (auto *buf : {&attention, &low, &sum})
                     {
                         auto v = download(*buf);
@@ -515,10 +523,13 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
             }
         }
     };
+    // Every local width produced by splitting eight groups across two
+    // or more TP owners, including both odd widths and both alignments.
+    for (int groups : {1, 2, 3, 4})
     for (int guard : {4, 1})
     {
-        ASSERT_NO_FATAL_FAILURE(replay(guard, IndexerStorage::HopperE4M3));
-        ASSERT_NO_FATAL_FAILURE(replay(guard, IndexerStorage::MXFP4));
+        ASSERT_NO_FATAL_FAILURE(replay(groups, guard, IndexerStorage::HopperE4M3));
+        ASSERT_NO_FATAL_FAILURE(replay(groups, guard, IndexerStorage::MXFP4));
     }
 }
 #endif

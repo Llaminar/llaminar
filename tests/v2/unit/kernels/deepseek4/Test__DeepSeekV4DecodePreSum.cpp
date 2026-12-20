@@ -3,6 +3,7 @@
  * original projection encodings, not a particular expert tier, choose the owner.
  */
 #include "models/deepseek4/DeepSeekV4DecodePreSum.h"
+#include <algorithm>
 #include <gtest/gtest.h>
 
 namespace llaminar2::deepseek4
@@ -18,9 +19,12 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
         .index_head_dim = 128, .index_topk = 512, .rope_dim = 64};
     for (auto format : {IndexerStorage::MXFP4, IndexerStorage::HopperE4M3})
     for (int context : {2051, 2052, 33024, 1048575, 1048576})
-    for (int participant : {0, 1})
+    for (int degree = 1; degree <= 8; ++degree)
+    for (int participant = 0; participant < degree; ++participant)
     {
-        DeepSeekV4AttentionShard local{participant, participant * 4, 4, participant * 32, 32};
+        const int count = 8 / degree + (participant < 8 % degree);
+        const int start = participant * (8 / degree) + std::min(participant, 8 % degree);
+        DeepSeekV4AttentionShard local{participant, start, count, 8 * start, 8 * count};
         DeepSeekV4StateLayout state{.window = 128, .csaPoolRows = (context + 3) / 4, .hcaPoolRows = (context + 127) / 128,
             .indexerScoreRows = 1,
             .kv = {512, 64}, .indexer = {128, format}};
@@ -48,10 +52,20 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
         ++state.csaPoolRows;
         state.indexer.headDim = 64;
         EXPECT_EQ(layout(4), Layout::Independent);
-        local.group_count = 3;
+        ++local.group_count;
         EXPECT_EQ(layout(0), Layout::Independent);
-        local.group_count = 4;
-        local.head_count = 16;
+        --local.group_count;
+        ++local.head_start;
+        EXPECT_EQ(layout(0), Layout::Independent);
+        --local.head_start;
+        local.group_start = -1;
+        EXPECT_EQ(layout(0), Layout::Independent);
+        local.group_start = 9 - count;
+        local.head_start = 8 * local.group_start;
+        EXPECT_EQ(layout(0), Layout::Independent);
+        local.group_start = start;
+        local.head_start = 8 * start;
+        --local.head_count;
         EXPECT_EQ(layout(128), Layout::Independent);
     }
 }

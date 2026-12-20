@@ -7,6 +7,7 @@
  * uses the unpublished attention and Wo-A destinations, never a score suffix.
  */
 #pragma once
+#include <cstdint>
 #include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4TensorParallelGeometry.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
@@ -24,7 +25,11 @@ namespace llaminar2::deepseek4
     {
         if (major != 9 || minor != 0 || ingress != HopperIngressKernel::HotBF16 ||
             woA != TensorType::BF16 || woB != TensorType::BF16 || m.hidden != 4096 || m.hc != 4 ||
-            m.q_rank != 1024 || m.o_rank != 1024 || local.head_count != 32 || local.group_count != 4 ||
+            m.q_rank != 1024 || m.o_rank != 1024 || !m.o_groups || std::uint64_t{m.o_groups} * 8 != m.heads ||
+            local.group_start < 0 || local.group_count <= 0 ||
+            std::int64_t{local.group_start} + local.group_count > m.o_groups ||
+            local.head_start != std::int64_t{local.group_start} * 8 ||
+            local.head_count != std::int64_t{local.group_count} * 8 ||
             m.head_dim != 512 || m.rope_dim != 64 || m.window != 128 || context <= 0 ||
             (ratio != 0 && ratio != 4 && ratio != 128))
             return DecodeAttentionLayout::Independent;

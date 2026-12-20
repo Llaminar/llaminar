@@ -721,8 +721,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         if (cut)
         {
             p.liveOutputBlocks = std::min(p.decode->maximumGrid(), 4096u / (backend::kThreads/32u));
-            if (p.liveOutputBlocks < 64u)
-                throw std::invalid_argument("DeepSeek-V4 pre-sum needs all 64 concurrent PV partitions");
+            if (p.liveOutputBlocks < 64u || groups > p.liveOutputBlocks / 32u)
+                throw std::invalid_argument("DeepSeek-V4 pre-sum needs all concurrent local PV partitions");
         }
     }
     return NativeAttentionProgram(std::make_shared<const Impl>(std::move(p)));

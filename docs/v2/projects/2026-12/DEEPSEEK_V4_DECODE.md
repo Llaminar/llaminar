@@ -1,25 +1,24 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 20
 
-Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Pre110 timing is historical.
-TC8 [prefill](DEEPSEEK_V4_PREFILL.md) and [answers](DEEPSEEK_V4_ACCURACY.md) apply
-only to `de90071e7`.
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. The TC8
+[answer panel](DEEPSEEK_V4_ACCURACY.md) applies only to `de90071e7`.
 
 ## Fixed-row TP decode checkpoint
 
-On SM90 with 32 local heads, four groups and eligible BF16 weights, one grid runs
-through Wo before the peer sum. QK borrows the unpublished attention and Wo-A
-outputs (64 + 16 tiles). PV reads them before either output is committed. This
-needs one CSA score row. E4M3 and MXFP4 keep their own arithmetic.
+On SM90 with eligible BF16 weights, each eight-head output group lends its
+unpublished attention and Wo-A buffers to QK. PV consumes them before publication.
+Partial 16-head tiles preserve the reference split headers without writing missing
+channels. E4M3 and MXFP4 keep separate scoring arithmetic and need one score row.
 
-Core `fcafbc75aff24816`: three entries, 80 registers, no spills, ≤292,608 bytes
-including helpers. Guarded pre/post replay passed (`870a76933120645e`), including
-one and two score rows, reset, both alignments and the 1M frontier. Four reference
-compute nodes became one fixed cooperative node with no mutable launch sites.
+Shards1381 core `beeaeac017ae1e71`: three entries, 80 registers, no spills,
+≤295,424 bytes including helpers. Pre/post replay passed (`6a5319a4ea660951`).
+Pre-sum compared four reference compute nodes with one cooperative node at 8, 16,
+24 and 32 heads, both alignments, one/two score rows, resets and the 1M frontier.
 
-104 TP2 and 38 static mixed FP32 vocabulary rows matched TC8 byte-for-byte
-including resets (`e209a95c84e3e052`, `53b1aca579b4a40f`). Dynamic mixed replay
-matched 32K → 307 twice and retired 98 promotion/demotion pairs in 17 waves
-(`8227573a41381d27`). This is not a speed, profitability or launch-count result.
+104 TP2 and 38 static mixed FP32 vocabulary rows matched TC8 including resets
+(`b9bcc03078606ca1`, `23fa78bbadb207f0`). Dynamic mixed replay matched 32K → 307
+twice and retired 86 promotion/demotion pairs in 17 waves (`3359cf0aae04274b`).
+This tests movement, not profit.
 
 ## Transport checkpoint
 
@@ -61,35 +60,31 @@ Hosted and mapped ticket paths are unchanged.
   It checks shifted FP32 buffers, rejected overlaps, tie ordering, six- and seven-route
   panels, standalone routed arithmetic, shared one-hot weights and repeated capture replay.
 
-## Exclusive timing: development result, not a component attribution
+## Exclusive Release timing
 
-Uninstrumented Release, UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill,
-256-token cache blocks, greedy, MTP off. Eight fresh servers under one exclusive CPU
-reservation and two-GPU lease, order `ABBABAAB` (A = TC8, B = Pre110). Each served
-17 requests on the same 32,768 prompt IDs. Requests 1 and 11 were uncached; the
-others restored the complete prompt. For each server subtract the median two-ID decode
-time (requests 12 and 15) from the median 130-ID time (13 and 17) and divide by 128.
-All four use the same restored long-generation request except for the limit. Report the
-median of the four slopes per arm. These are ordinary forwards, not speculative tokens.
-All 136 completion prefixes matched; 4,408 ordinary decode forwards per device across
-the two arms. Profiling and clock instrumentation were not present in the timing runs.
+UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill, 256-token cache
+blocks, greedy, MTP off. Eight fresh servers under exclusive CPU and GPU locks,
+`ABBABAAB` (A = TC8, B = Shards1381). Each served three 32K prompts. Requests
+1, 11 and 18 were uncached; others restored the entire prompt. All 144 completions
+matched in 72 paired comparisons; 6,448 decode forwards per device across both arms.
 
-| Metric | TC8 | Pre110 |
+Per server subtract median two-ID decode time (requests 12 and 15) from median
+130-ID time (13 and 17) and divide by 128. All four use the same restored prompt.
+Report medians across four servers per arm. No profiling or device timestamps.
+
+| Metric | TC8 | Shards1381 |
 |---|---:|---:|
-| Sustained ms/token | 19.778067 | 10.696402 |
-| Ordinary forwards/s | 50.56 | 93.49 |
-| Useful bound / sustained | 12.53% | 23.16% |
-| Cold 32K prefill, short / trailing request (s) | 2.0234 / 2.0265 | 2.0129 / 2.0216 |
-| HTTP TTFT, short / trailing request (s) | 2.1648 / 4.6093 | 2.1048 / 3.4308 |
+| Sustained ms/token | 19.772581 | 10.633998 |
+| Ordinary forwards/s | 50.58 | 94.04 |
+| Useful bound / sustained | 12.53% | 23.30% |
+| Cold prefill, short / trail (s) | 2.0262 / 2.0312 | 2.0224 / 2.0235 |
+| HTTP TTFT, short / trail (s) | 2.1691 / 4.6123 | 2.1167 / 3.4263 |
 
-Pre110 reduces sustained latency by 45.92%. It packs each competitive index query once,
-shares projection input loads, and performs ingress, sparse attention and Wo in one
-cooperative pre-sum entry. The Hopper post changes the routed Down panel and overlaps
-independent shared work with selection. The regional pre-sum replay matched 336 frames
-(448,628,376 bytes per arm). The model diagnostic matched 104 full-vocabulary FP32 rows
-including resets. Admission was 98,804,104,720 bytes/card, unchanged. This tests 32K at
-1M **capacity**, not a 1M replay. Neither test certifies all 1,152 answers, mixed service,
-final migration economics or a complete prefill/decode launch census.
+Sustained latency fell 46.22%. This compares complete builds, not individual
+changes. Non-streaming HTTP first observes a token after the device returns the
+batch. Admission stayed at 98,804,104,720 bytes/card. This tests 32K at 1M capacity,
+not full-context performance. See [request 18 vs vLLM](DEEPSEEK_V4_ROOFLINE.md).
+Neither the full answer panel nor two-body execution is certified for this build.
 
 ## Machine calibration and useful-work model
 
@@ -196,6 +191,5 @@ Device timestamps, disassembly and calibration do not measure achieved occupancy
 stalls or application HBM traffic. Those require a separately qualified profiling host.
 
 Evidence identifiers (SHA-256 prefixes): TC8 attribution `72db5416293365de`, layer ledger
-`376a2b51b57f27b3`, sustained model `8ba1d0ee7ea4475e`, Pre110 core `faef786538de99de`,
-regional replay `2f292bafb4af0f95`, model diagnostic `46bd26574b6df05c`, exclusive results
-`8bf9af86b39f3bf3`, driver windows `a4dcb47484abf806`.
+`376a2b51b57f27b3`, sustained model `8ba1d0ee7ea4475e`, Shards1381
+exclusive results `df84c6465a64880d`, driver windows `c41ae3464c2c2e7e`.
