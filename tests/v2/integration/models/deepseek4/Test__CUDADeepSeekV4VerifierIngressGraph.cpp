@@ -240,8 +240,8 @@ void verifyIngress()
         ASSERT_TRUE(arena.allocate());
         const auto tensor = [&](BufferId buffer) -> TensorBase & { return dynamic_cast<TensorBase &>(*arena.getTensor(buffer)); };
         const auto raw = layout.pending(layer, DeepSeekV4PendingBank::Raw);
-        const auto floatView = [&](BufferId id, std::size_t bytes = 0) { return Qwen4ExpFloatBinding(tensor(id), id, bytes); };
-        const auto intView = [&](BufferId id) { return Qwen4ExpIntBinding(tensor(id), id); };
+        const auto floatView = [&](BufferId id, std::size_t bytes = 0) { return FloatBinding(tensor(id), id, bytes); };
+        const auto intView = [&](BufferId id) { return IntBinding(tensor(id), id); };
         const auto original = [&](BufferId id) { return DeepSeekV4AuxiliaryState::Bank{&tensor(id), id, 0}; };
         // The tiny tape projects width H = headDim; this replay authenticates
         // typed pack wiring with the frozen rows, not query/KV graph numerics.
@@ -263,9 +263,9 @@ void verifyIngress()
             graph.addNode("norm", std::make_unique<Ref>(Ref::Params{.device_id = device, .rows = {live, std::nullopt},
                 .operation = Ref::HCRead{.hc = hc, .hidden = static_cast<int>(hidden), .normEps = model.normEps(),
                     .hcEps = model.hcEps(), .outputEps = model.normEps(), .sinkhornIters = model.sinkhornIters(),
-                    .trunk = floatView(trunk), .mixes = floatView(mix), .scale = Qwen4ExpImmutableWeightBinding(*h.scale->tensor),
-                    .base = Qwen4ExpImmutableWeightBinding(*h.base->tensor),
-                    .gain = Qwen4ExpImmutableWeightBinding(*frozen.optionalLayer(static_cast<int>(layer), "attn_norm.weight")->tensor),
+                    .trunk = floatView(trunk), .mixes = floatView(mix), .scale = ImmutableWeightBinding(*h.scale->tensor),
+                    .base = ImmutableWeightBinding(*h.base->tensor),
+                    .gain = ImmutableWeightBinding(*frozen.optionalLayer(static_cast<int>(layer), "attn_norm.weight")->tensor),
                     .output = floatView(normalized), .post = floatView(post), .comb = floatView(comb)}}), device);
             graph.addDependency("norm", "mix");
             const DeepSeekV4AuxiliaryState::Layer durable{static_cast<int>(layer), original(rawId), original(carryKVId),

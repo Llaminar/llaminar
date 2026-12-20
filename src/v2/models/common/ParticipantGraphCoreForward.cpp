@@ -877,7 +877,9 @@ namespace llaminar2
         ComputeGraph graph;
         try
         {
-            graph = buildFullForwardGraph(forward_input, forward_output, hooks);
+            graph = hooks.owner
+                        ? hooks.owner->buildFullForwardGraph(forward_input, forward_output)
+                        : buildFullForwardGraph(forward_input, forward_output, hooks);
             prefix_runtime_rehydration_graph_active_ = previous_rehydration_scope;
         }
         catch (...)
