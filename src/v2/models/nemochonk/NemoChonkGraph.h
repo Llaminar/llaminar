@@ -18,6 +18,8 @@
 
 namespace llaminar2
 {
+    class NemoChonkStageResidency;
+
     class NemoChonkGraph final : public QwenGraphBase
     {
     public:
@@ -67,6 +69,9 @@ namespace llaminar2
 
     private:
         PreparedWeightRef findPreparedRef(const std::string &name, DeviceId device) const;
+        /** @brief Participant-local graph-build residency binder shared by every NemoChonk stage. */
+        NemoChonkStageResidency &stageResidency(DeviceId device);
+        std::shared_ptr<NemoChonkStageResidency> stage_residency_;
     };
 
 } // namespace llaminar2

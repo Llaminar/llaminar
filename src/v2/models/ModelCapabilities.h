@@ -144,6 +144,12 @@ struct ModelCapabilities
     std::string_view prompt_images_message = "--mmproj is implemented for DeepSeek-V4 vision checkpoints only";
     /** @brief Diagnostic arithmetic switches honoured by this model. */
     ModelDiagnosticArithmetic diagnostic_arithmetic = ModelDiagnosticArithmetic::None;
+    /**
+     * @brief Routed experts are non-gated (up/down only): the planning sample
+     * prices the up projection in the gate slot. Only this declared identity
+     * may alias gate and up; every gated architecture still rejects it.
+     */
+    bool nongated_routed_experts = false;
 
     /**
      * @return Whether this binary may run the model on a CUDA device of
@@ -209,6 +215,7 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
     {
         ModelCapabilities caps;
         caps.chat_template = ModelChatTemplateSource::MistralV15Native;
+        caps.nongated_routed_experts = true;
         return caps;
     }
     return {};

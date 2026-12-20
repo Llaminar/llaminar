@@ -4,8 +4,12 @@
  *        cooperative megakernels (GDP, MQA+DSA, FFN/MoE, Head/MTP).
  *
  * Each stage resolves prepared NativeQuantised/floating weight descriptors once
- * outside graph capture, retains captured device storage leases via TransferEngine,
- * and dispatches cleanly to CUDA, ROCm, or CPU on an exact non-null stream.
+ * outside graph capture and dispatches cleanly to CUDA, ROCm, or CPU on an exact
+ * non-null stream. Stages never allocate or upload device storage: every arena
+ * buffer, FP32 control tensor, cooperative grid barrier and routed-expert
+ * descriptor table is made device-resident by the graph builder's
+ * NemoChonkStageResidency before the stage is constructed. A stage only reads
+ * the resulting pointers and fails fatally if one is missing.
  */
 #pragma once
 
@@ -30,6 +34,18 @@ namespace llaminar2
         int rows = 0; ///< Output rows N.
         int cols = 0; ///< Input cols K.
     };
+
+    /**
+     * @brief Resolve one matrix operand into the megakernel ABI descriptor (no allocation, no upload).
+     * @param ref Prepared engine, PreparedWeightStore reference, or device-resident floating tensor.
+     * @param store Prepared weight store owning NativeQuantised/floating GPU engines.
+     * @param device Exact participant device.
+     * @throws std::invalid_argument when a GPU fallback floating tensor is not already device-resident.
+     */
+    nemochonk::MatrixDesc resolveNemoChonkMatrixDesc(const NemoChonkMatrixRef &ref, PreparedWeightStore *store, DeviceId device);
+
+    /** @return Whether @p ref resolves through a prepared engine (so its TensorBase never needs residency). */
+    bool nemochonkMatrixUsesPreparedEngine(const NemoChonkMatrixRef &ref, PreparedWeightStore *store);
 
     /** @brief Previous-layer post-AllReduce epilogue parameters folded into a consumer stage. */
     struct NemoChonkPrevEpilogueParams
@@ -60,6 +76,8 @@ namespace llaminar2
             TensorBase *shortcut_out = nullptr;
             TensorBase *mixer_out = nullptr;
             TensorBase *scratch = nullptr;
+            /// Zeroed 16-word cooperative grid barrier owned by this stage, bound by NemoChonkStageResidency (GPU only).
+            std::shared_ptr<TensorBase> grid_barrier;
 
             TensorBase *hc_attn_read = nullptr;
             TensorBase *attn_norm_w = nullptr;
@@ -121,8 +139,6 @@ namespace llaminar2
     private:
         Params params_;
         nemochonk::GDPMegakernelInvocation inv_{};
-        std::vector<std::shared_ptr<TensorBase>> owned_fp32_controls_;
-        std::shared_ptr<TensorBase> grid_barrier_;
         bool bound_ = false;
         void bindInvocation();
     };
@@ -144,6 +160,8 @@ namespace llaminar2
             TensorBase *shortcut_out = nullptr;
             TensorBase *mixer_out = nullptr;
             TensorBase *scratch = nullptr;
+            /// Zeroed 16-word cooperative grid barrier owned by this stage, bound by NemoChonkStageResidency (GPU only).
+            std::shared_ptr<TensorBase> grid_barrier;
 
             TensorBase *hc_attn_read = nullptr;
             TensorBase *attn_norm_w = nullptr;
@@ -204,8 +222,6 @@ namespace llaminar2
     private:
         Params params_;
         nemochonk::MQADSAMegakernelInvocation inv_{};
-        std::vector<std::shared_ptr<TensorBase>> owned_fp32_controls_;
-        std::shared_ptr<TensorBase> grid_barrier_;
         bool bound_ = false;
         void bindInvocation();
     };
@@ -227,6 +243,8 @@ namespace llaminar2
             TensorBase *output_buf = nullptr;
             BufferId output_buf_id = BufferId::NEMOCHONK_MOE_FUSED_AR;
             TensorBase *scratch = nullptr;
+            /// Zeroed 16-word cooperative grid barrier owned by this stage, bound by NemoChonkStageResidency (GPU only).
+            std::shared_ptr<TensorBase> grid_barrier;
 
             TensorBase *hc_attn_mix = nullptr;
             TensorBase *hc_attn_write = nullptr;
@@ -247,6 +265,12 @@ namespace llaminar2
             NemoChonkMatrixRef latent_down{};
             std::vector<NemoChonkMatrixRef> routed_up_exps;
             std::vector<NemoChonkMatrixRef> routed_down_exps;
+            /// Routed-expert MatrixDesc[num_experts] tables (device-resident on GPU, host on CPU) bound by NemoChonkStageResidency.
+            std::shared_ptr<TensorBase> routed_up_table;
+            std::shared_ptr<TensorBase> routed_down_table;
+            bool routed_fast_q8_mxfp4 = false; ///< Every routed expert is Q8_0/MXFP4 fast-path eligible.
+            bool routed_fast_cuda_hot = false; ///< Every routed expert is CUDA hot-path NativeQuantised.
+            int resolved_expert_intermediate = 0; ///< Expert intermediate width observed from routed descriptors.
 
             int d_model = 3072;
             int d_latent = 768;
@@ -279,10 +303,6 @@ namespace llaminar2
     private:
         Params params_;
         nemochonk::FFNMoEMegakernelInvocation inv_{};
-        std::shared_ptr<TensorBase> routed_up_table_;
-        std::shared_ptr<TensorBase> routed_down_table_;
-        std::vector<std::shared_ptr<TensorBase>> owned_fp32_controls_;
-        std::shared_ptr<TensorBase> grid_barrier_;
         bool bound_ = false;
         void bindInvocation();
     };
@@ -311,6 +331,8 @@ namespace llaminar2
             TensorBase *pre_norm_hidden_out = nullptr;
             BufferId pre_norm_hidden_buffer_id = BufferId::HIDDEN_STATE;
             TensorBase *scratch = nullptr;
+            /// Zeroed 16-word cooperative grid barrier owned by this stage, bound by NemoChonkStageResidency (GPU only).
+            std::shared_ptr<TensorBase> grid_barrier;
 
             TensorBase *hc_head_read = nullptr;
             TensorBase *norm_w = nullptr;
@@ -344,8 +366,6 @@ namespace llaminar2
     private:
         Params params_;
         nemochonk::HeadMTPMegakernelInvocation inv_{};
-        std::vector<std::shared_ptr<TensorBase>> owned_fp32_controls_;
-        std::shared_ptr<TensorBase> grid_barrier_;
         bool bound_ = false;
         void bindInvocation();
     };

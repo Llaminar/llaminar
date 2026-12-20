@@ -8,6 +8,7 @@
 #include "NemoChonkConfig.h"
 #include "NemoChonkSchema.h"
 #include "NemoChonkSidecarManifest.h"
+#include "NemoChonkStageResidency.h"
 #include "../../backends/BackendManager.h"
 #include "../../backends/ExplicitGPUStream.h"
 #include "../../kernels/IKVCache.h"
@@ -56,6 +57,15 @@ namespace llaminar2
     void NemoChonkGraph::setArena(BufferArena *arena)
     {
         QwenGraphBase::setArena(arena);
+    }
+
+    NemoChonkStageResidency &NemoChonkGraph::stageResidency(DeviceId device)
+    {
+        // One participant-local binder: stages never allocate or upload, so all
+        // residency/conversion happens here at graph construction before capture.
+        if (!stage_residency_ || stage_residency_->device() != device)
+            stage_residency_ = std::make_shared<NemoChonkStageResidency>(device);
+        return *stage_residency_;
     }
 
     void NemoChonkGraph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
@@ -381,6 +391,8 @@ namespace llaminar2
                 p.rms_eps = cfg.rmsNormEps();
                 p.decay_min = cfg.gdp().decay_min;
 
+                stageResidency(device).prepare(p);
+
                 graph.addNode(mixer_node, std::make_unique<NemoChonkGDPMegakernelStage>(std::move(p)), device);
             }
             else
@@ -434,6 +446,8 @@ namespace llaminar2
                 p.device_past_len = past_len_dev;
                 p.rms_eps = cfg.rmsNormEps();
                 p.ln_eps = cfg.mqa().layer_norm_eps;
+
+                stageResidency(device).prepare(p);
 
                 graph.addNode(mixer_node, std::make_unique<NemoChonkMQADSAMegakernelStage>(std::move(p)), device);
             }
@@ -542,6 +556,8 @@ namespace llaminar2
                 }
             }
 
+            stageResidency(device).prepare(fp);
+
             graph.addNode(ffn_node, std::make_unique<NemoChonkFFNMoEMegakernelStage>(std::move(fp)), device);
             graph.addDependency(ffn_node, prev_node);
             prev_node = ffn_node;
@@ -609,6 +625,8 @@ namespace llaminar2
         hp.device_ring_head_mut = seq_ring_head_mut;
         hp.max_ctx = config_.max_seq_len;
         hp.rms_eps = cfg.rmsNormEps();
+
+        stageResidency(device).prepare(hp);
 
         graph.addNode(final_node, std::make_unique<NemoChonkHeadMTPMegakernelStage>(std::move(hp)), device);
         graph.addDependency(final_node, prev_node);
@@ -811,6 +829,7 @@ namespace llaminar2
             mp.max_rows = total_tokens;
             mp.device_live_rows = live_rows_dev;
             mp.rms_eps = cfg.rmsNormEps();
+            stageResidency(device).prepare(mp);
             graph.addNode(mix_node, std::make_unique<NemoChonkHeadMTPMegakernelStage>(std::move(mp)), device);
             graph.addDependency(mix_node, prev_node);
             prev_node = mix_node;
@@ -872,6 +891,7 @@ namespace llaminar2
             p.ln_eps = cfg.mqa().layer_norm_eps;
 
             const std::string mqa_node = prefix + "mqa_dsa";
+            stageResidency(device).prepare(p);
             graph.addNode(mqa_node, std::make_unique<NemoChonkMQADSAMegakernelStage>(std::move(p)), device);
             graph.addDependency(mqa_node, prev_node);
             prev_node = mqa_node;
@@ -953,6 +973,7 @@ namespace llaminar2
             }
 
             const std::string ffn_node = prefix + "moe";
+            stageResidency(device).prepare(fp);
             graph.addNode(ffn_node, std::make_unique<NemoChonkFFNMoEMegakernelStage>(std::move(fp)), device);
             graph.addDependency(ffn_node, prev_node);
             prev_node = ffn_node;
@@ -999,6 +1020,7 @@ namespace llaminar2
             hp.d_latent = D_latent;
             hp.max_rows = total_tokens;
             hp.rms_eps = cfg.rmsNormEps();
+            stageResidency(device).prepare(hp);
             graph.addNode(readout_node, std::make_unique<NemoChonkHeadMTPMegakernelStage>(std::move(hp)), device);
             graph.addDependency(readout_node, prev_node);
             prev_node = readout_node;

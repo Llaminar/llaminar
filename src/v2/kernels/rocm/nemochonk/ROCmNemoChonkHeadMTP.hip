@@ -3,6 +3,7 @@
  * @brief Persistent cooperative ROCm/HIP megakernel for NemoChonk trunk final
  *        Wide-Res readout and MTP blk.40 input-mix / final readout.
  */
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "ROCmNemoChonkMegakernels.h"
 #include "ROCmNemoChonkCommon.cuh"
 #include <stdexcept>
@@ -126,7 +127,7 @@ namespace llaminar2::rocm::nemochonk
         int device = 0;
         (void)hipGetDevice(&device);
         int cu_count = 0;
-        (void)hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device);
+        cu_count = rocmHardwareMetadata().at(device).compute_units; // Immutable startup hardware authority
         int max_blocks_per_cu = 0;
         (void)hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_cu, rocmNemoChonkHeadMTPKernel, kHeadThreads, 0);
         const int max_coop = max(1, cu_count * max(1, max_blocks_per_cu));

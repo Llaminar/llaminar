@@ -10,9 +10,13 @@
 #include "kernels/cpu/nemochonk/CPUNemoChonkMegakernels.h"
 #ifdef HAVE_CUDA
 #include "kernels/cuda/nemochonk/CUDANemoChonkMegakernels.h"
+#include "backends/GPUDeviceProcessLifetime.h"
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include <cuda_runtime.h>
 #elif defined(HAVE_ROCM)
 #include "kernels/rocm/nemochonk/ROCmNemoChonkMegakernels.h"
+#include "backends/GPUDeviceProcessLifetime.h"
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include <hip/hip_runtime.h>
 #endif
 
@@ -199,13 +203,42 @@ namespace llaminar2::nemochonk::test
 #endif
         };
 
+        class GpuProcessLifetimeEnvironment final : public ::testing::Environment
+        {
+        public:
+            void SetUp() override
+            {
+                lifetime_ = std::make_unique<llaminar2::GPUDeviceProcessLifetime>();
+            }
+            void TearDown() override
+            {
+                if (lifetime_)
+                {
+                    lifetime_->retire();
+                    lifetime_.reset();
+                }
+            }
+        private:
+            std::unique_ptr<llaminar2::GPUDeviceProcessLifetime> lifetime_;
+        };
+
+        [[maybe_unused]] ::testing::Environment *const g_gpu_process_lifetime_env =
+            ::testing::AddGlobalTestEnvironment(new GpuProcessLifetimeEnvironment());
+
         bool hasGpuDevice()
         {
             int count = 0;
 #ifdef HAVE_CUDA
-            return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+            if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0)
+                return false;
+            // Launchers size persistent grids from the immutable startup hardware authority.
+            llaminar2::initializeCUDAHardwareMetadata();
+            return true;
 #else
-            return hipGetDeviceCount(&count) == hipSuccess && count > 0;
+            if (hipGetDeviceCount(&count) != hipSuccess || count <= 0)
+                return false;
+            llaminar2::initializeROCmHardwareMetadata();
+            return true;
 #endif
         }
 #endif // HAVE_CUDA || HAVE_ROCM

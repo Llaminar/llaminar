@@ -2,6 +2,7 @@
  * @file CUDANemoChonkMQADSA.cu
  * @brief Persistent cooperative CUDA megakernel for NemoChonk NoPE Sparse MQA + DSA Lightning Indexer.
  */
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "CUDANemoChonkMegakernels.h"
 #include "CUDANemoChonkCommon.cuh"
 #include <stdexcept>
@@ -1396,7 +1397,7 @@ namespace llaminar2::cuda::nemochonk
         int device = 0;
         cudaGetDevice(&device);
         int sm_count = 0;
-        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
+        sm_count = cudaHardwareMetadata().at(device).sm_count; // Immutable startup hardware authority
         int max_blocks_per_sm = 0;
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, kernel_fn, kMQAThreads, 0);
         const int grid_blocks = max(1, sm_count * max(1, max_blocks_per_sm));

@@ -12,8 +12,6 @@
 #ifdef HAVE_ROCM
 #include "kernels/rocm/nemochonk/ROCmNemoChonkMegakernels.h"
 #endif
-#include "tensors/TensorFactory.h"
-#include "transfer/TransferEngine.h"
 #include "utils/PerfStatsCollector.h"
 
 #include <cmath>
@@ -24,91 +22,26 @@ namespace llaminar2
 {
     namespace
     {
-        float fp16BitsToFloat(std::uint16_t h) noexcept
-        {
-            const std::uint32_t sign = static_cast<std::uint32_t>(h >> 15) << 31;
-            const std::uint32_t exp = (h >> 10) & 0x1Fu;
-            const std::uint32_t mant = h & 0x3FFu;
-            std::uint32_t bits = 0;
-            if (exp == 0)
-            {
-                if (mant == 0)
-                    bits = sign;
-                else
-                {
-                    float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
-                    return sign ? -v : v;
-                }
-            }
-            else if (exp == 31)
-                bits = sign | 0x7F800000u | (mant << 13);
-            else
-                bits = sign | ((exp + 112u) << 23) | (mant << 13);
-            float out = 0.0f;
-            std::memcpy(&out, &bits, sizeof(float));
-            return out;
-        }
-
-        float bf16BitsToFloat(std::uint16_t b) noexcept
-        {
-            const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
-            float out = 0.0f;
-            std::memcpy(&out, &bits, sizeof(float));
-            return out;
-        }
-
-        /** @brief Return a device-resident FP32 pointer for any 1D/small control tensor (converting F16/BF16 once outside capture). */
-        const float *resolveFP32ControlPtr(
-            TensorBase *t,
-            DeviceId device,
-            std::vector<std::shared_ptr<TensorBase>> &owned)
+        /**
+         * @brief Return the FP32 control pointer bound by NemoChonkStageResidency.
+         *
+         * The graph builder converts FP16/BF16 control tensors to FP32 and makes
+         * every control device-resident before stage construction; this stage
+         * only reads the pointer and fails fatally on any incomplete binding.
+         */
+        const float *resolveFP32ControlPtr(TensorBase *t, DeviceId device)
         {
             if (!t)
                 return nullptr;
-            if (t->native_type() == TensorType::FP32)
-            {
-                if (device.is_gpu())
-                {
-                    if (!t->gpu_data_ptr())
-                        TransferEngine::instance().upload(t, device);
-                    return static_cast<const float *>(t->gpu_data_ptr());
-                }
-                return static_cast<const float *>(t->raw_data());
-            }
-
-            // AtomicChat IQ2_M stores small control matrices like hc_*_mix in FP16.
-            // Convert once at stage setup (never inside capture) and upload via TransferEngine.
-            if (!t->raw_data())
-                throw std::invalid_argument("NemoChonk non-FP32 control tensor has no host payload (must be loaded as FP32)");
-            const std::size_t n = t->numel();
-            auto fp32 = std::make_shared<FP32Tensor>(std::vector<std::size_t>{n});
-            auto *dst = fp32->mutable_data();
-            if (t->native_type() == TensorType::FP16)
-            {
-                const auto *src = static_cast<const std::uint16_t *>(t->raw_data());
-                for (std::size_t i = 0; i < n; ++i)
-                    dst[i] = fp16BitsToFloat(src[i]);
-            }
-            else if (t->native_type() == TensorType::BF16)
-            {
-                const auto *src = static_cast<const std::uint16_t *>(t->raw_data());
-                for (std::size_t i = 0; i < n; ++i)
-                    dst[i] = bf16BitsToFloat(src[i]);
-            }
-            else
-            {
-                throw std::invalid_argument("NemoChonk control tensor has unsupported dtype");
-            }
+            if (t->native_type() != TensorType::FP32)
+                throw std::invalid_argument("NemoChonk control tensor was not converted to FP32 by NemoChonkStageResidency");
             if (device.is_gpu())
             {
-                TransferEngine::instance().upload(fp32.get(), device);
-                const auto *ptr = static_cast<const float *>(fp32->gpu_data_ptr());
-                owned.push_back(std::move(fp32));
-                return ptr;
+                if (!t->gpu_data_ptr())
+                    throw std::invalid_argument("NemoChonk GPU control tensor is not device-resident (bind via NemoChonkStageResidency)");
+                return static_cast<const float *>(t->gpu_data_ptr());
             }
-            const auto *ptr = fp32->data();
-            owned.push_back(std::move(fp32));
-            return ptr;
+            return static_cast<const float *>(t->raw_data());
         }
 
         float *resolveMutableFloatPtr(TensorBase *t, DeviceId device)
@@ -118,9 +51,7 @@ namespace llaminar2
             if (device.is_gpu())
             {
                 if (!t->gpu_data_ptr())
-                    TransferEngine::instance().upload(t, device);
-                if (!t->gpu_data_ptr())
-                    throw std::invalid_argument("NemoChonk GPU stage buffer is not device-resident");
+                    throw std::invalid_argument("NemoChonk GPU stage buffer is not device-resident (bind via NemoChonkStageResidency)");
                 return static_cast<float *>(t->gpu_data_ptr());
             }
             return static_cast<float *>(t->raw_mutable_data());
@@ -138,15 +69,13 @@ namespace llaminar2
             if (device.is_gpu())
             {
                 if (!t->gpu_data_ptr())
-                    TransferEngine::instance().upload(t, device);
-                if (!t->gpu_data_ptr())
-                    throw std::invalid_argument("NemoChonk GPU scratch buffer is not device-resident");
+                    throw std::invalid_argument("NemoChonk GPU scratch buffer is not device-resident (bind via NemoChonkStageResidency)");
                 return t->gpu_data_ptr();
             }
             return t->raw_mutable_data();
         }
 
-        std::uint32_t *resolveGridBarrierPtr(DeviceId device, std::shared_ptr<TensorBase> &slot)
+        std::uint32_t *resolveGridBarrierPtr(DeviceId device, const std::shared_ptr<TensorBase> &slot)
         {
 #ifdef HAVE_CUDA
             if (device.is_cuda())
@@ -154,97 +83,23 @@ namespace llaminar2
 #endif
             if (!device.is_gpu())
                 return nullptr;
-            if (!slot)
-            {
-                auto t = std::make_shared<INT32Tensor>(std::vector<std::size_t>{16});
-                std::memset(t->raw_mutable_data(), 0, 16 * sizeof(std::int32_t));
-                TransferEngine::instance().upload(t.get(), device);
-                slot = std::move(t);
-            }
+            if (!slot || !slot->gpu_data_ptr())
+                throw std::invalid_argument("NemoChonk GPU stage has no device-resident grid barrier (bind via NemoChonkStageResidency)");
             return static_cast<std::uint32_t *>(slot->gpu_data_ptr());
         }
 
-        nemochonk::MatrixDesc resolveMatrixDesc(
-            const NemoChonkMatrixRef &ref,
-            PreparedWeightStore *store,
-            DeviceId device)
+        ITensorGemm *preparedEngine(const NemoChonkMatrixRef &ref, PreparedWeightStore *store)
         {
-            nemochonk::MatrixDesc desc{};
+            if (ref.direct_engine)
+                return ref.direct_engine;
             const bool has_prepared = ref.prepared_ref.kind != PreparedWeightKind::None;
-            ITensorGemm *engine = ref.direct_engine
-                                      ? ref.direct_engine
-                                      : ((store && has_prepared) ? store->gemmKernel(ref.prepared_ref) : nullptr);
-            if (!ref.tensor && !engine)
-                return desc;
-
-            // 1. Prefer prepared NativeQuantised or floating GPU engine (ExpertGemmRegistry or PreparedWeightStore).
-            if (engine)
-            {
-                DeviceNativeQuantisedMatrixDesc qdesc{};
-                if (engine->exportNativeQuantisedMatrixDesc(qdesc) && qdesc.valid())
-                {
-                    desc.encoding = nemochonk::MatrixEncoding::NativeQuantised;
-                    desc.nq = qdesc;
-                    desc.rows = qdesc.n;
-                    desc.cols = qdesc.k;
-                    return desc;
-                }
-                ContiguousFloatingPointWeightDescriptor fdesc{};
-                if (engine->exportContiguousFloatingPointWeights(fdesc) && fdesc.valid())
-                {
-                    if (fdesc.type == TensorType::FP32)
-                        desc.encoding = nemochonk::MatrixEncoding::FP32;
-                    else if (fdesc.type == TensorType::FP16)
-                        desc.encoding = nemochonk::MatrixEncoding::FP16;
-                    else if (fdesc.type == TensorType::BF16)
-                        desc.encoding = nemochonk::MatrixEncoding::BF16;
-                    else
-                        throw std::invalid_argument("NemoChonk unsupported prepared floating weight type");
-                    desc.floating_data = fdesc.data;
-                    desc.rows = fdesc.n;
-                    desc.cols = fdesc.k;
-                    return desc;
-                }
-            }
-
-            // 2. Fallback to direct contiguous floating TensorBase (e.g. FP32 router or unit replay).
-            if (!ref.tensor)
-                throw std::invalid_argument("NemoChonk matrix operand missing both prepared engine and TensorBase");
-
-            const int rows = ref.rows > 0 ? ref.rows : static_cast<int>(ref.tensor->rows());
-            const int cols = ref.cols > 0 ? ref.cols : static_cast<int>(ref.tensor->cols());
-            const void *ptr = nullptr;
-            if (device.is_gpu())
-            {
-                if (!ref.tensor->gpu_data_ptr())
-                    TransferEngine::instance().upload(ref.tensor, device);
-                ptr = ref.tensor->gpu_data_ptr();
-            }
-            else
-            {
-                ptr = ref.tensor->raw_data();
-            }
-
-            if (ref.tensor->native_type() == TensorType::FP32)
-                desc.encoding = nemochonk::MatrixEncoding::FP32;
-            else if (ref.tensor->native_type() == TensorType::FP16)
-                desc.encoding = nemochonk::MatrixEncoding::FP16;
-            else if (ref.tensor->native_type() == TensorType::BF16)
-                desc.encoding = nemochonk::MatrixEncoding::BF16;
-            else
-                throw std::invalid_argument("NemoChonk quantized matrix requires PreparedWeightStore NativeQuantised descriptor");
-
-            desc.floating_data = ptr;
-            desc.rows = rows;
-            desc.cols = cols;
-            return desc;
+            return (store && has_prepared) ? store->gemmKernel(ref.prepared_ref) : nullptr;
         }
 
         nemochonk::PrevEpilogueDesc resolvePrevEpilogue(
             const NemoChonkPrevEpilogueParams &ep,
             PreparedWeightStore *store,
-            DeviceId device,
-            std::vector<std::shared_ptr<TensorBase>> &owned)
+            DeviceId device)
         {
             nemochonk::PrevEpilogueDesc out{};
             out.kind = ep.kind;
@@ -252,13 +107,13 @@ namespace llaminar2
             if (ep.kind == nemochonk::PrevEpilogueKind::None)
                 return out;
             out.prev_ar_buf = resolveConstFloatPtr(ep.prev_ar_buf, device);
-            out.hc_mix = resolveFP32ControlPtr(ep.hc_mix, device, owned);
-            out.hc_write = resolveFP32ControlPtr(ep.hc_write, device, owned);
-            out.routed_norm_w = resolveFP32ControlPtr(ep.routed_norm_w, device, owned);
+            out.hc_mix = resolveFP32ControlPtr(ep.hc_mix, device);
+            out.hc_write = resolveFP32ControlPtr(ep.hc_write, device);
+            out.routed_norm_w = resolveFP32ControlPtr(ep.routed_norm_w, device);
             if (ep.kind == nemochonk::PrevEpilogueKind::MoELatentUpWideResWrite ||
                 ep.kind == nemochonk::PrevEpilogueKind::MTPPlainResidualMoELatentUp)
             {
-                out.latent_up = resolveMatrixDesc(ep.latent_up, store, device);
+                out.latent_up = resolveNemoChonkMatrixDesc(ep.latent_up, store, device);
             }
             return out;
         }
@@ -288,6 +143,88 @@ namespace llaminar2
     // NemoChonkGDPMegakernelStage
     // =========================================================================
 
+    bool nemochonkMatrixUsesPreparedEngine(const NemoChonkMatrixRef &ref, PreparedWeightStore *store)
+    {
+        ITensorGemm *engine = preparedEngine(ref, store);
+        if (!engine)
+            return false;
+        DeviceNativeQuantisedMatrixDesc qdesc{};
+        if (engine->exportNativeQuantisedMatrixDesc(qdesc) && qdesc.valid())
+            return true;
+        ContiguousFloatingPointWeightDescriptor fdesc{};
+        return engine->exportContiguousFloatingPointWeights(fdesc) && fdesc.valid();
+    }
+
+    nemochonk::MatrixDesc resolveNemoChonkMatrixDesc(const NemoChonkMatrixRef &ref, PreparedWeightStore *store, DeviceId device)
+    {
+        nemochonk::MatrixDesc desc{};
+        ITensorGemm *engine = preparedEngine(ref, store);
+        if (!ref.tensor && !engine)
+            return desc;
+
+        // 1. Prefer prepared NativeQuantised or floating GPU engine (ExpertGemmRegistry or PreparedWeightStore).
+        if (engine)
+        {
+            DeviceNativeQuantisedMatrixDesc qdesc{};
+            if (engine->exportNativeQuantisedMatrixDesc(qdesc) && qdesc.valid())
+            {
+                desc.encoding = nemochonk::MatrixEncoding::NativeQuantised;
+                desc.nq = qdesc;
+                desc.rows = qdesc.n;
+                desc.cols = qdesc.k;
+                return desc;
+            }
+            ContiguousFloatingPointWeightDescriptor fdesc{};
+            if (engine->exportContiguousFloatingPointWeights(fdesc) && fdesc.valid())
+            {
+                if (fdesc.type == TensorType::FP32)
+                    desc.encoding = nemochonk::MatrixEncoding::FP32;
+                else if (fdesc.type == TensorType::FP16)
+                    desc.encoding = nemochonk::MatrixEncoding::FP16;
+                else if (fdesc.type == TensorType::BF16)
+                    desc.encoding = nemochonk::MatrixEncoding::BF16;
+                else
+                    throw std::invalid_argument("NemoChonk unsupported prepared floating weight type");
+                desc.floating_data = fdesc.data;
+                desc.rows = fdesc.n;
+                desc.cols = fdesc.k;
+                return desc;
+            }
+        }
+
+        // 2. Contiguous floating TensorBase (e.g. FP32 router), made device-resident by NemoChonkStageResidency.
+        if (!ref.tensor)
+            throw std::invalid_argument("NemoChonk matrix operand missing both prepared engine and TensorBase");
+
+        const int rows = ref.rows > 0 ? ref.rows : static_cast<int>(ref.tensor->rows());
+        const int cols = ref.cols > 0 ? ref.cols : static_cast<int>(ref.tensor->cols());
+        const void *ptr = nullptr;
+        if (device.is_gpu())
+        {
+            ptr = ref.tensor->gpu_data_ptr();
+            if (!ptr)
+                throw std::invalid_argument("NemoChonk floating matrix operand is not device-resident (bind via NemoChonkStageResidency)");
+        }
+        else
+        {
+            ptr = ref.tensor->raw_data();
+        }
+
+        if (ref.tensor->native_type() == TensorType::FP32)
+            desc.encoding = nemochonk::MatrixEncoding::FP32;
+        else if (ref.tensor->native_type() == TensorType::FP16)
+            desc.encoding = nemochonk::MatrixEncoding::FP16;
+        else if (ref.tensor->native_type() == TensorType::BF16)
+            desc.encoding = nemochonk::MatrixEncoding::BF16;
+        else
+            throw std::invalid_argument("NemoChonk quantized matrix requires PreparedWeightStore NativeQuantised descriptor");
+
+        desc.floating_data = ptr;
+        desc.rows = rows;
+        desc.cols = cols;
+        return desc;
+    }
+
     NemoChonkGDPMegakernelStage::NemoChonkGDPMegakernelStage(Params params)
         : IComputeStage(params.device), params_(std::move(params))
     {
@@ -303,37 +240,37 @@ namespace llaminar2
     {
         const DeviceId dev = params_.device;
         inv_ = nemochonk::GDPMegakernelInvocation{};
-        inv_.prev_epilogue = resolvePrevEpilogue(params_.prev_epilogue, params_.prepared_store, dev, owned_fp32_controls_);
+        inv_.prev_epilogue = resolvePrevEpilogue(params_.prev_epilogue, params_.prepared_store, dev);
         inv_.streams = resolveMutableFloatPtr(params_.streams, dev);
         inv_.shortcut_out = resolveMutableFloatPtr(params_.shortcut_out, dev);
         inv_.mixer_out = resolveMutableFloatPtr(params_.mixer_out, dev);
         inv_.scratch = resolveScratchPtr(params_.scratch, dev);
         inv_.scratch_bytes = params_.scratch ? (params_.scratch->numel() * sizeof(std::int32_t)) : 0;
-        inv_.grid_barrier = resolveGridBarrierPtr(dev, grid_barrier_);
+        inv_.grid_barrier = resolveGridBarrierPtr(dev, params_.grid_barrier);
 
-        inv_.hc_attn_read = resolveFP32ControlPtr(params_.hc_attn_read, dev, owned_fp32_controls_);
-        inv_.attn_norm_w = resolveFP32ControlPtr(params_.attn_norm_w, dev, owned_fp32_controls_);
-        inv_.hc_moe_read = resolveFP32ControlPtr(params_.hc_moe_read, dev, owned_fp32_controls_);
-        inv_.ffn_pre_exp_norm_w = resolveFP32ControlPtr(params_.ffn_pre_exp_norm_w, dev, owned_fp32_controls_);
+        inv_.hc_attn_read = resolveFP32ControlPtr(params_.hc_attn_read, dev);
+        inv_.attn_norm_w = resolveFP32ControlPtr(params_.attn_norm_w, dev);
+        inv_.hc_moe_read = resolveFP32ControlPtr(params_.hc_moe_read, dev);
+        inv_.ffn_pre_exp_norm_w = resolveFP32ControlPtr(params_.ffn_pre_exp_norm_w, dev);
         inv_.has_moe_shortcut = params_.has_moe_shortcut;
 
-        inv_.wq = resolveMatrixDesc(params_.wq, params_.prepared_store, dev);
+        inv_.wq = resolveNemoChonkMatrixDesc(params_.wq, params_.prepared_store, dev);
         for (int p = 0; p < 3; ++p)
         {
-            inv_.wk[p] = resolveMatrixDesc(params_.wk[p], params_.prepared_store, dev);
-            inv_.wv[p] = resolveMatrixDesc(params_.wv[p], params_.prepared_store, dev);
-            inv_.ssm_beta[p] = resolveMatrixDesc(params_.ssm_beta[p], params_.prepared_store, dev);
-            inv_.conv_k_w[p] = resolveFP32ControlPtr(params_.conv_k_w[p], dev, owned_fp32_controls_);
-            inv_.conv_v_w[p] = resolveFP32ControlPtr(params_.conv_v_w[p], dev, owned_fp32_controls_);
+            inv_.wk[p] = resolveNemoChonkMatrixDesc(params_.wk[p], params_.prepared_store, dev);
+            inv_.wv[p] = resolveNemoChonkMatrixDesc(params_.wv[p], params_.prepared_store, dev);
+            inv_.ssm_beta[p] = resolveNemoChonkMatrixDesc(params_.ssm_beta[p], params_.prepared_store, dev);
+            inv_.conv_k_w[p] = resolveFP32ControlPtr(params_.conv_k_w[p], dev);
+            inv_.conv_v_w[p] = resolveFP32ControlPtr(params_.conv_v_w[p], dev);
         }
-        inv_.wg = resolveMatrixDesc(params_.wg, params_.prepared_store, dev);
-        inv_.ssm_alpha = resolveMatrixDesc(params_.ssm_alpha, params_.prepared_store, dev);
-        inv_.wo = resolveMatrixDesc(params_.wo, params_.prepared_store, dev);
+        inv_.wg = resolveNemoChonkMatrixDesc(params_.wg, params_.prepared_store, dev);
+        inv_.ssm_alpha = resolveNemoChonkMatrixDesc(params_.ssm_alpha, params_.prepared_store, dev);
+        inv_.wo = resolveNemoChonkMatrixDesc(params_.wo, params_.prepared_store, dev);
 
-        inv_.conv_q_w = resolveFP32ControlPtr(params_.conv_q_w, dev, owned_fp32_controls_);
-        inv_.ssm_a = resolveFP32ControlPtr(params_.ssm_a, dev, owned_fp32_controls_);
-        inv_.ssm_dt_bias = resolveFP32ControlPtr(params_.ssm_dt_bias, dev, owned_fp32_controls_);
-        inv_.ssm_norm_w = resolveFP32ControlPtr(params_.ssm_norm_w, dev, owned_fp32_controls_);
+        inv_.conv_q_w = resolveFP32ControlPtr(params_.conv_q_w, dev);
+        inv_.ssm_a = resolveFP32ControlPtr(params_.ssm_a, dev);
+        inv_.ssm_dt_bias = resolveFP32ControlPtr(params_.ssm_dt_bias, dev);
+        inv_.ssm_norm_w = resolveFP32ControlPtr(params_.ssm_norm_w, dev);
 
         const std::size_t q_dim = static_cast<std::size_t>(params_.h_local) * params_.d_k;
         const std::size_t v_dim = static_cast<std::size_t>(params_.h_local) * params_.d_v;
@@ -543,33 +480,33 @@ namespace llaminar2
     {
         const DeviceId dev = params_.device;
         inv_ = nemochonk::MQADSAMegakernelInvocation{};
-        inv_.prev_epilogue = resolvePrevEpilogue(params_.prev_epilogue, params_.prepared_store, dev, owned_fp32_controls_);
+        inv_.prev_epilogue = resolvePrevEpilogue(params_.prev_epilogue, params_.prepared_store, dev);
         inv_.streams = resolveMutableFloatPtr(params_.streams, dev);
         inv_.shortcut_out = resolveMutableFloatPtr(params_.shortcut_out, dev);
         inv_.mixer_out = resolveMutableFloatPtr(params_.mixer_out, dev);
         inv_.scratch = resolveScratchPtr(params_.scratch, dev);
         inv_.scratch_bytes = params_.scratch ? (params_.scratch->numel() * sizeof(std::int32_t)) : 0;
-        inv_.grid_barrier = resolveGridBarrierPtr(dev, grid_barrier_);
+        inv_.grid_barrier = resolveGridBarrierPtr(dev, params_.grid_barrier);
 
-        inv_.hc_attn_read = resolveFP32ControlPtr(params_.hc_attn_read, dev, owned_fp32_controls_);
-        inv_.attn_norm_w = resolveFP32ControlPtr(params_.attn_norm_w, dev, owned_fp32_controls_);
-        inv_.hc_moe_read = resolveFP32ControlPtr(params_.hc_moe_read, dev, owned_fp32_controls_);
-        inv_.ffn_pre_exp_norm_w = resolveFP32ControlPtr(params_.ffn_pre_exp_norm_w, dev, owned_fp32_controls_);
+        inv_.hc_attn_read = resolveFP32ControlPtr(params_.hc_attn_read, dev);
+        inv_.attn_norm_w = resolveFP32ControlPtr(params_.attn_norm_w, dev);
+        inv_.hc_moe_read = resolveFP32ControlPtr(params_.hc_moe_read, dev);
+        inv_.ffn_pre_exp_norm_w = resolveFP32ControlPtr(params_.ffn_pre_exp_norm_w, dev);
         inv_.has_moe_shortcut = params_.has_moe_shortcut;
         inv_.is_mtp_plain_residual = params_.is_mtp_plain_residual;
 
-        inv_.wq = resolveMatrixDesc(params_.wq, params_.prepared_store, dev);
-        inv_.wk = resolveMatrixDesc(params_.wk, params_.prepared_store, dev);
-        inv_.wv = resolveMatrixDesc(params_.wv, params_.prepared_store, dev);
-        inv_.wo = resolveMatrixDesc(params_.wo, params_.prepared_store, dev);
+        inv_.wq = resolveNemoChonkMatrixDesc(params_.wq, params_.prepared_store, dev);
+        inv_.wk = resolveNemoChonkMatrixDesc(params_.wk, params_.prepared_store, dev);
+        inv_.wv = resolveNemoChonkMatrixDesc(params_.wv, params_.prepared_store, dev);
+        inv_.wo = resolveNemoChonkMatrixDesc(params_.wo, params_.prepared_store, dev);
 
-        inv_.idx_q_norm_w = resolveFP32ControlPtr(params_.idx_q_norm_w, dev, owned_fp32_controls_);
-        inv_.idx_q_norm_b = resolveFP32ControlPtr(params_.idx_q_norm_b, dev, owned_fp32_controls_);
-        inv_.idx_k_norm_w = resolveFP32ControlPtr(params_.idx_k_norm_w, dev, owned_fp32_controls_);
-        inv_.idx_k_norm_b = resolveFP32ControlPtr(params_.idx_k_norm_b, dev, owned_fp32_controls_);
-        inv_.idx_q_b = resolveMatrixDesc(params_.idx_q_b, params_.prepared_store, dev);
-        inv_.idx_k = resolveMatrixDesc(params_.idx_k, params_.prepared_store, dev);
-        inv_.idx_proj = resolveMatrixDesc(params_.idx_proj, params_.prepared_store, dev);
+        inv_.idx_q_norm_w = resolveFP32ControlPtr(params_.idx_q_norm_w, dev);
+        inv_.idx_q_norm_b = resolveFP32ControlPtr(params_.idx_q_norm_b, dev);
+        inv_.idx_k_norm_w = resolveFP32ControlPtr(params_.idx_k_norm_w, dev);
+        inv_.idx_k_norm_b = resolveFP32ControlPtr(params_.idx_k_norm_b, dev);
+        inv_.idx_q_b = resolveNemoChonkMatrixDesc(params_.idx_q_b, params_.prepared_store, dev);
+        inv_.idx_k = resolveNemoChonkMatrixDesc(params_.idx_k, params_.prepared_store, dev);
+        inv_.idx_proj = resolveNemoChonkMatrixDesc(params_.idx_proj, params_.prepared_store, dev);
 
         const std::size_t kv_layer_stride = static_cast<std::size_t>(params_.max_seq_len) * params_.head_dim;
         const std::size_t idx_layer_stride = static_cast<std::size_t>(params_.max_seq_len) * params_.idx_dim;
@@ -693,72 +630,48 @@ namespace llaminar2
         inv_.output_buf = resolveMutableFloatPtr(params_.output_buf, dev);
         inv_.scratch = resolveScratchPtr(params_.scratch, dev);
         inv_.scratch_bytes = params_.scratch ? (params_.scratch->numel() * sizeof(std::int32_t)) : 0;
-        inv_.grid_barrier = resolveGridBarrierPtr(dev, grid_barrier_);
+        inv_.grid_barrier = resolveGridBarrierPtr(dev, params_.grid_barrier);
 
-        inv_.hc_attn_mix = resolveFP32ControlPtr(params_.hc_attn_mix, dev, owned_fp32_controls_);
-        inv_.hc_attn_write = resolveFP32ControlPtr(params_.hc_attn_write, dev, owned_fp32_controls_);
-        inv_.hc_ffn_read = resolveFP32ControlPtr(params_.hc_ffn_read, dev, owned_fp32_controls_);
-        inv_.ffn_norm_w = resolveFP32ControlPtr(params_.ffn_norm_w, dev, owned_fp32_controls_);
+        inv_.hc_attn_mix = resolveFP32ControlPtr(params_.hc_attn_mix, dev);
+        inv_.hc_attn_write = resolveFP32ControlPtr(params_.hc_attn_write, dev);
+        inv_.hc_ffn_read = resolveFP32ControlPtr(params_.hc_ffn_read, dev);
+        inv_.ffn_norm_w = resolveFP32ControlPtr(params_.ffn_norm_w, dev);
         inv_.is_mtp_plain_residual = params_.is_mtp_plain_residual;
         inv_.is_moe = params_.is_moe;
 
         if (!params_.is_moe)
         {
-            inv_.dense_up = resolveMatrixDesc(params_.dense_up, params_.prepared_store, dev);
-            inv_.dense_down = resolveMatrixDesc(params_.dense_down, params_.prepared_store, dev);
+            inv_.dense_up = resolveNemoChonkMatrixDesc(params_.dense_up, params_.prepared_store, dev);
+            inv_.dense_down = resolveNemoChonkMatrixDesc(params_.dense_down, params_.prepared_store, dev);
         }
         else
         {
-            inv_.shared_up = resolveMatrixDesc(params_.shared_up, params_.prepared_store, dev);
-            inv_.shared_down = resolveMatrixDesc(params_.shared_down, params_.prepared_store, dev);
-            inv_.router_w = resolveMatrixDesc(params_.router_w, params_.prepared_store, dev);
-            inv_.router_bias = resolveFP32ControlPtr(params_.router_bias, dev, owned_fp32_controls_);
-            inv_.latent_down = resolveMatrixDesc(params_.latent_down, params_.prepared_store, dev);
+            inv_.shared_up = resolveNemoChonkMatrixDesc(params_.shared_up, params_.prepared_store, dev);
+            inv_.shared_down = resolveNemoChonkMatrixDesc(params_.shared_down, params_.prepared_store, dev);
+            inv_.router_w = resolveNemoChonkMatrixDesc(params_.router_w, params_.prepared_store, dev);
+            inv_.router_bias = resolveFP32ControlPtr(params_.router_bias, dev);
+            inv_.latent_down = resolveNemoChonkMatrixDesc(params_.latent_down, params_.prepared_store, dev);
 
-            const std::size_t E = static_cast<std::size_t>(params_.num_experts);
-            const std::size_t desc_bytes = E * sizeof(nemochonk::MatrixDesc);
-            const std::size_t desc_i32_words = (desc_bytes + sizeof(std::int32_t) - 1) / sizeof(std::int32_t);
-            routed_up_table_ = std::make_shared<INT32Tensor>(std::vector<std::size_t>{desc_i32_words});
-            routed_down_table_ = std::make_shared<INT32Tensor>(std::vector<std::size_t>{desc_i32_words});
-            auto *up_dst = reinterpret_cast<nemochonk::MatrixDesc *>(routed_up_table_->raw_mutable_data());
-            auto *dn_dst = reinterpret_cast<nemochonk::MatrixDesc *>(routed_down_table_->raw_mutable_data());
-            std::memset(up_dst, 0, desc_bytes);
-            std::memset(dn_dst, 0, desc_bytes);
-            bool all_routed_fast = true;
-            bool all_routed_cuda_hot = true;
-            int resolved_expert_intermediate = 0;
-            for (std::size_t e = 0; e < E; ++e)
-            {
-                if (e < params_.routed_up_exps.size())
-                    up_dst[e] = resolveMatrixDesc(params_.routed_up_exps[e], params_.prepared_store, dev);
-                if (e < params_.routed_down_exps.size())
-                    dn_dst[e] = resolveMatrixDesc(params_.routed_down_exps[e], params_.prepared_store, dev);
-                if (up_dst[e].rows > 0 && resolved_expert_intermediate == 0)
-                    resolved_expert_intermediate = up_dst[e].rows;
-                if (!nemochonk::isFastQ8MXFP4Matrix(up_dst[e]) || !nemochonk::isFastQ8MXFP4Matrix(dn_dst[e]))
-                    all_routed_fast = false;
-                if ((up_dst[e].rows > 0 && up_dst[e].encoding != nemochonk::MatrixEncoding::NativeQuantised) ||
-                    (dn_dst[e].rows > 0 && dn_dst[e].encoding != nemochonk::MatrixEncoding::NativeQuantised) ||
-                    !nemochonk::isFastCUDAHotMatrix(up_dst[e]) || !nemochonk::isFastCUDAHotMatrix(dn_dst[e]))
-                    all_routed_cuda_hot = false;
-            }
-            inv_.routed_fast_q8_mxfp4 = all_routed_fast;
-            inv_.routed_fast_cuda_hot = all_routed_cuda_hot;
-            if (resolved_expert_intermediate > 0)
-                inv_.expert_intermediate = resolved_expert_intermediate;
-            else
-                inv_.expert_intermediate = params_.expert_intermediate;
+            // Routed-expert descriptor tables are resolved and made resident by
+            // NemoChonkStageResidency at graph build time; the stage only binds them.
+            if (!params_.routed_up_table || !params_.routed_down_table)
+                throw std::invalid_argument("NemoChonkFFNMoEMegakernelStage L" + std::to_string(params_.layer_idx) +
+                                            " has no routed-expert descriptor tables (bind via NemoChonkStageResidency)");
+            inv_.routed_fast_q8_mxfp4 = params_.routed_fast_q8_mxfp4;
+            inv_.routed_fast_cuda_hot = params_.routed_fast_cuda_hot;
+            inv_.expert_intermediate = params_.resolved_expert_intermediate > 0
+                ? params_.resolved_expert_intermediate : params_.expert_intermediate;
             if (dev.is_gpu())
             {
-                TransferEngine::instance().upload(routed_up_table_.get(), dev);
-                TransferEngine::instance().upload(routed_down_table_.get(), dev);
-                inv_.routed_up_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(routed_up_table_->gpu_data_ptr());
-                inv_.routed_down_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(routed_down_table_->gpu_data_ptr());
+                if (!params_.routed_up_table->gpu_data_ptr() || !params_.routed_down_table->gpu_data_ptr())
+                    throw std::invalid_argument("NemoChonkFFNMoEMegakernelStage routed-expert tables are not device-resident");
+                inv_.routed_up_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_up_table->gpu_data_ptr());
+                inv_.routed_down_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_down_table->gpu_data_ptr());
             }
             else
             {
-                inv_.routed_up_exps = up_dst;
-                inv_.routed_down_exps = dn_dst;
+                inv_.routed_up_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_up_table->raw_data());
+                inv_.routed_down_exps = reinterpret_cast<const nemochonk::MatrixDesc *>(params_.routed_down_table->raw_data());
             }
         }
 
@@ -863,7 +776,7 @@ namespace llaminar2
         const DeviceId dev = params_.device;
         inv_ = nemochonk::HeadMTPMegakernelInvocation{};
         inv_.mode = params_.mode;
-        inv_.prev_epilogue = resolvePrevEpilogue(params_.prev_epilogue, params_.prepared_store, dev, owned_fp32_controls_);
+        inv_.prev_epilogue = resolvePrevEpilogue(params_.prev_epilogue, params_.prepared_store, dev);
         inv_.streams = resolveMutableFloatPtr(params_.streams, dev);
         inv_.embd_in = resolveConstFloatPtr(params_.embd_in, dev);
         inv_.hidden_in = resolveConstFloatPtr(params_.hidden_in, dev);
@@ -871,13 +784,13 @@ namespace llaminar2
         inv_.pre_norm_hidden_out = resolveMutableFloatPtr(params_.pre_norm_hidden_out, dev);
         inv_.scratch = resolveScratchPtr(params_.scratch, dev);
         inv_.scratch_bytes = params_.scratch ? (params_.scratch->numel() * sizeof(std::int32_t)) : 0;
-        inv_.grid_barrier = resolveGridBarrierPtr(dev, grid_barrier_);
+        inv_.grid_barrier = resolveGridBarrierPtr(dev, params_.grid_barrier);
 
-        inv_.hc_head_read = resolveFP32ControlPtr(params_.hc_head_read, dev, owned_fp32_controls_);
-        inv_.norm_w = resolveFP32ControlPtr(params_.norm_w, dev, owned_fp32_controls_);
-        inv_.hnorm_w = resolveFP32ControlPtr(params_.hnorm_w, dev, owned_fp32_controls_);
+        inv_.hc_head_read = resolveFP32ControlPtr(params_.hc_head_read, dev);
+        inv_.norm_w = resolveFP32ControlPtr(params_.norm_w, dev);
+        inv_.hnorm_w = resolveFP32ControlPtr(params_.hnorm_w, dev);
         if (params_.mode == nemochonk::HeadMTPMegakernelInvocation::Mode::MTPInputMix)
-            inv_.eh_proj = resolveMatrixDesc(params_.eh_proj, params_.prepared_store, dev);
+            inv_.eh_proj = resolveNemoChonkMatrixDesc(params_.eh_proj, params_.prepared_store, dev);
 
         inv_.d_model = params_.d_model;
         inv_.d_latent = params_.d_latent;

@@ -3,6 +3,7 @@
  * @brief Persistent cooperative ROCm/HIP megakernel for NemoChonk Dense FFN and
  *        Latent Shortcut MoE (clamped ReLU^2, single fused AllReduce output).
  */
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "ROCmNemoChonkMegakernels.h"
 #include "ROCmNemoChonkCommon.cuh"
 #include <stdexcept>
@@ -1918,7 +1919,7 @@ namespace llaminar2::rocm::nemochonk
         int device = 0;
         (void)hipGetDevice(&device);
         int cu_count = 0;
-        (void)hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, device);
+        cu_count = rocmHardwareMetadata().at(device).compute_units; // Immutable startup hardware authority
         const bool use_prefill = (inv.max_rows >= 16);
         const bool use_fast = isFastFFNInvocation(inv, use_prefill);
         const void *fn = use_fast

@@ -13,6 +13,7 @@
  *     (amortizes `IQ2_S`/`IQ3_S`/`MXFP4`/`Q8_0` decode up to 8x across active tokens!).
  *   - Complete 19-codebook + FP32/FP16/BF16 coverage via `DecodeUniversal` / `PrefillUniversal`.
  */
+#include "backends/cuda/CUDAHardwareMetadata.h"
 #include "CUDANemoChonkMegakernels.h"
 #include "CUDANemoChonkCommon.cuh"
 #include <stdexcept>
@@ -1650,7 +1651,7 @@ namespace llaminar2::cuda::nemochonk
         int device = 0;
         cudaGetDevice(&device);
         int sm_count = 0;
-        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device);
+        sm_count = cudaHardwareMetadata().at(device).sm_count; // Immutable startup hardware authority
         int max_blocks_per_sm = 0;
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, kernel_fn, kFFNThreads, 0);
         const int grid_blocks = max(1, sm_count * max(1, max_blocks_per_sm));

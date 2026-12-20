@@ -22,7 +22,7 @@
 #include "kernels/rocm/common/ROCmSignedDot4.h"
 #include "kernels/rocm/moe/ROCmMappedOverlayDeviceHelpers.cuh"
 #include "kernels/rocm/qwen4exp/ROCmRetainedPrefillUniversalCodebook.cuh"
-#include "ROCmNemoChonkFastGemm.cuh"
+#include "kernels/rocm/gemm/ROCmNemoChonkFastGemm.cuh"
 
 namespace llaminar2::rocm::nemochonk
 {
