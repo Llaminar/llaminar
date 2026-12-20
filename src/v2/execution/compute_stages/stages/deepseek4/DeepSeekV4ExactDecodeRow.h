@@ -8,7 +8,7 @@
  */
 #pragma once
 
-#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
+#include "execution/compute_stages/StageValueBindings.h"
 #include "execution/local_execution/graph/IGraphBuilder.h"
 
 #include <optional>
@@ -30,7 +30,7 @@ namespace llaminar2::deepseek4
          * @throws std::invalid_argument If a published snapshot is foreign to this participant or row.
          */
         [[nodiscard]] static std::optional<ExactDecodeRow> from(const ForwardInput *forward, DeviceId device,
-            const Qwen4ExpStageRows &rows, const std::int32_t *position)
+            const StageRows &rows, const std::int32_t *position)
         {
             if (!forward || !device.is_cuda() || forward->execution_phase != ForwardExecutionPhase::Decode ||
                 forward->execution_role != ForwardExecutionRole::MainInference ||

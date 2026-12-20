@@ -50,7 +50,7 @@ namespace
     /** @brief Positive physical view borrowed from the graph with its exact capture identity. */
     struct FloatView
     {
-        Qwen4ExpFloatBinding binding;
+        FloatBinding binding;
         std::size_t elements;
         std::shared_ptr<const CapturedDeviceStorageLease> lease;
 

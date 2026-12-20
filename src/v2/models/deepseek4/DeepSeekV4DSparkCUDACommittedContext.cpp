@@ -17,7 +17,7 @@
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
 #include "execution/moe/ICUDANativeArrivalCaptureStage.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "tensors/TensorKernels.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4DSparkCommittedSuffix.h"
@@ -307,7 +307,7 @@ private:
     const Footprint footprint_;
     const DeepSeekV4DSparkContextLayout layout_;
     const std::vector<Projection> projections_;
-    Qwen4ExpPreparedStorage storage_;
+    PreparedStorage storage_;
     DeviceWorkspaceManager *workspace_ = nullptr;
     void *stream_ = nullptr;
     std::uint64_t generation_ = 0;

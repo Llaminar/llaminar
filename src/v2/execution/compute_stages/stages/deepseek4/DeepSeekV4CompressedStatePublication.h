@@ -43,7 +43,7 @@ namespace llaminar2::deepseek4
     struct CompressedStateInvocation {
         DeviceId device;
         const IMPIContext *mpi;
-        Qwen4ExpStageRows rows;
+        StageRows rows;
         DeepSeekV4PrimitiveStage::CompressorPool pool;
     };
 

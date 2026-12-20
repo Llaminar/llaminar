@@ -286,7 +286,7 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
         require(t.shape() == spec.shape && t.native_type() == type && t.size_bytes() == spec.sizeBytes(),
             "original CPU proposal workspace extent changed after admission");
     }
-    const auto f = [&](B id) { return Qwen4ExpFloatBinding(root(arena, id, device), id); };
+    const auto f = [&](B id) { return FloatBinding(root(arena, id, device), id); };
     const auto ids = [&](B id) { return static_cast<const std::int32_t *>(root(arena, id, device).raw_data()); };
     const auto embed = f(B::DSPARK_EMBEDDING), trunk = f(B::DSPARK_TRUNK);
     const auto mixes = f(B::DSPARK_HC_MIX), mixed = f(B::DSPARK_HEAD_RAW), norm = f(B::DSPARK_NORMALIZED);
@@ -303,7 +303,7 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
             .device_id = device, .rows = {rows, std::nullopt}, .operation = std::move(op)}), predecessor);
     };
     const auto projection = [&](std::string name, const WeightBinding &w, PreparedWeightStore &store,
-        int count, int k, Qwen4ExpFloatBinding from, Qwen4ExpFloatBinding into, const std::string &predecessor) {
+        int count, int k, FloatBinding from, FloatBinding into, const std::string &predecessor) {
         require(w.prepared && w.prepared->binding_id == w.binding_id && w.prepared->device == device && store.gemmKernel(*w.prepared),
             "native LM/Markov projection requires its original prepared handle");
         return add(std::move(name), std::make_unique<DSparkCPUExactProjectionStage>(GEMMStage::Params{
@@ -311,7 +311,7 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
             .a_buffer_id = from.buffer, .c_buffer_id = into.buffer, .prepared_ref = w.prepared, .prepared_store = &store}, owner), predecessor);
     };
     const auto lookup = [&](std::string name, const WeightBinding &table, const std::int32_t *tokens, int count, int width,
-        Qwen4ExpFloatBinding dest, std::optional<B> tokenRoot, const std::string &predecessor) {
+        FloatBinding dest, std::optional<B> tokenRoot, const std::string &predecessor) {
         return add(std::move(name), std::make_unique<DraftEmbeddingStage>(EmbeddingStage::Params{
             .device_id = device, .embed_table = table.tensor, .token_ids = tokens, .output = dest.tensor, .num_tokens = count,
             .d_model = width, .vocab_size = g.vocab, .local_vocab_size = g.vocab, .output_buffer_id = dest.buffer}, tokenRoot), predecessor);
@@ -320,7 +320,7 @@ ComputeGraph DSparkCPUProposalGraph::build(std::shared_ptr<const Sidecar> owner,
     const auto embedded = lookup("dspark.embedding", embedding, ids(B::DSPARK_BLOCK_IDS), rows, hidden, embed, B::DSPARK_BLOCK_IDS, bootstrap);
     const auto expanded = prim("dspark.expand", Ops::HCExpand{g.hc, hidden, embed, trunk}, embedded);
     const auto last = DSparkCPUDraftFFNGraph::appendBlocks(graph, expanded, owner, arena);
-    const auto gain = [&](G role) { return Qwen4ExpImmutableWeightBinding(*owner->global(role).tensor); };
+    const auto gain = [&](G role) { return ImmutableWeightBinding(*owner->global(role).tensor); };
     const auto mix = prim("dspark.head.mix", Ops::GroupedProjection{1, g.hc, g.hcWidth,
         DeepSeekV4NativeWeightBinding(*owner->global(G::HCHeadFn).tensor), trunk, mixes}, last);
     const auto normalized = prim("dspark.head.norm", Ops::HCRead{.hc = g.hc, .hidden = hidden, .head = true,

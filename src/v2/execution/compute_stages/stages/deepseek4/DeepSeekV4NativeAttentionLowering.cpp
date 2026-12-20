@@ -393,9 +393,9 @@ namespace
         template<class Binding> static bool sameView(Binding x, Binding y)
         { return x.tensor == y.tensor && x.buffer == y.buffer && x.byteOffset == y.byteOffset; }
         /** @return Original typed device coordinate for the entire exact prefix. */
-        const std::int32_t *coordinate(const Qwen4ExpIntInput &value) const
+        const std::int32_t *coordinate(const IntInput &value) const
         {
-            const auto *const v = std::get_if<Qwen4ExpNativeIntInput>(&value.value);
+            const auto *const v = std::get_if<NativeIntInput>(&value.value);
             checkAttention(v && v->owner == device() && v->data && v->capacity == static_cast<std::size_t>(rows_.rows.physicalRows()),
                 "DeepSeek-V4 prefill attention requires original CUDA position/token storage");
             return v->data;
@@ -495,7 +495,7 @@ void lowerNativeAttention(ComputeGraph &graph, const AttentionIngressRows &origi
             std::holds_alternative<T>(p->getParams().operation) && p->getParams().rows.capacity == rows.rows.physicalRows(),
             "DeepSeek-V4 prefill attention received a foreign graph role");
         const auto &count = p->getParams().rows.liveRows;
-        const auto *const owner = count ? std::get_if<Qwen4ExpNativeIntInput>(&count->value) : nullptr;
+        const auto *const owner = count ? std::get_if<NativeIntInput>(&count->value) : nullptr;
         checkAttention(rows.counted()
                 ? owner && owner->owner == rows.device && owner->data == rows.rows.countOwner() && owner->capacity == 1
                 : !count,

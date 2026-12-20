@@ -14,7 +14,7 @@
 #include "DeepSeekV4VerifierWorkspace.h"
 #include "execution/compute_stages/IComputeStage.h"
 #include "execution/local_execution/device/WorkspaceDescriptor.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "interfaces/IWorkspaceConsumer.h"
 #include "kernels/deepseek4/DeepSeekV4SpeculativeBankPublish.h"
 
@@ -138,7 +138,7 @@ private:
     std::array<std::shared_ptr<TensorBase>, kBankCount> pendingRoots_;
     std::vector<Bank> banks_;
     StageBufferContract contract_;
-    std::optional<Qwen4ExpPreparedStorage> storage_;
+    std::optional<PreparedStorage> storage_;
     std::optional<DeepSeekV4SpeculativeBankPublicationCPU> cpu_;
     DeviceWorkspaceManager *workspace_ = nullptr;
     std::shared_ptr<const WorkspaceBufferLease> descriptor_, schedule_;

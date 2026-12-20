@@ -27,7 +27,7 @@ namespace llaminar2::deepseek4
     /** @brief One manifested layer's observation in the original PMA-backed target arena. */
     struct DSparkPrefillHCTapeBinding
     {
-        Qwen4ExpFloatBinding root; ///< Original DSPARK_CONTEXT_CAPTURE root (not a copied trunk).
+        FloatBinding root; ///< Original DSPARK_CONTEXT_CAPTURE root (not a copied trunk).
         int window, layers, ordinal;
         std::optional<DeviceRowRange::CaptureIdentity> rows; ///< Counted prefill identity; absent for exact verifier rows.
     };

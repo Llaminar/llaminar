@@ -25,7 +25,7 @@
 
 #include "../qwen35moe/Qwen35MoEGraph.h"
 #include "DeepSeekV4BufferLayout.h"
-#include "../../execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
+#include "../../execution/compute_stages/StageValueBindings.h"
 #include "../../kernels/deepseek4/DeepSeekV4Kernels.h"
 #include "../../kernels/deepseek4/DeepSeekV4PrefillArithmetic.h"
 #include "../../kernels/deepseek4/DeepSeekV4PrefillSparseRecipe.h"
@@ -215,7 +215,7 @@ private:
     /** @return Vision sentinel ids of a vision checkpoint, or the disabled set for text-only. */
     deepseek4::ImageSentinelIds imageSentinelIds() const;
     /** @return Vision: this forward's execution-device token row; nullopt for text-only checkpoints. */
-    std::optional<Qwen4ExpIntInput> imageTokens(int rows, DeviceId device) const;
+    std::optional<IntInput> imageTokens(int rows, DeviceId device) const;
     friend class deepseek4::DSparkCPUExactTargetFamily; ///< Borrow exactly this target's original prepared owners.
     /** @return Resident executed/accepted words from the admitted CUDA count root. */
     const std::int32_t *cudaAcceptedCounts() const;

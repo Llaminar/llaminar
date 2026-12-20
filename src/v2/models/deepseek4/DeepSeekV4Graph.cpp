@@ -534,7 +534,7 @@ ComputeGraph DeepSeekV4Graph::buildForwardGraph(const ForwardInput &input, Forwa
             {{root(B::DSPARK_CONTEXT_CAPTURE), B::DSPARK_CONTEXT_CAPTURE},
              {root(B::DSPARK_CONTEXT_PROJECTED), B::DSPARK_CONTEXT_PROJECTED},
              {root(B::DSPARK_CONTEXT_LATENT), B::DSPARK_CONTEXT_LATENT},
-             Qwen4ExpNativeIntInput{input.device, input.position_ids, static_cast<std::size_t>(input.seq_len)},
+             NativeIntInput{input.device, input.position_ids, static_cast<std::size_t>(input.seq_len)},
              {root(B::DSPARK_RING), B::DSPARK_RING}});
     }
     if (cuda_prefill_publication_ == CUDAPrefillPublication::JoinedContext &&
@@ -560,7 +560,7 @@ void DeepSeekV4Graph::appendCUDAPairedPrefill(ComputeGraph &graph, const Forward
     // context store must complete before the sole cache frontier is visible.
     using B = BufferId;
     using Stage = DeepSeekV4PrimitiveStage;
-    const auto bind = [&](B id) { return Qwen4ExpIntInput{Qwen4ExpIntBinding{
+    const auto bind = [&](B id) { return IntInput{IntBinding{
         dynamic_cast<TensorBase &>(*arena_->getTensor(id)), id}}; };
     const auto terminal = "layer" + std::to_string(config_.n_layers - 1) + "_sequence_frontier";
     graph.addNode(terminal, std::make_unique<Stage>(Stage::Params{.device_id = input.device,
@@ -841,7 +841,7 @@ deepseek4::ImageSentinelIds DeepSeekV4Graph::imageSentinelIds() const
     return {deepseek4::kImageSentinelBase, deepseek4::kImageSentinelCount};
 }
 
-std::optional<Qwen4ExpIntInput> DeepSeekV4Graph::imageTokens(int rows, DeviceId device) const
+std::optional<IntInput> DeepSeekV4Graph::imageTokens(int rows, DeviceId device) const
 {
     if (!deepseek4::graphAdmitsPromptImages(config_)) return std::nullopt;
     const auto &input = modelForwardInput();
@@ -849,7 +849,7 @@ std::optional<Qwen4ExpIntInput> DeepSeekV4Graph::imageTokens(int rows, DeviceId 
                                          : reinterpret_cast<const std::int32_t *>(input.token_ids);
     if (!tokens)
         throw std::invalid_argument("DeepSeek-V4 vision attention requires execution-device token ids");
-    return Qwen4ExpIntInput(Qwen4ExpNativeIntInput{device, tokens, static_cast<std::size_t>(rows)});
+    return IntInput(NativeIntInput{device, tokens, static_cast<std::size_t>(rows)});
 }
 
 DeepSeekV4StateLayout DeepSeekV4Graph::stateLayout() const
@@ -916,7 +916,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                                                  : reinterpret_cast<const std::int32_t *>(position_ids);
     if (!positions_data)
         throw std::invalid_argument("DeepSeek-V4 attention requires row positions on its execution device");
-    const Qwen4ExpIntInput positions(Qwen4ExpNativeIntInput{device, positions_data, static_cast<std::size_t>(rows)});
+    const IntInput positions(NativeIntInput{device, positions_data, static_cast<std::size_t>(rows)});
 
     const auto tensor = [&](BufferId role) -> TensorBase & {
         // Core activation roles are typed fields; DeepSeek-V4 roles are extensions.
@@ -931,9 +931,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         return *value;
     };
     const auto f32 = [&](BufferId role, std::size_t element_offset = 0) {
-        return Qwen4ExpFloatBinding{tensor(role), buffers.idFor(role), element_offset * sizeof(float)};
+        return FloatBinding{tensor(role), buffers.idFor(role), element_offset * sizeof(float)};
     };
-    const auto i32 = [&](BufferId role) { return Qwen4ExpIntBinding{tensor(role), buffers.idFor(role)}; };
+    const auto i32 = [&](BufferId role) { return IntBinding{tensor(role), buffers.idFor(role)}; };
     if (const auto &verifier = config_.deepseek_v4_verifier)
     {
         const auto *owned = kv_cache ? dynamic_cast<const DeepSeekV4AuxiliaryState *>(kv_cache->auxiliaryState()) : nullptr;
@@ -961,7 +961,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     const auto gain = [&](const WeightBinding *binding, const char *name) {
         if (!binding || !binding->tensor)
             throw std::invalid_argument(std::string("DeepSeek-V4 layer is missing ") + name);
-        return Qwen4ExpImmutableWeightBinding(*binding->tensor);
+        return ImmutableWeightBinding(*binding->tensor);
     };
     const auto gemm = [&](const std::string &node, const WeightBinding *weight, BufferId input, BufferId output,
                           const std::string &dependency) {
@@ -1015,7 +1015,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     std::vector<std::string> attention_dependencies{q_rope, kv_rope};
     std::vector<std::string> bank_writers;
     const auto i32at = [&](BufferId role, std::size_t words) {
-        return Qwen4ExpIntBinding{tensor(role), buffers.idFor(role), words * sizeof(std::int32_t)};
+        return IntBinding{tensor(role), buffers.idFor(role), words * sizeof(std::int32_t)};
     };
 
     // ---------------------------------------------------------------- compressor + indexer
@@ -1107,8 +1107,8 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             {.device = device, .mpi = mpi_ctx_.get(), .rows = stage_rows, .pool = std::move(operation)},
             kv_dependency, score_dependency);
     };
-    std::optional<Qwen4ExpIntBinding> pool;
-    std::optional<Qwen4ExpIntBinding> selected;
+    std::optional<IntBinding> pool;
+    std::optional<IntBinding> selected;
     int pool_rows = 1;
     if (policy.ratio != 0)
     {
@@ -1168,7 +1168,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
 #endif
             if (indexer.carry != indexer.pool) bank_writers.push_back(indexer.carry);
             const float weight_scale = 1.0f / std::sqrt(static_cast<float>(ihd) * static_cast<float>(m.indexerHeads()));
-            std::optional<Qwen4ExpFloatBinding> scores;
+            std::optional<FloatBinding> scores;
             if (device.is_gpu()) scores = f32(BufferId::DSV4_IDX_SCORES);
             const auto topk = prim(prefix + "idx_topk", Stage::IndexerTopK{m.indexerHeads(), layout.indexer, 4,
                 m.indexerTopK(), layout.csaPoolRows, layout.indexerScoreRows, weight_scale, positions,
@@ -1187,7 +1187,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
                       : policy.ratio == 4 ? deepseek4::CompressedAccess::Selected
                                           : deepseek4::CompressedAccess::All;
     const auto raw_ring = i32at(BufferId::DSV4_RAW_RING, layout.rawRingWordOffset(layer_idx));
-    std::optional<Qwen4ExpFloatBinding> split_decode_partial;
+    std::optional<FloatBinding> split_decode_partial;
     if (device.is_cuda() && forward_input_construction_ &&
         modelForwardInput().execution_phase == ForwardExecutionPhase::Decode &&
         modelForwardInput().execution_role == ForwardExecutionRole::MainInference)
@@ -1476,10 +1476,10 @@ ComputeGraph DeepSeekV4Graph::buildFFNGraph(const LayerWeights &layer, Activatio
         input.execution_role == ForwardExecutionRole::MainInference
         ? deepseek4::DSparkCPUCaptureRows::CommittedSuffix : deepseek4::DSparkCPUCaptureRows::FixedRows;
     const auto rows = modelExtensionRows(seq_len, device);
-    std::optional<Qwen4ExpNativeIntInput> liveRows;
+    std::optional<NativeIntInput> liveRows;
     if (rows.liveRows)
     {
-        const auto *native = std::get_if<Qwen4ExpNativeIntInput>(&rows.liveRows->value);
+        const auto *native = std::get_if<NativeIntInput>(&rows.liveRows->value);
         if (!native || retention != deepseek4::DSparkCPUCaptureRows::CommittedSuffix)
             throw std::invalid_argument("DeepSeek-V4 CPU HC tape cannot infer an independent live row count");
         liveRows = *native;

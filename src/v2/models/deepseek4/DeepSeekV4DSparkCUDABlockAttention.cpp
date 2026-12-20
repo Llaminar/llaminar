@@ -11,7 +11,7 @@
 #include "execution/compute_stages/IComputeStage.h"
 #ifdef HAVE_CUDA
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "memory/BufferArena.h"
 #include "transfer/TransferEngine.h"
@@ -131,7 +131,7 @@ private:
     TensorBase &sink_;
     const std::size_t ringOffset_;
     const float scale_;
-    Qwen4ExpPreparedStorage storage_;
+    PreparedStorage storage_;
     void *stream_ = nullptr;
 };
 #endif

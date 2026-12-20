@@ -44,7 +44,7 @@ deepseek4::WeightFormat formatOf(const TensorBase &tensor)
 } // namespace
 
 template <TensorType Type>
-void DeepSeekV4PrimitiveStage::add(Qwen4ExpArenaBinding<Type> binding, std::size_t rows, std::size_t columns,
+void DeepSeekV4PrimitiveStage::add(ArenaBinding<Type> binding, std::size_t rows, std::size_t columns,
                                    Access access, const char *name, AliasPolicy alias)
 {
     static_assert(Type == TensorType::FP32 || Type == TensorType::INT32);
@@ -59,11 +59,11 @@ void DeepSeekV4PrimitiveStage::add(Qwen4ExpArenaBinding<Type> binding, std::size
     operands_.push_back({binding.tensor, binding.buffer, Type, binding.byteOffset, rows, columns, access, name, alias});
 }
 
-void DeepSeekV4PrimitiveStage::addIntInput(const Qwen4ExpIntInput &binding, std::size_t count, const char *name)
+void DeepSeekV4PrimitiveStage::addIntInput(const IntInput &binding, std::size_t count, const char *name)
 {
     std::visit(Overload{
-        [&](Qwen4ExpIntBinding value) { add(value, count, 1, Access::Input, name); },
-        [&](Qwen4ExpNativeIntInput value) {
+        [&](IntBinding value) { add(value, count, 1, Access::Input, name); },
+        [&](NativeIntInput value) {
             require(value.owner == device() && value.data && count > 0 && count <= value.capacity,
                     "native INT32 input requires the matching owner and admitted extent");
             value.capacity = count;
@@ -71,14 +71,14 @@ void DeepSeekV4PrimitiveStage::addIntInput(const Qwen4ExpIntInput &binding, std:
         }}, binding.value);
 }
 
-const std::int32_t *DeepSeekV4PrimitiveStage::intInput(const Qwen4ExpIntInput &binding) const
+const std::int32_t *DeepSeekV4PrimitiveStage::intInput(const IntInput &binding) const
 {
     return std::visit(Overload{
-        [&](Qwen4ExpIntBinding value) { return pointer<const std::int32_t>(value, Access::Input); },
-        [](Qwen4ExpNativeIntInput value) { return value.data; }}, binding.value);
+        [&](IntBinding value) { return pointer<const std::int32_t>(value, Access::Input); },
+        [](NativeIntInput value) { return value.data; }}, binding.value);
 }
 
-void DeepSeekV4PrimitiveStage::addFP32Weight(Qwen4ExpImmutableWeightBinding binding, std::size_t elements,
+void DeepSeekV4PrimitiveStage::addFP32Weight(ImmutableWeightBinding binding, std::size_t elements,
                                              const char *name)
 {
     require(binding.tensor && binding.tensor->native_type() == TensorType::FP32,
@@ -310,7 +310,7 @@ void DeepSeekV4PrimitiveStage::validateAliases() const
 }
 
 template <typename T, TensorType Type>
-T *DeepSeekV4PrimitiveStage::pointer(Qwen4ExpArenaBinding<Type> binding, Access access) const
+T *DeepSeekV4PrimitiveStage::pointer(ArenaBinding<Type> binding, Access access) const
 {
     void *base = nullptr;
     if (device().is_gpu()) base = binding.tensor->gpu_data_ptr();
@@ -340,14 +340,14 @@ bool DeepSeekV4PrimitiveStage::execute(IDeviceContext *context)
         for (const auto &weight : weights_)
             execution.requirePreparedInput(const_cast<TensorBase *>(weight.tensor));
     }
-    const auto f = [&](Qwen4ExpFloatBinding b) { return pointer<const float>(b, Access::Input); };
-    const auto out = [&](Qwen4ExpFloatBinding b) { return pointer<float>(b, Access::Output); };
-    const auto w32 = [&](Qwen4ExpImmutableWeightBinding b) { return static_cast<const float *>(weightPointer(b.tensor)); };
+    const auto f = [&](FloatBinding b) { return pointer<const float>(b, Access::Input); };
+    const auto out = [&](FloatBinding b) { return pointer<float>(b, Access::Output); };
+    const auto w32 = [&](ImmutableWeightBinding b) { return static_cast<const float *>(weightPointer(b.tensor)); };
     // Packed records travel in INT32 arena words; kernels address their bytes.
-    const auto bytesIn = [&](Qwen4ExpIntBinding b) {
+    const auto bytesIn = [&](IntBinding b) {
         return reinterpret_cast<const std::uint8_t *>(pointer<const std::int32_t>(b, Access::Input));
     };
-    const auto bytesOut = [&](Qwen4ExpIntBinding b) {
+    const auto bytesOut = [&](IntBinding b) {
         return reinterpret_cast<std::uint8_t *>(pointer<std::int32_t>(b, Access::Output));
     };
     const auto rows = rowExtent();

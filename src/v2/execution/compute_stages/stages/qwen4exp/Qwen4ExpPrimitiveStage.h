@@ -11,6 +11,7 @@
  */
 #pragma once
 #include "../../IComputeStage.h"
+#include "../../StageValueBindings.h"
 #include "../RMSNormStage.h"
 #include "../../../qwen4exp/Qwen4ExpPreparedStorage.h"
 #include "../../../qwen4exp/Qwen4ExpPrefillNextWindowBinding.h"
@@ -27,81 +28,17 @@ namespace llaminar2
 {
     class ITensorGemm;
     class HCBranchNormSingleQ8Publication;
-/** @brief Required typed arena tensor view, including an explicit byte offset.
- * @tparam Type Native scalar type; no execution-time conversions are permitted.
- */
-template <TensorType Type> struct Qwen4ExpArenaBinding
-{
-    TensorBase *tensor; ///< Borrowed arena tensor, retained by the graph.
-    BufferId buffer; ///< Mandatory coherence/ownership identity.
-    std::size_t byteOffset; ///< Admitted subview offset; part of capture identity.
-    /** @brief Bind an existing arena tensor without taking ownership.
-     * @param value Arena tensor whose native type is checked by the stage.
-     * @param id Canonical graph buffer identity.
-     * @param offset Explicit aligned byte offset into the admitted allocation.
-     */
-    Qwen4ExpArenaBinding(TensorBase &value, BufferId id, std::size_t offset = 0)
-        : tensor(&value), buffer(id), byteOffset(offset) {}
-};
-/** @brief FP32 model-specific arithmetic binding. */
-using Qwen4ExpFloatBinding = Qwen4ExpArenaBinding<TensorType::FP32>;
-/** @brief INT32 tokens, control words and packed INT64 row-ID backing. */
-using Qwen4ExpIntBinding = Qwen4ExpArenaBinding<TensorType::INT32>;
 
-/**
- * @brief Borrow immutable INT32 input coordinates from the execution authority.
- *
- * Tokens and controller counts may live in the generation session rather than
- * the activation arena. The producer remains their sole owner. The enclosing
- * graph supplies its producer edge and retains this exact address/capacity in
- * capture identity; this view never uploads, mirrors or owns the values.
- */
-struct Qwen4ExpNativeIntInput
-{
-    DeviceId owner; ///< Explicit CPU/CUDA/ROCm storage authority.
-    const std::int32_t *data; ///< Native address on that authority, including CPU spans.
-    std::size_t capacity; ///< Admitted scalar extent, independent of live contents.
-};
-/** @brief An arena input or an explicitly borrowed generation-session input. */
-struct Qwen4ExpIntInput
-{
-    std::variant<Qwen4ExpIntBinding, Qwen4ExpNativeIntInput> value;
-    /** @brief Retain an already checked arena subview. */
-    Qwen4ExpIntInput(Qwen4ExpIntBinding binding) : value(binding) {}
-    /** @brief Retain one exact native execution-owner input. */
-    Qwen4ExpIntInput(Qwen4ExpNativeIntInput binding) : value(binding) {}
-    /** @brief Bind an arena tensor directly with its canonical identity and offset. */
-    Qwen4ExpIntInput(TensorBase &tensor, BufferId id, std::size_t offset = 0)
-        : value(Qwen4ExpIntBinding(tensor, id, offset)) {}
-};
-
-/** @brief Immutable native FP32 model weight, owned by the frozen model weight set.
- * @details This is the same raw-weight lifetime contract used by RMSNormStage:
- * the executor prepares its exact source tensor once and the stage consumes
- * already-resident FP32 bytes. It has no activation-arena BufferId and performs
- * no packing, arena copy or gain conversion during execution.
- */
-struct Qwen4ExpImmutableWeightBinding
-{
-    const TensorBase *tensor; ///< Frozen model-owned norm gain or convolution coefficients.
-    /** @brief Bind the exact native model-weight tensor without taking ownership.
-     * @param source Immutable FP32 source retained by the model weight authority.
-     */
-    explicit Qwen4ExpImmutableWeightBinding(const TensorBase &source) : tensor(&source) {}
-};
-
-/** @brief Sealed row capacity with an optional authoritative execution-owner count. */
-struct Qwen4ExpStageRows
-{
-    int capacity; ///< Positive admitted maximum row count.
-    std::optional<Qwen4ExpIntInput> liveRows; ///< One INT32 count on the execution device.
-};
-/** @brief Explicit candidate-prefix acceptance; never inferred from host mutable state. */
-struct Qwen4ExpStageAcceptance
-{
-    std::optional<Qwen4ExpIntInput> acceptedRows; ///< One device-/CPU-owned INT32 control word.
-    int fixedAcceptedRows = 0; ///< Fixed setup policy when acceptedRows is absent.
-};
+/** @brief Compatibility aliases for model-neutral stage value bindings. */
+template <TensorType Type>
+using Qwen4ExpArenaBinding = ArenaBinding<Type>;
+using Qwen4ExpFloatBinding = FloatBinding;
+using Qwen4ExpIntBinding = IntBinding;
+using Qwen4ExpNativeIntInput = NativeIntInput;
+using Qwen4ExpIntInput = IntInput;
+using Qwen4ExpImmutableWeightBinding = ImmutableWeightBinding;
+using Qwen4ExpStageRows = StageRows;
+using Qwen4ExpStageAcceptance = StageAcceptance;
 
 /** @brief One semantic GR/PLE compute operation selected declaratively by its variant. */
 class Qwen4ExpPrimitiveStage final : public IComputeStage

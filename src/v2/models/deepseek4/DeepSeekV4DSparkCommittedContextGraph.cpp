@@ -65,7 +65,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
     const auto resident = [&](const TensorBase *t) {
         return t && !t->is_view() && t->transferStorageOwner() == t && t->raw_data() && t->home_device() == device;
     };
-    const auto checkIntView = [&](Qwen4ExpIntBinding b, std::size_t bytes, std::size_t alignment) {
+    const auto checkIntView = [&](IntBinding b, std::size_t bytes, std::size_t alignment) {
         return resident(b.tensor) && b.buffer < BufferId::_COUNT && b.tensor->native_type() == TensorType::INT32 &&
             b.byteOffset % alignment == 0 && b.byteOffset <= b.tensor->size_bytes() &&
             bytes <= b.tensor->size_bytes() - b.byteOffset;
@@ -77,14 +77,14 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
         for (std::size_t j = 0; j < i; ++j)
             require(roles[i].first != roles[j].first && roles[i].second != roles[j].second,
                     "context capture, scratch, position and ring roots may not alias");
-    const auto checkMatrix = [&](Qwen4ExpFloatBinding b, int width) {
+    const auto checkMatrix = [&](FloatBinding b, int width) {
         require(resident(b.tensor) && b.buffer < BufferId::_COUNT && b.tensor->native_type() == TensorType::FP32 && b.byteOffset == 0 &&
                 b.tensor->shape().size() == 2 && b.tensor->shape()[0] >= static_cast<std::size_t>(liveRows) &&
                 b.tensor->shape()[1] == static_cast<std::size_t>(width), "pipeline GEMM must read complete root rows");
     };
     checkMatrix(a.capture, m.captureWidth()); checkMatrix(a.projected, hidden); checkMatrix(a.latent, hd);
     const auto positionBytes = std::size_t(liveRows) * sizeof(std::int32_t);
-    if (const auto *bound = std::get_if<Qwen4ExpIntBinding>(&a.positions.value))
+    if (const auto *bound = std::get_if<IntBinding>(&a.positions.value))
     {
         require(checkIntView(*bound, positionBytes, alignof(std::int32_t)), "committed append lacks its original position view");
         for (const auto &[id, tensor] : roles)
@@ -92,7 +92,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
     }
     else
     {
-        const auto &native = std::get<Qwen4ExpNativeIntInput>(a.positions.value);
+        const auto &native = std::get<NativeIntInput>(a.positions.value);
         const auto positions = reinterpret_cast<std::uintptr_t>(native.data);
         require(device.is_cpu() && native.owner == device && native.data &&
                 positions % alignof(std::int32_t) == 0 && native.capacity == static_cast<std::size_t>(liveRows),
@@ -114,7 +114,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
         return name;
     };
     const auto projection = [&](std::string name, const WeightBinding &w, const GGUFTensorInfo &source,
-                                Qwen4ExpFloatBinding x, Qwen4ExpFloatBinding y, const std::optional<std::string> &edge) {
+                                FloatBinding x, FloatBinding y, const std::optional<std::string> &edge) {
         require(w.tensor && w.tensor->shape() == source.dimensions && w.tensor->native_type() == ggufToTensorType(source.type) &&
                 w.prepared && w.prepared->device == device && w.prepared->binding_id == w.binding_id && store.gemmKernel(*w.prepared),
                 "exact native sidecar projection was not prepared");
@@ -131,7 +131,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
     const auto projected = projection(prefix + ".context_fc", root(G::MainProjection), m.global(G::MainProjection).tensor,
                                       a.capture, a.projected, predecessor);
     auto ready = primitive(prefix + ".context_norm", Ops::HeadNormRope{1, hidden, true, m.normEps(),
-        Qwen4ExpImmutableWeightBinding(*root(G::MainNorm).tensor), {.ropeDim = 0}, false, ActivationQuant::None,
+        ImmutableWeightBinding(*root(G::MainNorm).tensor), {.ropeDim = 0}, false, ActivationQuant::None,
         std::nullopt, a.projected}, projected);
     const auto &position = a.positions;
     for (std::size_t l = 0; l < m.stages(); ++l)
@@ -142,7 +142,7 @@ std::string DSparkCPUCommittedContextGraph::append(ComputeGraph &graph, const st
         const auto lat = projection(layer + ".kv", owner->stage(l, S::KV),
                                     kv.tensor, a.projected, a.latent, ready);
         const auto rotated = primitive(layer + ".rotate", Ops::HeadNormRope{1, hd, true, m.normEps(),
-            Qwen4ExpImmutableWeightBinding(*norm.tensor), m.rope(), false, ActivationQuant::None, position, a.latent}, lat);
+            ImmutableWeightBinding(*norm.tensor), m.rope(), false, ActivationQuant::None, position, a.latent}, lat);
         auto ring = a.committedRing;
         ring.byteOffset += l * layout.stageBytes();
         // rawStore performs the one QAT/pack. Separate stage writes are joined
@@ -158,7 +158,7 @@ void appendDSparkCPUCommittedPrefillSuffix(ComputeGraph &graph,
     require(static_cast<bool>(owner), "missing original prepared sidecar owner");
     const auto &manifest = owner->manifest();
     const auto device = owner->device();
-    const auto *full = std::get_if<Qwen4ExpNativeIntInput>(&arena.positions.value);
+    const auto *full = std::get_if<NativeIntInput>(&arena.positions.value);
     require(device.is_cpu() && full && full->owner == device && full->data && livePromptRows > 0 &&
         livePromptRows <= manifest.contextLimit() && full->capacity == static_cast<std::size_t>(livePromptRows) &&
         !graph.terminalNode().empty(), "CPU prefill needs the original exact forward graph and position span");
@@ -166,7 +166,7 @@ void appendDSparkCPUCommittedPrefillSuffix(ComputeGraph &graph,
     // The target HC taps publish the same surviving suffix contiguously, so
     // only the borrowed position input starts at an offset. Scratch and ring
     // remain the original roots and are joined by the returned terminal.
-    arena.positions = Qwen4ExpNativeIntInput{device, full->data + (livePromptRows - count), static_cast<std::size_t>(count)};
+    arena.positions = NativeIntInput{device, full->data + (livePromptRows - count), static_cast<std::size_t>(count)};
     graph.setTerminalNode(DSparkCPUCommittedContextGraph::append(graph, graph.terminalNode(), "dspark.prefill_context",
         std::move(owner), count, arena));
 }

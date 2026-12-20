@@ -7,8 +7,9 @@
  */
 #pragma once
 
-#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/compute_stages/IComputeStage.h"
+#include "execution/compute_stages/StageValueBindings.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierCompressor.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierIndexer.h"
 #include "kernels/deepseek4/DeepSeekV4VerifierSparseAttention.h"
@@ -27,14 +28,14 @@ public:
         int rows;           ///< Exact leaf width including the anchor.
         int contextLimit;   ///< Admitted request context, not backing capacity.
         int window;         ///< Original attention ring capacity.
-        Qwen4ExpNativeIntInput originalFrontier; ///< Read-only until accepted-prefix publication.
+        NativeIntInput originalFrontier; ///< Read-only until accepted-prefix publication.
     };
     /** @brief Preserve the current QAT key separately from its packed pending record. */
     struct PackRaw
     {
         PackedKVEntryFormat format;
-        Qwen4ExpFloatBinding current;
-        Qwen4ExpIntBinding pending;
+        FloatBinding current;
+        IntBinding pending;
     };
     /** @brief Write only original compressor geometry's tentative carry and completed records. */
     struct Compress
@@ -42,15 +43,15 @@ public:
         CompressorGeometry geometry;
         RopePolicy rope;
         float epsilon;
-        Qwen4ExpFloatBinding pendingKV, pendingGate;
-        Qwen4ExpImmutableWeightBinding ape, gain;
-        Qwen4ExpFloatBinding committedKV, committedScore;
-        std::optional<Qwen4ExpIntBinding> pendingPool; ///< Absent when the context cannot complete a block.
+        FloatBinding pendingKV, pendingGate;
+        ImmutableWeightBinding ape, gain;
+        FloatBinding committedKV, committedScore;
+        std::optional<IntBinding> pendingPool; ///< Absent when the context cannot complete a block.
     };
     /** @brief Two physically disjoint roots from one original compressed stream. */
     struct PackedPool
     {
-        Qwen4ExpIntBinding committed, pending;
+        IntBinding committed, pending;
     };
     /** @brief Select stable causal CSA top-k over committed and tentative packed records. */
     struct Select
@@ -58,11 +59,11 @@ public:
         int heads, topK;
         PackedIndexerKeyFormat format;
         float weightScale;
-        Qwen4ExpFloatBinding query, weights;
+        FloatBinding query, weights;
         std::optional<PackedPool> pool;
-        Qwen4ExpIntBinding selected;
-        Qwen4ExpFloatBinding scores; ///< CPU heap or original CUDA score plane.
-        std::optional<Qwen4ExpIntBinding> offsets; ///< CUDA live score prefix.
+        IntBinding selected;
+        FloatBinding scores; ///< CPU heap or original CUDA score plane.
+        std::optional<IntBinding> offsets; ///< CUDA live score prefix.
     };
     /** @brief Compute original-order sparse attention over the read-only causal view. */
     struct Attend
@@ -71,15 +72,15 @@ public:
         PackedKVEntryFormat format;
         float scale;
         RopePolicy rope;
-        Qwen4ExpFloatBinding query, currentKeys;
-        Qwen4ExpImmutableWeightBinding sinks;
-        Qwen4ExpIntBinding committedRaw;
-        std::optional<Qwen4ExpIntBinding> pendingRaw; ///< Absent for the exact singleton reader.
+        FloatBinding query, currentKeys;
+        ImmutableWeightBinding sinks;
+        IntBinding committedRaw;
+        std::optional<IntBinding> pendingRaw; ///< Absent for the exact singleton reader.
         std::optional<PackedPool> pool;
-        std::optional<Qwen4ExpIntBinding> selected; ///< CSA only.
-        Qwen4ExpFloatBinding output;
-        std::optional<Qwen4ExpFloatBinding> partial; ///< CUDA original serial split layout.
-        std::optional<Qwen4ExpIntBinding> offsets; ///< CUDA live split prefix.
+        std::optional<IntBinding> selected; ///< CSA only.
+        FloatBinding output;
+        std::optional<FloatBinding> partial; ///< CUDA original serial split layout.
+        std::optional<IntBinding> offsets; ///< CUDA live split prefix.
     };
     using Operation = std::variant<PackRaw, Compress, Select, Attend>;
 
@@ -130,9 +131,9 @@ private:
         Access access;
     };
     /** @brief Check a nonempty interval, rejecting ambiguous identities and writable aliases. */
-    template<TensorType Type> void add(const BufferArena &, Qwen4ExpArenaBinding<Type>, std::size_t bytes, Access);
+    template<TensorType Type> void add(const BufferArena &, ArenaBinding<Type>, std::size_t bytes, Access);
     /** @brief Check immutable FP32 extent and record the original weight as an explicit input. */
-    void add(Qwen4ExpImmutableWeightBinding, std::size_t elements);
+    void add(ImmutableWeightBinding, std::size_t elements);
     /** @brief Declare raw pack ports and original record format. */
     void declare(const BufferArena &, const PackRaw &);
     /** @brief Declare exact carry ports and maximum pending completion slots. */
@@ -144,9 +145,9 @@ private:
     /** @brief Declare source-owned sparse operands and a disjoint output. */
     void declare(const BufferArena &, const Attend &);
     /** @return Exact native address of an already authenticated interval. */
-    template<class T, TensorType Type> T *address(Qwen4ExpArenaBinding<Type>) const;
+    template<class T, TensorType Type> T *address(ArenaBinding<Type>) const;
     /** @return Native FP32 address of the original immutable operand. */
-    const float *address(Qwen4ExpImmutableWeightBinding) const;
+    const float *address(ImmutableWeightBinding) const;
     /** @return Family frame derived from the exact live original CPU frontier. */
     DeepSeekV4VerifierFrame cpuFrame() const;
     /** @return Exact visible committed and pending prefixes for the given packed record format. */
@@ -174,6 +175,6 @@ private:
     const Operation operation_;
     std::vector<Port> ports_; ///< Declared only at cold graph construction.
     std::vector<const TensorBase *> weights_; ///< Borrowed immutable operands from the target graph.
-    std::optional<Qwen4ExpPreparedStorage> storage_; ///< Validated physical CPU root identities.
+    std::optional<PreparedStorage> storage_; ///< Validated physical CPU root identities.
 };
 } // namespace llaminar2::deepseek4
