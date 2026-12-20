@@ -15,7 +15,14 @@
 #include "../../../tensors/TensorClasses.h"
 #include "../../../utils/PerfStatsCollector.h"
 #include "../../../utils/Logger.h"
+#include "../../../utils/OpenMPUtils.h"
+#include "../../../utils/CPUFeatures.h"
 #include "../../../collective/GlobalTPContext.h"
+#include <omp.h>
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+#include <cmath>
 #include <limits>
 #include <chrono>
 #include <array>
@@ -30,6 +37,66 @@ namespace {
 std::uint64_t rootTimingElapsed(std::chrono::steady_clock::time_point begin) {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now()-begin).count());
+}
+
+void accumulateWeightedFP32Row(
+    float *__restrict__ dst,
+    const float *__restrict__ src,
+    float weight,
+    size_t width,
+    bool first_route,
+    ISALevel isa) noexcept
+{
+    size_t c = 0u;
+#if defined(__AVX512F__)
+    if (isa == ISALevel::AVX512)
+    {
+        const __m512 vw = _mm512_set1_ps(weight);
+        if (first_route)
+        {
+            for (; c + 16u <= width; c += 16u)
+                _mm512_storeu_ps(dst + c, _mm512_mul_ps(_mm512_loadu_ps(src + c), vw));
+        }
+        else
+        {
+            for (; c + 16u <= width; c += 16u)
+            {
+                const __m512 prod = _mm512_mul_ps(_mm512_loadu_ps(src + c), vw);
+                _mm512_storeu_ps(dst + c, _mm512_add_ps(_mm512_loadu_ps(dst + c), prod));
+            }
+        }
+    }
+#endif
+#if defined(__AVX2__)
+    if (isa == ISALevel::AVX2 || isa == ISALevel::AVX512)
+    {
+        const __m256 vw = _mm256_set1_ps(weight);
+        if (first_route)
+        {
+            for (; c + 8u <= width; c += 8u)
+                _mm256_storeu_ps(dst + c, _mm256_mul_ps(_mm256_loadu_ps(src + c), vw));
+        }
+        else
+        {
+            for (; c + 8u <= width; c += 8u)
+            {
+                const __m256 prod = _mm256_mul_ps(_mm256_loadu_ps(src + c), vw);
+                _mm256_storeu_ps(dst + c, _mm256_add_ps(_mm256_loadu_ps(dst + c), prod));
+            }
+        }
+    }
+#endif
+    (void)isa;
+    if (first_route)
+    {
+        for (; c < width; ++c)
+            dst[c] = src[c] * weight;
+    }
+    else
+    {
+        for (; c < width; ++c)
+            dst[c] += src[c] * weight;
+    }
 }
 }
 MoECPUExpertShardRouteStage::RootTimingObservation::RootTimingObservation(
@@ -159,6 +226,21 @@ MoECPUExpertShardRouteStage::MoECPUExpertShardRouteStage(Params params)
                 throw std::invalid_argument("CPU expert shard original receive/router/scratch roots overlap");
         }
     }
+    if (p.prefill_token_prefold_enabled)
+    {
+        const size_t rec_width = canonical_moe_route_record::recordWidth(p.columns);
+        const size_t needed_floats = rows * rec_width;
+        const size_t buf_floats = root
+            ? (p.combined_routes ? p.combined_routes->numel() : 0u)
+            : (p.prefold_scratch ? p.prefold_scratch->size() : 0u);
+        if (k >= 2u && buf_floats < needed_floats)
+        {
+            throw std::invalid_argument(
+                "CPU expert shard prefill token pre-fold requires admitted scratch capacity >= rows * (d_model + 1)");
+        }
+        local_slot_map_.resize(slots, -1);
+        prefold_run_starts_.reserve(rows + 1u);
+    }
 }
 bool MoECPUExpertShardRouteStage::execute(IDeviceContext* ctx)
 {
@@ -248,7 +330,126 @@ bool MoECPUExpertShardRouteStage::executeWithBank(IDeviceContext *ctx,MoEOverlay
     const size_t receive_capacity=slots*p.original_source->cohort()->participants().size();
     std::optional<CPURootedPublicationTransport> selected_transport;
     bool gathered_ok=false;
-    if(sparse)
+    const size_t rec_width = canonical_moe_route_record::recordWidth(p.columns);
+    const bool use_prefill_token_prefold =
+        p.prefill_token_prefold_enabled &&
+        sparse != nullptr &&
+        source_phase == ExpertHistogramSource::PrefillChunk &&
+        sparse->key.key_namespace != MoEOverlayCollectiveNamespace::MTP &&
+        sparse->live_row_count > 1u &&
+        sparse->live_entry_count > sparse->live_row_count;
+    size_t gathered_local_count = local;
+    if (sparse && local == 0u)
+    {
+        // All cohort members receive the exact same live route set from the GPU
+        // dispatcher; when live_entry_count == 0, every participant has zero
+        // fragments to exchange, so skip the cross-socket ShmemSpin barrier.
+        for (size_t i = 0u; i < p.source_ranges.size(); ++i)
+            p.source_ranges[i] = {.participant = static_cast<int>(i), .first_record = 0u, .record_count = 0u};
+        gathered = 0u;
+        gathered_ok = true;
+    }
+    else if (use_prefill_token_prefold)
+    {
+        auto *native = dynamic_cast<GlobalTPContext *>(p.tp);
+        if (!native || !native->authenticatesOriginalCPUExpertBorrow(p.original_tp_owner))
+            return reject("original_replicated_cohort_context");
+        const size_t count = sparse->live_entry_count;
+        prefold_run_starts_.clear();
+        int32_t prev_orig = -1;
+        size_t next_entry = 0u;
+        while (next_entry < count)
+        {
+            const int32_t slot0 = sparse->original_route_slots_host[next_entry];
+            if (slot0 <= prev_orig || static_cast<size_t>(slot0) >= slots)
+                return reject("prefold_sparse_slot_order");
+            prefold_run_starts_.push_back(next_entry);
+            const int32_t tok = slot0 / p.top_k;
+            prev_orig = slot0;
+            ++next_entry;
+            while (next_entry < count)
+            {
+                const int32_t s = sparse->original_route_slots_host[next_entry];
+                if (s <= prev_orig || static_cast<size_t>(s) >= slots)
+                    return reject("prefold_sparse_slot_order");
+                if (s / p.top_k != tok)
+                    break;
+                prev_orig = s;
+                ++next_entry;
+            }
+        }
+        prefold_run_starts_.push_back(count);
+        const size_t num_runs = prefold_run_starts_.size() - 1u;
+        if (num_runs == 0u || num_runs > static_cast<size_t>(p.rows))
+            return reject("prefold_run_count_invalid");
+        const int32_t max_slot = prev_orig;
+        const size_t active_slots_bound = static_cast<size_t>(max_slot) + 1u;
+        std::fill_n(local_slot_map_.data(), active_slots_bound, int32_t{-1});
+        for (size_t rec = 0u; rec < local; ++rec)
+        {
+            const uint32_t slot = canonical_moe_route_record::readFlatRouteSlot(
+                records + rec * rec_width, p.columns);
+            if (slot >= active_slots_bound || local_slot_map_[slot] != -1)
+                return reject("prefold_local_record_slot");
+            local_slot_map_[slot] = static_cast<int32_t>(rec);
+        }
+        for (size_t e = 0u; e < count; ++e)
+        {
+            const int32_t slot = sparse->original_route_slots_host[e];
+            if (local_slot_map_[static_cast<size_t>(slot)] < 0 ||
+                !std::isfinite(sparse->route_weights_host[e]))
+                return reject("prefold_missing_route_or_weight");
+        }
+        const bool is_root = (p.tp->myIndex() == p.root_participant);
+        float *const folded_buf = is_root
+            ? p.combined_routes->mutable_data()
+            : p.prefold_scratch->data();
+        const size_t width = static_cast<size_t>(p.columns);
+        const ISALevel isa = activeISALevel();
+        const auto fold_run = [&](size_t r) {
+            const size_t begin = prefold_run_starts_[r];
+            const size_t end = prefold_run_starts_[r + 1u];
+            float *const dst = folded_buf + r * rec_width;
+            for (size_t e = begin; e < end; ++e)
+            {
+                const size_t slot = static_cast<size_t>(sparse->original_route_slots_host[e]);
+                const size_t rec = static_cast<size_t>(local_slot_map_[slot]);
+                if (e + 1u < end)
+                {
+                    const size_t nslot = static_cast<size_t>(sparse->original_route_slots_host[e + 1u]);
+                    const size_t nrec = static_cast<size_t>(local_slot_map_[nslot]);
+                    __builtin_prefetch(records + nrec * rec_width, 0, 3);
+                }
+                accumulateWeightedFP32Row(
+                    dst, records + rec * rec_width, sparse->route_weights_host[e],
+                    width, e == begin, isa);
+            }
+            canonical_moe_route_record::writeFlatRouteSlot(
+                dst, p.columns, static_cast<size_t>(sparse->original_route_slots_host[begin]));
+        };
+        constexpr size_t kParallelRuns = 8u;
+        if (!omp_in_parallel() && num_runs >= kParallelRuns)
+        {
+            ::llaminar::v2::noteOpenMPTeamFork();
+#pragma omp parallel for schedule(static)
+            for (int64_t r = 0; r < static_cast<int64_t>(num_runs); ++r)
+                fold_run(static_cast<size_t>(r));
+        }
+        else
+        {
+            for (size_t r = 0u; r < num_runs; ++r)
+                fold_run(r);
+        }
+
+        CPURootedPublicationTransport selected;
+        gathered_ok = native->gatherReplicatedCPUExpertRoutesToRoot(
+            *p.original_source, *sparse, p.original_tp_owner, folded_buf, records, receive_capacity,
+            p.root_participant, gathered, p.stage_name, p.source_ranges, selected,
+            /*record_count_override=*/num_runs);
+        selected_transport = selected;
+        gathered_local_count = num_runs;
+    }
+    else if(sparse)
     {
         auto* native=dynamic_cast<GlobalTPContext*>(p.tp);
         if(!native || !native->authenticatesOriginalCPUExpertBorrow(p.original_tp_owner))
@@ -273,14 +474,14 @@ bool MoECPUExpertShardRouteStage::executeWithBank(IDeviceContext *ctx,MoEOverlay
         if(!PerfStatsCollector::isDomainEnabled("moe_canonical_publication")) return;
         PerfStatsCollector::Tags tags{{"stage",p.stage_name},{"root",std::to_string(p.root_participant)},
             {"participant",std::to_string(p.tp->myIndex())},{"degree",std::to_string(p.tp->degree())},
-            {"local_records",std::to_string(local)},
+            {"local_records",std::to_string(gathered_local_count)},
             {"record_width",std::to_string(canonical_moe_route_record::recordWidth(p.columns))},
             {"expert_compute","tensor_sharded"}};
         if(selected_transport)tags.emplace("transport",CPURootedPublicationTransportPolicy::name(*selected_transport));
         PerfStatsCollector::addCounter("moe_canonical_publication","cpu_packed_route_gather_calls",1.0,
             phase,DeviceId::cpu().to_string(),tags);
         PerfStatsCollector::addCounter("moe_canonical_publication","cpu_packed_route_gather_local_bytes",
-            static_cast<double>(local*canonical_moe_route_record::recordWidth(p.columns)*sizeof(float)),
+            static_cast<double>(gathered_local_count*canonical_moe_route_record::recordWidth(p.columns)*sizeof(float)),
             phase,DeviceId::cpu().to_string(),tags);
     };
     if(p.tp->myIndex()!=p.root_participant) {
@@ -290,6 +491,28 @@ bool MoECPUExpertShardRouteStage::executeWithBank(IDeviceContext *ctx,MoEOverlay
             p.original_return_rows->layout=MoEOverlayReturnLayout::CanonicalExpertRoutes;
         }
         publish();return finish();
+    }
+    if (use_prefill_token_prefold && publication)
+    {
+        const auto combine_begin = timing_observation_
+            ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
+        if (!combineAndPublishMoEOverlayPrefoldedShardTokenRows(
+                *p.original_canonical_ticket,
+                *publication,
+                *sparse,
+                {records, gathered * rec_width},
+                p.source_ranges,
+                prefold_run_starts_))
+        {
+            return reject("canonical_prefolded_token_ticket_publication");
+        }
+        if (timing_observation_)
+            timing_observation_->sample_.fused_combine_preweight_publication_ns = rootTimingElapsed(combine_begin);
+        p.original_return_rows->live_row_count = 0u;
+        p.original_return_rows->layout = MoEOverlayReturnLayout::CanonicalExpertRoutes;
+        publish();
+        return finish();
     }
     std::optional<cpu::moe::CanonicalShardSparseRouteView> sparse_view;
     int active_rows = p.rows;

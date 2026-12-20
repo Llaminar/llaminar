@@ -2758,11 +2758,7 @@ namespace llaminar2
                     *full_candidate->placement_plan;
                 unchanged_plan.placements =
                     previous->placement_plan->placements;
-                auto unchanged = buildSnapshot(
-                    previous->epoch + 1,
-                    std::move(unchanged_plan),
-                    config_.model_metadata,
-                    &previous->owner_map);
+                auto unchanged = build_candidate(std::move(unchanged_plan));
                 return finalize_economy(
                     build_transaction(std::move(unchanged), {}));
             }

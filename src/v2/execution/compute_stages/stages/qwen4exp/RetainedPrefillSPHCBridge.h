@@ -6,6 +6,7 @@
 
 #include "collective/PeerPushReduction.h"
 #include "execution/compute_stages/stages/qwen4exp/PrefillSPHCContract.h"
+#include "execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,8 +31,10 @@ namespace llaminar2
             PrefillSPHCSiteKind site_kind = PrefillSPHCSiteKind::GDN;
             bool write_only = false;
             bool read_global_trunk_offset = false;
+            bool read_global_block_offset = false;
             bool has_previous_write = false;
             bool iq4nl_hc_fast = false;
+            bool reserve_coresidency = false;
             const std::int32_t *live_rows = nullptr;
             const float *prev_write_residual = nullptr;
             const float *prev_write_block = nullptr;
@@ -54,6 +57,10 @@ namespace llaminar2
             PeerPushBinding peer_push{};
             const float *peer_rs_input = nullptr;
             bool peer_rs_via_fp16 = false;
+            bool dense_pub_fp16 = false;
+            const MoENodeLocalDensePublicationControl *dense_pub_control = nullptr;
+            MoENodeLocalDensePublicationPeer *dense_pub_local_peer = nullptr;
+            const float *dense_pub_payload = nullptr;
             float *peer_ag_output = nullptr;
             std::size_t peer_ag_columns = 0u;
         };

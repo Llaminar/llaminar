@@ -4414,7 +4414,7 @@ foreach(V2_TICKET_BACKEND CUDA ROCm)
         set(V2_TICKET_TEST "V2_Integration_${V2_TICKET_BACKEND}_CPUSparseExpertTicketAllFormats")
         add_v2_test(${V2_TICKET_TEST}
             COMMAND $<TARGET_FILE:v2_integration_cross_tier_expert_arithmetic>
-                    --gtest_filter=Test__CrossTierExpertArithmeticParity.CPUCanonicalSparseEndpointAllFormats${V2_TICKET_BACKEND}:Test__CrossTierExpertArithmeticParity.CPUPrefillFixedPointCanonicalTicketReplay${V2_TICKET_BACKEND}
+                    --gtest_filter=Test__CrossTierExpertArithmeticParity.CPUCanonicalSparseEndpointAllFormats${V2_TICKET_BACKEND}:Test__CrossTierExpertArithmeticParity.CPUPrefillFixedPointCanonicalTicketReplay${V2_TICKET_BACKEND}:Test__CrossTierExpertArithmeticParity.CPUPrefillPrefoldedTokenTicketReplay${V2_TICKET_BACKEND}
                     --gtest_brief=1
             LABELS "V2;Integration;${V2_TICKET_BACKEND};CPU;ExpertOverlay;AllFormats;GraphCapture;ByteExact;Lifecycle;Replay;Regression"
             MPI_PROCS 1 NO_MODELS TIMEOUT 120)
@@ -4422,7 +4422,7 @@ foreach(V2_TICKET_BACKEND CUDA ROCm)
         if(LLAMINAR_CPU_ISA_UPPER STREQUAL "AVX512")
             add_v2_test(${V2_TICKET_TEST}_AVX2
                 COMMAND $<TARGET_FILE:v2_integration_cross_tier_expert_arithmetic>
-                        --gtest_filter=Test__CrossTierExpertArithmeticParity.CPUCanonicalSparseEndpointAllFormats${V2_TICKET_BACKEND}:Test__CrossTierExpertArithmeticParity.CPUPrefillFixedPointCanonicalTicketReplay${V2_TICKET_BACKEND}
+                        --gtest_filter=Test__CrossTierExpertArithmeticParity.CPUCanonicalSparseEndpointAllFormats${V2_TICKET_BACKEND}:Test__CrossTierExpertArithmeticParity.CPUPrefillFixedPointCanonicalTicketReplay${V2_TICKET_BACKEND}:Test__CrossTierExpertArithmeticParity.CPUPrefillPrefoldedTokenTicketReplay${V2_TICKET_BACKEND}
                         --gtest_brief=1
                 LABELS "V2;Integration;${V2_TICKET_BACKEND};CPU;AVX2;ExpertOverlay;AllFormats;GraphCapture;ByteExact;Lifecycle;Replay;Regression"
                 MPI_PROCS 1 NO_MODELS TIMEOUT 120
@@ -19504,7 +19504,7 @@ add_v2_test(V2_Integration_HostedMTPContinuationAdmissionCursor
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_HostedMTPContinuationAdmissionCursor)
 add_v2_test(V2_Integration_HostedMTPContinuationSparseSequence
     COMMAND $<TARGET_FILE:v2_unit_moe_overlay_inference_transaction>
-        --gtest_filter=Test__MoEOverlayInferenceTransaction.HostedContinuationAdmission*
+        --gtest_filter=Test__MoEOverlayInferenceTransaction.HostedContinuationAdmission*:Test__MoEOverlayInferenceTransaction.HostedSpeculativeSuffixSkipAdmitsVerifierOnlyEvenWithRemoteMTPDraft
     LABELS "V2;Integration;ProductionTestPreflight;MTP;MoE;GraphCapture;DeviceFree;Ownership;Regression"
     MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 30
     ENVIRONMENT "LLAMINAR_FORCE_CPU_ONLY_STARTUP=1;LLAMINAR_SKIP_CUDA_STARTUP=1;LLAMINAR_SKIP_ROCM_STARTUP=1;OMP_NUM_THREADS=1;OMP_DYNAMIC=false")

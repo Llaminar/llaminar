@@ -12,6 +12,7 @@
 #pragma once
 
 #include "collective/PeerPushReduction.h"
+#include "execution/moe/MoEOverlayNodeLocalRouteExchangeABI.h"
 #include "kernels/common/DeviceNativeQuantisedMatrixDesc.h"
 #include "kernels/common/NativeEmbeddingIQTables.h"
 
@@ -64,6 +65,7 @@ namespace llaminar2::rocm::retained_prefill_sp_hc
         SPHCSiteKind site_kind = SPHCSiteKind::GDN;
         bool write_only = false;                  ///< Terminal L47 FFN write-only mode before final 4H trunk AllGather.
         bool read_global_trunk_offset = false;    ///< sp_first entry: read prev_write_residual + r_start * 4H into trunk_out.
+        bool read_global_block_offset = false;    ///< Already-reduced global [M, H] block (e.g. ExpertOverlay RFG): read prev_write_block + r_start * H.
         bool iq4nl_hc_fast = false;               ///< True when HCFFN baseline uses ShardIQd fast IQ4_NL HC arithmetic.
 
         // Phase 1: Optional HC write + BranchRMSNorm + Injection
@@ -97,6 +99,10 @@ namespace llaminar2::rocm::retained_prefill_sp_hc
         PeerPushBinding peer_push{};
         const float *peer_rs_input = nullptr;     ///< Optional [M, H] input to fuse ReduceScatter -> prev_write_block.
         bool peer_rs_via_fp16 = false;            ///< True => FP32->FP16->FP32 rank-ordered ReduceScatter.
+        bool dense_pub_fp16 = false;              ///< True => FP16 mapped dense publication payload.
+        const MoENodeLocalDensePublicationControl *dense_pub_control = nullptr;
+        MoENodeLocalDensePublicationPeer *dense_pub_local_peer = nullptr;
+        const float *dense_pub_payload = nullptr; ///< Optional mapped dense broadcast payload (replaces PeerReceiveCombined in place!).
         float *peer_ag_output = nullptr;          ///< Optional [M, peer_ag_columns] output to fuse AllGather from local output.
         std::size_t peer_ag_columns = 0u;         ///< H (full SP-HC) or 4H (write_only terminal trunk exit).
     };
@@ -124,7 +130,8 @@ namespace llaminar2::rocm::retained_prefill_sp_hc
     [[nodiscard]] hipError_t prepareROCmRetainedPrefillSPHC(
         const PrefillSPHCInvocation &invocation,
         int device,
-        PrefillSPHCAdmission &admission);
+        PrefillSPHCAdmission &admission,
+        bool reserve_coresidency = false);
 
     /** @brief Launch the persistent cooperative ROCm SP-HC megakernel on an exact non-null stream. */
     [[nodiscard]] hipError_t launchROCmRetainedPrefillSPHC(

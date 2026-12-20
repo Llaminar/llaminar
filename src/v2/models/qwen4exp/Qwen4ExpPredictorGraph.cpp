@@ -170,10 +170,11 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
     if (device.is_rocm())
     {
         const bool mapped_rocm_overlay = config_.moe.routed_expert_plan &&
-            config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
-            !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
-            !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
-            !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope());
+            ((config_.moe.routed_expert_plan->usesExpertOverlayAuthority() &&
+              !hasStationaryTensorShardTopology(*config_.moe.routed_expert_plan) &&
+              !hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan) &&
+              !requiresHeterogeneousTicketSegmentation(graph.nativeCaptureEnvelope())) ||
+             hasMappedGPUCPUIntermediateShardTopology(*config_.moe.routed_expert_plan));
         if (mapped_rocm_overlay)
         {
             if (input.seq_len >= 1 && input.seq_len <= 16)
@@ -181,6 +182,19 @@ ComputeGraph Qwen4ExpGraph::buildMTPGraph(int depth, const MTPDepthWeightBinding
             else if (input.seq_len > 16)
                 (void)lowerROCmMappedRetainedPrefillHCFFN(graph, attention_ready);
             (void)lowerROCmMappedOverlayReturnFoldGate(graph, source.prefix());
+            if (const auto *ord_node = graph.getNode(source.prefix() + "moe_overlay_continuation_routes_ordered_reduce"))
+            {
+                if (const auto *ord_stage = dynamic_cast<const MoECanonicalRouteReduceStage *>(ord_node->stage.get());
+                    ord_stage &&
+                    ord_stage->params().node_local_route_exchange != nullptr &&
+                    ord_stage->params().node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort)
+                {
+                    throw std::logic_error(
+                        "Qwen4ExpPredictorGraph ROCm mapped overlay ReturnFoldGate was not lowered for " +
+                        source.prefix() + " on " + device.toString() +
+                        " (asymmetric peer prefolded_cohort_rows wire protocol is forbidden)");
+                }
+            }
         }
         else
         {

@@ -343,6 +343,17 @@ public:
             const auto aliases = decl_.ticket_publish->ticket_storage->capturedDeviceAliases();
             if (!aliases.valid())
                 throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage ticket device aliases unavailable");
+            const bool allow_ticket_exact_q8 =
+                (decl_.execution.routed_gate != 0u &&
+                 decl_.execution.routed_down != 0u &&
+                 (decl_.ticket_publish->d_model & 31) == 0 &&
+                 aliases.logical_row_count != nullptr &&
+                 aliases.hidden_wire_encoding != nullptr);
+            const std::int32_t wire_enc_offset = allow_ticket_exact_q8
+                ? static_cast<std::int32_t>(
+                      reinterpret_cast<const std::int32_t *>(aliases.hidden_wire_encoding) -
+                      aliases.logical_row_count)
+                : 0;
             args.ticket_publish = rocm::mapped_overlay_device::MappedTicketPublishDeviceArgs{
                 .logical_row_count_dst = aliases.logical_row_count,
                 .logical_row_count_src = decl_.ticket_publish->active_row_count_device
@@ -360,20 +371,24 @@ public:
                 .bucket_rows = decl_.ticket_publish->bucket_rows,
                 .top_k = decl_.ticket_publish->top_k,
                 .d_model = decl_.ticket_publish->d_model,
+                .hidden_wire_encoding_int32_offset = wire_enc_offset,
             };
         }
 
         // Inline zero-node ROCm -> CUDA dispatch pack batch (wakes CUDA followers right after Phase 3 TopK,
         // overlapping 100% of CUDA follower execution with ROCm Phase 4+5 and deleting 48 HIP graph nodes).
+        bool dispatch_batch_is_stage0 = false;
         if (decl_.dispatch_pack_batch)
         {
             if (!dispatch_batch_.prepare(device(), *decl_.dispatch_pack_batch, workspace_, stream))
                 throw std::runtime_error("ROCmMappedRetainedGroupedVerifierHCFFNStage dispatch pack batch preparation failed");
             args.dispatch_batch_lanes = dispatch_batch_.lanesDevice();
             args.dispatch_batch_lane_count = dispatch_batch_.laneCount();
+            dispatch_batch_is_stage0 = (decl_.dispatch_pack_batch->stage_ordinal == 0u);
         }
 
-        auto prog = rocm::prepareMappedGroupedVerifierHCFFN(device(), args, workspace_->id());
+        auto prog = rocm::prepareMappedGroupedVerifierHCFFN(
+            device(), args, workspace_->id(), dispatch_batch_is_stage0);
         prepared_stream_ = stream;
         workspace_id_ = workspace_->id();
         args_.emplace(args);
@@ -395,6 +410,9 @@ public:
             dispatch_batch_.launchStage0BeginOnly(device(), execution.nativeStream());
 
         rocm::launchMappedGroupedVerifierHCFFN(*program_, *args_, execution.nativeStream(), workspace_id_);
+
+        if (decl_.dispatch_pack_batch && !program_->handles_inline_dispatch_batch)
+            dispatch_batch_.launchDispatchOnly(execution.nativeStream(), workspace_id_);
 
         for (const auto &out : outputs_) execution.publish(out.tensor);
         PerfStatsCollector::addCounter("qfn_grouped_verifier_megakernel",

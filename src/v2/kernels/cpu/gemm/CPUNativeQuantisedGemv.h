@@ -1868,6 +1868,25 @@ namespace llaminar2::cpu::native_quantised
         return true;
     }
 
+    template <std::size_t Rows, multi_scale::Reduction Tree = multi_scale::Reduction::Contiguous>
+    inline bool projectCodedNibbleSubchunk16AVX512(const CPUNativeQuantisedPackedWeights &packed,
+        const std::array<const Q8_1Block *, Rows> &activation, const std::array<float *, Rows> &output,
+        int chunk, int z_sub, int kb_start, int kb_end, __m512i decode_lut, bool accumulate, int partitions = 1,
+        int blocks_per_partition = 0)
+    {
+        if (packed.encoding == CPUNativeQuantisedEncoding::Q4KSuperblockCoded)
+            multi_scale::x86::nibbleSingleScaleSubchunk16<5, Rows, Tree>(packed, activation, output, chunk, z_sub,
+                kb_start, kb_end, accumulate, decode_lut, nibbleWeightBias(packed.codebook_id), partitions,
+                blocks_per_partition);
+        else if (packed.encoding == CPUNativeQuantisedEncoding::NibbleLUTSourceScale)
+            multi_scale::x86::nibbleSingleScaleSubchunk16<4, Rows, Tree>(packed, activation, output, chunk, z_sub,
+                kb_start, kb_end, accumulate, decode_lut, nibbleWeightBias(packed.codebook_id), partitions,
+                blocks_per_partition);
+        else
+            return false;
+        return true;
+    }
+
     /**
      * @brief Execute the fixed GPU-aligned K tree without materializing partials.
      *

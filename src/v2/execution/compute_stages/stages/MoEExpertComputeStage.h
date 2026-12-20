@@ -732,6 +732,8 @@ namespace llaminar2
             int source_row_capacity = 0;   ///< Addressable rows in @ref source.
             /** Compact execution row to physical source-row index. */
             std::span<const int> compact_to_source_row;
+            /** True when each row at @ref source (row stride d_model floats) holds 0-ULP ExactQ8 wire (`[qs | scales]`). */
+            bool exact_q8_wire = false;
 
             /** @return True when no borrowed transport identity was supplied. */
             [[nodiscard]] bool empty() const noexcept
@@ -1700,6 +1702,8 @@ namespace llaminar2
 
         /** Number of addressable rows under @ref sparse_overlay_cpu_hidden_source_. */
         int sparse_overlay_cpu_hidden_source_row_capacity_ = 0;
+        /** True when @ref sparse_overlay_cpu_hidden_source_ holds 0-ULP ExactQ8 wire rows. */
+        bool sparse_overlay_cpu_hidden_exact_q8_ = false;
 
         /** Compact CPU execution row to borrowed physical source-row index. */
         std::vector<int> sparse_overlay_cpu_compact_to_source_row_;
@@ -1768,6 +1772,28 @@ namespace llaminar2
         ITensorGemm *const *last_verified_gate_ptr_ = nullptr;
         ITensorGemm *const *last_verified_up_ptr_ = nullptr;
         ITensorGemm *const *last_verified_down_ptr_ = nullptr;
+
+        /// Cached per-expert resolved CPUNativeQuantisedGemmKernel triples keyed
+        /// by immutable layer bank / engine-table identity so hot 48-layer joint
+        /// CPU overlay and prefill layers skip 3*N RTTI dynamic_casts on every layer.
+        struct CachedNativeExpertTriple
+        {
+            void *gate = nullptr;
+            void *up = nullptr;
+            void *down = nullptr;
+            bool resolved = false;
+        };
+        struct CachedNativeLayerCache
+        {
+            const MoEOverlayParticipantLayerBank *layer = nullptr;
+            ITensorGemm *const *gate_data = nullptr;
+            ITensorGemm *const *up_data = nullptr;
+            ITensorGemm *const *down_data = nullptr;
+            uint64_t binding_generation = 0;
+            std::vector<CachedNativeExpertTriple> triples;
+        };
+        std::vector<CachedNativeLayerCache> cached_native_layer_caches_;
+        size_t cached_native_last_cache_idx_ = 0;
 
         /** @brief Return whether @p expert_id is resident on this participant for the active invocation. */
         [[nodiscard]] bool activeExpertResident(int expert_id) const noexcept

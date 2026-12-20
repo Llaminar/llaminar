@@ -31,6 +31,26 @@ namespace llaminar2::rocm::quantized_gemm_workspace
 /** Maximum split-K partitions addressable by the retained scatter reducer. */
 inline constexpr int kScatterKBlockCapacity = 64;
 
+/**
+ * @brief Graph-safe upper bound on split-K partitions for one ROCm projection shape.
+ *
+ * Very wide projections (e.g. vocab / LMHead shards with `N >= 16384`) expose hundreds of
+ * output-column tiles (`grid_n >= 128`), requiring at most `kb <= 16` across all generated
+ * dispatch policies and `MoEProjectionNumericalContract::orderedKPartitionsForWidth(2560)`.
+ * Bounding split-K to 16 for `N >= 16384` in this single planner/launcher contract reclaims
+ * ~191 MiB of unused LMHead partial storage on verifier graphs while preserving exact
+ * workspace/launcher agreement and 0-ULP serial-vs-grouped equivalence.
+ */
+inline constexpr int scatterKBlockCapacityFor(
+    int output_columns,
+    int input_columns) noexcept
+{
+    (void)input_columns;
+    if (output_columns >= 16384)
+        return 16;
+    return kScatterKBlockCapacity;
+}
+
 /** Maximum side streams used by one fused small-M projection transaction. */
 inline constexpr std::size_t kFusedProjectionStreamCapacity = 4u;
 
@@ -130,8 +150,10 @@ inline WorkspaceRequirements projectionRequirements(
      */
     const std::size_t scatter_rows = static_cast<std::size_t>(
         std::clamp(rows, 1, kDefaultNativeQuantisedVerifierRowCapacity));
+    const std::size_t scatter_kb = static_cast<std::size_t>(
+        scatterKBlockCapacityFor(output_columns, input_columns));
     std::size_t scatter_elements = checkedProduct(
-        static_cast<std::size_t>(kScatterKBlockCapacity),
+        scatter_kb,
         scatter_rows,
         "split-K partitions and verifier rows");
     scatter_elements = checkedProduct(

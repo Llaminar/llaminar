@@ -304,11 +304,8 @@ TEST(Test__ShmemSpinBackend, ReplicatedCohortSelectionIgnoresAsymmetricCapacity)
     // Empty, M=1 decode (~80 KiB), M=8 grouped verifier (~800 KiB), and exact boundary all stay on ShmemSpin.
     for (size_t live : {size_t{0}, size_t{1}, size_t{80u * 1024u}, size_t{800u * 1024u}, kLatMax})
         EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::SharedMemoryLatency);
-    // Intermediate band between latency max and full parallel chunk selects MPIBandwidth identically on every rank.
-    for (size_t live : {kLatMax + 1u, kChunk - 1u})
-        EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::MPIBandwidth);
-    // Full prefill chunks (>= 4 MiB per member) select parallel ShmemSpin identically on every rank.
-    for (size_t live : {kChunk, kChunk + 1u, 10u * kChunk})
+    // Larger replicated cohort prefill chunks (> 2 MiB per member) stay on parallel ShmemSpin without an MPI detour.
+    for (size_t live : {kLatMax + 1u, kChunk - 1u, kChunk, kChunk + 1u, 10u * kChunk})
         EXPECT_EQ(Policy::selectReplicatedCohortGather(live), Transport::SharedMemoryParallel);
 
     // Replay odd and power-of-two degrees where root allocates decode capacity and followers allocate prefill capacity.

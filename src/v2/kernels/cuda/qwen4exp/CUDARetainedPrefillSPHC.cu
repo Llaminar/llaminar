@@ -49,13 +49,16 @@ namespace
             const float *res_base = inv.read_global_trunk_offset
                 ? (inv.prev_write_residual + static_cast<std::size_t>(slice.row_start) * 4u * static_cast<std::size_t>(H))
                 : inv.prev_write_residual;
+            const float *blk_base = inv.read_global_block_offset
+                ? (inv.prev_write_block + static_cast<std::size_t>(slice.row_start) * static_cast<std::size_t>(H))
+                : inv.prev_write_block;
 
             for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x))
             {
                 const int row = task >> 2;
                 const float g0 = qwen4exp::branch_norm_native::residualGate(inv.prev_write_gates[task]);
                 const auto *res4 = reinterpret_cast<const float4 *>(res_base + static_cast<std::size_t>(task) * static_cast<std::size_t>(H));
-                const auto *blk4 = reinterpret_cast<const float4 *>(inv.prev_write_block + static_cast<std::size_t>(row) * static_cast<std::size_t>(H));
+                const auto *blk4 = reinterpret_cast<const float4 *>(blk_base + static_cast<std::size_t>(row) * static_cast<std::size_t>(H));
                 auto *out4 = reinterpret_cast<float4 *>(inv.trunk_out + static_cast<std::size_t>(task) * static_cast<std::size_t>(H));
                 for (int i = tid; i < vh; i += 256)
                 {

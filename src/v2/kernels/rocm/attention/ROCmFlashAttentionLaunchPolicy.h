@@ -63,6 +63,22 @@ namespace llaminar2::rocm::fa2_policy
         return head_dim == 256 && query_rows == 16 && kv_rows == 16 ? 1 : 2;
     }
 
+    /**
+     * @brief Single-source predicate for whether ROCm FA2<FP32> needs K/V FP32 temp buffers.
+     *
+     * ROCmFlashAttentionKernelT<FP32> reads native FP16 KV directly without materializing
+     * `attn_k_tmp_fp32` / `attn_v_tmp_fp32` whenever `head_dim >= 64` and native KV is enabled.
+     * Both WorkspaceMemoryEstimator and AttentionComputeStage consume this predicate so BOM
+     * admission and physical workspace allocation match byte-for-byte.
+     */
+    [[nodiscard]] inline constexpr bool rocmFA2NeedsFP32KVConversion(
+        int head_dim,
+        TensorType kv_format,
+        bool disable_native_kv) noexcept
+    {
+        return !(!disable_native_kv && head_dim >= 64 && kv_format == TensorType::FP16);
+    }
+
     /** Keep every compiled Q/K/V LDS row aligned for 128-bit reads and writes. */
     inline constexpr int kROCmFA2QKVLDSPad = 8;
 

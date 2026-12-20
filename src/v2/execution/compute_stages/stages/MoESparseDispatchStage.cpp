@@ -385,15 +385,19 @@ namespace llaminar2
             if (params_.ticket_observation_role ==
                 TicketObservationRole::DirectCapturedProducer)
             {
-                PerfStatsCollector::ScopedTimer publication_wait(
-                    "moe_overlay_endpoint",
-                    "captured_ticket_publication_wait",
-                    params_.seq_len == 1 ? "decode" : "prefill",
-                    params_.ticket_storage->sourceDevice().toString(),
-                    {{"consumer", "sparse_dispatch"},
-                     {"layer", std::to_string(runtime_key.layer_idx)},
-                     {"ordering", "mapped_system_release_acquire"},
-                     {"stream_synchronize", "false"}});
+                std::optional<PerfStatsCollector::ScopedTimer> publication_wait;
+                if (PerfStatsCollector::isDomainEnabled("moe_overlay_endpoint"))
+                {
+                    publication_wait.emplace(
+                        "moe_overlay_endpoint",
+                        "captured_ticket_publication_wait",
+                        params_.seq_len == 1 ? "decode" : "prefill",
+                        params_.ticket_storage->sourceDevice().toString(),
+                        PerfStatsCollector::Tags{{"consumer", "sparse_dispatch"},
+                         {"layer", std::to_string(runtime_key.layer_idx)},
+                         {"ordering", "mapped_system_release_acquire"},
+                         {"stream_synchronize", "false"}});
+                }
                 std::string publication_error;
                 if (!params_.ticket_storage->awaitCapturedPublication(
                         &publication_error))
@@ -436,6 +440,7 @@ namespace llaminar2
         outbound.top_k = params_.top_k;
         outbound.live_row_count = 0;
         outbound.live_entry_count = 0;
+        outbound.hidden_rows_exact_q8 = false;
         if (outbound.entry_offsets_host && outbound.row_capacity > 0)
             outbound.entry_offsets_host[0] = 0;
 
@@ -569,12 +574,23 @@ namespace llaminar2
             });
             // The compact row map is immutable before workers copy payloads.
             // Counts become visible only after the workshare's implicit join.
-            forEachMoEOverlayHostRow(compact_row,
-                static_cast<size_t>(params_.d_model) * sizeof(float), [&](size_t row) {
+            const bool exact_q8_wire =
+                captured_ticket && captured_ticket->header->hidden_wire_encoding == 1u;
+            if (exact_q8_wire && (params_.d_model % 32) != 0)
+            {
+                LOG_ERROR("[MoESparseDispatchStage] ExactQ8 dispatch ticket requires d_model divisible by 32");
+                return false;
+            }
+            outbound.hidden_rows_exact_q8 = exact_q8_wire;
+            const size_t copy_row_bytes = exact_q8_wire
+                ? (static_cast<size_t>(params_.d_model) +
+                   (static_cast<size_t>(params_.d_model) >> 5u) * sizeof(float))
+                : static_cast<size_t>(params_.d_model) * sizeof(float);
+            forEachMoEOverlayHostRow(compact_row, copy_row_bytes, [&](size_t row) {
                 std::memcpy(
                     outbound.hidden_rows_fp32 + row * static_cast<size_t>(params_.d_model),
                     hidden + static_cast<size_t>(outbound.row_ids_host[row]) * params_.d_model,
-                    static_cast<size_t>(params_.d_model) * sizeof(float));
+                    copy_row_bytes);
             });
             outbound.live_row_count = compact_row;
             outbound.live_entry_count = entry_cursor;

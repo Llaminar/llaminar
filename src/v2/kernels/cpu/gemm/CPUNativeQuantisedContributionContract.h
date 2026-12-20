@@ -66,7 +66,7 @@ namespace llaminar2::cpu::native_quantised
     inline __m256 persistRoundedAVX2(__m256 value) noexcept
     {
 #if defined(__GNUC__) || defined(__clang__)
-        asm volatile("" : "+x"(value));
+        asm("" : "+x"(value));
         return value;
 #else
         /*
@@ -94,7 +94,7 @@ namespace llaminar2::cpu::native_quantised
         // Restricting it to the lower SSE register bank forces otherwise
         // unnecessary moves after AVX-512 products. The empty asm still only
         // materializes the same value: v adds no arithmetic or rounding edge.
-        asm volatile("" : "+v"(value));
+        asm("" : "+v"(value));
         return value;
 #else
         alignas(64) volatile float rounded[16];

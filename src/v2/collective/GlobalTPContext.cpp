@@ -1109,17 +1109,19 @@ namespace llaminar2
         const ExpertShardSourceSelection& source,const MoEOverlaySparseRows& packet,
         const std::shared_ptr<IGlobalTPContext>& owner,const float* local,float* root,
         size_t capacity,int root_index,size_t& gathered,const std::string& stage,
-        std::span<RootedFloatRecordRange> ranges,CPURootedPublicationTransport& selected)
+        std::span<RootedFloatRecordRange> ranges,CPURootedPublicationTransport& selected,
+        std::optional<size_t> record_count_override)
     {
         gathered=0;
         selected=CPURootedPublicationTransport::MPIBandwidth;
         const auto& cohort=source.cohort();
         const size_t maximum=std::numeric_limits<size_t>::max();
+        const size_t effective_records=record_count_override.value_or(packet.live_entry_count);
         const auto reject=[&](const char* reason) {
             LOG_ERROR("GlobalTPContext replicated CPU route gather rejected: reason="<<reason
                 <<" domain="<<domain_id_<<" member="<<my_rank_in_domain_
                 <<" stage="<<stage<<" layer="<<source.layer()
-                <<" live_records="<<packet.live_entry_count);
+                <<" live_records="<<effective_records);
             return false;
         };
         const bool valid_phase =
@@ -1129,7 +1131,7 @@ namespace llaminar2
         if(!authenticatesOriginalCPUExpertBorrow(owner) || !cohort ||
            scope()!=TPScope::NODE_LOCAL || domain_size_<=1 || my_rank_in_domain_<0 ||
            my_rank_in_domain_>=domain_size_ || root_index<0 || root_index>=domain_size_ ||
-           (my_rank_in_domain_==root_index && local!=root) ||
+           (!record_count_override.has_value() && my_rank_in_domain_==root_index && local!=root) ||
            source.participantIndex()!=static_cast<size_t>(my_rank_in_domain_) ||
            cohort->participants().size()!=static_cast<size_t>(domain_size_) ||
            world_ranks_.size()!=cohort->participants().size() ||
@@ -1138,7 +1140,8 @@ namespace llaminar2
            !packet.residency_epoch || packet.target_participant!=source.participant().participant_id ||
            packet.d_model<=0 || packet.d_model!=source.ownership().geometry().model_columns ||
            packet.top_k<=0 || packet.live_entry_count>packet.entry_capacity ||
-           packet.live_entry_count>capacity/static_cast<size_t>(domain_size_))
+           effective_records>packet.live_entry_count ||
+           effective_records>capacity/static_cast<size_t>(domain_size_))
             return reject("original_source_packet_authority");
         for(size_t member=0;member<cohort->participants().size();++member)
             if(world_ranks_[member]!=cohort->participants()[member].world_rank)
@@ -1146,7 +1149,7 @@ namespace llaminar2
         const size_t width=static_cast<size_t>(packet.d_model)+1u;
         if(width>maximum/sizeof(float) || capacity>maximum/(width*sizeof(float)))
             return reject("original_byte_geometry_overflow");
-        const size_t per_member_bytes=packet.live_entry_count*width*sizeof(float);
+        const size_t per_member_bytes=effective_records*width*sizeof(float);
         // Every cohort member observes the identical replicated live route set
         // across PrefillChunk, DecodeToken, and GroupedVerifier even when the
         // continuation root and remote follower allocate different bucket row
@@ -1155,7 +1158,36 @@ namespace llaminar2
         if(dynamic_cast<ShmemSpinBackend*>(backend_.get()))
             selected=CPURootedPublicationTransportPolicy::selectReplicatedCohortGather(
                 per_member_bytes);
-        return gatherVariableFloatRecordsToRootImpl(local,packet.live_entry_count,root,capacity,width,
+        if(effective_records==0u)
+        {
+            // Zero-volume bypass: all cohort members hold the identical authenticated
+            // empty route count (`0` live entries), so skip the cross-socket ShmemSpin/MPI
+            // barrier completely and communicate zero bytes on empty layers.
+            if(isAbortRequested() || domain_comm_==MPI_COMM_NULL ||
+               rooted_publication_comm_==MPI_COMM_NULL || domain_size_<=1 ||
+               my_rank_in_domain_<0 || my_rank_in_domain_>=domain_size_ ||
+               root_index<0 || root_index>=domain_size_)
+                return reject("original_empty_domain_state");
+            if(!ranges.empty())
+            {
+                if(ranges.size()!=static_cast<size_t>(domain_size_))
+                    return reject("original_empty_range_capacity");
+                if(my_rank_in_domain_==root_index)
+                {
+                    for(int m=0;m<domain_size_;++m)
+                        ranges[static_cast<size_t>(m)]=RootedFloatRecordRange{
+                            .participant=m,.first_record=0u,.record_count=0u};
+                }
+                else
+                {
+                    for(auto &range:ranges)
+                        range={};
+                }
+            }
+            gathered=0u;
+            return true;
+        }
+        return gatherVariableFloatRecordsToRootImpl(local,effective_records,root,capacity,width,
             root_index,gathered,stage,ranges,selected);
     }
 

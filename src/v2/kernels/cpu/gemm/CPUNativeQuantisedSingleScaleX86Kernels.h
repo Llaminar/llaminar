@@ -339,9 +339,9 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         {
             const auto group = [&]<int Group>() {
                 const auto weights = decode.template operator()<Group>();
-#pragma GCC unroll 4
-                for (std::size_t row = 0; row < Rows; ++row)
-                    dots[row] = SIMD<16>::dot(dots[row], weights, activationWord<I>(activation[row][kb], Group));
+                [&]<std::size_t... Row>(std::index_sequence<Row...>) {
+                    ((dots[Row] = SIMD<16>::dot(dots[Row], weights, activationWord<I>(activation[Row][kb], Group))), ...);
+                }(std::make_index_sequence<Rows>{});
             };
             (group.template operator()<Order>(), ...);
         }
@@ -523,10 +523,12 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
      * (with q4KBase()) and sourceScaleFactors() do. Every column still visits
      * ascending K with its own accumulator, so the bytes are unchanged.
      */
-    template <int Codebook, std::size_t Rows, Reduction Tree, CPUProjectionNumericalPolicy Policy, typename Packed>
+    template <int Codebook, std::size_t Rows, Reduction Tree, CPUProjectionNumericalPolicy Policy, typename Packed,
+              bool SingleSubchunk = false>
     LLAMINAR_MULTISCALE_EXACT inline void nibblePolicy(const Packed &packed,
         const std::array<const Q8_1Block *, Rows> &activation, const std::array<float *, Rows> &output, int chunk,
-        int begin, int end, bool accumulate, int partitions, int blocks_per_partition, __m512i decode_lut, int lut_bias)
+        int begin, int end, bool accumulate, int partitions, int blocks_per_partition, __m512i decode_lut, int lut_bias,
+        int subchunk = 0)
     {
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -538,7 +540,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         using I = typename Ops::I;
         using F = typename Ops::F;
         using L = coded_metadata::Lanes<Ops>;
-        constexpr int strips = Rows == 1 ? 4 : 1;
+        constexpr int strips = SingleSubchunk ? 1 : (Rows <= 4 ? 4 : (Rows <= 6 ? 2 : 1));
         constexpr auto encoding = Layout::encoding;
         constexpr std::size_t data_stride = preparedDataStride(encoding, Codebook);
         constexpr std::size_t block_stride = preparedInterleavedBlockStride(encoding, Layout::affine, Codebook);
@@ -551,46 +553,56 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         // plan's int arithmetic.
         requireSuperblockWalk(begin, end, geometry.blocks_per_row, geometry.phase);
         const std::uint8_t *const row_base = packed.interleavedBase() + geometry.blockOffset(chunk, 0);
-        for (int pass = 0; pass < 64; pass += 16 * strips)
+        const int pass_begin = SingleSubchunk ? (subchunk * 16) : 0;
+        const int pass_end = SingleSubchunk ? ((subchunk + 1) * 16) : 64;
+        const int partition_count = Tree == Reduction::OrderedPartitions ? partitions : 1;
+        // Partition outer, 16-column pass inner: keeps each bounded K-partition
+        // (e.g. 20 blocks = 23 KB of Q4_K weights + 8-12 activation rows) L1d-hot
+        // across all four column passes while preserving identical ascending
+        // partition fold order into output[row].
+        for (int partition = 0; partition < partition_count; ++partition)
         {
-            F reduced[Rows][strips];
-            // Ordered trees start every partition at positive zero and fold it
-            // into the earlier ones in ascending order, exactly as rows() and
-            // the nibble ordered kernels do. Contiguous K is one partition.
-            const int partition_count = Tree == Reduction::OrderedPartitions ? partitions : 1;
-            for (int partition = 0; partition < partition_count; ++partition)
+            const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
+            const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
+            for (int pass = pass_begin; pass < pass_end; pass += 16 * strips)
             {
                 F acc[Rows][strips];
-#pragma GCC unroll 4
+#pragma GCC unroll 12
                 for (std::size_t row = 0; row < Rows; ++row)
 #pragma GCC unroll 4
                     for (int strip = 0; strip < strips; ++strip)
                         acc[row][strip] = Tree == Reduction::Contiguous && accumulate
-                            ? load<F>(output[row] + pass + strip * 16) : F{};
-                const int first = Tree == Reduction::OrderedPartitions ? begin + partition * blocks_per_partition : begin;
-                const int last = Tree == Reduction::OrderedPartitions ? std::min(first + blocks_per_partition, end) : end;
+                            ? load<F>(output[row] + (SingleSubchunk ? 0 : (pass + strip * 16))) : F{};
                 for (int kb = first; kb < last;)
                 {
                     const int superblock_end = std::min(last, static_cast<int>(geometry.superblockEnd(kb)));
                     const std::uint8_t *const header = row_base + geometry.headerOffset(0, kb);
                     const std::uint8_t *const first_unit = row_base + geometry.blockOffset(0, kb);
                     // Widen every strip's superblock d once; it stays in registers
-                    // for the superblock's blocks. Q4_K's dmin is re-widened per
-                    // block from the L1-resident header: four more hoisted vectors
-                    // would not fit beside the accumulators and would spill.
+                    // for the superblock's blocks. For single-strip wide prefill
+                    // tiles (strips == 1), Q4_K's superblock dmin also fits in one
+                    // ZMM register and avoids 8x redundant FP16->FP32 widens.
                     F base[strips];
-    #pragma GCC unroll 4
+                    [[maybe_unused]] F dmin_hoisted[strips <= 2 ? strips : 1]{};
+#pragma GCC unroll 4
                     for (int strip = 0; strip < strips; ++strip)
                     {
                         if constexpr (Codebook == 5)
-                            base[strip] = L::half(L::template superblockWords<5>(header, pass + strip * 16));
+                        {
+                            const I sb_word = L::template superblockWords<5>(header, pass + strip * 16);
+                            base[strip] = L::half(sb_word);
+                            if constexpr (strips <= 2)
+                                dmin_hoisted[strip] = L::half(sb_word >> 16);
+                        }
                         else
+                        {
                             base[strip] = iq4xsBases<16>(header, pass + strip * 16);
+                        }
                     }
                     const std::uint8_t *unit = first_unit;
                     for (int k = kb; k < superblock_end; ++k, unit += block_stride)
                     {
-    #pragma GCC unroll 4
+#pragma GCC unroll 4
                         for (int strip = 0; strip < strips; ++strip)
                         {
                             const int column = pass + strip * 16;
@@ -609,10 +621,18 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                             F scale0, scale1{};
                             if constexpr (Codebook == 5)
                             {
-                                const std::uint8_t *block_header = header;
-                                asm("" : "+r"(block_header));
-                                const coded_metadata::Q4KBaseFactors<F> q4k{
-                                    base[strip], L::half(L::template superblockWords<5>(block_header, column) >> 16)};
+                                F dmin_val;
+                                if constexpr (strips <= 2)
+                                {
+                                    dmin_val = dmin_hoisted[strip];
+                                }
+                                else
+                                {
+                                    const std::uint8_t *block_header = header;
+                                    asm("" : "+r"(block_header));
+                                    dmin_val = L::half(L::template superblockWords<5>(block_header, column) >> 16);
+                                }
+                                const coded_metadata::Q4KBaseFactors<F> q4k{base[strip], dmin_val};
                                 const auto factors = coded_metadata::reconstruct<5, Ops>(
                                     q4kCodes<16>(planes, column), q4k);
                                 scale0 = factors.primary;
@@ -621,7 +641,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                             else
                                 scale0 = coded_metadata::sourceScaleFactors<kNativeQuantisedIQ4XSSourceScaleCodebook, Ops>(
                                     iq4xsCodes<16>(planes, column), base[strip]).primary;
-    #pragma GCC unroll 4
+#pragma GCC unroll 12
                             for (std::size_t row = 0; row < Rows; ++row)
                             {
                                 const Q8_1Block &a = activation[row][k];
@@ -640,17 +660,17 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                     }
                     kb = superblock_end;
                 }
-#pragma GCC unroll 4
+#pragma GCC unroll 12
                 for (std::size_t row = 0; row < Rows; ++row)
 #pragma GCC unroll 4
                     for (int strip = 0; strip < strips; ++strip)
-                        reduced[row][strip] = partition == 0 ? acc[row][strip] : foldOrdered<16>(reduced[row][strip], acc[row][strip]);
+                    {
+                        float *const dst = output[row] + (SingleSubchunk ? 0 : (pass + strip * 16));
+                        const F out_val = (partition == 0) ? acc[row][strip]
+                                                           : foldOrdered<16>(load<F>(dst), acc[row][strip]);
+                        std::memcpy(dst, &out_val, sizeof(F));
+                    }
             }
-#pragma GCC unroll 4
-            for (std::size_t row = 0; row < Rows; ++row)
-#pragma GCC unroll 4
-                for (int strip = 0; strip < strips; ++strip)
-                    std::memcpy(output[row] + pass + strip * 16, &reduced[row][strip], sizeof(F));
         }
     }
 
@@ -706,7 +726,7 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
                                       int blocks_per_partition = 0)
     {
         static_assert(Codebook == 4 || Codebook == 5);
-        static_assert(Rows >= 1 && Rows <= 4);
+        static_assert(Rows >= 1 && Rows <= 12);
         // Q4_K carries a minimum, IQ4_XS does not: a prepared owner whose
         // asymmetry bit disagrees with its encoding is malformed and is
         // rejected before any weight read or output store.
@@ -723,6 +743,32 @@ namespace llaminar2::cpu::native_quantised::multi_scale::x86
         return nibblePolicy<Codebook, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative>(
             packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition,
             decode_lut, lut_bias);
+    }
+
+    /**
+     * @brief Single 16-column AVX-512 subchunk (`z_sub` in [0,3]) for fine-grained low-M decode parallelism.
+     * Writes 16 FP32 values directly to `output[row][0..15]` with 0-ULP identical arithmetic to nibbleSingleScaleRows.
+     */
+    template <int Codebook, std::size_t Rows, Reduction Tree = Reduction::Contiguous, typename Packed>
+    inline void nibbleSingleScaleSubchunk16(const Packed &packed, const std::array<const Q8_1Block *, Rows> &activation,
+                                            const std::array<float *, Rows> &output, int chunk, int z_sub, int begin,
+                                            int end, bool accumulate, __m512i decode_lut, int lut_bias,
+                                            int partitions = 1, int blocks_per_partition = 0)
+    {
+        static_assert(Codebook == 4 || Codebook == 5);
+        static_assert(Rows >= 1 && Rows <= 4);
+        if (packed.encoding != SingleScaleLayout<Codebook>::encoding || packed.is_asymmetric != (Codebook == 5) ||
+            z_sub < 0 || z_sub >= 4)
+            throw std::invalid_argument("x86 coded nibble subchunk16 requires admitted encoding, asymmetry, and z_sub");
+        requireSingleScaleTile<Tree>(packed, chunk, begin, end, partitions, blocks_per_partition);
+        if (Tree == Reduction::OrderedPartitions ||
+            packed.numerical_policy == CPUProjectionNumericalPolicy::GPUAlignedExpert)
+            return nibblePolicy<Codebook, Rows, Tree, CPUProjectionNumericalPolicy::GPUAlignedExpert, Packed, true>(
+                packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition,
+                decode_lut, lut_bias, z_sub);
+        return nibblePolicy<Codebook, Rows, Tree, CPUProjectionNumericalPolicy::BackendNative, Packed, true>(
+            packed, activation, output, chunk, begin, end, accumulate, partitions, blocks_per_partition,
+            decode_lut, lut_bias, z_sub);
     }
 #endif
 

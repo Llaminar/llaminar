@@ -80,6 +80,7 @@ struct ROCmMappedOverlayReturnFoldGateDeclaration
     std::vector<MoEOverlayTicketConsumeStage::Params> canonical_tickets;
     std::optional<SharedExpertGateStage::Params> shared_gate;
     bool fuse_mapped_dense_broadcast = false;
+    bool dense_pub_fp16 = false;
     std::string terminal_name;
 };
 
@@ -393,6 +394,11 @@ public:
             {
                 inv.cohort_route_weights = decl_.reduce.runtime_route_weights.weights;
                 inv.cohort_route_capacity = decl_.reduce.runtime_route_weights.capacity;
+                // Peers pre-fold their GPU-cohort-owned weighted slots into one [M, H] row sum
+                // instead of transferring [M*K, H] raw slots (10x less P2P traffic across BOTH
+                // decode/MTP and prefill, while keeping exact 0-ULP serial-vs-grouped equivalence!).
+                inv.prefolded_cohort_rows =
+                    (decl_.reduce.top_k <= 32 && inv.cohort_route_weights != nullptr);
             }
             inv.payload_precision = decl_.reduce.node_local_route_precision;
         }
@@ -421,6 +427,7 @@ public:
                     !decl_.reduce.node_local_route_exchange->materialized())
                     throw std::runtime_error("ROCmMappedOverlayReturnFoldGateStage dense broadcast exchange not materialized");
                 inv.fuse_mapped_dense_broadcast = true;
+                inv.dense_pub_fp16 = decl_.dense_pub_fp16 && ((decl_.reduce.d_model & 7) == 0);
                 inv.dense_pub = decl_.reduce.node_local_route_exchange->densePublicationBinding(device());
             }
         }
@@ -465,6 +472,7 @@ public:
         mix(static_cast<std::uint64_t>(decl_.reduce.d_model));
         mix(static_cast<std::uint64_t>(decl_.reduce.node_local_route_ownership));
         mix(static_cast<std::uint64_t>(decl_.reduce.node_local_route_precision));
+        mix(static_cast<std::uint64_t>(admission_ && admission_->invocation.prefolded_cohort_rows));
         mix(static_cast<std::uint64_t>(decl_.remote_return.has_value()));
         mix(static_cast<std::uint64_t>(decl_.canonical_tickets.size()));
         mix(static_cast<std::uint64_t>(decl_.shared_gate.has_value()));
@@ -691,9 +699,16 @@ public:
             .ownership = params_.node_local_route_ownership,
             .payload_precision = params_.node_local_route_precision,
         };
+        const bool prefolded_cohort =
+            (params_.node_local_route_ownership == MoENodeLocalRouteOwnership::ContinuationCohort &&
+             params_.top_k <= 32 &&
+             params_.runtime_route_weights.weights != nullptr);
         auto adm = rocm_rfg::prepareROCmMappedOverlayPeerPublish(
             device(), pub, barrier_base, workspace_->id(),
-            shared_ptr, nullptr, static_cast<std::uint32_t>(params_.seq_len));
+            shared_ptr, nullptr, static_cast<std::uint32_t>(params_.seq_len),
+            prefolded_cohort ? params_.runtime_route_weights.weights : nullptr,
+            static_cast<std::uint32_t>(params_.top_k),
+            prefolded_cohort);
         prepared_stream_ = stream;
         workspace_id_ = workspace_->id();
         barrier_slot_.reset();
@@ -724,6 +739,7 @@ public:
         mix(static_cast<std::uint64_t>(params_.d_model));
         mix(static_cast<std::uint64_t>(params_.route_participant_id));
         mix(static_cast<std::uint64_t>(params_.node_local_route_precision));
+        mix(static_cast<std::uint64_t>(admission_ && admission_->prefolded_cohort_rows));
         mix(params_.node_local_shared_expert_output != nullptr ? 1u : 0u);
         if (admission_)
         {
@@ -793,11 +809,12 @@ struct ROCmMappedOverlayPeerReceiveCombinedDeclaration
     TensorBase *combined_output = nullptr;
     BufferId combined_output_buffer_id = BufferId::ATTN_PROJ;
     std::shared_ptr<MoEOverlayNodeLocalRouteExchange> exchange;
+    bool dense_pub_fp16 = false;
     std::string terminal_name;
 };
 
 /** @brief One-kernel ROCm NonRootParticipant receiver replacing `{SharedExpertGate, combined_broadcast}`. */
-class ROCmMappedOverlayPeerReceiveCombinedStage final : public IComputeStage, public IWorkspaceConsumer
+class ROCmMappedOverlayPeerReceiveCombinedStage final : public IComputeStage, public IWorkspaceConsumer, public IPrefillSPHCReplaceableDenseReceiveStage
 {
 public:
     explicit ROCmMappedOverlayPeerReceiveCombinedStage(ROCmMappedOverlayPeerReceiveCombinedDeclaration decl)
@@ -810,6 +827,16 @@ public:
         }
         output_bytes_ = static_cast<std::size_t>(decl_.row_capacity) *
                         static_cast<std::size_t>(decl_.d_model) * sizeof(float);
+    }
+
+    PrefillSPHCReplaceableDenseReceiveInfo sphcDenseReceiveInfo() const override
+    {
+        return {
+            .combined_output = decl_.combined_output,
+            .combined_output_buffer_id = decl_.combined_output_buffer_id,
+            .exchange = decl_.exchange,
+            .dense_pub_fp16 = decl_.dense_pub_fp16,
+        };
     }
 
     ComputeStageType type() const override { return ComputeStageType::ROOTED_COLLECTIVE; }
@@ -907,6 +934,7 @@ public:
             .d_model = static_cast<std::uint32_t>(decl_.d_model),
             .live_rows = decl_.live_rows,
             .combined_output = static_cast<float *>(decl_.combined_output->gpu_data_ptr()),
+            .dense_pub_fp16 = decl_.dense_pub_fp16 && ((decl_.d_model & 7) == 0),
             .dense_pub = decl_.exchange->densePublicationBinding(device()),
             .barrier_state = barrier_base,
         };

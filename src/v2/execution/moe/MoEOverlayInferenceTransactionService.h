@@ -671,23 +671,26 @@ namespace llaminar2
             /** @brief Build the only valid ordinary successor (serial depth zero). */
             [[nodiscard]] static constexpr HostedGraphSequenceTransition ordinaryDecode() noexcept
             {
-                return {Kind::OrdinaryDecode, 0};
+                return {Kind::OrdinaryDecode, 0, false};
             }
 
             /**
              * @brief Build a speculative successor with its controller-selected depth.
              * @param draft_depth Positive depth; the coordinator validates family capacity.
+             * @param skip_neural_draft True when prompt-suffix speculation bypasses all
+             *        neural MTPDraft sidecars and submits only MTPGroupedVerifier.
              */
             [[nodiscard]] static constexpr HostedGraphSequenceTransition speculativeMTP(
-                int draft_depth) noexcept
+                int draft_depth,
+                bool skip_neural_draft = false) noexcept
             {
-                return {Kind::SpeculativeMTP, draft_depth};
+                return {Kind::SpeculativeMTP, draft_depth, skip_neural_draft};
             }
 
             /** @brief Build the command-terminal successor. */
             [[nodiscard]] static constexpr HostedGraphSequenceTransition terminal() noexcept
             {
-                return {Kind::Terminal, -1};
+                return {Kind::Terminal, -1, false};
             }
 
             /** @return Semantic successor category without exposing mutable state. */
@@ -704,19 +707,31 @@ namespace llaminar2
                 return draft_depth_;
             }
 
+            /** @return True when prompt-suffix speculation skips neural MTPDraft graphs. */
+            [[nodiscard]] constexpr bool skipNeuralDraft() const noexcept
+            {
+                return skip_neural_draft_;
+            }
+
             /** @brief Compare two authenticated ticket decisions exactly. */
             [[nodiscard]] constexpr bool operator==(
                 const HostedGraphSequenceTransition &) const noexcept = default;
 
         private:
             /** @brief Construct only through the explicit semantic factories. */
-            constexpr HostedGraphSequenceTransition(Kind kind, int draft_depth) noexcept
-                : kind_(kind), draft_depth_(draft_depth)
+            constexpr HostedGraphSequenceTransition(
+                Kind kind,
+                int draft_depth,
+                bool skip_neural_draft) noexcept
+                : kind_(kind),
+                  draft_depth_(draft_depth),
+                  skip_neural_draft_(skip_neural_draft)
             {
             }
 
             Kind kind_; ///< Immutable policy selected by the device ticket.
             int draft_depth_; ///< Depth meaningful only for ordinary/MTP successors.
+            bool skip_neural_draft_; ///< True when suffix match bypasses MTPDraft graphs.
         };
 
         /** @brief Setup-owned publishers and fixed command capacities. */
@@ -1238,7 +1253,10 @@ namespace llaminar2
          */
         bool closeCompletedPrefillScheduleLocked(std::string *error);
         /** @brief Open one graph sequence while mutex_ is already held. */
-        bool beginGraphSequenceLocked(int draft_depth, std::string *error);
+        bool beginGraphSequenceLocked(
+            int draft_depth,
+            std::string *error,
+            bool skip_neural_draft = false);
         /** @brief Publish the probe terminal once every local boundary exists. */
         bool tryPublishPrefillInterferenceCompletionLocked(
             GraphGroupSlot &transaction,

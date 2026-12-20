@@ -851,6 +851,22 @@ namespace llaminar2
                 }
             }
 
+            if (!rocm::fa2_policy::rocmFA2NeedsFP32KVConversion(
+                    workspace_head_dim,
+                    nativePrefillKVFormat(),
+                    debugEnv().rocm.fa_disable_native_kv))
+            {
+                reqs.buffers.erase(
+                    std::remove_if(
+                        reqs.buffers.begin(),
+                        reqs.buffers.end(),
+                        [](const WorkspaceDescriptor &b) {
+                            return b.name == rocm::AttentionWorkspaceBuffers::K_TMP_FP32 ||
+                                   b.name == rocm::AttentionWorkspaceBuffers::V_TMP_FP32;
+                        }),
+                    reqs.buffers.end());
+            }
+
             const int device_index =
                 params_.device_id.toKernelDeviceIndex();
             const rocm::fa2_policy::ROCmFA2PhysicalDeviceProperties

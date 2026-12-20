@@ -106,16 +106,21 @@ namespace llaminar2
          * selection for replicated cohorts MUST derive from the identical live byte
          * count per member rather than local allocation capacity.
          *
+         * Same-node `ShmemSpinBackend` already parallelizes gathers above 256 KiB
+         * across OpenMP threads in 4 MiB chunks, so all replicated cohort payloads
+         * above `kPackedGatherSharedMemoryMaxBytes` stay on `SharedMemoryParallel`
+         * instead of detouring through MPI in the 2-4 MiB band.
+         *
          * @param per_member_live_bytes Exact replicated live record bytes of ONE member.
-         * @return SharedMemoryParallel for >= 4 MiB chunks, SharedMemoryLatency for
-         *         <= kPackedGatherSharedMemoryMaxBytes, otherwise MPIBandwidth.
+         * @return SharedMemoryLatency for <= kPackedGatherSharedMemoryMaxBytes,
+         *         SharedMemoryParallel for > kPackedGatherSharedMemoryMaxBytes.
          */
         [[nodiscard]] static constexpr CPURootedPublicationTransport selectReplicatedCohortGather(
             size_t per_member_live_bytes) noexcept
         {
-            if (per_member_live_bytes >= kReplicatedParallelGatherMinMemberBytes)
+            if (per_member_live_bytes > kPackedGatherSharedMemoryMaxBytes)
                 return CPURootedPublicationTransport::SharedMemoryParallel;
-            return select(CPURootedPublicationOperation::PackedRecordGather, per_member_live_bytes);
+            return CPURootedPublicationTransport::SharedMemoryLatency;
         }
 
         /** @return Stable observation name for the exact selected native protocol. */
@@ -396,7 +401,8 @@ namespace llaminar2
             const ExpertShardSourceSelection& source,const MoEOverlaySparseRows& packet,
             const std::shared_ptr<IGlobalTPContext>& owner,const float* local,float* root,
             size_t capacity,int root_index,size_t& gathered,const std::string& stage,
-            std::span<RootedFloatRecordRange> ranges,CPURootedPublicationTransport& selected);
+            std::span<RootedFloatRecordRange> ranges,CPURootedPublicationTransport& selected,
+            std::optional<size_t> record_count_override = std::nullopt);
 
         /** @brief Shared original gather body; ranges never alter the wire protocol. */
         bool gatherVariableFloatRecordsToRootImpl(

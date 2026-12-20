@@ -333,8 +333,12 @@ namespace llaminar2
             mix(reinterpret_cast<std::uintptr_t>(tensor));
         const std::array refs{params_.prepared_ref_qkv, params_.prepared_ref_z,
                               params_.prepared_ref_a, params_.prepared_ref_b};
-        for (const auto &ref : refs)
+        const std::uint64_t store_epoch =
+            params_.prepared_store ? params_.prepared_store->mutationEpoch() : 0u;
+        const bool epoch_hit = (store_epoch != 0u && store_epoch == sig_cache_store_epoch_);
+        for (std::size_t idx = 0; idx < refs.size(); ++idx)
         {
+            const auto &ref = refs[idx];
             mix(ref.has_value());
             if (ref)
             {
@@ -346,13 +350,31 @@ namespace llaminar2
                 // Resolve through the immutable store, never the lazy stage
                 // cache: prepareGraphLaunch cannot change this identity merely
                 // by filling cached GEMM pointers or binding a stream.
-                auto *engine = params_.prepared_store
-                    ? params_.prepared_store->gemmKernel(*ref) : nullptr;
+                // Keying on mutationEpoch() preserves exact Rule-13 invalidation
+                // without per-token shared_mutex contention across GPU workers.
+                ITensorGemm *engine = nullptr;
+                std::uint64_t prec = 0u;
+                if (epoch_hit)
+                {
+                    engine = sig_cache_engines_[idx];
+                    prec = sig_cache_precisions_[idx];
+                }
+                else
+                {
+                    engine = params_.prepared_store
+                        ? params_.prepared_store->gemmKernel(*ref) : nullptr;
+                    if (engine)
+                        prec = static_cast<std::uint64_t>(engine->floatingActivationOperandPrecision());
+                    sig_cache_engines_[idx] = engine;
+                    sig_cache_precisions_[idx] = prec;
+                }
                 mix(reinterpret_cast<std::uintptr_t>(engine));
                 if (engine)
-                    mix(static_cast<uint64_t>(engine->floatingActivationOperandPrecision()));
+                    mix(prec);
             }
         }
+        if (!epoch_hit && store_epoch != 0u)
+            sig_cache_store_epoch_ = store_epoch;
         const auto mixRows = [&](const std::optional<DeviceRowRange> &rows)
         {
             mix(rows.has_value());

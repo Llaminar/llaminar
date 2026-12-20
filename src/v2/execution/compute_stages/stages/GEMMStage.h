@@ -311,8 +311,10 @@ namespace llaminar2
             std::array<std::shared_ptr<const CapturedDeviceStorageLease>,5> operands; ///< Original mutable activation allocation borrows.
             std::array<std::shared_ptr<const WorkspaceBufferLease>,4> banks; ///< Original PMA-owned allocation leases.
             void* stream=nullptr; ///< Exact recording stream; preparatory reentry cannot replace it.
+            mutable std::uint64_t validated_store_epoch=0; ///< PreparedWeightStore epoch at last binding/engine validation.
         };
         std::optional<DeviceNativeQuantisedMatrixDesc> hc_down_input_source_; ///< Original input-consumer source sealed after ordinary cold preparation.
+        mutable std::uint64_t hc_down_input_source_epoch_=0; ///< PreparedWeightStore epoch at last hc_down_input_source_ validation.
         /** @brief Verify the original prepared source without conversion or allocation. */
         void requireHCDownInputSource() const;
         std::optional<HCNativePublicationBinding> hc_native_binding_; ///< Survives data reset; only stage destruction retires it.

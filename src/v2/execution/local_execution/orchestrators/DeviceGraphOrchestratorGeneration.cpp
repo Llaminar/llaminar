@@ -1348,7 +1348,7 @@ bool DeviceGraphOrchestrator::replayHostedOrdinaryExpertOverlayTransaction(
 
     IDeviceContext *const ctx = getDeviceContext(state_.device_id);
     void *forward_stream = nullptr;
-    bool submitted = forward_engine_->replayRetainedDecodeGraph(
+    const bool submitted = forward_engine_->replayRetainedDecodeGraph(
         signature,
         ctx,
         sparse_params,
@@ -1356,9 +1356,11 @@ bool DeviceGraphOrchestrator::replayHostedOrdinaryExpertOverlayTransaction(
         *this,
         loop.stream.get(),
         &forward_stream,
-        &retained_error);
-    if (submitted)
-        submitted = sampler->launchOnStream(loop.stream.get());
+        &retained_error,
+        [sampler](void *txn_stream) -> bool
+        {
+            return sampler->launchOnStream(txn_stream);
+        });
 
     std::string finish_error;
     if (!graph_scope.finish(submitted, &finish_error))

@@ -699,8 +699,31 @@ namespace llaminar2
 
     void GEMMStage::requireHCNativePublicationBinding() const
     {
-        if(!hc_native_binding_||hc_native_binding_->identity!=currentHCNativePublicationIdentity())
+        if(!hc_native_binding_)
             throw std::logic_error("HC captured publication operands changed after launch preparation");
+        // Fast path when PreparedWeightStore mutationEpoch() and workspace ID are unchanged:
+        // avoids 2x shared_mutex acquisitions per HC stage on every replay token while still
+        // validating exact workspace, stream, tensor pointers/leases, hc_down publication, and banks.
+        const std::uint64_t store_epoch=params_.prepared_store?params_.prepared_store->mutationEpoch():0u;
+        auto* workspace=getWorkspace();
+        const bool store_unchanged=(store_epoch!=0u && store_epoch==hc_native_binding_->validated_store_epoch &&
+            workspace && workspace->device()==params_.device_id && workspace->isAllocated() &&
+            workspace->id()==hc_native_binding_->identity.workspace_id);
+        if(!store_unchanged) {
+            if(hc_native_binding_->identity!=currentHCNativePublicationIdentity())
+                throw std::logic_error("HC captured publication operands changed after launch preparation");
+            hc_native_binding_->validated_store_epoch=store_epoch;
+        } else if(params_.hc_down_output) {
+            const auto& publication=*params_.hc_down_output->publication;
+            publication.validatePrepared();
+            const auto* producer=publication.preparedProducer();
+            const std::array<const void*,2> fns=producer
+                ? std::array<const void*,2>{producer->producerResources().function,producer->reducerResources().function}
+                : std::array<const void*,2>{nullptr,nullptr};
+            if(static_cast<std::uint64_t>(publication.producerProgram())!=hc_native_binding_->identity.hc_down_program ||
+               fns!=hc_native_binding_->identity.hc_down_functions)
+                throw std::logic_error("HC captured publication operands changed after launch preparation");
+        }
         // Session reset may clear the host execution stream without changing a
         // retained graph. A subsequent non-null binding must remain exact.
         if(hasGPUStream()&&requireGPUStream()!=hc_native_binding_->stream)
@@ -711,7 +734,10 @@ namespace llaminar2
             params_.hc_short_k_read?params_.hc_short_k_read->mixed:nullptr};
         for(size_t i=0;i<tensors.size();++i) {
             if(i>=3&&!params_.hc_short_k_read)continue;
-            if(tensors[i]->shape()!=hc_native_binding_->shapes[i] || !hc_native_binding_->operands[i])
+            if(!tensors[i] || tensors[i]->gpu_data_ptr()!=hc_native_binding_->identity.pointers[i] ||
+               tensors[i]->size_bytes()!=hc_native_binding_->identity.bytes[i] ||
+               tensors[i]->native_type()!=hc_native_binding_->identity.types[i] ||
+               tensors[i]->shape()!=hc_native_binding_->shapes[i] || !hc_native_binding_->operands[i])
                 throw std::logic_error("HC captured publication tensor shape/owner changed after preparation");
             TransferEngine{}.requireCapturedDeviceStorage(*hc_native_binding_->operands[i],
                 *tensors[i],params_.device_id,hc_native_binding_->identity.bytes[i]);
@@ -834,13 +860,19 @@ namespace llaminar2
 
     void GEMMStage::requireHCDownInputSource() const
     {
+        if(!hc_down_input_source_)
+            throw std::logic_error("HC norm SingleQ8 consumer lost its exact prepared source descriptor");
+        const std::uint64_t store_epoch=params_.prepared_store?params_.prepared_store->mutationEpoch():0u;
+        if(store_epoch!=0u && store_epoch==hc_down_input_source_epoch_)
+            return;
         const auto binding=params_.prepared_store&&params_.prepared_ref?params_.prepared_store->binding(*params_.prepared_ref):std::nullopt;
         auto* engine=binding&&binding->immutable&&binding->tensor==params_.B&&params_.prepared_ref->device==params_.device_id
             ?params_.prepared_store->gemmKernel(*params_.prepared_ref):nullptr;
         DeviceNativeQuantisedMatrixDesc current;
-        if(!hc_down_input_source_||!engine||!engine->inspectPreparedNativeQuantisedMatrixDesc(current)||
+        if(!engine||!engine->inspectPreparedNativeQuantisedMatrixDesc(current)||
            std::bit_cast<std::array<std::uint64_t,7>>(current)!=std::bit_cast<std::array<std::uint64_t,7>>(*hc_down_input_source_))
             throw std::logic_error("HC norm SingleQ8 consumer lost its exact prepared source descriptor");
+        hc_down_input_source_epoch_=store_epoch;
     }
 
     bool GEMMStage::prepareGraphLaunch(IDeviceContext* ctx,void* stream)

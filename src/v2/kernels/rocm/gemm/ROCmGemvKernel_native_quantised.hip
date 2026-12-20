@@ -6,6 +6,7 @@
  */
 #include "ROCmNativeQuantisedDecodeCommon.hip.inc"
 #include "kernels/rocm/gemm/ROCmNativeQuantisedDecodeDispatchGenerated.inc"
+#include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
 #include "kernels/rocm/ops/ROCmSwiGLUDecodeEquivalentMath.h"
 #include <chrono>
 #include "utils/DebugEnv.h"
@@ -3941,8 +3942,9 @@ static bool nativeM1WithReduction(
 
     constexpr int NUM_CUS = 60;        // MI50/MI60
     constexpr int MIN_BLOCKS_PER_WAVE = 1;
-    constexpr int KB_CAP =
-        llaminar2::NativeQuantisedGroupedDecodePolicy::maximum_k_partitions;
+    const int KB_CAP = std::min(
+        llaminar2::NativeQuantisedGroupedDecodePolicy::maximum_k_partitions,
+        llaminar2::rocm::quantized_gemm_workspace::scatterKBlockCapacityFor(N, K));
 
     const int blocks_per_row = K / 32;
 
@@ -4391,8 +4393,9 @@ int rocmGemv_queryCanonicalWideSlabKB(
 
     constexpr int NUM_CUS = 60;
     constexpr int MIN_BLOCKS_PER_WAVE = 1;
-    constexpr int KB_CAP =
-        llaminar2::NativeQuantisedGroupedDecodePolicy::maximum_k_partitions;
+    const int KB_CAP = std::min(
+        llaminar2::NativeQuantisedGroupedDecodePolicy::maximum_k_partitions,
+        llaminar2::rocm::quantized_gemm_workspace::scatterKBlockCapacityFor(N, K));
     const int blocks_per_row = K >> 5;
 
     const auto &rocm_env = llaminar2::debugEnv().rocm;

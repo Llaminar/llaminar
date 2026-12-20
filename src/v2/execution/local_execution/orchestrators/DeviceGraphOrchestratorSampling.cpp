@@ -2173,24 +2173,27 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] Hosted ticket submission could not acquire its typed lifecycle state");
             std::terminate();
         }
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "device_generation_dispatch_ticket_d2h_submissions",
-            1.0,
-            "decode",
-            state_.device_id.toString(),
-            {{"bytes", std::to_string(ticket_bytes)},
-             {"abi_version",
-              std::to_string(
-                  sampling_math::DeviceGenerationDispatchTicket::kABIVersion)},
-             {"word_count",
-              std::to_string(
-                  sampling_math::DeviceGenerationDispatchTicket::kWordCount)},
-             {"authority", "immutable_scheduler_snapshot"},
-             {"state_payload", "false"},
-             {"transport",
-              mapped_host_ticket_published ? "mapped_host_write"
-                                           : "d2h_copy"}});
+        if (PerfStatsCollector::isDomainEnabled("mtp"))
+        {
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "device_generation_dispatch_ticket_d2h_submissions",
+                1.0,
+                "decode",
+                state_.device_id.toString(),
+                {{"bytes", std::to_string(ticket_bytes)},
+                 {"abi_version",
+                  std::to_string(
+                      sampling_math::DeviceGenerationDispatchTicket::kABIVersion)},
+                 {"word_count",
+                  std::to_string(
+                      sampling_math::DeviceGenerationDispatchTicket::kWordCount)},
+                 {"authority", "immutable_scheduler_snapshot"},
+                 {"state_payload", "false"},
+                 {"transport",
+                  mapped_host_ticket_published ? "mapped_host_write"
+                                               : "d2h_copy"}});
+        }
         return true;
     }
 
@@ -2419,31 +2422,34 @@ namespace llaminar2
         }
         last_device_generation_dispatch_ticket_ = ticket;
         *out_ticket = ticket;
-        PerfStatsCollector::Tags observation_tags{
-            {"next_depth", std::to_string(ticket.next_draft_depth)},
-            {"complete", ticket.complete ? "true" : "false"},
-            {"maintenance_due", ticket.maintenance_due ? "true" : "false"},
-            {"entry_source", admission_ticket ? "native_continue_response_admission" : "committed_transaction_ticket"}};
-        if (admission_ticket)
+        if (PerfStatsCollector::isDomainEnabled("mtp"))
         {
-            // Lifecycle IDs are fixed-width witness words, never cumulative map
-            // keys. All three admission producers append the same ordered words
-            // so saved consumers can join exact counts/digests/ranges per owner.
-            PerfStatsCollector::addCounterWithSequence("mtp", "device_generation_continuation_admission_tickets", 1.0,
-                {0u, ticket.sessionEpoch(), ticket.workspaceGeneration()}, "decode", state_.device_id.toString(),
-                {{"depth", std::to_string(ticket.next_draft_depth)},
-                 {"physical_rows", std::to_string(ticket.next_draft_depth + 1)},
-                 {"family", "exact_rows"}, {"entry_source", "native_continue_response_admission"}});
-            observation_tags.emplace("physical_rows", std::to_string(ticket.next_draft_depth + 1));
-            observation_tags.emplace("family", "exact_rows");
-            PerfStatsCollector::addCounterWithSequence("mtp", "device_generation_dispatch_tickets_observed", 1.0,
-                {0u, ticket.sessionEpoch(), ticket.workspaceGeneration()}, "decode", state_.device_id.toString(),
-                std::move(observation_tags));
+            PerfStatsCollector::Tags observation_tags{
+                {"next_depth", std::to_string(ticket.next_draft_depth)},
+                {"complete", ticket.complete ? "true" : "false"},
+                {"maintenance_due", ticket.maintenance_due ? "true" : "false"},
+                {"entry_source", admission_ticket ? "native_continue_response_admission" : "committed_transaction_ticket"}};
+            if (admission_ticket)
+            {
+                // Lifecycle IDs are fixed-width witness words, never cumulative map
+                // keys. All three admission producers append the same ordered words
+                // so saved consumers can join exact counts/digests/ranges per owner.
+                PerfStatsCollector::addCounterWithSequence("mtp", "device_generation_continuation_admission_tickets", 1.0,
+                    {0u, ticket.sessionEpoch(), ticket.workspaceGeneration()}, "decode", state_.device_id.toString(),
+                    {{"depth", std::to_string(ticket.next_draft_depth)},
+                     {"physical_rows", std::to_string(ticket.next_draft_depth + 1)},
+                     {"family", "exact_rows"}, {"entry_source", "native_continue_response_admission"}});
+                observation_tags.emplace("physical_rows", std::to_string(ticket.next_draft_depth + 1));
+                observation_tags.emplace("family", "exact_rows");
+                PerfStatsCollector::addCounterWithSequence("mtp", "device_generation_dispatch_tickets_observed", 1.0,
+                    {0u, ticket.sessionEpoch(), ticket.workspaceGeneration()}, "decode", state_.device_id.toString(),
+                    std::move(observation_tags));
+            }
+            else
+                PerfStatsCollector::addCounterWithSequence("mtp", "device_generation_dispatch_tickets_observed", 1.0,
+                    {static_cast<uint64_t>(ticket.transaction_count)}, "decode", state_.device_id.toString(),
+                    std::move(observation_tags));
         }
-        else
-            PerfStatsCollector::addCounterWithSequence("mtp", "device_generation_dispatch_tickets_observed", 1.0,
-                {static_cast<uint64_t>(ticket.transaction_count)}, "decode", state_.device_id.toString(),
-                std::move(observation_tags));
         return true;
     }
 
@@ -2536,7 +2542,8 @@ namespace llaminar2
                     : loop.ordinary_sampling_identity
                           ? HostedTransition::ordinaryDecode()
                           : HostedTransition::speculativeMTP(
-                                ticket.next_draft_depth);
+                                ticket.next_draft_depth,
+                                ticket.next_suffix_active != 0);
             const bool sequence_ready = ticket.transaction_count == 0
                 ? moe_overlay_inference_transaction_coordinator_->beginHostedContinuationGraphSequence(
                       transition, &sequence_error)
@@ -2912,16 +2919,19 @@ namespace llaminar2
             LOG_ERROR("[DeviceGraphOrchestrator] Submitted hosted fragment could not advance its exact ordinal cursor");
             std::terminate();
         }
-        PerfStatsCollector::addCounterWithSequence(
-            "mtp",
-            "hosted_device_generation_fragment_submissions",
-            1.0,
-            {static_cast<uint64_t>(ticket.transaction_count)},
-            "decode",
-            state_.device_id.toString(),
-            {{"depth", std::to_string(ticket.next_draft_depth)},
-             {"fragment_index", std::to_string(fragment_index)},
-             {"fragment", selected->name ? selected->name : "unnamed"}});
+        if (PerfStatsCollector::isDomainEnabled("mtp"))
+        {
+            PerfStatsCollector::addCounterWithSequence(
+                "mtp",
+                "hosted_device_generation_fragment_submissions",
+                1.0,
+                {static_cast<uint64_t>(ticket.transaction_count)},
+                "decode",
+                state_.device_id.toString(),
+                {{"depth", std::to_string(ticket.next_draft_depth)},
+                 {"fragment_index", std::to_string(fragment_index)},
+                 {"fragment", selected->name ? selected->name : "unnamed"}});
+        }
         return true;
     }
 
@@ -3039,22 +3049,25 @@ namespace llaminar2
         hosted_ticket_published_by_unified_branch_ = false;
         if (!observation_enqueued)
             return false;
-        PerfStatsCollector::Tags submission_tags{
-            {"depth", std::to_string(ticket.next_draft_depth)},
-            {"entry_source", ticket.transaction_count == 0 ? "native_continue_response_admission" : "committed_transaction_ticket"},
-            {"fragments", std::to_string(reported_fragment_count)},
-            {"dynamic_depth_source", "device_controller_ticket"}};
-        if (ticket.transaction_count == 0)
+        if (PerfStatsCollector::isDomainEnabled("mtp"))
         {
-            submission_tags.emplace("physical_rows", std::to_string(ticket.next_draft_depth + 1));
-            submission_tags.emplace("family", "exact_rows");
-            PerfStatsCollector::addCounterWithSequence("mtp", "hosted_device_generation_transaction_submissions", 1.0,
-                {0u, ticket.sessionEpoch(), ticket.workspaceGeneration()}, "decode", state_.device_id.toString(),
-                std::move(submission_tags));
+            PerfStatsCollector::Tags submission_tags{
+                {"depth", std::to_string(ticket.next_draft_depth)},
+                {"entry_source", ticket.transaction_count == 0 ? "native_continue_response_admission" : "committed_transaction_ticket"},
+                {"fragments", std::to_string(reported_fragment_count)},
+                {"dynamic_depth_source", "device_controller_ticket"}};
+            if (ticket.transaction_count == 0)
+            {
+                submission_tags.emplace("physical_rows", std::to_string(ticket.next_draft_depth + 1));
+                submission_tags.emplace("family", "exact_rows");
+                PerfStatsCollector::addCounterWithSequence("mtp", "hosted_device_generation_transaction_submissions", 1.0,
+                    {0u, ticket.sessionEpoch(), ticket.workspaceGeneration()}, "decode", state_.device_id.toString(),
+                    std::move(submission_tags));
+            }
+            else
+                PerfStatsCollector::addCounter("mtp", "hosted_device_generation_transaction_submissions", 1.0,
+                    "decode", state_.device_id.toString(), std::move(submission_tags));
         }
-        else
-            PerfStatsCollector::addCounter("mtp", "hosted_device_generation_transaction_submissions", 1.0,
-                "decode", state_.device_id.toString(), std::move(submission_tags));
         return true;
     }
 

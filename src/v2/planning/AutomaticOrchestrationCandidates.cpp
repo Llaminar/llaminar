@@ -871,10 +871,36 @@ namespace llaminar2
                 : MoEContinuationDensePolicyIntent::Automatic;
             if (dense_policy)
                 overlay->continuation_domain_spec.setDensePolicy(*dense_policy);
+            std::optional<int> continuation_owner_rank;
             for (size_t index = 0; index < pools.size(); ++index)
             {
                 const auto name = "domain_" + std::to_string(index);
                 auto domain = domainFor(pools[index], membership, name);
+                if (index == 0)
+                {
+                    continuation_owner_rank = domain.owner_rank;
+                }
+                else if (continuation_owner_rank.has_value() &&
+                         domain.scope == ExecutionDomainScope::NODE_LOCAL &&
+                         domain.owner_rank != *continuation_owner_rank)
+                {
+                    // Colocate NODE_LOCAL capacity tier roots with the continuation rank
+                    // so root-to-continuation publication uses direct colocated canonical
+                    // tickets instead of a double cross-socket UPI+PCIe round-trip.
+                    for (size_t i = 0; i < domain.ranks.size(); ++i)
+                    {
+                        if (domain.ranks[i] == *continuation_owner_rank)
+                        {
+                            if (i > 0 && domain.participants.size() == domain.ranks.size())
+                            {
+                                std::swap(domain.ranks[0], domain.ranks[i]);
+                                std::swap(domain.participants[0], domain.participants[i]);
+                            }
+                            domain.owner_rank = *continuation_owner_rank;
+                            break;
+                        }
+                    }
+                }
                 // Preserve public compute intent, including Automatic. Physical
                 // ownership is sealed only after inventory binding knows the
                 // exact scope/tier count; explicit modes remain immutable.

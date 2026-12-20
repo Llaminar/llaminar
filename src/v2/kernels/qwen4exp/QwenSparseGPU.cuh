@@ -283,44 +283,37 @@ __device__ __forceinline__ float prepareHead(float value, const float *weight, i
     __syncthreads();
     const float inverse = 1.0f / sqrtf(shared[0] / 128.0f + p.norm_epsilon);
     const float normalized = detail::roundRepresentation((value * inverse) * weight[d], repr);
-    float result = normalized;
+    float partner = 0.0f;
     if (p.rotary_dim == 64)
     {
         // Fast zero-LDS, zero-barrier wave64 partner swap for QFN's rotary_dim == 64.
         const float swapped = __shfl_xor(normalized, 32, 64);
-        if (d < 64)
-        {
-            const int pair = d & 31;
-            float nativeCosine, nativeSine;
-            detail::rotaryFactors(p.rotary_source, p.cosine, p.sine, position, pair, 64, p.rope_theta,
-                nativeCosine, nativeSine, reinterpret_cast<const float *>(&p.inverse_frequencies));
-            const float cosine = detail::roundRepresentation(nativeCosine, repr);
-            const float sine = detail::roundRepresentation(nativeSine, repr);
-            const float partner = d < 32 ? -swapped : swapped;
-            const float first = detail::roundRepresentation(normalized * cosine, repr);
-            const float second = detail::roundRepresentation(partner * sine, repr);
-            result = detail::roundRepresentation(first + second, repr);
-        }
+        partner = d < 32 ? -swapped : swapped;
     }
-    else
+    else if (p.rotary_dim > 0)
     {
         __syncthreads();
         shared[d] = normalized;
         __syncthreads();
         if (d < p.rotary_dim)
         {
-            const int half = p.rotary_dim / 2;
-            const int pair = d % half;
-            float nativeCosine, nativeSine;
-            detail::rotaryFactors(p.rotary_source, p.cosine, p.sine, position, pair, p.rotary_dim, p.rope_theta,
-                nativeCosine, nativeSine, reinterpret_cast<const float *>(&p.inverse_frequencies));
-            const float cosine = detail::roundRepresentation(nativeCosine, repr);
-            const float sine = detail::roundRepresentation(nativeSine, repr);
-            const float partner = d < half ? -shared[d + half] : shared[d - half];
-            const float first = detail::roundRepresentation(normalized * cosine, repr);
-            const float second = detail::roundRepresentation(partner * sine, repr);
-            result = detail::roundRepresentation(first + second, repr);
+            const int half = p.rotary_dim >> 1;
+            partner = d < half ? -shared[d + half] : shared[d - half];
         }
+    }
+    float result = normalized;
+    if (d < p.rotary_dim)
+    {
+        const int half = p.rotary_dim >> 1;
+        const int pair = (p.rotary_dim == 64) ? (d & 31) : (d % half);
+        float nativeCosine, nativeSine;
+        detail::rotaryFactors(p.rotary_source, p.cosine, p.sine, position, pair, p.rotary_dim, p.rope_theta,
+            nativeCosine, nativeSine, reinterpret_cast<const float *>(&p.inverse_frequencies));
+        const float cosine = detail::roundRepresentation(nativeCosine, repr);
+        const float sine = detail::roundRepresentation(nativeSine, repr);
+        const float first = detail::roundRepresentation(normalized * cosine, repr);
+        const float second = detail::roundRepresentation(partner * sine, repr);
+        result = detail::roundRepresentation(first + second, repr);
     }
 #elif defined(__HIPCC__)
     if (d < 64) shared[d] += shared[d + 64];

@@ -102,6 +102,10 @@ public:
         /** Explicit mathematical phase for standalone dense-route execution; sparse execution uses its original authenticated key. */
         std::optional<ExpertHistogramSource> standalone_execution_phase;
         OriginalReturnPublication return_publication=OriginalReturnPublication::EndpointProtocol; ///< CPU canonical rows retain unweighted original-slot identity for the final ordered FMA.
+        /** Pre-fold local shard routes per token before cross-socket gather on prefill fixed-point tickets. */
+        bool prefill_token_prefold_enabled=false;
+        /** Optional setup-allocated NUMA-local pre-fold scratch (contributors without combined_routes). */
+        std::shared_ptr<std::vector<float>> prefold_scratch;
     };
     /**
      * @brief Bind one original prepared fragment and its exact NODE_LOCAL TP domain.
@@ -191,5 +195,7 @@ private:
     StageDumpInfo buildDumpInfoImpl() const override;
     Params params_;
     RootTimingObservation* timing_observation_=nullptr; ///< Borrowed only by the current serialized observation scope.
+    std::vector<int32_t> local_slot_map_; ///< Pre-allocated slot->record map for socket-local prefill pre-fold.
+    std::vector<size_t> prefold_run_starts_; ///< Pre-allocated token run boundaries for socket-local prefill pre-fold.
 };
 } // namespace llaminar2

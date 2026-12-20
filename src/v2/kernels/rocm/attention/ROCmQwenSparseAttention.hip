@@ -5,6 +5,7 @@
  * This boundary rejects default streams and surfaces native launch failures.
  * Dynamic shape/state diagnostics remain device-owned inside captured kernels.
  */
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/qwen4exp/QwenSparseQueryRowWork.h"
 #include "../../qwen4exp/QwenSparseReplay.h"
 #include "ROCmQwenSparseAttention.h"
@@ -12,6 +13,9 @@
 #include "ROCmQwenSparseScreening.cuh"
 #include "ROCmQwenSparseFP16Attention.cuh"
 #include "ROCmQwenSparseQ81Attention.cuh"
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <stdexcept>
 #include <string>
 namespace llaminar2::qwen4exp
@@ -30,6 +34,46 @@ void checkLaunch()
     const auto status = hipGetLastError();
     if (status != hipSuccess)
         throw std::runtime_error(std::string("ROCm Qwen sparse launch: ") + hipGetErrorString(status));
+}
+/**
+ * @brief Cached safe cooperative 1-WG/CU grid width for `screenRefineMergeM1CoopKernel`.
+ * @details Reads immutable physical device facts from `rocmHardwareMetadata()` (never querying
+ *          `hipDeviceGetAttribute` directly at launch time), honors `rocmSafe1WGPerCUPersistentCUs`
+ *          (MI50 60-CU -> 56-CU CWSR guard), and caps at 32 CTAs so all CTAs remain simultaneously
+ *          resident with ample SE headroom on every ROCm GPU.
+ */
+int qsaM1CoopGridSize()
+{
+    const auto &hardware = llaminar2::requireROCmCurrentHardware(
+        hipGetDevice,
+        [](int ordinal) -> const llaminar2::ROCmDeviceHardware & {
+            return llaminar2::rocmHardwareMetadata().at(ordinal);
+        });
+    const int dev = hardware.ordinal;
+    if (dev < 0)
+        return 0;
+    static std::array<std::atomic<int>, 64> cached{};
+    if (dev < static_cast<int>(cached.size()))
+    {
+        const int hit = cached[static_cast<std::size_t>(dev)].load(std::memory_order_acquire);
+        if (hit > 0)
+            return hit;
+    }
+    int max_per_cu = 0;
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &max_per_cu,
+            reinterpret_cast<const void *>(rocm_sparse_detail::screenRefineMergeM1CoopKernel),
+            256, 0) != hipSuccess ||
+        hardware.compute_units <= 0 || max_per_cu <= 0)
+    {
+        return 0;
+    }
+    // Vega20 (gfx906 MI50, 4 SE x 15 CUs) MEC/SPI CWSR 59/60 SE-saturation deadlock guard.
+    const int safe_cus = llaminar2::rocmSafe1WGPerCUPersistentCUs(hardware);
+    const int grid = std::min(32, std::max(1, safe_cus));
+    if (dev < static_cast<int>(cached.size()))
+        cached[static_cast<std::size_t>(dev)].store(grid, std::memory_order_release);
+    return grid;
 }
 
 /**
@@ -648,6 +692,35 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
         return;
     }
     const auto queryWork=qwenSparseIndexerQueryWork(p).repeatEachRow(4);
+    auto resolveDecodeMode = [&](int /*rows*/) noexcept -> QwenSparseDecodeScreenMode {
+        if (p.decode_screen_mode != QwenSparseDecodeScreenMode::Auto)
+            return p.decode_screen_mode;
+        // Track 76 ROCm (gfx906/gfx1100) empirical decode dispatch across 16K/32K/64K x M={1,2,4,8,16}:
+        // FP32 Q x K8 (e_q == 0, 4x64 SGPR-q native v_fma_f32) outperforms 2-Slice Q8 sdot4 on
+        // non-IMMA AMD GPUs across M = 1..16 (14/15 outright wins, up to -47.3 us vs 2Q and 1.96x vs Oracle).
+        return QwenSparseDecodeScreenMode::FP32;
+    };
+    // M=1 resident 2-kernel cooperative indexer (preparePools+QueryQ8 -> screen+refine+merge):
+    // eliminates 3 inter-kernel launches and capacity-strided launch waste while preserving
+    // bit-identical FP32 4+5+4+1 selection (`memcmp == 0` vs unscreened oracle).
+    if (!p.terminal_row_only && p.row_capacity == 1 &&
+        p.pooled_keys_q8 != nullptr && p.query_q8_meta != nullptr &&
+        p.block_capacity >= 2048 &&
+        resolveDecodeMode(1) == QwenSparseDecodeScreenMode::FP32)
+    {
+        const int coop_grid = qsaM1CoopGridSize();
+        if (coop_grid > 0)
+        {
+            if (p.query_demand == QwenSparseQueryDemand::RankingOnly)
+                rocm_sparse_detail::preparePoolsAndQueryQ8M1FusedKernel<true><<<3, 128, 0, stream>>>(p, queryWork);
+            else
+                rocm_sparse_detail::preparePoolsAndQueryQ8M1FusedKernel<false><<<3, 128, 0, stream>>>(p, queryWork);
+            checkLaunch();
+            rocm_sparse_detail::screenRefineMergeM1CoopKernel<<<coop_grid, 256, 0, stream>>>(p);
+            checkLaunch();
+            return;
+        }
+    }
     // Geometry is immutable before capture: grouped decode retains one fused
     // dispatch; prefill retains its independently scheduled original programs.
     // Track 31B terminal-row-only lightcone always retains full preparePools while
@@ -674,14 +747,6 @@ void rocmQwenSparseIndexer(const QwenSparseIndexer &p, hipStream_t stream)
     if (p.pooled_keys_q8 != nullptr && p.query_q8_meta != nullptr && p.block_capacity > QwenSparseBlocks)
     {
         const int select_rows = p.terminal_row_only ? 1 : p.row_capacity;
-        auto resolveDecodeMode = [&](int /*rows*/) noexcept -> QwenSparseDecodeScreenMode {
-            if (p.decode_screen_mode != QwenSparseDecodeScreenMode::Auto)
-                return p.decode_screen_mode;
-            // Track 76 ROCm (gfx906/gfx1100) empirical decode dispatch across 16K/32K/64K x M={1,2,4,8,16}:
-            // FP32 Q x K8 (e_q == 0, 4x64 SGPR-q native v_fma_f32) outperforms 2-Slice Q8 sdot4 on
-            // non-IMMA AMD GPUs across M = 1..16 (14/15 outright wins, up to -47.3 us vs 2Q and 1.96x vs Oracle).
-            return QwenSparseDecodeScreenMode::FP32;
-        };
         auto launchDecodeScreen = [&]<bool ClearMultiHist>(QwenSparseDecodeScreenMode mode) -> bool {
             switch (mode)
             {

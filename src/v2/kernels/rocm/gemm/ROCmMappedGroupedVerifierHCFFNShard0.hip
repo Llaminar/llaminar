@@ -67,7 +67,8 @@ namespace llaminar2::rocm
     PreparedMappedGroupedVerifierHCFFN prepareMappedGroupedVerifierHCFFN(
         DeviceId device,
         MappedGroupedVerifierHCFFNArgs &args,
-        std::uint64_t generation)
+        std::uint64_t generation,
+        bool dispatch_batch_is_stage0)
     {
         if (!device.is_rocm() || !generation || isGraphCaptureActive())
             throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN requires cold preparation on its exact ROCm device");
@@ -137,6 +138,82 @@ namespace llaminar2::rocm
         }
 
         const auto &hardware = rocmHardwareMetadata().at(device.ordinal);
+
+        // Fast-path 1024-thread L1I-resident M=1 TP=4 (Fr=Fs=160, Q8_0) mapped megakernel on MI50
+        // (56 CTAs = 16 waves/CU, strictly within Vega20's 56-CU CWSR limit, 0B spills, 0-ULP!).
+        {
+            std::uint8_t kg = 0u, kd = 0u, ks = 0u;
+            bool kexp = false;
+            const bool fast_key_ok =
+                fast_full_hc_ffn::decodeFastKey(args.execution, kg, kd, ks, kexp) && !kexp;
+            const bool is_q8_triple = fast_key_ok && kg == 19u && kd == 19u && ks == 19u;
+            const bool is_q6k_gu_q8_triple = fast_key_ok && kg == 8u && kd == 19u && ks == 19u;
+            const bool inj_ok =
+                (hc.injection.encoding == grouped_verifier::WeightEncoding::Absent) ||
+                (hc.injection.encoding == grouped_verifier::WeightEncoding::NativeQuantised &&
+                 hc.injection.quantised.codebook_id == 19u &&
+                 hc.injection.n == 4 && hc.injection.k == 10240 &&
+                 hc.injection.k_partitions == 16) ||
+                (hc.injection.encoding == grouped_verifier::WeightEncoding::FP32 &&
+                 hc.injection.n == 4 && hc.injection.k == 10240);
+            const bool router_ok =
+                (args.router_weight_type == MappedGroupedRouterWeightType::FP16 ||
+                 args.router_weight_type == MappedGroupedRouterWeightType::FP32);
+            if (rocmHardwareArchMajor(hardware) == 9 && hardware.native_wave_width == 64 && hardware.compute_units == 60 &&
+                args.row_capacity >= 1 && args.row_capacity <= 8 && args.intermediate_shard_runtime &&
+                hc.hidden == 2560 && hc.low_rank == 320 && hc_is_q8 &&
+                hc.hc_down.k_partitions == 16 && hc.hc_up.k_partitions == 1 && inj_ok &&
+                args.experts == 512 && args.top_k == 10 &&
+                args.routed_columns == 160 && args.shared_columns == 160 &&
+                (is_q8_triple || is_q6k_gu_q8_triple) && router_ok &&
+                args.routed_gate_policy.maximum == 16u && args.shared_gate_policy.maximum == 16u &&
+                (args.routed_down_policy.maximum == 1u || args.routed_down_policy.maximum >= 5u) &&
+                (args.shared_down_policy.maximum == 1u || args.shared_down_policy.maximum >= 5u))
+            {
+                const bool r_fp16 = (args.router_weight_type == MappedGroupedRouterWeightType::FP16);
+                const void *fn1024 = is_q8_triple
+                                         ? ((args.row_capacity == 1)
+                                                ? fastMappedGroupedVerifierHCFFNM1TP4Q8Function(r_fp16)
+                                                : fastMappedGroupedVerifierHCFFNCompact8TP4Q8Function(r_fp16))
+                                         : fastMappedGroupedVerifierHCFFNCompact8TP4Q6KFunction(r_fp16);
+                if (fn1024)
+                {
+                    if (hipSetDevice(device.ordinal) != hipSuccess)
+                        throw std::runtime_error("ROCm mapped M1-1024 HC/FFN hipSetDevice failed");
+                    hipFuncAttributes attr{};
+                    if (hipFuncGetAttributes(&attr, fn1024) != hipSuccess || attr.localSizeBytes != 0u)
+                        throw std::logic_error("ROCm mapped M1-1024 HC/FFN requires zero-spill resident kernel");
+                    int max_active = 0;
+                    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&max_active, fn1024, 1024, 0) != hipSuccess ||
+                        max_active < 1)
+                        throw std::logic_error("ROCm mapped M1-1024 HC/FFN occupancy < 1 CTA/CU");
+                    NativeEmbeddingIQTables iq_tables{};
+                    (void)rocmNativeEmbeddingIQTableView(device.ordinal, &iq_tables);
+                    args.iq_tables = iq_tables;
+                    args.dynamic_lds_bytes = 0u;
+
+                    PreparedMappedGroupedVerifierHCFFN out{};
+                    out.device = device;
+                    out.generation = generation;
+                    out.kernel_fn = fn1024;
+                    out.grid = 56u; // 4 SE x 14 CUs = Vega20 CWSR-safe 1 WG/CU persistent grid
+                    out.block_threads = 1024u;
+                    out.dynamic_bytes = 0u;
+                    out.handles_inline_dispatch_batch = !dispatch_batch_is_stage0;
+                    if (dispatch_batch_is_stage0)
+                    {
+                        // Stage 0 runs standalone DispatchPackBatch for full cold identity/digest
+                        // admission; stages 1..N-1 run 100% inline inside M1-1024 with 0B spills!
+                        args.dispatch_batch_lanes = nullptr;
+                        args.dispatch_batch_lane_count = 0u;
+                    }
+                    out.iq_tables = iq_tables;
+                    out.is_compat = false;
+                    return out;
+                }
+            }
+        }
+
         constexpr std::size_t static_lds_cap = sizeof(fast_full_hc_ffn::FastMappedGroupedVerifierShared);
         if (hardware.compute_units <= 0 || hardware.lds_per_block <= static_lds_cap)
             throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN exceeds device LDS capacity");
@@ -148,9 +225,13 @@ namespace llaminar2::rocm
         // HC prefix needs up to 512 * 10 * 4 = 20,480 B (and 256 + H floats for BranchRMSNorm).
         const std::size_t hc_lds_bytes = std::max<std::size_t>(20480u, ((256u + H) * sizeof(float) + 15u) & ~std::size_t(15u));
         const std::size_t h2_bytes = ((H * 2u) + 15u) & ~std::size_t(15u);
+        const std::size_t fp32_router_bytes =
+            (args.router_weight_type == MappedGroupedRouterWeightType::FP32)
+                ? (((H * sizeof(float) + 4u * 72u * sizeof(float4)) + 15u) & ~std::size_t(15u))
+                : 0u;
         const std::size_t hidden_q8_bytes = (H / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48) + 2048u;
         const std::size_t down_q8_bytes = (std::max(F, S) / 32u) * sizeof(fast_full_hc_ffn::FastQ8Block48);
-        const std::size_t dynamic_bytes = std::max({hc_lds_bytes, h2_bytes, hidden_q8_bytes, down_q8_bytes});
+        const std::size_t dynamic_bytes = std::max({hc_lds_bytes, h2_bytes, fp32_router_bytes, hidden_q8_bytes, down_q8_bytes});
         if (!dynamic_bytes || dynamic_bytes > max_dynamic || (dynamic_bytes & 15u))
             throw std::invalid_argument("ROCm mapped grouped verifier HC/FFN dynamic LDS exceeds device capacity");
         args.dynamic_lds_bytes = static_cast<std::uint32_t>(dynamic_bytes);
@@ -178,6 +259,7 @@ namespace llaminar2::rocm
         out.generation = generation;
         out.kernel_fn = kernel_fn;
         out.grid = grid;
+        out.block_threads = 256u;
         out.dynamic_bytes = static_cast<unsigned>(dynamic_bytes);
         out.resources = adm.resources();
         out.iq_tables = iq_tables;
@@ -202,7 +284,7 @@ namespace llaminar2::rocm
         copy.dynamic_lds_bytes = program.dynamic_bytes;
         void *argv[]{&copy};
         const hipError_t status = hipLaunchKernel(
-            program.kernel_fn, dim3(program.grid), dim3(256u),
+            program.kernel_fn, dim3(program.grid), dim3(program.block_threads),
             argv, program.dynamic_bytes, hip_stream);
         if (status != hipSuccess)
         {

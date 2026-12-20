@@ -30,6 +30,10 @@
 namespace llaminar2
 {
     struct DeviceMoELayerRuntime;
+    namespace rocm::mapped_overlay_return_fold_gate
+    {
+        struct MappedOverlayDispatchBatchLane;
+    }
 }
 
 namespace llaminar2::rocm::retained_prefill_hc_ffn
@@ -142,6 +146,18 @@ namespace llaminar2::rocm::retained_prefill_hc_ffn
         bool route_partials_unweighted = false;
         bool mapped_intermediate_shard_runtime = false;
         rocm::mapped_overlay_device::MappedTicketPublishDeviceArgs mapped_ticket_publish{};
+        /// Non-null when inline mapped ticket publication may send 0-ULP ExactQ8 wire (`[qs | scales]`)
+        /// straight from already-quantized scratch (points to mapped header `hidden_wire_encoding`).
+        std::uint32_t *mapped_ticket_wire_encoding_dst = nullptr;
+        /// Optional device-resident flag released to 1 once Phase 4b Top-K routes + hidden
+        /// are published, waking a co-resident `DispatchPackBatch` on reserved CUs so CPU/remote
+        /// MoE overlaps 100% with GPU Shared Down + Routed MoE strictly within the 56-CU ceiling.
+        std::uint32_t *routes_ready_flag = nullptr;
+        /// Optional zero-node inline early FP32 dispatch-pack batch lanes (wakes CPU:1/remote
+        /// peers right after Top-K inside the full 56-CU grid with zero CUs stolen and zero
+        /// trailing DispatchPackBatch HIP graph node).
+        const rocm::mapped_overlay_return_fold_gate::MappedOverlayDispatchBatchLane *dispatch_batch_lanes = nullptr;
+        std::uint32_t dispatch_batch_lane_count = 0u;
     };
 
     /** @brief Compiled kernel shard selected for one ROCm prefill HC+FFN layer. */

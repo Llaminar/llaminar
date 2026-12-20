@@ -2211,7 +2211,7 @@ namespace llaminar2
             moe_device_routed_decode = true;
             topk_smallk_partial_blocks = 0;
             repack_slots = 3;
-            repack_budget_mb = 512;
+            repack_budget_mb = 64;
             repack_streams = 3;
 
             const char *trace_coh_env = std::getenv("LLAMINAR_ROCM_TRACE_COHERENCE");

@@ -3034,15 +3034,18 @@ namespace llaminar2
             LOG_ERROR("[RankOrchestrator] Hosted transaction-bundle submission failed after distributed submission began");
             std::terminate();
         }
-        PerfStatsCollector::addCounter(
-            "mtp",
-            "rank_hosted_transaction_bundle_submissions",
-            1.0,
-            "decode",
-            "rank",
-            {{"participants", std::to_string(participants.size())},
-             {"worker_fanouts", "1"},
-             {"fragment_barriers", "0"}});
+        if (PerfStatsCollector::isDomainEnabled("mtp"))
+        {
+            PerfStatsCollector::addCounter(
+                "mtp",
+                "rank_hosted_transaction_bundle_submissions",
+                1.0,
+                "decode",
+                "rank",
+                {{"participants", std::to_string(participants.size())},
+                 {"worker_fanouts", "1"},
+                 {"fragment_barriers", "0"}});
+        }
         return true;
     }
 

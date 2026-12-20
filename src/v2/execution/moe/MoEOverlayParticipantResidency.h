@@ -620,6 +620,19 @@ namespace llaminar2
             uint64_t epoch) const noexcept;
 
         /**
+         * @brief Acquire the highest-epoch currently published immutable bank.
+         *
+         * Uses the same lock-free hazard protocol as acquire(epoch) so cold
+         * post-migration graph construction (e.g. device-generation decode or
+         * lazy prefill buckets built after initial_epoch has retired) can read
+         * the live fragment family's metadata without resurrecting a retired
+         * epoch.
+         *
+         * @return Reader lease for the latest published bank, or empty if none.
+         */
+        [[nodiscard]] MoEOverlayParticipantBankLease acquireLatest() const noexcept;
+
+        /**
          * @brief Remove an unpublished candidate during asynchronous abort.
          * @return Whether the named bank existed and was removed.
          *
@@ -796,6 +809,13 @@ namespace llaminar2
              */
             MoEOverlayParticipantBankLease acquireInitialConstruction() const noexcept
             { return endpoint_ ? endpoint_->acquire(initial_epoch_) : MoEOverlayParticipantBankLease{}; }
+            /**
+             * @brief Borrow a live installed bank of the exact original fragment family
+             *        for post-migration graph construction after initial_epoch has retired.
+             * @return Reader lease verified against participant, layer, and family identity,
+             *         or empty if absent/foreign.
+             */
+            MoEOverlayParticipantBankLease acquireLiveConstruction() const noexcept;
             /**
              * @brief Borrow one exact installed epoch without allocating or changing this cold source.
              * @param epoch Packet placement epoch, never an inferred current value.

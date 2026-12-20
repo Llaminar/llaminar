@@ -340,16 +340,23 @@ namespace llaminar2::cpu::moe
         };
         // The optional sink already names every required original route once
         // in order. Schedule that live list directly instead of rediscovering
-        // each route by binary search in every column tile. Retain the original
-        // column partition so the called addition's arithmetic boundaries do
-        // not change. Unweighted callers retain their existing row/task grid.
-        const size_t task_count=args.preweighted_output?
-            args.preweighted_output->original_slots.size()*static_cast<size_t>(plan.column_tiles_per_row):
-            plan.parallel_tasks;
+        // each route by binary search in every column tile, and size the
+        // CallerThread vs OpenMP threshold to the actual live route count
+        // (never capacity rows*top_k, which falsely forked 28 cores for M=3..7
+        // MTP verifier transactions with only ~12..25 live CPU routes).
+        const bool live_preweighted_caller_thread =
+            args.preweighted_output.has_value() &&
+            !omp_in_parallel() &&
+            (args.preweighted_output->original_slots.size() * columns <= kCallerThreadFMAThreshold * 2u);
+        const int eff_column_tile = live_preweighted_caller_thread ? args.columns : plan.column_tile;
+        const int eff_tiles_per_row = live_preweighted_caller_thread ? 1 : plan.column_tiles_per_row;
+        const size_t task_count = args.preweighted_output
+            ? args.preweighted_output->original_slots.size() * static_cast<size_t>(eff_tiles_per_row)
+            : plan.parallel_tasks;
         const auto combine = [&](size_t task) {
-            const auto row=task/static_cast<size_t>(plan.column_tiles_per_row);
-            const auto first=static_cast<int>(task%static_cast<size_t>(plan.column_tiles_per_row))*plan.column_tile;
-            const auto count=std::min(plan.column_tile,args.columns-first);
+            const auto row = task / static_cast<size_t>(eff_tiles_per_row);
+            const auto first = static_cast<int>(task % static_cast<size_t>(eff_tiles_per_row)) * eff_column_tile;
+            const auto count = std::min(eff_column_tile, args.columns - first);
             const auto first_slot=args.preweighted_output?
                 static_cast<size_t>(args.preweighted_output->original_slots[row]):row*top_k;
             const auto route_count=args.preweighted_output?size_t{1}:top_k;
@@ -573,7 +580,7 @@ namespace llaminar2::cpu::moe
                 }
             }
         };
-        if (plan.executor==CanonicalRouteFoldExecutor::CallerThread) {
+        if (live_preweighted_caller_thread || plan.executor==CanonicalRouteFoldExecutor::CallerThread) {
             for (size_t task=0;task<task_count;++task) combine(task);
         } else {
             auto work=[&]() {
@@ -584,7 +591,9 @@ namespace llaminar2::cpu::moe
             OMP_WORKSHARE_REGION(work);
         }
 #if defined(__AVX512F__)
-        if (args.preweighted_output)
+        if (args.preweighted_output &&
+            ((args.preweighted_output->store_locality == PreweightedStoreLocality::CrossSocketStreaming) ||
+             (!args.preweighted_output->skip_combined_store && population == 2u)))
             _mm_sfence();
 #endif
         return true;

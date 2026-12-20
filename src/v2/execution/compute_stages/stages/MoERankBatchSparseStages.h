@@ -208,7 +208,8 @@ namespace llaminar2
             int logical_seq_len,
             size_t participant_index,
             uint64_t residency_epoch,
-            bool original_joint_cohort);
+            bool original_joint_cohort,
+            bool hidden_exact_q8 = false);
 
         Params params_;
         std::vector<MoEOverlaySparseRows> outbound_rows_;

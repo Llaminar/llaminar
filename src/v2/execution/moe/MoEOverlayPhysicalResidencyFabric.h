@@ -152,6 +152,13 @@ namespace llaminar2
         const ModelLoader &loader, int num_layers, int num_experts,
         int first_model_layer = 0);
 
+    /**
+     * @brief Return whether every routed expert projection in the layer interval uses NativeQuantised weights.
+     */
+    [[nodiscard]] bool allRoutedExpertsNativeQuantisedFromLoader(
+        const ModelLoader &loader, int num_layers, int num_experts,
+        int first_model_layer = 0) noexcept;
+
     /** @brief Process-local evidence for the materialized residency fabric. */
     struct MoEOverlayPhysicalResidencyFabricStats
     {

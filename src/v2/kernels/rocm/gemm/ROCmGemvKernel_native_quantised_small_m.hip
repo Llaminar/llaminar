@@ -3,6 +3,7 @@
  * @brief ROCm NativeQuantised small-M and batched grouped verifier GEMV kernels.
  */
 #include "ROCmNativeQuantisedMoEDeviceHelpers.hip.inc"
+#include "kernels/rocm/gemm/ROCmQuantisedGemmWorkspaceContract.h"
 #include "utils/DebugEnv.h"
 
 LLAMINAR_DEFINE_ROCM_IQ_GRID_INIT(small_m)
@@ -2657,7 +2658,9 @@ bool rocmLaunch_native_quantised_small_m_fp32(
 
     constexpr int NUM_CUS = 60;
     constexpr int MIN_BLOCKS_PER_WAVE = 1;
-    constexpr int KB_CAP = NATIVE_QUANTISED_SMALL_M_GRAPH_SAFE_KB_CAP;
+    const int KB_CAP = std::min(
+        NATIVE_QUANTISED_SMALL_M_GRAPH_SAFE_KB_CAP,
+        llaminar2::rocm::quantized_gemm_workspace::scatterKBlockCapacityFor(N, K));
     constexpr int TN = 64;
     constexpr int CPT = 1;
     constexpr int THREADS = TN / CPT;

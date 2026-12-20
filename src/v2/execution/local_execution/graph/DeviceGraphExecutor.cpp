@@ -3588,6 +3588,23 @@ namespace llaminar2
             transfer_scope.emplace(node.name);
 
         // =====================================================================
+        // Fast Host-Service Path for Retained-Parent Concurrent Ticket Service
+        // =====================================================================
+        // ConcurrentTicketService stages (e.g. MoEExpertDispatchStage,
+        // MoESparseDispatchStage, MoELocalExpertStage, MoECPUExpertShardRouteStage)
+        // synchronize with the live GPU parent graph strictly via mapped system
+        // memory signals and own no GPU kernels or arena-coherence edges.
+        if (!policy.coherence && !policy.weight_coherence && !policy.mark_dirty &&
+            !policy.validation && !policy.stage_dump && !policy.snapshot_callback &&
+            !policy.timeline && !policy.pointer_validation &&
+            !(policy.profiling && config_.enable_profiling) &&
+            node.stage->manualGraphBoundaryScheduling() ==
+                ManualGraphBoundaryScheduling::ConcurrentTicketService)
+        {
+            return node.stage->execute(ctx);
+        }
+
+        // =====================================================================
         // Collective Stage Intercept
         // =====================================================================
         if (policy.collective_intercept && is_collective)
@@ -3778,6 +3795,16 @@ namespace llaminar2
         DeviceId target_device = node.device.is_valid() ? node.device : node.stage->device();
         const bool force_contract_coherence =
             use_contract && fastPolicyRequiresContractCoherence(policy, arena_, contract, target_device);
+
+        // Fast host-service replay path for retained-parent concurrent ticket service stages
+        // with no arena contract, no diagnostics, and no weight/coherence work.
+        if (!policy.coherence && !policy.weight_coherence && !policy.mark_dirty &&
+            !policy.validation && !policy.stage_dump && !policy.snapshot_callback &&
+            !policy.timeline && !policy.pointer_validation && !profiling &&
+            !use_contract && !force_contract_coherence && !target_device.is_gpu())
+        {
+            return node.stage->execute(ctx);
+        }
 
         // Bind GPU stream early so coherence operations (H2D/D2H) run on
         // the same stream as the stage's compute kernels. Debug paths that

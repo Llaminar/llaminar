@@ -545,6 +545,7 @@ TEST(CPUShardRouteCollective, FusedTicketRejectsUnarmedLeaseBeforePayloadWrites)
     MoEOverlayCanonicalRouteReturnTicketStorage::Publication unarmed;
     EXPECT_FALSE(unarmed.authorizes(ticket,1));
     EXPECT_FALSE(combineAndPublishMoEOverlayCanonicalShardRouteRows(ticket,unarmed,input,a.args()));
+    EXPECT_FALSE(combineAndPublishMoEOverlayPrefoldedShardTokenRows(ticket,unarmed,input,{},{},{}));
     EXPECT_TRUE(std::all_of(a.combined.begin(),a.combined.end(),[](float x){return x==-991;}));
 }
 

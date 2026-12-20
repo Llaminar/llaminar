@@ -5,6 +5,7 @@
  * The common conformance fixture exercises production launch entrypoints; the
  * explicit backend mappings preserve native stream and graph types.
  */
+#include "backends/rocm/ROCmHardwareMetadata.h"
 #include "kernels/rocm/attention/ROCmQwenSparseAttention.h"
 extern "C" bool hipOps_rope_populate_inv_freq(float *,int,float,int,void *);
 extern "C" bool hipOps_rope_fp32_decode(float *,float *,const float *,int,int,int,int,int,int,void *);

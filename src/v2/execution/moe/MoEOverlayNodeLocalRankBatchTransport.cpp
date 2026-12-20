@@ -1340,7 +1340,10 @@ namespace llaminar2
                     ? (config.enable_gpu_decode_fixed_point_return
                            ? MoEOverlayActivationPrefillWirePolicy::ExactQ8AndFixedPointAllRoles
                            : MoEOverlayActivationPrefillWirePolicy::ExactQ8DecodeDispatch)
-                    : MoEOverlayActivationPrefillWirePolicy::FP32Canonical;
+                    : ((config.enable_cpu_prefill_exact_q8_wire &&
+                        (config.d_model % 32) == 0)
+                           ? MoEOverlayActivationPrefillWirePolicy::ExactQ8DispatchAllRoles
+                           : MoEOverlayActivationPrefillWirePolicy::FP32Canonical);
             if (prefill_wire_policy != MoEOverlayActivationPrefillWirePolicy::FP32Canonical)
                 nonce = fnv1a(nonce, &prefill_wire_policy, sizeof(prefill_wire_policy));
             return {

@@ -329,7 +329,7 @@ json authenticateQFN(const accuracy::QFNObserverRequest &request, IOrchestration
             requireQFN(cpu, "QFN observer single-GPU arm requires its original CPU expert capacity domain");
         }
         if (surface == accuracy::QFNObservationSurface::HomogeneousLocalTP)
-            surface=accuracy::qfnPreparedLocalTPSurface(runner.executionPlan(),*owner->prepared_routed_weight_plan);
+            surface=accuracy::qfnPreparedLocalTPSurface(runner.executionPlan(),*owner->prepared_routed_weight_plan,surface_config);
     }
     std::vector<std::filesystem::path> artifacts(paths.begin(),paths.end());
     const auto source_identity=sha256FileSetIdentityHex(artifacts);

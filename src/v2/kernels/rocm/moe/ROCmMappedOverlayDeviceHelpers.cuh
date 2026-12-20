@@ -35,6 +35,23 @@ namespace llaminar2::rocm::mapped_overlay_device
         int bucket_rows = 0;
         int top_k = 0;
         int d_model = 0;
+        /// Non-zero int32 offset from `logical_row_count_dst` to mapped header `hidden_wire_encoding`
+        /// when inline mapped ticket publication may emit 0-ULP ExactQ8 wire (`[qs | scales]`,
+        /// `2,880 B/row` at H=2560). Packed into the existing 4-byte tail padding of this struct
+        /// so `sizeof(MappedTicketPublishDeviceArgs)` stays 104 B (0 extra SGPRs in general shards).
+        std::int32_t hidden_wire_encoding_int32_offset = 0;
+
+#if defined(__HIPCC__)
+        __host__ __device__ __forceinline__
+#else
+        inline
+#endif
+        std::uint32_t *hiddenWireEncodingDst() const noexcept
+        {
+            return (hidden_wire_encoding_int32_offset != 0 && logical_row_count_dst != nullptr)
+                       ? reinterpret_cast<std::uint32_t *>(logical_row_count_dst + hidden_wire_encoding_int32_offset)
+                       : nullptr;
+        }
 
 #if defined(__HIPCC__)
         __host__ __device__ __forceinline__
@@ -124,14 +141,26 @@ namespace llaminar2::rocm::mapped_overlay_device
      * @p sync_before_release, then issues one system fence + atomic release store on
      * `publication_signal_dst = 1` from CTA 0 Thread 0 to wake CPU experts immediately.
      */
-    template <typename GridSyncFn>
+    template <bool EnableExactQ8 = false, bool EnableCtaSlice = false, typename GridSyncFn, typename ScaleSrcT = float>
     __device__ __forceinline__ void cooperativePublishMappedDispatchTicket(
         const MappedTicketPublishDeviceArgs &args,
         int live_rows,
-        GridSyncFn &&sync_before_release) noexcept
+        GridSyncFn &&sync_before_release,
+        const std::int8_t *hidden_q8_src = nullptr,
+        const ScaleSrcT *hidden_scales_src = nullptr,
+        std::uint32_t *hidden_wire_encoding_dst = nullptr,
+        const std::uint8_t *local_compute_mask = nullptr,
+        std::uint32_t cta_offset = 0u,
+        std::uint32_t cta_count = 0u) noexcept
     {
         if (!args.valid())
             return;
+
+        const std::uint32_t eff_ctas = (EnableCtaSlice && cta_count > 0u) ? cta_count : gridDim.x;
+        const bool participates =
+            !EnableCtaSlice || ((blockIdx.x >= cta_offset) && (blockIdx.x < cta_offset + eff_ctas));
+        const std::uint32_t local_bid =
+            EnableCtaSlice ? (participates ? (blockIdx.x - cta_offset) : 0u) : blockIdx.x;
 
         const int clamped_rows =
             live_rows < 0 ? 0 : (live_rows > args.bucket_rows ? args.bucket_rows : live_rows);
@@ -139,14 +168,28 @@ namespace llaminar2::rocm::mapped_overlay_device
             static_cast<std::size_t>(clamped_rows) * static_cast<std::size_t>(args.top_k);
         const std::size_t hidden_elems =
             static_cast<std::size_t>(clamped_rows) * static_cast<std::size_t>(args.d_model);
+        std::uint32_t *const enc_dst =
+            hidden_wire_encoding_dst ? hidden_wire_encoding_dst : args.hiddenWireEncodingDst();
+        bool use_exact_q8 = false;
+        if constexpr (EnableExactQ8)
+        {
+            use_exact_q8 =
+                enc_dst != nullptr &&
+                hidden_q8_src != nullptr &&
+                hidden_scales_src != nullptr &&
+                clamped_rows >= 1 &&
+                ((args.d_model & 31) == 0);
+        }
 
         const std::size_t global_tid =
-            static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+            static_cast<std::size_t>(local_bid) * static_cast<std::size_t>(blockDim.x) +
             static_cast<std::size_t>(threadIdx.x);
         const std::size_t global_stride =
-            static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
+            static_cast<std::size_t>(eff_ctas) * static_cast<std::size_t>(blockDim.x);
 
-        if (blockIdx.x == 0u && threadIdx.x == 0u)
+        if (participates)
+        {
+        if (local_bid == 0u && threadIdx.x == 0u)
         {
             if (args.logical_row_count_dst)
             {
@@ -159,6 +202,17 @@ namespace llaminar2::rocm::mapped_overlay_device
             {
                 *args.residency_epoch_dst = *args.residency_epoch_src;
             }
+            if constexpr (EnableExactQ8)
+            {
+                if (enc_dst)
+                {
+                    *enc_dst = use_exact_q8 ? 1u : 0u;
+                }
+            }
+            else if (std::uint32_t *const fallback_enc_dst = args.hiddenWireEncodingDst())
+            {
+                *fallback_enc_dst = 0u;
+            }
         }
 
         for (std::size_t i = global_tid; i < route_elems; i += global_stride)
@@ -167,23 +221,83 @@ namespace llaminar2::rocm::mapped_overlay_device
             args.routing_weights_dst[i] = args.routing_weights_src[i];
         }
 
-        const bool vec4_ok =
-            ((args.d_model & 3) == 0) &&
-            (((reinterpret_cast<std::uintptr_t>(args.hidden_rows_src) |
-               reinterpret_cast<std::uintptr_t>(args.hidden_rows_dst)) & 15u) == 0u);
-        if (vec4_ok)
+        bool copied_q8 = false;
+        if constexpr (EnableExactQ8)
         {
-            const std::size_t vecs = hidden_elems >> 2u;
-            const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(args.hidden_rows_src);
-            auto *__restrict__ dst4 = reinterpret_cast<float4 *>(args.hidden_rows_dst);
-            for (std::size_t v = global_tid; v < vecs; v += global_stride)
-                dst4[v] = src4[v];
+            if (use_exact_q8)
+            {
+                // Zero-ALU 0-ULP ExactQ8 wire copy straight from already-quantized scratch
+                // (`[int8_t qs[d_model] | float scales[d_model/32]]`, 2,880 B/row vs 10,240 B/row at H=2560).
+                // When route_participant_ids is supplied, skip GPU-only rows (all route participants >= 0)
+                // since external CPU participants never read rows with zero external routes.
+                const std::uint32_t width = static_cast<std::uint32_t>(args.d_model);
+                const std::uint32_t qs_u4 = width >> 4u;
+                const std::uint32_t num_scales = width >> 5u;
+                const std::uint32_t urows = static_cast<std::uint32_t>(clamped_rows);
+#pragma unroll 1
+                for (std::uint32_t r = local_bid; r < urows; r += eff_ctas)
+                {
+                    if (local_compute_mask != nullptr)
+                    {
+                        int has_ext = 0;
+                        if (threadIdx.x < static_cast<std::uint32_t>(args.top_k))
+                        {
+                            const std::size_t slot =
+                                static_cast<std::size_t>(r) * static_cast<std::size_t>(args.top_k) + threadIdx.x;
+                            const float rw = args.routing_weights_src[slot];
+                            if (rw != 0.0f)
+                            {
+                                const int eid = static_cast<int>(args.routing_indices_src[slot]);
+                                has_ext = (local_compute_mask[eid] == 0u) ? 1 : 0;
+                            }
+                        }
+                        if (!__syncthreads_or(has_ext))
+                            continue;
+                    }
+                    auto *__restrict__ dst_row_bytes = reinterpret_cast<std::uint8_t *>(
+                        args.hidden_rows_dst + static_cast<std::size_t>(r) * width);
+                    const auto *__restrict__ src_qs4 = reinterpret_cast<const uint4 *>(
+                        hidden_q8_src + static_cast<std::size_t>(r) * width);
+                    auto *__restrict__ dst_qs4 = reinterpret_cast<uint4 *>(dst_row_bytes);
+#pragma unroll 1
+                    for (std::uint32_t v = threadIdx.x; v < qs_u4; v += blockDim.x)
+                        dst_qs4[v] = src_qs4[v];
+                    const ScaleSrcT *__restrict__ src_sc =
+                        hidden_scales_src + static_cast<std::size_t>(r) * num_scales;
+                    auto *__restrict__ dst_sc = reinterpret_cast<float *>(dst_row_bytes + width);
+#pragma unroll 1
+                    for (std::uint32_t s = threadIdx.x; s < num_scales; s += blockDim.x)
+                    {
+                        if constexpr (sizeof(ScaleSrcT) == sizeof(float2))
+                            dst_sc[s] = src_sc[s].x;
+                        else
+                            dst_sc[s] = src_sc[s];
+                    }
+                }
+                copied_q8 = true;
+            }
         }
-        else
+        if (!copied_q8)
         {
-            for (std::size_t i = global_tid; i < hidden_elems; i += global_stride)
-                args.hidden_rows_dst[i] = args.hidden_rows_src[i];
+            const bool vec4_ok =
+                ((args.d_model & 3) == 0) &&
+                (((reinterpret_cast<std::uintptr_t>(args.hidden_rows_src) |
+                   reinterpret_cast<std::uintptr_t>(args.hidden_rows_dst)) & 15u) == 0u);
+            if (vec4_ok)
+            {
+                const std::size_t vecs = hidden_elems >> 2u;
+                const auto *__restrict__ src4 = reinterpret_cast<const float4 *>(args.hidden_rows_src);
+                auto *__restrict__ dst4 = reinterpret_cast<float4 *>(args.hidden_rows_dst);
+                for (std::size_t v = global_tid; v < vecs; v += global_stride)
+                    dst4[v] = src4[v];
+            }
+            else
+            {
+                for (std::size_t i = global_tid; i < hidden_elems; i += global_stride)
+                    args.hidden_rows_dst[i] = args.hidden_rows_src[i];
+            }
         }
+        } // end if (participates)
 
         // Ensure every CTA's mapped payload writes reach system scope before release.
         __threadfence_system();

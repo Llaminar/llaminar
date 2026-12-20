@@ -392,7 +392,8 @@ namespace llaminar2
         int logical_seq_len,
         size_t participant_index,
         uint64_t residency_epoch,
-        bool original_joint_cohort)
+        bool original_joint_cohort,
+        bool hidden_exact_q8)
     {
         if (participant_index >= outbound_rows_.size() || !hidden ||
             logical_seq_len <= 0)
@@ -491,15 +492,45 @@ namespace llaminar2
 
         // Metadata fixes disjoint destinations first; join all row copies before
         // publishing live counts and sending this participant's immutable packet.
-        forEachMoEOverlayHostRow(compact_row,
-            static_cast<size_t>(params_.d_model) * sizeof(float), [&](size_t row) {
-            std::memcpy(
-                outbound.hidden_rows_fp32 +
-                    row * static_cast<size_t>(params_.d_model),
-                hidden + static_cast<size_t>(outbound.row_ids_host[row]) *
-                             static_cast<size_t>(params_.d_model),
-                static_cast<size_t>(params_.d_model) * sizeof(float));
-        });
+        if (hidden_exact_q8)
+        {
+            if ((params_.d_model % 32) != 0)
+            {
+                LOG_ERROR("[MoERankBatchDispatchStage] ExactQ8 dispatch ticket requires d_model divisible by 32");
+                return false;
+            }
+            const int blocks = params_.d_model / 32;
+            forEachMoEOverlayHostRow(compact_row,
+                static_cast<size_t>(params_.d_model) * sizeof(float), [&](size_t row) {
+                const auto *src_bytes = reinterpret_cast<const std::uint8_t *>(
+                    hidden + static_cast<size_t>(outbound.row_ids_host[row]) *
+                                 static_cast<size_t>(params_.d_model));
+                const auto *src_qs = reinterpret_cast<const std::int8_t *>(src_bytes);
+                const auto *src_scales = reinterpret_cast<const float *>(src_bytes + params_.d_model);
+                float *dst_row =
+                    outbound.hidden_rows_fp32 + row * static_cast<size_t>(params_.d_model);
+                for (int b = 0; b < blocks; ++b)
+                {
+                    const float sc = src_scales[b];
+                    const std::int8_t *bq = src_qs + b * 32;
+                    float *bd = dst_row + b * 32;
+                    for (int i = 0; i < 32; ++i)
+                        bd[i] = static_cast<float>(bq[i]) * sc;
+                }
+            });
+        }
+        else
+        {
+            forEachMoEOverlayHostRow(compact_row,
+                static_cast<size_t>(params_.d_model) * sizeof(float), [&](size_t row) {
+                std::memcpy(
+                    outbound.hidden_rows_fp32 +
+                        row * static_cast<size_t>(params_.d_model),
+                    hidden + static_cast<size_t>(outbound.row_ids_host[row]) *
+                                 static_cast<size_t>(params_.d_model),
+                    static_cast<size_t>(params_.d_model) * sizeof(float));
+            });
+        }
         if (entry_cursor != expected_entries)
         {
             LOG_ERROR("[MoERankBatchDispatchStage] Tier token rows do not cover every targeted route");
@@ -605,6 +636,8 @@ namespace llaminar2
                                          : params_.hidden->data();
             const int logical_seq_len =
                 ticket ? ticket->header->logical_row_count : params_.seq_len;
+            const bool ticket_exact_q8 =
+                ticket && ticket->header->hidden_wire_encoding == 1u;
             for (size_t index = 0; index < params_.participant_ids.size(); ++index)
             {
                 if (!packParticipant(
@@ -614,7 +647,8 @@ namespace llaminar2
                         logical_seq_len,
                         index,
                         params_.dispatch_output->residency_epoch,
-                        original_joint_cohort))
+                        original_joint_cohort,
+                        ticket_exact_q8))
                 {
                     return false;
                 }

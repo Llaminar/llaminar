@@ -3277,19 +3277,31 @@ namespace llaminar2
                      * it made a one-row cold-tier packet fail while multi-row
                      * packets succeeded.
                      */
+                    const bool use_exact_q8_wire =
+                        sparse_overlay_binding_kind_ ==
+                            SparseOverlayBindingKind::HostPacketPublication &&
+                        sparse_overlay_cpu_hidden_exact_q8_;
                     if (params_.cpu_router_q8_input_publication ==
                         CPURouterQ8InputPublicationPolicy::PublishTransportedRows)
                     {
-                        if (!cpu_moe_kernel || !input_rows ||
-                            !cpu_moe_kernel->publishTransportedRouterQ8Hidden(
-                                input_rows,
-                                /*rows=*/1,
-                                d_model))
+                        const bool published =
+                            cpu_moe_kernel && input_rows &&
+                            (use_exact_q8_wire
+                                 ? cpu_moe_kernel->publishTransportedExactQ8RouterHidden(
+                                       input_rows,
+                                       /*rows=*/1,
+                                       d_model)
+                                 : cpu_moe_kernel->publishTransportedRouterQ8Hidden(
+                                       input_rows,
+                                       /*rows=*/1,
+                                       d_model));
+                        if (!published)
                         {
                             LOG_ERROR(
                                 "[MoEExpertComputeStage] CPU ExpertOverlay transport "
                                 "failed to publish canonical serial router Q8_1 row for layer "
-                                << params_.layer_idx << " d_model=" << d_model);
+                                << params_.layer_idx << " d_model=" << d_model
+                                << " exact_q8_wire=" << (use_exact_q8_wire ? "true" : "false"));
                             return false;
                         }
                         if (PerfStatsCollector::isDomainEnabled("moe_overlay"))
@@ -3303,8 +3315,17 @@ namespace llaminar2
                                 {{"layer", std::to_string(params_.layer_idx)},
                                  {"rows", "1"},
                                  {"d_model", std::to_string(d_model)},
-                                 {"source", "compact_transport_serial_row"}});
+                                 {"source", use_exact_q8_wire
+                                                ? "compact_transport_serial_row_exact_q8"
+                                                : "compact_transport_serial_row"}});
                         }
+                    }
+                    else if (use_exact_q8_wire)
+                    {
+                        LOG_ERROR(
+                            "[MoEExpertComputeStage] ExactQ8 CPU dispatch wire requires PublishTransportedRows policy (layer="
+                            << params_.layer_idx << ")");
+                        return false;
                     }
                     const Q8_1Block *published_router_q8 =
                         cpu_moe_kernel && input_rows
@@ -3386,6 +3407,15 @@ namespace llaminar2
                 }
                 else
                 {
+                    if (sparse_overlay_binding_kind_ ==
+                            SparseOverlayBindingKind::HostPacketPublication &&
+                        sparse_overlay_cpu_hidden_exact_q8_)
+                    {
+                        LOG_ERROR(
+                            "[MoEExpertComputeStage] ExactQ8 CPU dispatch wire is admitted only for NativeQuantised expert bundles (single-row layer="
+                            << params_.layer_idx << ")");
+                        return false;
+                    }
                     projected = batch_projections_[0].kernel->multiply_fused_tensor(
                         input_tensor,
                         batch_projections_,
@@ -3885,7 +3915,8 @@ namespace llaminar2
             purpose == CPUGroupedRowsPurpose::OrdinaryPrefill &&
             PerfStatsCollector::isDomainEnabled("moe_static_apportionment") &&
             params_.my_socket_id == 0;
-        if (borrowed_transport_hidden)
+        if (borrowed_transport_hidden &&
+            PerfStatsCollector::isDomainEnabled("moe_overlay"))
         {
             PerfStatsCollector::addCounter(
                 "moe_overlay",
@@ -4301,28 +4332,87 @@ namespace llaminar2
          */
         bool any_native_bundle = false;
         bool all_native_bundles = true;
-        // Cache resolved NativeQuantised pointers once per active expert to
-        // avoid 6 redundant RTTI dynamic_casts per active expert on hot prefill layers.
+        // Cache resolved NativeQuantised pointers across layers keyed on immutable
+        // engine-table identity to avoid 3*N RTTI dynamic_casts every prefill layer.
         struct ResolvedNativeExpertTriple
         {
             CPUNativeQuantisedGemmKernel *gate = nullptr;
             CPUNativeQuantisedGemmKernel *up = nullptr;
             CPUNativeQuantisedGemmKernel *down = nullptr;
         };
+        ITensorGemm *const *const cur_gate_data =
+            cpu_joint_invocation_layer_ ? nullptr : cached_gate_gemm_.data();
+        ITensorGemm *const *const cur_up_data =
+            cpu_joint_invocation_layer_ ? nullptr : cached_up_gemm_.data();
+        ITensorGemm *const *const cur_down_data =
+            cpu_joint_invocation_layer_ ? nullptr : cached_down_gemm_.data();
+        auto matches_layer_cache = [&](const CachedNativeLayerCache &entry) noexcept
+        {
+            return entry.layer == cpu_joint_invocation_layer_ &&
+                   entry.gate_data == cur_gate_data &&
+                   entry.up_data == cur_up_data &&
+                   entry.down_data == cur_down_data &&
+                   entry.binding_generation == sparse_overlay_engine_binding_generation_ &&
+                   entry.triples.size() == static_cast<size_t>(num_experts);
+        };
+        size_t cache_idx = cached_native_layer_caches_.size();
+        // Fast probe: layers execute in ascending order 0..L-1; check next slot first, then last slot.
+        if (!cached_native_layer_caches_.empty())
+        {
+            const size_t next_idx =
+                (cached_native_last_cache_idx_ + 1u) % cached_native_layer_caches_.size();
+            if (matches_layer_cache(cached_native_layer_caches_[next_idx]))
+                cache_idx = next_idx;
+            else if (matches_layer_cache(cached_native_layer_caches_[cached_native_last_cache_idx_]))
+                cache_idx = cached_native_last_cache_idx_;
+            else
+            {
+                for (size_t i = 0; i < cached_native_layer_caches_.size(); ++i)
+                {
+                    if (matches_layer_cache(cached_native_layer_caches_[i]))
+                    {
+                        cache_idx = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (cache_idx == cached_native_layer_caches_.size())
+        {
+            // Evict stale generations if binding generation advanced (epoch swap).
+            if (!cached_native_layer_caches_.empty() &&
+                cached_native_layer_caches_[0].binding_generation != sparse_overlay_engine_binding_generation_)
+            {
+                cached_native_layer_caches_.clear();
+            }
+            CachedNativeLayerCache entry{};
+            entry.layer = cpu_joint_invocation_layer_;
+            entry.gate_data = cur_gate_data;
+            entry.up_data = cur_up_data;
+            entry.down_data = cur_down_data;
+            entry.binding_generation = sparse_overlay_engine_binding_generation_;
+            entry.triples.assign(static_cast<size_t>(num_experts), {});
+            cache_idx = cached_native_layer_caches_.size();
+            cached_native_layer_caches_.push_back(std::move(entry));
+        }
+        cached_native_last_cache_idx_ = cache_idx;
+        auto &layer_triples = cached_native_layer_caches_[cache_idx].triples;
         thread_local std::vector<ResolvedNativeExpertTriple> resolved_native_experts;
         resolved_native_experts.resize(cpu_grouped_active_experts_.size());
         for (size_t idx = 0; idx < cpu_grouped_active_experts_.size(); ++idx)
         {
             const int expert_id = cpu_grouped_active_experts_[idx];
-            auto *native_gate =
-                dynamic_cast<CPUNativeQuantisedGemmKernel *>(
-                    activeGateGemm(expert_id));
-            auto *native_up =
-                dynamic_cast<CPUNativeQuantisedGemmKernel *>(
-                    activeUpGemm(expert_id));
-            auto *native_down =
-                dynamic_cast<CPUNativeQuantisedGemmKernel *>(
-                    activeDownGemm(expert_id));
+            auto &cached = layer_triples[static_cast<size_t>(expert_id)];
+            if (!cached.resolved)
+            {
+                cached.gate = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeGateGemm(expert_id));
+                cached.up = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeUpGemm(expert_id));
+                cached.down = dynamic_cast<CPUNativeQuantisedGemmKernel *>(activeDownGemm(expert_id));
+                cached.resolved = true;
+            }
+            auto *native_gate = static_cast<CPUNativeQuantisedGemmKernel *>(cached.gate);
+            auto *native_up = static_cast<CPUNativeQuantisedGemmKernel *>(cached.up);
+            auto *native_down = static_cast<CPUNativeQuantisedGemmKernel *>(cached.down);
             resolved_native_experts[idx] = {native_gate, native_up, native_down};
             const bool any_native = native_gate || native_up || native_down;
             const bool all_native = native_gate && native_up && native_down;
@@ -4546,20 +4636,33 @@ namespace llaminar2
                 const int *source_indices = borrowed_transport_hidden
                     ? sparse_overlay_cpu_compact_to_source_row_.data()
                     : nullptr;
-                if (!cpu_moe_kernel->quantizeRouterQ8Rows(
-                        input_rows,
-                        source_rows,
-                        d_model,
-                        source_indices,
-                        seq_len,
-                        grouped_router_q8.data(),
-                        grouped_router_q8.size()))
+                const bool use_exact_q8_wire =
+                    borrowed_transport_hidden && sparse_overlay_cpu_hidden_exact_q8_;
+                const bool q8_ready = use_exact_q8_wire
+                    ? cpu_moe_kernel->unpackExactQ8WireToQ81Rows(
+                          input_rows,
+                          source_rows,
+                          d_model,
+                          source_indices,
+                          seq_len,
+                          grouped_router_q8.data(),
+                          grouped_router_q8.size())
+                    : cpu_moe_kernel->quantizeRouterQ8Rows(
+                          input_rows,
+                          source_rows,
+                          d_model,
+                          source_indices,
+                          seq_len,
+                          grouped_router_q8.data(),
+                          grouped_router_q8.size());
+                if (!q8_ready)
                 {
                     LOG_ERROR(
                         "[MoEExpertComputeStage] CPU ExpertOverlay transport "
-                        "failed to quantize unique canonical Q8_1 rows for layer "
+                        "failed to prepare unique canonical Q8_1 rows for layer "
                         << params_.layer_idx << " seq_len=" << seq_len
-                        << " d_model=" << d_model);
+                        << " d_model=" << d_model
+                        << " exact_q8_wire=" << (use_exact_q8_wire ? "true" : "false"));
                     return false;
                 }
                 unique_router_q8 = grouped_router_q8.data();
@@ -4790,6 +4893,13 @@ namespace llaminar2
 
                 if (borrowed_transport_hidden)
                 {
+                    if (sparse_overlay_cpu_hidden_exact_q8_)
+                    {
+                        LOG_ERROR(
+                            "[MoEExpertComputeStage] ExactQ8 CPU dispatch wire is admitted only for NativeQuantised expert bundles (layer="
+                            << params_.layer_idx << ")");
+                        return false;
+                    }
                     kernel->gatherTokenBatch(
                         sparse_overlay_cpu_hidden_source_,
                         grouped_scratch_batch->mutable_data(),

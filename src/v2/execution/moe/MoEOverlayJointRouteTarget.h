@@ -89,6 +89,11 @@ namespace llaminar2
          * @param resolved Receives this lane's selected global target, or absent.
          * @return False for invalid expert or a whole/cohort policy conflict.
          */
+#if defined(__HIP_DEVICE_COMPILE__)
+        // Keep device route-target resolution in registers; an out-of-line call
+        // forces `&resolved` onto the private stack (violating zero-spill checks).
+        __attribute__((always_inline))
+#endif
         LLAMINAR_JOINT_TARGET_HD constexpr bool resolve(std::int32_t expert, std::int32_t word,
                                                         std::int32_t *resolved) const noexcept
         {
