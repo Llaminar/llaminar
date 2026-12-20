@@ -65,10 +65,12 @@ namespace llaminar2::test_support
                 "QwenGraphBaseResidual.cpp",
             }},
             {"Qwen35MoEGraph.cpp", {
-                "Qwen35MoEGraphInternal.h",
+                "../common/MoERoutedFFNService.h",
+                "../common/MoERoutedFFNServiceInternal.h",
+                "../common/MoERoutedFFNService.cpp",
+                "../common/MoERoutedFFNServiceFFN.cpp",
+                "../common/MoERoutedFFNServiceOverlay.cpp",
                 "Qwen35MoEGraph.cpp",
-                "Qwen35MoEGraphFFN.cpp",
-                "Qwen35MoEGraphOverlay.cpp",
             }},
             {"MoEExpertComputeStage.cpp", {
                 "MoEExpertComputeStage.cpp",

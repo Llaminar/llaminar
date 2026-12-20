@@ -93,18 +93,18 @@ DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &or
     const DSparkCPUExactTargetStorage &storage)
     : cache_(cache)
 {
-    const auto &active = original.config_;
+    const auto &active = original.core_.config();
     const auto device = active.default_device;
     const auto *capture = std::get_if<DeepSeekV4Graph::CaptureManifest>(&original.cpu_capture_);
     const auto *state = dynamic_cast<const DeepSeekV4AuxiliaryState *>(cache.auxiliaryState());
     const auto &pending = storage.pending();
-    require(device.is_cpu() && original.arena_ && original.prepared_weight_store_ && original.model_ctx_ &&
-        original.weight_bindings_.get_layer_weights && capture && *capture && state && &state->cache() == &cache &&
+    require(device.is_cpu() && original.core_.arena() && original.core_.preparedWeightStore() && original.core_.modelContext() &&
+        original.core_.weightBindings().get_layer_weights && capture && *capture && state && &state->cache() == &cache &&
         active.n_layers == active.deepseek_v4->layers() && !active.deepseek_v4_verifier && !active.grouped_mtp_verifier &&
         !active.compute_all_position_logits && device == pending->geometry().device &&
         active.max_seq_len == pending->bankLayout().contextLimit(),
         "requires its prepared paired target, exact cache and admitted activation rows");
-    auto &arena = *original.arena_;
+    auto &arena = *original.core_.arena();
     storage.requireMaterialized(arena);
     require(arena.getRows(BufferId::HIDDEN_STATE) >= static_cast<std::size_t>(pending->geometry().maxRows),
         "original target trunk cannot cover the retained widths");
@@ -113,12 +113,12 @@ DSparkCPUExactTargetFamily::DSparkCPUExactTargetFamily(const DeepSeekV4Graph &or
     grouped.grouped_mtp_verifier = true;
     grouped.compute_all_position_logits = true;
     grouped.deepseek_v4_verifier = pending;
-    verifier_ = std::make_unique<DeepSeekV4Graph>(grouped, original.mpi_ctx_);
-    verifier_->setModelContext(original.model_ctx_);
-    verifier_->setWeightBindings(original.weight_bindings_);
-    verifier_->setPreparedWeightStore(original.prepared_weight_store_);
+    verifier_ = std::make_unique<DeepSeekV4Graph>(grouped, original.core_.mpiContext());
+    verifier_->setModelContext(original.core_.modelContext());
+    verifier_->setWeightBindings(original.core_.weightBindings());
+    verifier_->setPreparedWeightStore(original.core_.preparedWeightStore());
     verifier_->setArena(&arena);
-    auto buffers = original.buffers_;
+    auto buffers = original.core_.buffers();
     buffers.logits = dynamic_cast<TensorBase *>(arena.getTensor(BufferId::ALL_POSITION_LOGITS));
     verifier_->setBuffers(buffers);
     manifest_ = *capture;

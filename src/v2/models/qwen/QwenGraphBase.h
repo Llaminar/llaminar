@@ -252,19 +252,6 @@ namespace llaminar2
             ActivationBuffers &buffers, int layer_idx, int rows, DeviceId device,
             const Qwen4ExpPredictorResidualBinding *predictor = nullptr);
 
-        // Temporary DeepSeek-V4 residual helpers — removed in Stage 4 when DeepSeekV4Graph decouples.
-        DeepSeekV4BlockRead addDeepSeekV4BlockRead(ComputeGraph &graph, const std::string &prefix,
-            ActivationBuffers &buffers, int layer_idx, int rows, DeviceId device, ResidualBlock block);
-        std::string addDeepSeekV4BlockWrite(ComputeGraph &graph, DeepSeekV4BlockRead &&read,
-            ActivationBuffers &buffers, const std::string &dependency);
-        enum class TerminalTrunkRows { ForwardRows, SelectedRow };
-        std::string addDeepSeekV4HeadRead(ComputeGraph &graph, TensorBase *hidden, TensorBase *normalized_out,
-            const std::string &dependency, int rows, DeviceId device, BufferId input_buffer_id,
-            TerminalTrunkRows trunk_rows = TerminalTrunkRows::ForwardRows);
-        std::string addDeepSeekV4MixGEMM(ComputeGraph &graph, const std::string &node, const WeightBinding *fn,
-            TensorBase *trunk, BufferId trunk_id, int rows, DeviceId device, std::optional<DeviceRowRange> liveRows,
-            PrefillProjectionArithmetic prefill_arithmetic = PrefillProjectionArithmetic::Ordinary);
-
         std::string addBranchBlockWrite(
             ComputeGraph &graph, ResidualBlockRead &&read,
             ActivationBuffers &buffers, const std::string &dependency,

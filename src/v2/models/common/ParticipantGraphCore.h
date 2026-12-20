@@ -546,6 +546,9 @@ namespace llaminar2
         // =====================================================================
 
         const ForwardInput &modelForwardInput() const;
+        const ForwardInput *activeForwardInputConstruction() const noexcept { return forward_input_construction_; }
+        const std::optional<ForwardExecutionPhase> &forwardExecutionPhase() const noexcept { return forward_execution_phase_; }
+        bool mtpKVCacheOnlyGraphActive() const noexcept { return mtp_kv_cache_only_graph_active_; }
         StageRows modelExtensionRows(int capacity, DeviceId device) const;
         DeviceRowRange singleRequestProjectionQueryRows(int capacity, DeviceId device) const;
         std::optional<DeviceRowRange> projectionVerifierRows(

@@ -10,8 +10,6 @@
  */
 
 #include "QwenGraphBase.h"
-#include "../deepseek4/DeepSeekV4Config.h"
-#include "../deepseek4/DeepSeekV4BufferLayout.h"
 #include "../qwen4exp/Qwen4ExpConfig.h"
 #include "../qwen4exp/Qwen4ExpRetainedM1HCFFNPolicy.h"
 #include "../../execution/compute_stages/ComputeStageFactory.h"
@@ -205,8 +203,6 @@ namespace llaminar2
                 graph, boundary, source, source_buffer_id, dependency,
                 total_tokens, device, sequence_lengths_device);
         };
-        hooks.force_decode_equivalent_verifier_lm_head =
-            config_.default_device.is_cuda() && config_.deepseek_v4_verifier;
         return hooks;
     }
 
@@ -329,42 +325,6 @@ namespace llaminar2
                                        : BufferId::HIDDEN_STATE;
         TensorBase *const normalized = buffers_.layer_buffers.normalized;
         const int rows = input.batch_size * input.seq_len;
-        if (config_.deepseek_v4 && device.is_cuda() && input.batch_size == 1 &&
-            input.execution_phase == ForwardExecutionPhase::Prefill &&
-            !config_.compute_all_position_logits && !config_.grouped_mtp_verifier &&
-            !config_.live_mtp_request_batch_condition && rows > 1 && input.bucket_seq_len == rows)
-        {
-            const auto last_prefix = "layer" + std::to_string(config_.pp_layer_offset + config_.n_layers - 1) + "_";
-            const auto last_attention = graph.getNode(last_prefix + "attention") ? last_prefix + "attention"
-                                                                                 : last_prefix + "raw_store";
-            if (!graph.getNode(last_attention) || !graph.hasPath(last_attention, upstream))
-                throw std::invalid_argument("DeepSeek-V4 terminal trunk borrow requires the final attention reader to retire before the trunk producer");
-            using Borrow = DeepSeekV4TerminalTrunkBorrow;
-            auto *const trunk_row = buffers_.layer_buffers.get(Borrow::owner);
-            auto *const head_row = buffers_.layer_buffers.get(BufferId::LM_HEAD_INPUT_ROW);
-            const auto trunk_width = Borrow::words(config_.deepseek_v4->hcMult(), config_.d_model);
-            if (!trunk_row || !head_row || !input.sequence_lengths_device)
-                throw std::invalid_argument("DeepSeek-V4 terminal HC requires retired query scratch, a compact head row and device request length");
-            if (!Borrow::fits(trunk_width, trunk_row->rows(), trunk_row->cols()))
-                throw std::invalid_argument("DeepSeek-V4 terminal trunk exceeds retired query scratch");
-            HiddenStateRowSelectStage::Params selection;
-            selection.input = source;
-            selection.output = trunk_row;
-            selection.seq_len = rows;
-            selection.d_model = trunk_width;
-            selection.selected_row_idx = 0;
-            selection.device_id = device;
-            selection.input_buffer_id = source_id;
-            selection.output_buffer_id = Borrow::owner;
-            selection.output_layout = HiddenStateRowSelectStage::Params::OutputLayout::BorrowedWordPrefix;
-            selection.selection_policy = HiddenStateRowSelectStage::SelectionPolicy::DeviceResidentRequestLength;
-            selection.request_sequence_length_device = input.sequence_lengths_device;
-            graph.addNode("hc_head_trunk_select", ComputeStageFactory::createHiddenStateRowSelect(selection), device);
-            graph.addDependency("hc_head_trunk_select", upstream);
-            auto producer = addDeepSeekV4HeadRead(graph, trunk_row, head_row, "hc_head_trunk_select", 1,
-                device, Borrow::owner, TerminalTrunkRows::SelectedRow);
-            return {.rows = head_row, .producer = std::move(producer)};
-        }
         const auto norm = addFinalNormToGraph(graph, source, normalized, upstream, rows, device,
                                               source_id, input.sequence_lengths_device);
         std::string producer = norm;
