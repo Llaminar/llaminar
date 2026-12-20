@@ -2791,7 +2791,7 @@ namespace llaminar2::test
         const std::string contents = readFile(graph_path);
         ASSERT_FALSE(contents.empty()) << graph_path;
 
-        const size_t ffn_start = contents.find("ComputeGraph Qwen35MoEGraph::buildFFNGraph(");
+        const size_t ffn_start = contents.find("ComputeGraph MoERoutedFFNService::buildFFNGraphForLayer(");
         ASSERT_NE(ffn_start, std::string::npos);
         const size_t ffn_end = contents.find("// =====================================================================",
                                              contents.find("Stage 3: MoE Expert Compute", ffn_start));
@@ -2800,7 +2800,7 @@ namespace llaminar2::test
 
         EXPECT_NE(ffn_body.find("use_mtp_runtime_table = mtp_sidecar_context"),
                   std::string::npos);
-        EXPECT_NE(ffn_body.find("std::max(config_.n_layers, layer_idx - config_.pp_layer_offset + 1)"),
+        EXPECT_NE(ffn_body.find("std::max(core_.config().n_layers, layer_idx - core_.config().pp_layer_offset + 1)"),
                   std::string::npos);
         EXPECT_EQ(ffn_body.find("std::max(config_.n_layers, layer_idx + 1)"),
                   std::string::npos)
@@ -2919,11 +2919,11 @@ namespace llaminar2::test
         const std::string contents = readFile(graph_path);
         ASSERT_FALSE(contents.empty()) << graph_path;
 
-        const size_t ffn_start = contents.find("ComputeGraph Qwen35MoEGraph::buildFFNGraph(");
+        const size_t ffn_start = contents.find("ComputeGraph MoERoutedFFNService::buildFFNGraphForLayer(");
         ASSERT_NE(ffn_start, std::string::npos);
         const size_t set_terminal = contents.find("graph.setTerminalNode(ffn_terminal)", ffn_start);
         ASSERT_NE(set_terminal, std::string::npos);
-        const size_t overlay_start = contents.find("void Qwen35MoEGraph::buildFFNExpertOverlayBranch(");
+        const size_t overlay_start = contents.find("void MoERoutedFFNService::buildFFNExpertOverlayBranch(");
         ASSERT_NE(overlay_start, std::string::npos);
         const std::string ffn_body =
             contents.substr(ffn_start, set_terminal - ffn_start) + "\n" +
@@ -2935,8 +2935,8 @@ namespace llaminar2::test
         EXPECT_NE(ffn_body.find("grouped_main_verifier_layer"), std::string::npos);
         EXPECT_NE(ffn_body.find("device_rebalance_decode_layer"), std::string::npos);
         EXPECT_NE(ffn_body.find("total_tokens == 1"), std::string::npos);
-        EXPECT_NE(ffn_body.find("layer_idx == config_.pp_layer_offset"), std::string::npos);
-        EXPECT_NE(ffn_body.find("config_.compute_all_position_logits"), std::string::npos)
+        EXPECT_NE(ffn_body.find("layer_idx == core_.config().pp_layer_offset"), std::string::npos);
+        EXPECT_NE(ffn_body.find("core_.config().compute_all_position_logits"), std::string::npos)
             << "Grouped all-position MTP rows must create the production decode-maintenance binding.";
         EXPECT_NE(ffn_body.find("device_side_graph_rebalance_candidate ="), std::string::npos);
         EXPECT_EQ(ffn_body.find("device_side_graph_rebalance_candidate =\n            false"),
@@ -3078,14 +3078,14 @@ namespace llaminar2::test
         EXPECT_NE(
             ffn_body.find(
                 "expert_params.my_socket_id =\n"
-                "                    std::max(0, config_.tp_device_idx)"),
+                "                    std::max(0, core_.config().tp_device_idx)"),
             std::string::npos)
             << "Standard LocalTP expert stages must use the participant-local "
                "graph identity instead of shared mutable TP-context state.";
         EXPECT_NE(
             ffn_body.find(
                 "expert_params.participant_count =\n"
-                "                    config_.tp_ctx && config_.tp_ctx->degree() > 0"),
+                "                    core_.config().tp_ctx && core_.config().tp_ctx->degree() > 0"),
             std::string::npos)
             << "Expert stages must carry the typed TP context's full domain size "
                "for variable 2+ card domains.";
@@ -3196,7 +3196,7 @@ namespace llaminar2::test
             << "Collective payload slots must use the canonical descriptor-aware wire-stride contract.";
         EXPECT_NE(ffn_body.find("moe_rebalance_transfer_states_"), std::string::npos)
             << "The legacy split copy/apply path must share one transfer stream/event state.";
-        EXPECT_NE(contents.find("ComputeGraph Qwen35MoEGraph::buildDeviceMoERebalanceMaintenanceGraph"),
+        EXPECT_NE(contents.find("ComputeGraph MoERoutedFFNService::buildDeviceMoERebalanceMaintenanceGraph"),
                   std::string::npos)
             << "The maintenance graph hook owns rolling-window device rebalance replay when enabled.";
         EXPECT_EQ(contents.find("moe_device_rebalance_maintenance_apply"),
@@ -4019,10 +4019,10 @@ namespace llaminar2::test
         EXPECT_EQ(qwen35_moe.find("config_.tp_ctx->myIndex()"),
                   std::string::npos)
             << "MoE graph construction must not query shared LocalTP current-device state.";
-        EXPECT_NE(qwen35_moe.find("std::max(0, config_.tp_device_idx)"),
+        EXPECT_NE(qwen35_moe.find("std::max(0, core_.config().tp_device_idx)"),
                   std::string::npos);
         EXPECT_NE(qwen35_moe.find(
-                      "config_.tp_device_idx ==\n"
+                      "core_.config().tp_device_idx ==\n"
                       "                                    canonical_route_root_participant"),
                   std::string::npos)
             << "Canonical route ownership must be selected from the participant-local graph identity.";
@@ -4449,7 +4449,7 @@ namespace llaminar2::test
                "allocation boundary";
         EXPECT_NE(
             withoutWhitespace(qwen_graph).find(
-                "if(!joint_local_target&&hasActiveExpertMask(local_params.expert_mask)&&"
+                "if(!joint_local_target&&core_.hasActiveExpertMask(local_params.expert_mask)&&"
                 "!MoELocalExpertStage::prepareExpertGemmEngines("),
             std::string::npos)
             << "The continuation graph must retain a mapped endpoint whose "
@@ -6288,9 +6288,9 @@ namespace llaminar2::test
         ASSERT_FALSE(directory.empty()) << directory_path;
 
         const size_t reset_start =
-            contents.find("void Qwen35MoEGraph::resetState(void *execution_stream)");
+            contents.find("void MoERoutedFFNService::resetState(void *execution_stream)");
         ASSERT_NE(reset_start, std::string::npos);
-        const size_t reset_end = contents.find("void Qwen35MoEGraph::resetPrefixCacheRuntimeStateWithoutSnapshot",
+        const size_t reset_end = contents.find("void MoERoutedFFNService::resetPrefixCacheRuntimeStateWithoutSnapshot",
                                                reset_start);
         ASSERT_NE(reset_end, std::string::npos);
         const std::string reset_body = contents.substr(reset_start, reset_end - reset_start);
@@ -10171,10 +10171,10 @@ namespace llaminar2::test
         ASSERT_FALSE(graph.empty()) << graph_path;
 
         const size_t capture_start =
-            graph.find("bool Qwen35MoEGraph::capturePrefixCacheRuntimeState(");
+            graph.find("bool MoERoutedFFNService::capturePrefixCacheRuntimeState(");
         ASSERT_NE(capture_start, std::string::npos);
         const size_t restore_start =
-            graph.find("Qwen35MoEGraph::restorePrefixCacheRuntimeState(",
+            graph.find("MoERoutedFFNService::restorePrefixCacheRuntimeState(",
                        capture_start);
         ASSERT_NE(restore_start, std::string::npos);
         const std::string capture_body =
@@ -10233,13 +10233,13 @@ namespace llaminar2::test
                "model-runtime reset boundary instead of reusing request reset.";
         const size_t prefix_reset_start =
             graph.find(
-                "void Qwen35MoEGraph::resetPrefixCacheRuntimeStateWithoutSnapshot(\n"
+                "void MoERoutedFFNService::resetPrefixCacheRuntimeStateWithoutSnapshot(\n"
                 "        void *execution_stream)");
         ASSERT_NE(prefix_reset_start, std::string::npos);
         const size_t prefix_reset_end =
             graph.find(
-                "const Qwen35MoEGraph::GraphSideRebalanceBinding *\n"
-                "    Qwen35MoEGraph::findDeviceMoERebalanceMaintenanceBinding",
+                "const MoERoutedFFNService::GraphSideRebalanceBinding *\n"
+                "    MoERoutedFFNService::findDeviceMoERebalanceMaintenanceBinding",
                 prefix_reset_start);
         ASSERT_NE(prefix_reset_end, std::string::npos);
         const std::string prefix_reset_body =
@@ -10586,9 +10586,9 @@ namespace llaminar2::test
         ASSERT_FALSE(base.empty()) << base_path;
         ASSERT_FALSE(mtp.empty()) << mtp_path;
 
-        EXPECT_NE(base.find("bool QwenGraphBase::usesVocabParallelEmbeddingForCurrentGraph() const"),
+        EXPECT_NE(base.find("bool ParticipantGraphCore::usesVocabParallelEmbeddingForCurrentGraph() const"),
                   std::string::npos);
-        EXPECT_NE(base.find("int QwenGraphBase::embeddingVocabOffsetForCurrentGraph(DeviceId device) const"),
+        EXPECT_NE(base.find("int ParticipantGraphCore::embeddingVocabOffsetForCurrentGraph(DeviceId device) const"),
                   std::string::npos);
         EXPECT_NE(base.find("return usesVocabParallelEmbeddingForCurrentGraph()"),
                   std::string::npos)

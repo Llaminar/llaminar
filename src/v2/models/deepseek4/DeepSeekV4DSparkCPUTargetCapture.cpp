@@ -5,7 +5,7 @@
 #include "DeepSeekV4DSparkCPUTargetCapture.h"
 
 #include "execution/local_execution/graph/ComputeGraph.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "tensors/Tensors.h"
 
@@ -24,7 +24,7 @@ void require(bool valid, const char *why)
 }
 
 /** @brief Check an original contiguous FP32 tensor and sufficient row prefix. */
-void requireRoot(const Qwen4ExpFloatBinding &b, DeviceId device, int rows, std::size_t width)
+void requireRoot(const FloatBinding &b, DeviceId device, int rows, std::size_t width)
 {
     require(b.tensor && b.tensor->home_device() == device && b.tensor->raw_data() && b.buffer < BufferId::_COUNT &&
         b.tensor->native_type() == TensorType::FP32 && b.byteOffset == 0 && b.tensor->shape().size() == 2 &&
@@ -39,7 +39,7 @@ class TargetHCTap final : public IComputeStage
 public:
     /** @brief Pin immutable CPU geometry, the exact source extent and tape destination. */
     TargetHCTap(DeviceId device, int sourceRows, int retainedRows, int hc, int hidden, int captures, int ordinal,
-        Qwen4ExpFloatBinding trunk, Qwen4ExpFloatBinding capture, std::optional<Qwen4ExpNativeIntInput> count)
+        FloatBinding trunk, FloatBinding capture, std::optional<NativeIntInput> count)
         : IComputeStage(device), args_{.rows = retainedRows, .hc = hc, .hidden = hidden, .captures = captures, .capture = ordinal,
             .trunk = nullptr, .output = nullptr}, sourceRows_(sourceRows), count_(count), trunk_(trunk), capture_(capture),
           storage_(device, std::array{trunk.tensor, capture.tensor})
@@ -95,15 +95,15 @@ protected:
 private:
     DSparkHCCaptureArgs args_;
     int sourceRows_;
-    std::optional<Qwen4ExpNativeIntInput> count_; ///< Borrowed exact original producer, not a second row authority.
-    Qwen4ExpFloatBinding trunk_, capture_;
-    Qwen4ExpPreparedStorage storage_;
+    std::optional<NativeIntInput> count_; ///< Borrowed exact original producer, not a second row authority.
+    FloatBinding trunk_, capture_;
+    PreparedStorage storage_;
 };
 } // namespace
 
 std::string appendDSparkCPUTargetHCCapture(ComputeGraph &graph, int layer,
     const DeepSeekV4DSparkManifest &manifest, DeviceId device, int rows, int hc, DSparkCPUCaptureRows retention,
-    Qwen4ExpFloatBinding trunk, Qwen4ExpFloatBinding capture, std::optional<Qwen4ExpNativeIntInput> count)
+    FloatBinding trunk, FloatBinding capture, std::optional<NativeIntInput> count)
 {
     const auto layers = manifest.targetLayers();
     const auto it = std::ranges::lower_bound(layers, layer);

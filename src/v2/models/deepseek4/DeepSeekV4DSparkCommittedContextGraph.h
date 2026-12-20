@@ -9,7 +9,7 @@
 #pragma once
 
 #include "DeepSeekV4DSparkPreparedSidecar.h"
-#include "execution/compute_stages/stages/qwen4exp/Qwen4ExpPrimitiveStage.h"
+#include "execution/compute_stages/StageValueBindings.h"
 #include "memory/GraphArenaStorageLayout.h"
 
 #include <array>
@@ -31,11 +31,11 @@ std::array<GraphArenaStorageEntry, 3> makeDSparkCommittedContextWorkspace(
 /** @brief Preallocated operands for a graph leaf whose HCs are already known to be committed. */
 struct DSparkContextAppendArena
 {
-    Qwen4ExpFloatBinding capture;     ///< [live rows, captureWidth] selected target HC means at the root.
-    Qwen4ExpFloatBinding projected;   ///< [live rows, hidden], reused across draft stages after normalization.
-    Qwen4ExpFloatBinding latent;      ///< [live rows, headDim], sequential stage scratch.
-    Qwen4ExpIntInput positions;      ///< Original CPU forward positions or an exact named arena subview.
-    Qwen4ExpIntBinding committedRing; ///< Root of all manifested stage rings, same root as the draft graph.
+    FloatBinding capture;     ///< [live rows, captureWidth] selected target HC means at the root.
+    FloatBinding projected;   ///< [live rows, hidden], reused across draft stages after normalization.
+    FloatBinding latent;      ///< [live rows, headDim], sequential stage scratch.
+    IntInput positions;      ///< Original CPU forward positions or an exact named arena subview.
+    IntBinding committedRing; ///< Root of all manifested stage rings, same root as the draft graph.
 };
 
 /** @brief Declare a participant-local CPU leaf that publishes only committed target rows. */

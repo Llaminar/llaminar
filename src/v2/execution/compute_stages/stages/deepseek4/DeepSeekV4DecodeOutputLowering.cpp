@@ -50,7 +50,7 @@ namespace
     /** @brief Positive physical view borrowed from the graph with its exact capture identity. */
     struct FloatView
     {
-        Qwen4ExpFloatBinding binding;
+        FloatBinding binding;
         std::size_t elements;
         std::shared_ptr<const CapturedDeviceStorageLease> lease;
 
@@ -285,8 +285,8 @@ namespace
             mix(reinterpret_cast<std::uintptr_t>(row_.snapshot().cached_tokens));
             mix(reinterpret_cast<std::uintptr_t>(a_.weight.tensor));
             mix(b_.prepared_ref->binding_id);
-            mix(a_.groups); mix(a_.rank); mix(a_.groupWidth); mix(b_.n); mix(b_.k); mix(hc_.hc);
-            return h;
+            mix(a_.groups); mix(a_.rank); mix(a_.groupWidth); mix(b_.n); mix(b_.k); mix(hc_.hc); mix(hc_.hidden);
+            return h ? h : 1ull;
         }
 
         /** @brief Clear borrowed physical roots only at the existing capture retirement boundary. */

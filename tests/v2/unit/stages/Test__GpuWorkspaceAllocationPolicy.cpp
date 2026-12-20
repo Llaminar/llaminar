@@ -1284,8 +1284,8 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
 
     const auto factory = sliceBetween(
         graph_source,
-        "IMoERuntimeTable *Qwen35MoEGraph::moeRuntimeTableForDevice(",
-        "void Qwen35MoEGraph::registerRuntimeTableHistogramSyncIfNeeded(");
+        "IMoERuntimeTable *MoERoutedFFNService::moeRuntimeTableForDevice(",
+        "void MoERoutedFFNService::registerRuntimeTableHistogramSyncIfNeeded(");
     const auto ensure = sliceBetween(
         runtime_source,
         "void DeviceMoERuntimeTable::ensurePrefillRouteScratchCapacity(",
@@ -1295,7 +1295,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
     const auto compact_graph_source = removeAsciiWhitespace(graph_source);
     EXPECT_NE(
         compact_factory.find(
-            "overlaySparseProtocolRowCapacity(config_,device)"),
+            "overlaySparseProtocolRowCapacity(core_.config(),device)"),
         std::string::npos)
         << "ordinary prefill and grouped verification must share the complete "
            "immutable sparse-protocol row envelope";
@@ -1305,7 +1305,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy,
         std::string::npos)
         << "direct graph builders must retain the conservative largest-bucket fallback";
     EXPECT_NE(
-        factory.find("resolveMTPRetainedTargetQueryRows(config_.mtp)"),
+        factory.find("resolveMTPRetainedTargetQueryRows(core_.config().mtp)"),
         std::string::npos)
         << "grouped verifier and request-batched MTP rows must contribute the "
            "complete retained setup capacity even while execution is disabled";
@@ -1811,7 +1811,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MirroredMTPDiagnosticsUseTypedForwardRo
         << "Final-norm output must be an explicit diagnostic boundary.";
     EXPECT_NE(
         graph.find(
-            "Qwen35MoEGraph::maybeAddFinalNormDiagnosticCheckpoint("),
+            "MoERoutedFFNService::maybeAddFinalNormDiagnosticCheckpoint("),
         std::string::npos)
         << "Qwen MoE must retain final-norm checkpoints in graph-owned storage.";
 }
@@ -3450,8 +3450,8 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MTPTerminalHiddenMailboxUsesExplicitDev
         "bool DeviceGraphOrchestrator::waitForPendingShiftedMTPKVReady(");
     const auto integrated_shifted_prefill_body = sliceBetween(
         qwen_graph_source,
-        "std::string QwenGraphBase::maybeAddShiftedMTPPrefillTransaction(",
-        "ComputeGraph QwenGraphBase::buildFullForwardGraph(");
+        "std::string ParticipantGraphCore::maybeAddShiftedMTPPrefillTransaction(",
+        "ComputeGraph ParticipantGraphCore::buildFullForwardGraph(");
 
     const auto compact_header =
         removeAsciiWhitespace(stripCommentsAndStringLiterals(header));
@@ -8319,8 +8319,8 @@ TEST(Test__GpuWorkspaceAllocationPolicy, RequestBatchedPrefillTerminalRowsStayDe
 
     const auto graph_row_select = sliceBetween(
         graph_source,
-        "TensorBase *QwenGraphBase::maybeAddLMHeadRowSelect(",
-        "bool GraphConfig::hasUnifiedPP() const");
+        "TensorBase *ParticipantGraphCore::maybeAddLMHeadRowSelect(",
+        "std::string ParticipantGraphCore::addFinalNormToGraph(");
     const auto compact_graph_row_select =
         removeAsciiWhitespace(stripCommentsAndStringLiterals(graph_row_select));
     EXPECT_NE(
@@ -12657,7 +12657,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MoEMTPSidecarUsesPersistentDepthScopedM
 
     const auto ffn_body = sliceBetween(
         graph_source,
-        "ComputeGraph Qwen35MoEGraph::buildFFNGraph(",
+        "ComputeGraph MoERoutedFFNService::buildFFNGraphForLayer(",
         "// =====================================================================\n"
         "        // Stage 1: Pre-FFN RMSNorm");
     const auto shifted_replay_body = sliceBetween(
@@ -12691,7 +12691,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, MoEMTPSidecarUsesPersistentDepthScopedM
         << "MTP sidecars must select the depth-scoped runtime-table role";
     EXPECT_NE(compact_ffn.find(".mtp_depth=use_mtp_runtime_table?mtp_depth_idx:-1"),
               std::string::npos);
-    EXPECT_NE(compact_raw_graph.find("conststd::stringstage_key=device.to_string()+\"#layers_\"+std::to_string(config_.pp_layer_offset)+\"_\"+std::to_string(config_.n_layers);"),
+    EXPECT_NE(compact_raw_graph.find("conststd::stringstage_key=device.to_string()+\"#layers_\"+std::to_string(core_.config().pp_layer_offset)+\"_\"+std::to_string(core_.config().n_layers);"),
               std::string::npos)
         << "Runtime metadata identity must retain the stage's exact global layer interval.";
     EXPECT_NE(compact_raw_graph.find("returnstage_key+\"#mtp_depth\"+std::to_string(identity.mtp_depth);"),
@@ -13109,7 +13109,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, Qwen35MoEDeviceRoutedDecodeTableGuardsO
         readFile(repoRoot() / "src/v2/models/qwen35moe/Qwen35MoEGraph.cpp");
     const auto ffn_body = sliceBetween(
         graph_source,
-        "ComputeGraph Qwen35MoEGraph::buildFFNGraph(",
+        "ComputeGraph MoERoutedFFNService::buildFFNGraphForLayer(",
         "// =====================================================================\n"
         "        // Stage 1: Pre-FFN RMSNorm");
     const std::string compact =
@@ -13120,7 +13120,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, Qwen35MoEDeviceRoutedDecodeTableGuardsO
         << "The one-token device-routed MoE runtime table is a full local "
            "expert ownership contract. LocalTP sharded experts must not receive "
            "that table until a sharded runtime table/reducer is implemented.";
-    EXPECT_NE(compact.find("config_.moe.owner_participant_count>1"),
+    EXPECT_NE(compact.find("core_.config().moe.owner_participant_count>1"),
               std::string::npos)
         << "Multi-participant expert ownership must use the shared owner-map mask + allreduce "
            "path instead of the single-device full-owner runtime table.";
@@ -14521,7 +14521,7 @@ TEST(Test__GpuWorkspaceAllocationPolicy, RoPECanConsumeDeviceResidentPositionIds
     EXPECT_NE(compact_qwen_base.find(".position_ids_device=position_ids_device"),
               std::string::npos)
         << "Qwen graph helpers must thread device positions into RoPEStage params.";
-    EXPECT_NE(compact_qwen_base.find("ForwardInputqwen_input=input;"),
+    EXPECT_NE(compact_qwen_base.find("ForwardInputforward_input=input;"),
               std::string::npos)
         << "The Qwen adapter must preserve the complete ForwardInput policy, "
            "including resident position rows and contiguous-position semantics.";
@@ -15190,8 +15190,8 @@ TEST(Test__GpuWorkspaceAllocationPolicy, Qwen35MoEMaintenanceGraphSharesDomainCo
         "IMoERuntimeTable *moeRuntimeTableForDevice");
     const auto maintenance_build = sliceBetween(
         graph_source,
-        "ComputeGraph Qwen35MoEGraph::buildDeviceMoERebalanceMaintenanceGraph(",
-        "void Qwen35MoEGraph::appendPrefixCacheFingerprintMaterial");
+        "ComputeGraph MoERoutedFFNService::buildDeviceMoERebalanceMaintenanceGraph(",
+        "void MoERoutedFFNService::appendPrefixCacheFingerprintMaterial");
     const auto insertion_section = sliceBetween(
         graph_source,
         "moe_graph_rebalance_bindings_[domain_key] = GraphSideRebalanceBinding{",

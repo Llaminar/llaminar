@@ -5,6 +5,7 @@
 #include "NemoChonkGraphConfigBuilder.h"
 #include "NemoChonkConfig.h"
 #include "../GraphTypes.h"
+#include "../common/RankPlanGraphConfigProjector.h"
 #include "../../interfaces/IModelContext.h"
 #include "../../loaders/ModelLoader.h"
 
@@ -13,6 +14,23 @@
 
 namespace llaminar2
 {
+    GraphConfigBuildResult NemoChonkGraphConfigBuilder::buildConfig(
+        const RankExecutionPlan &plan,
+        const ModelConfig &model_config,
+        IWeightManager & /*weight_manager*/)
+    {
+        return RankPlanGraphConfigProjector::buildConfig(plan, model_config);
+    }
+
+    bool NemoChonkGraphConfigBuilder::buildGraphConfig(
+        const RankExecutionPlan &plan,
+        const ModelConfig &model_config,
+        IWeightManager & /*weight_manager*/,
+        GraphConfig &config)
+    {
+        return RankPlanGraphConfigProjector::buildGraphConfig(plan, model_config, config);
+    }
+
     bool NemoChonkGraphConfigBuilder::populateFromModelContext(IModelContext &ctx, GraphConfig &config)
     {
         const auto loader = ctx.loader();

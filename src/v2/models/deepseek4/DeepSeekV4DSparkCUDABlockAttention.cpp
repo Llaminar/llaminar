@@ -11,12 +11,13 @@
 #include "execution/compute_stages/IComputeStage.h"
 #ifdef HAVE_CUDA
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/deepseek4/DeepSeekV4DSparkKernels.h"
 #include "memory/BufferArena.h"
 #include "transfer/TransferEngine.h"
 #endif
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 
@@ -109,6 +110,7 @@ public:
         const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
         mix(reinterpret_cast<std::uintptr_t>(owner_.get()));
         mix(ringOffset_);
+        mix(std::bit_cast<std::uint32_t>(scale_));
         for (const auto *t : roots())
         {
             mix(reinterpret_cast<std::uintptr_t>(t));
@@ -131,7 +133,7 @@ private:
     TensorBase &sink_;
     const std::size_t ringOffset_;
     const float scale_;
-    Qwen4ExpPreparedStorage storage_;
+    PreparedStorage storage_;
     void *stream_ = nullptr;
 };
 #endif

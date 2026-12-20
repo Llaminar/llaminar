@@ -30,7 +30,7 @@ struct DeepSeekV4VerifierBankInputs
 {
     BufferId normalized;             ///< Original normalized FP32 row root, without a byte offset.
     std::string normalizedReady;     ///< Producer of the exact verifier input row prefix.
-    Qwen4ExpFloatBinding currentKey;  ///< Original QAT (not yet packed) per-row keys.
+    FloatBinding currentKey;  ///< Original QAT (not yet packed) per-row keys.
     std::string keyReady;            ///< Producer that last modifies the QAT key view.
 };
 
@@ -40,10 +40,10 @@ struct DeepSeekV4VerifierQueryInputs
     /** @brief CSA-only query and score projection receipts. */
     struct Indexer
     {
-        Qwen4ExpFloatBinding query, weights;
+        FloatBinding query, weights;
         std::string queryReady, weightsReady;
     };
-    Qwen4ExpFloatBinding query, output;
+    FloatBinding query, output;
     std::string queryReady;
     std::optional<Indexer> indexer;
 };
@@ -79,7 +79,7 @@ struct DeepSeekV4VerifierBankProducers
     ComputeGraph &graph, BufferArena &arena, const DeepSeekV4VerifierWorkspace &layout,
     const DeepSeekV4Config &model, int modelLayer, std::size_t participantLayer,
     const DeepSeekV4AuxiliaryState::ReadLayer &original, const DeepSeekV4LayerWeights<const WeightBinding *> &weights,
-    PreparedWeightStore &store, int liveRows, Qwen4ExpNativeIntInput frontier,
+    PreparedWeightStore &store, int liveRows, NativeIntInput frontier,
     const DeepSeekV4VerifierBankInputs &inputs, const DeepSeekV4VerifierQueryInputs &query)
 {
     using Stage = DeepSeekV4VerifierBankStage;
@@ -115,26 +115,26 @@ struct DeepSeekV4VerifierBankProducers
             throw std::invalid_argument(std::string("DeepSeek-V4 verifier lost its original arena root ") + bufferIdName(id));
         return *root;
     };
-    const auto offsets = [&]() -> std::optional<Qwen4ExpIntBinding> {
+    const auto offsets = [&]() -> std::optional<IntBinding> {
         if (!device.is_cuda()) return std::nullopt;
         constexpr auto id = BufferId::DSPARK_VERIFY_WORK_OFFSETS;
-        return Qwen4ExpIntBinding(tensor(id), id);
+        return IntBinding(tensor(id), id);
     }();
-    const auto partial = [&]() -> std::optional<Qwen4ExpFloatBinding> {
+    const auto partial = [&]() -> std::optional<FloatBinding> {
         if (!device.is_cuda()) return std::nullopt;
         constexpr auto id = BufferId::DSPARK_VERIFY_ATTN_PARTIALS;
-        return Qwen4ExpFloatBinding(tensor(id), id);
+        return FloatBinding(tensor(id), id);
     }();
     const auto pendingFloat = [&](Bank bank) {
         const auto slot = layout.pending(participantLayer, bank);
         require(slot.view.capacityRows >= liveRows, "absent or undersized pending projection interval");
-        return Qwen4ExpFloatBinding(tensor(slot.root), slot.root, slot.view.offsetBytes);
+        return FloatBinding(tensor(slot.root), slot.root, slot.view.offsetBytes);
     };
-    const auto pendingPacked = [&](Bank bank, int bytes) -> std::optional<Qwen4ExpIntBinding> {
+    const auto pendingPacked = [&](Bank bank, int bytes) -> std::optional<IntBinding> {
         const auto slot = layout.pending(participantLayer, bank);
         if (!slot.view.capacityRows) return std::nullopt;
         require(slot.view.rowBytes == static_cast<std::size_t>(bytes), "foreign packed pending record stride");
-        return Qwen4ExpIntBinding(tensor(slot.root), slot.root, slot.view.offsetBytes);
+        return IntBinding(tensor(slot.root), slot.root, slot.view.offsetBytes);
     };
     const auto committed = [&]<TensorType T>(const DeepSeekV4AuxiliaryState::ReadBank &bank, BufferId id) {
         auto *root = dynamic_cast<TensorBase *>(arena.getTensor(id));
@@ -143,7 +143,7 @@ struct DeepSeekV4VerifierBankProducers
             "read lost its original admitted bank or native participant");
         // The binding carries the original coherence identity. Verifier
         // stages consume it only as a read and write different pending roots.
-        return Qwen4ExpArenaBinding<T>(*root, id, bank.byteOffset);
+        return ArenaBinding<T>(*root, id, bank.byteOffset);
     };
     const auto carry = [&](const DeepSeekV4AuxiliaryState::ReadBank &bank, BufferId id) {
         return committed.template operator()<TensorType::FP32>(bank, id);
@@ -202,8 +202,8 @@ struct DeepSeekV4VerifierBankProducers
         project(score, w.gate, edges->score, edges->kv);
         nodes.push_back({base + "pool", {edges->score}, std::make_unique<Stage>(device, arena, frame, Stage::Compress{
             geometry, policy.rope, model.normEps(), pendingFloat(kv), pendingFloat(score),
-            Qwen4ExpImmutableWeightBinding(*weight(w.ape, stem + "_ape.weight").tensor),
-            Qwen4ExpImmutableWeightBinding(*weight(w.norm, stem + "_norm.weight").tensor),
+            ImmutableWeightBinding(*weight(w.ape, stem + "_ape.weight").tensor),
+            ImmutableWeightBinding(*weight(w.norm, stem + "_norm.weight").tensor),
             indexer ? carry(original.idxKV, BufferId::DSV4_IDX_RING_KV) : carry(original.compKV, BufferId::DSV4_COMP_RING_KV),
             indexer ? carry(original.idxScore, BufferId::DSV4_IDX_RING_SCORE) : carry(original.compScore, BufferId::DSV4_COMP_RING_SCORE),
             pendingPacked(pool, geometry.entryBytes())})});
@@ -218,7 +218,7 @@ struct DeepSeekV4VerifierBankProducers
             device.is_cuda() ? out.attentionProjection->score : *out.attentionCompressor);
     std::vector<std::string> attentionDeps{out.raw, query.queryReady};
     if (out.attentionCompressor) attentionDeps.push_back(*out.attentionCompressor);
-    std::optional<Qwen4ExpIntBinding> selected;
+    std::optional<IntBinding> selected;
     if (query.indexer)
     {
         const auto &idx = *query.indexer;
@@ -234,14 +234,14 @@ struct DeepSeekV4VerifierBankProducers
             std::make_unique<Stage>(device, arena, frame, Stage::Select{
                 model.indexerHeads(), layout.geometry().indexerTopK, idxFormat, scale, idx.query, idx.weights,
                 pool(Bank::IndexerPool, idxFormat.entryBytes(), original.idxPool, BufferId::DSV4_IDX_POOL),
-                *selected, Qwen4ExpFloatBinding(tensor(scratch), scratch), offsets})});
+                *selected, FloatBinding(tensor(scratch), scratch), offsets})});
         attentionDeps.push_back(name);
     }
     const float scale = 1.f / std::sqrt(static_cast<float>(model.headDim()));
     nodes.push_back({out.attention, std::move(attentionDeps), std::make_unique<Stage>(device, arena, frame,
         Stage::Attend{layout.geometry().heads, policy.ratio, selected ? layout.geometry().indexerTopK : 0,
             format, scale, policy.rope, query.query, inputs.currentKey,
-            Qwen4ExpImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor),
+            ImmutableWeightBinding(*weight(weights.sinks, "attn_sinks.weight").tensor),
             records(original.ring, BufferId::DSV4_RAW_RING), liveRows > 1 || device.is_cuda() ? raw : std::nullopt,
             pool(Bank::AttentionPool, format.entryBytes(), original.compPool, BufferId::DSV4_COMP_POOL), selected, query.output,
             partial, offsets})});

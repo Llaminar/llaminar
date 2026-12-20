@@ -2,23 +2,32 @@
  * @file DeepSeekV4GraphConfigBuilder.h
  * @brief Declarative model geometry and typed weight wiring for DeepSeek-V4.
  *
- * The authenticated GGUF contract (DeepSeekV4Config) owns every dimension and
- * per-layer policy. Shared orchestration still owns placement and graph
- * lifecycle. Every main layer is attention (no GDN); routed/shared experts keep
- * their ordinary MoE roles, while hyper-connection, compressor, indexer and
- * routing-policy tensors bind through DeepSeekV4LayerWeights.
+ * Implements IGraphConfigBuilder directly over the model-neutral
+ * RankPlanGraphConfigProjector service (zero Qwen inheritance).
  */
 #pragma once
-#include "../qwen/QwenStandardGraphConfigBuilder.h"
+
+#include "../IGraphConfigBuilder.h"
 
 namespace llaminar2
 {
 struct GGUFModel;
 
 /** @brief Metadata-only specialization; it never selects an execution backend. */
-class DeepSeekV4GraphConfigBuilder final : public QwenStandardGraphConfigBuilder
+class DeepSeekV4GraphConfigBuilder final : public IGraphConfigBuilder
 {
 public:
+    GraphConfigBuildResult buildConfig(
+        const RankExecutionPlan &plan,
+        const ModelConfig &model_config,
+        IWeightManager &weight_manager) override;
+
+    bool buildGraphConfig(
+        const RankExecutionPlan &plan,
+        const ModelConfig &model_config,
+        IWeightManager &weight_manager,
+        GraphConfig &config) override;
+
     /** @brief Authenticate exact metadata and populate the participant's model contract. */
     bool populateFromModelContext(IModelContext &ctx, GraphConfig &config) override;
     /** @brief Apply an exact directory to an existing local layer range. */

@@ -33,7 +33,7 @@ void require(bool valid, const char *why)
 }
 
 /** @brief Validate an exact FP32 role on the original CPU arena. */
-Qwen4ExpFloatBinding root(const BufferArena &arena, BufferId id, DeviceId device, std::size_t rows, std::size_t width)
+FloatBinding root(const BufferArena &arena, BufferId id, DeviceId device, std::size_t rows, std::size_t width)
 {
     auto *t = dynamic_cast<TensorBase *>(arena.getTensor(id));
     require(t && t->home_device() == device && t->raw_data() && !t->is_view() && t->transferStorageOwner() == t &&
@@ -87,7 +87,7 @@ std::string DSparkCPUDraftFFNGraph::append(ComputeGraph &graph, const std::strin
     const auto &experts = sidecar->manager_->expertGemmRegistry();
 
     const auto weight = [&](S role) -> const WeightBinding & { return sidecar->stage(layer, role); };
-    const auto gain = [&](S role) { return Qwen4ExpImmutableWeightBinding(*weight(role).tensor); };
+    const auto gain = [&](S role) { return ImmutableWeightBinding(*weight(role).tensor); };
     const auto &gate = weight(S::SharedGate), &up = weight(S::SharedUp), &down = weight(S::SharedDown);
     for (const auto *w : {&gate, &up, &down})
         require(w->prepared && w->prepared->device == device && w->prepared->binding_id == w->binding_id && store.gemmKernel(*w->prepared),

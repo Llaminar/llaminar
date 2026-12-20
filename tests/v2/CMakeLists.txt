@@ -10832,6 +10832,13 @@ add_v2_test(V2_Integration_DeepSeekV4PrefixArchive
     LABELS "V2;Integration;ProductionTestPreflight;DeviceFree;CPU;DeepSeekV4;PrefixCache;ByteExact;Regression"
     MPI_PROCS 1 NO_MODELS TIMEOUT 120)
 list(APPEND V2_PRODUCTION_TEST_PREFLIGHT_TESTS V2_Integration_DeepSeekV4PrefixArchive)
+add_executable(v2_test_model_graph_decoupling_baseline unit/models/Test__ModelGraphDecouplingBaseline.cpp)
+target_include_directories(v2_test_model_graph_decoupling_baseline PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(v2_test_model_graph_decoupling_baseline PRIVATE llaminar2_core GTest::gtest_main)
+add_v2_test(V2_Unit_ModelGraphDecouplingBaseline
+    COMMAND $<TARGET_FILE:v2_test_model_graph_decoupling_baseline>
+    LABELS "V2;Unit;DeviceFree;CPU;DeepSeekV4;NemoChonk;Qwen;Contract"
+    MPI_PROCS 1 NO_MPI NO_MODELS TIMEOUT 60)
 add_executable(v2_test_prompt_embedding_staging unit/execution/Test__PromptEmbeddingStaging.cpp)
 target_include_directories(v2_test_prompt_embedding_staging PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(v2_test_prompt_embedding_staging PRIVATE GTest::gtest GTest::gtest_main)

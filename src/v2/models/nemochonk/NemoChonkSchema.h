@@ -2,6 +2,11 @@
  * @file NemoChonkSchema.h
  * @brief Declarative placement, TP sharding, and snapshot contracts for NemoChonk.
  *
+ * Implements ISchemaFactory directly over model-neutral schema services (standalone
+ * schema factory without cross-model inheritance and zero 1x1 / 1-col dead placeholder
+ * buffers — NemoChonk declares only the live megakernel and MTP buffers it
+ * actually binds).
+ *
  * GDP step-grouped tensors (`attn_k`, `attn_v`, `ssm_beta`, `ssm_conv1d`) are
  * normalized into zero-copy per-step slices (`gdp_k{0,1,2}`, `gdp_v{0,1,2}`,
  * `gdp_beta{0,1,2}`, `gdp_conv_{q,k0..2,v0..2}`) by ModelLoader so every GDP
@@ -18,13 +23,15 @@
  */
 #pragma once
 
-#include "../qwen/Qwen2Schema.h"
+#include "../../execution/local_execution/graph/GraphSchema.h"
+#include "../common/ModelSchemaServices.h"
+
 #include <string>
 #include <vector>
 
 namespace llaminar2
 {
-    class NemoChonkSchemaFactory final : public Qwen2SchemaFactory
+    class NemoChonkSchemaFactory final : public ISchemaFactory
     {
     public:
         std::string architectureName() const override { return "nemochonk"; }
@@ -46,54 +53,31 @@ namespace llaminar2
 
         GraphSchema createSchema() const override
         {
-            auto schema = Qwen2SchemaFactory::createSchema();
+            GraphSchema schema;
             schema.name = architectureName();
-            // Shrink unused legacy Qwen2 attention/FFN/workspace layer buffers to compact 1x1
-            // metadata descriptors: NemoChonk executes entirely inside persistent megakernels
-            // backed by NEMOCHONK_MEGAKERNEL_SCRATCH (reclaims ~48 MiB/GPU on TP=2!).
-            for (auto &spec : schema.layer_buffers)
-            {
-                if (spec.name == "residual" || spec.name == "Q" || spec.name == "K" || spec.name == "V" ||
-                    spec.name == "attn_output" || spec.name == "attn_proj" ||
-                    spec.name == "Q_rope" || spec.name == "K_rope" || spec.name == "V_dequant" ||
-                    spec.name == "gate" || spec.name == "up" || spec.name == "ffn_output" ||
-                    spec.name == "workspace_scores" || spec.name == "workspace_context" || spec.name == "workspace_mask")
-                {
-                    spec.shape = {"1", "1"};
-                    spec.alias_group.clear();
-                }
-            }
-            // Declare MTP sidecar activation and logits buffers owned by the arena
-            // (resolved via QwenGraphBase::getResolverConfig mtp_* formulas).
-            // NemoChonk blk.40 executes inside persistent megakernels using
-            // NEMOCHONK_MEGAKERNEL_SCRATCH, so legacy fragmented intermediate roles
-            // carry compact 1-col metadata descriptors (zero VRAM bloat).
+            schema.version = "1.0";
+            schema.required_params = {
+                "n_layers", "d_model", "n_heads", "n_kv_heads",
+                "head_dim", "d_ff", "vocab_size",
+                "rms_norm_eps", "rope_theta"};
+
+            model_schema::appendStandardEmbeddingAndLMHeadSpecs(schema);
+            model_schema::appendCoreModelBuffers(schema);
+            model_schema::appendCoreTerminalLayerBuffers(schema);
+
+            // Live blk.40 MTP sidecar buffers consumed by NemoChonk megakernels
+            // and LM-head / vocabulary gather stages (zero dead fragmented slots).
             const std::vector<BufferSpec> mtp_specs = {
-                {"mtp_embedding", {"mtp_kv_prefill_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP draft-token embedding"},
-                {"mtp_norm_hidden", {"mtp_kv_prefill_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused norm_hidden slot (fused in MTPInputMix)"},
-                {"mtp_norm_embedding", {"mtp_kv_prefill_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused norm_embedding slot (fused in MTPInputMix)"},
-                {"mtp_concat", {"mtp_kv_prefill_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused concat slot (fused in MTPInputMix)"},
-                {"mtp_projected", {"mtp_kv_prefill_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP projected residual"},
-                {"mtp_hidden", {"mtp_target_query_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP final hidden"},
-                {"mtp_q_raw", {"mtp_kv_prefill_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused q_raw slot (fused in MQADSA)"},
-                {"mtp_q_gate", {"mtp_kv_prefill_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused q_gate slot (fused in MQADSA)"},
-                {"mtp_q", {"mtp_kv_prefill_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused q slot (fused in MQADSA)"},
-                {"mtp_k", {"mtp_kv_prefill_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused k slot (fused in MQADSA)"},
-                {"mtp_v", {"mtp_kv_prefill_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused v slot (fused in MQADSA)"},
-                {"mtp_attn_output", {"mtp_target_query_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused attn_output slot"},
-                {"mtp_attn_proj", {"mtp_target_query_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused attn_proj slot"},
-                {"mtp_gate", {"mtp_target_query_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused gate slot"},
-                {"mtp_up", {"mtp_target_query_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused up slot"},
-                {"mtp_ffn_output", {"mtp_target_query_rows", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MTP unused ffn_output slot"},
-                {"mtp_logits", {"mtp_target_query_rows", "mtp_vocab"}, "fp32", BufferSemantic::Scratch, "", 0, "Participant MTP logits"},
-                {"mtp_logits_gathered", {"mtp_gather_rows", "mtp_gather_vocab"}, "fp32", BufferSemantic::Scratch, "", 0, "Gathered MTP logits or compact shard argmax"},
-                {"moe_expert_indices", {"seq_len", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MoE unused indices metadata slot (fused in FFNMoE megakernel)"},
-                {"moe_expert_weights", {"seq_len", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MoE unused weights metadata slot (fused in FFNMoE megakernel)"},
-                {"moe_combined_output", {"seq_len", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MoE unused combined metadata slot"},
-                {"moe_shared_expert_output", {"seq_len", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MoE unused shared metadata slot"},
-                {"moe_gate_scratch", {"seq_len", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MoE unused gate metadata slot"},
-                {"moe_up_scratch", {"seq_len", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MoE unused up metadata slot"},
-                {"moe_canonical_route_contributions", {"seq_len", "1"}, "fp32", BufferSemantic::Scratch, "", 0, "MoE unused route contrib metadata slot"},
+                {"mtp_embedding", {"mtp_kv_prefill_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0,
+                 "MTP draft-token embedding"},
+                {"mtp_projected", {"mtp_kv_prefill_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0,
+                 "MTP projected residual"},
+                {"mtp_hidden", {"mtp_target_query_rows", "d_model"}, "fp32", BufferSemantic::Scratch, "", 0,
+                 "MTP final hidden"},
+                {"mtp_logits", {"mtp_target_query_rows", "mtp_vocab"}, "fp32", BufferSemantic::Scratch, "", 0,
+                 "Participant MTP logits"},
+                {"mtp_logits_gathered", {"mtp_gather_rows", "mtp_gather_vocab"}, "fp32", BufferSemantic::Scratch, "", 0,
+                 "Gathered MTP logits or compact shard argmax"},
             };
             for (const auto &spec : mtp_specs)
                 schema.layer_buffers.push_back(spec);
@@ -176,7 +160,7 @@ namespace llaminar2
                                          WeightDimensionType::ProportionalHeads,
                                          "NemoChonk shared expert down - input parallel + AllReduce");
 
-            // 5. Routed MoE Experts (ExpertIdApportioned default; StationaryTensorShard / IntermediateShard overrides along F=4096)
+            // 5. Routed MoE Experts
             config.patterns.emplace_back("ffn_up_exps.weight", WeightShardingMode::ExpertIdApportioned,
                                          WeightDimensionType::FFNHidden,
                                          "NemoChonk routed expert up (no gate)");
@@ -184,7 +168,8 @@ namespace llaminar2
                                          WeightDimensionType::FFNHidden,
                                          "NemoChonk routed expert down");
 
-            // 6. Embedding & LM Head (ColumnParallel across vocab=262144)
+            // 6. Embedding & LM Head (ColumnParallel across vocab)
+            model_schema::appendVocabParallelExactSharding(config);
             config.patterns.emplace_back("token_embd.weight", WeightShardingMode::ColumnParallel,
                                          WeightDimensionType::Vocab,
                                          "NemoChonk token embedding - vocab column parallel");
@@ -197,8 +182,6 @@ namespace llaminar2
 
         bool isWeightOptional(const std::string &name) const override
         {
-            // Heterogeneity across GDP / MQA+DSA / DenseFFN / MoE / Mixer-only layers is
-            // strictly validated per-layer by NemoChonkConfig.
             if (name == "token_embd.weight" || name == "output.weight" ||
                 name == "output_norm.weight" || name == "hc_head_read.weight")
                 return false;
@@ -230,6 +213,11 @@ namespace llaminar2
                 "ffn_up_exps.weight", "ffn_down_exps.weight",
                 "ffn_up_shexp.weight", "ffn_down_shexp.weight",
             };
+        }
+
+        StageShardingConfig getStageShardingConfig() const override
+        {
+            return model_schema::standardCoreStageShardingConfig();
         }
     };
 

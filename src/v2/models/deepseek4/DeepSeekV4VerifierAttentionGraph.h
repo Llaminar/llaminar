@@ -67,7 +67,7 @@ struct DeepSeekV4VerifierAttentionLayerEdges
     ComputeGraph &graph, BufferArena &arena, const DeepSeekV4VerifierWorkspace &workspace,
     const DeepSeekV4Config &model, int localModelLayer, std::size_t participantLayer,
     const DeepSeekV4AuxiliaryState::ReadLayer &original, const DeepSeekV4LayerWeights<const WeightBinding *> &weights,
-    PreparedWeightStore &store, int rows, Qwen4ExpNativeIntInput frontier, Qwen4ExpNativeIntInput positions,
+    PreparedWeightStore &store, int rows, NativeIntInput frontier, NativeIntInput positions,
     const DeepSeekV4VerifierAttentionRoots &roots, const std::string &normalizedReady)
 {
     using Ops = DeepSeekV4PrimitiveStage;
@@ -94,7 +94,7 @@ struct DeepSeekV4VerifierAttentionLayerEdges
                 "frozen operand does not belong to the original target layer and store");
         return *source;
     };
-    const auto view = [&](BufferId id) -> Qwen4ExpFloatBinding {
+    const auto view = [&](BufferId id) -> FloatBinding {
         auto *root = dynamic_cast<TensorBase *>(arena.getTensor(id));
         require(root && root->native_type() == TensorType::FP32 && root->transferStorageOwner() == root &&
                 root->home_device() == device, "required original participant FP32 activation role is absent");
@@ -130,14 +130,14 @@ struct DeepSeekV4VerifierAttentionLayerEdges
         graph.addDependency(node, dep);
         return node;
     };
-    const auto coordinate = policy.rope.ropeDim > 0 ? std::optional{Qwen4ExpIntInput(positions)} : std::nullopt;
+    const auto coordinate = policy.rope.ropeDim > 0 ? std::optional{IntInput(positions)} : std::nullopt;
     RopePolicy unrotated;
     unrotated.ropeDim = 0;
     const int localHeads = workspace.geometry().heads, hd = model.headDim();
     const float eps = model.normEps();
     const auto qa = project("q_a", weight(weights.q_a, "attn_q_a.weight"), roots.normalized, roots.lowRankQuery, normalizedReady);
     const auto qNorm = primitive("q_a_norm", Ops::HeadNormRope{1, model.qLoraRank(), true, eps,
-        Qwen4ExpImmutableWeightBinding(*weight(weights.q_a_norm, "attn_q_a_norm.weight").tensor), unrotated,
+        ImmutableWeightBinding(*weight(weights.q_a_norm, "attn_q_a_norm.weight").tensor), unrotated,
         false, ActivationQuant::None, std::nullopt, view(roots.lowRankQuery)}, qa);
     const auto qb = project("q_b", weight(weights.q_b, "attn_q_b.weight"), roots.lowRankQuery, roots.query, qNorm);
     const auto queryReady = primitive("q_rotary", Ops::HeadNormRope{localHeads, hd, true, eps, std::nullopt,
@@ -146,7 +146,7 @@ struct DeepSeekV4VerifierAttentionLayerEdges
     // projections at their owner boundary without splitting the input rows.
     const auto kv = project("kv", weight(weights.kv, "attn_kv.weight"), roots.normalized, roots.key, queryReady);
     const auto keyReady = primitive("kv_rotary_qat", Ops::HeadNormRope{1, hd, true, eps,
-        Qwen4ExpImmutableWeightBinding(*weight(weights.kv_norm, "attn_kv_a_norm.weight").tensor), policy.rope,
+        ImmutableWeightBinding(*weight(weights.kv_norm, "attn_kv_a_norm.weight").tensor), policy.rope,
         false, ActivationQuant::FP8NopeBF16Rope, coordinate, view(roots.key)}, kv);
     std::optional<DeepSeekV4VerifierQueryInputs::Indexer> indexer;
     auto projectionFence = keyReady;

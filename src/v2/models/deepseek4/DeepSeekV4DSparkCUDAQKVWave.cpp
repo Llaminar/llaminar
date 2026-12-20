@@ -14,7 +14,7 @@
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillIngress.h"
 #include "memory/BufferArena.h"
 #include "tensors/TensorKernels.h"
@@ -239,7 +239,7 @@ private:
     const Activations a_;
     const Weights w_;
     const std::size_t cells_;
-    Qwen4ExpPreparedStorage storage_;
+    PreparedStorage storage_;
     DeviceWorkspaceManager *workspace_ = nullptr;
     std::shared_ptr<const WorkspaceBufferLease> codes_, scales_;
     std::optional<cuda::PrefillIngressProgram> program_;

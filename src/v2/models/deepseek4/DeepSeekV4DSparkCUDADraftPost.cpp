@@ -18,7 +18,7 @@
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
 #include "execution/local_execution/device/WorkspaceBufferLease.h"
 #include "execution/local_execution/graph/GraphCaptureGuard.h"
-#include "execution/qwen4exp/Qwen4ExpPreparedStorage.h"
+#include "execution/local_execution/graph/PreparedStorageSeal.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillPostAttention.h"
 #include "kernels/cuda/gemm/CUDAMoEGroupedPrefillKernels.h"
 #include "kernels/cuda/moe/CUDAMoEBatchInvariantPolicy.h"
@@ -232,7 +232,7 @@ private:
     const std::array<Root, kActivations.size()> a_;
     const std::array<TensorBase *, kRawRoles.size()> w_;
     const Scratch scratch_;
-    Qwen4ExpPreparedStorage storage_;
+    PreparedStorage storage_;
     DeviceWorkspaceManager *workspace_ = nullptr;
     std::vector<std::shared_ptr<const WorkspaceBufferLease>> leases_;
     std::optional<cuda::PackedDraftPostAttentionProgram> program_;

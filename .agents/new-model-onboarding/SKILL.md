@@ -36,9 +36,58 @@ placement on the heterogeneous topologies as applicable.
 Implement the target architecture directly across **all three backends: ROCm,
 CUDA, and CPU** (never ship a fragmented per-op GPU chain as a "first pass"):
 
-- **Declarative model wiring:** Register via `GraphBuilderRegistry` and
-  `SchemaFactoryRegistry`, keeping graphs per-device and symmetric with
+- **Declarative model wiring ("own the model graph, share the engine"):**
+  Register via `GraphBuilderRegistry`, `SchemaFactoryRegistry`, and
+  `GraphConfigBuilderRegistry`, keeping graphs per-device and symmetric with
   explicit graph collectives and `PhysicalMemoryAuthority` admission.
+
+### Graph, Schema, Config & Registration Layout
+
+Every new architecture owns its own declarative graph, schema, and config
+builder directly over model-neutral services — never by subclassing another
+model family:
+
+- **Canonical locations:**
+  - `src/v2/models/<arch>/`: `<Arch>Graph` (`final : public IGraphBuilder`),
+    `<Arch>SchemaFactory` (`final : public ISchemaFactory`),
+    `<Arch>GraphConfigBuilder` (`final : public IGraphConfigBuilder`),
+    `<Arch>Config.h`, and `<Arch>BufferLayout.h`.
+  - `src/v2/models/ModelRegistrations.cpp`: register the architecture in
+    `GraphBuilderRegistry`, `SchemaFactoryRegistry`, and
+    `GraphConfigBuilderRegistry`.
+  - `src/v2/models/ModelCapabilities.h`: declare truthful execution/parallelism
+    capabilities (`pipeline_parallel`, `mtp`, `moe_overlay`, etc.).
+- **Model-neutral services to compose (`src/v2/models/common/` and `src/v2/execution/`):**
+  - `ParticipantGraphCore` — participant/rank template wiring, arena resolver
+    helpers, collectives, embedding/LM-head/forward graph scopes.
+  - `MoERoutedFFNService` — shared MoE routing, FFN, and ExpertOverlay wiring
+    parameterized via typed `MoERoutedModelPolicy` hooks.
+  - `RankPlanGraphConfigProjector` — projects rank/TP/PP plans onto `GraphConfig`.
+  - `ModelSchemaServices` — reusable base schema/buffer/sharding builders.
+  - `StageValueBindings` (`ArenaBinding`, `FloatBinding`, `IntBinding`,
+    `ImmutableWeightBinding`, `StageRows`), `PreparedStorageSeal`
+    (`PreparedStorage`), and `LayerGraphIdentity`.
+- **Hard architectural prohibitions:**
+  - **No cross-model inheritance:** Do not inherit from `QwenGraphBase`,
+    `Qwen35MoEGraph`, `Qwen2SchemaFactory`, `Qwen35MoESchemaFactory`,
+    `QwenStandardGraphConfigBuilder`, or any other model's concrete classes.
+  - **No cross-model pollution:** Never add `#include` directives or
+    architecture branches for the new model inside `src/v2/models/qwen*/` (or
+    any other model family's directory).
+  - **No concrete orchestrator casts:** Never `dynamic_cast` to a concrete model
+    graph inside `DeviceGraphOrchestrator*` or shared execution code; expose
+    typed virtual contracts on `IGraphBuilder` / `ISchemaFactory` instead.
+  - **No dead placeholder buffers:** Declare only the arena buffers the model
+    actually binds — never shrink unused inherited buffers to `1×1` or `1`-col
+    dummies.
+  - **Complete capture-variant authentication:** Every model-specific
+    `IComputeStage` (both primitive and fused) must override
+    `graphCaptureVariantSignature()` to hash all GGUF-derived policy scalars
+    (epsilons, Sinkhorn/iteration counts, RoPE/YaRN/QAT parameters, routing
+    scales) and exact bound operand/weight roots without extending
+    `PrefillGraphCacheKey` or the shared executor.
+
+### Persistent Megakernel & Codebook Requirements
 - **Persistent cooperative per-layer megakernels for BOTH prefill and decode:**
   - **Decode:** Pre-attention megakernel + post-attention / FFN / MoE
     megakernel around attention/collective boundaries, including grouped MTP

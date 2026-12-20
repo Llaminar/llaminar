@@ -30,6 +30,7 @@
 #include "PreparedGraphTemplate.h"
 #include "GraphResolver.h"
 #include "../../../models/GraphTypes.h"
+#include "../../../models/CoreAttentionActivationLayout.h"
 #include "../../../backends/DeviceId.h"
 #include "../../../execution/moe/MoEOverlayDeviceControllerRuntimeBinding.h"
 #include "../../../execution/moe/MoEOverlayNodeLocalDeviceControllerFabric.h"
@@ -1732,6 +1733,101 @@ namespace llaminar2
         virtual void retireBorrowedExecutionStreams(DeviceId device)
         {
             (void)device;
+        }
+
+        // =====================================================================
+        // Typed Diagnostic & Activation-Root Contracts
+        // =====================================================================
+
+        /**
+         * @brief Describe a device-retained main-graph layer checkpoint.
+         *
+         * Populated only when opt-in mirrored-layer diagnostics are armed
+         * before graph construction. Replaces downcasts to concrete model
+         * graph classes in generic orchestrators.
+         */
+        struct MirroredLayerCheckpoint
+        {
+            std::string name;                   ///< Stable backend-neutral graph boundary name.
+            const TensorBase *tensor = nullptr; ///< One-row device checkpoint.
+        };
+
+        /**
+         * @brief Return all graph variants whose mirrored checkpoint tensors were built.
+         *
+         * Builders without mirrored-layer diagnostics return an empty vector.
+         */
+        virtual std::vector<MirroredLayerCheckpoint> mirroredLayerCheckpoints() const
+        {
+            return {};
+        }
+
+        /**
+         * @brief Validate that the admitted arena contains every core activation root required by this graph.
+         *
+         * Fragmented per-op graphs require the standard Q/K/V/attn_proj/gate/up/ffn_output
+         * core roots (respecting CoreAttentionActivationLayout). Persistent megakernel graphs
+         * (such as NemoChonk) override this to authenticate their own live megakernel roots
+         * without declaring dead 1x1 placeholder buffers.
+         */
+        virtual bool validateCoreActivationRoots(
+            const std::function<bool(BufferId)> &has_root) const
+        {
+            const auto &cfg = config();
+            const auto attention = coreAttentionActivationLayout(
+                cfg.attention_state_owner, cfg.default_device);
+            const bool valid_attention = hasExactCoreAttentionActivationRoots(attention, has_root);
+            return has_root(BufferId::HIDDEN_STATE) &&
+                   has_root(BufferId::LOGITS) &&
+                   has_root(BufferId::NORMALIZED) &&
+                   valid_attention &&
+                   has_root(BufferId::K_PROJ) &&
+                   has_root(BufferId::V_PROJ) &&
+                   has_root(BufferId::ATTN_PROJ) &&
+                   has_root(BufferId::GATE_PROJ) &&
+                   has_root(BufferId::UP_PROJ) &&
+                   has_root(BufferId::FFN_OUTPUT);
+        }
+
+        /**
+         * @brief Validate that the admitted arena contains every MTP sidecar buffer required by this graph.
+         *
+         * Persistent megakernel MTP sidecars override this to authenticate only the
+         * live MTP buffers they actually bind (e.g. embedding, projected, hidden, logits)
+         * without declaring dead 1-column fragmented intermediate slots.
+         */
+        virtual bool validateMTPSidecarBuffers(
+            bool kv_cache_only,
+            const std::function<bool(BufferId)> &has_root) const
+        {
+            const bool has_common =
+                has_root(BufferId::MTP_EMBEDDING) &&
+                has_root(BufferId::MTP_NORM_HIDDEN) &&
+                has_root(BufferId::MTP_NORM_EMBEDDING) &&
+                has_root(BufferId::MTP_CONCAT) &&
+                has_root(BufferId::MTP_PROJECTED) &&
+                has_root(BufferId::MTP_Q_PROJ) &&
+                has_root(BufferId::MTP_K_PROJ) &&
+                has_root(BufferId::MTP_V_PROJ) &&
+                has_root(BufferId::MTP_FA_Q_RAW) &&
+                has_root(BufferId::MTP_FA_GATE);
+            if (!has_common)
+                return false;
+            if (kv_cache_only)
+                return true;
+            return has_root(BufferId::MTP_LOGITS) &&
+                   has_root(BufferId::MTP_HIDDEN) &&
+                   has_root(BufferId::MTP_ATTN_OUTPUT) &&
+                   has_root(BufferId::MTP_ATTN_PROJ) &&
+                   has_root(BufferId::MTP_GATE_PROJ) &&
+                   has_root(BufferId::MTP_UP_PROJ) &&
+                   has_root(BufferId::MTP_FFN_OUTPUT);
+        }
+
+        /** @return True when fragmented per-op MTP intermediate buffers are bound in the arena. */
+        virtual bool usesFragmentedMTPSidecarDiagnosticBuffers() const noexcept
+        {
+            return true;
         }
 
         // =====================================================================

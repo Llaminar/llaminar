@@ -9,8 +9,6 @@
  */
 #include "Qwen4ExpGraphConfigBuilder.h"
 #include "Qwen4ExpConfig.h"
-#include "../deepseek4/DeepSeekV4Config.h"
-#include "../nemochonk/NemoChonkConfig.h"
 #include "../GraphTypes.h"
 #include "../qwen35moe/Qwen35MoEGraphConfigBuilder.h"
 #include "../../interfaces/IModelContext.h"
@@ -19,43 +17,6 @@
 
 namespace llaminar2
 {
-int GraphConfig::residualWidth() const
-{
-    if (deepseek_v4)
-    {
-        if (flash_next || d_model != deepseek_v4->hidden())
-            throw std::invalid_argument("DeepSeek-V4 graph compute width disagrees with its immutable metadata");
-        return deepseek_v4->residualWidth();
-    }
-    if (nemochonk)
-    {
-        if (d_model != static_cast<int>(nemochonk->activations().compute))
-            throw std::invalid_argument("NemoChonk graph compute width disagrees with its immutable metadata");
-        // NemoChonk keeps its 3-stream wide residual in BufferId::NEMOCHONK_STREAMS;
-        // BufferId::HIDDEN_STATE and PREFIX_TERMINAL_HIDDEN hold the collapsed [M, d_model]
-        // hc_head_read(streams) hidden state consumed by blk.40 MTP hnorm.
-        return d_model;
-    }
-    if (!flash_next)
-        return d_model;
-    if (d_model != static_cast<int>(flash_next->activations().compute))
-        throw std::invalid_argument("Flash Next graph compute width disagrees with its immutable metadata");
-    return static_cast<int>(flash_next->activations().trunk);
-}
-
-int GraphConfig::terminalHeadWidth() const
-{
-    if (nemochonk)
-    {
-        (void)residualWidth();
-        return static_cast<int>(nemochonk->activations().terminal_head);
-    }
-    if (!flash_next)
-        return d_model;
-    (void)residualWidth(); // One authentication for all role-specific geometry.
-    return static_cast<int>(flash_next->activations().terminal_head);
-}
-
 bool Qwen4ExpGraphConfigBuilder::populateFromModelContext(IModelContext &ctx, GraphConfig &config)
 {
     const auto loader = ctx.loader();

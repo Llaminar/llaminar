@@ -2486,14 +2486,15 @@ namespace llaminar2
                 }
             } });
 
-        // Model-owned attention binds its own declarations; never satisfy
-        // core validation with a dummy pointer under the generic IDs.
-        const auto attention = coreAttentionActivationLayout(config.attention_state_owner, config.default_device);
-        const bool valid_attention = hasExactCoreAttentionActivationRoots(attention, [&](BufferId id) {
-            return arena_->getTensor(id) != nullptr;
-        });
-        if (!state_.hidden || !state_.logits || !state_.normalized || !valid_attention ||
-            !state_.K || !state_.V || !state_.attn_proj || !state_.gate || !state_.up || !state_.ffn_output)
+        // Delegate core activation root authentication to the graph builder's
+        // typed contract so fragmented per-op graphs and persistent megakernel
+        // graphs each validate their exact live roots without placeholder slots.
+        const bool valid_core_roots =
+            graph_builder_ &&
+            graph_builder_->validateCoreActivationRoots([&](BufferId id) {
+                return arena_->getTensor(id) != nullptr;
+            });
+        if (!valid_core_roots)
         {
             LOG_ERROR("[DeviceGraphOrchestrator] Missing or incompatible required core activation roots for the admitted graph schema.");
             return false;

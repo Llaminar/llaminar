@@ -2229,7 +2229,16 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     loaders/gpu_pipeline/DeviceLoadPipeline.cpp
     # Layer device placement (Phase 2 - multi-device graph building)
     execution/local_execution/device/LayerDevicePlacement.cpp
-    # Qwen2 model and graph configuration
+    # Model registrations and neutral graph/config services
+    models/GraphTypes.cpp
+    models/GraphConfigBuilderRegistry.cpp
+    models/common/MoERoutedFFNService.cpp
+    models/common/MoERoutedFFNServiceFFN.cpp
+    models/common/MoERoutedFFNServiceOverlay.cpp
+    models/common/ParticipantGraphCore.cpp
+    models/common/ParticipantGraphCoreCollectives.cpp
+    models/common/ParticipantGraphCoreForward.cpp
+    models/common/RankPlanGraphConfigProjector.cpp
     models/ModelRegistrations.cpp
     models/qwen/QwenGraphBase.cpp
     models/qwen/QwenGraphBaseResidual.cpp
@@ -2241,8 +2250,6 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/qwen35/Qwen35GraphConfigBuilder.cpp
     # Qwen3.5 MoE (hybrid GDN + Full Attention + Mixture of Experts)
     models/qwen35moe/Qwen35MoEGraph.cpp
-    models/qwen35moe/Qwen35MoEGraphFFN.cpp
-    models/qwen35moe/Qwen35MoEGraphOverlay.cpp
     models/qwen35moe/Qwen35MoEGraphConfigBuilder.cpp
     # Qwen3.8 Flash Next: authenticated geometry and native residual/PLE primitives.
     models/qwen4exp/Qwen4ExpConfig.cpp
@@ -2330,6 +2337,7 @@ add_library(llaminar2_core ${LLAMINAR2_CORE_LIBRARY_TYPE}
     models/deepseek4/DeepSeekV4GraphConfigBuilder.cpp
     models/deepseek4/DeepSeekV4BufferLayout.cpp
     models/deepseek4/DeepSeekV4TensorParallelGeometry.cpp
+    models/deepseek4/DeepSeekV4Hyperconnection.cpp
     models/deepseek4/DeepSeekV4Graph.cpp
     models/deepseek4/DeepSeekV4AuxiliaryState.cpp
     models/nemochonk/NemoChonkAuxiliaryState.cpp

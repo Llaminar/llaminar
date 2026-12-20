@@ -66,7 +66,7 @@ TEST(DeepSeekV4ScratchCaptureIdentity, RetainedWoLeaseOffsetReplay)
         const auto *count = static_cast<const std::int32_t *>(counters.gpu_data_ptr());
         ASSERT_NE(count, nullptr);
         const auto live = DeviceRowRange::deviceCounted(rows, count);
-        const Qwen4ExpStageRows stage_rows{rows, Qwen4ExpNativeIntInput{device, count, 1}};
+        const StageRows stage_rows{rows, NativeIntInput{device, count, 1}};
         test::MockLocalTPContext topology;
         topology.setDevices({GlobalDeviceAddress::cuda(0), GlobalDeviceAddress::cuda(1)});
         topology.setBackend(CollectiveBackendType::NCCL); // Topology only; this fixture never executes a collective.

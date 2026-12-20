@@ -34,7 +34,7 @@
 namespace llaminar2
 {
     NemoChonkGraph::NemoChonkGraph(const GraphConfig &config, std::shared_ptr<IMPIContext> mpi)
-        : QwenGraphBase(config, std::move(mpi))
+        : core_(config, std::move(mpi))
     {
     }
 
@@ -42,21 +42,108 @@ namespace llaminar2
     {
         NemoChonkSchemaFactory factory;
         GraphSchema schema = factory.createSchema();
-        applyNemoChonkBufferLayout(schema, config_);
+        applyNemoChonkBufferLayout(schema, core_.config());
         return schema;
     }
 
     GraphResolverConfig NemoChonkGraph::getResolverConfig(int seq_len) const
     {
-        GraphResolverConfig resolver = QwenGraphBase::getResolverConfig(seq_len);
-        const int max_rows = std::max(seq_len, std::max(1, config_.max_activation_rows));
-        applyNemoChonkBufferGeometry(resolver, config_, max_rows);
+        GraphResolverConfig resolver = core_.getResolverConfig(seq_len);
+        const int max_rows = std::max(seq_len, std::max(1, core_.config().max_activation_rows));
+        applyNemoChonkBufferGeometry(resolver, core_.config(), max_rows);
         return resolver;
     }
 
-    void NemoChonkGraph::setArena(BufferArena *arena)
+    ParticipantForwardHooks NemoChonkGraph::makeForwardHooks()
     {
-        QwenGraphBase::setArena(arena);
+        ParticipantForwardHooks hooks;
+        hooks.owner = this;
+        hooks.build_custom_trunk_and_final_norm = [this](
+            ComputeGraph &graph, const ForwardInput &input, TensorBase *embed_output,
+            const std::string &prev_node, int total_tokens, DeviceId device) {
+            return buildMegakernelTrunkAndFinalNorm(
+                graph, input, embed_output, prev_node, total_tokens, device);
+        };
+        return hooks;
+    }
+
+    ComputeGraph NemoChonkGraph::buildForwardGraph(const ForwardInput &input, ForwardOutput &output)
+    {
+        return core_.buildForwardGraph(input, output, makeForwardHooks());
+    }
+
+    ComputeGraph NemoChonkGraph::buildFullForwardGraph(const ForwardInput &input, ForwardOutput &output)
+    {
+        return core_.buildFullForwardGraph(input, output, makeForwardHooks());
+    }
+
+    ComputeGraph NemoChonkGraph::buildPartialForwardGraph(
+        const ForwardInput &input, ForwardOutput &output,
+        int first_layer, int last_layer, bool has_embedding, bool has_lm_head)
+    {
+        return core_.buildPartialForwardGraph(
+            input, output, first_layer, last_layer, has_embedding, has_lm_head, makeForwardHooks());
+    }
+
+    ComputeGraph NemoChonkGraph::buildUnifiedPipelineGraph(const ForwardInput &input, ForwardOutput &output)
+    {
+        return core_.buildUnifiedPipelineGraph(input, output, makeForwardHooks());
+    }
+
+    ComputeGraph NemoChonkGraph::buildLayerGraph(const LayerContext & /*ctx*/)
+    {
+        throw std::logic_error(
+            "NemoChonkGraph uses persistent cooperative per-layer megakernels exclusively; legacy fragmented buildLayerGraph is forbidden");
+    }
+
+    ComputeGraph NemoChonkGraph::buildFFNGraph(
+        const LayerWeights & /*layer*/, ActivationBuffers & /*buffers*/,
+        int /*layer_idx*/, int /*seq_len*/, int /*batch_size*/, DeviceId /*device*/,
+        void * /*device_state_publication_stream*/,
+        const int32_t * /*sequence_lengths_device*/,
+        const int32_t * /*absolute_position_ids_device*/)
+    {
+        throw std::logic_error(
+            "NemoChonkGraph uses persistent cooperative per-layer megakernels exclusively; legacy fragmented buildFFNGraph is forbidden");
+    }
+
+    bool NemoChonkGraph::validateCoreActivationRoots(
+        const std::function<bool(BufferId)> &has_root) const
+    {
+        return has_root(BufferId::HIDDEN_STATE) &&
+               has_root(BufferId::LOGITS) &&
+               has_root(BufferId::NORMALIZED) &&
+               has_root(BufferId::NEMOCHONK_STREAMS) &&
+               has_root(BufferId::NEMOCHONK_SHORTCUT) &&
+               has_root(BufferId::NEMOCHONK_MIXER_OUT) &&
+               has_root(BufferId::NEMOCHONK_MOE_FUSED_AR) &&
+               has_root(BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH) &&
+               has_root(BufferId::NEMOCHONK_GDP_CONV_STATE) &&
+               has_root(BufferId::NEMOCHONK_GDP_RECURRENCE_STATE) &&
+               has_root(BufferId::NEMOCHONK_MQA_K_CACHE) &&
+               has_root(BufferId::NEMOCHONK_MQA_V_CACHE) &&
+               has_root(BufferId::NEMOCHONK_IDX_K_CACHE);
+    }
+
+    bool NemoChonkGraph::validateMTPSidecarBuffers(
+        bool kv_cache_only,
+        const std::function<bool(BufferId)> &has_root) const
+    {
+        const bool has_common =
+            has_root(BufferId::MTP_EMBEDDING) &&
+            has_root(BufferId::MTP_PROJECTED) &&
+            has_root(BufferId::NEMOCHONK_MIXER_OUT) &&
+            has_root(BufferId::NEMOCHONK_MEGAKERNEL_SCRATCH) &&
+            has_root(BufferId::NEMOCHONK_MQA_K_CACHE) &&
+            has_root(BufferId::NEMOCHONK_MQA_V_CACHE) &&
+            has_root(BufferId::NEMOCHONK_IDX_K_CACHE);
+        if (!has_common)
+            return false;
+        if (kv_cache_only)
+            return true;
+        return has_root(BufferId::MTP_HIDDEN) &&
+               has_root(BufferId::MTP_LOGITS) &&
+               has_root(BufferId::NEMOCHONK_MOE_FUSED_AR);
     }
 
     NemoChonkStageResidency &NemoChonkGraph::stageResidency(DeviceId device)
@@ -70,16 +157,16 @@ namespace llaminar2
 
     void NemoChonkGraph::initializeCacheAuxiliaryState(IKVCache &cache, void *publicationStream)
     {
-        if (!config_.nemochonk)
-            throw std::invalid_argument("NemoChonkGraph::initializeCacheAuxiliaryState requires config_.nemochonk");
-        if (!arena_)
+        if (!core_.config().nemochonk)
+            throw std::invalid_argument("NemoChonkGraph::initializeCacheAuxiliaryState requires core_.config().nemochonk");
+        if (!core_.arena())
             throw std::invalid_argument("NemoChonkGraph::initializeCacheAuxiliaryState requires bound BufferArena");
         if (cache.auxiliaryState())
             return;
 
         auto requireBuf = [&](BufferId id) -> TensorBase * {
-            auto sp = arena_->getSharedTensor(id);
-            TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(arena_->getTensor(id));
+            auto sp = core_.arena()->getSharedTensor(id);
+            TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
             if (!t)
                 throw std::invalid_argument("NemoChonk auxiliary state missing admitted arena buffer: " +
                                             std::string(bufferIdName(id)));
@@ -92,7 +179,7 @@ namespace llaminar2
         TensorBase *mqa_v = requireBuf(BufferId::NEMOCHONK_MQA_V_CACHE);
         TensorBase *idx_k = requireBuf(BufferId::NEMOCHONK_IDX_K_CACHE);
 
-        const DeviceId device = config_.default_device;
+        const DeviceId device = core_.config().default_device;
         if (device.is_gpu())
         {
             (void)ExplicitGPUStream(publicationStream);
@@ -118,11 +205,11 @@ namespace llaminar2
             std::memset(gdp_rec->raw_mutable_data(), 0, gdp_rec->size_bytes());
         }
 
-        const auto &cfg = *config_.nemochonk;
+        const auto &cfg = *core_.config().nemochonk;
         std::vector<NemoChonkAuxiliaryState::MQALayerSlot> mqa_layers;
         int mqa_ordinal = 0;
-        const int first_layer = config_.pp_layer_offset;
-        for (int local_l = 0; local_l < config_.n_layers; ++local_l)
+        const int first_layer = core_.config().pp_layer_offset;
+        for (int local_l = 0; local_l < core_.config().n_layers; ++local_l)
         {
             const int layer = first_layer + local_l;
             if (!cfg.isGDPLayer(static_cast<uint32_t>(layer)))
@@ -133,7 +220,7 @@ namespace llaminar2
             std::make_unique<NemoChonkAuxiliaryState>(NemoChonkAuxiliaryState::Params{
                 .cache = cache,
                 .device = device,
-                .max_seq_len = config_.max_seq_len,
+                .max_seq_len = core_.config().max_seq_len,
                 .mqa_head_dim = static_cast<int>(cfg.mqa().head_dim),
                 .idx_head_dim = static_cast<int>(cfg.mqa().indexer_dim),
                 .gdp_conv_state = gdp_conv,
@@ -148,9 +235,9 @@ namespace llaminar2
 
     PreparedWeightRef NemoChonkGraph::findPreparedRef(const std::string &name, DeviceId device) const
     {
-        if (!prepared_weight_store_ || !weight_bindings_.original_frozen_source)
+        if (!core_.preparedWeightStore() || !core_.weightBindings().original_frozen_source)
             return {};
-        const auto &frozen = *weight_bindings_.original_frozen_source;
+        const auto &frozen = *core_.weightBindings().original_frozen_source;
         for (const auto &b : frozen.bindings())
         {
             if (b.identity.canonical_name == name &&
@@ -158,7 +245,7 @@ namespace llaminar2
                  (b.residency.resident_device && *b.residency.resident_device == device) ||
                  b.residency.home_device == device))
             {
-                if (auto ref = preparedRefForGraphWeight(&b, device); ref.has_value())
+                if (auto ref = core_.preparedRefForGraphWeight(&b, device); ref.has_value())
                     return *ref;
             }
         }
@@ -182,7 +269,7 @@ namespace llaminar2
             "NemoChonkGraph uses persistent cooperative per-layer megakernels exclusively; legacy fragmented buildAttentionGraph is forbidden");
     }
 
-    std::optional<std::string> NemoChonkGraph::buildCustomMegakernelTrunkAndFinalNorm(
+    std::optional<std::string> NemoChonkGraph::buildMegakernelTrunkAndFinalNorm(
         ComputeGraph &graph,
         const ForwardInput &input,
         TensorBase *embed_output,
@@ -190,29 +277,29 @@ namespace llaminar2
         int total_tokens,
         DeviceId device)
     {
-        if (!config_.nemochonk)
-            throw std::invalid_argument("NemoChonkGraph requires authenticated config_.nemochonk");
-        if (!arena_)
+        if (!core_.config().nemochonk)
+            throw std::invalid_argument("NemoChonkGraph requires authenticated core_.config().nemochonk");
+        if (!core_.arena())
             throw std::invalid_argument("NemoChonkGraph requires bound BufferArena");
 
-        const auto &cfg = *config_.nemochonk;
+        const auto &cfg = *core_.config().nemochonk;
         const int H = static_cast<int>(cfg.activations().compute);
         const int D_latent = static_cast<int>(cfg.moe().latent_dim);
-        const int tp_size = std::max(1, config_.tp_ctx ? config_.tp_ctx->degree() : 1);
+        const int tp_size = std::max(1, core_.config().tp_ctx ? core_.config().tp_ctx->degree() : 1);
         const int gdp_h_local = static_cast<int>(cfg.gdp().num_heads) / tp_size;
         const int mqa_q_local = static_cast<int>(cfg.mqa().query_heads) / tp_size;
 
         auto requireBuf = [&](BufferId id) -> TensorBase * {
-            auto sp = arena_->getSharedTensor(id);
-            TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(arena_->getTensor(id));
+            auto sp = core_.arena()->getSharedTensor(id);
+            TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
             if (!t)
                 throw std::runtime_error("NemoChonkGraph missing required arena buffer: " +
                                          std::string(bufferIdName(id)));
             return t;
         };
         auto optBuf = [&](BufferId id) -> TensorBase * {
-            auto sp = arena_->getSharedTensor(id);
-            return sp ? sp.get() : dynamic_cast<TensorBase *>(arena_->getTensor(id));
+            auto sp = core_.arena()->getSharedTensor(id);
+            return sp ? sp.get() : dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
         };
 
         TensorBase *streams_buf = requireBuf(BufferId::NEMOCHONK_STREAMS);
@@ -232,9 +319,9 @@ namespace llaminar2
         // NemoChonk-specific tensor (HC, GDP, MQA/DSA indexer, MoE latent/router)
         // resolves directly from the canonical frozen source on `device`.
         std::unordered_map<std::string, const WeightBinding *> frozen_by_name;
-        if (weight_bindings_.original_frozen_source)
+        if (core_.weightBindings().original_frozen_source)
         {
-            const auto &all = weight_bindings_.original_frozen_source->bindings();
+            const auto &all = core_.weightBindings().original_frozen_source->bindings();
             frozen_by_name.reserve(all.size());
             for (const auto &b : all)
             {
@@ -260,7 +347,7 @@ namespace llaminar2
             if (const auto *b = findBinding(wname))
             {
                 ref.tensor = b->tensor;
-                if (auto pref = preparedRefForGraphWeight(b, device); pref.has_value())
+                if (auto pref = core_.preparedRefForGraphWeight(b, device); pref.has_value())
                     ref.prepared_ref = *pref;
             }
             else
@@ -278,7 +365,7 @@ namespace llaminar2
         const int past_len = (input.position_ids && total_tokens > 0)
                                  ? std::max(0, input.position_ids[0])
                                  : ((!device.is_gpu() && input.kv_cache)
-                                        ? static_cast<int>(input.kv_cache->sequenceState(config_.pp_layer_offset, 0).cached_tokens)
+                                        ? static_cast<int>(input.kv_cache->sequenceState(core_.config().pp_layer_offset, 0).cached_tokens)
                                         : 0);
         // Only prefill bucket / grouped MTP verifier graphs carry live row count in
         // sequence_lengths_device; M=1 decode carries total cached sequence length there.
@@ -313,24 +400,24 @@ namespace llaminar2
                 }
             }
         }
-        auto weight_mgr = model_ctx_ ? model_ctx_->concreteWeightManager() : nullptr;
+        auto weight_mgr = core_.modelContext() ? core_.modelContext()->concreteWeightManager() : nullptr;
 
         std::string prev_node = initial_prev_node;
         NemoChonkPrevEpilogueParams pending_epilogue{};
         pending_epilogue.kind = nemochonk::PrevEpilogueKind::InitWideResFromEmbed;
         pending_epilogue.prev_ar_buf = embed_output;
-        pending_epilogue.prev_ar_buf_id = embeddingBufferId();
+        pending_epilogue.prev_ar_buf_id = BufferId::HIDDEN_STATE;
 
         int gdp_ordinal = 0;
         int mqa_ordinal = 0;
-        const int first_layer = config_.pp_layer_offset;
-        const int layer_count = config_.n_layers;
+        const int first_layer = core_.config().pp_layer_offset;
+        const int layer_count = core_.config().n_layers;
 
         for (int local_l = 0; local_l < layer_count; ++local_l)
         {
             const int layer = first_layer + local_l;
             const uint32_t ul = static_cast<uint32_t>(layer);
-            const LayerWeights lw = layerWeightsForGraph(local_l);
+            const LayerWeights lw = core_.layerWeightsForGraph(local_l);
             const auto &nc = lw.nemochonk;
             const std::string lp = "blk." + std::to_string(layer) + ".";
             const bool is_gdp = cfg.isGDPLayer(ul);
@@ -346,7 +433,7 @@ namespace llaminar2
                 p.layer_idx = layer;
                 p.gdp_layer_ordinal = gdp_ordinal++;
                 p.device = device;
-                p.prepared_store = prepared_weight_store_;
+                p.prepared_store = core_.preparedWeightStore();
                 p.prev_epilogue = pending_epilogue;
                 p.streams = streams_buf;
                 p.shortcut_out = shortcut_buf;
@@ -380,7 +467,7 @@ namespace llaminar2
                 p.ssm_state = gdp_ssm_state;
                 p.conv_snapshot = gdp_conv_snap;
                 p.ssm_snapshot = gdp_ssm_snap;
-                p.snapshot_slots = nemoChonkGDPSnapshotSlots(config_.mtp);
+                p.snapshot_slots = nemoChonkGDPSnapshotSlots(core_.config().mtp);
                 p.save_mtp_snapshot = is_mtp_verifier && total_tokens <= p.snapshot_slots && gdp_conv_snap && gdp_ssm_snap;
                 p.d_model = H;
                 p.h_local = gdp_h_local;
@@ -401,7 +488,7 @@ namespace llaminar2
                 p.layer_idx = layer;
                 p.mqa_layer_ordinal = mqa_ordinal++;
                 p.device = device;
-                p.prepared_store = prepared_weight_store_;
+                p.prepared_store = core_.preparedWeightStore();
                 p.prev_epilogue = pending_epilogue;
                 p.streams = streams_buf;
                 p.shortcut_out = shortcut_buf;
@@ -439,7 +526,7 @@ namespace llaminar2
                 p.idx_heads = static_cast<int>(cfg.mqa().indexer_heads);
                 p.idx_dim = static_cast<int>(cfg.mqa().indexer_dim);
                 p.idx_top_k = static_cast<int>(cfg.mqa().indexer_top_k);
-                p.max_seq_len = config_.max_seq_len;
+                p.max_seq_len = core_.config().max_seq_len;
                 p.max_rows = total_tokens;
                 p.past_len = past_len;
                 p.device_live_rows = live_rows_dev;
@@ -455,13 +542,13 @@ namespace llaminar2
             prev_node = mixer_node;
 
             // 2. Mixer PeerPush AllReduce (when TP > 1)
-            if (needsTPAllreduce())
+            if (core_.needsTPAllreduce())
             {
                 const std::string ar_node = "nemochonk_L" + std::to_string(layer) + "_mixer_ar";
                 std::optional<NativeAllreduceRequestRows> ar_rows;
                 if (device.is_gpu() && live_rows_dev)
                     ar_rows.emplace(1, total_tokens, H, live_rows_dev);
-                auto ar_stage = createTPAllreduceStage(
+                auto ar_stage = core_.createTPAllreduceStage(
                     mixer_out_buf, static_cast<std::size_t>(total_tokens) * H,
                     device, layer, /*is_attention=*/true, ar_node, BufferId::NEMOCHONK_MIXER_OUT,
                     {}, std::nullopt, ar_rows, input.execution_phase);
@@ -491,7 +578,7 @@ namespace llaminar2
             NemoChonkFFNMoEMegakernelStage::Params fp;
             fp.layer_idx = layer;
             fp.device = device;
-            fp.prepared_store = prepared_weight_store_;
+            fp.prepared_store = core_.preparedWeightStore();
             fp.streams = streams_buf;
             fp.attn_out = mixer_out_buf;
             fp.shortcut_in = shortcut_buf;
@@ -563,7 +650,7 @@ namespace llaminar2
             prev_node = ffn_node;
 
             // 4. Single Fused FFN PeerPush AllReduce ([M, H] for DenseFFN or [M, H + 768] for MoE!)
-            if (needsTPAllreduce())
+            if (core_.needsTPAllreduce())
             {
                 const std::string ar_node = "nemochonk_L" + std::to_string(layer) + "_ffn_ar";
                 const int ar_cols = is_moe ? (H + D_latent) : H;
@@ -571,7 +658,7 @@ namespace llaminar2
                 std::optional<NativeAllreduceRequestRows> ar_rows;
                 if (device.is_gpu() && live_rows_dev)
                     ar_rows.emplace(1, total_tokens, ar_cols, live_rows_dev);
-                auto ar_stage = createTPAllreduceStage(
+                auto ar_stage = core_.createTPAllreduceStage(
                     ffn_out_tensor, ar_elems, device, layer, /*is_attention=*/false, ar_node, ffn_out_id,
                     {}, std::nullopt, ar_rows, input.execution_phase);
                 if (ar_stage)
@@ -601,29 +688,29 @@ namespace llaminar2
             }
         }
 
-        // 6. Trunk Final Readout megakernel: applies L39 epilogue + hc_head_read + output_norm -> buffers_.layer_buffers.normalized
+        // 6. Trunk Final Readout megakernel: applies L39 epilogue + hc_head_read + output_norm -> core_.buffers().layer_buffers.normalized
         const std::string final_node = "nemochonk_trunk_final_readout";
         NemoChonkHeadMTPMegakernelStage::Params hp;
         hp.stage_name = final_node;
         hp.device = device;
-        hp.prepared_store = prepared_weight_store_;
+        hp.prepared_store = core_.preparedWeightStore();
         hp.mode = nemochonk::HeadMTPMegakernelInvocation::Mode::TrunkFinalReadout;
         hp.prev_epilogue = pending_epilogue;
         hp.streams = streams_buf;
-        hp.output = buffers_.layer_buffers.normalized;
+        hp.output = core_.buffers().layer_buffers.normalized;
         hp.output_buffer_id = BufferId::NORMALIZED;
         hp.pre_norm_hidden_out = optBuf(BufferId::HIDDEN_STATE);
         hp.pre_norm_hidden_buffer_id = BufferId::HIDDEN_STATE;
         hp.scratch = scratch_buf;
-        hp.hc_head_read = findTensor("hc_head_read.weight", weights_.nemochonk_hc_head_read);
-        hp.norm_w = modelFinalNorm();
+        hp.hc_head_read = findTensor("hc_head_read.weight", core_.weights().nemochonk_hc_head_read);
+        hp.norm_w = core_.modelFinalNorm();
         hp.d_model = H;
         hp.d_latent = D_latent;
         hp.max_rows = total_tokens;
         hp.device_live_rows = live_rows_dev;
         hp.device_cached_tokens_mut = seq_cached_mut;
         hp.device_ring_head_mut = seq_ring_head_mut;
-        hp.max_ctx = config_.max_seq_len;
+        hp.max_ctx = core_.config().max_seq_len;
         hp.rms_eps = cfg.rmsNormEps();
 
         stageResidency(device).prepare(hp);
@@ -639,25 +726,25 @@ namespace llaminar2
         const MTPForwardInput &input,
         MTPForwardOutput &output)
     {
-        if (!config_.nemochonk)
-            throw std::invalid_argument("NemoChonkGraph::buildMTPGraph requires authenticated config_.nemochonk");
-        if (!arena_)
+        if (!core_.config().nemochonk)
+            throw std::invalid_argument("NemoChonkGraph::buildMTPGraph requires authenticated core_.config().nemochonk");
+        if (!core_.arena())
             throw std::invalid_argument("NemoChonkGraph::buildMTPGraph requires bound BufferArena");
         if (depth != 0 || input.batch_size <= 0 || input.seq_len <= 0 || (!input.kv_cache_only && input.seq_len != 1))
             throw std::invalid_argument("NemoChonkGraph::buildMTPGraph requires depth=0, positive shape, and seq_len=1 for draft");
 
-        const DeviceId device = input.device.is_valid() ? input.device : config_.default_device;
+        const DeviceId device = input.device.is_valid() ? input.device : core_.config().default_device;
         auto construction_input = mtpForwardConstructionInput(input);
         construction_input.device = device;
-        ForwardInputConstructionScope construction_scope(*this, construction_input);
+        ParticipantGraphCore::ForwardInputConstructionScope construction_scope(core_, construction_input);
         ComputeGraph graph;
         applyForwardGraphConstructionIntent(graph, construction_input);
 
-        const auto &cfg = *config_.nemochonk;
+        const auto &cfg = *core_.config().nemochonk;
         const int total_tokens = input.batch_size * input.seq_len;
         const int H = static_cast<int>(cfg.activations().compute);
         const int D_latent = static_cast<int>(cfg.moe().latent_dim);
-        const int tp_size = std::max(1, config_.tp_ctx ? config_.tp_ctx->degree() : 1);
+        const int tp_size = std::max(1, core_.config().tp_ctx ? core_.config().tp_ctx->degree() : 1);
         const int mqa_q_local = static_cast<int>(cfg.mqa().query_heads) / tp_size;
         const int source_layer = weights.source_layer_index >= 0
                                      ? weights.source_layer_index
@@ -666,8 +753,8 @@ namespace llaminar2
         const std::string lp = "blk." + std::to_string(source_layer) + ".";
 
         auto requireBuf = [&](BufferId id) -> TensorBase * {
-            auto sp = arena_->getSharedTensor(id);
-            TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(arena_->getTensor(id));
+            auto sp = core_.arena()->getSharedTensor(id);
+            TensorBase *t = sp ? sp.get() : dynamic_cast<TensorBase *>(core_.arena()->getTensor(id));
             if (!t)
                 throw std::runtime_error("NemoChonkGraph::buildMTPGraph missing arena buffer: " +
                                          std::string(bufferIdName(id)));
@@ -684,8 +771,8 @@ namespace llaminar2
 
         // Compute the blk.40 MQA KV slot ordinal (immediately after all trunk MQA layers).
         int mqa_mtp_ordinal = 0;
-        const int first_layer = config_.pp_layer_offset;
-        const int end_layer = std::min<int>(first_layer + config_.n_layers, static_cast<int>(cfg.mainLayers()));
+        const int first_layer = core_.config().pp_layer_offset;
+        const int end_layer = std::min<int>(first_layer + core_.config().n_layers, static_cast<int>(cfg.mainLayers()));
         for (int l = first_layer; l < end_layer; ++l)
         {
             if (!cfg.isGDPLayer(static_cast<uint32_t>(l)))
@@ -693,9 +780,9 @@ namespace llaminar2
         }
 
         std::unordered_map<std::string, const WeightBinding *> frozen_by_name;
-        if (weight_bindings_.original_frozen_source)
+        if (core_.weightBindings().original_frozen_source)
         {
-            const auto &all = weight_bindings_.original_frozen_source->bindings();
+            const auto &all = core_.weightBindings().original_frozen_source->bindings();
             frozen_by_name.reserve(all.size());
             for (const auto &b : all)
             {
@@ -724,7 +811,7 @@ namespace llaminar2
             if (b)
             {
                 ref.tensor = b->tensor;
-                if (auto pref = preparedRefForGraphWeight(b, device); pref.has_value())
+                if (auto pref = core_.preparedRefForGraphWeight(b, device); pref.has_value())
                     ref.prepared_ref = *pref;
             }
             if (ref.prepared_ref.kind == PreparedWeightKind::None)
@@ -771,28 +858,28 @@ namespace llaminar2
         graph.addNode(prefix + "embedding",
                       ComputeStageFactory::createEmbedding({
                           .device_id = device,
-                          .mpi_ctx = mpi_ctx_.get(),
-                          .embed_table = modelEmbeddingTable(),
+                          .mpi_ctx = core_.mpiContext().get(),
+                          .embed_table = core_.modelEmbeddingTable(),
                           .token_ids = input.draft_token_ids,
                           .token_ids_device = input.draft_token_ids_device,
                           .output = output.embedding,
                           .num_tokens = total_tokens,
                           .d_model = H,
-                          .vocab_size = config_.vocab_size,
-                          .vocab_offset = embeddingVocabOffsetForCurrentGraph(device),
-                          .local_vocab_size = modelEmbeddingTable() ? static_cast<int>(modelEmbeddingTable()->rows()) : 0,
+                          .vocab_size = core_.config().vocab_size,
+                          .vocab_offset = core_.embeddingVocabOffsetForCurrentGraph(device),
+                          .local_vocab_size = core_.modelEmbeddingTable() ? static_cast<int>(core_.modelEmbeddingTable()->rows()) : 0,
                           .output_buffer_id = BufferId::MTP_EMBEDDING,
-                          .prepared_ref = preparedRefForGraphWeight(modelEmbeddingBinding(), device),
-                          .prepared_store = prepared_weight_store_,
+                          .prepared_ref = core_.preparedRefForGraphWeight(core_.modelEmbeddingBinding(), device),
+                          .prepared_store = core_.preparedWeightStore(),
                       }),
                       device);
         std::string prev_node = prefix + "embedding";
-        if (usesVocabParallelEmbeddingForCurrentGraph() && needsTPAllreduce())
+        if (core_.usesVocabParallelEmbeddingForCurrentGraph() && core_.needsTPAllreduce())
         {
             std::optional<NativeAllreduceRequestRows> emb_ar_rows;
             if (device.is_gpu() && live_rows_dev)
                 emb_ar_rows.emplace(input.batch_size, input.seq_len, static_cast<std::size_t>(H), live_rows_dev);
-            auto ar = createTPAllreduceStage(
+            auto ar = core_.createTPAllreduceStage(
                 output.embedding,
                 static_cast<std::size_t>(total_tokens) * static_cast<std::size_t>(H),
                 device, -1, /*is_attention=*/false, prefix + "embedding_allreduce",
@@ -812,7 +899,7 @@ namespace llaminar2
             NemoChonkHeadMTPMegakernelStage::Params mp;
             mp.stage_name = mix_node;
             mp.device = device;
-            mp.prepared_store = prepared_weight_store_;
+            mp.prepared_store = core_.preparedWeightStore();
             mp.mode = nemochonk::HeadMTPMegakernelInvocation::Mode::MTPInputMix;
             mp.embd_in = output.embedding;
             mp.embd_buffer_id = BufferId::MTP_EMBEDDING;
@@ -843,7 +930,7 @@ namespace llaminar2
             p.layer_idx = source_layer;
             p.mqa_layer_ordinal = mqa_mtp_ordinal;
             p.device = device;
-            p.prepared_store = prepared_weight_store_;
+            p.prepared_store = core_.preparedWeightStore();
             p.streams = output.projected;
             p.streams_buffer_id = BufferId::MTP_PROJECTED;
             p.shortcut_out = has_pre_exp_norm ? shortcut_buf : nullptr;
@@ -880,7 +967,7 @@ namespace llaminar2
             p.idx_heads = static_cast<int>(cfg.mqa().indexer_heads);
             p.idx_dim = static_cast<int>(cfg.mqa().indexer_dim);
             p.idx_top_k = static_cast<int>(cfg.mqa().indexer_top_k);
-            p.max_seq_len = config_.max_seq_len;
+            p.max_seq_len = core_.config().max_seq_len;
             p.max_rows = total_tokens;
             p.past_len = past_len;
             p.device_live_rows = live_rows_dev;
@@ -899,15 +986,15 @@ namespace llaminar2
 
         if (input.kv_cache_only)
         {
-            sealInferenceTransactionGraph(graph, prev_node);
+            core_.sealInferenceTransactionGraph(graph, prev_node);
             return graph;
         }
 
         // 4. blk.40 Mixer PeerPush AllReduce
-        if (needsTPAllreduce())
+        if (core_.needsTPAllreduce())
         {
             const std::string ar_node = prefix + "mixer_ar";
-            auto ar_stage = createTPAllreduceStage(
+            auto ar_stage = core_.createTPAllreduceStage(
                 mixer_out_buf, static_cast<std::size_t>(total_tokens) * static_cast<std::size_t>(H),
                 device, source_layer, /*is_attention=*/true, ar_node, BufferId::NEMOCHONK_MIXER_OUT,
                 {}, std::nullopt, std::nullopt, ForwardExecutionPhase::Decode);
@@ -921,11 +1008,11 @@ namespace llaminar2
 
         // 5. blk.40 Latent Shortcut MoE megakernel (plain residual on output.projected)
         {
-            auto weight_mgr = model_ctx_ ? model_ctx_->concreteWeightManager() : nullptr;
+            auto weight_mgr = core_.modelContext() ? core_.modelContext()->concreteWeightManager() : nullptr;
             NemoChonkFFNMoEMegakernelStage::Params fp;
             fp.layer_idx = source_layer;
             fp.device = device;
-            fp.prepared_store = prepared_weight_store_;
+            fp.prepared_store = core_.preparedWeightStore();
             fp.streams = output.projected;
             fp.streams_buffer_id = BufferId::MTP_PROJECTED;
             fp.attn_out = mixer_out_buf;
@@ -980,11 +1067,11 @@ namespace llaminar2
         }
 
         // 6. blk.40 Fused MoE PeerPush AllReduce ([M, H + D_latent])
-        if (needsTPAllreduce())
+        if (core_.needsTPAllreduce())
         {
             const std::string ar_node = prefix + "ffn_ar";
             const std::size_t ar_elems = static_cast<std::size_t>(total_tokens) * static_cast<std::size_t>(H + D_latent);
-            auto ar_stage = createTPAllreduceStage(
+            auto ar_stage = core_.createTPAllreduceStage(
                 ffn_ar_buf, ar_elems, device, source_layer, /*is_attention=*/false,
                 ar_node, BufferId::NEMOCHONK_MOE_FUSED_AR,
                 {}, std::nullopt, std::nullopt, ForwardExecutionPhase::Decode);
@@ -1002,7 +1089,7 @@ namespace llaminar2
             NemoChonkHeadMTPMegakernelStage::Params hp;
             hp.stage_name = readout_node;
             hp.device = device;
-            hp.prepared_store = prepared_weight_store_;
+            hp.prepared_store = core_.preparedWeightStore();
             hp.mode = nemochonk::HeadMTPMegakernelInvocation::Mode::MTPFinalReadout;
             hp.prev_epilogue.kind = nemochonk::PrevEpilogueKind::MTPPlainResidualMoELatentUp;
             hp.prev_epilogue.prev_ar_buf = ffn_ar_buf;
@@ -1027,10 +1114,10 @@ namespace llaminar2
         }
 
         // 8. Shared LM Head + terminal logits collective (with compact shard argmax when enabled)
-        const bool mirror_mtp_lm_head = mirroredMTPHeadConfigured();
-        MirroredMTPHeadScope mirrored_head_scope(*this, mirror_mtp_lm_head);
-        const FinalProjectionPolicy mtp_final_projection = resolveFinalProjectionPolicy({
-            .norm_source = FinalNormSource::MTPSidecarNorm,
+        const bool mirror_mtp_lm_head = core_.mirroredMTPHeadConfigured();
+        ParticipantGraphCore::MirroredMTPHeadScope mirrored_head_scope(core_, mirror_mtp_lm_head);
+        const ParticipantGraphCore::FinalProjectionPolicy mtp_final_projection = core_.resolveFinalProjectionPolicy({
+            .norm_source = ParticipantGraphCore::FinalNormSource::MTPSidecarNorm,
             .mtp_norm = findTensor(lp + "nextn.shared_head_norm.weight", weights.final_norm),
             .full_vocab_output = output.logits,
             .column_parallel_output = output.logits,
@@ -1039,13 +1126,13 @@ namespace llaminar2
             .compute_all_positions = true,
         });
         const bool spans_multiple_global_ranks =
-            (config_.tp_ctx != nullptr && !config_.tp_ctx->isLocal() && config_.tp_ctx->degree() > 1) ||
-            (config_.tp_ctx == nullptr && mpi_ctx_ != nullptr && mpi_ctx_->world_size() > 1);
+            (core_.config().tp_ctx != nullptr && !core_.config().tp_ctx->isLocal() && core_.config().tp_ctx->degree() > 1) ||
+            (core_.config().tp_ctx == nullptr && core_.mpiContext() != nullptr && core_.mpiContext()->world_size() > 1);
         const auto mtp_logits_collective = resolveMTPTerminalLogitsCollective({
-            .layout = config_.mtpTerminalLogitsLayout(),
+            .layout = core_.config().mtpTerminalLogitsLayout(),
             .sidecar_produces_logits = true,
             .spans_multiple_global_ranks = spans_multiple_global_ranks,
-            .native_local_gpu_tp = config_.hasNativeLocalVocabularyGather(),
+            .native_local_gpu_tp = core_.config().hasNativeLocalVocabularyGather(),
         });
         const bool use_compact_shard_argmax =
             input.compact_shard_argmax &&
@@ -1060,7 +1147,7 @@ namespace llaminar2
         {
             fused_shard_argmax = LMHeadStage::FusedShardLocalArgmax{
                 .pairs_output = output.gathered_logits,
-                .vocab_offset = config_.tp_device_idx * config_.vocab_local,
+                .vocab_offset = core_.config().tp_device_idx * core_.config().vocab_local,
                 .argmax_partial_values_device = input.argmax_partial_values_device,
                 .argmax_partial_indices_device = input.argmax_partial_indices_device,
                 .argmax_partial_capacity = input.argmax_partial_capacity,
@@ -1069,13 +1156,13 @@ namespace llaminar2
             };
         }
 
-        const auto lm_prepared_ref = preparedRefForGraphWeight(mtp_final_projection.lm_head_binding, device);
+        const auto lm_prepared_ref = core_.preparedRefForGraphWeight(mtp_final_projection.lm_head_binding, device);
         const bool use_shadow_screen =
             use_fused_lm_head_argmax &&
-            config_.tp_ctx && config_.tp_ctx->degree() > 1 &&
+            core_.config().tp_ctx && core_.config().tp_ctx->degree() > 1 &&
             LMHeadStage::isPreparedWeightEligibleForShadowScreen(
-                config_.lm_head_shadow_screen_policy,
-                prepared_weight_store_,
+                core_.config().lm_head_shadow_screen_policy,
+                core_.preparedWeightStore(),
                 lm_prepared_ref,
                 mtp_final_projection.serial_equivalent_partition_width,
                 nullptr);
@@ -1094,11 +1181,11 @@ namespace llaminar2
                 .use_prefill_replay_row_offset = false,
                 .compute_all_positions = true,
                 .fused_shard_local_argmax = std::move(fused_cfg),
-                .lm_head_shadow_screen_policy = config_.lm_head_shadow_screen_policy,
+                .lm_head_shadow_screen_policy = core_.config().lm_head_shadow_screen_policy,
                 .input_buffer_id = BufferId::MTP_HIDDEN,
                 .output_buffer_id = BufferId::MTP_LOGITS,
                 .prepared_ref = lm_prepared_ref,
-                .prepared_store = prepared_weight_store_,
+                .prepared_store = core_.preparedWeightStore(),
             };
         };
 
@@ -1115,7 +1202,7 @@ namespace llaminar2
                           ComputeStageFactory::createLMHead(makeLMParams(std::move(phase_a))),
                           device);
             graph.addDependency(prefix + "lm_head_shadow_screen", prev_node);
-            const std::string seed_gathered = addTerminalLogitsCollectiveToGraph(
+            const std::string seed_gathered = core_.addTerminalLogitsCollectiveToGraph(
                 graph, prefix + "lm_head_shadow_screen", {
                     .collective = mtp_logits_collective,
                     .local_logits = output.logits,
@@ -1129,7 +1216,7 @@ namespace llaminar2
                 });
             auto phase_b = *fused_shard_argmax;
             phase_b.shadow_phase = LMHeadStage::ShadowScreenPhase::CompactAndRefine;
-            phase_b.shadow_seed_participants = config_.tp_ctx->degree();
+            phase_b.shadow_seed_participants = core_.config().tp_ctx->degree();
             phase_b.shadow_gather_offset_floats = gather_offset_floats;
             graph.addNode(prefix + "lm_head",
                           ComputeStageFactory::createLMHead(makeLMParams(std::move(phase_b))),
@@ -1154,8 +1241,8 @@ namespace llaminar2
             shard_params.local_logits = output.logits;
             shard_params.pairs_output = output.gathered_logits;
             shard_params.rows = DeviceRowRange::fullyActive(total_tokens);
-            shard_params.local_vocabulary = config_.vocab_local;
-            shard_params.vocab_offset = config_.tp_device_idx * config_.vocab_local;
+            shard_params.local_vocabulary = core_.config().vocab_local;
+            shard_params.vocab_offset = core_.config().tp_device_idx * core_.config().vocab_local;
             shard_params.argmax_partial_values_device = input.argmax_partial_values_device;
             shard_params.argmax_partial_indices_device = input.argmax_partial_indices_device;
             shard_params.argmax_partial_capacity = input.argmax_partial_capacity;
@@ -1167,7 +1254,7 @@ namespace llaminar2
             terminal_dep = shard_stage_name;
         }
 
-        const std::string terminal_node = addTerminalLogitsCollectiveToGraph(graph, terminal_dep, {
+        const std::string terminal_node = core_.addTerminalLogitsCollectiveToGraph(graph, terminal_dep, {
             .collective = mtp_logits_collective,
             .local_logits = output.logits,
             .full_logits = output.gathered_logits,
@@ -1179,7 +1266,7 @@ namespace llaminar2
             .compact_shard_argmax = use_compact_shard_argmax,
             .compact_shard_argmax_top2 = use_fused_lm_head_argmax && device.is_cuda(),
         });
-        sealInferenceTransactionGraph(graph, terminal_node);
+        core_.sealInferenceTransactionGraph(graph, terminal_node);
         return graph;
     }
 

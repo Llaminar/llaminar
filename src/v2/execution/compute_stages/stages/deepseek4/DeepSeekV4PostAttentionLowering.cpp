@@ -417,7 +417,7 @@ namespace
                 const auto *const p = prefill();
                 if (raw_)
                 {
-                    const auto *const pos = std::get_if<Qwen4ExpNativeIntInput>(&raw_->positions.value);
+                    const auto *const pos = std::get_if<NativeIntInput>(&raw_->positions.value);
                     const auto *const originalPos = p ? p->positions : std::get<ExactDecodeRow>(rows_).snapshot().position;
                     const auto bytes = static_cast<std::size_t>(raw_->window) * raw_->format.entryBytes();
                     requirePost(pos && pos->owner == device() && pos->data == originalPos && pos->capacity == m &&
@@ -650,7 +650,7 @@ namespace
                 const auto &p = shard_->declaration();
                 const auto &attn = cut.sum->params();
                 const auto &ffn = cut.ffnSum->params();
-                const auto originalSum = [&](const auto &sum, Qwen4ExpFloatBinding block) {
+                const auto originalSum = [&](const auto &sum, FloatBinding block) {
                     return sum.tp_ctx && sum.tp_ctx->isLocal() && sum.tp_ctx->degree() > 1 &&
                         sum.tp_ctx->backend() == CollectiveBackendType::NCCL && sum.tensor == block.tensor &&
                         !block.byteOffset && sum.tensor_buffer_id == block.buffer && sum.precision == "fp32" &&
@@ -799,7 +799,7 @@ namespace
         {
             StageDumpInfo out;
             const auto m = static_cast<std::size_t>(extent().rows);
-            const auto append = [&](const char *name, Qwen4ExpFloatBinding v, std::size_t columns) {
+            const auto append = [&](const char *name, FloatBinding v, std::size_t columns) {
                 const auto *const base = static_cast<const std::byte *>(v.tensor->raw_data());
                 out.outputs.push_back({.name = name, .data = base ? base + v.byteOffset : nullptr,
                     .rows = m, .cols = columns, .dtype = "FP32", .element_size = sizeof(float),
@@ -1056,7 +1056,7 @@ namespace
             return const_cast<void *>(t->gpu_data_ptr());
         }
         /** @brief Typed original arena view, including legal subview offsets. */
-        float *f32(Qwen4ExpFloatBinding v, std::size_t cells, bool output = false)
+        float *f32(FloatBinding v, std::size_t cells, bool output = false)
         {
             if (!v.tensor || v.tensor->native_type() != TensorType::FP32 || v.byteOffset > v.tensor->size_bytes() ||
                 !cells || cells > (v.tensor->size_bytes() - v.byteOffset) / sizeof(float))
