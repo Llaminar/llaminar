@@ -563,10 +563,27 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
             return chosen;
         }
     };
-    // One CTA owns an original 16-key QK tile. Consume the packed record
-    // directly; a disjoint score loan, if present, never aliases split partials.
+    /** @brief Bounded transient QK image, retired before the first merged output.
+     * Each CTA publishes a 16-key by 16-head tile. Two head groups, four
+     * partitions and ten tiles per partition need exactly 80 such tiles.
+     * The final 16 occupy Wo-A's FP32 destination, not a second score row.
+     * Only scalar alignment is guaranteed and neither view is read across
+     * its physical endpoint. All ranks use their own participant-local banks.
+     */
+    struct QKWave
+    {
+        float *attention;
+        float *lowRank;
+        static constexpr unsigned tileWords = 16 * 16;
+        static constexpr unsigned firstTiles = 32 * 512 / tileWords;
+        static_assert((2 * 4 * 10 - firstTiles) * tileWords == 4 * 1024);
+        __device__ __forceinline__ float *tile(unsigned job) const
+        {
+            return job < firstTiles ? attention + job * tileWords : lowRank + (job - firstTiles) * tileWords;
+        }
+    };
     __device__ __forceinline__ void qkStrip(const SparseAttentionArgs &a, int pos, StripPlan plan, unsigned task,
-                                            SparsePartitionScratch &s, float *loan)
+                                            SparsePartitionScratch &s, float *logits)
     {
         const int lane = stripTid() & 31, w = stripTid() / 32, g = lane / 4, t = lane % 4;
         const int tile = task / 2, group = task % 2, k0 = tile * 16;
@@ -604,11 +621,7 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
 #pragma unroll
         for (int z = 0; z < 8; ++z)
             sum += s.partial[z][stripTid() / 16][lane & 15];
-        if (loan)
-            loan[task * 256u + stripTid()] = sum * a.scale;
-        else
-            a.partial[(group * 4 + tile / plan.per) * 16 * 514 + ((tile % plan.per) % 10) * 256 + stripTid()] =
-                sum * a.scale;
+        logits[stripTid()] = sum * a.scale;
     }
 #endif
 
@@ -626,11 +639,10 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
 #endif
 #if defined(DSV4_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
     // One CTA owns 64 contiguous channels, 16 heads and one entire original partition.
-    // Read all logits first, then release the whole score arena to the original partial views.
-    template <bool Single, class Grid>
+    // Each thread reads its own logits. The first CTA join below publishes all shared keys.
+    template <bool Single>
     __device__ __forceinline__ void pvStrip(const SparseAttentionArgs &a, ResidentSparseDecodeRow row, StripPlan plan,
-                                            StripPV &s, const float *loan, Grid grid, int base, float &m, float &l,
-                                            float (&o)[4])
+                                            StripPV &s, QKWave wave, int base, float &m, float &l, float (&o)[4])
     {
         const int task = blockIdx.x;
         const int slice = task & 7, group = (task / 8) % 2, chunk = task / (8 * 2);
@@ -644,8 +656,10 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
             for (int k = 0; k < count; ++k)
             {
                 if (k < count)
-                    s.logits[k][stripTid()] = loan ? loan[((first + k) * 2 + group) * 256 + stripTid()]
-                                                   : a.partial[(group * 4 + chunk) * 16 * 514 + k * 256 + stripTid()];
+                {
+                    const unsigned width = min(10, plan.per - base);
+                    s.logits[k][stripTid()] = wave.tile((chunk * width + k) * 2 + group)[stripTid()];
+                }
             }
 #pragma unroll 1
             for (int k = 0; k < count; ++k)
@@ -686,9 +700,8 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
                 }
             }
         }
-        // A disjoint score loan needs no grid-wide release before partial writes.
-        // All threads still join their CTA before reading the shared PV images.
-        if (!loan) grid.sync();
+        // Partials are disjoint from all QK readers. No grid-wide release
+        // is needed here. A following QK wave or merge waits at the caller.
         if (task >= plan.pv) return;
         if (!base)
         {
@@ -752,7 +765,7 @@ namespace llaminar2::deepseek4::cuda_detail::pre_sum
                     mmaBF16(o, s.pairs[k][z][lane], b0, b1);
             }
         }
-        // Publish once, only after ALL readers released the final score image.
+        // Publish only the final wave. Earlier partial values stay live in registers.
         if constexpr (!Single)
             if (base + 10 < plan.per) return;
         float *out = a.partial + (group * 4 + chunk) * 16 * 514;

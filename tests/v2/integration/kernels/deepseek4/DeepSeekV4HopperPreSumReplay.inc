@@ -184,7 +184,8 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
                 inv.priorFFN =
                     HCWriteArgs{row, hc, hidden, reducedFFN.data, ptr(Post), ptr(Comb), trunk.data, trunk.data};
             }
-            constexpr int window = 128, topK = 512, scoreRows = 2, context = 1048576;
+            constexpr int window = 128, topK = 512, context = 1048576;
+            const int scoreRows = guard == 1 ? 1 : 2;
             constexpr float poison = -797.f;
             constexpr int marker = 117527;
             const PackedKVEntryFormat fmt{dim, 64};
@@ -260,10 +261,10 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
                     storage == IndexerStorage::MXFP4 ? ActivationQuant::HadamardE4M3 : ActivationQuant::HadamardFP4;
                 ASSERT_THROW((void)prepare(foreign, sparse, output), std::invalid_argument);
                 bad = sparse;
-                bad.indexer->scoreRows = 1;
+                bad.indexer->scoreRows = 0;
                 ASSERT_THROW((void)prepare(inv, bad, output), std::invalid_argument);
                 bad = sparse;
-                bad.attention.partial = scores.data + pitch + 3;
+                bad.attention.partial = scores.data + pitch - 1;
                 ASSERT_THROW((void)prepare(inv, bad, output), std::invalid_argument);
                 bad = sparse;
                 bad.indexer->pool += 4;
@@ -280,7 +281,17 @@ TEST_F(DeepSeekV4CUDAKernels, HopperPreSumReplay)
             unpaired.lowRank.rank = 2048;
             unpaired.lowRank.groupWidth = 8192;
             ASSERT_THROW((void)prepare(inv, sparse, unpaired), std::invalid_argument);
+            // The final 16 QK tiles reuse the original Wo-A output. Reject
+            // even shifted, partial overlaps before admitting a graph node.
+            for (float *alias : {partial.data + 2, attention.data + 3, reinterpret_cast<float *>(ring.data + 20), ptr(QueryB) + 1,
+                                 sum.data + 2, ptr(RawKV) + 1})
+            {
+                auto overlap = output;
+                overlap.lowRank.output = alias;
+                ASSERT_THROW((void)prepare(inv, sparse, overlap), std::invalid_argument);
+            }
             auto fused = prepare(inv, sparse, output);
+            ASSERT_EQ(fused.decodeMode(), backend::NativeAttentionDecodeMode::PreSum);
             ASSERT_THROW(fused.record(stream_, 8u), std::invalid_argument);
             ASSERT_THROW(fused.record(nullptr, 9u), std::invalid_argument);
             ASSERT_TRUE(graph.beginCapture());

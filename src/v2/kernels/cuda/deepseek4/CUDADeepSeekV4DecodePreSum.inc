@@ -260,34 +260,15 @@ namespace llaminar2::deepseek4::cuda
                               (a.attention.access == CompressedAccess::All && a.attention.ratio == 128))))
                 backend::invalidDeviceState();
 
-            float *loan = nullptr;
+            const backend::pre_sum::QKWave wave{a.attention.output, after.a.output};
             unsigned completedRaw = 0;
-            if constexpr (Selected)
-            {
-                static_assert(Selected);
-                const auto &i = a.shortlist.indexer;
-                const auto &att = a.attention;
-                const int pos = static_cast<int>(start);
-                const int rawFirst = max(0, pos - (att.window - 1));
-                const int rawCount = pos - rawFirst + 1;
-                const int liveKeys = rawCount + min(att.topK, (pos + 1) / att.ratio);
-                const SparseSpreadGeometry geometry{a.admittedContext,  att.window,  att.ratio, att.topK,
-                                                    att.format.headDim, i.scoreRows, i.poolRows};
-                if (pos >= a.admittedContext || !geometry.fits()) backend::invalidDeviceState();
-                {
-                    // The live suffix is exactly 256 floats per admitted packed key.
-                    // A ragged first frame may have fewer keys than QK tasks: in
-                    // that case preserve the original in-partial release protocol.
-                    if (2u * ((unsigned(liveKeys) + 15u) / 16u) <= static_cast<unsigned>(liveKeys))
-                        loan = i.scores + i.poolRows;
-                }
-            }
             if constexpr (Selected)
             {
                 const auto &s = a.shortlist;
                 const auto &i = s.indexer;
-                if (i.heads != 64 || i.format.headDim != 128 || i.format.fp8() != (Keys == PreSumKeys::E4M3) ||
-                    i.topK != 512 || s.work.interval != 4u)
+                if (a.admittedContext <= 0 || start >= unsigned(a.admittedContext) || i.heads != 64 ||
+                    i.format.headDim != 128 || i.format.fp8() != (Keys == PreSumKeys::E4M3) || i.topK != 512 ||
+                    s.work.interval != 4u)
                     backend::invalidDeviceState();
                 const auto span = OrderedVisibleTileSpan::atOrAfter(start, 1, s.firstCompetitivePosition);
                 const auto tiles = s.work.count(span);
@@ -317,15 +298,16 @@ namespace llaminar2::deepseek4::cuda
                 }
                 if (tiles) grid.sync();
                 // Complete 16-key raw tiles (including the current chunk key) do
-                // not consume selected IDs. Only use the disjoint suffix; CTA0
+                // not consume selected IDs. Use the unpublished output banks; CTA0
                 // retains the score prefix and exclusively publishes the shortlist.
-                if (tiles && loan)
+                if (tiles)
                 {
                     const backend::pre_sum::StripPlan strip(a.attention, start, 1, 2);
                     completedRaw = min(gridDim.x - 1u, static_cast<unsigned>(strip.raw / 16) * 2u);
                     if (blockIdx.x && blockIdx.x <= completedRaw)
                         backend::pre_sum::qkStrip(a.attention, start, strip, blockIdx.x - 1u,
-                                                  *reinterpret_cast<backend::SparsePartitionScratch *>(scratch), loan);
+                                                  *reinterpret_cast<backend::SparsePartitionScratch *>(scratch),
+                                                  wave.tile(blockIdx.x - 1u));
                 }
                 if (!blockIdx.x)
                 {
@@ -365,17 +347,18 @@ namespace llaminar2::deepseek4::cuda
                     const int chunk = job / (width * 2);
                     const unsigned task = Selected ? job : job + (chunk * (strip.per - width) + base) * 2;
                     backend::pre_sum::qkStrip(a.attention, position, strip, task,
-                                              *reinterpret_cast<backend::SparsePartitionScratch *>(scratch), loan);
+                                              *reinterpret_cast<backend::SparsePartitionScratch *>(scratch),
+                                              wave.tile(job));
                     __syncthreads();
                 }
                 grid.sync();
                 backend::pre_sum::pvStrip<Selected>(a.attention, row, strip,
-                                                    *reinterpret_cast<backend::pre_sum::StripPV *>(scratch), loan, grid,
-                                                    base, m, l, o);
-                // Every PV reader retires before its warp peers reuse their shared bank.
-                // The !loan grid join INSIDE pvStrip already retired all global reads.
+                                                    *reinterpret_cast<backend::pre_sum::StripPV *>(scratch), wave, base,
+                                                    m, l, o);
+                // Exactly one grid release between waves. Retire both the
+                // shared bank and all global QK readers before reusing them.
                 if constexpr (!Selected)
-                    if (base + 10 < strip.per) __syncthreads();
+                    if (base + 10 < strip.per) grid.sync();
             }
             grid.sync(); // The ordered combine reads only this position's issued partitions.
             for (unsigned tile = blockIdx.x; tile < 2u * static_cast<unsigned>(a.attention.heads); tile += gridDim.x)
@@ -480,7 +463,7 @@ namespace llaminar2::deepseek4::cuda
             if (selected)
             {
                 const auto &i = *binding.indexer;
-                if (mode != NativeAttentionDecodeMode::Spread || i.heads != 64 ||
+                if (mode != NativeAttentionDecodeMode::PreSum || binding.admittedContext <= 0 || i.heads != 64 ||
                     i.format.storage != index.geometry.indexerStorage || index.geometry.headDim != 128 ||
                     i.format.headDim != 128 || i.topK != 512 || i.stripeDegree || h.indexFinish.heads != 64 ||
                     h.indexFinish.headDim != 128 ||
@@ -489,10 +472,10 @@ namespace llaminar2::deepseek4::cuda
                     i.query != h.indexFinish.data || h.indexFinish.positions != a.positions ||
                     i.weights != first.indexer->weights.output || first.indexer->weights.columns != 64 ||
                     i.pool != index.pool || i.poolRows != index.geometry.poolRows ||
-                    i.poolRows != pool.geometry.poolRows || i.poolRows < binding.admittedContext / 4 ||
+                    i.poolRows != pool.geometry.poolRows || i.poolRows < 1 + (binding.admittedContext - 1) / 4 ||
                     reinterpret_cast<std::uintptr_t>(i.pool) % alignof(float))
                     throw std::invalid_argument(
-                        "DeepSeek-V4 pre-sum requires original Hopper CSA keys, weights and bounded score suffix");
+                        "DeepSeek-V4 pre-sum requires original Hopper CSA keys, weights and score row");
             }
             if (out.arithmetic != Program::BF16 || w.columns != 4096 || w.a.format != WeightFormat::BF16 ||
                 w.a.groups != 4 || w.a.rank != 1024 || w.a.groupWidth != 4096 || w.a.input != a.output ||
@@ -504,17 +487,34 @@ namespace llaminar2::deepseek4::cuda
             // channel into the unused suffix of each QK slot. Keep them disjoint from
             // every concurrent query, state, selection and attention operand. The final
             // QK join retires ALL suffix readers before PV replaces the partial image.
-            const auto scratch = reinterpret_cast<std::uintptr_t>(a.partial);
-            constexpr auto bytes = deepSeekV4SparseAttentionPartialElements(32, 512) * sizeof(float);
-            const auto disjoint = [scratch](const void *ptr, std::size_t n) {
-                const auto base = reinterpret_cast<std::uintptr_t>(ptr);
-                if (n && (!ptr || (base <= scratch ? scratch - base < n : base - scratch < bytes)))
-                    throw std::invalid_argument(
-                        "DeepSeek-V4 pre-sum query fragment scratch aliases a live reader or writer");
+            // These three mutable banks have overlapping lifetimes, even
+            // when only the last HCA wave fills the low-rank destination.
+            struct Bank
+            {
+                const void *ptr;
+                std::size_t bytes;
             };
+            const Bank banks[] = {{a.partial, deepSeekV4SparseAttentionPartialElements(32, 512) * sizeof(float)},
+                                  {a.output, 32 * 512 * sizeof(float)},
+                                  {w.a.output, 4 * 1024 * sizeof(float)}};
+            const auto exclude = [](Bank x, Bank y) {
+                const auto p = reinterpret_cast<std::uintptr_t>(x.ptr);
+                const auto q = reinterpret_cast<std::uintptr_t>(y.ptr);
+                if (!p || !q || (p <= q ? q - p < x.bytes : p - q < y.bytes))
+                    throw std::invalid_argument("DeepSeek-V4 pre-sum transient banks alias a live reader or writer");
+            };
+            exclude(banks[0], banks[1]);
+            exclude(banks[0], banks[2]);
+            exclude(banks[1], banks[2]);
+            const auto disjoint = [&](const void *ptr, std::size_t n) {
+                for (auto bank : banks)
+                    exclude(bank, {ptr, n});
+            };
+            disjoint(w.a.weight, 4096u * 4096u * sizeof(std::uint16_t));
+            disjoint(w.floatingWeights, 4096u * 4096u * sizeof(std::uint16_t));
+            disjoint(w.projection, 4096u * sizeof(float));
             disjoint(a.query, 32 * 512 * sizeof(float));
             disjoint(a.chunkKV, 512 * sizeof(float));
-            disjoint(a.output, 32 * 512 * sizeof(float));
             disjoint(a.sinks, 32 * sizeof(float));
             disjoint(a.positions, sizeof(std::int32_t));
             disjoint(a.rawRing, 128u * a.format.entryBytes());

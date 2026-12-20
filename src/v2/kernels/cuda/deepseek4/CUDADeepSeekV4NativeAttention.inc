@@ -663,8 +663,8 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
             const SparseSpreadGeometry geometry{p.admittedContext, a.window, a.ratio,
                 a.topK, a.format.headDim, i.scoreRows, i.poolRows};
             p.decodeMode = nativeAttentionDecodeMode(device, b.phase, geometry);
-            if (cut && p.decodeMode==NativeAttentionDecodeMode::Spread){
-                // The live score loan may be read as peers publish their partials.
+            if (cut){
+                // The live score prefix can be read concurrently with QK publication.
                 // Check the entire original bindings once, before capture. Compare
                 // distances, not end pointers, to avoid wrapping an address.
                 const auto scores=reinterpret_cast<std::uintptr_t>(i.scores);
@@ -707,6 +707,7 @@ NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, co
         }
         if (cut)
         {
+            p.decodeMode = NativeAttentionDecodeMode::PreSum;
             p.preSum.emplace(bindPreSum(device, cut->ingress, b, cut->projection, p.decodeMode));
             function = !p.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreSumWindowOrHCA)
                 : p.indexed->indexer.format.fp8() ? reinterpret_cast<const void *>(&deepSeekV4PreSumCSA)

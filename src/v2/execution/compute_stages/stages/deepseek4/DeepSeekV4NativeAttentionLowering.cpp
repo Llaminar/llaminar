@@ -442,7 +442,7 @@ namespace
             }
             if (ingress_)
             {
-                mix(0x50524553554d0001ull);
+                mix(0x50524553554d0002ull);
                 mix(ingress_->graphCaptureVariantSignature());
             }
             if (fused_) mix(fused_->graphCaptureVariantSignature());
@@ -530,6 +530,7 @@ namespace
 
         [[nodiscard]] cuda::NativeAttentionDecodeMode admittedDecodeMode() const
         {
+            if (ingress_) return cuda::NativeAttentionDecodeMode::PreSum;
             return cuda::nativeAttentionDecodeMode(device(), rows_.phase, admittedSpreadGeometry());
         }
 

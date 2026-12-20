@@ -8,7 +8,7 @@
 namespace llaminar2::deepseek4
 {
 /** @test Near misses cannot acquire a Hopper entry on the strength of the head count alone. */
-TEST(DeepSeekV4DecodePreSum, LocalGeometryAndScoreLoanContract)
+TEST(DeepSeekV4DecodePreSum, LocalGeometryAndPublicationBankContract)
 {
     using Layout = DecodeAttentionLayout;
     constexpr auto bf16 = TensorType::BF16;
@@ -17,12 +17,12 @@ TEST(DeepSeekV4DecodePreSum, LocalGeometryAndScoreLoanContract)
         .q_rank = 1024, .o_groups = 8, .o_rank = 1024, .window = 128, .index_heads = 64,
         .index_head_dim = 128, .index_topk = 512, .rope_dim = 64};
     for (auto format : {IndexerStorage::MXFP4, IndexerStorage::HopperE4M3})
-    for (int context : {33024, 1048576})
+    for (int context : {2051, 2052, 33024, 1048575, 1048576})
     for (int participant : {0, 1})
     {
         DeepSeekV4AttentionShard local{participant, participant * 4, 4, participant * 32, 32};
-        DeepSeekV4StateLayout state{.window = 128, .csaPoolRows = context / 4, .hcaPoolRows = context / 128,
-            .indexerScoreRows = 1 + (640 * 256 + context / 4 - 1) / (context / 4),
+        DeepSeekV4StateLayout state{.window = 128, .csaPoolRows = (context + 3) / 4, .hcaPoolRows = (context + 127) / 128,
+            .indexerScoreRows = 1,
             .kv = {512, 64}, .indexer = {128, format}};
         auto layout = [&](int ratio, int major = 9, int minor = 0, HopperIngressKernel ingress = HopperIngressKernel::HotBF16,
                           TensorType a = TensorType::BF16, TensorType b = TensorType::BF16) {

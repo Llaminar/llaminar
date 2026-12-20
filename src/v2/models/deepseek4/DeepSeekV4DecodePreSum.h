@@ -3,13 +3,12 @@
  *
  * A fixed Hopper strip requires a complete group-aligned shard. Neither the
  * number of other participants nor the location of their experts determines
- * its arithmetic. The CSA score suffix must fit the admitted context; the
- * selector cannot borrow storage from a different physical graph family.
+ * its arithmetic. A single index score row is sufficient. The bounded QK wave
+ * uses the unpublished attention and Wo-A destinations, never a score suffix.
  */
 #pragma once
 #include "DeepSeekV4BufferLayout.h"
 #include "DeepSeekV4TensorParallelGeometry.h"
-#include "kernels/cuda/deepseek4/CUDADeepSeekV4SpreadGeometry.h"
 #include "kernels/deepseek4/DeepSeekV4PrefillIngressPlan.h"
 
 namespace llaminar2::deepseek4
@@ -30,8 +29,8 @@ namespace llaminar2::deepseek4
             (ratio != 0 && ratio != 4 && ratio != 128))
             return DecodeAttentionLayout::Independent;
         if (ratio == 4 && (m.index_heads != 64 || m.index_head_dim != 128 || m.index_topk != 512 ||
-            !state.indexer.valid() || state.indexer.headDim != 128 || state.csaPoolRows < context / 4 ||
-            !cuda::SparseSpreadGeometry{context, 128, 4, 512, 512, state.indexerScoreRows, state.csaPoolRows}.fits()))
+            !state.indexer.valid() || state.indexer.headDim != 128 || state.csaPoolRows < 1 + (context - 1) / 4 ||
+            state.indexerScoreRows < 1))
             return DecodeAttentionLayout::Independent;
         return DecodeAttentionLayout::HopperPreSum;
     }

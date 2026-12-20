@@ -1,23 +1,25 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 20
 
-**Status:** The branch includes the paired receiver, Hopper post and fixed-row pre-sum.
-Pre110 timing is **not** branch-head evidence. Both [90% targets](DEEPSEEK_V4_ROOFLINE.md)
-remain open. TC8 [prefill](DEEPSEEK_V4_PREFILL.md) and [answers](DEEPSEEK_V4_ACCURACY.md)
-apply only to `de90071e7`.
+Both [90% targets](DEEPSEEK_V4_ROOFLINE.md) remain open. Pre110 timing is historical.
+TC8 [prefill](DEEPSEEK_V4_PREFILL.md) and [answers](DEEPSEEK_V4_ACCURACY.md) apply
+only to `de90071e7`.
 
 ## Fixed-row TP decode checkpoint
 
-On SM90 with 32 local heads, four groups and eligible BF16 projections, one cooperative
-grid runs ingress, shortlist, sparse attention, raw publication and Wo before the peer sum.
-It reuses the split partials for query fragments. CSA requires sufficient score space;
-E4M3 and MXFP4 keys have distinct scoring entries. Other layouts keep separate owners.
+On SM90 with 32 local heads, four groups and eligible BF16 weights, one grid runs
+through Wo before the peer sum. QK borrows the unpublished attention and Wo-A
+outputs (64 + 16 tiles). PV reads them before either output is committed. This
+needs one CSA score row. E4M3 and MXFP4 keep their own arithmetic.
 
-Release core `9bf54ba5bcd31e01`: three entries, 80 registers, no spills, ≤296,192 bytes
-including helpers. Guarded `HopperPreSumReplay` compared four independent compute nodes
-against one fixed node with no mutable launch sites. Both alignments, both key formats,
-resets and the 1M frontier passed, as did `HopperPostReplay` (`71440f377f24a77d`).
-TP2 matched TC8 on 104 FP32 vocabulary rows including reset. The WHILE transaction
-had 188 nodes, not an execution count (`4625299b7e956fa6`).
+Core `fcafbc75aff24816`: three entries, 80 registers, no spills, ≤292,608 bytes
+including helpers. Guarded pre/post replay passed (`870a76933120645e`), including
+one and two score rows, reset, both alignments and the 1M frontier. Four reference
+compute nodes became one fixed cooperative node with no mutable launch sites.
+
+104 TP2 and 38 static mixed FP32 vocabulary rows matched TC8 byte-for-byte
+including resets (`e209a95c84e3e052`, `53b1aca579b4a40f`). Dynamic mixed replay
+matched 32K → 307 twice and retired 98 promotion/demotion pairs in 17 waves
+(`8227573a41381d27`). This is not a speed, profitability or launch-count result.
 
 ## Transport checkpoint
 

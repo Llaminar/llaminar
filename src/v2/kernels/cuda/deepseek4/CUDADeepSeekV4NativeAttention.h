@@ -59,7 +59,7 @@ namespace llaminar2::deepseek4::cuda
         SparseQueryImage sparseImage = SparseQueryImage::FloatHeads; ///< Typed main attention operand.
     };
 
-    enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread };
+    enum class NativeAttentionDecodeMode : std::uint8_t { NotDecode, Direct, Spread, PreSum };
     struct SparseSpreadGeometry;
     /** @brief Stable launch form from immutable admitted geometry, usable before preparation. */
     [[nodiscard]] NativeAttentionDecodeMode nativeAttentionDecodeMode(DeviceId device,
