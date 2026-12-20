@@ -3,7 +3,13 @@
 Current state of DeepSeek-V4 prefill on CUDA, mainly the two-H100 NVL dense TP2 lane. Model and topology
 support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_ACCURACY.md`](DEEPSEEK_V4_ACCURACY.md).
 
-## Target
+## Current target
+
+The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
+at 90%. The measured TC8 median below reaches 21.65%. Counted prefill still has
+separate ingress and attention work; the fixed decode cut does not change it.
+
+## Historical vLLM comparison
 
 Cold, uncached 32,768-token prefill on two H100 NVL with TP2 in **≤ 2.032868296 s**, with answer quality
 at least that of the vLLM deployment. Compare the same cards, IDs and 1,048,576 context, not identical

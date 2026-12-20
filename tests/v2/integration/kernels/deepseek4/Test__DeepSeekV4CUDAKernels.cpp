@@ -859,6 +859,7 @@ TEST_F(DeepSeekV4CUDAKernels, DecodeCompressorCommitReplay)
 
 #include "DeepSeekV4DecodeOutputReplay.inc"
 #include "DeepSeekV4DecodeIngressReplay.inc"
+#include "DeepSeekV4HopperPreSumReplay.inc"
 #include "DeepSeekV4PrefillTileReplay.inc"
 #include "DeepSeekV4PrefillFloatingTileReplay.inc"
 #include "kernels/deepseek4/DeepSeekV4PrefillPostWorkspace.h"

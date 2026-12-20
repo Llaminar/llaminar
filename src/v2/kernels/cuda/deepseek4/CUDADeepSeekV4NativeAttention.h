@@ -66,6 +66,8 @@ namespace llaminar2::deepseek4::cuda
         NativeAttentionPhase phase, const SparseSpreadGeometry &geometry);
 
     /** @brief Prepared graph-only attention chain, with no manufactured storage or launch arguments. */
+    struct DecodeIngressBinding;
+    struct AttentionOutputPartialBinding;
     class NativeAttentionProgram final
     {
     public:
@@ -73,6 +75,10 @@ namespace llaminar2::deepseek4::cuda
         [[nodiscard]] static NativeAttentionProgram prepare(DeviceId device, const NativeAttentionBinding &binding,
             std::uint64_t workspaceGeneration,
             NativeCoResidencyReservation reserve = NativeCoResidencyReservation::none());
+        /** @brief Seal one fixed-row cooperative TP entry against all three producer and consumer roles. */
+        [[nodiscard]] static NativeAttentionProgram preparePreSum(DeviceId, const DecodeIngressBinding &,
+            const NativeAttentionBinding &, const AttentionOutputPartialBinding &, std::uint64_t,
+            NativeCoResidencyReservation);
         /** @brief Record one selector and its exact original prefill or decode work/retirement roles. */
         void record(void *stream, std::uint64_t workspaceGeneration) const;
         /** @return Launch specialization sealed at preparation and embedded at capture. */
@@ -80,6 +86,9 @@ namespace llaminar2::deepseek4::cuda
     private:
         friend class DenseTPPrefillGridControl;
         struct Impl;
+        struct PreSumCut;
+        static NativeAttentionProgram prepareRegion(DeviceId, const NativeAttentionBinding &, std::uint64_t,
+            NativeCoResidencyReservation, const PreSumCut *);
         /** @brief Retain the immutable native arguments and exact observed program resources. */
         explicit NativeAttentionProgram(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
         std::shared_ptr<const Impl> impl_;

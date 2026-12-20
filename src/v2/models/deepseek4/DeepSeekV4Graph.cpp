@@ -60,6 +60,7 @@
 #ifdef HAVE_CUDA
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4NativeAttention.h"
 #include "DeepSeekV4OutputSplitPlan.h"
+#include "DeepSeekV4DecodePreSum.h"
 #include "kernels/cuda/deepseek4/CUDADeepSeekV4PrefillGridControl.h"
 #endif
 #include "../../execution/compute_stages/ComputeStageFactory.h"
@@ -1193,7 +1194,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     // The cache owns no DeepSeek-V4 payload; the terminal layer publishes the
     // forward's real rows to its device frontier exactly once (GPU). CPU
     // execution keeps positions in the orchestrator's host state.
-    if (standaloneFrontier)
+    if (standaloneFrontier && !(tp && decode_row))
         bank_writers.push_back(prim(prefix + "sequence_frontier", Stage::AdvanceSequenceFrontier{kv_cache, layer_idx,
             positions}, {prefix + "attention"}));
 
@@ -1220,6 +1221,15 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
         GraphComposer tpComposer(graph);
         (void)tpComposer.add({.name = attentionResult, .stage = std::move(sum), .device = device,
             .data_deps = {tpComposer.ref(wo_b)}});
+        // The frontier is a cache publication, not a local arithmetic role. In
+        // fixed TP decode the previous attention exit is inside the new body;
+        // publish once at its exit, still before the explicit collective.
+        if (standaloneFrontier && decode_row)
+        {
+            const auto retirement = prim(prefix + "sequence_frontier",
+                Stage::AdvanceSequenceFrontier{kv_cache, layer_idx, positions}, {wo_b});
+            graph.addDependency(attentionResult, retirement);
+        }
     }
     const auto terminal = addBranchBlockWrite(graph, std::move(*read), buffers, attentionResult);
 #ifdef HAVE_CUDA
@@ -1251,7 +1261,9 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
     if (tp && !workspace_declaration)
         tpProjection.emplace(deepseek4::AttentionProjectionFrontier{composer.ref(wo_a), composer.ref(wo_b),
             composer.ref(attentionResult), composer.ref(terminal), composer.ref(raw_store)});
-    if (prefill_rows || (decode_row && resident_layer))
+    // The local TP fixed row contracts after the prior reduced FFN publication
+    // is attached. Until then retain its declared inputs and both sum edges.
+    if (prefill_rows || (decode_row && resident_layer && !tp))
         deepseek4::lowerNativeAttention(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                           : deepseek4::AttentionIngressRows{*prefill_rows},
             {shortlist, composer.ref(prefix + "attention"), composer.ref(raw_store),
@@ -1264,7 +1276,7 @@ ComputeGraph DeepSeekV4Graph::buildAttentionGraph(
             fusedWo ? &tpProjection.value() : nullptr);
     // A non-executable declaration contributes the staging/collective geometry
     // before device row owners exist. It can never submit the primitive nodes.
-    if (tpProjection && !fusedWo)
+    if (tpProjection && !fusedWo && !decode_row)
         deepseek4::lowerAttentionProjectionPartial(graph, decode_row ? deepseek4::AttentionIngressRows{*decode_row}
                                                                      : deepseek4::AttentionIngressRows{*prefill_rows}, *tpProjection);
     else if (standalone_counted_output)
@@ -1417,6 +1429,41 @@ void DeepSeekV4Graph::postLayerComposition(ComputeGraph &graph, const LayerCompo
         if (layer.layer > config_.pp_layer_offset)
             deepseek4::lowerPriorFFNIntoIngress(graph, composer.ref(layer.input_boundary),
                 composer.ref(prefix + "q_norm_rope"));
+        if (decode)
+        {
+            const auto raw = composer.ref(prefix + "raw_store");
+            const deepseek4::AttentionProjectionFrontier output{composer.ref(prefix + "wo_a"), composer.ref(prefix + "wo_b"),
+                frontiers.projectionSum, frontiers.attentionWrite, raw};
+            std::optional<GraphNodeRef> index;
+            const auto &m = *config_.deepseek_v4;
+            const int ratio = m.layer(layer.layer).ratio;
+            if (ratio == 4) index.emplace(composer.ref(prefix + "idx_topk"));
+            const deepseek4::NativeAttentionRegion region{index, composer.ref(prefix + "attention"), raw,
+                deepseek4::NativeAttentionRegion::RawPublication::WithinOutputProjection};
+            const auto bindings = layerWeightBindingsForGraph(layer.layer);
+            const auto &w = bindings.deepseek_v4;
+            const auto encoding = [](const WeightBinding *weight) {
+                if (!weight || !weight->tensor)
+                    throw std::invalid_argument("DeepSeek-V4 fixed attention lost an original projection");
+                return weight->tensor->native_type();
+            };
+            deepseek4::IngressSources sources;
+            visitDeepSeekV4HopperIngressSources(w, ratio, [&](deepseek4::HopperIngressRole role, const WeightBinding *weight) {
+                sources.bind(role, encoding(weight));
+            });
+            const auto &hw = cudaHardwareMetadata().at(layer.device.ordinal);
+            const auto layout = deepseek4::decodeAttentionLayout(DeepSeekV4MemoryGeometry::fromConfig(m),
+                attentionShard(layer.device), ratio, config_.max_seq_len, stateLayout(), hw.sm_major, hw.sm_minor,
+                deepseek4::HopperIngressPlan::resolve(sources.formats()).kernel(), encoding(w.output_a), encoding(w.output_b));
+            const deepseek4::AttentionIngressRows fixed{*decode};
+            if (layout == deepseek4::DecodeAttentionLayout::HopperPreSum)
+                deepseek4::lowerNativeAttention(graph, fixed, region, &output, composer.ref(prefix + "q_norm_rope"));
+            else
+            {
+                deepseek4::lowerNativeAttention(graph, fixed, region);
+                deepseek4::lowerAttentionProjectionPartial(graph, fixed, output);
+            }
+        }
         deepseek4::lowerPackedPostAttention(graph, prefill ? deepseek4::AttentionIngressRows{*prefill}
                                                          : deepseek4::AttentionIngressRows{*decode},
             frontiers, deepseek4::PostAttentionBoundary::LocalIntermediateShard);

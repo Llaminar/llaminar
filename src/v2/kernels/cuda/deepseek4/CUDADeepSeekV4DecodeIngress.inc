@@ -259,8 +259,10 @@ struct DecodeIngressProgram::Impl
     unsigned blocks;
 };
 
-DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const DecodeIngressBinding &inv,
-    std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+namespace {
+/** @brief Resolve fixed-row operands once. The caller admits only its own resident entry. */
+struct IngressOperands { DecodeIngressArgs args; bool general, lookahead; unsigned packed; };
+IngressOperands prepareIngressOperands(DeviceId device, const DecodeIngressBinding &inv)
 {
     const auto &h = inv.read;
     if (!device.is_cuda() || !fixedIngress(h.extent) || h.head || h.hc <= 0 || h.hc > 4 || h.hidden <= 0 ||
@@ -348,6 +350,14 @@ DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const Decode
         const auto &projection = args.bottleneck.projections[i];
         lookahead = projection.kind == ingress_projection::DecodeKind::BF16 && projection.reduction == 1024;
     }
+    return {args, general, lookahead, packed};
+}
+}
+
+DecodeIngressProgram DecodeIngressProgram::prepare(DeviceId device, const DecodeIngressBinding &inv,
+    std::uint64_t workspaceGeneration, NativeCoResidencyReservation reserve)
+{
+    const auto [args, general, lookahead, packed] = prepareIngressOperands(device, inv);
     const auto fn = lookahead ? (general ? reinterpret_cast<const void *>(&decodeAttentionIngressKernel<true, true>)
                                          : reinterpret_cast<const void *>(&decodeAttentionIngressKernel<false, true>))
                             : general ? reinterpret_cast<const void *>(&decodeAttentionIngressKernel<true>)

@@ -1,11 +1,23 @@
 # DeepSeek-V4 ordinary decode on two H100 NVLs — Dec 20
 
-**Status:** The branch includes the paired LL64 receiver and the Hopper post below.
-The best measured **development build** also includes a fused pre-sum that is not yet
-on the branch. Its 10.696 ms/token is **not** a branch-head or component measurement.
-It reaches 23.16% of the provisional useful-work roofline, short of the 90% goal.
-The [prefill](DEEPSEEK_V4_PREFILL.md) and [answer](DEEPSEEK_V4_ACCURACY.md) results for
-`de90071e7` (TC8) remain scoped to that build.
+**Status:** The branch includes the paired receiver, Hopper post and fixed-row pre-sum.
+Pre110 timing is **not** branch-head evidence. Both [90% targets](DEEPSEEK_V4_ROOFLINE.md)
+remain open. TC8 [prefill](DEEPSEEK_V4_PREFILL.md) and [answers](DEEPSEEK_V4_ACCURACY.md)
+apply only to `de90071e7`.
+
+## Fixed-row TP decode checkpoint
+
+On SM90 with 32 local heads, four groups and eligible BF16 projections, one cooperative
+grid runs ingress, shortlist, sparse attention, raw publication and Wo before the peer sum.
+It reuses the split partials for query fragments. CSA requires sufficient score space;
+E4M3 and MXFP4 keys have distinct scoring entries. Other layouts keep separate owners.
+
+Release core `9bf54ba5bcd31e01`: three entries, 80 registers, no spills, ≤296,192 bytes
+including helpers. Guarded `HopperPreSumReplay` compared four independent compute nodes
+against one fixed node with no mutable launch sites. Both alignments, both key formats,
+resets and the 1M frontier passed, as did `HopperPostReplay` (`71440f377f24a77d`).
+TP2 matched TC8 on 104 FP32 vocabulary rows including reset. The WHILE transaction
+had 188 nodes, not an execution count (`4625299b7e956fa6`).
 
 ## Transport checkpoint
 

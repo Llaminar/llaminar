@@ -14,6 +14,7 @@
 
 #ifdef HAVE_CUDA
 #include "DeepSeekV4PrimitiveStage.h"
+#include "DeepSeekV4PreSumIngress.h"
 #include "models/deepseek4/DeepSeekV4IngressIdentity.h"
 #include "execution/compute_stages/stages/GEMMStage.h"
 #include "execution/local_execution/device/DeviceWorkspaceManager.h"
@@ -183,7 +184,7 @@ namespace
     }
 
     /** @brief Bind immutable prepared weight and mutable output only during cold capture preparation. */
-    class RetainedAttentionIngress final : public IComputeStage, public IWorkspaceConsumer, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
+    class RetainedAttentionIngress final : public PreSumIngressOwner, public ICUDANativeArrivalCaptureStage, public ICapturedCoResidentStage
     {
         struct View
         {
@@ -216,7 +217,7 @@ namespace
     public:
         /** @brief Seal one exact phase and every externally observable original physical root. */
         RetainedAttentionIngress(DeviceId device, LocalIngressRows rows, Declaration decl)
-            : IComputeStage(device), rows_(std::move(rows)), decl_(std::move(decl))
+            : PreSumIngressOwner(device), rows_(std::move(rows)), decl_(std::move(decl))
         {
             const auto &h = decl_.read;
             require(!h.head && h.hc > 0 && h.hc <= 4 && h.hidden > 0 && h.gain && h.post && h.comb &&
@@ -282,6 +283,39 @@ namespace
             auto decl = decl_;
             decl.priorFFN = std::move(write);
             return std::make_unique<RetainedAttentionIngress>(device(), rows_, std::move(decl));
+        }
+        /** @brief New cold operand owner; no program or lease can cross graph contraction. */
+        std::unique_ptr<PreSumIngressOwner> forPreSum(const ExactDecodeRow &row) const
+        {
+            const auto *prior = std::get_if<ExactDecodeRow>(&rows_);
+            require(prior && device() == row.device() && positions() == row.snapshot().position &&
+                prior->snapshot().cached_tokens == row.snapshot().cached_tokens && !workspace_ && !program_ && !cut_,
+                "DeepSeek-V4 pre-sum ingress lost the original cold position authority");
+            auto next = std::make_unique<RetainedAttentionIngress>(device(), rows_, decl_);
+            next->role_ = Role::PreSum;
+            return next;
+        }
+        const cuda::DecodeIngressBinding &operands(void *stream) const override
+        {
+            verify(stream);
+            require(cut_.has_value(), "DeepSeek-V4 pre-sum has no retained ingress image");
+            return *cut_;
+        }
+        void requireInputs(const StageGPUExecution &exec) const override
+        {
+            verify(exec.nativeStream());
+            for (const auto &v : views_)
+            {
+                if (!v.output || v.readsOldCarry) exec.requirePreparedInput(v.binding.tensor);
+                if (v.output) exec.requirePreparedOutput(v.binding.tensor);
+            }
+            for (const auto &p : pools_) exec.requirePreparedOutput(p.binding.tensor);
+            for (const auto &w : weights_) exec.requirePreparedInput(const_cast<TensorBase *>(w.source));
+        }
+        void publishOutputs(const StageGPUExecution &exec) const override
+        {
+            for (const auto &v : views_) if (v.output) exec.publish(v.binding.tensor);
+            for (const auto &p : pools_) exec.publish(p.binding.tensor);
         }
         /** @return The original counted TP layer identity, never a new sizing authority. */
         std::shared_ptr<cuda::DenseTPPrefillGridControl> denseGridFor(const ExactPrefillIngressRows &expected) const
@@ -357,7 +391,7 @@ namespace
         /** @brief Only a retired stage may change its original workspace manager. */
         void bindWorkspace(DeviceWorkspaceManager *workspace) override
         {
-            require(!program_ || workspace_ == workspace, "Cannot replace retained DeepSeek-V4 ingress workspace");
+            require((!program_ && !cut_) || workspace_ == workspace, "Cannot replace retained DeepSeek-V4 ingress workspace");
             workspace_ = workspace;
         }
         /** @brief Unbind after executable retirement, never while a recorded address remains live. */
@@ -373,7 +407,7 @@ namespace
             require(ctx && ctx->deviceId() == device() && workspace_ && workspace_->device() == device() &&
                     reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive(),
                 "DeepSeek-V4 ingress needs the original cold CUDA worker and stream");
-            if (program_) { verify(stream); return true; }
+            if (program_ || cut_) { verify(stream); return true; }
             require(validatePreparedWeights(nullptr), "DeepSeek-V4 ingress cannot resolve the original prepared source");
             const auto &transfer = TransferEngine::instance();
             for (auto &v : views_) v.lease = transfer.retainCapturedDeviceStorage(*v.binding.tensor, device(), v.extent());
@@ -448,7 +482,8 @@ namespace
                 if (const auto &h = decl_.priorFFN)
                     inv.priorFFN = HCWriteArgs{row, h->hc, h->hidden, ptr(h->block), ptr(h->post),
                         ptr(h->comb), ptr(h->trunk), ptr(h->output)};
-                program_.emplace(cuda::DecodeIngressProgram::prepare(device(), inv, workspace_id_, sealCoResidentProcessors()));
+                if (role_ == Role::PreSum) cut_.emplace(inv);
+                else program_.emplace(cuda::DecodeIngressProgram::prepare(device(), inv, workspace_id_, sealCoResidentProcessors()));
             }
             stream_ = stream;
             verify(stream);
@@ -461,14 +496,8 @@ namespace
             require(ctx && ctx->deviceId() == device() && isGraphCaptureActive(),
                 "Retained DeepSeek-V4 ingress requires the original participant capture");
             const auto exec = gpuExecution();
-            verify(exec.nativeStream());
-            for (const auto &v : views_)
-            {
-                if (!v.output || v.readsOldCarry) exec.requirePreparedInput(v.binding.tensor);
-                if (v.output) exec.requirePreparedOutput(v.binding.tensor);
-            }
-            for (const auto &p : pools_) exec.requirePreparedOutput(p.binding.tensor);
-            for (const auto &w : weights_) exec.requirePreparedInput(const_cast<TensorBase *>(w.source));
+            require(program_.has_value(), "DeepSeek-V4 contracted ingress cannot record an independent launch");
+            requireInputs(exec);
             if (split_ && PerfStatsCollector::isRecordFamilyEnabled("deepseek4", "counted_hopper_split_ingress_nodes"))
                 PerfStatsCollector::addCounter("deepseek4", "counted_hopper_split_ingress_nodes", 1.,
                     "graph_setup", device().toString(), {{"capacity_rows", std::to_string(extent().rows)},
@@ -476,15 +505,14 @@ namespace
             if (const auto *p = prefill(); p && p->denseGrid)
                 p->denseGrid->record(cuda::DenseTPPrefillGridControl::Role::Ingress, exec.nativeStream(), workspace_id_);
             else std::visit([&](const auto &program) { program.record(exec.nativeStream(), workspace_id_); }, *program_);
-            for (const auto &v : views_) if (v.output) exec.publish(v.binding.tensor);
-            for (const auto &p : pools_) exec.publish(p.binding.tensor);
+            publishOutputs(exec);
             return true;
         }
 
         /** @return Original graph identities and arithmetic metadata, never a current position or route value. */
         std::uint64_t graphCaptureVariantSignature() const override
         {
-            if (program_) verify(stream_);
+            if (program_ || cut_) verify(stream_);
             std::uint64_t h = 14695981039346656037ull;
             const auto mix = [&](std::uint64_t v) { h = (h ^ v) * 1099511628211ull; };
             mix(rows_.index());
@@ -551,7 +579,7 @@ namespace
         void invalidateKernelDynamicState() override
         {
             if (const auto *p = prefill(); p && p->denseGrid) p->denseGrid->retire(cuda::DenseTPPrefillGridControl::Role::Ingress);
-            program_.reset(); queryWeights_ = {}; codes_.reset(); scales_.reset(); split_.reset(); stream_ = nullptr; workspace_id_ = 0u;
+            cut_.reset(); program_.reset(); queryWeights_ = {}; codes_.reset(); scales_.reset(); split_.reset(); stream_ = nullptr; workspace_id_ = 0u;
             for (auto &v : views_) v.lease.reset();
             for (auto &p : pools_) p.lease.reset();
             for (auto &w : weights_) w.lease.reset();
@@ -744,7 +772,7 @@ namespace
         /** @brief Authenticate retained address and workspace identity without queries or transfers. */
         void verify(void *stream) const
         {
-            require(program_ && workspace_ && stream && stream == stream_ && workspace_->id() == workspace_id_,
+            require((program_ || cut_) && workspace_ && stream && stream == stream_ && workspace_->id() == workspace_id_,
                 "DeepSeek-V4 ingress capture identity changed");
             const auto &transfer = TransferEngine::instance();
             for (const auto &v : views_) transfer.requireCapturedDeviceStorage(*v.lease, *v.binding.tensor, device(), v.extent());
@@ -771,6 +799,9 @@ namespace
                     "DeepSeek-V4 ingress split workspace changed after graph admission");
         }
 
+        enum class Role { Independent, PreSum };
+        Role role_ = Role::Independent;
+        std::optional<cuda::DecodeIngressBinding> cut_;
         const LocalIngressRows rows_;
         const Declaration decl_;
         std::vector<View> views_;
@@ -968,6 +999,16 @@ void lowerAttentionIngress(ComputeGraph &graph, AttentionIngressRows rows, Decod
 void lowerAttentionIngress(ComputeGraph &graph, ExactVerifierIngressRows rows, DecodeIngressRegion region)
 {
     contractAttentionIngress(graph, rows, std::move(region));
+}
+
+std::unique_ptr<PreSumIngressOwner> makePreSumIngress(ComputeGraph &graph,
+    const ExactDecodeRow &row, const GraphNodeRef &role)
+{
+    GraphComposer(graph).requireMember(role, "DeepSeek-V4 pre-sum ingress");
+    const auto *node = graph.getNode(role.name());
+    const auto *owner = dynamic_cast<const RetainedAttentionIngress *>(node->stage.get());
+    require(owner && node->device == row.device(), "DeepSeek-V4 pre-sum cannot absorb a foreign ingress");
+    return owner->forPreSum(row);
 }
 
 void lowerPriorFFNIntoIngress(ComputeGraph &graph, const GraphNodeRef &prior, const GraphNodeRef &ingress)

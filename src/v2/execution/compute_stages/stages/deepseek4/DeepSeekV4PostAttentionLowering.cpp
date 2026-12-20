@@ -253,7 +253,7 @@ namespace
         using Program = std::variant<backend::DecodeOutputProgram, backend::PrefillAttentionPartialProgram>;
         enum class Scope { PartialBeforeSum, CountedWhole, VerifierWhole };
     public:
-        enum class Capture { Standalone, Fused };
+        enum class Capture { Standalone, Fused, PreSum };
         /** @brief Adapt only ordinary decode and prefill row authorities. */
         RetainedOutputProjection(DeviceId device, const AttentionIngressRows &rows, const OriginalAttentionProjectionCut &cut,
             Capture capture = Capture::Standalone)
@@ -368,7 +368,7 @@ namespace
         /** @brief Never rebind while the recorded graph owns addresses. */
         void bindWorkspace(DeviceWorkspaceManager *workspace) override
         {
-            requirePost(!program_ || workspace == workspace_, "DeepSeek-V4 partial cannot change captured workspace");
+            requirePost((!program_ && !preSum_ && !fusedCut_) || workspace == workspace_, "DeepSeek-V4 partial cannot change captured workspace");
             workspace_ = workspace;
         }
         /** @brief Unbind only after graph retirement. */
@@ -384,7 +384,7 @@ namespace
             requirePost(ctx && ctx->deviceId() == device() && workspace_ && workspace_->device() == device() &&
                 reinterpret_cast<std::uintptr_t>(stream) > 2u && !isGraphCaptureActive(),
                 "DeepSeek-V4 partial needs the original cold CUDA worker and stream");
-            if (!program_ && !fusedCut_)
+            if (!program_ && !fusedCut_ && !preSum_)
             {
                 generation_ = workspace_->id();
                 recordingStream_ = stream;
@@ -460,6 +460,8 @@ namespace
                 }
                 else if (std::holds_alternative<int>(rows_))
                     program_.emplace(backend::PrefillAttentionPartialProgram::prepareExact(device(), e.rows, binding, generation_));
+                else if (capture_ == Capture::PreSum)
+                    preSum_.emplace(binding);
                 else
                     program_.emplace(backend::DecodeOutputProgram::preparePartial(device(), binding, generation_, reserve));
             }
@@ -472,6 +474,12 @@ namespace
             verify(stream);
             requirePost(fusedCut_ != nullptr, "DeepSeek-V4 fused Wo cannot borrow a standalone projection cut");
             return fusedCut_;
+        }
+        const backend::AttentionOutputPartialBinding &preSumCut(void *stream) const override
+        {
+            verify(stream);
+            requirePost(preSum_.has_value(), "DeepSeek-V4 pre-sum lost its fixed projection image");
+            return *preSum_;
         }
         std::array<TensorBase *, 3> fusedOutputRoots() const noexcept override
         { return {grouped_.output.tensor, output_, raw_ ? raw_->ring.tensor : nullptr}; }
@@ -501,7 +509,7 @@ namespace
         /** @return Original prepared, arena and exact live-count identity without reading the prefix. */
         std::uint64_t graphCaptureVariantSignature() const override
         {
-            if (program_ || fusedCut_) verify(recordingStream_);
+            if (program_ || fusedCut_ || preSum_) verify(recordingStream_);
             auto h = (signature_ ^ reinterpret_cast<std::uintptr_t>(extent().liveRows)) * 1099511628211ull;
             if (const auto bytes = splitBankBytes())
             {
@@ -525,7 +533,7 @@ namespace
         {
             if (const auto *p = prefill(); p && p->denseGrid && capture_ == Capture::Standalone)
                 p->denseGrid->retire(backend::DenseTPPrefillGridControl::Role::Projection);
-            fusedCut_.reset(); program_.reset(); tensorLeases_.clear(); workLeases_.clear(); recordingStream_ = nullptr; generation_ = 0u;
+            preSum_.reset(); fusedCut_.reset(); program_.reset(); tensorLeases_.clear(); workLeases_.clear(); recordingStream_ = nullptr; generation_ = 0u;
         }
         /** @brief Reset changes no retained binding. */
         void resetSessionStatePreservingCapturedReplay() override {}
@@ -565,7 +573,7 @@ namespace
         /** @brief Detect stale leases, stream, workspace or prepared artifacts before graph recording. */
         void verify(void *stream) const
         {
-            requirePost((program_ || fusedCut_) && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
+            requirePost((program_ || fusedCut_ || preSum_) && stream && stream == recordingStream_ && workspace_ && workspace_->id() == generation_ &&
                 prepared_.store->gemmKernel(*prepared_.ref) == prepared_.engine, "DeepSeek-V4 partial capture identity changed");
             for (const auto &l : tensorLeases_)
                 TransferEngine::instance().requireCapturedDeviceStorage(*l.lease, *l.source, device(), l.source->size_bytes());
@@ -586,6 +594,7 @@ namespace
         std::vector<PostTensorLease> tensorLeases_;
         std::vector<PostWorkspaceLease> workLeases_;
         std::optional<Program> program_;
+        std::optional<backend::AttentionOutputPartialBinding> preSum_;
         std::shared_ptr<const backend::split_output::FusedWoOutputCut> fusedCut_;
     };
 
@@ -1565,6 +1574,15 @@ std::unique_ptr<FusedWoProjectionOwner> makeFusedWoProjectionOwner(ComputeGraph 
     requirePost(cut.sum && cut.raw, "DeepSeek-V4 fused Wo requires exact rank-local partial and raw-ring roles");
     return std::make_unique<RetainedOutputProjection>(rows.device, AttentionIngressRows{rows}, cut,
         RetainedOutputProjection::Capture::Fused);
+}
+
+std::unique_ptr<FusedWoProjectionOwner> makePreSumProjection(ComputeGraph &graph,
+    const ExactDecodeRow &row, const AttentionProjectionFrontier &frontier)
+{
+    const auto cut = originalAttentionProjectionCut(graph, row.device(), frontier);
+    requirePost(cut.sum && cut.raw, "DeepSeek-V4 pre-sum requires the original FP32 collective and raw writer");
+    return std::make_unique<RetainedOutputProjection>(row.device(), AttentionIngressRows{row}, cut,
+        RetainedOutputProjection::Capture::PreSum);
 }
 
 void lowerAttentionProjectionPartial(ComputeGraph &graph, AttentionIngressRows rows,

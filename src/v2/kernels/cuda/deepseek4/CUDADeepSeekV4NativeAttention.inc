@@ -349,6 +349,14 @@ namespace
 #endif
 }
 
+} // namespace llaminar2::deepseek4::cuda
+#include "CUDADeepSeekV4DecodePreSum.inc"
+namespace llaminar2::deepseek4::cuda {
+struct NativeAttentionProgram::PreSumCut {
+    const DecodeIngressBinding &ingress;
+    const AttentionOutputPartialBinding &projection;
+};
+
 /** @brief Cold-bound original operand image, including a real CSA function admission when present. */
 struct NativeAttentionProgram::Impl
 {
@@ -359,6 +367,7 @@ struct NativeAttentionProgram::Impl
     std::optional<NativeCooperativeKernelAdmission> cooperative;
     std::optional<NativeCooperativeKernelAdmission> countedSparse;
     std::optional<NativeCooperativeKernelAdmission> decode;
+    std::optional<PreSumArguments> preSum;
     std::optional<backend::CountedPredecodedSparseArgs> predecoded;
     struct FusedWo
     {
@@ -372,6 +381,7 @@ struct NativeAttentionProgram::Impl
     SparseQueryImage sparseImage = SparseQueryImage::FloatHeads;
     NativeAttentionDecodeMode decodeMode = NativeAttentionDecodeMode::NotDecode;
     int admittedContext = 0;
+    unsigned liveOutputBlocks = 0;
 };
 
 NativeAttentionDecodeMode nativeAttentionDecodeMode(DeviceId device, NativeAttentionPhase phase,
@@ -416,6 +426,22 @@ bool prefillDecodedKVSelected(DeviceId device, NativeAttentionPhase phase, int r
 
 NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const NativeAttentionBinding &b,
     std::uint64_t generation, NativeCoResidencyReservation reserve)
+{
+    return prepareRegion(device, b, generation, reserve, nullptr);
+}
+
+NativeAttentionProgram NativeAttentionProgram::preparePreSum(DeviceId device, const DecodeIngressBinding &ingress,
+    const NativeAttentionBinding &b, const AttentionOutputPartialBinding &projection,
+    std::uint64_t generation, NativeCoResidencyReservation reserve)
+{
+    if (b.phase != NativeAttentionPhase::FixedDecodeProjectionOwnsRaw)
+        throw std::invalid_argument("DeepSeek-V4 pre-sum requires a fixed projection-owned raw edge");
+    const PreSumCut cut{ingress, projection};
+    return prepareRegion(device, b, generation, reserve, &cut);
+}
+
+NativeAttentionProgram NativeAttentionProgram::prepareRegion(DeviceId device, const NativeAttentionBinding &b,
+    std::uint64_t generation, NativeCoResidencyReservation reserve, const PreSumCut *cut)
 {
     const auto identity = b.rows.captureIdentity();
     const int m = b.rows.physicalRows();
@@ -637,6 +663,33 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             const SparseSpreadGeometry geometry{p.admittedContext, a.window, a.ratio,
                 a.topK, a.format.headDim, i.scoreRows, i.poolRows};
             p.decodeMode = nativeAttentionDecodeMode(device, b.phase, geometry);
+            if (cut && p.decodeMode==NativeAttentionDecodeMode::Spread){
+                // The live score loan may be read as peers publish their partials.
+                // Check the entire original bindings once, before capture. Compare
+                // distances, not end pointers, to avoid wrapping an address.
+                const auto scores=reinterpret_cast<std::uintptr_t>(i.scores);
+                const auto partial=reinterpret_cast<std::uintptr_t>(a.partial);
+                const auto scoreBytes=std::uint64_t(i.scoreRows)*i.poolRows*sizeof(float);
+                const auto partialBytes=deepSeekV4SparseAttentionPartialElements(a.heads,a.format.headDim)*sizeof(float);
+                if(scores<=partial ? partial-scores<scoreBytes : scores-partial<partialBytes)
+                    throw std::invalid_argument("DeepSeek-V4 fixed score and partial planes overlap");
+                // The raw wave is concurrent with shortlist publication. Check
+                // both writer intervals against each other and the live readers.
+                const auto ids=reinterpret_cast<std::uintptr_t>(i.selected);
+                const auto idBytes=std::uint64_t(i.topK)*sizeof(std::int32_t);
+                const auto overlaps=[](std::uintptr_t x,std::uint64_t nx,std::uintptr_t y,std::uint64_t ny){
+                    return x<=y ? y-x<nx : x-y<ny;
+                };
+                const auto touched=[&](const void *ptr,std::uint64_t bytes){
+                    const auto address=reinterpret_cast<std::uintptr_t>(ptr);
+                    return overlaps(ids,idBytes,address,bytes) || overlaps(scores,scoreBytes,address,bytes);
+                };
+                const auto headBytes=std::uint64_t(a.format.headDim)*sizeof(float);
+                if(overlaps(ids,idBytes,scores,scoreBytes) ||
+                   touched(a.query,headBytes*a.heads) || touched(a.chunkKV,headBytes) ||
+                   touched(a.rawRing,std::uint64_t(a.window)*a.format.entryBytes()))
+                    throw std::invalid_argument("DeepSeek-V4 CSA shortlist and raw QK bindings overlap");
+            }
             const auto select = [&]<bool Spread> {
                 return i.format.fp8() ? entry.template operator()<true, Spread, true>()
                                       : entry.template operator()<true, Spread, false>();
@@ -652,8 +705,24 @@ NativeAttentionProgram NativeAttentionProgram::prepare(DeviceId device, const Na
             shared = std::max({shared, sizeof(backend::IndexerShortlistScratch),
                 sizeof(backend::IndexerDotScratch) + backend::indexerScoreSharedBytes(i.heads, i.format.headDim)});
         }
+        if (cut)
+        {
+            p.preSum.emplace(bindPreSum(device, cut->ingress, b, cut->projection, p.decodeMode));
+            function = !p.indexed ? reinterpret_cast<const void *>(&deepSeekV4PreSumWindowOrHCA)
+                : p.indexed->indexer.format.fp8() ? reinterpret_cast<const void *>(&deepSeekV4PreSumCSA)
+                                                  : reinterpret_cast<const void *>(&deepSeekV4PreSumCSAMXFP4);
+            constexpr auto slab = sizeof(backend::pre_sum::StripPV);
+            if (shared > slab) throw std::invalid_argument("DeepSeek-V4 pre-sum scratch obligation exceeds the strip bank");
+            shared = slab;
+        }
         p.decode.emplace(Native::prepare(device, function, backend::kThreads, shared, generation,
             NativeResidentLaunchPolicy::Cooperative, reserve));
+        if (cut)
+        {
+            p.liveOutputBlocks = std::min(p.decode->maximumGrid(), 4096u / (backend::kThreads/32u));
+            if (p.liveOutputBlocks < 64u)
+                throw std::invalid_argument("DeepSeek-V4 pre-sum needs all 64 concurrent PV partitions");
+        }
     }
     return NativeAttentionProgram(std::make_shared<const Impl>(std::move(p)));
 }
@@ -684,6 +753,14 @@ void NativeAttentionProgram::record(void *stream, std::uint64_t generation) cons
     if (impl_->decode)
     {
         auto full = ResidentSparseDecode{attention, raw, impl_->indexed.value_or(CompetitiveShortlist{}), rows.groups, impl_->admittedContext};
+        if (impl_->preSum)
+        {
+            auto blocks = impl_->liveOutputBlocks;
+            auto args = *impl_->preSum;
+            void *params[]{&args.ingress, &full, &args.output, &blocks};
+            Native::launch(*impl_->decode, params, blocks, stream, generation);
+            return;
+        }
         auto resident = impl_->decode->maximumGrid();
         void *bodyArgs[]{&full, &resident};
         void *controlArgs[]{&sparseHandle, &full, &resident};
