@@ -216,6 +216,11 @@ constexpr ModelCapabilities modelCapabilitiesOf(std::string_view architecture) n
         ModelCapabilities caps;
         caps.chat_template = ModelChatTemplateSource::MistralV15Native;
         caps.nongated_routed_experts = true;
+        // NemoChonk propagates a 3xH Hyper-Connections trunk between layers;
+        // inter-stage pipeline transport (3xH boundary) is tracked separately.
+        caps.pipeline_parallel = false;
+        caps.pipeline_parallel_message =
+            "NemoChonk: pipeline parallelism (3xH Hyper-Connections trunk boundary) is not implemented yet";
         return caps;
     }
     return {};
