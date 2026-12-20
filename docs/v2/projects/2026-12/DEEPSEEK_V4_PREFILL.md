@@ -6,8 +6,9 @@ support: [`DEEPSEEK_V4.md`](DEEPSEEK_V4.md). Numerical evidence: [`DEEPSEEK_V4_A
 ## Current target
 
 The [independent cold 32K roofline](DEEPSEEK_V4_ROOFLINE.md) requires **≤482.027 ms**
-at 90%. Shards1381 reached 21.45% (2,022.434 ms). Counted prefill still has
-separate ingress and attention work; the fixed decode cut does not change it.
+at 90%. Pairs1601 reached 21.81% (1,988.989 ms). Its only change is the shared Down
+epilogue, which stores column pairs. The roofline page attributes the rest by
+phase. Counted prefill still runs separate ingress, shortlist and attention kernels.
 
 ## Historical vLLM comparison
 

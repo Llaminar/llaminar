@@ -220,9 +220,17 @@ __device__ __forceinline__ void projectTile(const Wave &bound, unsigned rows, un
             const unsigned row0=row+local0();
             float *const first=w.output+std::size_t(row0)*n+col+column0();
             const bool live0=owns && row0<rows, live1=owns && row0+8u<rows;
+            // Vector stores require actual pointer alignment; an odd binding keeps the two scalar words.
+            const bool paired=!(reinterpret_cast<std::uintptr_t>(first) & 7u);
 #pragma unroll
-            for (unsigned i=0;i<Elements;++i)
-                if ((i & 2u) ? live1 : live0) first[((i & 2u) ? 8u*n : 0u)+(i & 1u)+8u*(i/4u)]=roundBF16(acc(i));
+            for (unsigned i=0;i<Elements;i+=2u)
+                if ((i & 2u) ? live1 : live0)
+                {
+                    float *const at=first+((i & 2u) ? 8u*n : 0u)+8u*(i/4u);
+                    const float2 v=make_float2(roundBF16(acc(i)),roundBF16(acc(i+1u)));
+                    if (paired) *reinterpret_cast<float2 *>(at)=v;
+                    else { at[0]=v.x; at[1]=v.y; }
+                }
         }
         else if (owns)
         {

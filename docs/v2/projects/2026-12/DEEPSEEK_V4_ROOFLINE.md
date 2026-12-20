@@ -5,10 +5,10 @@ The [prefill](DEEPSEEK_V4_PREFILL.md) and [ordinary decode](DEEPSEEK_V4_DECODE.m
 targets are independent. For each phase divide the useful resource time by the matched,
 exclusive Release wall time. Neither phase is at 90%.
 
-| Phase | Useful time | 90% requires | Shards1381 | Fraction |
+| Phase | Useful time | 90% requires | Pairs1601 | Fraction |
 |---|---:|---:|---:|---:|
-| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 2,022.434 ms | 21.45% |
-| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.63400 ms/step | 23.30% |
+| Cold 32,768 IDs, two 16,384-row chunks | 433.824 ms | ≤482.027 ms | 1,988.989 ms | 21.81% |
+| Sustained ordinary decode, 128 marginal forwards | 2.47777 ms/step | ≤2.75308 ms/step | 10.64249 ms/step | 23.28% |
 
 The first request measures uncached engine prefill including cache harvest, not
 tokenization. The decode slope uses restored 32K prompts. See the [exclusive trial](DEEPSEEK_V4_DECODE.md)
@@ -17,7 +17,7 @@ for order, endpoints, TTFT and replay scope. No profiling during timing.
 ## Why the gap is large
 
 The ratios measure useful work per elapsed second, **not GPU busy time**. The build
-must remove 1,540.4 ms of prefill and 7.881 ms per ordinary forward to reach 90%.
+must remove 1,507.0 ms of prefill and 7.889 ms per ordinary forward to reach 90%.
 The matrix reference uses large regular products. Selection, uneven expert batches,
 packing, deterministic folds and grid joins consume time without adding useful FLOPs.
 The decode reference assumes one streaming read per useful operand. Reading a mirrored
@@ -27,7 +27,56 @@ additional bandwidth credit. At 90% only 0.275 ms remains above the ideal HBM ti
 Fusion alone is not enough. In earlier block-zero device traces, combining ingress,
 sparse attention and Wo saved 0.320 ms of gaps but added 1.183 ms inside those phases
 on GPU 0 (Clock74 vs Clock104, restored history). These are diagnostic builds, **not**
-a breakdown of Shards1381. The traces do not distinguish bandwidth from stalls.
+a breakdown of the current build. The traces do not distinguish bandwidth from stalls.
+
+## Where cold prefill time goes
+
+Diagnostics of one cold 32,768-ID service of Shards1381, never timing results. Production
+captured stage events on participant 0 gave 1,983.7 ms: post megakernel 824.9, fused sparse
+attention and Wo 484.1, ingress 408.9, striped shortlist 80.7, TP sums 135.0, the terminal
+layer's separate attention and Wo 39.0, rest 11.1. A private rebuild of the four counted
+kernels then stored `%globaltimer` in block zero after every cooperative join: both cards,
+unchanged linked resources, exact completion, prefill 1,992 ms. Useful ms is the matrix
+service below on the slower card.
+
+| Phase, both chunks, 43 layers | CUDA:0 ms | CUDA:1 ms | Useful ms |
+|---|---:|---:|---:|
+| Post: routed Gate/Up tiles | 312.8 | 309.1 | 92.0 |
+| Post: routed Down tiles | 185.2 | 183.1 | 46.0 |
+| Post: shared Gate/Up and Down | 96.4 | 96.2 | 23.0 |
+| Post: HC write, mixer, read | 130.3 | 129.3 | 1.4 |
+| Post: router, top-k | 34.0 | 33.7 | 3.5 |
+| Post: grouping, fan-out, requantize, ordered fold | 69.2 | 68.8 | – |
+| Sparse attention body, 40 layers; window body, 2 layers | 241.0; 35.2 | 237.9; 36.1 | 50.1 |
+| Wo-A and Wo-B | 215.0 | 216.6 | 119.5 |
+| Ingress: HC mixer, read | 92.7 | 92.2 | 1.4 |
+| Ingress: normalized projections | 107.0 | 107.9 | 47.8 |
+| Ingress: norms, RoPE, raw, compressed commit | 64.0 | 63.3 | – |
+| Ingress: E4M3 Q-B and index query | 144.1 | 143.0 | 34.2 |
+| Striped shortlist score and select | 89.4 | 88.0 | 14.9 |
+| Between kernels: two sums, selectors, terminal attention | 164.8 | 175.6 | 91.2 wire |
+| **Span** | **1,981.1** | **1,980.9** | **433.8** |
+
+- No tensor phase is near the calibrated rate: Wo 56%, normalized projections 45%, routed
+  and shared expert tiles 24–29%, Q-B 24%, sparse QK/PV 18%, shortlist 17%.
+- Phases with little or no matrix credit take about 420 ms and the time between kernels
+  165 ms. With every product at the calibrated rate this prefill would still need about
+  1,015 ms (43%). HC stream passes alone take 2.5 ms per layer-chunk; streaming their
+  bytes once needs about 1.2 ms.
+- A routed layer-chunk has a median 658 groups of ≤192 rows (1,669 live M64 panels; 1,536
+  if perfectly packed; largest expert up to 11,730 rows). A K128 stage of three panels
+  takes 2.6 µs: 0.44 waiting on a barrier, 0.83 decoding MXFP4, 1.07 in the chained
+  WGMMAs, 0.25 joining. The post megakernel is one 384-thread CTA per SM at 168 registers,
+  because each lane holds a 64x256 accumulator. Decode, rebasing, SwiGLU, HC passes,
+  fan-out and fold all run on those twelve warps per SM.
+- Outliers: the window layers' attention body costs 8.8 ms per chunk against 1.7–2.3 ms
+  on a ratio-128 layer; the terminal layer still runs a separate attention kernel and a
+  split Wo (about 22 ms); the shortlist is a third compute kernel on 21 layers.
+- Rejected: a third TMA slot for shared tiles and for routed activations and packed
+  weights (≤2%); decode woven between the chained WGMMAs (spills twice).
+- Kept: the shared Down epilogue wrote 49,152 separate FP32 words per tile, filling half
+  of each 32-byte sector per instruction. Publishing each (even, odd) column pair as one
+  aligned `float2` cut that phase from 58.4 to 27.3 ms with identical values.
 
 ## Same-input vLLM comparison, not a roofline calibration
 
@@ -40,9 +89,10 @@ can differ. Report full decode span divided by 255, not the restored slope above
 |---|---:|---:|---:|
 | TC8, four-service median | 2.045981 | 19.914519 | 50.21 |
 | Shards1381, four-service median | 2.042624 | 10.658460 | 93.82 |
+| Pairs1601, four-service median | 2.007354 | 10.666574 | 93.75 |
 | vLLM 0.34.0, one archived request | 2.004840 | 8.330262 | 120.04 |
 
-Shards1381 decode took 27.95% longer per interval. Llaminar measures prefill
+Pairs1601 decode took 28.05% longer per interval; its cold prefill was +0.13% against vLLM. Llaminar measures prefill
 return to decode completion, including initial sampling. vLLM measures scheduled
 to first token, then first to last token. Its safetensors deployment used a 4,096-token
 batch budget and different arithmetic. This is not a simultaneous A/B or a claim

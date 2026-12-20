@@ -64,7 +64,7 @@ Hosted and mapped ticket paths are unchanged.
 
 UD-Q8_K_XL GGUF, TP2, 1,048,576 positions, 16,384-row prefill, 256-token cache
 blocks, greedy, MTP off. Eight fresh servers under exclusive CPU and GPU locks,
-`ABBABAAB` (A = TC8, B = Shards1381). Each served three 32K prompts. Requests
+`ABBABAAB` (A = TC8, B = Pairs1601). Each served three 32K prompts. Requests
 1, 11 and 18 were uncached; others restored the entire prompt. All 144 completions
 matched in 72 paired comparisons; 6,448 decode forwards per device across both arms.
 
@@ -72,16 +72,16 @@ Per server subtract median two-ID decode time (requests 12 and 15) from median
 130-ID time (13 and 17) and divide by 128. All four use the same restored prompt.
 Report medians across four servers per arm. No profiling or device timestamps.
 
-| Metric | TC8 | Shards1381 |
+| Metric | TC8 | Pairs1601 |
 |---|---:|---:|
-| Sustained ms/token | 19.772581 | 10.633998 |
-| Ordinary forwards/s | 50.58 | 94.04 |
-| Useful bound / sustained | 12.53% | 23.30% |
-| Cold prefill, short / trail (s) | 2.0262 / 2.0312 | 2.0224 / 2.0235 |
-| HTTP TTFT, short / trail (s) | 2.1691 / 4.6123 | 2.1167 / 3.4263 |
+| Sustained ms/token | 19.784484 | 10.642493 |
+| Ordinary forwards/s | 50.54 | 93.96 |
+| Useful bound / sustained | 12.52% | 23.28% |
+| Cold prefill, short / trail (s) | 2.0187 / 2.0271 | 1.9890 / 1.9941 |
+| HTTP TTFT, short / trail (s) | 2.1639 / 4.6136 | 2.0820 / 3.4016 |
 
-Sustained latency fell 46.22%. This compares complete builds, not individual
-changes. Non-streaming HTTP first observes a token after the device returns the
+Sustained latency fell 46.21%. This compares complete builds, not individual
+changes. The earlier Shards1381 trial measured 10.633998 ms/token and 2.0224 s. Non-streaming HTTP first observes a token after the device returns the
 batch. Admission stayed at 98,804,104,720 bytes/card. This tests 32K at 1M capacity,
 not full-context performance. See [request 18 vs vLLM](DEEPSEEK_V4_ROOFLINE.md).
 Neither the full answer panel nor two-body execution is certified for this build.
@@ -191,5 +191,5 @@ Device timestamps, disassembly and calibration do not measure achieved occupancy
 stalls or application HBM traffic. Those require a separately qualified profiling host.
 
 Evidence identifiers (SHA-256 prefixes): TC8 attribution `72db5416293365de`, layer ledger
-`376a2b51b57f27b3`, sustained model `8ba1d0ee7ea4475e`, Shards1381
-exclusive results `df84c6465a64880d`, driver windows `c41ae3464c2c2e7e`.
+`376a2b51b57f27b3`, sustained model `8ba1d0ee7ea4475e`, Pairs1601
+exclusive results `39ebeeaec4ca1ccd`, driver windows `20c9ef31de2ae793`.
